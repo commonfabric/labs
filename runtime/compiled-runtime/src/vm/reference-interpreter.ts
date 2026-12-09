@@ -10,7 +10,9 @@ import type {
   CapabilityRef,
   ConfClassId,
   IntegRecordId,
+  RelationId,
   ScalarValue,
+  SlotId,
   SsaInstruction,
   SsaValueType,
   StagedOutboxIntent,
@@ -38,6 +40,7 @@ import type {
 } from "./wasm-vm.ts";
 
 const MAX_ALLOWED_FUEL = 50_000;
+const MAX_TUPLE_RESOLUTION_ITERATIONS = 128;
 const TEXT_ENCODER = new TextEncoder();
 
 interface InstSpec {
@@ -151,7 +154,19 @@ export function verifySsaFunctionReference(
           message: "load_arg expectedType does not match paramTypes",
         };
       }
-    } else if (inst.op === "regex_extract") {
+    } else if (inst.op === "arg_is_null") {
+      if (
+        !Number.isInteger(inst.argIndex) ||
+        inst.argIndex < 0 ||
+        inst.argIndex >= func.paramTypes.length
+      ) {
+        return {
+          ok: false,
+          code: "ArgIndexOutOfBounds",
+          message: "argIndex out of bounds",
+        };
+      }
+    } else if (inst.op === "regex_extract" || inst.op === "regex_extract_all") {
       try {
         compileRegexReference(inst.pattern);
       } catch (err) {
@@ -159,6 +174,14 @@ export function verifySsaFunctionReference(
           ok: false,
           code: "InvalidRegex",
           message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    } else if (inst.op === "str_split_count" || inst.op === "str_split_at") {
+      if (inst.sep.length === 0) {
+        return {
+          ok: false,
+          code: "InvalidSeparator",
+          message: "split separator must not be empty",
         };
       }
     } else if (inst.op === "cap_narrow") {
@@ -169,7 +192,7 @@ export function verifySsaFunctionReference(
           message: "cap_narrow targetRight must be compare or read",
         };
       }
-    } else if (inst.op === "stage_outbox") {
+    } else if (inst.op === "stage_outbox" || inst.op === "mint_cap") {
       if (func.role === "kernel") {
         return {
           ok: false,
@@ -177,13 +200,20 @@ export function verifySsaFunctionReference(
           message: "kernel cannot execute mutation instructions",
         };
       }
-    } else if (inst.op === "read_tuple") {
+    } else if (inst.op === "read_tuple" || inst.op === "tuple_exists") {
       if (!readRels.has(inst.relationId)) {
         return {
           ok: false,
           code: "UndeclaredRelationRead",
-          message: "read_tuple relation not in declaredReadRelations",
+          message: "relation not in declaredReadRelations",
         };
+      }
+    } else if (inst.op === "make_tuple") {
+      for (const sv of inst.slotValues) {
+        const boundErr = checkBound(sv.reg);
+        if (boundErr !== undefined) {
+          return boundErr;
+        }
       }
     } else if (inst.op === "write_tuple") {
       if (func.role === "kernel") {
@@ -341,7 +371,18 @@ export function verifySsaFunctionReference(
         };
       }
       nextPcs.push(pc + 1);
-    } else if (inst.op === "write_tuple") {
+    } else if (
+      inst.op === "cap_handle_id" || inst.op === "cap_target_space"
+    ) {
+      if (!isCapType(regTypes[inst.src]!)) {
+        return {
+          ok: false,
+          code: "CapabilityForgery",
+          message: "cap accessor src register is not a capability",
+        };
+      }
+      nextPcs.push(pc + 1);
+    } else if (inst.op === "write_tuple" || inst.op === "make_tuple") {
       for (const sv of inst.slotValues) {
         if (!assigned[sv.reg] || regTypes[sv.reg] === undefined) {
           return {
@@ -354,7 +395,7 @@ export function verifySsaFunctionReference(
           return {
             ok: false,
             code: "TypeMismatch",
-            message: "write_tuple slot cannot hold a nested tuple",
+            message: "tuple slot cannot hold a nested tuple",
           };
         }
       }
@@ -449,22 +490,122 @@ export function verifySsaFunctionReference(
 /**
  * Executes `input` deterministically using the pure-TypeScript canonical
  * reference interpreter, enforcing fuel metering, CFC sidecar joins,
- * `pc_push`/`pc_pop` noninterference, and atomic `TxOverlay` rollback.
+ * `pc_push`/`pc_pop` noninterference, on-demand `tupleResolver` suspension,
+ * and atomic `TxOverlay` rollback.
  */
 export function executeSsaFunctionReference(
   input: VmExecutionInput,
 ): VmExecutionOutput {
-  const verifyRes = verifySsaFunctionReference(input.func);
-  if (!verifyRes.ok) {
-    return makeFaultOutput(input, verifyRes.code, verifyRes.message, 0);
-  }
-  if (input.args.length !== input.func.paramTypes.length) {
+  const onDemandReads = input.onDemandReads ??
+    (input.tupleResolver !== undefined);
+  if (!onDemandReads) {
+    const outcome = executeSsaFunctionOnceReference(input, false);
+    if (outcome.kind === "done") {
+      return outcome.output;
+    }
     return makeFaultOutput(
       input,
-      "TypeMismatch",
-      "argument count mismatch",
-      0,
+      "NeedsTuple",
+      `missing tuple (${outcome.relationId}, ${outcome.primaryKey})`,
+      outcome.fuelUsed,
     );
+  }
+
+  const workingBaseTuples: StoredTuple[] = [...(input.baseTuples ?? [])];
+  const workingKnownMissing: {
+    readonly relationId: RelationId;
+    readonly primaryKey: string;
+  }[] = [...(input.knownMissingKeys ?? [])];
+
+  for (let iter = 0; iter <= MAX_TUPLE_RESOLUTION_ITERATIONS; iter++) {
+    const outcome = executeSsaFunctionOnceReference(
+      {
+        ...input,
+        baseTuples: workingBaseTuples,
+        knownMissingKeys: workingKnownMissing,
+      },
+      true,
+    );
+    if (outcome.kind === "done") {
+      return outcome.output;
+    }
+    if (input.tupleResolver === undefined) {
+      return makeFaultOutput(
+        input,
+        "NeedsTuple",
+        `missing tuple (${outcome.relationId}, ${outcome.primaryKey})`,
+        outcome.fuelUsed,
+      );
+    }
+    if (iter === MAX_TUPLE_RESOLUTION_ITERATIONS) {
+      return makeFaultOutput(
+        input,
+        "TupleResolutionLimitExceeded",
+        "exceeded 128 on-demand tuple resolution iterations",
+        outcome.fuelUsed,
+      );
+    }
+    const resolved = input.tupleResolver(
+      outcome.relationId,
+      outcome.primaryKey,
+    );
+    if (resolved !== undefined) {
+      workingBaseTuples.push(resolved);
+      if (
+        resolved.relationId !== outcome.relationId ||
+        resolved.primaryKey !== outcome.primaryKey
+      ) {
+        workingKnownMissing.push({
+          relationId: outcome.relationId,
+          primaryKey: outcome.primaryKey,
+        });
+      }
+    } else {
+      workingKnownMissing.push({
+        relationId: outcome.relationId,
+        primaryKey: outcome.primaryKey,
+      });
+    }
+  }
+
+  return makeFaultOutput(
+    input,
+    "TupleResolutionLimitExceeded",
+    "exceeded 128 on-demand tuple resolution iterations",
+    0,
+  );
+}
+
+type ReferenceStepOutcome =
+  | { readonly kind: "done"; readonly output: VmExecutionOutput }
+  | {
+    readonly kind: "needs_tuple";
+    readonly fuelUsed: number;
+    readonly relationId: RelationId;
+    readonly primaryKey: string;
+  };
+
+function executeSsaFunctionOnceReference(
+  input: VmExecutionInput,
+  onDemandReads: boolean,
+): ReferenceStepOutcome {
+  const verifyRes = verifySsaFunctionReference(input.func);
+  if (!verifyRes.ok) {
+    return {
+      kind: "done",
+      output: makeFaultOutput(input, verifyRes.code, verifyRes.message, 0),
+    };
+  }
+  if (input.args.length !== input.func.paramTypes.length) {
+    return {
+      kind: "done",
+      output: makeFaultOutput(
+        input,
+        "TypeMismatch",
+        "argument count mismatch",
+        0,
+      ),
+    };
   }
 
   const lattice = new ReferenceLattice(input.lattice);
@@ -484,11 +625,16 @@ export function executeSsaFunctionReference(
   for (const t of input.baseTuples ?? []) {
     baseMap.set(tupleMapKey(t.relationId, t.primaryKey), t);
   }
+  const knownMissingSet = new Set<string>();
+  for (const km of input.knownMissingKeys ?? []) {
+    knownMissingSet.add(tupleMapKey(km.relationId, km.primaryKey));
+  }
 
   const stagedOutbox: StagedOutboxIntent[] = [];
 
   const commitSeq = input.commitSeq ?? 1;
   let randCounter = 0n;
+  let mintCounter = 0n;
   let opIdxCounter = 0;
   let fuelRemaining = input.func.maxFuel;
   let fuelUsed = 0;
@@ -496,19 +642,30 @@ export function executeSsaFunctionReference(
 
   while (true) {
     if (fuelRemaining === 0) {
-      return makeFaultOutput(
-        input,
-        "FuelExhausted",
-        "instruction fuel exhausted",
-        fuelUsed,
-      );
+      return {
+        kind: "done",
+        output: makeFaultOutput(
+          input,
+          "FuelExhausted",
+          "instruction fuel exhausted",
+          fuelUsed,
+        ),
+      };
     }
     fuelRemaining -= 1;
     fuelUsed += 1;
 
     const inst = input.func.instructions[pc];
     if (inst === undefined) {
-      return makeFaultOutput(input, "InvalidPc", "pc out of bounds", fuelUsed);
+      return {
+        kind: "done",
+        output: makeFaultOutput(
+          input,
+          "InvalidPc",
+          "pc out of bounds",
+          fuelUsed,
+        ),
+      };
     }
 
     const { pcConf, pcInteg } = currentPcLabel(pcStack, lattice);
@@ -730,11 +887,14 @@ export function executeSsaFunctionReference(
           pc += 1;
           break;
         }
-        case "regex_extract": {
+        case "regex_extract":
+        case "regex_extract_all": {
           const s = requireReg(regs, inst.src);
           const text = asString(s.value);
           const prog = compileRegexReference(inst.pattern);
-          const matched = regexExtractNfaReference(prog, text);
+          const matched = inst.op === "regex_extract"
+            ? regexExtractNfaReference(prog, text)
+            : regexExtractAllNfaReference(prog, text);
           regs[inst.dst] = {
             confId: applyPcConf(s.confId),
             integId: applyPcInteg(s.integId),
@@ -826,6 +986,31 @@ export function executeSsaFunctionReference(
           pc += 1;
           break;
         }
+        case "tuple_slot_is_null": {
+          const tr = requireReg(regs, inst.tupleReg);
+          const tuple = asTuple(tr.value);
+          if (inst.slotId < 0 || inst.slotId >= tuple.slots.length) {
+            throw new VmFaultError("TypeMismatch", "slotId out of bounds");
+          }
+          const slotMeta = tuple.slots[inst.slotId];
+          const slotVal = tuple.values[inst.slotId];
+          const conf = applyPcConf(
+            lattice.joinConf(
+              lattice.joinConf(tr.confId, slotMeta.confId),
+              tuple.header.linkCarriedConfId,
+            ),
+          );
+          const integ = applyPcInteg(
+            lattice.meetInteg(tr.integId, slotMeta.integId),
+          );
+          regs[inst.dst] = {
+            confId: conf,
+            integId: integ,
+            value: slotVal === null,
+          };
+          pc += 1;
+          break;
+        }
         case "read_tuple": {
           const kr = requireReg(regs, inst.keyReg);
           const pk = asString(kr.value);
@@ -842,6 +1027,17 @@ export function executeSsaFunctionReference(
             tuple = ov.tuple;
           } else {
             tuple = baseMap.get(mapKey);
+            if (
+              tuple === undefined && onDemandReads &&
+              !knownMissingSet.has(mapKey)
+            ) {
+              return {
+                kind: "needs_tuple",
+                fuelUsed,
+                relationId: inst.relationId,
+                primaryKey: pk,
+              };
+            }
           }
           if (tuple === undefined) {
             throw new VmFaultError("TupleNotFound", "tuple not found");
@@ -853,6 +1049,76 @@ export function executeSsaFunctionReference(
             integId: applyPcInteg(
               lattice.meetInteg(kr.integId, tuple.header.derivedIntegId),
             ),
+            value: tuple,
+          };
+          pc += 1;
+          break;
+        }
+        case "tuple_exists": {
+          const kr = requireReg(regs, inst.keyReg);
+          const pk = asString(kr.value);
+          const mapKey = tupleMapKey(inst.relationId, pk);
+          const ov = overlay.get(mapKey);
+          let foundTuple: StoredTuple | undefined;
+          if (ov !== undefined) {
+            if (ov.kind === "written") {
+              foundTuple = ov.tuple;
+            }
+          } else {
+            foundTuple = baseMap.get(mapKey);
+            if (
+              foundTuple === undefined && onDemandReads &&
+              !knownMissingSet.has(mapKey)
+            ) {
+              return {
+                kind: "needs_tuple",
+                fuelUsed,
+                relationId: inst.relationId,
+                primaryKey: pk,
+              };
+            }
+          }
+          if (foundTuple !== undefined) {
+            regs[inst.dst] = {
+              confId: applyPcConf(
+                lattice.joinConf(kr.confId, foundTuple.header.shapeConfId),
+              ),
+              integId: applyPcInteg(
+                lattice.meetInteg(kr.integId, foundTuple.header.derivedIntegId),
+              ),
+              value: true,
+            };
+          } else {
+            regs[inst.dst] = {
+              confId: applyPcConf(kr.confId),
+              integId: applyPcInteg(kr.integId),
+              value: false,
+            };
+          }
+          pc += 1;
+          break;
+        }
+        case "make_tuple": {
+          const kr = requireReg(regs, inst.keyReg);
+          const pk = asString(kr.value);
+          const existenceConf = applyPcConf(kr.confId);
+          const tuple = buildTupleFromSlotWritesReference({
+            relationId: inst.relationId,
+            primaryKey: pk,
+            existing: undefined,
+            slotValues: inst.slotValues,
+            declaredConfId: undefined,
+            opIdx: 0,
+            commitSeq,
+            existenceConf,
+            regs,
+            lattice,
+            applyPcConf,
+            applyPcInteg,
+          });
+          regs[inst.dst] = {
+            confId: tuple.header.derivedConfId,
+            integId: tuple.header.derivedIntegId,
             value: tuple,
           };
           pc += 1;
@@ -873,112 +1139,22 @@ export function executeSsaFunctionReference(
           const existing = ov !== undefined
             ? (ov.kind === "written" ? ov.tuple : undefined)
             : baseMap.get(mapKey);
-
-          let maxSlot = existing !== undefined ? existing.slots.length : 0;
-          for (const sv of inst.slotValues) {
-            if (sv.slotId + 1 > maxSlot) {
-              maxSlot = sv.slotId + 1;
-            }
-          }
-
-          const slots: TupleSlotMeta[] = existing !== undefined
-            ? existing.slots.slice()
-            : [];
-          const values: ScalarValue[] = existing !== undefined
-            ? existing.values.slice()
-            : [];
-          while (slots.length < maxSlot) {
-            slots.push({
-              slotId: slots.length,
-              confId: PUBLIC_CONF,
-              integId: EMPTY_INTEG,
-              lastSlotWriteSeq: commitSeq,
-            });
-            values.push(null);
-          }
-
-          for (const sv of inst.slotValues) {
-            const sr = requireReg(regs, sv.reg);
-            if (isStoredTupleValue(sr.value)) {
-              throw new VmFaultError(
-                "TypeMismatch",
-                "expected scalar, found tuple",
-              );
-            }
-            const prevExpiry = slots[sv.slotId]?.expiryEpochSec;
-            slots[sv.slotId] = prevExpiry !== undefined
-              ? {
-                slotId: sv.slotId,
-                confId: applyPcConf(sr.confId),
-                integId: applyPcInteg(sr.integId),
-                lastSlotWriteSeq: commitSeq,
-                expiryEpochSec: prevExpiry,
-              }
-              : {
-                slotId: sv.slotId,
-                confId: applyPcConf(sr.confId),
-                integId: applyPcInteg(sr.integId),
-                lastSlotWriteSeq: commitSeq,
-              };
-            values[sv.slotId] = sr.value;
-          }
-
-          let derivedConf = existenceConf;
-          let derivedInteg = slots.length > 0 ? slots[0].integId : EMPTY_INTEG;
-          let linkCarried = PUBLIC_CONF;
-          for (let idx = 0; idx < slots.length; idx++) {
-            derivedConf = lattice.joinConf(derivedConf, slots[idx].confId);
-            if (idx > 0) {
-              derivedInteg = lattice.meetInteg(
-                derivedInteg,
-                slots[idx].integId,
-              );
-            }
-            const v = values[idx];
-            if (isCapabilityRef(v)) {
-              linkCarried = lattice.joinConf(linkCarried, v.linkConfId);
-            }
-          }
-
-          const createdSeq = existing !== undefined
-            ? existing.createdSeq
-            : commitSeq;
-          const descriptorId = existing !== undefined
-            ? existing.descriptorId
-            : 1;
-          const shapeConfId = existing !== undefined
-            ? existing.header.shapeConfId
-            : existenceConf;
-          const logicalTuple: Omit<StoredTuple, "encodedBytes"> = {
+          const tuple = buildTupleFromSlotWritesReference({
             relationId: inst.relationId,
-            descriptorId,
             primaryKey: pk,
-            createdSeq,
+            existing,
+            slotValues: inst.slotValues,
+            declaredConfId: inst.targetMaxConfId,
             opIdx: opIdxCounter,
-            updatedSeq: commitSeq,
-            header: {
-              declaredConfId: inst.targetMaxConfId,
-              declaredIntegId: derivedInteg,
-              derivedConfId: derivedConf,
-              derivedIntegId: derivedInteg,
-              shapeConfId,
-              linkCarriedConfId: linkCarried,
-            },
-            slots,
-            values,
-            ...(existing?.issuerDid !== undefined
-              ? { issuerDid: existing.issuerDid }
-              : {}),
-            ...(existing?.writerPlanHash !== undefined
-              ? { writerPlanHash: existing.writerPlanHash }
-              : {}),
-          };
-          opIdxCounter += 1;
-          const encodedBytes = encodeBinaryTuple(logicalTuple);
-          overlay.set(mapKey, {
-            kind: "written",
-            tuple: { ...logicalTuple, encodedBytes },
+            commitSeq,
+            existenceConf,
+            regs,
+            lattice,
+            applyPcConf,
+            applyPcInteg,
           });
+          opIdxCounter += 1;
+          overlay.set(mapKey, { kind: "written", tuple });
           pc += 1;
           break;
         }
@@ -1074,6 +1250,161 @@ export function executeSsaFunctionReference(
           pc = asBoolean(cr.value) ? pc + 1 : inst.targetPc;
           break;
         }
+        case "arg_is_null": {
+          if (inst.argIndex < 0 || inst.argIndex >= input.args.length) {
+            throw new VmFaultError(
+              "ArgIndexOutOfBounds",
+              "argIndex out of bounds",
+            );
+          }
+          const arg = input.args[inst.argIndex];
+          regs[inst.dst] = {
+            confId: applyPcConf(arg.confId),
+            integId: applyPcInteg(arg.integId),
+            value: arg.value === null,
+          };
+          pc += 1;
+          break;
+        }
+        case "assert_true": {
+          const cr = requireReg(regs, inst.condReg);
+          if (!asBoolean(cr.value)) {
+            throw new VmFaultError(inst.errorCode, inst.message);
+          }
+          pc += 1;
+          break;
+        }
+        case "str_trim": {
+          const s = requireReg(regs, inst.src);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: asString(s.value).trim(),
+          };
+          pc += 1;
+          break;
+        }
+        case "str_to_lower": {
+          const s = requireReg(regs, inst.src);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: lowercaseUtf8Reference(asString(s.value)),
+          };
+          pc += 1;
+          break;
+        }
+        case "i64_to_utf8": {
+          const s = requireReg(regs, inst.src);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: String(asBigInt64(s.value)),
+          };
+          pc += 1;
+          break;
+        }
+        case "utf8_to_i64": {
+          const s = requireReg(regs, inst.src);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: parseI64DecReference(asString(s.value).trim()),
+          };
+          pc += 1;
+          break;
+        }
+        case "str_split_count": {
+          const s = requireReg(regs, inst.src);
+          const text = asString(s.value);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: text.length === 0 ? 0n : BigInt(text.split(inst.sep).length),
+          };
+          pc += 1;
+          break;
+        }
+        case "str_split_at": {
+          const s = requireReg(regs, inst.src);
+          const ir = requireReg(regs, inst.indexReg);
+          const text = asString(s.value);
+          const idx = asBigInt64(ir.value);
+          let part = "";
+          if (text.length > 0 && idx >= 0n) {
+            const parts = text.split(inst.sep);
+            if (idx < BigInt(parts.length)) {
+              part = parts[Number(idx)];
+            }
+          }
+          regs[inst.dst] = {
+            confId: applyPcConf(lattice.joinConf(s.confId, ir.confId)),
+            integId: applyPcInteg(lattice.meetInteg(s.integId, ir.integId)),
+            value: part,
+          };
+          pc += 1;
+          break;
+        }
+        case "is_single_emoji": {
+          const s = requireReg(regs, inst.src);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: isSingleEmojiReference(asString(s.value)),
+          };
+          pc += 1;
+          break;
+        }
+        case "mint_cap": {
+          const ts = requireReg(regs, inst.targetSpaceReg);
+          const targetSpaceDid = asString(ts.value);
+          const joinedConf = applyPcConf(ts.confId);
+          const joinedInteg = applyPcInteg(ts.integId);
+          const prefix = TEXT_ENCODER.encode(
+            `cf-entity-v1\0${input.eventId}\0${inst.domainTag}\0`,
+          );
+          const payload = new Uint8Array(prefix.length + 8);
+          payload.set(prefix, 0);
+          new DataView(payload.buffer).setBigUint64(
+            prefix.length,
+            mintCounter,
+            true,
+          );
+          mintCounter += 1n;
+          const hash = blake3(payload);
+          const handleId = `of:fid1:${bytesToHex(hash.subarray(0, 16))}`;
+          const cap: CapabilityRef = {
+            kind: "cap",
+            right: inst.right,
+            handleId,
+            targetSpaceDid,
+            linkConfId: joinedConf,
+            linkIntegId: joinedInteg,
+          };
+          regs[inst.dst] = {
+            confId: joinedConf,
+            integId: joinedInteg,
+            value: cap,
+          };
+          pc += 1;
+          break;
+        }
+        case "cap_handle_id":
+        case "cap_target_space": {
+          const s = requireReg(regs, inst.src);
+          const cap = asCapability(s.value);
+          regs[inst.dst] = {
+            confId: applyPcConf(lattice.joinConf(s.confId, cap.linkConfId)),
+            integId: applyPcInteg(
+              lattice.meetInteg(s.integId, cap.linkIntegId),
+            ),
+            value: inst.op === "cap_handle_id"
+              ? cap.handleId
+              : cap.targetSpaceDid,
+          };
+          pc += 1;
+          break;
+        }
         case "ret": {
           const retVal = requireReg(regs, inst.src);
           const writtenTuples: StoredTuple[] = [];
@@ -1107,18 +1438,24 @@ export function executeSsaFunctionReference(
             }
           }
           return {
-            ok: true,
-            fuelUsed,
-            returnValue: retVal,
-            writtenTuples,
-            deletedKeys,
-            stagedOutbox,
+            kind: "done",
+            output: {
+              ok: true,
+              fuelUsed,
+              returnValue: retVal,
+              writtenTuples,
+              deletedKeys,
+              stagedOutbox,
+            },
           };
         }
       }
     } catch (err) {
       if (err instanceof VmFaultError) {
-        return makeFaultOutput(input, err.code, err.message, fuelUsed);
+        return {
+          kind: "done",
+          output: makeFaultOutput(input, err.code, err.message, fuelUsed),
+        };
       }
       throw err;
     }
@@ -1300,8 +1637,301 @@ function capRightAllowsNarrow(
   return targetRight === "compare";
 }
 
-function capRightToSsaType(right: "compare" | "read"): SsaValueType {
-  return right === "compare" ? "cap_compare" : "cap_read";
+function capRightToSsaType(right: CapabilityRef["right"]): SsaValueType {
+  switch (right) {
+    case "compare":
+      return "cap_compare";
+    case "read":
+      return "cap_read";
+    case "write":
+      return "cap_write";
+    case "stream":
+      return "cap_stream";
+  }
+}
+
+function buildTupleFromSlotWritesReference(opts: {
+  readonly relationId: RelationId;
+  readonly primaryKey: string;
+  readonly existing: StoredTuple | undefined;
+  readonly slotValues: readonly {
+    readonly slotId: SlotId;
+    readonly reg: number;
+  }[];
+  readonly declaredConfId: ConfClassId | undefined;
+  readonly opIdx: number;
+  readonly commitSeq: number;
+  readonly existenceConf: ConfClassId;
+  readonly regs: readonly (VmSidecarValue | undefined)[];
+  readonly lattice: ReferenceLattice;
+  readonly applyPcConf: (c: ConfClassId) => ConfClassId;
+  readonly applyPcInteg: (i: IntegRecordId) => IntegRecordId;
+}): StoredTuple {
+  let maxSlot = opts.existing !== undefined ? opts.existing.slots.length : 0;
+  for (const sv of opts.slotValues) {
+    if (sv.slotId + 1 > maxSlot) {
+      maxSlot = sv.slotId + 1;
+    }
+  }
+
+  const slots: TupleSlotMeta[] = opts.existing !== undefined
+    ? opts.existing.slots.slice()
+    : [];
+  const values: ScalarValue[] = opts.existing !== undefined
+    ? opts.existing.values.slice()
+    : [];
+  while (slots.length < maxSlot) {
+    slots.push({
+      slotId: slots.length,
+      confId: PUBLIC_CONF,
+      integId: EMPTY_INTEG,
+      lastSlotWriteSeq: opts.commitSeq,
+    });
+    values.push(null);
+  }
+
+  for (const sv of opts.slotValues) {
+    const sr = requireReg(opts.regs, sv.reg);
+    if (isStoredTupleValue(sr.value)) {
+      throw new VmFaultError("TypeMismatch", "expected scalar, found tuple");
+    }
+    const prevExpiry = slots[sv.slotId]?.expiryEpochSec;
+    slots[sv.slotId] = prevExpiry !== undefined
+      ? {
+        slotId: sv.slotId,
+        confId: opts.applyPcConf(sr.confId),
+        integId: opts.applyPcInteg(sr.integId),
+        lastSlotWriteSeq: opts.commitSeq,
+        expiryEpochSec: prevExpiry,
+      }
+      : {
+        slotId: sv.slotId,
+        confId: opts.applyPcConf(sr.confId),
+        integId: opts.applyPcInteg(sr.integId),
+        lastSlotWriteSeq: opts.commitSeq,
+      };
+    values[sv.slotId] = sr.value;
+  }
+
+  let derivedConf = opts.existenceConf;
+  let derivedInteg = slots.length > 0 ? slots[0].integId : EMPTY_INTEG;
+  let linkCarried = PUBLIC_CONF;
+  for (let idx = 0; idx < slots.length; idx++) {
+    derivedConf = opts.lattice.joinConf(derivedConf, slots[idx].confId);
+    if (idx > 0) {
+      derivedInteg = opts.lattice.meetInteg(derivedInteg, slots[idx].integId);
+    }
+    const v = values[idx];
+    if (isCapabilityRef(v)) {
+      linkCarried = opts.lattice.joinConf(linkCarried, v.linkConfId);
+    }
+  }
+
+  const createdSeq = opts.existing !== undefined
+    ? opts.existing.createdSeq
+    : opts.commitSeq;
+  const descriptorId = opts.existing !== undefined
+    ? opts.existing.descriptorId
+    : 1;
+  const shapeConfId = opts.existing !== undefined
+    ? opts.existing.header.shapeConfId
+    : opts.existenceConf;
+  const logicalTuple: Omit<StoredTuple, "encodedBytes"> = {
+    relationId: opts.relationId,
+    descriptorId,
+    primaryKey: opts.primaryKey,
+    createdSeq,
+    opIdx: opts.opIdx,
+    updatedSeq: opts.commitSeq,
+    header: {
+      declaredConfId: opts.declaredConfId ?? derivedConf,
+      declaredIntegId: derivedInteg,
+      derivedConfId: derivedConf,
+      derivedIntegId: derivedInteg,
+      shapeConfId,
+      linkCarriedConfId: linkCarried,
+    },
+    slots,
+    values,
+    ...(opts.existing?.issuerDid !== undefined
+      ? { issuerDid: opts.existing.issuerDid }
+      : {}),
+    ...(opts.existing?.writerPlanHash !== undefined
+      ? { writerPlanHash: opts.existing.writerPlanHash }
+      : {}),
+  };
+  return {
+    ...logicalTuple,
+    encodedBytes: encodeBinaryTuple(logicalTuple),
+  };
+}
+
+const SIGNED_DECIMAL_RE = /^[+-]?[0-9]+$/;
+const MIN_I64 = -9_223_372_036_854_775_808n;
+const MAX_I64 = 9_223_372_036_854_775_807n;
+
+function parseI64DecReference(trimmed: string): bigint {
+  if (!SIGNED_DECIMAL_RE.test(trimmed)) {
+    return 0n;
+  }
+  const parsed = BigInt(trimmed);
+  return parsed >= MIN_I64 && parsed <= MAX_I64 ? parsed : 0n;
+}
+
+function lowercaseUtf8Reference(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (cp === 0x0130) {
+      out += "i\u0307";
+      continue;
+    }
+    let mapped = cp;
+    if (
+      (cp >= 0x0041 && cp <= 0x005a) ||
+      (cp >= 0x00c0 && cp <= 0x00d6) ||
+      (cp >= 0x00d8 && cp <= 0x00de) ||
+      (cp >= 0x0391 && cp <= 0x03a1) ||
+      (cp >= 0x03a3 && cp <= 0x03ab) ||
+      (cp >= 0x0410 && cp <= 0x042f) ||
+      (cp >= 0xff21 && cp <= 0xff3a)
+    ) {
+      mapped = cp + 32;
+    } else if (cp >= 0x0400 && cp <= 0x040f) {
+      mapped = cp + 80;
+    } else if (cp === 0x0178) {
+      mapped = 0x00ff;
+    } else if (cp === 0x1e9e) {
+      mapped = 0x00df;
+    } else if (
+      ((cp >= 0x0100 && cp <= 0x012f) ||
+        (cp >= 0x0132 && cp <= 0x0137) ||
+        (cp >= 0x014a && cp <= 0x0177)) &&
+      (cp & 1) === 0
+    ) {
+      mapped = cp + 1;
+    } else if (
+      ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017e)) &&
+      (cp & 1) === 1
+    ) {
+      mapped = cp + 1;
+    } else if (cp === 0x0386) {
+      mapped = 0x03ac;
+    } else if (cp >= 0x0388 && cp <= 0x038a) {
+      mapped = cp + 37;
+    } else if (cp === 0x038c) {
+      mapped = 0x03cc;
+    } else if (cp >= 0x038e && cp <= 0x038f) {
+      mapped = cp + 63;
+    }
+    out += String.fromCodePoint(mapped);
+  }
+  return out;
+}
+
+function isJsTrimWhitespaceCp(cp: number): boolean {
+  return (
+    (cp >= 0x0009 && cp <= 0x000d) ||
+    cp === 0x0020 ||
+    cp === 0x00a0 ||
+    cp === 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200a) ||
+    cp === 0x2028 ||
+    cp === 0x2029 ||
+    cp === 0x202f ||
+    cp === 0x205f ||
+    cp === 0x3000 ||
+    cp === 0xfeff
+  );
+}
+
+function isEmojiPictographicBase(cp: number): boolean {
+  return (
+    cp === 0x00a9 ||
+    cp === 0x00ae ||
+    cp === 0x203c ||
+    cp === 0x2049 ||
+    cp === 0x2122 ||
+    cp === 0x2139 ||
+    (cp >= 0x2194 && cp <= 0x21aa) ||
+    (cp >= 0x2300 && cp <= 0x23ff) ||
+    cp === 0x24c2 ||
+    (cp >= 0x25aa && cp <= 0x25fe) ||
+    (cp >= 0x2600 && cp <= 0x27bf) ||
+    (cp >= 0x2934 && cp <= 0x2935) ||
+    (cp >= 0x2b05 && cp <= 0x2b07) ||
+    (cp >= 0x2b1b && cp <= 0x2b1c) ||
+    (cp >= 0x2b50 && cp <= 0x2b55) ||
+    cp === 0x3030 ||
+    cp === 0x303d ||
+    cp === 0x3297 ||
+    cp === 0x3299 ||
+    (cp >= 0x1f000 && cp <= 0x1faff)
+  );
+}
+
+function isSingleEmojiReference(text: string): boolean {
+  if (text.length === 0) {
+    return false;
+  }
+  // Convert through UTF-8 scalar values so lone UTF-16 surrogates match WASM wire decoding.
+  const normalized = text.toWellFormed();
+  const cps: number[] = [];
+  for (const ch of normalized) {
+    const cp = ch.codePointAt(0)!;
+    if (cp <= 0x20 || isJsTrimWhitespaceCp(cp)) {
+      return false;
+    }
+    cps.push(cp);
+  }
+  const first = cps[0];
+  if (first >= 0x1f1e6 && first <= 0x1f1ff) {
+    return cps.length === 2 && cps[1] >= 0x1f1e6 && cps[1] <= 0x1f1ff;
+  }
+  if (first === 0x23 || first === 0x2a || (first >= 0x30 && first <= 0x39)) {
+    return (cps.length === 2 && cps[1] === 0x20e3) ||
+      (cps.length === 3 && cps[1] === 0xfe0f && cps[2] === 0x20e3);
+  }
+  let i = 0;
+  while (true) {
+    const base = cps[i];
+    if (base === undefined || !isEmojiPictographicBase(base)) {
+      return false;
+    }
+    i += 1;
+    if (cps[i] === 0xfe0f) {
+      i += 1;
+    }
+    const mod = cps[i];
+    if (mod !== undefined && mod >= 0x1f3fb && mod <= 0x1f3ff) {
+      i += 1;
+      if (cps[i] === 0xfe0f) {
+        i += 1;
+      }
+    }
+    if (
+      base === 0x1f3f4 && cps[i] !== undefined && cps[i] >= 0xe0020 &&
+      cps[i] <= 0xe007e
+    ) {
+      while (
+        cps[i] !== undefined && cps[i] >= 0xe0020 && cps[i] <= 0xe007e
+      ) {
+        i += 1;
+      }
+      if (cps[i] !== 0xe007f) {
+        return false;
+      }
+      i += 1;
+    }
+    if (i === cps.length) {
+      return true;
+    }
+    if (cps[i] === 0x200d) {
+      i += 1;
+      continue;
+    }
+    return false;
+  }
 }
 
 function getInstSpec(inst: SsaInstruction): InstSpec {
@@ -1361,6 +1991,8 @@ function getInstSpec(inst: SsaInstruction): InstSpec {
         srcs: [[inst.lhs, "utf8"], [inst.rhs, "utf8"]],
       };
     case "str_len_utf16":
+    case "utf8_to_i64":
+    case "str_split_count":
       return { dst: [inst.dst, "i64"], srcs: [[inst.src, "utf8"]] };
     case "str_slice_utf16":
       return {
@@ -1368,19 +2000,46 @@ function getInstSpec(inst: SsaInstruction): InstSpec {
         srcs: [[inst.src, "utf8"], [inst.start, "i64"], [inst.end, "i64"]],
       };
     case "regex_extract":
+    case "regex_extract_all":
+    case "str_trim":
+    case "str_to_lower":
       return { dst: [inst.dst, "utf8"], srcs: [[inst.src, "utf8"]] };
+    case "i64_to_utf8":
+      return { dst: [inst.dst, "utf8"], srcs: [[inst.src, "i64"]] };
+    case "str_split_at":
+      return {
+        dst: [inst.dst, "utf8"],
+        srcs: [[inst.src, "utf8"], [inst.indexReg, "i64"]],
+      };
+    case "is_single_emoji":
+      return { dst: [inst.dst, "bool"], srcs: [[inst.src, "utf8"]] };
     case "cap_narrow":
       return {
         dst: [inst.dst, capRightToSsaType(inst.targetRight)],
         srcs: [[inst.src, undefined]],
       };
+    case "mint_cap":
+      return {
+        dst: [inst.dst, capRightToSsaType(inst.right)],
+        srcs: [[inst.targetSpaceReg, "utf8"]],
+      };
+    case "cap_handle_id":
+    case "cap_target_space":
+      return { dst: [inst.dst, "utf8"], srcs: [[inst.src, undefined]] };
     case "tuple_get":
       return {
         dst: [inst.dst, inst.expectedType],
         srcs: [[inst.tupleReg, "tuple"]],
       };
+    case "tuple_slot_is_null":
+      return { dst: [inst.dst, "bool"], srcs: [[inst.tupleReg, "tuple"]] };
+    case "arg_is_null":
+      return { dst: [inst.dst, "bool"], srcs: [] };
     case "read_tuple":
+    case "make_tuple":
       return { dst: [inst.dst, "tuple"], srcs: [[inst.keyReg, "utf8"]] };
+    case "tuple_exists":
+      return { dst: [inst.dst, "bool"], srcs: [[inst.keyReg, "utf8"]] };
     case "write_tuple":
     case "delete_tuple":
       return { srcs: [[inst.keyReg, "utf8"]] };
@@ -1394,6 +2053,7 @@ function getInstSpec(inst: SsaInstruction): InstSpec {
       };
     case "pc_push":
     case "branch_if_not":
+    case "assert_true":
       return { srcs: [[inst.condReg, "bool"]] };
     case "pc_pop":
       return { srcs: [] };
@@ -1893,8 +2553,10 @@ function charMatcherMatches(matcher: CharMatcher, ch: string): boolean {
   return matcher.negated ? !hit : hit;
 }
 
-function regexExtractNfaReference(program: NfaProgram, text: string): string {
-  const chars = Array.from(text);
+function regexFindCharsReference(
+  program: NfaProgram,
+  chars: readonly string[],
+): [number, number] | undefined {
   const total = chars.length;
   const numStates = program.states.length;
 
@@ -1982,7 +2644,43 @@ function regexExtractNfaReference(program: NfaProgram, text: string): string {
     }
   }
 
+  return bestMatch;
+}
+
+function regexExtractNfaReference(program: NfaProgram, text: string): string {
+  const chars = Array.from(text);
+  const bestMatch = regexFindCharsReference(program, chars);
   return bestMatch !== undefined
     ? chars.slice(bestMatch[0], bestMatch[1]).join("")
     : "";
+}
+
+function regexExtractAllNfaReference(
+  program: NfaProgram,
+  text: string,
+): string {
+  const chars = Array.from(text);
+  const seenMatches = new Set<string>();
+  const results: string[] = [];
+  let offset = 0;
+  while (offset <= chars.length) {
+    const span = regexFindCharsReference(program, chars.slice(offset));
+    if (span === undefined) {
+      break;
+    }
+    const [s, e] = span;
+    if (e > s) {
+      const matched = chars.slice(offset + s, offset + e).join("");
+      if (!seenMatches.has(matched)) {
+        seenMatches.add(matched);
+        results.push(matched);
+      }
+      offset += e;
+    } else if (offset + s < chars.length) {
+      offset += s + 1;
+    } else {
+      break;
+    }
+  }
+  return results.join("\n");
 }

@@ -1,62 +1,33 @@
 /**
- * Faithful `Topics` board and `Topic` detail pattern sources plus a compiled
- * relational workspace with opaque `of:fid1:...` entity primary keys, userland
- * Collection Naming (`TOPIC_NAMES_REL_ID` + WASM-verified transactional counter
- * tuple), unnumbered legacy topic support, WASM `@top/N` mention extraction,
- * kernel `authored-by` integrity atoms, and CFC §8.17 `StatementUniverseManager`
- * stand-off `CapabilityRef` backlinks.
+ * Typed client workspace for the pure untrusted `Topics` (`patterns/topics.tsx`)
+ * and `Topic` (`patterns/topic-detail.tsx`) pattern modules, compiling both
+ * `.tsx` sources via `compilePatternSource()` and executing all mutations and
+ * views exclusively through `PlanBundleRuntime`.
  */
 
-import { cfcAtom } from "@commonfabric/api/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { blake3 } from "@noble/hashes/blake3.js";
 
-import {
-  type ActorContext,
-  type BoundaryProfile,
-  createRowLabelHeader,
-  EMPTY_INTEG_ID,
-  PUBLIC_CONF_ID,
-  SplitCfcEngine,
-} from "../cfc/mod.ts";
+import type { SplitCfcEngine } from "../cfc/mod.ts";
 import { compilePatternSource } from "../compiler/mod.ts";
-import {
-  DemandIvmEngine,
-  type SkipAuditRecord,
-  type StatementCommitInput,
-  StatementUniverseManager,
-} from "../ivm/mod.ts";
-import { SqliteTupleStore } from "../store/mod.ts";
+import type { SkipAuditRecord } from "../ivm/mod.ts";
+import { PlanBundleRuntime, type SeedTupleEntry } from "../runtime/mod.ts";
+import type { SqliteTupleStore } from "../store/mod.ts";
 import type {
   CapabilityRef,
-  CommitWaveInput,
   ConfClassId,
-  IntegRecordId,
   PlanBundle,
-  RelationId,
-  RelationSchema,
-  RowLabelHeader,
   RowMode,
   ScalarValue,
-  StoredTuple,
-  TypedSsaFunction,
+  TupleStore,
   WorkCounters,
-  ZSetDelta,
 } from "../types.ts";
 import { createWorkCounters } from "../types.ts";
 import {
-  encodeBinaryTuple,
-  isCapabilityRef,
-  WasmCoreEngine,
-} from "../vm/mod.ts";
-import {
-  authoredByAtom,
-  hydratePersistedIntegTable,
+  encodeBase64UrlNoPad,
   isOpaqueEntityId,
   makeEntityCapRef,
-  mintEntityId,
   normalizeEntityId,
-  readPrincipalClaimFromInteg,
-  recordTupleIntegPrincipal,
 } from "./entity-id.ts";
 import {
   ALICE_DID,
@@ -65,7 +36,7 @@ import {
   type CompiledProfileWorkspace,
 } from "./profile-home.ts";
 
-/** Editorial light theme copied from `patterns/apps/topics/topic.tsx`. */
+/** Editorial light theme matching `patterns/apps/topics/topic.tsx`. */
 export const TOPICS_THEME = {
   fontFamily: "'Iowan Old Style', 'Palatino', 'Georgia', serif",
   borderRadius: "0.5rem",
@@ -99,13 +70,38 @@ export const TOPIC_NAMES_REL_ID = 14;
 /** Relation ID for the transactional userland naming counter (`names_counter`). */
 export const TOPIC_COUNTER_REL_ID = 15;
 
+/** Pure untrusted `.tsx` pattern source for the `Topics` board. */
+export const TOPICS_PATTERN_SOURCE: string = Deno.readTextFileSync(
+  new URL("../../patterns/topics.tsx", import.meta.url),
+);
+
+/** Pure untrusted `.tsx` pattern source for a `Topic` detail document. */
+export const TOPIC_DETAIL_PATTERN_SOURCE: string = Deno.readTextFileSync(
+  new URL("../../patterns/topic-detail.tsx", import.meta.url),
+);
+
+const PUBLIC_CONF: ConfClassId = 0;
+const TEAM_ENG_CONF: ConfClassId = 1;
+const PRIVATE_NOTE_CONF: ConfClassId = 2;
+const TEAM_ENG_ATOM = "team-eng";
+const OWNER_PRIVATE_ATOM = "owner-private";
+
 const NAMES_COUNTER_KEY = "names_counter";
+const CROSSREF_FIELD_SEP = "||CF||";
+const UTF8_ENCODER = new TextEncoder();
 
 /** Author snapshot attached atomically to topic content. */
 export interface TopicAuthor {
+  /** Author category (`"person"`, `"agent"`, or `"legacy"`). */
   readonly kind: "person" | "agent" | "legacy";
+
+  /** Display name at the time of authoring (refreshed live for `"person"`). */
   readonly name: string;
+
+  /** Signing principal DID. */
   readonly principalDid: string;
+
+  /** Optional profile avatar glyph or URL. */
   readonly avatar?: string;
 }
 
@@ -114,36 +110,79 @@ export type TopicLinkKind = "web" | "pr" | "topic" | "session" | string;
 
 /** Hyperlink attached to a topic (`removedAt` marks retracted links). */
 export interface TopicLink {
+  /** Link record primary key. */
   readonly id: string;
+
+  /** Link rendering category (`"web"`, `"pr"`, etc.). */
   readonly kind: TopicLinkKind;
+
+  /** Validated `http(s)://` or snapshot URL. */
   readonly url: string;
+
+  /** Human-readable link label. */
   readonly label: string;
+
+  /** Author attribution snapshot. */
   readonly addedBy: TopicAuthor;
+
+  /** ISO-8601 attachment timestamp. */
   readonly addedAt: string;
+
+  /** Optional ISO-8601 soft-retraction timestamp. */
   readonly removedAt?: string;
 }
 
 /** Comment entry on a topic (`removedAt` marks retracted comments). */
 export interface TopicComment {
+  /** Comment record primary key. */
   readonly id: string;
+
+  /** Trimmed Markdown comment body. */
   readonly body: string;
+
+  /** Comment author attribution snapshot. */
   readonly author: TopicAuthor;
+
+  /** ISO-8601 creation timestamp. */
   readonly createdAt: string;
+
+  /** Optional ISO-8601 edit timestamp. */
   readonly editedAt?: string;
+
+  /** Optional ISO-8601 soft-retraction timestamp. */
   readonly removedAt?: string;
 }
 
 /** Backlink row displayed in a topic's `"Referenced by"` panel. */
 export interface TopicCrossrefRecord {
+  /** Stand-off statement identifier. */
   readonly statementId: string;
+
+  /** Source display topic ID (`"top/N"` or `of:fid1:...`). */
   readonly sourceTopicId: string;
+
+  /** Canonical source `of:fid1:...` entity ID. */
   readonly sourceEntityId: string;
+
+  /** Title of the referencing topic or private note. */
   readonly sourceTitle: string;
+
+  /** Target display topic ID (`"top/N"` or `of:fid1:...`). */
   readonly targetTopicId: string;
+
+  /** Canonical target `of:fid1:...` entity ID. */
   readonly targetEntityId: string;
+
+  /** Statement issuer principal DID. */
   readonly issuerDid: string;
+
+  /** Crossref origin (`"prose-mention"`, `"explicit-mention"`, `"private-note"`). */
   readonly kind: "prose-mention" | "explicit-mention" | "private-note";
+
+  /** Statement confidentiality tier. */
   readonly confidentiality: "public" | "team-eng" | "private";
+
+  /** Preview excerpt from the referencing body, comment, or note. */
   readonly excerpt: string;
 }
 
@@ -182,7 +221,7 @@ export interface TopicRecord {
   /** Display identifier (`"top/N"` when numbered, or `entityId` when unnumbered). */
   readonly id: string;
 
-  /** Canonical opaque `of:fid1:...` piece entity ID (`TOPIC_REL_ID` primaryKey). */
+  /** Canonical opaque `of:fid1:...` piece entity ID (`topics` primaryKey). */
   readonly entityId: string;
 
   /** Optional userland `NamesMap` decimal short name (`"42"`). */
@@ -351,10 +390,10 @@ export interface TopicsSnapshotImportStats {
   /** Explicit `mention` crossref statements indexed. */
   readonly explicitCrossrefs: number;
 
-  /** Distinct WASM-extracted prose `top/N` crossref statements indexed. */
+  /** Distinct prose `top/N` crossref statements indexed. */
   readonly proseCrossrefs: number;
 
-  /** Total stand-off crossref statements committed in `StatementUniverseManager`. */
+  /** Total stand-off crossref statements committed. */
   readonly totalCrossrefs: number;
 
   /** Total UTF-8 Markdown bytes across imported topic bodies and comments. */
@@ -363,678 +402,72 @@ export interface TopicsSnapshotImportStats {
   /** End-to-end wall-clock import duration in milliseconds. */
   readonly elapsedMs: number;
 
-  /** Average import time per topic in microseconds. */
+  /** Amortized import time per topic in microseconds. */
   readonly perTopicUs: number;
 
-  /** Work counters accumulated across the batched WAL commit. */
+  /** Deterministic work counters recorded during import. */
   readonly counters: WorkCounters;
 }
 
-/** Verbatim Common Fabric TSX source for `patterns/apps/topics/main.tsx`. */
-export const TOPICS_PATTERN_SOURCE = `
-import {
-  action,
-  computed,
-  Default,
-  equals,
-  handler,
-  lift,
-  NAME,
-  pattern,
-  PerSession,
-  SELF,
-  Stream,
-  UI,
-  wish,
-  Writable,
-} from "commonfabric";
-
-export const TOPICS_BOARD_SURFACE = "TopicsBoard";
-export const TOPICS_ADD_ACTION = "AddTopic";
-export const SEQUENCE_NAMING = "top/";
-
-export interface TopicCounter {
-  counterKey: string;
-  seqValue: bigint;
+interface IndexedTopicSummary {
+  readonly entityId: string;
+  readonly shortName?: string;
+  readonly numericId: number;
+  readonly title: string;
+  readonly body: string;
+  readonly authorKind: TopicAuthor["kind"];
+  readonly authorName: string;
+  readonly authorDid: string;
+  readonly createdAt: string;
+  readonly lastActivityAt: string;
+  readonly lastActivitySeq: bigint;
+  readonly commentCount: number;
+  readonly linkCount: number;
+  readonly confidentiality: "public" | "team-eng";
+  readonly archived: boolean;
+  readonly titleUpdatedBy?: TopicAuthor;
+  readonly titleUpdatedAt?: string;
+  readonly bodyUpdatedBy?: TopicAuthor;
+  readonly bodyUpdatedAt?: string;
 }
 
-export interface TopicNameEntry {
-  shortName: string;
-  entityId: string;
+interface TopicsWorkspaceInit {
+  readonly runtime: PlanBundleRuntime;
+  readonly detailBundle: PlanBundle;
+  readonly profiles: CompiledProfileWorkspace | undefined;
+  readonly seedDefault: boolean;
 }
 
-export interface TopicItem {
-  entityId: string;
-  shortName: string;
-  title: string;
-  body: string;
-  authorName: string;
-  lastActivityAt: number;
-  confidentiality: string;
+function isSqliteTupleStore(store: TupleStore): store is SqliteTupleStore {
+  return "dbPath" in store && "readSnapshotAtSeq" in store;
 }
 
-export interface TopicCrossrefItem {
-  id: string;
-  sourceId: string;
-  targetId: string;
-  issuerDid: string;
+function isCapValue(value: ScalarValue | undefined): value is CapabilityRef {
+  return typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "kind" in value &&
+    value.kind === "cap";
 }
 
-export interface TopicsInput {
-  counters: Writable<Record<string, TopicCounter> | Default<Record<string, TopicCounter>, {}>>;
-  names: Writable<Record<string, TopicNameEntry> | Default<Record<string, TopicNameEntry>, {}>>;
-  topics: Writable<TopicItem[] | Default<TopicItem[], []>>;
-  crossrefs: Statement<TopicCrossrefItem[] | Default<TopicCrossrefItem[], []>>;
-  draftTitle: PerSession<string | Default<string, "">>;
-  draftBody: PerSession<string | Default<string, "">>;
-}
-
-export interface TopicsOutput {
-  topics: TopicItem[];
-  index: { id: string; title: string }[];
-  crossrefTable: TopicCrossrefItem[];
-}
-
-const addTopic = action<
-  { entityId: string; title: string; body: string; agentName: string },
-  void
->((event) => {
-  const cleanTitle = event.title.trim();
-  const ts = Date.now();
-  if (cleanTitle.length > 0) {
-    const seq = nextSeq("names_counter");
-    topics.push({
-      id: event.entityId,
-      entityId: event.entityId,
-      shortName: seq,
-      title: cleanTitle,
-      body: event.body,
-      authorName: event.agentName,
-      lastActivityAt: ts,
-      confidentiality: "public",
-    });
-  }
-});
-
-const submitTopic = handler<
-  { entityId: string; title: string; body: string; authorName: string },
-  { topics: Writable<TopicItem[]> }
->((event, state) => {
-  const cleanTitle = event.title.trim();
-  const ts = Date.now();
-  if (cleanTitle.length > 0) {
-    const seq = nextSeq("names_counter");
-    state.topics.push({
-      id: event.entityId,
-      entityId: event.entityId,
-      shortName: seq,
-      title: cleanTitle,
-      body: event.body,
-      authorName: event.authorName,
-      lastActivityAt: ts,
-      confidentiality: "public",
-    });
-  }
-});
-
-export default pattern<TopicsInput, TopicsOutput>(({
-  counters,
-  names,
-  topics,
-  crossrefs,
-  draftTitle,
-  draftBody,
-}) => {
-  const profileWish = wish({ query: "#profile" });
-  const visibleRows = computed(() =>
-    topics
-      .get()
-      .filter((t) => t.title.length > 0)
-      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
-      .slice(0, 50)
-  );
-  const index = computed(() =>
-    topics.get().map((t) => ({ id: t.entityId, title: t.title })).slice(0, 217)
-  );
-  const crossrefView = computed(() =>
-    crossrefTable(topics, crossrefs, { rowMode: "cleared" })
-  );
-
-  return {
-    [NAME]: "Topics",
-    [UI]: (
-      <cf-theme>
-        <cf-screen
-          data-ui-pattern={TOPICS_BOARD_SURFACE}
-          data-ui-action={TOPICS_ADD_ACTION}
-        >
-          <span>Acting as</span>
-          <cf-profile-badge $profile={profileWish.result} />
-          <cf-input $value={draftTitle} />
-          <cf-textarea $value={draftBody} />
-          <cf-button onClick={submitTopic({ entityId: "of:fid1:draft", title: draftTitle, body: draftBody, authorName: "Viewer" })}>
-            New topic
-          </cf-button>
-          <div>
-            {visibleRows.map((row) => (
-              <cf-card>
-                <span>{row.shortName}</span>
-                <span>{row.title}</span>
-              </cf-card>
-            ))}
-          </div>
-        </cf-screen>
-      </cf-theme>
-    ),
-    topics,
-    index,
-    crossrefTable: crossrefView,
-  };
-});
-`;
-
-/** Verbatim Common Fabric TSX source for `patterns/apps/topics/topic.tsx`. */
-export const TOPIC_DETAIL_PATTERN_SOURCE = `
-import {
-  action,
-  computed,
-  Default,
-  handler,
-  NAME,
-  pattern,
-  PerSession,
-  UI,
-  wish,
-  Writable,
-} from "commonfabric";
-
-export const TOPIC_DETAIL_SURFACE = "TopicDetail";
-export const TOPIC_COMMENT_ACTION = "AddComment";
-
-export interface TopicCommentItem {
-  id: string;
-  topicId: string;
-  body: string;
-  authorName: string;
-  createdAt: number;
-  editedAt: number;
-  removedAt: number;
-}
-
-export interface TopicLinkItem {
-  id: string;
-  topicId: string;
-  kind: string;
-  url: string;
-  label: string;
-  removedAt: number;
-}
-
-export interface TopicDetailInput {
-  id: Writable<string>;
-  title: Writable<string>;
-  body: Writable<string>;
-  comments: Writable<TopicCommentItem[] | Default<TopicCommentItem[], []>>;
-  links: Writable<TopicLinkItem[] | Default<TopicLinkItem[], []>>;
-  crossrefs: Statement<
-    { id: string; sourceId: string; targetId: string; issuerDid: string }[]
-  >;
-  draftComment: PerSession<string | Default<string, "">>;
-}
-
-export interface TopicDetailOutput {
-  id: string;
-  title: string;
-  body: string;
-  comments: TopicCommentItem[];
-  links: TopicLinkItem[];
-}
-
-const setTitle = handler<{ title: string }, { title: Writable<string> }>(
-  (event, state) => {
-    const clean = event.title.trim();
-    if (clean.length > 0) {
-      state.title.set(clean);
-    }
-  },
-);
-
-const setBody = handler<{ body: string }, { body: Writable<string> }>(
-  (event, state) => {
-    state.body.set(event.body);
-  },
-);
-
-const addComment = handler<
-  { id: string; topicId: string; body: string; authorName: string },
-  { comments: Writable<TopicCommentItem[]> }
->((event, state) => {
-  const clean = event.body.trim();
-  const ts = Date.now();
-  if (clean.length > 0) {
-    state.comments.push({
-      id: event.id,
-      topicId: event.topicId,
-      body: clean,
-      authorName: event.authorName,
-      createdAt: ts,
-      editedAt: 0,
-      removedAt: 0,
-    });
-  }
-});
-
-export default pattern<TopicDetailInput, TopicDetailOutput>(({
-  id,
-  title,
-  body,
-  comments,
-  links,
-  crossrefs,
-  draftComment,
-}) => {
-  const profileWish = wish({ query: "#profile" });
-  const activeComments = computed(() =>
-    comments.get().filter((c) => c.removedAt === 0).slice(0, 100)
-  );
-  const referencedBy = computed(() =>
-    crossrefTable(id, crossrefs, { rowMode: "cleared" })
-  );
-
-  return {
-    [NAME]: computed(() => \`\${id.get()} · \${title.get()}\`),
-    [UI]: (
-      <cf-theme>
-        <cf-screen
-          data-ui-pattern={TOPIC_DETAIL_SURFACE}
-          data-ui-action={TOPIC_COMMENT_ACTION}
-        >
-          <cf-profile-badge $profile={profileWish.result} />
-          <cf-input $value={title} />
-          <cf-textarea $value={body} />
-          <cf-textarea $value={draftComment} />
-          <cf-button onClick={addComment({ id: "c1", topicId: id, body: draftComment, authorName: "Viewer" })}>
-            Comment
-          </cf-button>
-          <section aria-label="Referenced by">
-            {referencedBy.map((ref) => (
-              <cf-card>
-                <span>{ref.sourceId}</span>
-              </cf-card>
-            ))}
-          </section>
-          <section>
-            {activeComments.map((c) => (
-              <cf-card>
-                <span>{c.body}</span>
-              </cf-card>
-            ))}
-          </section>
-        </cf-screen>
-      </cf-theme>
-    ),
-    id,
-    title,
-    body,
-    comments,
-    links,
-  };
-});
-`;
-
-const TOPIC_REL_ID = 10;
-const LINK_REL_ID = 11;
-const COMMENT_REL_ID = 12;
-const CROSSREF_REL_ID = 13;
-const TOPICS_UNIVERSE_ID = "universe:topics";
-
-const TOPIC_SCHEMA: RelationSchema = {
-  relationId: TOPIC_REL_ID,
-  descriptorId: 1,
-  name: "topics",
-  tableKind: "relation",
-  primaryKeyFieldUids: [100],
-  columns: [
-    {
-      slotId: 0,
-      fieldUid: 100,
-      name: "entityId",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 1,
-      fieldUid: 101,
-      name: "numericId",
-      kind: "i64",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 102, name: "title", kind: "utf8", nullable: false },
-    { slotId: 3, fieldUid: 103, name: "body", kind: "utf8", nullable: false },
-    {
-      slotId: 4,
-      fieldUid: 104,
-      name: "authorKind",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 5,
-      fieldUid: 105,
-      name: "authorName",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 6,
-      fieldUid: 106,
-      name: "authorDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 7,
-      fieldUid: 107,
-      name: "createdAt",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 8,
-      fieldUid: 108,
-      name: "lastActivityAt",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 9,
-      fieldUid: 109,
-      name: "confidentiality",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 10,
-      fieldUid: 110,
-      name: "metaJson",
-      kind: "utf8",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const TOPIC_NAMES_SCHEMA: RelationSchema = {
-  relationId: TOPIC_NAMES_REL_ID,
-  descriptorId: 1,
-  name: "names",
-  tableKind: "relation",
-  primaryKeyFieldUids: [150],
-  columns: [
-    {
-      slotId: 0,
-      fieldUid: 150,
-      name: "shortName",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 1,
-      fieldUid: 151,
-      name: "memberCap",
-      kind: "cap",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const TOPIC_COUNTER_SCHEMA: RelationSchema = {
-  relationId: TOPIC_COUNTER_REL_ID,
-  descriptorId: 1,
-  name: "counters",
-  tableKind: "relation",
-  primaryKeyFieldUids: [160],
-  columns: [
-    {
-      slotId: 0,
-      fieldUid: 160,
-      name: "counterKey",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 1,
-      fieldUid: 161,
-      name: "seqValue",
-      kind: "i64",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const TOPIC_LINK_SCHEMA: RelationSchema = {
-  relationId: LINK_REL_ID,
-  descriptorId: 1,
-  name: "topicLinks",
-  tableKind: "relation",
-  primaryKeyFieldUids: [120],
-  columns: [
-    { slotId: 0, fieldUid: 120, name: "id", kind: "utf8", nullable: false },
-    {
-      slotId: 1,
-      fieldUid: 121,
-      name: "topicEntityId",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 122, name: "kind", kind: "utf8", nullable: false },
-    { slotId: 3, fieldUid: 123, name: "url", kind: "utf8", nullable: false },
-    { slotId: 4, fieldUid: 124, name: "label", kind: "utf8", nullable: false },
-    {
-      slotId: 5,
-      fieldUid: 125,
-      name: "authorJson",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 6,
-      fieldUid: 126,
-      name: "addedAt",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 7,
-      fieldUid: 127,
-      name: "removedAt",
-      kind: "utf8",
-      nullable: true,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const TOPIC_COMMENT_SCHEMA: RelationSchema = {
-  relationId: COMMENT_REL_ID,
-  descriptorId: 1,
-  name: "topicComments",
-  tableKind: "relation",
-  primaryKeyFieldUids: [130],
-  columns: [
-    { slotId: 0, fieldUid: 130, name: "id", kind: "utf8", nullable: false },
-    {
-      slotId: 1,
-      fieldUid: 131,
-      name: "topicEntityId",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 132, name: "body", kind: "utf8", nullable: false },
-    {
-      slotId: 3,
-      fieldUid: 133,
-      name: "authorJson",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 4,
-      fieldUid: 134,
-      name: "createdAt",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 5,
-      fieldUid: 135,
-      name: "editedAt",
-      kind: "utf8",
-      nullable: true,
-    },
-    {
-      slotId: 6,
-      fieldUid: 136,
-      name: "removedAt",
-      kind: "utf8",
-      nullable: true,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const TEAM_ENG_CONCEPT = "https://commonfabric.org/team/TeamEng";
-const UTF8_ENCODER = new TextEncoder();
-
-/**
- * Pure WASM NFA kernel extracting `@top/N` or `top/N` mentions without side
- * effects.
- */
-const MENTION_EXTRACT_FN: TypedSsaFunction = {
-  name: "topics_extract_mention",
-  role: "kernel",
-  paramTypes: ["utf8"],
-  returnType: "utf8",
-  registerCount: 2,
-  maxFuel: 10_000,
-  declaredReadRelations: [],
-  declaredWriteRelations: [],
-  instructions: [
-    { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
-    {
-      op: "regex_extract",
-      dst: 1,
-      src: 0,
-      pattern: "@?top/[0-9]+",
-    },
-    { op: "ret", src: 1 },
-  ],
-};
-
-/**
- * WASM-verified transactional counter SSA handler incrementing the userland
- * `names_counter` tuple (`read_tuple` -> `tuple_get` -> `add_i64(1)` ->
- * `write_tuple`) inside the topic creation commit wave.
- */
-const NEXT_TOPIC_SEQ_SSA: TypedSsaFunction = {
-  name: "topics_next_collection_name_seq",
-  role: "handler",
-  paramTypes: [],
-  returnType: "i64",
-  registerCount: 5,
-  maxFuel: 10_000,
-  declaredReadRelations: [TOPIC_COUNTER_REL_ID],
-  declaredWriteRelations: [TOPIC_COUNTER_REL_ID],
-  instructions: [
-    { op: "const_utf8", dst: 0, value: NAMES_COUNTER_KEY },
-    {
-      op: "read_tuple",
-      dst: 1,
-      relationId: TOPIC_COUNTER_REL_ID,
-      keyReg: 0,
-    },
-    {
-      op: "tuple_get",
-      dst: 2,
-      tupleReg: 1,
-      slotId: 1,
-      expectedType: "i64",
-    },
-    { op: "const_i64", dst: 3, value: 1n },
-    { op: "add_i64", dst: 4, lhs: 2, rhs: 3 },
-    {
-      op: "write_tuple",
-      relationId: TOPIC_COUNTER_REL_ID,
-      keyReg: 0,
-      slotValues: [
-        { slotId: 0, reg: 0 },
-        { slotId: 1, reg: 4 },
-      ],
-      targetMaxConfId: PUBLIC_CONF_ID,
-    },
-    { op: "ret", src: 4 },
-  ],
-};
-
-function topicCapRef(
+function deriveDeterministicEntityId(
   spaceDid: string,
-  entityId: string,
-  linkConfId: ConfClassId = PUBLIC_CONF_ID,
-  linkIntegId: IntegRecordId = EMPTY_INTEG_ID,
-): CapabilityRef {
-  return makeEntityCapRef({
-    spaceDid,
-    entityId,
-    right: "read",
-    linkConfId,
-    linkIntegId,
-  });
+  causeTag: string,
+  opIdx: number,
+): string {
+  const digest = blake3(
+    UTF8_ENCODER.encode(`${spaceDid}\0${causeTag}\0${opIdx}`),
+  );
+  return `of:fid1:${encodeBase64UrlNoPad(digest)}`;
 }
 
-function validateTopicUrl(rawUrl: string): string {
-  const clean = rawUrl.trim();
-  if (!clean.startsWith("https://") && !clean.startsWith("http://")) {
-    throw new Error(`TopicLink url must use http(s)://, got "${clean}"`);
-  }
-  return clean;
-}
-
-function slotStr(tuple: StoredTuple, idx: number): string {
-  const v = tuple.values[idx];
-  return typeof v === "string" ? v : "";
-}
-
-function slotOptStr(tuple: StoredTuple, idx: number): string | undefined {
-  const v = tuple.values[idx];
-  return typeof v === "string" && v.length > 0 ? v : undefined;
-}
-
-function slotNum(tuple: StoredTuple, idx: number): number {
-  const v = tuple.values[idx];
-  if (typeof v === "bigint") return Number(v);
-  return typeof v === "number" ? v : 0;
-}
-
-function slotCap(tuple: StoredTuple, idx: number): CapabilityRef | undefined {
-  const v = tuple.values[idx];
-  return isCapabilityRef(v) ? v : undefined;
+function computeActivitySeq(isoTimestamp: string, numericId: number): bigint {
+  const parsed = Date.parse(isoTimestamp);
+  const ms = Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+  const safeNum = Number.isFinite(numericId) && numericId > 0
+    ? Math.trunc(numericId) % 1_000_000
+    : 0;
+  return BigInt(ms) * 1_000_000n + BigInt(safeNum);
 }
 
 function toAuthorKind(val: string): TopicAuthor["kind"] {
@@ -1046,173 +479,125 @@ function toConfidentiality(val: string): "public" | "team-eng" {
   return val === "team-eng" ? "team-eng" : "public";
 }
 
-function parseTopicAuthor(raw: string): TopicAuthor {
-  const parsed: unknown = JSON.parse(raw);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return { kind: "legacy", name: "Unknown", principalDid: "" };
-  }
-  const fields = new Map<string, unknown>(Object.entries(parsed));
-  const kindVal = fields.get("kind");
-  const nameVal = fields.get("name");
-  const didVal = fields.get("principalDid");
-  const avatarVal = fields.get("avatar");
-  const kind = typeof kindVal === "string" ? toAuthorKind(kindVal) : "legacy";
-  const name = typeof nameVal === "string" ? nameVal : "Unknown";
-  const principalDid = typeof didVal === "string" ? didVal : "";
-  const avatar = typeof avatarVal === "string" ? avatarVal : undefined;
-  return {
-    kind,
-    name,
-    principalDid,
-    ...(avatar !== undefined ? { avatar } : {}),
-  };
-}
-
-function parseCrossrefRecord(raw: string): TopicCrossrefRecord | undefined {
-  const parsed: unknown = JSON.parse(raw);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return undefined;
-  }
-  const fields = new Map<string, unknown>(Object.entries(parsed));
-  const statementId = fields.get("statementId");
-  const sourceTopicId = fields.get("sourceTopicId");
-  const sourceEntityId = fields.get("sourceEntityId");
-  const sourceTitle = fields.get("sourceTitle");
-  const targetTopicId = fields.get("targetTopicId");
-  const targetEntityId = fields.get("targetEntityId");
-  const issuerDid = fields.get("issuerDid");
-  const excerpt = fields.get("excerpt");
-  const kindVal = fields.get("kind");
-  const confVal = fields.get("confidentiality");
-  if (
-    typeof statementId !== "string" ||
-    typeof sourceTopicId !== "string" ||
-    typeof sourceTitle !== "string" ||
-    typeof targetTopicId !== "string" ||
-    typeof issuerDid !== "string" ||
-    typeof excerpt !== "string"
-  ) {
-    return undefined;
-  }
-  const kind = kindVal === "explicit-mention" || kindVal === "private-note"
-    ? kindVal
-    : "prose-mention";
-  const confidentiality = confVal === "private" || confVal === "team-eng"
-    ? confVal
-    : "public";
-  return {
-    statementId,
-    sourceTopicId,
-    sourceEntityId: typeof sourceEntityId === "string"
-      ? sourceEntityId
-      : sourceTopicId,
-    sourceTitle,
-    targetTopicId,
-    targetEntityId: typeof targetEntityId === "string"
-      ? targetEntityId
-      : targetTopicId,
-    issuerDid,
-    kind,
-    confidentiality,
-    excerpt,
-  };
-}
-
-function makeTopicActorContext(
-  principal: string,
-  nowSec: number,
-): ActorContext {
-  return {
-    viewerPrincipal: principal,
-    trustsFlowPrecisionVerifier: true,
-    viewerEpoch: 1,
-    policyEpoch: 1,
-    grantEpoch: 1,
-    nowSec,
-  };
-}
-
-function buildTopicEncodedTuple(input: {
-  readonly relationId: RelationId;
-  readonly primaryKey: string;
-  readonly values: readonly ScalarValue[];
-  readonly seq: number;
-  readonly confId: ConfClassId;
-  readonly integId: IntegRecordId;
-  readonly header: RowLabelHeader;
-  readonly writerPlanHash: string;
-  readonly issuerDid?: string;
-}): StoredTuple {
-  const tuple: StoredTuple = {
-    relationId: input.relationId,
-    descriptorId: 1,
-    primaryKey: input.primaryKey,
-    createdSeq: input.seq,
-    opIdx: 0,
-    updatedSeq: input.seq,
-    header: input.header,
-    slots: input.values.map((_v, slotId) => ({
-      slotId,
-      confId: input.confId,
-      integId: input.integId,
-      lastSlotWriteSeq: input.seq,
-    })),
-    values: input.values,
-    encodedBytes: new Uint8Array(0),
-    writerPlanHash: input.writerPlanHash,
-    ...(input.issuerDid !== undefined ? { issuerDid: input.issuerDid } : {}),
-  };
-  return {
-    ...tuple,
-    encodedBytes: encodeBinaryTuple(tuple),
-  };
-}
-
-function extractAllTopMentionsWithWasm(
-  wasmEngine: WasmCoreEngine,
-  text: string,
-): string[] {
-  if (!text.includes("top/")) {
-    return [];
-  }
-  const found = new Set<string>();
-  let remaining = text;
-  while (remaining.length > 0) {
-    const topPos = remaining.indexOf("top/");
-    if (topPos < 0) break;
-    const prevChar = topPos > 0 ? remaining[topPos - 1] ?? "" : "";
-    const hasAtPrefix = prevChar === "@";
-    const beforeToken = hasAtPrefix
-      ? (topPos > 1 ? remaining[topPos - 2] ?? "" : "")
-      : prevChar;
-    if (/[A-Za-z0-9_]/.test(beforeToken)) {
-      remaining = remaining.slice(topPos + 4);
-      continue;
+function parseTopicAuthor(raw: string): TopicAuthor | undefined {
+  if (raw.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isObjectNotArray(parsed)) {
+      return undefined;
     }
-    const tokenStart = hasAtPrefix ? topPos - 1 : topPos;
-    const candidate = remaining.slice(tokenStart, topPos + 24);
-    const res = wasmEngine.executeFunction({
-      func: MENTION_EXTRACT_FN,
-      eventId: "ev-extract",
-      commitSeq: 1,
-      args: [{
-        confId: PUBLIC_CONF_ID,
-        integId: EMPTY_INTEG_ID,
-        value: candidate,
-      }],
-    });
-    const matchVal = res.ok ? res.returnValue?.value : "";
+    const kind = typeof parsed.kind === "string"
+      ? toAuthorKind(parsed.kind)
+      : "legacy";
+    const name = typeof parsed.name === "string" ? parsed.name : "Unknown";
+    const principalDid = typeof parsed.principalDid === "string"
+      ? parsed.principalDid
+      : "";
+    const avatar = typeof parsed.avatar === "string"
+      ? parsed.avatar
+      : undefined;
+    return {
+      kind,
+      name,
+      principalDid,
+      ...(avatar !== undefined ? { avatar } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function encodeCrossrefPayload(rec: TopicCrossrefRecord): string {
+  return [
+    rec.statementId,
+    rec.sourceTopicId,
+    rec.sourceEntityId,
+    rec.sourceTitle,
+    rec.targetTopicId,
+    rec.targetEntityId,
+    rec.issuerDid,
+    rec.kind,
+    rec.confidentiality,
+    rec.excerpt,
+  ].join(CROSSREF_FIELD_SEP);
+}
+
+function parseCrossrefPayload(raw: string): TopicCrossrefRecord | undefined {
+  if (raw.includes(CROSSREF_FIELD_SEP)) {
+    const parts = raw.split(CROSSREF_FIELD_SEP);
+    if (parts.length < 10) return undefined;
+    const kindRaw = parts[7];
+    const confRaw = parts[8];
+    const kind: TopicCrossrefRecord["kind"] =
+      kindRaw === "explicit-mention" || kindRaw === "private-note"
+        ? kindRaw
+        : "prose-mention";
+    const confidentiality: TopicCrossrefRecord["confidentiality"] =
+      confRaw === "private" || confRaw === "team-eng" ? confRaw : "public";
+    return {
+      statementId: parts[0],
+      sourceTopicId: parts[1],
+      sourceEntityId: parts[2],
+      sourceTitle: parts[3],
+      targetTopicId: parts[4],
+      targetEntityId: parts[5],
+      issuerDid: parts[6],
+      kind,
+      confidentiality,
+      excerpt: parts.slice(9).join(CROSSREF_FIELD_SEP),
+    };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isObjectNotArray(parsed)) return undefined;
     if (
-      typeof matchVal !== "string" ||
-      matchVal.length === 0 ||
-      !candidate.startsWith(matchVal)
+      typeof parsed.statementId !== "string" ||
+      typeof parsed.sourceTopicId !== "string" ||
+      typeof parsed.sourceTitle !== "string" ||
+      typeof parsed.targetTopicId !== "string" ||
+      typeof parsed.issuerDid !== "string" ||
+      typeof parsed.excerpt !== "string"
     ) {
-      remaining = remaining.slice(topPos + 4);
-      continue;
+      return undefined;
     }
-    const cleanId = matchVal.startsWith("@") ? matchVal.slice(1) : matchVal;
-    found.add(cleanId);
-    remaining = remaining.slice(tokenStart + matchVal.length);
+    const kind: TopicCrossrefRecord["kind"] =
+      parsed.kind === "explicit-mention" || parsed.kind === "private-note"
+        ? parsed.kind
+        : "prose-mention";
+    const confidentiality: TopicCrossrefRecord["confidentiality"] =
+      parsed.confidentiality === "private" ||
+        parsed.confidentiality === "team-eng"
+        ? parsed.confidentiality
+        : "public";
+    return {
+      statementId: parsed.statementId,
+      sourceTopicId: parsed.sourceTopicId,
+      sourceEntityId: typeof parsed.sourceEntityId === "string"
+        ? parsed.sourceEntityId
+        : parsed.sourceTopicId,
+      sourceTitle: parsed.sourceTitle,
+      targetTopicId: parsed.targetTopicId,
+      targetEntityId: typeof parsed.targetEntityId === "string"
+        ? parsed.targetEntityId
+        : parsed.targetTopicId,
+      issuerDid: parsed.issuerDid,
+      kind,
+      confidentiality,
+      excerpt: parsed.excerpt,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function extractTopMentions(text: string): readonly string[] {
+  if (!text.includes("top/")) return [];
+  const found = new Set<string>();
+  const re = /(?:^|[^A-Za-z0-9_/])@?(top\/[0-9]+)/g;
+  for (const match of text.matchAll(re)) {
+    if (match[1] !== undefined) {
+      found.add(match[1]);
+    }
   }
   return [...found];
 }
@@ -1530,297 +915,124 @@ export function parseTopicsBoardSnapshot(raw: unknown): TopicsBoardSnapshot {
   };
 }
 
-interface IndexedTopicSummary {
-  readonly entityId: string;
-  readonly shortName?: string;
-  readonly numericId: number;
-  readonly title: string;
-  readonly lastActivityAt: string;
-  readonly commentCount: number;
-  readonly linkCount: number;
-  readonly confidentiality: "public" | "team-eng";
-}
-
-interface TopicMetaJson {
-  readonly titleUpdatedBy?: TopicAuthor;
-  readonly titleUpdatedAt?: string;
-  readonly bodyUpdatedBy?: TopicAuthor;
-  readonly bodyUpdatedAt?: string;
-}
-
 /**
- * Live compiled runtime workspace for `Topics` + `Topic` backed by
- * `SqliteTupleStore`, `WasmCoreEngine`, `SplitCfcEngine`, `DemandIvmEngine`,
- * userland Collection Naming (`TOPIC_NAMES_REL_ID` + transactional counter),
- * and `StatementUniverseManager`.
+ * Typed client workspace wrapping `PlanBundleRuntime` over compiled
+ * `patterns/topics.tsx` and `patterns/topic-detail.tsx` `PlanBundle`s.
  */
 export class CompiledTopicsWorkspace {
-  readonly #store: SqliteTupleStore;
-  readonly #cfcEngine: SplitCfcEngine;
-  readonly #wasmEngine: WasmCoreEngine;
-  readonly #ivmEngine: DemandIvmEngine;
-  readonly #universe: StatementUniverseManager;
-  readonly #profiles: CompiledProfileWorkspace | undefined;
-  readonly #boardBundle: PlanBundle;
+  readonly #runtime: PlanBundleRuntime;
   readonly #detailBundle: PlanBundle;
-  readonly #teamEngConfId: ConfClassId;
-  readonly #alicePrivateConfId: ConfClassId;
-  readonly #crossrefSchema: RelationSchema;
+  readonly #profiles: CompiledProfileWorkspace | undefined;
   readonly #entityIdByShortName = new Map<string, string>();
   readonly #shortNameByEntityId = new Map<string, string>();
-  readonly #explicitMentions = new Map<string, Set<string>>();
-  readonly #topicMetaByEntityId = new Map<string, TopicMetaJson>();
   readonly #summariesByEntityId = new Map<string, IndexedTopicSummary>();
   readonly #linksByEntityId = new Map<string, Map<string, TopicLink>>();
   readonly #linksArrayCache = new Map<string, readonly TopicLink[]>();
   readonly #commentsByEntityId = new Map<string, Map<string, TopicComment>>();
   readonly #commentsArrayCache = new Map<string, readonly TopicComment[]>();
+  readonly #explicitMentions = new Map<string, Set<string>>();
   readonly #bodyMentionsByEntityId = new Map<string, readonly string[]>();
   readonly #commentMentionsById = new Map<string, readonly string[]>();
   readonly #activeMentionsCache = new Map<string, readonly string[]>();
-  #counterTuple: StoredTuple;
   #sortedSummariesCache: readonly IndexedTopicSummary[] | undefined;
-  #boardLeaseAcquired = false;
-  #eventSeq = 1;
+  #boardLeasesAcquired = false;
+  #counterValue = 0;
   #topicMintSeq = 1;
   #linkSeq = 1;
   #commentSeq = 1;
-  #stmtSeq = 1;
   #clockMs = 1_765_100_000_000;
 
-  private constructor(
-    store: SqliteTupleStore,
-    cfcEngine: SplitCfcEngine,
-    wasmEngine: WasmCoreEngine,
-    profiles: CompiledProfileWorkspace | undefined,
-    boardBundle: PlanBundle,
-    detailBundle: PlanBundle,
-    seedDefault: boolean,
-  ) {
-    this.#store = store;
-    this.#cfcEngine = cfcEngine;
-    this.#wasmEngine = wasmEngine;
-    this.#profiles = profiles;
-    this.#boardBundle = boardBundle;
-    this.#detailBundle = detailBundle;
+  /** Constructs a workspace around a pre-verified `PlanBundleRuntime`. */
+  constructor(init: TopicsWorkspaceInit) {
+    this.#runtime = init.runtime;
+    this.#detailBundle = init.detailBundle;
+    this.#profiles = init.profiles;
 
-    this.#teamEngConfId = this.#cfcEngine.confInterner.intern([
-      cfcAtom.concept(TEAM_ENG_CONCEPT),
-    ]);
-    this.#alicePrivateConfId = this.#cfcEngine.confInterner.intern([
-      cfcAtom.user(ALICE_DID),
-    ]);
-
-    this.#crossrefSchema = {
-      relationId: CROSSREF_REL_ID,
-      descriptorId: 1,
-      name: "crossrefs",
-      tableKind: "statement",
-      primaryKeyFieldUids: [140],
-      columns: [
-        {
-          slotId: 0,
-          fieldUid: 140,
-          name: "statementId",
-          kind: "utf8",
-          nullable: false,
-        },
-        {
-          slotId: 1,
-          fieldUid: 141,
-          name: "subject",
-          kind: "cap",
-          nullable: false,
-        },
-        {
-          slotId: 2,
-          fieldUid: 142,
-          name: "target",
-          kind: "cap",
-          nullable: false,
-        },
-        {
-          slotId: 3,
-          fieldUid: 143,
-          name: "payload",
-          kind: "utf8",
-          nullable: false,
-        },
-        {
-          slotId: 4,
-          fieldUid: 144,
-          name: "issuerDid",
-          kind: "utf8",
-          nullable: false,
-        },
-      ],
-      skipPolicy: "audited",
-      sharedPartitionMaxExistenceConfId: this.#teamEngConfId,
-      announcedAcrossSpaces: true,
-      writeAuthorizedPrincipals: ["*"],
-    };
-
-    this.#ivmEngine = new DemandIvmEngine(this.#store, this.#cfcEngine);
-    this.#universe = new StatementUniverseManager(this.#store, this.#cfcEngine);
-
-    this.#store.registerSchema(TOPIC_SCHEMA);
-    this.#store.registerSchema(TOPIC_NAMES_SCHEMA);
-    this.#store.registerSchema(TOPIC_COUNTER_SCHEMA);
-    this.#store.registerSchema(TOPIC_LINK_SCHEMA);
-    this.#store.registerSchema(TOPIC_COMMENT_SCHEMA);
-
-    this.#universe.registerUniverse({
-      universeId: TOPICS_UNIVERSE_ID,
-      spaceDid: this.#store.spaceDid,
-      relationIds: [
-        TOPIC_REL_ID,
-        TOPIC_NAMES_REL_ID,
-        TOPIC_COUNTER_REL_ID,
-        LINK_REL_ID,
-        COMMENT_REL_ID,
-        CROSSREF_REL_ID,
-      ],
-    });
-    this.#universe.registerAspect({
-      relationId: CROSSREF_REL_ID,
-      aspectName: "crossrefs",
-      universeId: TOPICS_UNIVERSE_ID,
-      schema: this.#crossrefSchema,
-    });
-
-    this.#ivmEngine.registerView({
-      viewId: "topics:board",
-      planHash: this.#boardBundle.planHash,
-      rootOperatorId: "topics_top50",
-      operators: [
-        { kind: "scan", operatorId: "topics_scan", relationId: TOPIC_REL_ID },
-        {
-          kind: "top_k",
-          operatorId: "topics_top50",
-          inputId: "topics_scan",
-          orderBySlot: 8,
-          direction: "desc",
-          limit: 50,
-        },
-      ],
-    });
-
-    this.#counterTuple = this.#buildCounterTuple(0n, 1, ALICE_DID);
-
-    if (this.#store.headSeq() > 0) {
-      this.#hydrateIndexesFromStore();
+    if (this.#runtime.tupleStore.headSeq() > 0) {
+      this.#hydrateFromRuntime();
     } else {
-      this.#store.commitWave({
-        eventId: `ev-topic-counter-init-${this.#eventSeq++}`,
-        actorDid: ALICE_DID,
-        timeSec: Math.floor(this.#clockMs / 1000),
-        partition: { kind: "space" },
-        deltas: [{
-          relationId: TOPIC_COUNTER_REL_ID,
-          tuple: this.#counterTuple,
-          weight: 1,
-        }],
-        stagedOutboxIntents: [],
-      });
-      if (seedDefault) {
+      this.#runtime.seedTuples([
+        {
+          relation: "counters",
+          primaryKey: NAMES_COUNTER_KEY,
+          values: {
+            counterKey: NAMES_COUNTER_KEY,
+            seqValue: 0n,
+          },
+          actorDid: ALICE_DID,
+          nowMs: this.#clockMs,
+        },
+      ]);
+      if (init.seedDefault) {
         this.#seedInitialTopics();
       }
     }
-  }
-
-  /** Creates a `CompiledTopicsWorkspace`, optionally wired to `profiles`. */
-  static async create(options?: {
-    readonly profiles?: CompiledProfileWorkspace;
-    readonly spaceDid?: string;
-    readonly dbPath?: string;
-    readonly seedDefault?: boolean;
-  }): Promise<CompiledTopicsWorkspace> {
-    const wasmEngine = await WasmCoreEngine.create();
-    const cfcEngine = new SplitCfcEngine();
-    const store = new SqliteTupleStore({
-      spaceDid: options?.spaceDid ?? "did:key:space:topics",
-      dbPath: options?.dbPath ?? ":memory:",
-    });
-    const boardBundle = compilePatternSource({
-      file: "patterns/apps/topics/main.tsx",
-      sourceText: TOPICS_PATTERN_SOURCE,
-      patternName: "Topics",
-    });
-    const detailBundle = compilePatternSource({
-      file: "patterns/apps/topics/topic.tsx",
-      sourceText: TOPIC_DETAIL_PATTERN_SOURCE,
-      patternName: "Topic",
-    });
-    return new CompiledTopicsWorkspace(
-      store,
-      cfcEngine,
-      wasmEngine,
-      options?.profiles,
-      boardBundle,
-      detailBundle,
-      options?.seedDefault ?? true,
-    );
+    this.#ensureBoardLeases();
   }
 
   //
   // Instance members
   //
 
-  /** Compiled `PlanBundle` for `TOPICS_PATTERN_SOURCE`. */
-  get boardPlanBundle(): PlanBundle {
-    return this.#boardBundle;
+  /** Underlying `PlanBundleRuntime` executing compiled `.wasm` handlers/views. */
+  get runtime(): PlanBundleRuntime {
+    return this.#runtime;
   }
 
-  /** Compiled `PlanBundle` for `TOPIC_DETAIL_PATTERN_SOURCE`. */
+  /** Compiled `PlanBundle` for `patterns/topics.tsx`. */
+  get planBundle(): PlanBundle {
+    return this.#runtime.bundle;
+  }
+
+  /** Compiled `PlanBundle` for `patterns/topics.tsx`. */
+  get boardPlanBundle(): PlanBundle {
+    return this.#runtime.bundle;
+  }
+
+  /** Compiled `PlanBundle` for `patterns/topic-detail.tsx`. */
   get detailPlanBundle(): PlanBundle {
     return this.#detailBundle;
   }
 
-  /** Backing `SqliteTupleStore`. */
+  /** Backing `SqliteTupleStore` managed by `PlanBundleRuntime`. */
   get tupleStore(): SqliteTupleStore {
-    return this.#store;
-  }
-
-  /** Backing `SplitCfcEngine` storing `authored-by` and `TeamEng` labels. */
-  get cfcEngine(): SplitCfcEngine {
-    return this.#cfcEngine;
-  }
-
-  /** Releases SQLite resources cleanly. */
-  close(): void {
-    this.#store.close();
-  }
-
-  /**
-   * Verifies all emitted SSA kernels plus `MENTION_EXTRACT_FN` and
-   * `NEXT_TOPIC_SEQ_SSA` via `.wasm`.
-   */
-  verifyCompiledFunctions(): boolean {
-    const allFns = [
-      MENTION_EXTRACT_FN,
-      NEXT_TOPIC_SEQ_SSA,
-      ...this.#boardBundle.functions,
-      ...this.#detailBundle.functions,
-    ];
-    for (const fn of allFns) {
-      if (!this.#wasmEngine.verifyFunction(fn).ok) return false;
+    const store = this.#runtime.tupleStore;
+    if (!isSqliteTupleStore(store)) {
+      throw new Error("Expected SqliteTupleStore backing PlanBundleRuntime");
     }
-    return true;
+    return store;
   }
 
-  /** Returns the total number of topics stored in the workspace. */
+  /** Backing `SplitCfcEngine` managed by `PlanBundleRuntime`. */
+  get cfcEngine(): SplitCfcEngine {
+    return this.#runtime.cfcEngine;
+  }
+
+  /** Total number of topics stored in the workspace. */
   get totalTopicCount(): number {
     return this.#summariesByEntityId.size;
   }
 
-  /** Returns the next decimal name that userland `NamesMap` will allocate. */
+  /** Next decimal `shortName` allocated by the transactional `Counters` row. */
   get nextSeqNumber(): number {
-    return slotNum(this.#counterTuple, 1) + 1;
+    return this.#counterValue + 1;
+  }
+
+  /** Releases active view leases and closes the underlying SQLite store. */
+  close(): void {
+    this.#releaseBoardLeases();
+    this.#runtime.close();
+  }
+
+  /** Verifies all compiled SSA functions in both `PlanBundle`s. */
+  verifyCompiledFunctions(): boolean {
+    return this.#runtime.verifyBundleFunctions() &&
+      this.#runtime.verifyBundleFunctions(this.#detailBundle);
   }
 
   /**
    * Resolves `"of:fid1:..."`, `"/of:fid1:..."`, `"top/42"`, `"@top/42"`,
-   * `"42"`, or `"#42"` to the canonical `of:fid1:...` piece `entityId` in `O(1)`.
+   * `"42"`, or `"#42"` to the canonical `of:fid1:...` piece `entityId`.
    */
   resolveTopicEntityId(ref: string): string | undefined {
     let clean = ref.trim();
@@ -1833,51 +1045,59 @@ export class CompiledTopicsWorkspace {
       return clean;
     }
     if (clean.startsWith("top/")) {
-      const shortName = clean.slice(4);
-      return this.#entityIdByShortName.get(shortName);
+      return this.#entityIdByShortName.get(clean.slice(4));
     }
     if (clean.startsWith("#")) {
-      const shortName = clean.slice(1);
-      return this.#entityIdByShortName.get(shortName);
+      return this.#entityIdByShortName.get(clean.slice(1));
     }
     if (/^[0-9]+$/.test(clean)) {
       return this.#entityIdByShortName.get(clean);
     }
-    const existingTuple = this.#store.getTuple(TOPIC_REL_ID, clean);
-    return existingTuple ? clean : undefined;
+    const projected = this.#runtime.getProjectedTuple("topics", clean, {
+      viewerDid: ALICE_DID,
+      viewerClearanceAtoms: [TEAM_ENG_ATOM],
+    });
+    return projected !== undefined ? clean : undefined;
   }
 
-  /**
-   * Reads the kernel `authored-by` integrity claim directly from a stored topic
-   * tuple in `SplitCfcEngine.integTable`.
-   */
+  /** Resolves any topic reference to its unforgeable `CapabilityRef`. */
+  resolveTopicCap(ref: string): CapabilityRef | undefined {
+    const entityId = this.resolveTopicEntityId(ref);
+    if (entityId === undefined) return undefined;
+    const summary = this.#summariesByEntityId.get(entityId);
+    const confId = summary?.confidentiality === "team-eng"
+      ? TEAM_ENG_CONF
+      : PUBLIC_CONF;
+    return makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId,
+      right: "read",
+      linkConfId: confId,
+    });
+  }
+
+  /** Reads the kernel-attested `authored-by` principal DID of `topicRef`. */
   authoredPrincipalOfTopic(topicRef: string): string | undefined {
     const entityId = this.resolveTopicEntityId(topicRef);
-    if (!entityId) return undefined;
-    const tuple = this.#store.getTuple(TOPIC_REL_ID, entityId);
-    if (!tuple) return undefined;
-    return readPrincipalClaimFromInteg(
-      this.#cfcEngine.integTable,
-      tuple.header.derivedIntegId,
-      "authored-by",
-    );
+    if (entityId === undefined) return undefined;
+    return this.#runtime.authoredPrincipalOf("topics", entityId, 0);
   }
 
-  /**
-   * Reads the userland `NamesMap` `CapabilityRef` bound to `shortName` (e.g.
-   * `"42"`).
-   */
+  /** Reads the userland `NamesMap` `CapabilityRef` bound to `shortName`. */
   getNamedTopicCapability(shortName: string): CapabilityRef | undefined {
     const clean = shortName.startsWith("top/")
       ? shortName.slice(4)
       : shortName.startsWith("#")
       ? shortName.slice(1)
       : shortName.trim();
-    const tuple = this.#store.getTuple(TOPIC_NAMES_REL_ID, clean);
-    return tuple ? slotCap(tuple, 1) : undefined;
+    const projected = this.#runtime.getProjectedTuple("names", clean, {
+      viewerDid: ALICE_DID,
+    });
+    const cap = projected?.record.memberCap;
+    return isCapValue(cap) ? cap : undefined;
   }
 
-  /** Agent/CLI topic creation verb (`addTopic`). */
+  /** Dispatches the compiled `.wasm` `cliAddTopic` handler. */
   addTopic(
     input: {
       readonly actorDid: string;
@@ -1888,32 +1108,75 @@ export class CompiledTopicsWorkspace {
     },
     counters?: WorkCounters,
   ): TopicRecord {
-    const cleanTitle = input.title.trim();
-    if (cleanTitle.length === 0) {
-      throw new Error("Topic title cannot be empty");
-    }
     const cleanAgent = input.agentName.trim();
-    if (cleanAgent.length === 0) {
-      throw new Error("addTopic requires explicit non-empty agentName");
-    }
     const face = this.#profiles?.profileFace(input.actorDid);
-    const author: TopicAuthor = {
-      kind: "agent",
-      name: `${cleanAgent} (${face?.name ?? input.actorDid})`,
-      principalDid: input.actorDid,
-      ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
-    };
-    return this.#createTopicInternal({
-      title: cleanTitle,
-      body: input.body,
-      author,
-      confidentiality: input.confidentiality ?? "public",
-      numbered: true,
+    const authorName = `${cleanAgent} (${face?.name ?? input.actorDid})`;
+    const confidentiality = input.confidentiality ?? "public";
+    const entityId = deriveDeterministicEntityId(
+      this.#runtime.spaceDid,
+      "topic",
+      this.#topicMintSeq++,
+    );
+    const confId = confidentiality === "team-eng" ? TEAM_ENG_CONF : PUBLIC_CONF;
+    const seedCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId,
+      right: "read",
+      linkConfId: confId,
+    });
+    const publicSeedCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
+    });
+    const nowIso = this.#tickIso();
+    const expectedNum = this.#counterValue + 1;
+    const lastActivitySeq = computeActivitySeq(nowIso, expectedNum);
+
+    const out = this.#runtime.dispatchHandler("cliAddTopic", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        confidentiality === "team-eng",
+      ),
+      args: {
+        title: input.title,
+        body: input.body,
+        agentName: input.agentName,
+        authorName,
+        confidentiality,
+        nowIso,
+        lastActivitySeq,
+        seedCap,
+        publicSeedCap,
+      },
+      nowMs: this.#clockMs,
       counters,
     });
+
+    const shortName = typeof out.returnValue === "string"
+      ? out.returnValue
+      : String(expectedNum);
+    const numericId = Number(shortName);
+    this.#counterValue = numericId;
+    this.#indexCreatedTopic({
+      entityId,
+      shortName,
+      numericId,
+      title: input.title.trim(),
+      body: input.body,
+      authorKind: "agent",
+      authorName,
+      authorDid: input.actorDid,
+      nowIso,
+      lastActivitySeq,
+      confidentiality,
+    });
+    return this.getTopic(entityId, input.actorDid)!;
   }
 
-  /** Browser profile-authored topic creation verb (`submitTopic`). */
+  /** Dispatches the compiled `.wasm` `submitTopic` handler (`TopicsBoard`). */
   submitTopic(
     input: {
       readonly actorDid: string;
@@ -1923,37 +1186,78 @@ export class CompiledTopicsWorkspace {
     },
     counters?: WorkCounters,
   ): TopicRecord {
-    const cleanTitle = input.title.trim();
-    if (cleanTitle.length === 0) {
-      throw new Error("Topic title cannot be empty");
-    }
     const face = this.#profiles?.profileFace(input.actorDid);
-    if (!face) {
+    if (this.#profiles !== undefined && face === undefined) {
       throw new Error(
         `submitTopic requires a resolved ProfileHome for ${input.actorDid}`,
       );
     }
-    const author: TopicAuthor = {
-      kind: "person",
-      name: face.name,
-      principalDid: input.actorDid,
-      ...(face.avatar !== undefined ? { avatar: face.avatar } : {}),
-    };
-    return this.#createTopicInternal({
-      title: cleanTitle,
-      body: input.body,
-      author,
-      confidentiality: input.confidentiality ?? "public",
-      numbered: true,
+    const authorName = face?.name ?? input.actorDid;
+    const confidentiality = input.confidentiality ?? "public";
+    const entityId = deriveDeterministicEntityId(
+      this.#runtime.spaceDid,
+      "topic",
+      this.#topicMintSeq++,
+    );
+    const confId = confidentiality === "team-eng" ? TEAM_ENG_CONF : PUBLIC_CONF;
+    const seedCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId,
+      right: "read",
+      linkConfId: confId,
+    });
+    const publicSeedCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
+    });
+    const nowIso = this.#tickIso();
+    const expectedNum = this.#counterValue + 1;
+    const lastActivitySeq = computeActivitySeq(nowIso, expectedNum);
+
+    const out = this.#runtime.dispatchHandler("submitTopic", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        confidentiality === "team-eng",
+      ),
+      args: {
+        title: input.title,
+        body: input.body,
+        authorName,
+        confidentiality,
+        nowIso,
+        lastActivitySeq,
+        seedCap,
+        publicSeedCap,
+      },
+      nowMs: this.#clockMs,
       counters,
     });
+
+    const shortName = typeof out.returnValue === "string"
+      ? out.returnValue
+      : String(expectedNum);
+    const numericId = Number(shortName);
+    this.#counterValue = numericId;
+    this.#indexCreatedTopic({
+      entityId,
+      shortName,
+      numericId,
+      title: input.title.trim(),
+      body: input.body,
+      authorKind: "person",
+      authorName,
+      authorDid: input.actorDid,
+      nowIso,
+      lastActivitySeq,
+      confidentiality,
+    });
+    return this.getTopic(entityId, input.actorDid)!;
   }
 
-  /**
-   * Creates an unnumbered legacy topic identified solely by its opaque
-   * `of:fid1:...` piece `entityId` and `CapabilityRef`, with no `top/N` entry
-   * in `TOPIC_NAMES_REL_ID`.
-   */
+  /** Dispatches the compiled `.wasm` `createUnnumberedTopic` handler. */
   createUnnumberedTopic(
     input: {
       readonly actorDid: string;
@@ -1965,61 +1269,116 @@ export class CompiledTopicsWorkspace {
     },
     counters?: WorkCounters,
   ): TopicRecord {
-    const cleanTitle = input.title.trim();
-    if (cleanTitle.length === 0) {
-      throw new Error("Topic title cannot be empty");
-    }
     const author = this.#resolveAuthor(input.actorDid, input.agentName);
-    return this.#createTopicInternal({
-      title: cleanTitle,
-      body: input.body,
-      author,
-      confidentiality: input.confidentiality ?? "public",
-      numbered: false,
-      explicitEntityId: input.entityId,
+    const confidentiality = input.confidentiality ?? "public";
+    const entityId = input.entityId !== undefined
+      ? normalizeEntityId(input.entityId)
+      : deriveDeterministicEntityId(
+        this.#runtime.spaceDid,
+        "topic",
+        this.#topicMintSeq++,
+      );
+    const confId = confidentiality === "team-eng" ? TEAM_ENG_CONF : PUBLIC_CONF;
+    const seedCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId,
+      right: "read",
+      linkConfId: confId,
+    });
+    const nowIso = this.#tickIso();
+    const lastActivitySeq = computeActivitySeq(nowIso, 0);
+
+    this.#runtime.dispatchHandler("createUnnumberedTopic", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        confidentiality === "team-eng",
+      ),
+      args: {
+        title: input.title,
+        body: input.body,
+        authorKind: author.kind,
+        authorName: author.name,
+        confidentiality,
+        nowIso,
+        lastActivitySeq,
+        seedCap,
+      },
+      nowMs: this.#clockMs,
       counters,
     });
+
+    this.#indexCreatedTopic({
+      entityId,
+      numericId: 0,
+      title: input.title.trim(),
+      body: input.body,
+      authorKind: author.kind,
+      authorName: author.name,
+      authorDid: author.principalDid,
+      nowIso,
+      lastActivitySeq,
+      confidentiality,
+    });
+    return this.getTopic(entityId, input.actorDid)!;
   }
 
-  /** Updates a topic's title (`setTitle`). */
+  /** Alias for {@link createUnnumberedTopic} used by legacy piece fixtures. */
+  createUnnumberedTopicForTesting(
+    input: {
+      readonly actorDid: string;
+      readonly title: string;
+      readonly body: string;
+      readonly agentName?: string;
+      readonly confidentiality?: "public" | "team-eng";
+      readonly entityId?: string;
+    },
+    counters?: WorkCounters,
+  ): TopicRecord {
+    return this.createUnnumberedTopic(input, counters);
+  }
+
+  /** Dispatches the compiled `.wasm` `setTitle` handler. */
   setTitle(input: {
     readonly actorDid: string;
     readonly topicId: string;
     readonly title: string;
     readonly agentName?: string;
   }): TopicRecord {
-    const clean = input.title.trim();
-    if (clean.length === 0) {
-      throw new Error("Topic title cannot be empty");
-    }
-    const existing = this.#requireTopicTuple(input.topicId);
-    const entityId = existing.primaryKey;
-    const nowIso = this.#tickIso();
+    const summary = this.#requireSummary(input.topicId);
     const author = this.#resolveAuthor(input.actorDid, input.agentName);
-    const meta = this.#topicMetaByEntityId.get(entityId) ?? {};
-    this.#topicMetaByEntityId.set(entityId, {
-      ...meta,
+    const nowIso = this.#tickIso();
+    const lastActivitySeq = computeActivitySeq(nowIso, summary.numericId);
+
+    this.#runtime.dispatchHandler("setTitle", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        summary.confidentiality === "team-eng",
+      ),
+      args: {
+        topicEntityId: summary.entityId,
+        title: input.title,
+        authorJson: JSON.stringify(author),
+        nowIso,
+        lastActivitySeq,
+      },
+      nowMs: this.#clockMs,
+    });
+
+    this.#summariesByEntityId.set(summary.entityId, {
+      ...summary,
+      title: input.title.trim(),
+      lastActivityAt: nowIso,
+      lastActivitySeq,
       titleUpdatedBy: author,
       titleUpdatedAt: nowIso,
     });
-    this.#writeTopicTuple({
-      entityId,
-      shortName: this.#shortNameByEntityId.get(entityId),
-      numericId: slotNum(existing, 1),
-      title: clean,
-      body: slotStr(existing, 3),
-      authorKind: toAuthorKind(slotStr(existing, 4)),
-      authorName: slotStr(existing, 5),
-      authorDid: slotStr(existing, 6),
-      createdAt: slotStr(existing, 7),
-      lastActivityAt: nowIso,
-      confidentiality: toConfidentiality(slotStr(existing, 9)),
-      actorDid: input.actorDid,
-    });
-    return this.getTopic(entityId, input.actorDid)!;
+    this.#sortedSummariesCache = undefined;
+    return this.getTopic(summary.entityId, input.actorDid)!;
   }
 
-  /** Updates a topic's Markdown body verbatim and updates `@top/N` backlinks. */
+  /** Dispatches the compiled `.wasm` `setBody` handler and updates mentions. */
   setBody(
     input: {
       readonly actorDid: string;
@@ -2029,52 +1388,46 @@ export class CompiledTopicsWorkspace {
     },
     counters?: WorkCounters,
   ): TopicRecord {
-    const existing = this.#requireTopicTuple(input.topicId);
-    const entityId = existing.primaryKey;
-    const nowIso = this.#tickIso();
+    const summary = this.#requireSummary(input.topicId);
     const author = this.#resolveAuthor(input.actorDid, input.agentName);
-    const meta = this.#topicMetaByEntityId.get(entityId) ?? {};
-    this.#topicMetaByEntityId.set(entityId, {
-      ...meta,
+    const nowIso = this.#tickIso();
+    const lastActivitySeq = computeActivitySeq(nowIso, summary.numericId);
+
+    this.#runtime.dispatchHandler("setBody", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        summary.confidentiality === "team-eng",
+      ),
+      args: {
+        topicEntityId: summary.entityId,
+        body: input.body,
+        authorJson: JSON.stringify(author),
+        nowIso,
+        lastActivitySeq,
+      },
+      nowMs: this.#clockMs,
+      counters,
+    });
+
+    this.#bodyMentionsByEntityId.set(
+      summary.entityId,
+      extractTopMentions(input.body),
+    );
+    this.#activeMentionsCache.delete(summary.entityId);
+    this.#summariesByEntityId.set(summary.entityId, {
+      ...summary,
+      body: input.body,
+      lastActivityAt: nowIso,
+      lastActivitySeq,
       bodyUpdatedBy: author,
       bodyUpdatedAt: nowIso,
     });
-    const conf = toConfidentiality(slotStr(existing, 9));
-    const title = slotStr(existing, 2);
-    this.#writeTopicTuple({
-      entityId,
-      shortName: this.#shortNameByEntityId.get(entityId),
-      numericId: slotNum(existing, 1),
-      title,
-      body: input.body,
-      authorKind: toAuthorKind(slotStr(existing, 4)),
-      authorName: slotStr(existing, 5),
-      authorDid: slotStr(existing, 6),
-      createdAt: slotStr(existing, 7),
-      lastActivityAt: nowIso,
-      confidentiality: conf,
-      actorDid: input.actorDid,
-      counters,
-    });
-    const bodyMentions = extractAllTopMentionsWithWasm(
-      this.#wasmEngine,
-      input.body,
-    );
-    this.#bodyMentionsByEntityId.set(entityId, bodyMentions);
-    this.#activeMentionsCache.delete(entityId);
-    this.#commitProseMentions({
-      sourceEntityId: entityId,
-      sourceTitle: title,
-      issuerDid: input.actorDid,
-      targets: bodyMentions,
-      excerptText: input.body,
-      confidentiality: conf,
-      counters,
-    });
-    return this.getTopic(entityId, input.actorDid)!;
+    this.#sortedSummariesCache = undefined;
+    return this.getTopic(summary.entityId, input.actorDid)!;
   }
 
-  /** Adds a validated `http(s)://` link to a topic (`addLink`). */
+  /** Dispatches the compiled `.wasm` `addLink` handler. */
   addLink(input: {
     readonly actorDid: string;
     readonly topicId: string;
@@ -2083,45 +1436,102 @@ export class CompiledTopicsWorkspace {
     readonly label?: string;
     readonly agentName?: string;
   }): TopicLink {
-    const existing = this.#requireTopicTuple(input.topicId);
-    const entityId = existing.primaryKey;
-    const cleanUrl = validateTopicUrl(input.url);
-    const cleanLabel = (input.label ?? "").trim() || cleanUrl;
+    const summary = this.#requireSummary(input.topicId);
     const author = this.#resolveAuthor(input.actorDid, input.agentName);
     const nowIso = this.#tickIso();
+    const lastActivitySeq = computeActivitySeq(nowIso, summary.numericId);
+    const linkId = `link-${this.#linkSeq++}`;
+    const cleanUrl = input.url.trim();
+    const cleanKind = (input.kind ?? "web").trim() || "web";
+    const cleanLabel = (input.label ?? "").trim() || cleanUrl;
+
+    this.#runtime.dispatchHandler("addLink", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        summary.confidentiality === "team-eng",
+      ),
+      args: {
+        topicEntityId: summary.entityId,
+        linkId,
+        kind: cleanKind,
+        url: input.url,
+        label: cleanLabel,
+        authorJson: JSON.stringify(author),
+        nowIso,
+        lastActivitySeq,
+      },
+      nowMs: this.#clockMs,
+    });
+
     const link: TopicLink = {
-      id: `link-${this.#linkSeq++}`,
-      kind: (input.kind ?? "web").trim() || "web",
+      id: linkId,
+      kind: cleanKind,
       url: cleanUrl,
       label: cleanLabel,
       addedBy: author,
       addedAt: nowIso,
     };
-    this.#writeLinkTuple(entityId, link, input.actorDid);
-    this.#touchTopicActivity(existing, nowIso, input.actorDid);
+    const map = this.#linksByEntityId.get(summary.entityId) ?? new Map();
+    map.set(link.id, link);
+    this.#linksByEntityId.set(summary.entityId, map);
+    this.#linksArrayCache.delete(summary.entityId);
+    this.#summariesByEntityId.set(summary.entityId, {
+      ...summary,
+      lastActivityAt: nowIso,
+      lastActivitySeq,
+      linkCount: summary.linkCount + 1,
+    });
+    this.#sortedSummariesCache = undefined;
     return link;
   }
 
-  /** Soft-retracts a topic link by stamping `removedAt` (`removeLink`). */
+  /** Dispatches the compiled `.wasm` `removeLink` handler. */
   removeLink(input: {
     readonly actorDid: string;
     readonly topicId: string;
     readonly linkId: string;
   }): TopicLink | undefined {
     const entityId = this.resolveTopicEntityId(input.topicId);
-    if (!entityId) return undefined;
+    if (entityId === undefined) return undefined;
+    const summary = this.#summariesByEntityId.get(entityId);
     const existingLink = this.#linksByEntityId.get(entityId)?.get(input.linkId);
-    if (!existingLink) return undefined;
+    if (summary === undefined || existingLink === undefined) return undefined;
     const removedAt = this.#tickIso();
+
+    this.#runtime.dispatchHandler("removeLink", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        summary.confidentiality === "team-eng",
+      ),
+      args: {
+        topicEntityId: entityId,
+        linkId: input.linkId,
+        nowIso: removedAt,
+      },
+      nowMs: this.#clockMs,
+    });
+
     const updated: TopicLink = {
       ...existingLink,
       removedAt,
     };
-    this.#writeLinkTuple(entityId, updated, input.actorDid);
+    const map = this.#linksByEntityId.get(entityId)!;
+    map.set(updated.id, updated);
+    this.#linksArrayCache.delete(entityId);
+    let activeLinks = 0;
+    for (const l of map.values()) {
+      if (l.removedAt === undefined) activeLinks += 1;
+    }
+    this.#summariesByEntityId.set(entityId, {
+      ...summary,
+      linkCount: activeLinks,
+    });
     return updated;
   }
 
-  /** Appends a comment to a topic (`addComment`) and indexes `@top/N` mentions. */
+  /** Dispatches the compiled `.wasm` `addComment` handler. */
   addComment(
     input: {
       readonly actorDid: string;
@@ -2131,112 +1541,151 @@ export class CompiledTopicsWorkspace {
     },
     counters?: WorkCounters,
   ): TopicComment {
-    const clean = input.body.trim();
-    if (clean.length === 0) {
-      throw new Error("Comment body cannot be empty");
-    }
-    const existing = this.#requireTopicTuple(input.topicId);
-    const entityId = existing.primaryKey;
-    const nowIso = this.#tickIso();
+    const summary = this.#requireSummary(input.topicId);
     const author = this.#resolveAuthor(input.actorDid, input.agentName);
+    const nowIso = this.#tickIso();
+    const lastActivitySeq = computeActivitySeq(nowIso, summary.numericId);
+    const commentId = `comment-${this.#commentSeq++}`;
+
+    this.#runtime.dispatchHandler("addComment", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        summary.confidentiality === "team-eng",
+      ),
+      args: {
+        topicEntityId: summary.entityId,
+        commentId,
+        body: input.body,
+        authorJson: JSON.stringify(author),
+        nowIso,
+        lastActivitySeq,
+      },
+      nowMs: this.#clockMs,
+      counters,
+    });
+
+    const cleanBody = input.body.trim();
     const comment: TopicComment = {
-      id: `comment-${this.#commentSeq++}`,
-      body: clean,
+      id: commentId,
+      body: cleanBody,
       author,
       createdAt: nowIso,
     };
-    const commentMentions = extractAllTopMentionsWithWasm(
-      this.#wasmEngine,
-      clean,
-    );
-    this.#commentMentionsById.set(comment.id, commentMentions);
-    this.#activeMentionsCache.delete(entityId);
-    this.#writeCommentTuple(entityId, comment, input.actorDid, counters);
-    this.#touchTopicActivity(existing, nowIso, input.actorDid, counters);
-    const conf = toConfidentiality(slotStr(existing, 9));
-    this.#commitProseMentions({
-      sourceEntityId: entityId,
-      sourceTitle: slotStr(existing, 2),
-      issuerDid: input.actorDid,
-      targets: commentMentions,
-      excerptText: clean,
-      confidentiality: conf,
-      counters,
+    const map = this.#commentsByEntityId.get(summary.entityId) ?? new Map();
+    map.set(comment.id, comment);
+    this.#commentsByEntityId.set(summary.entityId, map);
+    this.#commentsArrayCache.delete(summary.entityId);
+    this.#commentMentionsById.set(comment.id, extractTopMentions(cleanBody));
+    this.#activeMentionsCache.delete(summary.entityId);
+    this.#summariesByEntityId.set(summary.entityId, {
+      ...summary,
+      lastActivityAt: nowIso,
+      lastActivitySeq,
+      commentCount: summary.commentCount + 1,
     });
+    this.#sortedSummariesCache = undefined;
     return comment;
   }
 
-  /** Edits a comment body and stamps `editedAt` (`editComment`). */
+  /** Dispatches the compiled `.wasm` `editComment` handler. */
   editComment(input: {
     readonly actorDid: string;
     readonly topicId: string;
     readonly commentId: string;
     readonly body: string;
   }): TopicComment {
-    const clean = input.body.trim();
-    if (clean.length === 0) {
-      throw new Error("Edited comment body cannot be empty");
-    }
-    const topicTuple = this.#requireTopicTuple(input.topicId);
-    const entityId = topicTuple.primaryKey;
-    const existingComment = this.#commentsByEntityId.get(entityId)?.get(
+    const summary = this.#requireSummary(input.topicId);
+    const existingComment = this.#commentsByEntityId.get(summary.entityId)?.get(
       input.commentId,
     );
-    if (!existingComment) {
+    if (existingComment === undefined) {
       throw new Error(
         `Comment ${input.commentId} not found on ${input.topicId}`,
       );
     }
+    const nowIso = this.#tickIso();
+
+    this.#runtime.dispatchHandler("editComment", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        summary.confidentiality === "team-eng",
+      ),
+      args: {
+        topicEntityId: summary.entityId,
+        commentId: input.commentId,
+        body: input.body,
+        nowIso,
+      },
+      nowMs: this.#clockMs,
+    });
+
+    const cleanBody = input.body.trim();
     const updated: TopicComment = {
       ...existingComment,
-      body: clean,
-      editedAt: this.#tickIso(),
+      body: cleanBody,
+      editedAt: nowIso,
     };
-    const commentMentions = extractAllTopMentionsWithWasm(
-      this.#wasmEngine,
-      clean,
-    );
-    this.#commentMentionsById.set(updated.id, commentMentions);
-    this.#activeMentionsCache.delete(entityId);
-    this.#writeCommentTuple(entityId, updated, input.actorDid);
-    if (!updated.removedAt && commentMentions.length > 0) {
-      this.#commitProseMentions({
-        sourceEntityId: entityId,
-        sourceTitle: slotStr(topicTuple, 2),
-        issuerDid: input.actorDid,
-        targets: commentMentions,
-        excerptText: clean,
-        confidentiality: toConfidentiality(slotStr(topicTuple, 9)),
-      });
-    }
+    const map = this.#commentsByEntityId.get(summary.entityId)!;
+    map.set(updated.id, updated);
+    this.#commentsArrayCache.delete(summary.entityId);
+    this.#commentMentionsById.set(updated.id, extractTopMentions(cleanBody));
+    this.#activeMentionsCache.delete(summary.entityId);
     return updated;
   }
 
-  /** Soft-retracts a comment by stamping `removedAt` (`removeComment`). */
+  /** Dispatches the compiled `.wasm` `removeComment` handler. */
   removeComment(input: {
     readonly actorDid: string;
     readonly topicId: string;
     readonly commentId: string;
   }): TopicComment | undefined {
     const entityId = this.resolveTopicEntityId(input.topicId);
-    if (!entityId) return undefined;
+    if (entityId === undefined) return undefined;
+    const summary = this.#summariesByEntityId.get(entityId);
     const existingComment = this.#commentsByEntityId.get(entityId)?.get(
       input.commentId,
     );
-    if (!existingComment) return undefined;
+    if (summary === undefined || existingComment === undefined) {
+      return undefined;
+    }
+    const removedAt = this.#tickIso();
+
+    this.#runtime.dispatchHandler("removeComment", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        summary.confidentiality === "team-eng",
+      ),
+      args: {
+        topicEntityId: entityId,
+        commentId: input.commentId,
+        nowIso: removedAt,
+      },
+      nowMs: this.#clockMs,
+    });
+
     const updated: TopicComment = {
       ...existingComment,
-      removedAt: this.#tickIso(),
+      removedAt,
     };
+    const map = this.#commentsByEntityId.get(entityId)!;
+    map.set(updated.id, updated);
+    this.#commentsArrayCache.delete(entityId);
     this.#activeMentionsCache.delete(entityId);
-    this.#writeCommentTuple(entityId, updated, input.actorDid);
+    let activeComments = 0;
+    for (const c of map.values()) {
+      if (c.removedAt === undefined) activeComments += 1;
+    }
+    this.#summariesByEntityId.set(entityId, {
+      ...summary,
+      commentCount: activeComments,
+    });
     return updated;
   }
 
-  /**
-   * Records an explicit stand-off crossref statement between `source` and
-   * `target` using their `of:fid1:...` `CapabilityRef`s.
-   */
+  /** Dispatches the compiled `.wasm` `mentionTopic` stand-off statement handler. */
   mention(
     input: {
       readonly actorDid: string;
@@ -2250,37 +1699,69 @@ export class CompiledTopicsWorkspace {
   ): void {
     const srcRef = input.sourceCap?.handleId ?? input.sourceTopicId;
     const tgtRef = input.targetCap?.handleId ?? input.targetTopicId;
-    if (!srcRef || !tgtRef) {
+    if (srcRef === undefined || tgtRef === undefined) {
       throw new Error("mention requires source and target topic references");
     }
-    const src = this.#requireTopicTuple(srcRef);
-    const tgt = this.#requireTopicTuple(tgtRef);
-    const sourceEntityId = src.primaryKey;
-    const targetEntityId = tgt.primaryKey;
+    const srcSummary = this.#requireSummary(srcRef);
+    const tgtSummary = this.#requireSummary(tgtRef);
+    const confId = srcSummary.confidentiality === "team-eng"
+      ? TEAM_ENG_CONF
+      : PUBLIC_CONF;
+    const sourceCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId: srcSummary.entityId,
+      right: "read",
+      linkConfId: confId,
+    });
+    const targetCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId: tgtSummary.entityId,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
+    });
 
-    const set = this.#explicitMentions.get(sourceEntityId) ?? new Set();
-    set.add(targetEntityId);
-    this.#explicitMentions.set(sourceEntityId, set);
-    this.#activeMentionsCache.delete(sourceEntityId);
-
-    const conf = toConfidentiality(slotStr(src, 9));
-    this.#commitMentionStatement({
-      sourceEntityId,
-      sourceTitle: slotStr(src, 2),
-      targetEntityId,
-      issuerDid: input.actorDid,
-      statementId: `explicit:${sourceEntityId}->${targetEntityId}`,
-      kind: "explicit-mention",
-      confidentiality: conf,
-      excerpt: input.note ?? slotStr(src, 2),
+    this.#runtime.dispatchHandler("mentionTopic", {
+      callerDid: input.actorDid,
+      callerClearanceAtoms: this.#clearanceAtomsFor(
+        input.actorDid,
+        srcSummary.confidentiality === "team-eng",
+      ),
+      args: {
+        sourceCap,
+        targetCap,
+        stmtKind: "explicit-mention",
+        sourceTopicId: this.#displayIdOf(srcSummary.entityId),
+        sourceTitle: srcSummary.title,
+        targetTopicId: this.#displayIdOf(tgtSummary.entityId),
+        confidentiality: srcSummary.confidentiality,
+        excerpt: input.note ?? srcSummary.title,
+      },
+      nowMs: this.#clockMs,
       counters,
     });
+
+    const set = this.#explicitMentions.get(srcSummary.entityId) ?? new Set();
+    set.add(tgtSummary.entityId);
+    this.#explicitMentions.set(srcSummary.entityId, set);
+    this.#activeMentionsCache.delete(srcSummary.entityId);
   }
 
-  /**
-   * Retracts an explicit stand-off crossref statement (enforcing issuer-only
-   * retraction `issuerDid === actorDid` in `StatementUniverseManager`).
-   */
+  /** Alias for {@link mention}. */
+  mentionTopic(
+    input: {
+      readonly actorDid: string;
+      readonly sourceTopicId?: string;
+      readonly sourceCap?: CapabilityRef;
+      readonly targetTopicId?: string;
+      readonly targetCap?: CapabilityRef;
+      readonly note?: string;
+    },
+    counters?: WorkCounters,
+  ): void {
+    this.mention(input, counters);
+  }
+
+  /** Dispatches the compiled `.wasm` `unmentionTopic` retraction handler. */
   unmention(
     input: {
       readonly actorDid: string;
@@ -2293,30 +1774,66 @@ export class CompiledTopicsWorkspace {
   ): boolean {
     const srcRef = input.sourceCap?.handleId ?? input.sourceTopicId;
     const tgtRef = input.targetCap?.handleId ?? input.targetTopicId;
-    if (!srcRef || !tgtRef) return false;
+    if (srcRef === undefined || tgtRef === undefined) return false;
     const sourceEntityId = this.resolveTopicEntityId(srcRef);
     const targetEntityId = this.resolveTopicEntityId(tgtRef);
-    if (!sourceEntityId || !targetEntityId) return false;
-
-    const res = this.#universe.retractStatement({
-      universeId: TOPICS_UNIVERSE_ID,
-      relationId: CROSSREF_REL_ID,
-      subjectHandleId: sourceEntityId,
-      targetHandleId: targetEntityId,
-      issuerDid: input.actorDid,
-      statementId: `explicit:${sourceEntityId}->${targetEntityId}`,
-      actorContext: makeTopicActorContext(
-        input.actorDid,
-        Math.floor(this.#clockMs / 1000),
-      ),
-      counters,
-    });
-    if (res.permitted && res.retracted) {
-      this.#explicitMentions.get(sourceEntityId)?.delete(targetEntityId);
-      this.#activeMentionsCache.delete(sourceEntityId);
-      return true;
+    if (sourceEntityId === undefined || targetEntityId === undefined) {
+      return false;
     }
-    return false;
+    const srcSummary = this.#summariesByEntityId.get(sourceEntityId);
+    const confId = srcSummary?.confidentiality === "team-eng"
+      ? TEAM_ENG_CONF
+      : PUBLIC_CONF;
+    const sourceCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId: sourceEntityId,
+      right: "read",
+      linkConfId: confId,
+    });
+    const targetCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
+      entityId: targetEntityId,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
+    });
+
+    try {
+      const out = this.#runtime.dispatchHandler("unmentionTopic", {
+        callerDid: input.actorDid,
+        callerClearanceAtoms: this.#clearanceAtomsFor(
+          input.actorDid,
+          confId === TEAM_ENG_CONF,
+        ),
+        args: {
+          sourceCap,
+          targetCap,
+        },
+        nowMs: this.#clockMs,
+        counters,
+      });
+      if (out.returnValue === true) {
+        this.#explicitMentions.get(sourceEntityId)?.delete(targetEntityId);
+        this.#activeMentionsCache.delete(sourceEntityId);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Alias for {@link unmention}. */
+  unmentionTopic(
+    input: {
+      readonly actorDid: string;
+      readonly sourceTopicId?: string;
+      readonly sourceCap?: CapabilityRef;
+      readonly targetTopicId?: string;
+      readonly targetCap?: CapabilityRef;
+    },
+    counters?: WorkCounters,
+  ): boolean {
+    return this.unmention(input, counters);
   }
 
   /**
@@ -2325,80 +1842,74 @@ export class CompiledTopicsWorkspace {
    */
   getTopic(topicRef: string, viewerDid: string): TopicRecord | undefined {
     const entityId = this.resolveTopicEntityId(topicRef);
-    if (!entityId) return undefined;
-    const tuple = this.#store.getTuple(TOPIC_REL_ID, entityId);
-    if (!tuple) return undefined;
-    const confidentiality = toConfidentiality(slotStr(tuple, 9));
+    if (entityId === undefined) return undefined;
+    const summary = this.#summariesByEntityId.get(entityId);
+    if (summary === undefined) return undefined;
     if (
-      confidentiality === "team-eng" &&
+      summary.confidentiality === "team-eng" &&
       !this.#hasTeamEngClearance(viewerDid)
     ) {
       return undefined;
     }
 
-    const shortName = this.#shortNameByEntityId.get(entityId);
-    const numericId = shortName !== undefined
-      ? Number(shortName)
-      : slotNum(tuple, 1);
-    const displayId = shortName !== undefined ? `top/${shortName}` : entityId;
-    const confId = confidentiality === "team-eng"
-      ? this.#teamEngConfId
-      : PUBLIC_CONF_ID;
-    const cellCap = topicCapRef(
-      this.#store.spaceDid,
+    const displayId = summary.shortName !== undefined
+      ? `top/${summary.shortName}`
+      : entityId;
+    const confId = summary.confidentiality === "team-eng"
+      ? TEAM_ENG_CONF
+      : PUBLIC_CONF;
+    const cellCap = makeEntityCapRef({
+      spaceDid: this.#runtime.spaceDid,
       entityId,
-      confId,
-      tuple.header.derivedIntegId,
-    );
+      right: "read",
+      linkConfId: confId,
+    });
 
-    const authorDid = slotStr(tuple, 6);
-    const face = this.#profiles?.profileFace(authorDid);
-    const authorKind = toAuthorKind(slotStr(tuple, 4));
+    const face = this.#profiles?.profileFace(summary.authorDid);
     const author: TopicAuthor = {
-      kind: authorKind,
-      name: authorKind === "person" && face ? face.name : slotStr(tuple, 5),
-      principalDid: authorDid,
+      kind: summary.authorKind,
+      name: summary.authorKind === "person" && face !== undefined
+        ? face.name
+        : summary.authorName,
+      principalDid: summary.authorDid,
       ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
     };
-
-    const links = this.#getLinksArray(entityId);
-    const comments = this.#getCommentsArray(entityId);
-    const activeMentions = this.#getActiveMentionsArray(entityId);
-    const meta = this.#topicMetaByEntityId.get(entityId);
 
     return {
       id: displayId,
       entityId,
-      ...(shortName !== undefined ? { shortName } : {}),
-      numericId,
+      ...(summary.shortName !== undefined
+        ? { shortName: summary.shortName }
+        : {}),
+      numericId: summary.numericId,
       cellCap,
-      title: slotStr(tuple, 2),
-      body: slotStr(tuple, 3),
+      title: summary.title,
+      body: summary.body,
       author,
-      createdAt: slotStr(tuple, 7),
-      lastActivityAt: slotStr(tuple, 8),
-      ...(meta?.titleUpdatedBy !== undefined
+      createdAt: summary.createdAt,
+      lastActivityAt: summary.lastActivityAt,
+      ...(summary.titleUpdatedBy !== undefined
         ? {
-          titleUpdatedBy: meta.titleUpdatedBy,
-          titleUpdatedAt: meta.titleUpdatedAt,
+          titleUpdatedBy: summary.titleUpdatedBy,
+          titleUpdatedAt: summary.titleUpdatedAt,
         }
         : {}),
-      ...(meta?.bodyUpdatedBy !== undefined
+      ...(summary.bodyUpdatedBy !== undefined
         ? {
-          bodyUpdatedBy: meta.bodyUpdatedBy,
-          bodyUpdatedAt: meta.bodyUpdatedAt,
+          bodyUpdatedBy: summary.bodyUpdatedBy,
+          bodyUpdatedAt: summary.bodyUpdatedAt,
         }
         : {}),
-      links,
-      comments,
-      activeMentions,
-      confidentiality,
+      links: this.#getLinksArray(entityId),
+      comments: this.#getCommentsArray(entityId),
+      activeMentions: this.#getActiveMentionsArray(entityId),
+      confidentiality: summary.confidentiality,
     };
   }
 
   /**
-   * Queries `"Referenced by"` stand-off crossrefs for `topicRef` under CFC
-   * §8.17 (`rowMode: "fail"` vs `rowMode: "cleared"` + `SkipAuditRecord`).
+   * Queries `"Referenced by"` stand-off crossrefs through `PlanBundleRuntime`
+   * `topicBacklinks` (CFC §8.17 `fail` vs `cleared` + `SkipAuditRecord`).
    */
   getReferencedBy(
     topicRef: string,
@@ -2406,40 +1917,41 @@ export class CompiledTopicsWorkspace {
     rowMode: RowMode = "fail",
   ): TopicReferencedByResult {
     const targetEntityId = this.resolveTopicEntityId(topicRef);
-    if (!targetEntityId) {
+    if (targetEntityId === undefined) {
       return { status: "ok", items: [] };
     }
-    const actorContext = makeTopicActorContext(
-      viewerDid,
-      Math.floor(this.#clockMs / 1000),
-    );
-    const boundary = this.#displayBoundaryFor(viewerDid);
-    const res = this.#universe.queryStatements({
+    const includeUserPartitionDid =
+      this.#runtime.tupleStore.userHeadSeq(viewerDid) > 0
+        ? viewerDid
+        : undefined;
+    const res = this.#runtime.queryView("topicBacklinks", {
       queryId: `topics:referenced-by:${targetEntityId}:${rowMode}`,
-      universeId: TOPICS_UNIVERSE_ID,
-      relationId: CROSSREF_REL_ID,
-      targetHandleId: targetEntityId,
+      viewerDid,
+      viewerClearanceAtoms: this.#clearanceAtomsFor(viewerDid),
+      ...(includeUserPartitionDid !== undefined
+        ? { includeUserPartitionDid }
+        : {}),
+      lookupKey: targetEntityId,
       rowMode,
-      accept: {
-        scope: "anySpaceMember",
-      },
-      includeUserPartitionDid: viewerDid,
-      actorContext,
-      boundary,
+      nowMs: this.#clockMs,
     });
     if (res.status === "refused") {
       return {
         status: "refused",
-        reason: res.reason,
+        reason: res.reason ?? "UNCLEARED_CONTRIBUTING_STRATUM",
         items: [],
       };
     }
 
     const items: TopicCrossrefRecord[] = [];
-    for (const item of res.items) {
-      if (typeof item.value !== "string") continue;
-      const parsed = parseCrossrefRecord(item.value);
-      if (parsed) items.push(parsed);
+    for (const row of res.rows) {
+      for (const match of row.aspectMatches ?? []) {
+        if (typeof match.value !== "string") continue;
+        const parsed = parseCrossrefPayload(match.value);
+        if (parsed !== undefined) {
+          items.push(parsed);
+        }
+      }
     }
     return {
       status: "ok",
@@ -2450,26 +1962,24 @@ export class CompiledTopicsWorkspace {
     };
   }
 
-  /** Pulls the bounded `K = 50` board window directly through `DemandIvmEngine`. */
+  /** Pulls the bounded `K = 50` board window directly via `PlanBundleRuntime`. */
   pullBoardWindow(viewerDid: string, counters?: WorkCounters): {
     readonly status: "ok" | "refused";
     readonly rowCount: number;
   } {
-    if (!this.#boardLeaseAcquired) {
-      this.#ivmEngine.acquireLease("topics:board", counters);
-      this.#boardLeaseAcquired = true;
-    }
-    const actorContext = makeTopicActorContext(
+    this.#ensureBoardLeases(counters);
+    const canReadTeamEng = this.#hasTeamEngClearance(viewerDid);
+    const viewName = canReadTeamEng
+      ? "activeTopicsWindow"
+      : "publicTopicsWindow";
+    const res = this.#runtime.queryView(viewName, {
       viewerDid,
-      Math.floor(this.#clockMs / 1000),
-    );
-    const res = this.#ivmEngine.pull("topics:board", {
-      actorContext,
-      boundary: this.#displayBoundaryFor(viewerDid),
+      viewerClearanceAtoms: this.#clearanceAtomsFor(viewerDid),
+      nowMs: this.#clockMs,
       counters,
     });
     return {
-      status: res.status === "ok" ? "ok" : "refused",
+      status: res.status,
       rowCount: res.rows.length,
     };
   }
@@ -2478,14 +1988,38 @@ export class CompiledTopicsWorkspace {
   listActiveTopics(viewerDid: string, limit = 50): readonly TopicRecord[] {
     if (limit <= 0) return [];
     const canReadTeamEng = this.#hasTeamEngClearance(viewerDid);
+    if (limit <= 50) {
+      this.#ensureBoardLeases();
+      const viewName = canReadTeamEng
+        ? "activeTopicsWindow"
+        : "publicTopicsWindow";
+      const res = this.#runtime.queryView(viewName, {
+        viewerDid,
+        viewerClearanceAtoms: this.#clearanceAtomsFor(viewerDid),
+        nowMs: this.#clockMs,
+      });
+      if (res.status === "ok") {
+        const out: TopicRecord[] = [];
+        for (const row of res.rows) {
+          const rec = this.getTopic(row.primaryKey, viewerDid);
+          if (rec !== undefined) {
+            out.push(rec);
+            if (out.length >= limit) break;
+          }
+        }
+        return out;
+      }
+    }
+
     const sorted = this.#getSortedSummaries();
     const out: TopicRecord[] = [];
     for (const summary of sorted) {
+      if (summary.archived) continue;
       if (summary.confidentiality !== "public" && !canReadTeamEng) {
         continue;
       }
       const rec = this.getTopic(summary.entityId, viewerDid);
-      if (rec) {
+      if (rec !== undefined) {
         out.push(rec);
         if (out.length >= limit) break;
       }
@@ -2500,6 +2034,7 @@ export class CompiledTopicsWorkspace {
     const sorted = this.#getSortedSummaries();
     const out: TopicSummary[] = [];
     for (const s of sorted) {
+      if (s.archived) continue;
       if (s.confidentiality !== "public" && !canReadTeamEng) {
         continue;
       }
@@ -2507,13 +2042,18 @@ export class CompiledTopicsWorkspace {
         ? `top/${s.shortName}`
         : s.entityId;
       const confId = s.confidentiality === "team-eng"
-        ? this.#teamEngConfId
-        : PUBLIC_CONF_ID;
+        ? TEAM_ENG_CONF
+        : PUBLIC_CONF;
       out.push({
         id: displayId,
         entityId: s.entityId,
         ...(s.shortName !== undefined ? { shortName: s.shortName } : {}),
-        cellCap: topicCapRef(this.#store.spaceDid, s.entityId, confId),
+        cellCap: makeEntityCapRef({
+          spaceDid: this.#runtime.spaceDid,
+          entityId: s.entityId,
+          right: "read",
+          linkConfId: confId,
+        }),
         title: s.title,
         lastActivityAt: s.lastActivityAt,
         commentCount: s.commentCount,
@@ -2526,10 +2066,9 @@ export class CompiledTopicsWorkspace {
   }
 
   /**
-   * Imports a {@link TopicsBoardSnapshot} in batched `commitGroup()` waves,
-   * using normalized `of:fid1:...` `item.address` values as primary keys,
-   * populating userland `TOPIC_NAMES_REL_ID` + `names_counter`, and indexing
-   * explicit + WASM-extracted prose mentions as `CapabilityRef` crossrefs.
+   * Imports a {@link TopicsBoardSnapshot} via `PlanBundleRuntime.seedTuples()`,
+   * preserving opaque `of:fid1:...` primary keys, userland `NamesMap` +
+   * `names_counter`, and stand-off `CapabilityRef` crossrefs.
    */
   importSnapshot(
     snapshot: TopicsBoardSnapshot,
@@ -2542,118 +2081,17 @@ export class CompiledTopicsWorkspace {
     const workCounters = options?.counters ?? createWorkCounters();
     const replaceExisting = options?.replaceExisting ?? false;
 
-    if (this.#boardLeaseAcquired) {
-      this.#ivmEngine.releaseLease("topics:board");
-      this.#boardLeaseAcquired = false;
-    }
-
-    const waves: CommitWaveInput[] = [];
-    let currentSpaceDeltas: ZSetDelta[] = [];
-    let simulatedSeq = this.#store.headSeq();
-    const nowSec = Math.floor(this.#clockMs / 1000);
-
-    const pushSpaceDelta = (delta: ZSetDelta, actorDid: string): number => {
-      if (currentSpaceDeltas.length === 0 || currentSpaceDeltas.length >= 512) {
-        simulatedSeq += 1;
-        currentSpaceDeltas = [];
-        waves.push({
-          eventId: `ev-topic-import-${this.#eventSeq++}`,
-          actorDid,
-          timeSec: nowSec,
-          partition: { kind: "space" },
-          deltas: currentSpaceDeltas,
-          stagedOutboxIntents: [],
-        });
-      }
-      currentSpaceDeltas.push(delta);
-      return simulatedSeq;
-    };
+    this.#releaseBoardLeases();
 
     if (replaceExisting) {
-      for (
-        const relId of [
-          TOPIC_REL_ID,
-          TOPIC_NAMES_REL_ID,
-          TOPIC_COUNTER_REL_ID,
-          LINK_REL_ID,
-          COMMENT_REL_ID,
-          CROSSREF_REL_ID,
-        ]
-      ) {
-        for (const existing of this.#store.scanRelation(relId)) {
-          pushSpaceDelta(
-            { relationId: relId, tuple: existing, weight: -1 },
-            ALICE_DID,
-          );
-        }
-      }
-      const aliceUserRows: ZSetDelta[] = [];
-      for (
-        const row of this.#store.scanRelation(CROSSREF_REL_ID, {
-          includeUserPartitionDid: ALICE_DID,
-        })
-      ) {
-        const userTuple = this.#store.getTuple(
-          CROSSREF_REL_ID,
-          row.primaryKey,
-          { userPartitionDid: ALICE_DID },
-        );
-        if (userTuple !== undefined) {
-          aliceUserRows.push({
-            relationId: CROSSREF_REL_ID,
-            tuple: userTuple,
-            weight: -1,
-          });
-        }
-      }
-      if (aliceUserRows.length > 0) {
-        waves.push({
-          eventId: `ev-topic-import-clear-user-${this.#eventSeq++}`,
-          actorDid: ALICE_DID,
-          timeSec: nowSec,
-          partition: { kind: "user", ownerDid: ALICE_DID },
-          deltas: aliceUserRows,
-          stagedOutboxIntents: [],
-        });
-      }
-
-      this.#summariesByEntityId.clear();
-      this.#entityIdByShortName.clear();
-      this.#shortNameByEntityId.clear();
-      this.#sortedSummariesCache = undefined;
-      this.#linksByEntityId.clear();
-      this.#linksArrayCache.clear();
-      this.#commentsByEntityId.clear();
-      this.#commentsArrayCache.clear();
-      this.#explicitMentions.clear();
-      this.#bodyMentionsByEntityId.clear();
-      this.#commentMentionsById.clear();
-      this.#activeMentionsCache.clear();
-      this.#topicMetaByEntityId.clear();
-    } else {
-      const prevCounter = this.#store.getTuple(
-        TOPIC_COUNTER_REL_ID,
-        NAMES_COUNTER_KEY,
-      );
-      if (prevCounter) {
-        pushSpaceDelta(
-          {
-            relationId: TOPIC_COUNTER_REL_ID,
-            tuple: prevCounter,
-            weight: -1,
-          },
-          ALICE_DID,
-        );
-      }
+      this.#purgeAllRows(workCounters);
     }
 
-    let maxNumericId = replaceExisting ? 0 : slotNum(this.#counterTuple, 1);
+    let maxNumericId = replaceExisting ? 0 : this.#counterValue;
     if (snapshot.maxNumericId > maxNumericId) {
       maxNumericId = snapshot.maxNumericId;
     }
 
-    // Pass 1: assign canonical `of:fid1:...` entityId and `shortName` for every
-    // snapshot item so forward/backward crossrefs resolve in O(1).
     const assignedEntities: {
       readonly item: TopicsSnapshotItem;
       readonly entityId: string;
@@ -2668,9 +2106,8 @@ export class CompiledTopicsWorkspace {
         ? normalizeEntityId(item.address)
         : isOpaqueEntityId(item.id)
         ? normalizeEntityId(item.id)
-        : mintEntityId(
-          this.#wasmEngine,
-          this.#store.spaceDid,
+        : deriveDeterministicEntityId(
+          this.#runtime.spaceDid,
           `snapshot:${item.id}`,
           idx + 1,
         );
@@ -2693,20 +2130,27 @@ export class CompiledTopicsWorkspace {
     let proseCrossrefs = 0;
     let totalMarkdownBytes = 0;
 
-    const integByPrincipal = new Map<string, IntegRecordId>();
-    const getAuthoredIntegId = (principalDid: string): IntegRecordId => {
-      const existing = integByPrincipal.get(principalDid);
-      if (existing !== undefined) return existing;
-      const interned = this.#internAuthoredBy(principalDid);
-      integByPrincipal.set(principalDid, interned);
-      return interned;
-    };
+    const entries: SeedTupleEntry[] = [];
+    const seenTargets = new Set<string>();
 
-    const crossrefInputs: StatementCommitInput[] = [];
-    const stagedInserts: {
-      readonly delta: ZSetDelta;
-      readonly actorDid: string;
-    }[] = [];
+    const ensureTargetAnchor = (targetEntityId: string): void => {
+      if (seenTargets.has(targetEntityId)) return;
+      seenTargets.add(targetEntityId);
+      entries.push({
+        relation: "topicTargets",
+        primaryKey: targetEntityId,
+        values: {
+          entityId: targetEntityId,
+          topicCap: makeEntityCapRef({
+            spaceDid: this.#runtime.spaceDid,
+            entityId: targetEntityId,
+            right: "read",
+            linkConfId: PUBLIC_CONF,
+          }),
+        },
+        actorDid: ALICE_DID,
+      });
+    };
 
     for (const { item, entityId, shortName } of assignedEntities) {
       const activityMs = Date.parse(item.lastActivityAt);
@@ -2716,80 +2160,62 @@ export class CompiledTopicsWorkspace {
       totalMarkdownBytes += UTF8_ENCODER.encode(item.body).byteLength;
 
       const conf = item.confidentiality === "team-eng" ? "team-eng" : "public";
-      const confId = conf === "team-eng" ? this.#teamEngConfId : PUBLIC_CONF_ID;
-      const authorIntegId = getAuthoredIntegId(item.author.principalDid);
-      const topicHeader = createRowLabelHeader({
-        declaredConfId: confId,
-        declaredIntegId: authorIntegId,
-        derivedConfId: confId,
-        derivedIntegId: authorIntegId,
-        shapeConfId: confId,
-        linkCarriedConfId: PUBLIC_CONF_ID,
+      const confId = conf === "team-eng" ? TEAM_ENG_CONF : PUBLIC_CONF;
+      const topicCap = makeEntityCapRef({
+        spaceDid: this.#runtime.spaceDid,
+        entityId,
+        right: "read",
+        linkConfId: confId,
       });
+      const lastActivitySeq = computeActivitySeq(
+        item.lastActivityAt,
+        item.numericId,
+      );
 
-      const meta: TopicMetaJson = {
-        ...(item.titleUpdatedBy !== undefined
-          ? {
-            titleUpdatedBy: item.titleUpdatedBy,
-            titleUpdatedAt: item.titleUpdatedAt,
-          }
-          : {}),
-        ...(item.bodyUpdatedBy !== undefined
-          ? {
-            bodyUpdatedBy: item.bodyUpdatedBy,
-            bodyUpdatedAt: item.bodyUpdatedAt,
-          }
-          : {}),
-      };
-      if (
-        meta.titleUpdatedBy !== undefined ||
-        meta.bodyUpdatedBy !== undefined
-      ) {
-        this.#topicMetaByEntityId.set(entityId, meta);
-      }
-
-      const targetSeq = simulatedSeq + 1;
-      const topicTuple = buildTopicEncodedTuple({
-        relationId: TOPIC_REL_ID,
+      entries.push({
+        relation: "topics",
         primaryKey: entityId,
-        values: [
+        values: {
           entityId,
-          BigInt(item.numericId),
-          item.title,
-          item.body,
-          item.author.kind,
-          item.author.name,
-          item.author.principalDid,
-          item.createdAt,
-          item.lastActivityAt,
-          conf,
-          JSON.stringify(meta),
-        ],
-        seq: targetSeq,
-        confId,
-        integId: authorIntegId,
-        header: topicHeader,
-        writerPlanHash: this.#boardBundle.planHash,
-        issuerDid: item.author.principalDid,
-      });
-      stagedInserts.push({
-        delta: { relationId: TOPIC_REL_ID, tuple: topicTuple, weight: 1 },
+          numericId: BigInt(item.numericId),
+          title: item.title,
+          body: item.body,
+          authorKind: item.author.kind,
+          authorName: item.author.name,
+          authorDid: item.author.principalDid,
+          createdAt: item.createdAt,
+          lastActivityAt: item.lastActivityAt,
+          confidentiality: conf,
+          shortName: shortName ?? null,
+          topicCap,
+          lastActivitySeq,
+          archived: false,
+          titleUpdatedByJson: item.titleUpdatedBy !== undefined
+            ? JSON.stringify(item.titleUpdatedBy)
+            : "",
+          titleUpdatedAt: item.titleUpdatedAt ?? "",
+          bodyUpdatedByJson: item.bodyUpdatedBy !== undefined
+            ? JSON.stringify(item.bodyUpdatedBy)
+            : "",
+          bodyUpdatedAt: item.bodyUpdatedAt ?? "",
+        },
         actorDid: item.author.principalDid,
+        confId,
+        shapeConfId: confId,
       });
 
       if (shortName !== undefined) {
-        const nameTuple = this.#buildNameTuple(
-          shortName,
-          entityId,
-          targetSeq,
-          item.author.principalDid,
-          authorIntegId,
-        );
-        stagedInserts.push({
-          delta: {
-            relationId: TOPIC_NAMES_REL_ID,
-            tuple: nameTuple,
-            weight: 1,
+        entries.push({
+          relation: "names",
+          primaryKey: shortName,
+          values: {
+            shortName,
+            memberCap: makeEntityCapRef({
+              spaceDid: this.#runtime.spaceDid,
+              entityId,
+              right: "read",
+              linkConfId: PUBLIC_CONF,
+            }),
           },
           actorDid: item.author.principalDid,
         });
@@ -2799,7 +2225,7 @@ export class CompiledTopicsWorkspace {
       const linkMap = new Map<string, TopicLink>();
       for (const link of item.links) {
         importedLinks += 1;
-        if (link.removedAt) {
+        if (link.removedAt !== undefined) {
           retractedLinks += 1;
         } else {
           activeLinks += 1;
@@ -2807,38 +2233,22 @@ export class CompiledTopicsWorkspace {
         }
         linkMap.set(link.id, link);
         this.#linkSeq += 1;
-        const linkIntegId = getAuthoredIntegId(link.addedBy.principalDid);
-        const linkHeader = createRowLabelHeader({
-          declaredConfId: PUBLIC_CONF_ID,
-          declaredIntegId: linkIntegId,
-          derivedConfId: PUBLIC_CONF_ID,
-          derivedIntegId: linkIntegId,
-          shapeConfId: PUBLIC_CONF_ID,
-          linkCarriedConfId: PUBLIC_CONF_ID,
-        });
-        const linkTuple = buildTopicEncodedTuple({
-          relationId: LINK_REL_ID,
+        entries.push({
+          relation: "topicLinks",
           primaryKey: link.id,
-          values: [
-            link.id,
-            entityId,
-            link.kind,
-            normalizeSnapshotUrl(link.url),
-            link.label,
-            JSON.stringify(link.addedBy),
-            link.addedAt,
-            link.removedAt ?? "",
-          ],
-          seq: simulatedSeq + 1,
-          confId: PUBLIC_CONF_ID,
-          integId: linkIntegId,
-          header: linkHeader,
-          writerPlanHash: this.#detailBundle.planHash,
-          issuerDid: link.addedBy.principalDid,
-        });
-        stagedInserts.push({
-          delta: { relationId: LINK_REL_ID, tuple: linkTuple, weight: 1 },
+          values: {
+            id: link.id,
+            topicEntityId: entityId,
+            kind: link.kind,
+            url: normalizeSnapshotUrl(link.url),
+            label: link.label,
+            authorJson: JSON.stringify(link.addedBy),
+            addedAt: link.addedAt,
+            removedAt: link.removedAt ?? null,
+          },
           actorDid: link.addedBy.principalDid,
+          confId,
+          shapeConfId: confId,
         });
       }
       if (linkMap.size > 0) {
@@ -2846,10 +2256,7 @@ export class CompiledTopicsWorkspace {
         this.#linksArrayCache.set(entityId, [...linkMap.values()]);
       }
 
-      const bodyMentions = extractAllTopMentionsWithWasm(
-        this.#wasmEngine,
-        item.body,
-      );
+      const bodyMentions = extractTopMentions(item.body);
       this.#bodyMentionsByEntityId.set(entityId, bodyMentions);
       const proseTargets = new Map<
         string,
@@ -2878,7 +2285,7 @@ export class CompiledTopicsWorkspace {
       for (const comment of item.comments) {
         importedComments += 1;
         totalMarkdownBytes += UTF8_ENCODER.encode(comment.body).byteLength;
-        if (comment.removedAt) {
+        if (comment.removedAt !== undefined) {
           retractedComments += 1;
         } else {
           activeComments += 1;
@@ -2887,12 +2294,9 @@ export class CompiledTopicsWorkspace {
         commentMap.set(comment.id, comment);
         this.#commentSeq += 1;
 
-        const commentMentions = extractAllTopMentionsWithWasm(
-          this.#wasmEngine,
-          comment.body,
-        );
+        const commentMentions = extractTopMentions(comment.body);
         this.#commentMentionsById.set(comment.id, commentMentions);
-        if (!comment.removedAt) {
+        if (comment.removedAt === undefined) {
           for (const ref of commentMentions) {
             const targetEntityId = this.#resolveOrMintMentionEntityId(ref);
             if (
@@ -2908,37 +2312,21 @@ export class CompiledTopicsWorkspace {
           }
         }
 
-        const cIntegId = getAuthoredIntegId(comment.author.principalDid);
-        const cHeader = createRowLabelHeader({
-          declaredConfId: PUBLIC_CONF_ID,
-          declaredIntegId: cIntegId,
-          derivedConfId: PUBLIC_CONF_ID,
-          derivedIntegId: cIntegId,
-          shapeConfId: PUBLIC_CONF_ID,
-          linkCarriedConfId: PUBLIC_CONF_ID,
-        });
-        const commentTuple = buildTopicEncodedTuple({
-          relationId: COMMENT_REL_ID,
+        entries.push({
+          relation: "topicComments",
           primaryKey: comment.id,
-          values: [
-            comment.id,
-            entityId,
-            comment.body,
-            JSON.stringify(comment.author),
-            comment.createdAt,
-            comment.editedAt ?? "",
-            comment.removedAt ?? "",
-          ],
-          seq: simulatedSeq + 1,
-          confId: PUBLIC_CONF_ID,
-          integId: cIntegId,
-          header: cHeader,
-          writerPlanHash: this.#detailBundle.planHash,
-          issuerDid: comment.author.principalDid,
-        });
-        stagedInserts.push({
-          delta: { relationId: COMMENT_REL_ID, tuple: commentTuple, weight: 1 },
+          values: {
+            id: comment.id,
+            topicEntityId: entityId,
+            body: comment.body,
+            authorJson: JSON.stringify(comment.author),
+            createdAt: comment.createdAt,
+            editedAt: comment.editedAt ?? null,
+            removedAt: comment.removedAt ?? null,
+          },
           actorDid: comment.author.principalDid,
+          confId,
+          shapeConfId: confId,
         });
       }
       if (commentMap.size > 0) {
@@ -2951,10 +2339,29 @@ export class CompiledTopicsWorkspace {
         ...(shortName !== undefined ? { shortName } : {}),
         numericId: item.numericId,
         title: item.title,
+        body: item.body,
+        authorKind: item.author.kind,
+        authorName: item.author.name,
+        authorDid: item.author.principalDid,
+        createdAt: item.createdAt,
         lastActivityAt: item.lastActivityAt,
+        lastActivitySeq,
         commentCount: topicActiveComments,
         linkCount: topicActiveLinks,
         confidentiality: conf,
+        archived: false,
+        ...(item.titleUpdatedBy !== undefined
+          ? {
+            titleUpdatedBy: item.titleUpdatedBy,
+            titleUpdatedAt: item.titleUpdatedAt,
+          }
+          : {}),
+        ...(item.bodyUpdatedBy !== undefined
+          ? {
+            bodyUpdatedBy: item.bodyUpdatedBy,
+            bodyUpdatedAt: item.bodyUpdatedAt,
+          }
+          : {}),
       });
 
       const sourceDisplayId = shortName !== undefined
@@ -2968,6 +2375,7 @@ export class CompiledTopicsWorkspace {
         }
         explicitSet.add(targetEntityId);
         explicitCrossrefs += 1;
+        ensureTargetAnchor(targetEntityId);
         const targetDisplayId = this.#displayIdOf(targetEntityId, rawTarget);
         const statementId = `explicit:${entityId}->${targetEntityId}`;
         const record: TopicCrossrefRecord = {
@@ -2982,25 +2390,24 @@ export class CompiledTopicsWorkspace {
           confidentiality: conf,
           excerpt: item.title,
         };
-        crossrefInputs.push({
-          universeId: TOPICS_UNIVERSE_ID,
-          relationId: CROSSREF_REL_ID,
-          subject: topicCapRef(
-            this.#store.spaceDid,
-            entityId,
-            confId,
-            authorIntegId,
-          ),
-          target: topicCapRef(this.#store.spaceDid, targetEntityId),
-          issuerDid: item.author.principalDid,
-          statementId,
-          payload: JSON.stringify(record),
-          payloadConfId: confId,
-          payloadIntegId: authorIntegId,
-          pcConfId: confId,
-          pcIntegId: authorIntegId,
-          actorContext: makeTopicActorContext(item.author.principalDid, nowSec),
-          writerPlanHash: this.#detailBundle.planHash,
+        entries.push({
+          relation: "crossrefs",
+          primaryKey: statementId,
+          values: {
+            stmtId: statementId,
+            subjectCap: topicCap,
+            targetCap: makeEntityCapRef({
+              spaceDid: this.#runtime.spaceDid,
+              entityId: targetEntityId,
+              right: "read",
+              linkConfId: PUBLIC_CONF,
+            }),
+            payload: encodeCrossrefPayload(record),
+            issuerDid: item.author.principalDid,
+          },
+          actorDid: item.author.principalDid,
+          confId,
+          shapeConfId: confId,
         });
       }
       if (explicitSet.size > 0) {
@@ -3009,7 +2416,7 @@ export class CompiledTopicsWorkspace {
 
       for (const [targetEntityId, info] of proseTargets) {
         proseCrossrefs += 1;
-        const issuerIntegId = getAuthoredIntegId(info.issuerDid);
+        ensureTargetAnchor(targetEntityId);
         const statementId = `prose:${entityId}->${targetEntityId}`;
         const record: TopicCrossrefRecord = {
           statementId,
@@ -3023,66 +2430,43 @@ export class CompiledTopicsWorkspace {
           confidentiality: conf,
           excerpt: info.excerpt,
         };
-        crossrefInputs.push({
-          universeId: TOPICS_UNIVERSE_ID,
-          relationId: CROSSREF_REL_ID,
-          subject: topicCapRef(
-            this.#store.spaceDid,
-            entityId,
-            confId,
-            issuerIntegId,
-          ),
-          target: topicCapRef(this.#store.spaceDid, targetEntityId),
-          issuerDid: info.issuerDid,
-          statementId,
-          payload: JSON.stringify(record),
-          payloadConfId: confId,
-          payloadIntegId: issuerIntegId,
-          pcConfId: confId,
-          pcIntegId: issuerIntegId,
-          actorContext: makeTopicActorContext(info.issuerDid, nowSec),
-          writerPlanHash: this.#detailBundle.planHash,
+        entries.push({
+          relation: "crossrefs",
+          primaryKey: statementId,
+          values: {
+            stmtId: statementId,
+            subjectCap: topicCap,
+            targetCap: makeEntityCapRef({
+              spaceDid: this.#runtime.spaceDid,
+              entityId: targetEntityId,
+              right: "read",
+              linkConfId: PUBLIC_CONF,
+            }),
+            payload: encodeCrossrefPayload(record),
+            issuerDid: info.issuerDid,
+          },
+          actorDid: info.issuerDid,
+          confId,
+          shapeConfId: confId,
         });
       }
     }
 
-    this.#counterTuple = this.#buildCounterTuple(
-      BigInt(maxNumericId),
-      simulatedSeq + 1,
-      ALICE_DID,
-    );
-    stagedInserts.push({
-      delta: {
-        relationId: TOPIC_COUNTER_REL_ID,
-        tuple: this.#counterTuple,
-        weight: 1,
+    this.#counterValue = maxNumericId;
+    entries.push({
+      relation: "counters",
+      primaryKey: NAMES_COUNTER_KEY,
+      values: {
+        counterKey: NAMES_COUNTER_KEY,
+        seqValue: BigInt(maxNumericId),
       },
       actorDid: ALICE_DID,
     });
 
-    stagedInserts.sort((a, b) => {
-      if (a.delta.relationId !== b.delta.relationId) {
-        return a.delta.relationId - b.delta.relationId;
-      }
-      return a.delta.tuple.primaryKey < b.delta.tuple.primaryKey
-        ? -1
-        : a.delta.tuple.primaryKey > b.delta.tuple.primaryKey
-        ? 1
-        : 0;
-    });
-    for (const entry of stagedInserts) {
-      pushSpaceDelta(entry.delta, entry.actorDid);
-    }
-
     this.#clockMs = maxActivityMs;
     this.#sortedSummariesCache = undefined;
-
-    if (waves.length > 0) {
-      this.#store.commitGroup(waves, workCounters);
-    }
-    if (crossrefInputs.length > 0) {
-      this.#universe.commitStatementBatch(crossrefInputs, workCounters);
-    }
+    this.#runtime.seedTuples(entries, workCounters);
+    this.#ensureBoardLeases(workCounters);
 
     const elapsedMs = performance.now() - t0;
     const importedTopics = snapshot.topics.length;
@@ -3106,62 +2490,33 @@ export class CompiledTopicsWorkspace {
     };
   }
 
-  /** Seeds `count` synthetic topics via `commitGroup` for scale benchmarks. */
+  /** Seeds `count` synthetic topics via `PlanBundleRuntime.seedTuples()`. */
   seedBulkTopics(
     count: number,
     counters?: WorkCounters,
     options?: { readonly archived?: boolean },
   ): number {
     if (count <= 0) return 0;
-    const waves: CommitWaveInput[] = [];
-    let currentDeltas: ZSetDelta[] = [];
-    let simulatedSeq = this.#store.headSeq();
+    const archived = options?.archived ?? false;
     let archiveClockMs = Date.UTC(2024, 0, 1, 0, 0, 0);
-    const aliceIntegId = this.#internAuthoredBy(ALICE_DID);
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: aliceIntegId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: aliceIntegId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-
-    const pushDelta = (delta: ZSetDelta): void => {
-      if (currentDeltas.length === 0 || currentDeltas.length >= 512) {
-        simulatedSeq += 1;
-        currentDeltas = [];
-        waves.push({
-          eventId: `ev-topic-bulk-${this.#eventSeq++}`,
-          actorDid: ALICE_DID,
-          timeSec: Math.floor(this.#clockMs / 1000),
-          partition: { kind: "space" },
-          deltas: currentDeltas,
-          stagedOutboxIntents: [],
-        });
-      }
-      currentDeltas.push(delta);
-    };
-
-    const prevCounter = this.#counterTuple;
-    let nextNum = slotNum(prevCounter, 1);
+    let nextNum = this.#counterValue;
+    const entries: SeedTupleEntry[] = [];
 
     for (let i = 0; i < count; i++) {
       nextNum += 1;
       const shortName = String(nextNum);
-      const entityId = mintEntityId(
-        this.#wasmEngine,
-        this.#store.spaceDid,
+      const entityId = deriveDeterministicEntityId(
+        this.#runtime.spaceDid,
         "topic:bulk",
         this.#topicMintSeq++,
       );
       this.#entityIdByShortName.set(shortName, entityId);
       this.#shortNameByEntityId.set(entityId, shortName);
 
-      const ts = options?.archived
+      const ts = archived
         ? new Date(archiveClockMs).toISOString()
         : new Date(this.#clockMs).toISOString();
-      if (options?.archived) {
+      if (archived) {
         archiveClockMs += 1000;
       } else {
         this.#clockMs += 1000;
@@ -3170,46 +2525,47 @@ export class CompiledTopicsWorkspace {
       const displayId = `top/${shortName}`;
       const title = `Scale Topic ${displayId}`;
       const body = `Synthetic scale benchmark body for ${displayId}`;
-      const fullTuple = buildTopicEncodedTuple({
-        relationId: TOPIC_REL_ID,
-        primaryKey: entityId,
-        values: [
-          entityId,
-          BigInt(nextNum),
-          title,
-          body,
-          "agent",
-          "bench-bot",
-          ALICE_DID,
-          ts,
-          ts,
-          "public",
-          "{}",
-        ],
-        seq: simulatedSeq + 1,
-        confId: PUBLIC_CONF_ID,
-        integId: aliceIntegId,
-        header,
-        writerPlanHash: this.#boardBundle.planHash,
-        issuerDid: ALICE_DID,
-      });
-      pushDelta({
-        relationId: TOPIC_REL_ID,
-        tuple: fullTuple,
-        weight: 1,
+      const lastActivitySeq = computeActivitySeq(ts, nextNum);
+      const topicCap = makeEntityCapRef({
+        spaceDid: this.#runtime.spaceDid,
+        entityId,
+        right: "read",
+        linkConfId: PUBLIC_CONF,
       });
 
-      const nameTuple = this.#buildNameTuple(
-        shortName,
-        entityId,
-        simulatedSeq + 1,
-        ALICE_DID,
-        aliceIntegId,
-      );
-      pushDelta({
-        relationId: TOPIC_NAMES_REL_ID,
-        tuple: nameTuple,
-        weight: 1,
+      entries.push({
+        relation: "topics",
+        primaryKey: entityId,
+        values: {
+          entityId,
+          numericId: BigInt(nextNum),
+          title,
+          body,
+          authorKind: "agent",
+          authorName: "bench-bot",
+          authorDid: ALICE_DID,
+          createdAt: ts,
+          lastActivityAt: ts,
+          confidentiality: "public",
+          shortName,
+          topicCap,
+          lastActivitySeq,
+          archived,
+          titleUpdatedByJson: "",
+          titleUpdatedAt: "",
+          bodyUpdatedByJson: "",
+          bodyUpdatedAt: "",
+        },
+        actorDid: ALICE_DID,
+      });
+      entries.push({
+        relation: "names",
+        primaryKey: shortName,
+        values: {
+          shortName,
+          memberCap: topicCap,
+        },
+        actorDid: ALICE_DID,
       });
 
       this.#summariesByEntityId.set(entityId, {
@@ -3217,101 +2573,116 @@ export class CompiledTopicsWorkspace {
         shortName,
         numericId: nextNum,
         title,
+        body,
+        authorKind: "agent",
+        authorName: "bench-bot",
+        authorDid: ALICE_DID,
+        createdAt: ts,
         lastActivityAt: ts,
+        lastActivitySeq,
         commentCount: 0,
         linkCount: 0,
         confidentiality: "public",
+        archived,
       });
       this.#bodyMentionsByEntityId.set(entityId, []);
     }
 
-    const nextCounter = this.#buildCounterTuple(
-      BigInt(nextNum),
-      simulatedSeq + 1,
-      ALICE_DID,
-    );
-    pushDelta({
-      relationId: TOPIC_COUNTER_REL_ID,
-      tuple: prevCounter,
-      weight: -1,
+    this.#counterValue = nextNum;
+    entries.push({
+      relation: "counters",
+      primaryKey: NAMES_COUNTER_KEY,
+      values: {
+        counterKey: NAMES_COUNTER_KEY,
+        seqValue: BigInt(nextNum),
+      },
+      actorDid: ALICE_DID,
     });
-    pushDelta({
-      relationId: TOPIC_COUNTER_REL_ID,
-      tuple: nextCounter,
-      weight: 1,
-    });
-    this.#counterTuple = nextCounter;
 
     this.#sortedSummariesCache = undefined;
-    this.#store.commitGroup(waves, counters ?? createWorkCounters());
+    this.#runtime.seedTuples(entries, counters);
     return count;
   }
 
-  #internAuthoredBy(principalDid: string): IntegRecordId {
-    return this.#cfcEngine.integTable.internRecord({
-      valueBound: [authoredByAtom(principalDid)],
-    });
+  /** Alias for `seedBulkTopics(count, counters, { archived: true })`. */
+  seedArchivedHistory(count: number, counters?: WorkCounters): number {
+    return this.seedBulkTopics(count, counters, { archived: true });
   }
 
-  #buildCounterTuple(
-    seqValue: bigint,
-    seq: number,
-    actorDid: string,
-  ): StoredTuple {
-    const integId = this.#internAuthoredBy(actorDid);
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    return buildTopicEncodedTuple({
-      relationId: TOPIC_COUNTER_REL_ID,
-      primaryKey: NAMES_COUNTER_KEY,
-      values: [NAMES_COUNTER_KEY, seqValue],
-      seq,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#boardBundle.planHash,
-      issuerDid: actorDid,
-    });
+  /** Alias for `seedBulkTopics(count, counters)`. */
+  seedTopics(count: number, counters?: WorkCounters): number {
+    return this.seedBulkTopics(count, counters);
   }
 
-  #buildNameTuple(
-    shortName: string,
-    entityId: string,
-    seq: number,
-    actorDid: string,
-    integId: IntegRecordId,
-  ): StoredTuple {
-    const memberCap = topicCapRef(
-      this.#store.spaceDid,
-      entityId,
-      PUBLIC_CONF_ID,
-      integId,
-    );
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    return buildTopicEncodedTuple({
-      relationId: TOPIC_NAMES_REL_ID,
-      primaryKey: shortName,
-      values: [shortName, memberCap],
-      seq,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#boardBundle.planHash,
-      issuerDid: actorDid,
-    });
+  #ensureBoardLeases(counters?: WorkCounters): void {
+    if (this.#boardLeasesAcquired) return;
+    this.#runtime.acquireViewLease("activeTopicsWindow", counters);
+    this.#runtime.acquireViewLease("publicTopicsWindow", counters);
+    this.#boardLeasesAcquired = true;
+  }
+
+  #releaseBoardLeases(): void {
+    if (!this.#boardLeasesAcquired) return;
+    this.#runtime.releaseViewLease("activeTopicsWindow");
+    this.#runtime.releaseViewLease("publicTopicsWindow");
+    this.#boardLeasesAcquired = false;
+  }
+
+  #hasTeamEngClearance(principalDid: string): boolean {
+    if (this.#profiles !== undefined) {
+      return this.#profiles.hasTeamEngClearance(principalDid);
+    }
+    return principalDid === ALICE_DID || principalDid === BOB_DID;
+  }
+
+  #clearanceAtomsFor(
+    principalDid: string,
+    forceTeamEng = false,
+  ): readonly string[] {
+    const atoms: string[] = [];
+    if (forceTeamEng || this.#hasTeamEngClearance(principalDid)) {
+      atoms.push(TEAM_ENG_ATOM);
+    }
+    if (principalDid === ALICE_DID) {
+      atoms.push(OWNER_PRIVATE_ATOM);
+    }
+    return atoms;
+  }
+
+  #resolveAuthor(actorDid: string, agentName?: string): TopicAuthor {
+    const face = this.#profiles?.profileFace(actorDid);
+    if (agentName !== undefined && agentName.trim().length > 0) {
+      return {
+        kind: "agent",
+        name: `${agentName.trim()} (${face?.name ?? actorDid})`,
+        principalDid: actorDid,
+        ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
+      };
+    }
+    return {
+      kind: face !== undefined ? "person" : "legacy",
+      name: face?.name ?? actorDid,
+      principalDid: actorDid,
+      ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
+    };
+  }
+
+  #tickIso(): string {
+    const iso = new Date(this.#clockMs).toISOString();
+    this.#clockMs += 1000;
+    return iso;
+  }
+
+  #requireSummary(topicRef: string): IndexedTopicSummary {
+    const entityId = this.resolveTopicEntityId(topicRef);
+    if (entityId === undefined) {
+      throw new Error(`Topic ${topicRef} not found`);
+    }
+    const summary = this.#summariesByEntityId.get(entityId);
+    if (summary === undefined) {
+      throw new Error(`Topic ${topicRef} not found`);
+    }
+    return summary;
   }
 
   #displayIdOf(entityId: string, fallbackRef?: string): string {
@@ -3334,12 +2705,53 @@ export class CompiledTopicsWorkspace {
     if (isOpaqueEntityId(clean)) {
       return normalizeEntityId(clean);
     }
-    return mintEntityId(
-      this.#wasmEngine,
-      this.#store.spaceDid,
+    return deriveDeterministicEntityId(
+      this.#runtime.spaceDid,
       `dangling-mention:${clean}`,
       0,
     );
+  }
+
+  #indexCreatedTopic(input: {
+    readonly entityId: string;
+    readonly shortName?: string;
+    readonly numericId: number;
+    readonly title: string;
+    readonly body: string;
+    readonly authorKind: TopicAuthor["kind"];
+    readonly authorName: string;
+    readonly authorDid: string;
+    readonly nowIso: string;
+    readonly lastActivitySeq: bigint;
+    readonly confidentiality: "public" | "team-eng";
+  }): void {
+    if (input.shortName !== undefined) {
+      this.#entityIdByShortName.set(input.shortName, input.entityId);
+      this.#shortNameByEntityId.set(input.entityId, input.shortName);
+    }
+    this.#bodyMentionsByEntityId.set(
+      input.entityId,
+      extractTopMentions(input.body),
+    );
+    this.#activeMentionsCache.delete(input.entityId);
+    this.#summariesByEntityId.set(input.entityId, {
+      entityId: input.entityId,
+      ...(input.shortName !== undefined ? { shortName: input.shortName } : {}),
+      numericId: input.numericId,
+      title: input.title,
+      body: input.body,
+      authorKind: input.authorKind,
+      authorName: input.authorName,
+      authorDid: input.authorDid,
+      createdAt: input.nowIso,
+      lastActivityAt: input.nowIso,
+      lastActivitySeq: input.lastActivitySeq,
+      commentCount: 0,
+      linkCount: 0,
+      confidentiality: input.confidentiality,
+      archived: false,
+    });
+    this.#sortedSummariesCache = undefined;
   }
 
   #getSortedSummaries(): readonly IndexedTopicSummary[] {
@@ -3360,7 +2772,7 @@ export class CompiledTopicsWorkspace {
     const cached = this.#linksArrayCache.get(entityId);
     if (cached !== undefined) return cached;
     const map = this.#linksByEntityId.get(entityId);
-    if (!map || map.size === 0) return [];
+    if (map === undefined || map.size === 0) return [];
     const arr = [...map.values()];
     this.#linksArrayCache.set(entityId, arr);
     return arr;
@@ -3370,7 +2782,7 @@ export class CompiledTopicsWorkspace {
     const cached = this.#commentsArrayCache.get(entityId);
     if (cached !== undefined) return cached;
     const map = this.#commentsByEntityId.get(entityId);
-    if (!map || map.size === 0) return [];
+    if (map === undefined || map.size === 0) return [];
     const arr = [...map.values()];
     this.#commentsArrayCache.set(entityId, arr);
     return arr;
@@ -3387,9 +2799,9 @@ export class CompiledTopicsWorkspace {
       set.add(ref);
     }
     const commentsMap = this.#commentsByEntityId.get(entityId);
-    if (commentsMap) {
+    if (commentsMap !== undefined) {
       for (const comment of commentsMap.values()) {
-        if (comment.removedAt) continue;
+        if (comment.removedAt !== undefined) continue;
         for (const ref of this.#commentMentionsById.get(comment.id) ?? []) {
           set.add(ref);
         }
@@ -3400,41 +2812,118 @@ export class CompiledTopicsWorkspace {
     return arr;
   }
 
-  #hydrateIndexesFromStore(): void {
+  #purgeAllRows(counters?: WorkCounters): void {
+    const clearOpts = {
+      viewerDid: ALICE_DID,
+      viewerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      counters,
+    };
+    const relationNames = [
+      "topics",
+      "topicLinks",
+      "topicComments",
+      "names",
+      "counters",
+      "topicTargets",
+    ];
+    for (const rel of relationNames) {
+      for (const row of this.#runtime.scanProjectedRelation(rel, clearOpts)) {
+        const ownerDid =
+          this.#runtime.authoredPrincipalOf(rel, row.primaryKey) ?? ALICE_DID;
+        this.#runtime.dispatchHandler("purgeExistingRow", {
+          callerDid: ownerDid,
+          callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+          args: {
+            relationTag: rel,
+            primaryKey: row.primaryKey,
+          },
+          nowMs: this.#clockMs,
+          counters,
+        });
+      }
+    }
+    const crossrefRows = this.#runtime.scanProjectedRelation("crossrefs", {
+      ...clearOpts,
+      ...(this.#runtime.tupleStore.userHeadSeq(ALICE_DID) > 0
+        ? { includeUserPartitionDid: ALICE_DID }
+        : {}),
+    });
+    for (const row of crossrefRows) {
+      const ownerDid =
+        this.#runtime.authoredPrincipalOf("crossrefs", row.primaryKey) ??
+          ALICE_DID;
+      this.#runtime.dispatchHandler("purgeExistingRow", {
+        callerDid: ownerDid,
+        callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+        args: {
+          relationTag: "crossrefs",
+          primaryKey: row.primaryKey,
+        },
+        nowMs: this.#clockMs,
+        counters,
+      });
+    }
+
+    this.#summariesByEntityId.clear();
     this.#entityIdByShortName.clear();
     this.#shortNameByEntityId.clear();
-    let maxIntegId = 0;
-    const principalByIntegId = new Map<IntegRecordId, string>();
+    this.#sortedSummariesCache = undefined;
+    this.#linksByEntityId.clear();
+    this.#linksArrayCache.clear();
+    this.#commentsByEntityId.clear();
+    this.#commentsArrayCache.clear();
+    this.#explicitMentions.clear();
+    this.#bodyMentionsByEntityId.clear();
+    this.#commentMentionsById.clear();
+    this.#activeMentionsCache.clear();
+    this.#counterValue = 0;
+  }
 
-    for (const nt of this.#store.scanRelation(TOPIC_NAMES_REL_ID)) {
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(nt, undefined, principalByIntegId),
-      );
-      const shortName = slotStr(nt, 0);
-      const cap = slotCap(nt, 1);
-      if (shortName.length > 0 && cap !== undefined) {
+  #hydrateFromRuntime(): void {
+    const readOpts = {
+      viewerDid: ALICE_DID,
+      viewerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+    };
+
+    for (const nt of this.#runtime.scanProjectedRelation("names", readOpts)) {
+      const shortName = typeof nt.record.shortName === "string"
+        ? nt.record.shortName
+        : "";
+      const cap = nt.record.memberCap;
+      if (shortName.length > 0 && isCapValue(cap)) {
         this.#entityIdByShortName.set(shortName, cap.handleId);
         this.#shortNameByEntityId.set(cap.handleId, shortName);
       }
     }
 
-    let maxNum = 0;
-    for (const lt of this.#store.scanRelation(LINK_REL_ID)) {
-      const entityId = slotStr(lt, 1);
-      const removedAt = slotOptStr(lt, 7);
-      const addedBy = parseTopicAuthor(slotStr(lt, 5));
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(lt, addedBy.principalDid, principalByIntegId),
-      );
+    for (
+      const lt of this.#runtime.scanProjectedRelation("topicLinks", readOpts)
+    ) {
+      const id = typeof lt.record.id === "string"
+        ? lt.record.id
+        : lt.primaryKey;
+      const entityId = typeof lt.record.topicEntityId === "string"
+        ? lt.record.topicEntityId
+        : "";
+      const authorRaw = typeof lt.record.authorJson === "string"
+        ? lt.record.authorJson
+        : "";
+      const addedBy = parseTopicAuthor(authorRaw) ?? {
+        kind: "legacy",
+        name: "Unknown",
+        principalDid: "",
+      };
+      const removedAt = typeof lt.record.removedAt === "string" &&
+          lt.record.removedAt.length > 0
+        ? lt.record.removedAt
+        : undefined;
       const link: TopicLink = {
-        id: slotStr(lt, 0),
-        kind: slotStr(lt, 2),
-        url: slotStr(lt, 3),
-        label: slotStr(lt, 4),
+        id,
+        kind: typeof lt.record.kind === "string" ? lt.record.kind : "web",
+        url: typeof lt.record.url === "string" ? lt.record.url : "",
+        label: typeof lt.record.label === "string" ? lt.record.label : "",
         addedBy,
-        addedAt: slotStr(lt, 6),
+        addedAt: typeof lt.record.addedAt === "string" ? lt.record.addedAt : "",
         ...(removedAt !== undefined ? { removedAt } : {}),
       };
       const map = this.#linksByEntityId.get(entityId) ?? new Map();
@@ -3443,659 +2932,169 @@ export class CompiledTopicsWorkspace {
       this.#linkSeq += 1;
     }
 
-    for (const ct of this.#store.scanRelation(COMMENT_REL_ID)) {
-      const entityId = slotStr(ct, 1);
-      const editedAt = slotOptStr(ct, 5);
-      const removedAt = slotOptStr(ct, 6);
-      const author = parseTopicAuthor(slotStr(ct, 3));
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(ct, author.principalDid, principalByIntegId),
-      );
+    for (
+      const ct of this.#runtime.scanProjectedRelation(
+        "topicComments",
+        readOpts,
+      )
+    ) {
+      const id = typeof ct.record.id === "string"
+        ? ct.record.id
+        : ct.primaryKey;
+      const entityId = typeof ct.record.topicEntityId === "string"
+        ? ct.record.topicEntityId
+        : "";
+      const body = typeof ct.record.body === "string" ? ct.record.body : "";
+      const authorRaw = typeof ct.record.authorJson === "string"
+        ? ct.record.authorJson
+        : "";
+      const author = parseTopicAuthor(authorRaw) ?? {
+        kind: "legacy",
+        name: "Unknown",
+        principalDid: "",
+      };
+      const editedAt = typeof ct.record.editedAt === "string" &&
+          ct.record.editedAt.length > 0
+        ? ct.record.editedAt
+        : undefined;
+      const removedAt = typeof ct.record.removedAt === "string" &&
+          ct.record.removedAt.length > 0
+        ? ct.record.removedAt
+        : undefined;
       const comment: TopicComment = {
-        id: slotStr(ct, 0),
-        body: slotStr(ct, 2),
+        id,
+        body,
         author,
-        createdAt: slotStr(ct, 4),
+        createdAt: typeof ct.record.createdAt === "string"
+          ? ct.record.createdAt
+          : "",
         ...(editedAt !== undefined ? { editedAt } : {}),
         ...(removedAt !== undefined ? { removedAt } : {}),
       };
       const map = this.#commentsByEntityId.get(entityId) ?? new Map();
       map.set(comment.id, comment);
       this.#commentsByEntityId.set(entityId, map);
-      this.#commentMentionsById.set(
-        comment.id,
-        extractAllTopMentionsWithWasm(this.#wasmEngine, comment.body),
-      );
+      this.#commentMentionsById.set(comment.id, extractTopMentions(body));
       this.#commentSeq += 1;
     }
 
-    for (const tt of this.#store.scanRelation(TOPIC_REL_ID)) {
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(tt, slotStr(tt, 6), principalByIntegId),
-      );
-      const entityId = slotStr(tt, 0);
-      const numericId = slotNum(tt, 1);
+    let maxNum = 0;
+    for (const tt of this.#runtime.scanProjectedRelation("topics", readOpts)) {
+      const entityId = tt.primaryKey;
+      const numericId = typeof tt.record.numericId === "bigint"
+        ? Number(tt.record.numericId)
+        : typeof tt.record.numericId === "number"
+        ? tt.record.numericId
+        : 0;
       if (numericId > maxNum) maxNum = numericId;
-      const shortName = this.#shortNameByEntityId.get(entityId) ??
+      const shortName = (typeof tt.record.shortName === "string" &&
+          tt.record.shortName.length > 0
+        ? tt.record.shortName
+        : undefined) ??
+        this.#shortNameByEntityId.get(entityId) ??
         (numericId > 0 ? String(numericId) : undefined);
       if (shortName !== undefined) {
         this.#entityIdByShortName.set(shortName, entityId);
         this.#shortNameByEntityId.set(entityId, shortName);
       }
 
-      const body = slotStr(tt, 3);
-      this.#bodyMentionsByEntityId.set(
-        entityId,
-        extractAllTopMentionsWithWasm(this.#wasmEngine, body),
-      );
-      const metaRaw = slotStr(tt, 10);
-      if (metaRaw && metaRaw !== "{}") {
-        try {
-          const parsedMeta: unknown = JSON.parse(metaRaw);
-          if (isObjectNotArray(parsedMeta)) {
-            this.#topicMetaByEntityId.set(entityId, {
-              ...(parsedMeta.titleUpdatedBy !== undefined
-                ? {
-                  titleUpdatedBy: parseSnapshotAuthor(
-                    parsedMeta.titleUpdatedBy,
-                  ),
-                  titleUpdatedAt: typeof parsedMeta.titleUpdatedAt === "string"
-                    ? parsedMeta.titleUpdatedAt
-                    : undefined,
-                }
-                : {}),
-              ...(parsedMeta.bodyUpdatedBy !== undefined
-                ? {
-                  bodyUpdatedBy: parseSnapshotAuthor(parsedMeta.bodyUpdatedBy),
-                  bodyUpdatedAt: typeof parsedMeta.bodyUpdatedAt === "string"
-                    ? parsedMeta.bodyUpdatedAt
-                    : undefined,
-                }
-                : {}),
-            });
-          }
-        } catch {
-          // Ignore malformed persisted metadata JSON.
-        }
-      }
-      let activeCommentCount = 0;
+      const body = typeof tt.record.body === "string" ? tt.record.body : "";
+      this.#bodyMentionsByEntityId.set(entityId, extractTopMentions(body));
+
+      let activeComments = 0;
       for (const c of this.#commentsByEntityId.get(entityId)?.values() ?? []) {
-        if (!c.removedAt) activeCommentCount += 1;
+        if (c.removedAt === undefined) activeComments += 1;
       }
-      let activeLinkCount = 0;
+      let activeLinks = 0;
       for (const l of this.#linksByEntityId.get(entityId)?.values() ?? []) {
-        if (!l.removedAt) activeLinkCount += 1;
+        if (l.removedAt === undefined) activeLinks += 1;
       }
+
+      const titleUpdatedBy = typeof tt.record.titleUpdatedByJson === "string"
+        ? parseTopicAuthor(tt.record.titleUpdatedByJson)
+        : undefined;
+      const titleUpdatedAt = typeof tt.record.titleUpdatedAt === "string" &&
+          tt.record.titleUpdatedAt.length > 0
+        ? tt.record.titleUpdatedAt
+        : undefined;
+      const bodyUpdatedBy = typeof tt.record.bodyUpdatedByJson === "string"
+        ? parseTopicAuthor(tt.record.bodyUpdatedByJson)
+        : undefined;
+      const bodyUpdatedAt = typeof tt.record.bodyUpdatedAt === "string" &&
+          tt.record.bodyUpdatedAt.length > 0
+        ? tt.record.bodyUpdatedAt
+        : undefined;
+      const lastActivityAt = typeof tt.record.lastActivityAt === "string"
+        ? tt.record.lastActivityAt
+        : "";
+      const lastActivitySeq = typeof tt.record.lastActivitySeq === "bigint"
+        ? tt.record.lastActivitySeq
+        : computeActivitySeq(lastActivityAt, numericId);
+
       this.#summariesByEntityId.set(entityId, {
         entityId,
         ...(shortName !== undefined ? { shortName } : {}),
         numericId,
-        title: slotStr(tt, 2),
-        lastActivityAt: slotStr(tt, 8),
-        commentCount: activeCommentCount,
-        linkCount: activeLinkCount,
-        confidentiality: toConfidentiality(slotStr(tt, 9)),
-      });
-    }
-
-    for (const xt of this.#store.scanRelation(CROSSREF_REL_ID)) {
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(xt, xt.issuerDid, principalByIntegId),
-      );
-    }
-
-    const storedCounter = this.#store.getTuple(
-      TOPIC_COUNTER_REL_ID,
-      NAMES_COUNTER_KEY,
-    );
-    if (storedCounter) {
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(
-          storedCounter,
-          storedCounter.issuerDid,
-          principalByIntegId,
+        title: typeof tt.record.title === "string" ? tt.record.title : "",
+        body,
+        authorKind: toAuthorKind(
+          typeof tt.record.authorKind === "string" ? tt.record.authorKind : "",
         ),
-      );
-      this.#counterTuple = storedCounter;
-    } else {
-      this.#counterTuple = this.#buildCounterTuple(
-        BigInt(maxNum),
-        this.#store.headSeq(),
-        ALICE_DID,
-      );
+        authorName: typeof tt.record.authorName === "string"
+          ? tt.record.authorName
+          : "",
+        authorDid: typeof tt.record.authorDid === "string"
+          ? tt.record.authorDid
+          : "",
+        createdAt: typeof tt.record.createdAt === "string"
+          ? tt.record.createdAt
+          : "",
+        lastActivityAt,
+        lastActivitySeq,
+        commentCount: activeComments,
+        linkCount: activeLinks,
+        confidentiality: toConfidentiality(
+          typeof tt.record.confidentiality === "string"
+            ? tt.record.confidentiality
+            : "public",
+        ),
+        archived: tt.record.archived === true,
+        ...(titleUpdatedBy !== undefined && titleUpdatedAt !== undefined
+          ? { titleUpdatedBy, titleUpdatedAt }
+          : {}),
+        ...(bodyUpdatedBy !== undefined && bodyUpdatedAt !== undefined
+          ? { bodyUpdatedBy, bodyUpdatedAt }
+          : {}),
+      });
     }
-    hydratePersistedIntegTable(
-      this.#cfcEngine.integTable,
-      maxIntegId,
-      principalByIntegId,
+
+    for (
+      const xt of this.#runtime.scanProjectedRelation("crossrefs", readOpts)
+    ) {
+      const payload = typeof xt.record.payload === "string"
+        ? xt.record.payload
+        : "";
+      const parsed = parseCrossrefPayload(payload);
+      if (parsed !== undefined && parsed.kind === "explicit-mention") {
+        const set = this.#explicitMentions.get(parsed.sourceEntityId) ??
+          new Set();
+        set.add(parsed.targetEntityId);
+        this.#explicitMentions.set(parsed.sourceEntityId, set);
+      }
+    }
+
+    const counterProj = this.#runtime.getProjectedTuple(
+      "counters",
+      NAMES_COUNTER_KEY,
+      readOpts,
     );
+    const seqVal = counterProj?.record.seqValue;
+    this.#counterValue = typeof seqVal === "bigint"
+      ? Number(seqVal)
+      : typeof seqVal === "number"
+      ? seqVal
+      : maxNum;
     this.#sortedSummariesCache = undefined;
-  }
-
-  #displayBoundaryFor(principalDid: string): BoundaryProfile {
-    const atoms = [
-      cfcAtom.user(principalDid),
-      cfcAtom.personalSpace(principalDid),
-      ...(this.#hasTeamEngClearance(principalDid)
-        ? [cfcAtom.concept(TEAM_ENG_CONCEPT)]
-        : []),
-    ];
-    const ceilingConfId = this.#cfcEngine.confInterner.intern(atoms);
-    return {
-      boundaryProfileId: `topics:display:${principalDid}:${ceilingConfId}`,
-      sinkClass: "display",
-      sinkName: "render",
-      fieldRole: "content",
-      ceilingConfId,
-    };
-  }
-
-  #hasTeamEngClearance(principalDid: string): boolean {
-    if (this.#profiles) {
-      return this.#profiles.hasTeamEngClearance(principalDid);
-    }
-    return principalDid === ALICE_DID || principalDid === BOB_DID;
-  }
-
-  #resolveAuthor(actorDid: string, agentName?: string): TopicAuthor {
-    const face = this.#profiles?.profileFace(actorDid);
-    if (agentName && agentName.trim().length > 0) {
-      return {
-        kind: "agent",
-        name: `${agentName.trim()} (${face?.name ?? actorDid})`,
-        principalDid: actorDid,
-        ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
-      };
-    }
-    return {
-      kind: face ? "person" : "legacy",
-      name: face?.name ?? actorDid,
-      principalDid: actorDid,
-      ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
-    };
-  }
-
-  #createTopicInternal(input: {
-    readonly title: string;
-    readonly body: string;
-    readonly author: TopicAuthor;
-    readonly confidentiality: "public" | "team-eng";
-    readonly numbered: boolean;
-    readonly explicitEntityId?: string;
-    readonly skipProseCommit?: boolean;
-    readonly counters?: WorkCounters;
-  }): TopicRecord {
-    const entityId = input.explicitEntityId !== undefined
-      ? normalizeEntityId(input.explicitEntityId)
-      : mintEntityId(
-        this.#wasmEngine,
-        this.#store.spaceDid,
-        "topic",
-        this.#topicMintSeq++,
-      );
-
-    let shortName: string | undefined;
-    let numericId = 0;
-    const extraDeltas: ZSetDelta[] = [];
-    const nextSeq = this.#store.headSeq() + 1;
-    const authorIntegId = this.#internAuthoredBy(input.author.principalDid);
-
-    if (input.numbered) {
-      const allocOut = this.#wasmEngine.executeFunction({
-        func: NEXT_TOPIC_SEQ_SSA,
-        eventId: `ev-topic-seq-${this.#eventSeq}`,
-        commitSeq: nextSeq,
-        args: [],
-        baseTuples: [this.#counterTuple],
-      });
-      if (!allocOut.ok || allocOut.writtenTuples.length !== 1) {
-        throw new Error(
-          allocOut.fault?.message ?? "WASM transactional counter alloc failed",
-        );
-      }
-      const nextVal = allocOut.returnValue?.value;
-      numericId = typeof nextVal === "bigint" ? Number(nextVal) : 0;
-      shortName = String(numericId);
-
-      const updatedCounter = this.#buildCounterTuple(
-        BigInt(numericId),
-        nextSeq,
-        input.author.principalDid,
-      );
-      extraDeltas.push(
-        {
-          relationId: TOPIC_COUNTER_REL_ID,
-          tuple: this.#counterTuple,
-          weight: -1,
-        },
-        {
-          relationId: TOPIC_COUNTER_REL_ID,
-          tuple: updatedCounter,
-          weight: 1,
-        },
-      );
-      this.#counterTuple = updatedCounter;
-
-      const nameTuple = this.#buildNameTuple(
-        shortName,
-        entityId,
-        nextSeq,
-        input.author.principalDid,
-        authorIntegId,
-      );
-      extraDeltas.push({
-        relationId: TOPIC_NAMES_REL_ID,
-        tuple: nameTuple,
-        weight: 1,
-      });
-      this.#entityIdByShortName.set(shortName, entityId);
-      this.#shortNameByEntityId.set(entityId, shortName);
-    }
-
-    const nowIso = this.#tickIso();
-    const bodyMentions = extractAllTopMentionsWithWasm(
-      this.#wasmEngine,
-      input.body,
-    );
-    this.#bodyMentionsByEntityId.set(entityId, bodyMentions);
-
-    this.#writeTopicTuple({
-      entityId,
-      shortName,
-      numericId,
-      title: input.title,
-      body: input.body,
-      authorKind: input.author.kind,
-      authorName: input.author.name,
-      authorDid: input.author.principalDid,
-      createdAt: nowIso,
-      lastActivityAt: nowIso,
-      confidentiality: input.confidentiality,
-      actorDid: input.author.principalDid,
-      extraDeltas,
-      counters: input.counters,
-    });
-
-    if (!input.skipProseCommit) {
-      this.#commitProseMentions({
-        sourceEntityId: entityId,
-        sourceTitle: input.title,
-        issuerDid: input.author.principalDid,
-        targets: bodyMentions,
-        excerptText: input.body,
-        confidentiality: input.confidentiality,
-        counters: input.counters,
-      });
-    }
-    return this.getTopic(entityId, input.author.principalDid)!;
-  }
-
-  #commitProseMentions(input: {
-    readonly sourceEntityId: string;
-    readonly sourceTitle: string;
-    readonly issuerDid: string;
-    readonly targets: readonly string[];
-    readonly excerptText: string;
-    readonly confidentiality: "public" | "team-eng";
-    readonly counters?: WorkCounters;
-  }): void {
-    for (const rawTargetRef of input.targets) {
-      const targetEntityId = this.#resolveOrMintMentionEntityId(rawTargetRef);
-      if (targetEntityId === input.sourceEntityId) continue;
-      this.#commitMentionStatement({
-        sourceEntityId: input.sourceEntityId,
-        sourceTitle: input.sourceTitle,
-        targetEntityId,
-        targetDisplayOverride: rawTargetRef,
-        issuerDid: input.issuerDid,
-        statementId: `prose:${input.sourceEntityId}->${targetEntityId}`,
-        kind: "prose-mention",
-        confidentiality: input.confidentiality,
-        excerpt: input.excerptText.slice(0, 120),
-        counters: input.counters,
-      });
-    }
-  }
-
-  #commitMentionStatement(input: {
-    readonly sourceEntityId: string;
-    readonly sourceDisplayOverride?: string;
-    readonly sourceTitle: string;
-    readonly targetEntityId: string;
-    readonly targetDisplayOverride?: string;
-    readonly issuerDid: string;
-    readonly statementId: string;
-    readonly kind: TopicCrossrefRecord["kind"];
-    readonly confidentiality: TopicCrossrefRecord["confidentiality"];
-    readonly excerpt: string;
-    readonly counters?: WorkCounters;
-  }): void {
-    const payloadConfId = input.confidentiality === "private"
-      ? this.#alicePrivateConfId
-      : input.confidentiality === "team-eng"
-      ? this.#teamEngConfId
-      : PUBLIC_CONF_ID;
-    const authoredIntegId = this.#internAuthoredBy(input.issuerDid);
-    const sourceTopicId = input.sourceDisplayOverride ??
-      this.#displayIdOf(input.sourceEntityId);
-    const targetTopicId = this.#displayIdOf(
-      input.targetEntityId,
-      input.targetDisplayOverride,
-    );
-    const record: TopicCrossrefRecord = {
-      statementId: input.statementId,
-      sourceTopicId,
-      sourceEntityId: input.sourceEntityId,
-      sourceTitle: input.sourceTitle,
-      targetTopicId,
-      targetEntityId: input.targetEntityId,
-      issuerDid: input.issuerDid,
-      kind: input.kind,
-      confidentiality: input.confidentiality,
-      excerpt: input.excerpt,
-    };
-    const res = this.#universe.commitStatement({
-      universeId: TOPICS_UNIVERSE_ID,
-      relationId: CROSSREF_REL_ID,
-      subject: topicCapRef(
-        this.#store.spaceDid,
-        input.sourceEntityId,
-        payloadConfId,
-        authoredIntegId,
-      ),
-      target: topicCapRef(this.#store.spaceDid, input.targetEntityId),
-      issuerDid: input.issuerDid,
-      statementId: input.statementId,
-      payload: JSON.stringify(record),
-      payloadConfId,
-      payloadIntegId: authoredIntegId,
-      pcConfId: payloadConfId,
-      pcIntegId: authoredIntegId,
-      actorContext: makeTopicActorContext(
-        input.issuerDid,
-        Math.floor(this.#clockMs / 1000),
-      ),
-      writerPlanHash: this.#detailBundle.planHash,
-      counters: input.counters,
-    });
-    if (!res.permitted) {
-      throw new Error(`Statement commit refused: ${res.reason}`);
-    }
-  }
-
-  #requireTopicTuple(topicRef: string): StoredTuple {
-    const entityId = this.resolveTopicEntityId(topicRef);
-    if (!entityId) {
-      throw new Error(`Topic ${topicRef} not found`);
-    }
-    const tuple = this.#store.getTuple(TOPIC_REL_ID, entityId);
-    if (!tuple) {
-      throw new Error(`Topic ${topicRef} not found`);
-    }
-    return tuple;
-  }
-
-  #tickIso(): string {
-    const iso = new Date(this.#clockMs).toISOString();
-    this.#clockMs += 1000;
-    return iso;
-  }
-
-  #touchTopicActivity(
-    existing: StoredTuple,
-    lastActivityAt: string,
-    actorDid: string,
-    counters?: WorkCounters,
-  ): void {
-    const entityId = existing.primaryKey;
-    this.#writeTopicTuple({
-      entityId,
-      shortName: this.#shortNameByEntityId.get(entityId),
-      numericId: slotNum(existing, 1),
-      title: slotStr(existing, 2),
-      body: slotStr(existing, 3),
-      authorKind: toAuthorKind(slotStr(existing, 4)),
-      authorName: slotStr(existing, 5),
-      authorDid: slotStr(existing, 6),
-      createdAt: slotStr(existing, 7),
-      lastActivityAt,
-      confidentiality: toConfidentiality(slotStr(existing, 9)),
-      actorDid,
-      counters,
-    });
-  }
-
-  #writeTopicTuple(input: {
-    readonly entityId: string;
-    readonly shortName?: string;
-    readonly numericId: number;
-    readonly title: string;
-    readonly body: string;
-    readonly authorKind: TopicAuthor["kind"];
-    readonly authorName: string;
-    readonly authorDid: string;
-    readonly createdAt: string;
-    readonly lastActivityAt: string;
-    readonly confidentiality: "public" | "team-eng";
-    readonly actorDid: string;
-    readonly extraDeltas?: readonly ZSetDelta[];
-    readonly counters?: WorkCounters;
-  }): void {
-    const confId = input.confidentiality === "team-eng"
-      ? this.#teamEngConfId
-      : PUBLIC_CONF_ID;
-    const integId = this.#internAuthoredBy(input.authorDid);
-    const values = [
-      input.entityId,
-      BigInt(input.numericId),
-      input.title,
-      input.body,
-      input.authorKind,
-      input.authorName,
-      input.authorDid,
-      input.createdAt,
-      input.lastActivityAt,
-      input.confidentiality,
-      JSON.stringify(this.#topicMetaByEntityId.get(input.entityId) ?? {}),
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: confId,
-      declaredIntegId: integId,
-      derivedConfId: confId,
-      derivedIntegId: integId,
-      shapeConfId: confId,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildTopicEncodedTuple({
-      relationId: TOPIC_REL_ID,
-      primaryKey: input.entityId,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId,
-      integId,
-      header,
-      writerPlanHash: this.#boardBundle.planHash,
-      issuerDid: input.actorDid,
-    });
-    const existing = this.#store.getTuple(TOPIC_REL_ID, input.entityId);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        ...(input.extraDeltas ?? []),
-        { relationId: TOPIC_REL_ID, tuple: existing, weight: -1 },
-        { relationId: TOPIC_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [
-        ...(input.extraDeltas ?? []),
-        { relationId: TOPIC_REL_ID, tuple: fullTuple, weight: 1 },
-      ];
-
-    this.#store.commitWave(
-      {
-        eventId: `ev-topic-${this.#eventSeq++}`,
-        actorDid: input.actorDid,
-        timeSec: Math.floor(this.#clockMs / 1000),
-        partition: { kind: "space" },
-        deltas,
-        stagedOutboxIntents: [],
-      },
-      input.counters ?? createWorkCounters(),
-    );
-
-    const prevSummary = this.#summariesByEntityId.get(input.entityId);
-    this.#summariesByEntityId.set(input.entityId, {
-      entityId: input.entityId,
-      ...(input.shortName !== undefined ? { shortName: input.shortName } : {}),
-      numericId: input.numericId,
-      title: input.title,
-      lastActivityAt: input.lastActivityAt,
-      commentCount: prevSummary?.commentCount ?? 0,
-      linkCount: prevSummary?.linkCount ?? 0,
-      confidentiality: input.confidentiality,
-    });
-    this.#sortedSummariesCache = undefined;
-  }
-
-  #writeLinkTuple(entityId: string, link: TopicLink, actorDid: string): void {
-    const integId = this.#internAuthoredBy(actorDid);
-    const values = [
-      link.id,
-      entityId,
-      link.kind,
-      link.url,
-      link.label,
-      JSON.stringify(link.addedBy),
-      link.addedAt,
-      link.removedAt ?? "",
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildTopicEncodedTuple({
-      relationId: LINK_REL_ID,
-      primaryKey: link.id,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#detailBundle.planHash,
-      issuerDid: actorDid,
-    });
-    const existing = this.#store.getTuple(LINK_REL_ID, link.id);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: LINK_REL_ID, tuple: existing, weight: -1 },
-        { relationId: LINK_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: LINK_REL_ID, tuple: fullTuple, weight: 1 }];
-
-    this.#store.commitWave({
-      eventId: `ev-topic-link-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: Math.floor(this.#clockMs / 1000),
-      partition: { kind: "space" },
-      deltas,
-      stagedOutboxIntents: [],
-    });
-
-    const map = this.#linksByEntityId.get(entityId) ?? new Map();
-    map.set(link.id, link);
-    this.#linksByEntityId.set(entityId, map);
-    this.#linksArrayCache.delete(entityId);
-    const summary = this.#summariesByEntityId.get(entityId);
-    if (summary) {
-      let activeLinkCount = 0;
-      for (const l of map.values()) {
-        if (!l.removedAt) activeLinkCount += 1;
-      }
-      this.#summariesByEntityId.set(entityId, {
-        ...summary,
-        linkCount: activeLinkCount,
-      });
-      this.#sortedSummariesCache = undefined;
-    }
-  }
-
-  #writeCommentTuple(
-    entityId: string,
-    comment: TopicComment,
-    actorDid: string,
-    counters?: WorkCounters,
-  ): void {
-    const integId = this.#internAuthoredBy(actorDid);
-    const values = [
-      comment.id,
-      entityId,
-      comment.body,
-      JSON.stringify(comment.author),
-      comment.createdAt,
-      comment.editedAt ?? "",
-      comment.removedAt ?? "",
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildTopicEncodedTuple({
-      relationId: COMMENT_REL_ID,
-      primaryKey: comment.id,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#detailBundle.planHash,
-      issuerDid: actorDid,
-    });
-    const existing = this.#store.getTuple(COMMENT_REL_ID, comment.id);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: COMMENT_REL_ID, tuple: existing, weight: -1 },
-        { relationId: COMMENT_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: COMMENT_REL_ID, tuple: fullTuple, weight: 1 }];
-
-    this.#store.commitWave(
-      {
-        eventId: `ev-topic-comment-${this.#eventSeq++}`,
-        actorDid,
-        timeSec: Math.floor(this.#clockMs / 1000),
-        partition: { kind: "space" },
-        deltas,
-        stagedOutboxIntents: [],
-      },
-      counters ?? createWorkCounters(),
-    );
-
-    const map = this.#commentsByEntityId.get(entityId) ?? new Map();
-    map.set(comment.id, comment);
-    this.#commentsByEntityId.set(entityId, map);
-    this.#commentsArrayCache.delete(entityId);
-    const summary = this.#summariesByEntityId.get(entityId);
-    if (summary) {
-      let activeCommentCount = 0;
-      for (const c of map.values()) {
-        if (!c.removedAt) activeCommentCount += 1;
-      }
-      this.#summariesByEntityId.set(entityId, {
-        ...summary,
-        commentCount: activeCommentCount,
-      });
-      this.#sortedSummariesCache = undefined;
-    }
   }
 
   #seedInitialTopics(): void {
@@ -4162,33 +3161,54 @@ export class CompiledTopicsWorkspace {
     const createdSeeds: TopicRecord[] = [];
     for (const seed of seeds) {
       createdSeeds.push(
-        this.#createTopicInternal({
+        this.submitTopic({
+          actorDid: seed.actorDid,
           title: seed.title,
           body: seed.body,
-          author: {
-            kind: "person",
-            name: this.#profiles?.profileFace(seed.actorDid)?.name ??
-              seed.actorDid,
-            principalDid: seed.actorDid,
-          },
           confidentiality: seed.confidentiality,
-          numbered: true,
-          skipProseCommit: true,
         }),
       );
     }
 
-    // Commit prose mentions once all 7 seeded topics are registered in NamesMap.
+    // Resolve forward @top/N prose mentions on earlier seeded topics once all
+    // 7 seeded topics exist in userland NamesMap.
     for (const rec of createdSeeds) {
       const mentions = this.#bodyMentionsByEntityId.get(rec.entityId) ?? [];
-      if (mentions.length > 0) {
-        this.#commitProseMentions({
-          sourceEntityId: rec.entityId,
-          sourceTitle: rec.title,
-          issuerDid: rec.author.principalDid,
-          targets: mentions,
-          excerptText: rec.body,
-          confidentiality: rec.confidentiality,
+      for (const rawTarget of mentions) {
+        const targetEntityId = this.resolveTopicEntityId(rawTarget);
+        if (targetEntityId === undefined || targetEntityId === rec.entityId) {
+          continue;
+        }
+        const confId = rec.confidentiality === "team-eng"
+          ? TEAM_ENG_CONF
+          : PUBLIC_CONF;
+        this.#runtime.dispatchHandler("mentionTopic", {
+          callerDid: rec.author.principalDid,
+          callerClearanceAtoms: this.#clearanceAtomsFor(
+            rec.author.principalDid,
+            confId === TEAM_ENG_CONF,
+          ),
+          args: {
+            sourceCap: makeEntityCapRef({
+              spaceDid: this.#runtime.spaceDid,
+              entityId: rec.entityId,
+              right: "read",
+              linkConfId: confId,
+            }),
+            targetCap: makeEntityCapRef({
+              spaceDid: this.#runtime.spaceDid,
+              entityId: targetEntityId,
+              right: "read",
+              linkConfId: PUBLIC_CONF,
+            }),
+            stmtKind: "prose-mention",
+            sourceTopicId: rec.id,
+            sourceTitle: rec.title,
+            targetTopicId: this.#displayIdOf(targetEntityId, rawTarget),
+            confidentiality: rec.confidentiality,
+            excerpt: rec.body.slice(0, 120),
+          },
+          nowMs: this.#clockMs,
         });
       }
     }
@@ -4207,22 +3227,73 @@ export class CompiledTopicsWorkspace {
     });
 
     const top7EntityId = this.resolveTopicEntityId("top/7")!;
-    const aliceDraftEntityId = mintEntityId(
-      this.#wasmEngine,
-      this.#store.spaceDid,
+    const aliceDraftEntityId = deriveDeterministicEntityId(
+      this.#runtime.spaceDid,
       "topic:alice-private-draft",
       0,
     );
-    this.#commitMentionStatement({
-      sourceEntityId: aliceDraftEntityId,
-      sourceTitle: "Alice's Private Security Audit Draft",
-      targetEntityId: top7EntityId,
-      issuerDid: ALICE_DID,
-      statementId: `private:${aliceDraftEntityId}-${this
-        .#stmtSeq++}->${top7EntityId}`,
-      kind: "private-note",
-      confidentiality: "private",
-      excerpt: "Private review checklist targeting @top/7 before release.",
+    this.#runtime.dispatchHandler("mentionTopic", {
+      callerDid: ALICE_DID,
+      callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      args: {
+        sourceCap: makeEntityCapRef({
+          spaceDid: this.#runtime.spaceDid,
+          entityId: aliceDraftEntityId,
+          right: "read",
+          linkConfId: PRIVATE_NOTE_CONF,
+        }),
+        targetCap: makeEntityCapRef({
+          spaceDid: this.#runtime.spaceDid,
+          entityId: top7EntityId,
+          right: "read",
+          linkConfId: PUBLIC_CONF,
+        }),
+        stmtKind: "private-note",
+        sourceTopicId: aliceDraftEntityId,
+        sourceTitle: "Alice's Private Security Audit Draft",
+        targetTopicId: "top/7",
+        confidentiality: "private",
+        excerpt: "Private review checklist targeting @top/7 before release.",
+      },
+      nowMs: this.#clockMs,
+    });
+  }
+
+  //
+  // Static members
+  //
+
+  /** Compiles `topics.tsx` and `topic-detail.tsx` into a live workspace. */
+  static async create(options?: {
+    readonly profiles?: CompiledProfileWorkspace;
+    readonly spaceDid?: string;
+    readonly dbPath?: string;
+    readonly seedDefault?: boolean;
+  }): Promise<CompiledTopicsWorkspace> {
+    const boardBundle = compilePatternSource({
+      file: "patterns/topics.tsx",
+      sourceText: TOPICS_PATTERN_SOURCE,
+      patternName: "Topics",
+    });
+    const detailBundle = compilePatternSource({
+      file: "patterns/topic-detail.tsx",
+      sourceText: TOPIC_DETAIL_PATTERN_SOURCE,
+      patternName: "Topic",
+    });
+    const runtime = await PlanBundleRuntime.create({
+      bundle: boardBundle,
+      spaceDid: options?.spaceDid ?? "did:key:space:topics",
+      dbPath: options?.dbPath ?? ":memory:",
+      confidentialityAtomsById: {
+        [TEAM_ENG_CONF]: [TEAM_ENG_ATOM],
+        [PRIVATE_NOTE_CONF]: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      },
+    });
+    return new CompiledTopicsWorkspace({
+      runtime,
+      detailBundle,
+      profiles: options?.profiles,
+      seedDefault: options?.seedDefault ?? true,
     });
   }
 }

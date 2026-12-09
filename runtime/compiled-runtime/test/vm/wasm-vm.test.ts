@@ -9,13 +9,23 @@ import {
   mintEntityId,
   normalizeEntityId,
 } from "../../src/patterns/mod.ts";
-import type { StoredTuple, TypedSsaFunction } from "../../src/types.ts";
+import type {
+  HandlerManifest,
+  PlanBundle,
+  StoredTuple,
+  TypedSsaFunction,
+  ViewManifest,
+} from "../../src/types.ts";
 import {
+  ByteReader,
+  ByteWriter,
   encodeBinaryTuple,
+  encodeSsaFunction,
   getCompiledRuntimeWasmPath,
   verifySsaFunctionReference,
   WasmCoreEngine,
 } from "../../src/vm/mod.ts";
+import { decodeSsaFunction } from "../../src/vm/wasm-vm.ts";
 
 const TEXT_ENCODER = new TextEncoder();
 const COLD_OPEN_MAX_WASM_BYTES = 128 * 1024;
@@ -268,6 +278,324 @@ describe("wasm-vm", () => {
       });
       expect(engine.verifyFunction(emptyPop).ok).toBe(false);
       expect(verifySsaFunctionReference(emptyPop).ok).toBe(false);
+    });
+
+    it("round-trips binary wire encoding and enforces verifier rules across all extended opcodes", async () => {
+      const engine = await WasmCoreEngine.create();
+      const validHandler: TypedSsaFunction = {
+        name: "all_extended_opcodes",
+        role: "handler",
+        paramTypes: ["utf8"],
+        returnType: "tuple",
+        registerCount: 16,
+        maxFuel: 256,
+        declaredReadRelations: [1],
+        declaredWriteRelations: [2],
+        instructions: [
+          { op: "arg_is_null", dst: 0, argIndex: 0 },
+          { op: "not_bool", dst: 1, src: 0 },
+          {
+            op: "assert_true",
+            condReg: 1,
+            errorCode: "ARG_REQUIRED",
+            message: "expected non-null utf8 argument",
+          },
+          { op: "load_arg", dst: 2, argIndex: 0, expectedType: "utf8" },
+          { op: "str_trim", dst: 3, src: 2 },
+          { op: "str_to_lower", dst: 4, src: 3 },
+          { op: "str_split_count", dst: 5, src: 4, sep: ":" },
+          { op: "i64_to_utf8", dst: 6, src: 5 },
+          { op: "utf8_to_i64", dst: 7, src: 6 },
+          { op: "str_split_at", dst: 8, src: 4, sep: ":", indexReg: 7 },
+          {
+            op: "regex_extract_all",
+            dst: 9,
+            src: 4,
+            pattern: "@[a-z0-9_]+",
+          },
+          { op: "is_single_emoji", dst: 10, src: 4 },
+          { op: "tuple_exists", dst: 11, relationId: 1, keyReg: 4 },
+          {
+            op: "mint_cap",
+            dst: 12,
+            targetSpaceReg: 4,
+            domainTag: "entity",
+            right: "write",
+          },
+          { op: "cap_handle_id", dst: 13, src: 12 },
+          { op: "cap_target_space", dst: 14, src: 12 },
+          {
+            op: "make_tuple",
+            dst: 15,
+            relationId: 2,
+            keyReg: 13,
+            slotValues: [
+              { slotId: 0, reg: 13 },
+              { slotId: 1, reg: 14 },
+              { slotId: 2, reg: 9 },
+              { slotId: 3, reg: 10 },
+              { slotId: 4, reg: 11 },
+              { slotId: 5, reg: 8 },
+            ],
+          },
+          { op: "tuple_slot_is_null", dst: 0, tupleReg: 15, slotId: 0 },
+          { op: "ret", src: 15 },
+        ],
+      };
+
+      const writer = new ByteWriter();
+      encodeSsaFunction(writer, validHandler);
+      const decoded = decodeSsaFunction(new ByteReader(writer.toUint8Array()));
+      expect(decoded).toEqual(validHandler);
+      expect(engine.verifyFunction(validHandler)).toEqual({ ok: true });
+      expect(verifySsaFunctionReference(validHandler)).toEqual({ ok: true });
+
+      // Pure `make_tuple` is permitted inside `kernel` functions.
+      const pureMakeTupleKernel = makeBaseFunction({
+        role: "kernel",
+        returnType: "tuple",
+        instructions: [
+          { op: "const_utf8", dst: 0, value: "proj-1" },
+          { op: "const_i64", dst: 1, value: 99n },
+          {
+            op: "make_tuple",
+            dst: 2,
+            relationId: 10,
+            keyReg: 0,
+            slotValues: [{ slotId: 0, reg: 1 }],
+          },
+          { op: "ret", src: 2 },
+        ],
+      });
+      expect(engine.verifyFunction(pureMakeTupleKernel)).toEqual({ ok: true });
+      expect(verifySsaFunctionReference(pureMakeTupleKernel)).toEqual({
+        ok: true,
+      });
+
+      const invalidCases: readonly {
+        readonly expectedCode: string;
+        readonly fn: TypedSsaFunction;
+      }[] = [
+        {
+          expectedCode: "UndeclaredRelationRead",
+          fn: makeBaseFunction({
+            returnType: "bool",
+            declaredReadRelations: [1],
+            instructions: [
+              { op: "const_utf8", dst: 0, value: "k" },
+              { op: "tuple_exists", dst: 1, relationId: 99, keyReg: 0 },
+              { op: "ret", src: 1 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "ArgIndexOutOfBounds",
+          fn: makeBaseFunction({
+            paramTypes: [],
+            returnType: "bool",
+            instructions: [
+              { op: "arg_is_null", dst: 0, argIndex: 0 },
+              { op: "ret", src: 0 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "InvalidRegex",
+          fn: makeBaseFunction({
+            returnType: "utf8",
+            instructions: [
+              { op: "const_utf8", dst: 0, value: "abc" },
+              { op: "regex_extract_all", dst: 1, src: 0, pattern: "(unclosed" },
+              { op: "ret", src: 1 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "InvalidSeparator",
+          fn: makeBaseFunction({
+            returnType: "i64",
+            instructions: [
+              { op: "const_utf8", dst: 0, value: "abc" },
+              { op: "str_split_count", dst: 1, src: 0, sep: "" },
+              { op: "ret", src: 1 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "InvalidSeparator",
+          fn: makeBaseFunction({
+            returnType: "utf8",
+            instructions: [
+              { op: "const_utf8", dst: 0, value: "abc" },
+              { op: "const_i64", dst: 1, value: 0n },
+              { op: "str_split_at", dst: 2, src: 0, sep: "", indexReg: 1 },
+              { op: "ret", src: 2 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "KernelMutationForbidden",
+          fn: makeBaseFunction({
+            role: "kernel",
+            returnType: "cap_write",
+            instructions: [
+              { op: "const_utf8", dst: 0, value: "did:cf:space" },
+              {
+                op: "mint_cap",
+                dst: 1,
+                targetSpaceReg: 0,
+                domainTag: "doc",
+                right: "write",
+              },
+              { op: "ret", src: 1 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "CapabilityForgery",
+          fn: makeBaseFunction({
+            returnType: "utf8",
+            instructions: [
+              { op: "const_utf8", dst: 0, value: "not-a-cap" },
+              { op: "cap_handle_id", dst: 1, src: 0 },
+              { op: "ret", src: 1 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "CapabilityForgery",
+          fn: makeBaseFunction({
+            returnType: "utf8",
+            instructions: [
+              { op: "const_i64", dst: 0, value: 7n },
+              { op: "cap_target_space", dst: 1, src: 0 },
+              { op: "ret", src: 1 },
+            ],
+          }),
+        },
+        {
+          expectedCode: "TypeMismatch",
+          fn: makeBaseFunction({
+            returnType: "tuple",
+            instructions: [
+              { op: "const_utf8", dst: 0, value: "k1" },
+              {
+                op: "make_tuple",
+                dst: 1,
+                relationId: 1,
+                keyReg: 0,
+                slotValues: [],
+              },
+              {
+                op: "make_tuple",
+                dst: 2,
+                relationId: 1,
+                keyReg: 0,
+                slotValues: [{ slotId: 0, reg: 1 }],
+              },
+              { op: "ret", src: 2 },
+            ],
+          }),
+        },
+      ];
+
+      for (const tc of invalidCases) {
+        const resWasm = engine.verifyFunction(tc.fn);
+        const resRef = verifySsaFunctionReference(tc.fn);
+        expect(resWasm.ok).toBe(false);
+        expect(resRef.ok).toBe(false);
+        if (!resWasm.ok && !resRef.ok) {
+          expect(resWasm.code).toBe(tc.expectedCode);
+          expect(resRef.code).toBe(tc.expectedCode);
+        }
+      }
+    });
+
+    it("supports declarative handler and view manifests on PlanBundle", () => {
+      const handler: HandlerManifest = {
+        name: "sendMessage",
+        ssaFunctionName: "send_message_ssa",
+        params: [
+          {
+            name: "callerDid",
+            kind: "utf8",
+            optional: false,
+            systemBinding: "callerDid",
+          },
+          { name: "roomId", kind: "utf8", optional: false },
+          { name: "replyTo", kind: "utf8", optional: true },
+        ],
+        trustedSurface: { surfaceId: "chat-composer", actionId: "send" },
+        requiredIntegFloor: ["authored-by"],
+        adminMetaCheck: { relationId: 1, metaKey: "admin", slotId: 1 },
+        spaceAccessCheck: {
+          memberRelationId: 2,
+          roomIdParam: "roomId",
+          accessSlotId: 2,
+          minLevel: "WRITE",
+        },
+        authoredByTupleChecks: [{ relationId: 3, keyParam: "replyTo" }],
+        ownerKeyParam: "callerDid",
+        representsCallerCheck: { companionProfileSpace: "profile" },
+      };
+      const view: ViewManifest = {
+        name: "roomMessages",
+        rootOperatorId: "op-top-messages",
+        baseRelationId: 3,
+        outputColumns: [
+          {
+            slotId: 0,
+            fieldUid: 100,
+            name: "id",
+            kind: "utf8",
+            nullable: false,
+          },
+        ],
+        keyLookupSlot: 0,
+        companionProfileSlots: [{ didOrCapSlot: 1, targetPrefix: "author_" }],
+      };
+      const bundle: PlanBundle = {
+        planHash: "blake3:test",
+        patternName: "ChatPattern",
+        pieceCodeEpoch: 1,
+        executionProfileCid: "blake3:profile",
+        relations: [
+          {
+            relationId: 3,
+            descriptorId: 1,
+            name: "messages",
+            tableKind: "statement",
+            primaryKeyFieldUids: [100],
+            columns: view.outputColumns,
+            skipPolicy: "forbidden",
+            sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
+            announcedAcrossSpaces: false,
+            writeAuthorizedPrincipals: ["*"],
+            ownerPrincipalSlot: 1,
+            recipientPrincipalSlot: 2,
+            stampAuthoredByCaller: true,
+            stampRepresentsCaller: false,
+            statementKeyLayout: {
+              subjectSlot: 0,
+              targetSlot: 1,
+              issuerSlot: 2,
+              idSlot: 3,
+              payloadSlot: 4,
+            },
+          },
+        ],
+        operators: [],
+        functions: [],
+        surfaces: [],
+        rules: [],
+        legacyNodes: [],
+        diagnostics: [],
+        handlers: [handler],
+        views: [view],
+      };
+      expect(bundle.handlers?.[0]?.name).toBe("sendMessage");
+      expect(bundle.views?.[0]?.name).toBe("roomMessages");
+      expect(bundle.relations[0]?.stampAuthoredByCaller).toBe(true);
     });
   });
 

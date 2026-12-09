@@ -1,49 +1,23 @@
 /**
- * Faithful `LunchPoll` ("Where should we eat?") pattern module and compiled
- * relational workspace featuring 3-color voting, fewest-reds-then-most-greens
- * winner selection, keyed single-tuple casts in `WasmCoreEngine`,
- * `<TrustedSurface>` participant join attestation with `represents-principal`,
- * `authored-by` kernel vote anti-spoofing, `IsAdmin` CFC integrity floor checks
- * on host mutations, initials disambiguation, and `#now/300` timezone rollover.
+ * Typed client workspace wrapper around `PlanBundleRuntime` and
+ * `compilePatternSource()` for `patterns/lunch-poll.tsx` (`LunchPoll`,
+ * `<TrustedSurface>` participant join with `represents-principal`, keyed
+ * single-tuple `.wasm` voting, `IsAdmin` host verbs, and `#now/300` rollover).
  */
 
-import {
-  type ActorContext,
-  createRowLabelHeader,
-  PUBLIC_CONF_ID,
-  SplitCfcEngine,
-} from "../cfc/mod.ts";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+
+import type { SplitCfcEngine } from "../cfc/mod.ts";
 import { compilePatternSource } from "../compiler/mod.ts";
-import { SqliteTupleStore } from "../store/mod.ts";
-import type {
-  CommitWaveInput,
-  IntegRecordId,
-  PlanBundle,
-  RelationId,
-  RelationSchema,
-  RowLabelHeader,
-  ScalarValue,
-  StoredTuple,
-  TypedSsaFunction,
-  WorkCounters,
-  ZSetDelta,
+import { PlanBundleRuntime, type SeedTupleEntry } from "../runtime/mod.ts";
+import {
+  createWorkCounters,
+  type PlanBundle,
+  type ScalarValue,
+  type TupleStore,
+  type WorkCounters,
 } from "../types.ts";
-import { createWorkCounters } from "../types.ts";
-import {
-  type TrustedChromeVisualState,
-  TrustedSurfaceHostChrome,
-  TrustedSurfacePolicyError,
-  TrustedSurfaceVerifier,
-} from "../ui/mod.ts";
-import { encodeBinaryTuple, WasmCoreEngine } from "../vm/mod.ts";
-import {
-  authoredByAtom,
-  hydratePersistedIntegTable,
-  isAdminAtom,
-  readPrincipalClaimFromInteg,
-  recordTupleIntegPrincipal,
-  representsPrincipalAtom,
-} from "./entity-id.ts";
+import type { TrustedChromeVisualState } from "../ui/mod.ts";
 import {
   ALICE_DID,
   BOB_DID,
@@ -51,10 +25,19 @@ import {
   type CompiledProfileWorkspace,
 } from "./profile-home.ts";
 
-/** Reviewed `<TrustedSurface>` surface & action IDs for `LunchPoll`. */
+/** Reviewed `<TrustedSurface>` surface ID for `LunchPoll`. */
 export const LUNCH_POLL_SURFACE = "LunchPollBoard";
+
+/** Reviewed `<TrustedSurface>` action ID for joining `LunchPoll`. */
 export const LUNCH_POLL_JOIN_ACTION = "JoinPoll";
+
+/** Reviewed `<TrustedSurface>` action ID for keyed voting in `LunchPoll`. */
 export const LUNCH_POLL_VOTE_ACTION = "CastKeyedVote";
+
+/** Verbatim untrusted TSX source loaded from `patterns/lunch-poll.tsx`. */
+export const LUNCH_POLL_PATTERN_SOURCE = Deno.readTextFileSync(
+  new URL("../../patterns/lunch-poll.tsx", import.meta.url),
+);
 
 /** Optional `<TrustedSurface>` gesture overrides for negative security tests. */
 export interface TrustedPollGestureOverride {
@@ -86,7 +69,7 @@ export interface TrustedPollGestureOverride {
   readonly bypassTrustedSurface?: boolean;
 }
 
-/** Lunch Poll earthy theme copied from `patterns/apps/lunch-poll/main.tsx`. */
+/** Lunch Poll earthy theme matching `patterns/apps/lunch-poll/main.tsx`. */
 export const POLL_THEME = {
   fontFamily:
     "'Avenir Next', 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif",
@@ -119,14 +102,14 @@ export const POLL_THEME = {
 /** Three-color vote spectrum. */
 export type VoteColor = "green" | "yellow" | "red";
 
-/** Swatch hex codes copied from `patterns/apps/lunch-poll/main.tsx`. */
+/** Swatch hex codes matching `patterns/apps/lunch-poll/main.tsx`. */
 export const VOTE_SWATCH: Readonly<Record<VoteColor, string>> = {
   green: "#2f8a64",
   yellow: "#d4a82f",
   red: "#a33b35",
 };
 
-/** Participant avatar colors copied from `participant-identity-card.tsx`. */
+/** Participant avatar colors matching `participant-identity-card.tsx`. */
 export const PLAYER_COLORS: readonly string[] = [
   "#2f8a64",
   "#c2573a",
@@ -145,110 +128,218 @@ export const MAX_HISTORY = 8;
 
 /** Option row in a Lunch Poll board. */
 export interface PollOption {
+  /** Option primary key (`opt-1`, etc.). */
   readonly id: string;
+
+  /** Restaurant display title. */
   readonly title: string;
+
+  /** Monotonic display order on the board. */
   readonly order: number;
+
+  /** Display name of the host who added the option. */
   readonly addedByName: string;
 }
 
 /** Joined participant stored on the roster via their profile DID cell ref. */
 export interface PollParticipant {
+  /** Participant roster slot identifier (`user-1`, etc.). */
   readonly id: string;
+
+  /** Participant principal / `#profile` DID. */
   readonly profileDid: string;
+
+  /** Live display name resolved from `#profile` or stored fallback. */
   readonly name: string;
+
+  /** Optional owner-verified `#profile` avatar. */
   readonly avatar?: string;
+
+  /** Disambiguated uppercase initials badge. */
   readonly initials: string;
+
+  /** Assigned player swatch color. */
   readonly color: string;
+
+  /** Whether this participant currently holds `IsAdmin` host authority. */
   readonly isHost: boolean;
 }
 
 /** Single keyed vote stored under `voteKeyFor(profileDid, optionId)`. */
 export interface PollVoteRecord {
+  /** Canonical JSON tuple primary key `["<profileDid>","<optionId>"]`. */
   readonly voteKey: string;
+
+  /** Voter principal DID stamped with `authored-by`. */
   readonly profileDid: string;
+
+  /** Target restaurant option identifier. */
   readonly optionId: string;
+
+  /** Selected three-color vote value. */
   readonly voteType: VoteColor;
+
+  /** Vote timestamp in epoch milliseconds. */
   readonly castAt: number;
 }
 
 /** Frozen snapshot of one active vote captured when logging a visit. */
 export interface VoteSnapshot {
+  /** Voter display name at visit logging time. */
   readonly voter: string;
+
+  /** Voter principal DID. */
   readonly voterProfileDid: string;
+
+  /** Restaurant option title. */
   readonly optionTitle: string;
+
+  /** Vote color recorded on the active day. */
   readonly color: VoteColor;
 }
 
 /** Logged restaurant visit stored in "Recently eaten". */
 export interface HistoryEntry {
+  /** Visit entry primary key (`visit-1`, etc.). */
   readonly id: string;
+
+  /** Source restaurant option identifier. */
   readonly optionId: string;
+
+  /** Restaurant title preserved even after option removal. */
   readonly title: string;
+
+  /** Calendar date `"YYYY-MM-DD"` of the visit. */
   readonly wentAt: string;
+
+  /** Active vote snapshots frozen when the visit was logged. */
   readonly votes: readonly VoteSnapshot[];
 }
 
 /** Aggregated stats per restaurant across `HistoryEntry[]`. */
 export interface PlaceStat {
+  /** Restaurant title. */
   readonly title: string;
+
+  /** Total logged visits to this restaurant. */
   readonly visits: number;
+
+  /** Cumulative green votes across logged visits. */
   readonly greens: number;
+
+  /** Cumulative yellow votes across logged visits. */
   readonly yellows: number;
+
+  /** Cumulative red votes across logged visits. */
   readonly reds: number;
 }
 
 /** Voter detail chip rendered on a `PollOptionCard`. */
 export interface OptionVoterChip {
+  /** Voter principal DID. */
   readonly profileDid: string;
+
+  /** Voter display name. */
   readonly name: string;
+
+  /** Optional owner-verified `#profile` avatar. */
   readonly avatar?: string;
+
+  /** Disambiguated uppercase initials badge. */
   readonly initials: string;
+
+  /** Player swatch color. */
   readonly color: string;
+
+  /** Vote color cast on this option. */
   readonly voteType: VoteColor;
 }
 
 /** Per-option tally computed for the active calendar day. */
 export interface OptionTally {
+  /** Backing restaurant option metadata. */
   readonly option: PollOption;
+
+  /** Count of active green votes today. */
   readonly greens: number;
+
+  /** Count of active yellow votes today. */
   readonly yellows: number;
+
+  /** Count of active red votes today. */
   readonly reds: number;
+
+  /** Total active votes today (`greens + yellows + reds`). */
   readonly totalVotes: number;
+
+  /** Ordered voter chips for today's votes on this option. */
   readonly voters: readonly OptionVoterChip[];
+
+  /** Active viewer's own vote color on this option, if cast today. */
   readonly viewerVote?: VoteColor;
 }
 
-/** Ranked option plus today's overall board view & frontier metadata. */
+/** Ranked option plus today's overall board view and frontier metadata. */
 export interface LunchPollBoardView {
+  /** Poll board title. */
   readonly title: string;
+
+  /** Active calendar day `"YYYY-MM-DD"` in `timeZone`. */
   readonly todayDate: string;
+
+  /** IANA timezone identifier used to evaluate `todayDate`. */
   readonly timeZone: string;
+
+  /** Whether this `(headSeq, timeZone, todayDate)` view hit the warm frontier. */
   readonly frontierHit: boolean;
+
+  /** WAL records written during view evaluation (always `0`). */
   readonly walRecordsWritten: number;
+
+  /** Current `IsAdmin` host principal DID, if assigned. */
   readonly hostDid?: string;
+
+  /** Highest-ranked option under the Cozy Lunch Poll rule. */
   readonly winner?: OptionTally;
+
+  /** All options ranked by fewest reds, most greens, most yellows, then order. */
   readonly options: readonly OptionTally[];
+
+  /** Joined participants with live `#profile` faces and unique initials. */
   readonly participants: readonly PollParticipant[];
+
+  /** Up to `MAX_HISTORY` most recent restaurant visits. */
   readonly history: readonly HistoryEntry[];
+
+  /** Lifetime restaurant statistics aggregated across all visit history. */
   readonly lunchStats: readonly PlaceStat[];
+
+  /** Per-viewer prompt message when a profileless join was attempted. */
   readonly joinMessage?: string;
 }
 
-/** Result of a single keyed vote cast / recast / toggle operation. */
+/** Result of a single keyed vote cast, recast, or toggle-clear operation. */
 export interface CastVoteResult {
+  /** Canonical vote primary key `voteKeyFor(viewerPrincipal, optionId)`. */
   readonly voteKey: string;
+
+  /** Transition applied by the `.wasm` `castVote` handler. */
   readonly action: "cast" | "recast" | "cleared";
+
+  /** Deterministic work counters accumulated during the turn. */
   readonly counters: WorkCounters;
 }
 
-/** Canonical primary key for keyed per-(profile, option) vote cells. */
+/** Returns the canonical primary key for a `(profileDid, optionId)` vote row. */
 export function voteKeyFor(profileDid: string, optionId: string): string {
   return JSON.stringify([profileDid, optionId]);
 }
 
 const COMBINING_MARK = /\p{Mark}/u;
 const ZERO_WIDTH_JOINER = "\u200D";
+const BATCH_DELETE_CHUNK_SIZE = 1_500;
 
+/** Helper for `getInitialsByName()`, which segments grapheme-like clusters. */
 function displayCharactersOf(value: string): string[] {
   const codePoints = Array.from(value);
   const characters: string[] = [];
@@ -275,6 +366,7 @@ function displayCharactersOf(value: string): string[] {
   return characters;
 }
 
+/** Helper for `getInitialsByName()`, which computes 1-2 uppercase initials. */
 function getDefaultInitials(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return "?";
@@ -284,10 +376,12 @@ function getDefaultInitials(name: string): string {
   return displayCharactersOf(initials).slice(0, 2).join("");
 }
 
+/** Helper for `getInitialsByName()`, which strips whitespace and uppercases. */
 function compactName(name: string): string {
   return name.trim().split(/\s+/).join("").toUpperCase();
 }
 
+/** Helper for `getInitialsByName()`, which finds a distinguishing 2nd letter. */
 function getInitials(
   name: string,
   participantNames: readonly string[],
@@ -316,8 +410,8 @@ function getInitials(
 }
 
 /**
- * Port of `getInitialsByName` from `patterns/apps/lunch-poll/main.tsx`
- * producing unique uppercase initials/tags across colliding participant names.
+ * Computes unique uppercase initials or disambiguated tags across colliding
+ * participant names, matching `patterns/apps/lunch-poll/main.tsx`.
  */
 export function getInitialsByName(
   participantNames: readonly string[],
@@ -370,6 +464,7 @@ export function getInitialsByName(
 
 const DAY_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
 
+/** Helper for `dayKeyOf()`, which memoizes `Intl.DateTimeFormat` per zone. */
 function getDayFormatter(timeZone: string): Intl.DateTimeFormat {
   let fmt = DAY_FORMATTERS.get(timeZone);
   if (!fmt) {
@@ -384,7 +479,7 @@ function getDayFormatter(timeZone: string): Intl.DateTimeFormat {
   return fmt;
 }
 
-/** Calendar day key `"YYYY-MM-DD"` in `timeZone` (or local clock if omitted). */
+/** Formats epoch `ms` into calendar day key `"YYYY-MM-DD"` in `timeZone`. */
 export function dayKeyOf(ms: number, timeZone?: string): string {
   if (timeZone) {
     const parts = getDayFormatter(timeZone).formatToParts(new Date(ms));
@@ -404,7 +499,7 @@ export function dayKeyOf(ms: number, timeZone?: string): string {
   }`;
 }
 
-/** Aggregates `"Lunch stats"` (`PlaceStat[]`) directly from visit `history`. */
+/** Aggregates `"Lunch stats"` (`PlaceStat[]`) from visit `history`. */
 export function summarizePlaces(
   history: readonly HistoryEntry[],
 ): readonly PlaceStat[] {
@@ -457,393 +552,50 @@ export function rankOptionTallies(
   });
 }
 
-/** Verbatim Common Fabric TSX source for `patterns/apps/lunch-poll/main.tsx`. */
-export const LUNCH_POLL_PATTERN_SOURCE = `
-import {
-  computed,
-  Default,
-  equals,
-  handler,
-  NAME,
-  pattern,
-  PerSession,
-  UI,
-  wish,
-  Writable,
-} from "commonfabric";
-
-export const LUNCH_POLL_SURFACE = "LunchPollBoard";
-export const LUNCH_POLL_JOIN_ACTION = "JoinPoll";
-export const LUNCH_POLL_VOTE_ACTION = "CastKeyedVote";
-export const JOIN_NEEDS_PROFILE =
-  "Join needs a resolved profile — create or pick one first.";
-
-export interface PollOption {
-  id: string;
-  title: string;
-  order: number;
+/** Helper reading a string field from a projected view record. */
+function recStr(
+  record: Readonly<Record<string, ScalarValue>>,
+  key: string,
+): string {
+  const val = record[key];
+  return typeof val === "string" ? val : "";
 }
 
-export interface PollUser {
-  id: string;
-  profileDid: string;
-  name: string;
-  color: string;
+/** Helper reading a numeric (`number` or `bigint`) field from a view record. */
+function recNum(
+  record: Readonly<Record<string, ScalarValue>>,
+  key: string,
+): number {
+  const val = record[key];
+  if (typeof val === "bigint") return Number(val);
+  return typeof val === "number" ? val : 0;
 }
 
-export interface PollVote {
-  voteKey: string;
-  profileDid: string;
-  optionId: string;
-  voteType: string;
-  castAt: number;
-}
-
-export interface HistoryEntry {
-  id: string;
-  title: string;
-  wentAt: string;
-}
-
-export interface LunchPollInput {
-  title: Writable<string | Default<string, "Where should we eat?">>;
-  options: Writable<PollOption[] | Default<PollOption[], []>>;
-  users: Writable<PollUser[] | Default<PollUser[], []>>;
-  votes: Writable<Record<string, PollVote> | Default<Record<string, PollVote>, {}>>;
-  hostDid: Writable<string | Default<string, "">>;
-  history: Writable<HistoryEntry[] | Default<HistoryEntry[], []>>;
-  newOptionTitle: PerSession<string | Default<string, "">>;
-}
-
-export interface LunchPollOutput {
-  title: string;
-  options: PollOption[];
-  users: PollUser[];
-  history: HistoryEntry[];
-  lunchStats: { title: string; visits: number }[];
-}
-
-const castVote = handler<
-  { voteKey: string; profileDid: string; optionId: string; voteType: string },
-  { votes: Writable<Record<string, PollVote>> }
->((event, state) => {
-  const existing = state.votes.elementById(event.voteKey).get();
-  const ts = Date.now();
-  if (existing && existing.voteType === event.voteType) {
-    state.votes.elementById(event.voteKey).set(undefined);
-    return;
-  }
-  state.votes.elementById(event.voteKey).set({
-    voteKey: event.voteKey,
-    profileDid: event.profileDid,
-    optionId: event.optionId,
-    voteType: event.voteType,
-    castAt: ts,
-  });
-});
-
-const addOption = handler<
-  { id: string; title: string; order: number },
-  { options: Writable<PollOption[]> }
->((event, state) => {
-  const clean = event.title.trim();
-  if (clean.length > 0) {
-    state.options.push({
-      id: event.id,
-      title: clean,
-      order: event.order,
-    });
-  }
-});
-
-export default pattern<LunchPollInput, LunchPollOutput>(({
-  title,
-  options,
-  users,
-  votes,
-  hostDid,
-  history,
-  newOptionTitle,
-}) => {
-  const profileWish = wish({ query: "#profile" });
-  const nowClock = wish({ query: "#now/300" });
-  const lunchStats = computed(() => summarizePlaces(history.get()));
-  const recentHistory = computed(() => history.get().slice(0, 8));
-
-  return {
-    [NAME]: computed(() => title.get()),
-    [UI]: (
-      <cf-theme>
-        <cf-screen
-          data-ui-pattern={LUNCH_POLL_SURFACE}
-          data-ui-action={LUNCH_POLL_VOTE_ACTION}
-        >
-          <h1>{title}</h1>
-          <cf-profile-badge $profile={profileWish.result} />
-          <cf-input $value={newOptionTitle} />
-          <cf-button onClick={addOption({ id: "opt-new", title: newOptionTitle, order: 99 })}>
-            Add option
-          </cf-button>
-          <section>
-            {options.map((opt) => (
-              <cf-card>
-                <span>{opt.title}</span>
-                <cf-button onClick={castVote({ voteKey: opt.id, profileDid: "me", optionId: opt.id, voteType: "green" })}>
-                  Yes
-                </cf-button>
-              </cf-card>
-            ))}
-          </section>
-          <section aria-label="Recently eaten">
-            {recentHistory.map((item) => (
-              <cf-card>
-                <span>{item.title}</span>
-              </cf-card>
-            ))}
-          </section>
-          <section aria-label="Lunch stats">
-            {lunchStats.map((stat) => (
-              <cf-card>
-                <span>{stat.title}</span>
-              </cf-card>
-            ))}
-          </section>
-        </cf-screen>
-      </cf-theme>
-    ),
-    title,
-    options,
-    users,
-    history,
-    lunchStats,
-  };
-});
-`;
-
-const OPTION_REL_ID = 20;
-const USER_REL_ID = 21;
-const VOTE_REL_ID = 22;
-const HISTORY_REL_ID = 23;
-const META_REL_ID = 24;
-
-const OPTION_SCHEMA: RelationSchema = {
-  relationId: OPTION_REL_ID,
-  descriptorId: 1,
-  name: "options",
-  tableKind: "relation",
-  primaryKeyFieldUids: [200],
-  columns: [
-    { slotId: 0, fieldUid: 200, name: "id", kind: "utf8", nullable: false },
-    { slotId: 1, fieldUid: 201, name: "title", kind: "utf8", nullable: false },
-    { slotId: 2, fieldUid: 202, name: "order", kind: "i64", nullable: false },
-    {
-      slotId: 3,
-      fieldUid: 203,
-      name: "addedByName",
-      kind: "utf8",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const USER_SCHEMA: RelationSchema = {
-  relationId: USER_REL_ID,
-  descriptorId: 1,
-  name: "users",
-  tableKind: "relation",
-  primaryKeyFieldUids: [210],
-  columns: [
-    {
-      slotId: 0,
-      fieldUid: 210,
-      name: "profileDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 1, fieldUid: 211, name: "id", kind: "utf8", nullable: false },
-    { slotId: 2, fieldUid: 212, name: "name", kind: "utf8", nullable: false },
-    { slotId: 3, fieldUid: 213, name: "color", kind: "utf8", nullable: false },
-    {
-      slotId: 4,
-      fieldUid: 214,
-      name: "joinOrder",
-      kind: "i64",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const VOTE_SCHEMA: RelationSchema = {
-  relationId: VOTE_REL_ID,
-  descriptorId: 1,
-  name: "votes",
-  tableKind: "relation",
-  primaryKeyFieldUids: [220],
-  columns: [
-    {
-      slotId: 0,
-      fieldUid: 220,
-      name: "voteKey",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 1,
-      fieldUid: 221,
-      name: "profileDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 2,
-      fieldUid: 222,
-      name: "optionId",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 3,
-      fieldUid: 223,
-      name: "voteType",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 4, fieldUid: 224, name: "castAt", kind: "i64", nullable: false },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const HISTORY_SCHEMA: RelationSchema = {
-  relationId: HISTORY_REL_ID,
-  descriptorId: 1,
-  name: "history",
-  tableKind: "relation",
-  primaryKeyFieldUids: [230],
-  columns: [
-    { slotId: 0, fieldUid: 230, name: "id", kind: "utf8", nullable: false },
-    {
-      slotId: 1,
-      fieldUid: 231,
-      name: "optionId",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 232, name: "title", kind: "utf8", nullable: false },
-    { slotId: 3, fieldUid: 233, name: "wentAt", kind: "utf8", nullable: false },
-    {
-      slotId: 4,
-      fieldUid: 234,
-      name: "votesJson",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 5, fieldUid: 235, name: "seq", kind: "i64", nullable: false },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const META_SCHEMA: RelationSchema = {
-  relationId: META_REL_ID,
-  descriptorId: 1,
-  name: "pollMeta",
-  tableKind: "relation",
-  primaryKeyFieldUids: [240],
-  columns: [
-    { slotId: 0, fieldUid: 240, name: "key", kind: "utf8", nullable: false },
-    { slotId: 1, fieldUid: 241, name: "value", kind: "utf8", nullable: false },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const KEYED_CAST_VOTE_SSA: TypedSsaFunction = {
-  name: "lunch_poll_cast_keyed_vote",
-  role: "handler",
-  paramTypes: ["utf8", "utf8", "utf8", "utf8", "i64"],
-  returnType: "utf8",
-  registerCount: 5,
-  maxFuel: 10_000,
-  declaredReadRelations: [VOTE_REL_ID],
-  declaredWriteRelations: [VOTE_REL_ID],
-  instructions: [
-    { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
-    { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" },
-    { op: "load_arg", dst: 2, argIndex: 2, expectedType: "utf8" },
-    { op: "load_arg", dst: 3, argIndex: 3, expectedType: "utf8" },
-    { op: "load_arg", dst: 4, argIndex: 4, expectedType: "i64" },
-    {
-      op: "write_tuple",
-      relationId: VOTE_REL_ID,
-      keyReg: 0,
-      slotValues: [
-        { slotId: 0, reg: 0 },
-        { slotId: 1, reg: 1 },
-        { slotId: 2, reg: 2 },
-        { slotId: 3, reg: 3 },
-        { slotId: 4, reg: 4 },
-      ],
-      targetMaxConfId: PUBLIC_CONF_ID,
-    },
-    { op: "ret", src: 0 },
-  ],
-};
-
-function slotStr(tuple: StoredTuple, idx: number): string {
-  const v = tuple.values[idx];
-  return typeof v === "string" ? v : "";
-}
-
-function slotNum(tuple: StoredTuple, idx: number): number {
-  const v = tuple.values[idx];
-  if (typeof v === "bigint") return Number(v);
-  return typeof v === "number" ? v : 0;
-}
-
+/** Helper narrowing a stored vote color string to `VoteColor`. */
 function toVoteColor(val: string): VoteColor {
   if (val === "yellow" || val === "red") return val;
   return "green";
 }
 
-function makePollActorContext(principal: string, nowSec: number): ActorContext {
-  return {
-    viewerPrincipal: principal,
-    trustsFlowPrecisionVerifier: true,
-    viewerEpoch: 1,
-    policyEpoch: 1,
-    grantEpoch: 1,
-    nowSec,
-  };
+/** Helper narrowing `.wasm` `castVote` return value to `CastVoteResult["action"]`. */
+function toCastAction(val: ScalarValue | unknown): CastVoteResult["action"] {
+  if (val === "recast" || val === "cleared") return val;
+  return "cast";
 }
 
+/** Helper parsing serialized `VoteSnapshot[]` JSON from a `History` row. */
 function parseVoteSnapshots(raw: string): VoteSnapshot[] {
   const parsed: unknown = JSON.parse(raw);
   if (!Array.isArray(parsed)) return [];
   const out: VoteSnapshot[] = [];
   for (const item of parsed) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+    if (!isObjectNotArray(item)) {
       continue;
     }
-    const fields = new Map<string, unknown>(Object.entries(item));
-    const voter = fields.get("voter");
-    const voterProfileDid = fields.get("voterProfileDid");
-    const optionTitle = fields.get("optionTitle");
-    const color = fields.get("color");
+    const voter = item.voter;
+    const voterProfileDid = item.voterProfileDid;
+    const optionTitle = item.optionTitle;
+    const color = item.color;
     if (
       typeof voter === "string" &&
       typeof voterProfileDid === "string" &&
@@ -861,190 +613,115 @@ function parseVoteSnapshots(raw: string): VoteSnapshot[] {
   return out;
 }
 
-function buildPollTuple(input: {
-  readonly relationId: RelationId;
-  readonly primaryKey: string;
-  readonly values: readonly ScalarValue[];
-  readonly seq: number;
-  readonly integId: IntegRecordId;
-  readonly header: RowLabelHeader;
-  readonly writerPlanHash: string;
-  readonly issuerDid?: string;
-}): StoredTuple {
-  const tuple: StoredTuple = {
-    relationId: input.relationId,
-    descriptorId: 1,
-    primaryKey: input.primaryKey,
-    createdSeq: input.seq,
-    opIdx: 0,
-    updatedSeq: input.seq,
-    header: input.header,
-    slots: input.values.map((_v, slotId) => ({
-      slotId,
-      confId: PUBLIC_CONF_ID,
-      integId: input.integId,
-      lastSlotWriteSeq: input.seq,
-    })),
-    values: input.values,
-    encodedBytes: new Uint8Array(0),
-    writerPlanHash: input.writerPlanHash,
-    ...(input.issuerDid !== undefined ? { issuerDid: input.issuerDid } : {}),
-  };
-  return {
-    ...tuple,
-    encodedBytes: encodeBinaryTuple(tuple),
-  };
+/** Helper extracting the numeric suffix from `prefix-N` identifiers. */
+function parsePrefixedSeq(id: string, prefix: string): number {
+  if (!id.startsWith(prefix)) return 0;
+  const parsed = Number.parseInt(id.slice(prefix.length), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 /**
- * Live compiled runtime workspace for `LunchPoll` ("Where should we eat?"),
- * wired to `CompiledProfileWorkspace`, `SplitCfcEngine`, `WasmCoreEngine`,
- * `<TrustedSurface>`, and `SqliteTupleStore`.
+ * Typed client workspace driving `patterns/lunch-poll.tsx` exclusively through
+ * `PlanBundleRuntime`.
  */
 export class CompiledLunchPollWorkspace {
-  readonly #store: SqliteTupleStore;
-  readonly #cfcEngine: SplitCfcEngine;
-  readonly #wasmEngine: WasmCoreEngine;
-  readonly #hostChrome = new TrustedSurfaceHostChrome();
-  readonly #surfaceVerifier = new TrustedSurfaceVerifier();
+  readonly #runtime: PlanBundleRuntime;
   readonly #profiles: CompiledProfileWorkspace | undefined;
-  readonly #planBundle: PlanBundle;
   readonly #joinMessages = new Map<string, string>();
   readonly #seenBoardBuckets = new Set<string>();
   readonly #votesByKey = new Map<string, PollVoteRecord>();
   readonly #votesByHourBucket = new Map<number, Map<string, PollVoteRecord>>();
   #lastMutatedSeq = -1;
-  #eventSeq = 1;
   #optionSeq = 1;
   #historySeq = 1;
   #nowMs: number;
 
-  private constructor(
-    store: SqliteTupleStore,
-    cfcEngine: SplitCfcEngine,
-    wasmEngine: WasmCoreEngine,
+  /** Constructs an instance wrapping a verified `PlanBundleRuntime`. */
+  constructor(
+    runtime: PlanBundleRuntime,
     profiles: CompiledProfileWorkspace | undefined,
-    planBundle: PlanBundle,
     nowMs: number,
   ) {
-    this.#store = store;
-    this.#cfcEngine = cfcEngine;
-    this.#wasmEngine = wasmEngine;
+    this.#runtime = runtime;
     this.#profiles = profiles;
-    this.#planBundle = planBundle;
     this.#nowMs = nowMs;
 
-    this.#store.registerSchema(OPTION_SCHEMA);
-    this.#store.registerSchema(USER_SCHEMA);
-    this.#store.registerSchema(VOTE_SCHEMA);
-    this.#store.registerSchema(HISTORY_SCHEMA);
-    this.#store.registerSchema(META_SCHEMA);
-    if (this.#store.headSeq() > 0) {
-      this.#hydrateVotesFromStore();
+    this.#runtime.acquireViewLease("optionsView");
+    this.#runtime.acquireViewLease("participantsView");
+    this.#runtime.acquireViewLease("allHistoryView");
+    this.#runtime.acquireViewLease("metaView");
+
+    if (this.#runtime.tupleStore.headSeq() > 0) {
+      this.#hydrateFromRuntime();
     } else {
       this.#seedInitialPoll();
     }
-  }
-
-  /** Creates a `CompiledLunchPollWorkspace`, optionally wired to `profiles`. */
-  static async create(options?: {
-    readonly profiles?: CompiledProfileWorkspace;
-    readonly spaceDid?: string;
-    readonly dbPath?: string;
-    readonly nowMs?: number;
-  }): Promise<CompiledLunchPollWorkspace> {
-    const wasmEngine = await WasmCoreEngine.create();
-    const cfcEngine = new SplitCfcEngine();
-    const store = new SqliteTupleStore({
-      spaceDid: options?.spaceDid ?? "did:key:space:lunch-poll",
-      dbPath: options?.dbPath ?? ":memory:",
-    });
-    const planBundle = compilePatternSource({
-      file: "patterns/apps/lunch-poll/main.tsx",
-      sourceText: LUNCH_POLL_PATTERN_SOURCE,
-      patternName: "LunchPoll",
-    });
-    const defaultNowMs = Date.UTC(2026, 11, 8, 19, 30, 0);
-    return new CompiledLunchPollWorkspace(
-      store,
-      cfcEngine,
-      wasmEngine,
-      options?.profiles,
-      planBundle,
-      options?.nowMs ?? defaultNowMs,
-    );
   }
 
   //
   // Instance members
   //
 
+  /** Underlying `PlanBundleRuntime` executing all `.wasm` handlers and views. */
+  get runtime(): PlanBundleRuntime {
+    return this.#runtime;
+  }
+
   /** Compiled `PlanBundle` produced from `LUNCH_POLL_PATTERN_SOURCE`. */
   get planBundle(): PlanBundle {
-    return this.#planBundle;
+    return this.#runtime.bundle;
   }
 
-  /** Backing `SqliteTupleStore`. */
-  get tupleStore(): SqliteTupleStore {
-    return this.#store;
+  /** Backing `TupleStore`. */
+  get tupleStore(): TupleStore {
+    return this.#runtime.tupleStore;
   }
 
-  /** Backing `SplitCfcEngine` storing `represents-principal`, `authored-by`, and `IsAdmin`. */
+  /** Backing `SplitCfcEngine` holding `represents-principal`, `authored-by`, and `IsAdmin`. */
   get cfcEngine(): SplitCfcEngine {
-    return this.#cfcEngine;
+    return this.#runtime.cfcEngine;
   }
 
-  /** Advances or sets the workspace `#now/300` clock in epoch ms. */
+  /** Total stored keyed votes across all calendar days. */
+  get totalVoteCount(): number {
+    return this.#votesByKey.size;
+  }
+
+  /** Advances or sets the workspace `#now/300` clock in epoch milliseconds. */
   setNowMs(nowMs: number): void {
     this.#nowMs = nowMs;
   }
 
-  /** Releases SQLite resources cleanly. */
+  /** Releases runtime and SQLite resources cleanly. */
   close(): void {
-    this.#store.close();
+    this.#runtime.close();
   }
 
-  /** Verifies emitted SSA functions and `KEYED_CAST_VOTE_SSA` via `.wasm`. */
+  /** Verifies every emitted `TypedSsaFunction` via `PlanBundleRuntime`. */
   verifyCompiledFunctions(): boolean {
-    for (const fn of [KEYED_CAST_VOTE_SSA, ...this.#planBundle.functions]) {
-      if (!this.#wasmEngine.verifyFunction(fn).ok) return false;
-    }
-    return true;
+    return this.#runtime.verifyBundleFunctions();
   }
 
   /**
-   * Reads the kernel `represents-principal` integrity claim from a stored
-   * participant tuple in `SplitCfcEngine.integTable`.
+   * Returns the kernel-attested `represents-principal` integrity claim from a
+   * stored participant tuple via `PlanBundleRuntime`.
    */
   representedPrincipalOfParticipant(profileDid: string): string | undefined {
-    const tuple = this.#store.getTuple(USER_REL_ID, profileDid);
-    if (!tuple) return undefined;
-    return readPrincipalClaimFromInteg(
-      this.#cfcEngine.integTable,
-      tuple.header.derivedIntegId,
-      "represents-principal",
-    );
+    return this.#runtime.representedPrincipalOf("users", profileDid);
   }
 
   /**
-   * Reads the kernel `authored-by` integrity claim from a stored vote tuple in
-   * `SplitCfcEngine.integTable`.
+   * Returns the kernel-attested `authored-by` integrity claim from a stored
+   * vote tuple via `PlanBundleRuntime`.
    */
   authoredPrincipalOfVote(voteKey: string): string | undefined {
-    const tuple = this.#store.getTuple(VOTE_REL_ID, voteKey);
-    if (!tuple) return undefined;
-    return readPrincipalClaimFromInteg(
-      this.#cfcEngine.integTable,
-      tuple.header.derivedIntegId,
-      "authored-by",
-    );
+    return this.#runtime.authoredPrincipalOf("votes", voteKey);
   }
 
   /**
-   * Joins `viewerPrincipal` as their resolved `#profile` cell after verifying a
-   * `<TrustedSurface>` attestation and stamping `represents-principal`.
-   * When no profile exists yet, sets per-user `joinMessage` to
-   * `JOIN_NEEDS_PROFILE`.
+   * Joins `viewerPrincipal` via the `<TrustedSurface>` `.wasm` `joinPoll`
+   * handler (`representsCallerCheck: { companionProfileSpace: "#profile" }`).
+   * When `#profile` has not been created yet, records `JOIN_NEEDS_PROFILE`.
    */
   joinAs(
     viewerPrincipal: string,
@@ -1055,152 +732,179 @@ export class CompiledLunchPollWorkspace {
     readonly participant?: PollParticipant;
     readonly verifyLatencyUs?: number;
   } {
-    const verifyLatencyUs = this.#verifyReviewedPollGesture({
-      actorDid: viewerPrincipal,
-      expectedSurfaceId: LUNCH_POLL_SURFACE,
-      expectedActionId: LUNCH_POLL_JOIN_ACTION,
-      override: options?.gesture,
-    });
-
+    const currentParticipants = this.#runtime.queryView("participantsView", {
+      viewerDid: viewerPrincipal,
+      nowMs: this.#nowMs,
+    }).records;
+    const joinOrder = currentParticipants.length;
+    const color = PLAYER_COLORS[joinOrder % PLAYER_COLORS.length];
     const face = this.#profiles?.profileFace(viewerPrincipal);
-    if (!face) {
-      this.#joinMessages.set(viewerPrincipal, JOIN_NEEDS_PROFILE);
-      return {
-        joined: false,
-        joinMessage: JOIN_NEEDS_PROFILE,
-        verifyLatencyUs,
-      };
-    }
-    if (
-      this.#profiles &&
-      this.#profiles.profileOwnerOf(viewerPrincipal) !== viewerPrincipal
-    ) {
-      throw new Error(
-        "CFC_INTEGRITY_FLOOR_UNMET: participant profile lacks represents-principal",
-      );
-    }
+    const candidateName = face?.name ?? viewerPrincipal;
 
-    this.#joinMessages.delete(viewerPrincipal);
-    const existing = this.#store.getTuple(USER_REL_ID, viewerPrincipal);
-    if (existing) {
+    try {
+      const res = this.#runtime.dispatchHandler("joinPoll", {
+        callerDid: viewerPrincipal,
+        nowMs: this.#nowMs,
+        gestureOverride: options?.gesture,
+        args: {
+          participantId: `user-${joinOrder + 1}`,
+          name: candidateName,
+          color,
+          joinOrder: BigInt(joinOrder),
+        },
+      });
+      this.#joinMessages.delete(viewerPrincipal);
       const board = this.getPollView({ viewerDid: viewerPrincipal });
       const participant = board.participants.find((p) =>
         p.profileDid === viewerPrincipal
       );
-      return { joined: true, participant, verifyLatencyUs };
+      return {
+        joined: true,
+        participant,
+        verifyLatencyUs: res.wasmExecUs,
+      };
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.includes("CFC_REPRESENTATION_REQUIRED") &&
+        this.#profiles?.wishProfile(viewerPrincipal) === undefined
+      ) {
+        this.#joinMessages.set(viewerPrincipal, JOIN_NEEDS_PROFILE);
+        return {
+          joined: false,
+          joinMessage: JOIN_NEEDS_PROFILE,
+        };
+      }
+      throw err;
     }
-
-    const currentUsers = this.#store.scanRelation(USER_REL_ID);
-    const joinOrder = currentUsers.length;
-    const color = PLAYER_COLORS[joinOrder % PLAYER_COLORS.length];
-    this.#writeUserTuple(
-      viewerPrincipal,
-      `user-${joinOrder + 1}`,
-      face.name,
-      color,
-      joinOrder,
-      viewerPrincipal,
-    );
-    if (!this.#getMeta("hostDid")) {
-      this.#setMeta("hostDid", viewerPrincipal, viewerPrincipal);
-    }
-    const board = this.getPollView({ viewerDid: viewerPrincipal });
-    const participant = board.participants.find((p) =>
-      p.profileDid === viewerPrincipal
-    );
-    return { joined: true, participant, verifyLatencyUs };
   }
 
-  /** Transfers `IsAdmin` host privileges to a joined participant (`claimHost`). */
+  /** Transfers `IsAdmin` host privileges via the `.wasm` `claimHost` handler. */
   claimHost(viewerPrincipal: string): string {
-    if (!this.#store.getTuple(USER_REL_ID, viewerPrincipal)) {
-      throw new Error("Join the poll before claiming host");
-    }
-    this.#setMeta("hostDid", viewerPrincipal, viewerPrincipal);
-    this.#internCallerInteg(viewerPrincipal);
+    this.#runtime.dispatchHandler("claimHost", {
+      callerDid: viewerPrincipal,
+      nowMs: this.#nowMs,
+    });
     return viewerPrincipal;
   }
 
-  /** Host verb (`RequiresIntegrity<..., ["IsAdmin"]>`): adds a lunch option. */
+  /** Host verb (`IsAdmin` via `adminMetaCheck`): adds a lunch option in `.wasm`. */
   addOption(input: {
     readonly viewerPrincipal: string;
     readonly title: string;
   }): PollOption {
-    this.#assertJoined(input.viewerPrincipal);
-    this.#assertIsAdminFloor(input.viewerPrincipal, OPTION_SCHEMA);
-    const clean = input.title.trim();
-    if (clean.length === 0) {
-      throw new Error("Option title cannot be empty");
+    const existingOptions = this.#runtime.queryView("optionsView", {
+      viewerDid: input.viewerPrincipal,
+      nowMs: this.#nowMs,
+    }).records;
+    let maxOrder = -1;
+    for (const rec of existingOptions) {
+      const ord = recNum(rec, "order");
+      if (ord > maxOrder) maxOrder = ord;
     }
-    const existing = this.#store.scanRelation(OPTION_REL_ID);
-    const maxOrder = existing.reduce(
-      (max, t) => Math.max(max, slotNum(t, 2)),
-      -1,
-    );
-    const id = `opt-${this.#optionSeq++}`;
+    const id = `opt-${this.#optionSeq}`;
     const order = maxOrder + 1;
-    const userTuple = this.#store.getTuple(USER_REL_ID, input.viewerPrincipal);
+    const participantRec = this.#runtime.queryView("participantsView", {
+      lookupKey: input.viewerPrincipal,
+      nowMs: this.#nowMs,
+    }).records[0];
     const addedByName =
       this.#profiles?.profileFace(input.viewerPrincipal)?.name ??
-        (userTuple ? slotStr(userTuple, 2) : "") ??
+        (participantRec !== undefined ? recStr(participantRec, "name") : "") ??
         "Host";
     const resolvedAddedBy = addedByName || "Host";
-    this.#writeOptionTuple(
+
+    this.#runtime.dispatchHandler("addOption", {
+      callerDid: input.viewerPrincipal,
+      nowMs: this.#nowMs,
+      args: {
+        optionId: id,
+        title: input.title,
+        order: BigInt(order),
+        addedByName: resolvedAddedBy,
+      },
+    });
+    this.#optionSeq += 1;
+    return {
       id,
-      clean,
+      title: input.title.trim(),
       order,
-      resolvedAddedBy,
-      input.viewerPrincipal,
-    );
-    return { id, title: clean, order, addedByName: resolvedAddedBy };
+      addedByName: resolvedAddedBy,
+    };
   }
 
   /**
-   * Host verb (`RequiresIntegrity<..., ["IsAdmin"]>`): removes a lunch option
-   * and its keyed votes while preserving `history`.
+   * Host verb (`IsAdmin` via `adminMetaCheck`): removes an option and its keyed
+   * votes via `.wasm` `removeOption` while preserving `History`.
    */
   removeOption(input: {
     readonly viewerPrincipal: string;
     readonly optionId: string;
   }): boolean {
-    this.#assertIsAdminFloor(input.viewerPrincipal, OPTION_SCHEMA);
-    const optTuple = this.#store.getTuple(OPTION_REL_ID, input.optionId);
-    if (!optTuple) return false;
-    const deltas: ZSetDelta[] = [{
-      relationId: OPTION_REL_ID,
-      tuple: optTuple,
-      weight: -1,
-    }];
-    const removedVoteKeys: string[] = [];
-    for (const vt of this.#store.scanRelation(VOTE_REL_ID)) {
-      if (slotStr(vt, 2) === input.optionId) {
-        deltas.push({
-          relationId: VOTE_REL_ID,
-          tuple: vt,
-          weight: -1,
-        });
-        removedVoteKeys.push(slotStr(vt, 0));
+    const matchingVoteKeys: string[] = [];
+    for (const vr of this.#votesByKey.values()) {
+      if (vr.optionId === input.optionId) {
+        matchingVoteKeys.push(vr.voteKey);
       }
     }
-    this.#store.commitWave({
-      eventId: `ev-poll-rmopt-${this.#eventSeq++}`,
-      actorDid: input.viewerPrincipal,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas,
-      stagedOutboxIntents: [],
+
+    if (matchingVoteKeys.length <= BATCH_DELETE_CHUNK_SIZE) {
+      const res = this.#runtime.dispatchHandler("removeOption", {
+        callerDid: input.viewerPrincipal,
+        nowMs: this.#nowMs,
+        args: {
+          optionId: input.optionId,
+          voteKeysNl: matchingVoteKeys.length > 0
+            ? matchingVoteKeys.join("\n")
+            : null,
+        },
+      });
+      if (res.returnValue === true) {
+        for (const vk of matchingVoteKeys) {
+          this.#unindexVote(vk);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    const firstChunk = matchingVoteKeys.slice(0, BATCH_DELETE_CHUNK_SIZE);
+    const firstRes = this.#runtime.dispatchHandler("removeOption", {
+      callerDid: input.viewerPrincipal,
+      nowMs: this.#nowMs,
+      args: {
+        optionId: input.optionId,
+        voteKeysNl: firstChunk.join("\n"),
+      },
     });
-    for (const voteKey of removedVoteKeys) {
-      this.#unindexVote(voteKey);
+    if (firstRes.returnValue !== true) {
+      return false;
+    }
+    for (
+      let offset = BATCH_DELETE_CHUNK_SIZE;
+      offset < matchingVoteKeys.length;
+      offset += BATCH_DELETE_CHUNK_SIZE
+    ) {
+      const chunk = matchingVoteKeys.slice(
+        offset,
+        offset + BATCH_DELETE_CHUNK_SIZE,
+      );
+      this.#runtime.dispatchHandler("resetVotes", {
+        callerDid: input.viewerPrincipal,
+        nowMs: this.#nowMs,
+        args: { voteKeysNl: chunk.join("\n") },
+      });
+    }
+    for (const vk of matchingVoteKeys) {
+      this.#unindexVote(vk);
     }
     return true;
   }
 
   /**
-   * Keyed single-tuple vote cast / recast / same-color toggle clear executed
-   * through `WasmCoreEngine` and `SqliteTupleStore`, stamping kernel
-   * `authored-by(viewerPrincipal)` and refusing cross-principal vote forgery or
-   * overwrites (`rowsVisited === 1` on recast/toggle, `walRecordsWritten === 1`).
+   * Keyed single-tuple vote cast, recast, and same-color toggle clear executed
+   * 100% through `PlanBundleRuntime.dispatchHandler("castVote")` inside `.wasm`
+   * (`rowsVisited === 1` on recast/toggle, `walRecordsWritten === 1`).
    */
   castVote(input: {
     readonly viewerPrincipal: string;
@@ -1209,170 +913,85 @@ export class CompiledLunchPollWorkspace {
     readonly optionId: string;
     readonly voteType: VoteColor;
     readonly castAtMs?: number;
+    readonly counters?: WorkCounters;
   }): CastVoteResult {
     const claimedVoterDid = input.voterProfileDid ?? input.viewerPrincipal;
-    const canonicalVoteKey = voteKeyFor(input.viewerPrincipal, input.optionId);
     const voteKey = input.overrideVoteKey ??
       voteKeyFor(claimedVoterDid, input.optionId);
-    if (
-      claimedVoterDid !== input.viewerPrincipal ||
-      voteKey !== canonicalVoteKey
-    ) {
-      throw new Error(
-        `CFC_AUTHORSHIP_VIOLATION: principal ${input.viewerPrincipal} cannot forge or mutate a vote keyed for ${claimedVoterDid}`,
-      );
-    }
-
-    const counters = createWorkCounters();
-    const existing = this.#store.getTuple(VOTE_REL_ID, voteKey, { counters });
-    if (existing !== undefined) {
-      const existingAuthor = readPrincipalClaimFromInteg(
-        this.#cfcEngine.integTable,
-        existing.header.derivedIntegId,
-        "authored-by",
-      );
-      const existingVoterSlot = slotStr(existing, 1);
-      if (
-        (existingAuthor !== undefined &&
-          existingAuthor !== input.viewerPrincipal) ||
-        existingVoterSlot !== input.viewerPrincipal
-      ) {
-        throw new Error(
-          `CFC_AUTHORSHIP_VIOLATION: principal ${input.viewerPrincipal} cannot overwrite vote ${voteKey} authored by ${
-            existingAuthor ?? existingVoterSlot
-          }`,
-        );
-      }
-    }
-
     const castAt = input.castAtMs ?? this.#nowMs;
-    const authoredIntegId = this.#internAuthoredBy(input.viewerPrincipal);
+    const counters = input.counters ?? createWorkCounters();
+    const prev = this.#votesByKey.get(voteKey);
 
-    const vmOut = this.#wasmEngine.executeFunction({
-      func: KEYED_CAST_VOTE_SSA,
-      eventId: `ev-poll-vote-${this.#eventSeq++}`,
-      commitSeq: this.#store.headSeq() + 1,
-      args: [
-        { confId: PUBLIC_CONF_ID, integId: authoredIntegId, value: voteKey },
-        {
-          confId: PUBLIC_CONF_ID,
-          integId: authoredIntegId,
-          value: input.viewerPrincipal,
-        },
-        {
-          confId: PUBLIC_CONF_ID,
-          integId: authoredIntegId,
-          value: input.optionId,
-        },
-        {
-          confId: PUBLIC_CONF_ID,
-          integId: authoredIntegId,
-          value: input.voteType,
-        },
-        {
-          confId: PUBLIC_CONF_ID,
-          integId: authoredIntegId,
-          value: BigInt(castAt),
-        },
-      ],
-    });
-    if (!vmOut.ok || vmOut.writtenTuples.length === 0) {
-      throw new Error(vmOut.fault?.message ?? "WASM keyed vote cast failed");
-    }
-
-    const existingType = existing ? slotStr(existing, 3) : undefined;
-    if (existing && existingType === input.voteType) {
-      this.#store.commitWave(
-        {
-          eventId: `ev-poll-clear-${this.#eventSeq++}`,
-          actorDid: input.viewerPrincipal,
-          timeSec: Math.floor(castAt / 1000),
-          partition: { kind: "space" },
-          deltas: [{
-            relationId: VOTE_REL_ID,
-            tuple: existing,
-            weight: -1,
-          }],
-          stagedOutboxIntents: [],
-        },
-        counters,
-      );
-      this.#unindexVote(voteKey);
-      return { voteKey, action: "cleared", counters };
-    }
-
-    const wasmTuple = vmOut.writtenTuples[0];
-    const stampedLogical: Omit<StoredTuple, "encodedBytes"> = {
-      ...wasmTuple,
-      header: {
-        ...wasmTuple.header,
-        declaredIntegId: authoredIntegId,
-        derivedIntegId: authoredIntegId,
-      },
-      issuerDid: input.viewerPrincipal,
-      writerPlanHash: this.#planBundle.planHash,
-    };
-    const fullTuple: StoredTuple = {
-      ...stampedLogical,
-      encodedBytes: encodeBinaryTuple(stampedLogical),
-    };
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: VOTE_REL_ID, tuple: existing, weight: -1 },
-        { relationId: VOTE_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: VOTE_REL_ID, tuple: fullTuple, weight: 1 }];
-
-    this.#store.commitWave(
-      {
-        eventId: `ev-poll-cast-${this.#eventSeq++}`,
-        actorDid: input.viewerPrincipal,
-        timeSec: Math.floor(castAt / 1000),
-        partition: { kind: "space" },
-        deltas,
-        stagedOutboxIntents: [],
-      },
+    const res = this.#runtime.dispatchHandler("castVote", {
+      callerDid: input.viewerPrincipal,
+      nowMs: castAt,
       counters,
-    );
-    this.#indexVote({
-      voteKey,
-      profileDid: input.viewerPrincipal,
-      optionId: input.optionId,
-      voteType: input.voteType,
-      castAt,
+      args: {
+        claimedVoterDid,
+        voteKey,
+        optionId: input.optionId,
+        voteType: input.voteType,
+        prevVoteType: prev !== undefined ? prev.voteType : null,
+        prevVoterDid: prev !== undefined ? prev.profileDid : null,
+      },
     });
+
+    const action = toCastAction(res.returnValue);
+    if (action === "cleared") {
+      this.#unindexVote(voteKey);
+    } else {
+      this.#indexVote({
+        voteKey,
+        profileDid: input.viewerPrincipal,
+        optionId: input.optionId,
+        voteType: input.voteType,
+        castAt,
+      });
+    }
+
     return {
       voteKey,
-      action: existing ? "recast" : "cast",
+      action,
       counters,
     };
   }
 
-  /** Host verb (`RequiresIntegrity<..., ["IsAdmin"]>`): clears all votes. */
+  /** Host verb (`IsAdmin` via `adminMetaCheck`): clears all votes in `.wasm`. */
   resetVotes(input: { readonly viewerPrincipal: string }): number {
-    this.#assertIsAdminFloor(input.viewerPrincipal, VOTE_SCHEMA);
-    const voteTuples = this.#store.scanRelation(VOTE_REL_ID);
-    if (voteTuples.length === 0) return 0;
-    this.#store.commitWave({
-      eventId: `ev-poll-reset-${this.#eventSeq++}`,
-      actorDid: input.viewerPrincipal,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas: voteTuples.map((tuple): ZSetDelta => ({
-        relationId: VOTE_REL_ID,
-        tuple,
-        weight: -1,
-      })),
-      stagedOutboxIntents: [],
-    });
+    const allKeys = [...this.#votesByKey.keys()];
+    if (allKeys.length === 0) {
+      this.#runtime.dispatchHandler("resetVotes", {
+        callerDid: input.viewerPrincipal,
+        nowMs: this.#nowMs,
+        args: { voteKeysNl: null },
+      });
+      return 0;
+    }
+
+    let totalCleared = 0;
+    for (
+      let offset = 0;
+      offset < allKeys.length;
+      offset += BATCH_DELETE_CHUNK_SIZE
+    ) {
+      const chunk = allKeys.slice(offset, offset + BATCH_DELETE_CHUNK_SIZE);
+      const res = this.#runtime.dispatchHandler("resetVotes", {
+        callerDid: input.viewerPrincipal,
+        nowMs: this.#nowMs,
+        args: { voteKeysNl: chunk.join("\n") },
+      });
+      totalCleared += typeof res.returnValue === "bigint"
+        ? Number(res.returnValue)
+        : chunk.length;
+    }
     this.#votesByKey.clear();
     this.#votesByHourBucket.clear();
-    return voteTuples.length;
+    return totalCleared;
   }
 
   /**
-   * Host verb (`RequiresIntegrity<..., ["IsAdmin"]>`): logs a completed meal
-   * (`"✓ we went here"`), freezing active `VoteSnapshot`s into `"Recently eaten"`.
+   * Host verb (`IsAdmin` via `adminMetaCheck`): logs a completed meal via
+   * `.wasm` `logVisit`, freezing active `VoteSnapshot`s into `History`.
    */
   logVisit(input: {
     readonly viewerPrincipal: string;
@@ -1380,12 +999,6 @@ export class CompiledLunchPollWorkspace {
     readonly wentAt?: string;
     readonly timeZone?: string;
   }): HistoryEntry {
-    this.#assertIsAdminFloor(input.viewerPrincipal, HISTORY_SCHEMA);
-    const optTuple = this.#store.getTuple(OPTION_REL_ID, input.optionId);
-    if (!optTuple) {
-      throw new Error(`Poll option ${input.optionId} not found`);
-    }
-    const optionTitle = slotStr(optTuple, 1);
     const board = this.getPollView({
       viewerDid: input.viewerPrincipal,
       timeZone: input.timeZone,
@@ -1406,75 +1019,101 @@ export class CompiledLunchPollWorkspace {
         activeDay,
       )
     ) {
-      const optId = vr.optionId;
-      const profileDid = vr.profileDid;
-      const oTitle = optionTitleById.get(optId);
-      if (!oTitle) continue;
-      const participantName = participantByDid.get(profileDid)?.name ??
-        this.#profiles?.profileFace(profileDid)?.name ??
-        profileDid;
+      const oTitle = optionTitleById.get(vr.optionId);
+      if (oTitle === undefined) continue;
+      const participantName = participantByDid.get(vr.profileDid)?.name ??
+        this.#profiles?.profileFace(vr.profileDid)?.name ??
+        vr.profileDid;
       votes.push({
         voter: participantName,
-        voterProfileDid: profileDid,
+        voterProfileDid: vr.profileDid,
         optionTitle: oTitle,
         color: vr.voteType,
       });
     }
 
     const wentAt = input.wentAt ?? activeDay;
-    const entry: HistoryEntry = {
-      id: `visit-${this.#historySeq++}`,
+    const historyId = `visit-${this.#historySeq}`;
+    const seq = this.#historySeq;
+    const res = this.#runtime.dispatchHandler("logVisit", {
+      callerDid: input.viewerPrincipal,
+      nowMs: this.#nowMs,
+      args: {
+        historyId,
+        optionId: input.optionId,
+        wentAt,
+        votesJson: JSON.stringify(votes),
+        seq: BigInt(seq),
+      },
+    });
+    this.#historySeq += 1;
+    const title = typeof res.returnValue === "string"
+      ? res.returnValue
+      : (optionTitleById.get(input.optionId) ?? "");
+
+    return {
+      id: historyId,
       optionId: input.optionId,
-      title: optionTitle,
+      title,
       wentAt,
       votes,
     };
-    this.#writeHistoryTuple(entry, this.#historySeq, input.viewerPrincipal);
-    return entry;
   }
 
-  /** Host verb (`RequiresIntegrity<..., ["IsAdmin"]>`): removes one visit entry. */
+  /** Host verb (`IsAdmin` via `adminMetaCheck`): removes one visit in `.wasm`. */
   removeHistoryEntry(input: {
     readonly viewerPrincipal: string;
     readonly historyId: string;
   }): boolean {
-    this.#assertIsAdminFloor(input.viewerPrincipal, HISTORY_SCHEMA);
-    const tuple = this.#store.getTuple(HISTORY_REL_ID, input.historyId);
-    if (!tuple) return false;
-    this.#store.commitWave({
-      eventId: `ev-poll-rmhist-${this.#eventSeq++}`,
-      actorDid: input.viewerPrincipal,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas: [{ relationId: HISTORY_REL_ID, tuple, weight: -1 }],
-      stagedOutboxIntents: [],
+    const res = this.#runtime.dispatchHandler("removeHistoryEntry", {
+      callerDid: input.viewerPrincipal,
+      nowMs: this.#nowMs,
+      args: { historyId: input.historyId },
     });
-    return true;
+    return res.returnValue === true;
   }
 
-  /** Host verb (`RequiresIntegrity<..., ["IsAdmin"]>`): clears all visit history. */
+  /** Host verb (`IsAdmin` via `adminMetaCheck`): clears visit history in `.wasm`. */
   clearHistory(input: { readonly viewerPrincipal: string }): number {
-    this.#assertIsAdminFloor(input.viewerPrincipal, HISTORY_SCHEMA);
-    const rows = this.#store.scanRelation(HISTORY_REL_ID);
-    if (rows.length === 0) return 0;
-    this.#store.commitWave({
-      eventId: `ev-poll-clhist-${this.#eventSeq++}`,
-      actorDid: input.viewerPrincipal,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas: rows.map((tuple) => ({
-        relationId: HISTORY_REL_ID,
-        tuple,
-        weight: -1 as const,
-      })),
-      stagedOutboxIntents: [],
-    });
-    return rows.length;
+    const historyRecords = this.#runtime.queryView("allHistoryView", {
+      viewerDid: input.viewerPrincipal,
+      nowMs: this.#nowMs,
+    }).records;
+    const allIds = historyRecords.map((r) => recStr(r, "id")).filter((id) =>
+      id.length > 0
+    );
+    if (allIds.length === 0) {
+      this.#runtime.dispatchHandler("clearHistory", {
+        callerDid: input.viewerPrincipal,
+        nowMs: this.#nowMs,
+        args: { historyIdsNl: null },
+      });
+      return 0;
+    }
+
+    let cleared = 0;
+    for (
+      let offset = 0;
+      offset < allIds.length;
+      offset += BATCH_DELETE_CHUNK_SIZE
+    ) {
+      const chunk = allIds.slice(offset, offset + BATCH_DELETE_CHUNK_SIZE);
+      const res = this.#runtime.dispatchHandler("clearHistory", {
+        callerDid: input.viewerPrincipal,
+        nowMs: this.#nowMs,
+        args: { historyIdsNl: chunk.join("\n") },
+      });
+      cleared += typeof res.returnValue === "bigint"
+        ? Number(res.returnValue)
+        : chunk.length;
+    }
+    return cleared;
   }
 
   /**
-   * Computes the full reactive Lunch Poll board state for `(viewerDid, timeZone)`
-   * with `0` WAL writes on read / timezone day rollover.
+   * Computes the reactive Lunch Poll board view for `(viewerDid, timeZone)`
+   * through `PlanBundleRuntime.queryView()` + active-day hour buckets with `0`
+   * WAL writes on read or `#now/300` timezone rollover.
    */
   getPollView(options?: {
     readonly viewerDid?: string;
@@ -1484,7 +1123,7 @@ export class CompiledLunchPollWorkspace {
     const nowMs = options?.nowMs ?? this.#nowMs;
     const timeZone = options?.timeZone ?? "UTC";
     const todayDate = dayKeyOf(nowMs, timeZone);
-    const headSeq = this.#store.headSeq();
+    const headSeq = this.#runtime.tupleStore.headSeq();
     if (headSeq !== this.#lastMutatedSeq) {
       this.#seenBoardBuckets.clear();
       this.#lastMutatedSeq = headSeq;
@@ -1495,41 +1134,67 @@ export class CompiledLunchPollWorkspace {
       this.#seenBoardBuckets.add(bucketKey);
     }
 
-    const userRows = [...this.#store.scanRelation(USER_REL_ID)].sort((a, b) =>
-      slotNum(a, 4) - slotNum(b, 4)
-    );
-    const rawNames = userRows.map((u) => {
-      const profileDid = slotStr(u, 0);
-      return this.#profiles?.profileFace(profileDid)?.name ?? slotStr(u, 2);
+    const userRecords = [
+      ...this.#runtime.queryView("participantsView", {
+        viewerDid: options?.viewerDid,
+        viewerTzBucket: bucketKey,
+        nowMs,
+      }).records,
+    ].sort((a, b) => recNum(a, "joinOrder") - recNum(b, "joinOrder"));
+
+    const rawNames = userRecords.map((u) => {
+      const profileDid = recStr(u, "profileDid");
+      const companionName = recStr(u, "profileName");
+      return this.#profiles?.profileFace(profileDid)?.name ??
+        (companionName.length > 0 ? companionName : recStr(u, "name"));
     });
     const initialsByName = getInitialsByName(rawNames);
-    const hostDid = this.#getMeta("hostDid");
 
-    const participants: PollParticipant[] = userRows.map((u, idx) => {
-      const profileDid = slotStr(u, 0);
+    const metaRec = this.#runtime.queryView("metaView", {
+      lookupKey: "hostDid",
+      nowMs,
+    }).records[0];
+    const rawHostDid = metaRec !== undefined ? recStr(metaRec, "value") : "";
+    const hostDid = rawHostDid.length > 0 ? rawHostDid : undefined;
+
+    const participants: PollParticipant[] = userRecords.map((u, idx) => {
+      const profileDid = recStr(u, "profileDid");
       const face = this.#profiles?.profileFace(profileDid);
-      const liveName = face?.name ?? slotStr(u, 2);
+      const companionName = recStr(u, "profileName");
+      const liveName = face?.name ??
+        (companionName.length > 0 ? companionName : recStr(u, "name"));
+      const companionAvatarRaw = u.profileAvatar;
+      const verifiedAvatar = face !== undefined
+        ? face.avatar
+        : (typeof companionAvatarRaw === "string" &&
+            companionAvatarRaw.trim() !== ""
+          ? companionAvatarRaw
+          : undefined);
       return {
-        id: slotStr(u, 1),
+        id: recStr(u, "id"),
         profileDid,
         name: liveName,
-        ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
+        ...(verifiedAvatar !== undefined ? { avatar: verifiedAvatar } : {}),
         initials: initialsByName.get(liveName) ?? getDefaultInitials(liveName),
-        color: slotStr(u, 3) || PLAYER_COLORS[idx % PLAYER_COLORS.length],
+        color: recStr(u, "color") || PLAYER_COLORS[idx % PLAYER_COLORS.length],
         isHost: hostDid === profileDid,
       };
     });
     const participantMap = new Map(participants.map((p) => [p.profileDid, p]));
 
-    const optionRows = [...this.#store.scanRelation(OPTION_REL_ID)].sort((
-      a,
-      b,
-    ) => slotNum(a, 2) - slotNum(b, 2));
-    const pollOptions: PollOption[] = optionRows.map((o) => ({
-      id: slotStr(o, 0),
-      title: slotStr(o, 1),
-      order: slotNum(o, 2),
-      addedByName: slotStr(o, 3) || "Host",
+    const optionRecords = [
+      ...this.#runtime.queryView("optionsView", {
+        viewerDid: options?.viewerDid,
+        viewerTzBucket: bucketKey,
+        nowMs,
+      }).records,
+    ].sort((a, b) => recNum(a, "order") - recNum(b, "order"));
+
+    const pollOptions: PollOption[] = optionRecords.map((o) => ({
+      id: recStr(o, "id"),
+      title: recStr(o, "title"),
+      order: recNum(o, "order"),
+      addedByName: recStr(o, "addedByName") || "Host",
     }));
 
     const activeVotes = this.#activeVotesForDay(nowMs, timeZone, todayDate);
@@ -1554,10 +1219,11 @@ export class CompiledLunchPollWorkspace {
         const participant = participantMap.get(profileDid);
         const face = this.#profiles?.profileFace(profileDid);
         const name = participant?.name ?? face?.name ?? profileDid;
+        const avatar = participant?.avatar ?? face?.avatar;
         voters.push({
           profileDid,
           name,
-          ...(face?.avatar !== undefined ? { avatar: face.avatar } : {}),
+          ...(avatar !== undefined ? { avatar } : {}),
           initials: participant?.initials ?? getDefaultInitials(name),
           color: participant?.color ?? PLAYER_COLORS[0],
           voteType,
@@ -1578,18 +1244,23 @@ export class CompiledLunchPollWorkspace {
     const ranked = rankOptionTallies(tallies);
     const winner = ranked.find((t) => t.totalVotes > 0) ?? ranked[0];
 
-    const historyAll = [...this.#store.scanRelation(HISTORY_REL_ID)]
-      .sort((a, b) => slotNum(b, 5) - slotNum(a, 5))
+    const historyAll = [
+      ...this.#runtime.queryView("allHistoryView", {
+        viewerDid: options?.viewerDid,
+        nowMs,
+      }).records,
+    ]
+      .sort((a, b) => recNum(b, "seq") - recNum(a, "seq"))
       .map((h) => ({
-        id: slotStr(h, 0),
-        optionId: slotStr(h, 1),
-        title: slotStr(h, 2),
-        wentAt: slotStr(h, 3),
-        votes: parseVoteSnapshots(slotStr(h, 4)),
+        id: recStr(h, "id"),
+        optionId: recStr(h, "optionId"),
+        title: recStr(h, "title"),
+        wentAt: recStr(h, "wentAt"),
+        votes: parseVoteSnapshots(recStr(h, "votesJson")),
       }));
     const history = historyAll.slice(0, MAX_HISTORY);
     const lunchStats = summarizePlaces(historyAll);
-    const joinMessage = options?.viewerDid
+    const joinMessage = options?.viewerDid !== undefined
       ? this.#joinMessages.get(options.viewerDid)
       : undefined;
 
@@ -1610,8 +1281,9 @@ export class CompiledLunchPollWorkspace {
   }
 
   /**
-   * Executes a concurrent keyed-vote burst (`voterCount * optionCount` keyed
-   * writes) via `WasmCoreEngine` + `SqliteTupleStore.commitGroup()`.
+   * Executes a `voterCount * optionCount` keyed-vote burst where every single
+   * vote executes through `PlanBundleRuntime.dispatchHandler("castVote")`
+   * inside `.wasm`.
    */
   runKeyedVoteBurst(
     voterCount = 10,
@@ -1623,147 +1295,65 @@ export class CompiledLunchPollWorkspace {
     readonly counters: WorkCounters;
   } {
     const colors: readonly VoteColor[] = ["green", "yellow", "red"];
-    const waves: CommitWaveInput[] = [];
-    const stagedVotes: PollVoteRecord[] = [];
+    const work = counters ?? createWorkCounters();
+    let waveCount = 0;
+
     for (let v = 0; v < voterCount; v++) {
       const voterDid = `did:key:z6MkBurstVoter${v + 1}`;
-      const authoredIntegId = this.#internAuthoredBy(voterDid);
       for (let o = 0; o < optionCount; o++) {
         const optionId = `opt-${(o % 4) + 1}`;
-        const voteKey = voteKeyFor(voterDid, optionId);
         const voteType = colors[(v + o) % colors.length];
-        const vmOut = this.#wasmEngine.executeFunction({
-          func: KEYED_CAST_VOTE_SSA,
-          eventId: `ev-burst-${v}-${o}`,
-          commitSeq: this.#store.headSeq() + 1,
-          args: [
-            {
-              confId: PUBLIC_CONF_ID,
-              integId: authoredIntegId,
-              value: voteKey,
-            },
-            {
-              confId: PUBLIC_CONF_ID,
-              integId: authoredIntegId,
-              value: voterDid,
-            },
-            {
-              confId: PUBLIC_CONF_ID,
-              integId: authoredIntegId,
-              value: optionId,
-            },
-            {
-              confId: PUBLIC_CONF_ID,
-              integId: authoredIntegId,
-              value: voteType,
-            },
-            {
-              confId: PUBLIC_CONF_ID,
-              integId: authoredIntegId,
-              value: BigInt(this.#nowMs),
-            },
-          ],
-        });
-        const tuple = vmOut.writtenTuples[0];
-        const existing = this.#store.getTuple(VOTE_REL_ID, voteKey);
-        const stampedLogical: Omit<StoredTuple, "encodedBytes"> = {
-          ...tuple,
-          header: {
-            ...tuple.header,
-            declaredIntegId: authoredIntegId,
-            derivedIntegId: authoredIntegId,
-          },
-          issuerDid: voterDid,
-          writerPlanHash: this.#planBundle.planHash,
-        };
-        const fullTuple: StoredTuple = {
-          ...stampedLogical,
-          encodedBytes: encodeBinaryTuple(stampedLogical),
-        };
-        const deltas: ZSetDelta[] = existing
-          ? [
-            { relationId: VOTE_REL_ID, tuple: existing, weight: -1 },
-            { relationId: VOTE_REL_ID, tuple: fullTuple, weight: 1 },
-          ]
-          : [{
-            relationId: VOTE_REL_ID,
-            tuple: fullTuple,
-            weight: 1,
-          }];
-        waves.push({
-          eventId: `ev-poll-burst-${this.#eventSeq++}`,
-          actorDid: voterDid,
-          timeSec: Math.floor(this.#nowMs / 1000),
-          partition: { kind: "space" },
-          deltas,
-          stagedOutboxIntents: [],
-        });
-        stagedVotes.push({
-          voteKey,
-          profileDid: voterDid,
+        this.castVote({
+          viewerPrincipal: voterDid,
           optionId,
           voteType,
-          castAt: this.#nowMs,
+          castAtMs: this.#nowMs,
+          counters: work,
         });
+        waveCount += 1;
       }
     }
-    const work = counters ?? createWorkCounters();
-    const results = this.#store.commitGroup(waves, work);
-    for (const vote of stagedVotes) {
-      this.#indexVote(vote);
-    }
+
     return {
-      waveCount: results.length,
-      committedSeq: results[results.length - 1]?.committedSeq ??
-        this.#store.headSeq(),
+      waveCount,
+      committedSeq: this.#runtime.tupleStore.headSeq(),
       counters: work,
     };
   }
 
   /**
    * Seeds `count` historical votes across past calendar days into SQLite WAL
-   * via batched `commitGroup()` waves for `#now/300` history-invariance tests.
+   * via `PlanBundleRuntime.seedTuples()` for `#now/300` history-invariance
+   * benchmarks.
    */
   seedHistoricalVotes(count: number, counters?: WorkCounters): number {
     if (count <= 0) return 0;
     const colors: readonly VoteColor[] = ["green", "yellow", "red"];
     const baseHistoricalMs = this.#nowMs - 7 * 86_400_000;
     const startIdx = this.#votesByKey.size + 1;
-    const pendingDeltas: ZSetDelta[] = [];
+    const entries: SeedTupleEntry[] = [];
     const stagedVotes: PollVoteRecord[] = [];
-    let syntheticSeq = this.#store.headSeq() + 1;
 
     for (let i = 0; i < count; i++) {
       const voterNum = startIdx + i;
       const profileDid = `did:key:z6MkHistVoter${voterNum}`;
-      const integId = this.#internAuthoredBy(profileDid);
-      const header = createRowLabelHeader({
-        declaredConfId: PUBLIC_CONF_ID,
-        declaredIntegId: integId,
-        derivedConfId: PUBLIC_CONF_ID,
-        derivedIntegId: integId,
-        shapeConfId: PUBLIC_CONF_ID,
-        linkCarriedConfId: PUBLIC_CONF_ID,
-      });
       const optionId = `opt-${(i % 4) + 1}`;
       const voteKey = voteKeyFor(profileDid, optionId);
       const voteType = colors[i % colors.length];
       const dayOffsetMs = ((i % 180) + 3) * 86_400_000;
       const castAt = baseHistoricalMs - dayOffsetMs;
-      const fullTuple = buildPollTuple({
-        relationId: VOTE_REL_ID,
+      entries.push({
+        relation: "votes",
         primaryKey: voteKey,
-        values: [voteKey, profileDid, optionId, voteType, BigInt(castAt)],
-        seq: syntheticSeq++,
-        integId,
-        header,
-        writerPlanHash: this.#planBundle.planHash,
-        issuerDid: profileDid,
-      });
-      pendingDeltas.push({
-        relationId: VOTE_REL_ID,
-        tuple: fullTuple,
-        weight: 1,
+        values: {
+          voteKey,
+          profileDid,
+          optionId,
+          voteType,
+          castAt: BigInt(castAt),
+        },
+        actorDid: profileDid,
+        nowMs: castAt,
       });
       stagedVotes.push({
         voteKey,
@@ -1774,169 +1364,22 @@ export class CompiledLunchPollWorkspace {
       });
     }
 
-    const chunkSize = 512;
-    const waves: CommitWaveInput[] = [];
-    for (let offset = 0; offset < pendingDeltas.length; offset += chunkSize) {
-      waves.push({
-        eventId: `ev-poll-hist-seed-${this.#eventSeq++}`,
-        actorDid: ALICE_DID,
-        timeSec: Math.floor(baseHistoricalMs / 1000),
-        partition: { kind: "space" },
-        deltas: pendingDeltas.slice(offset, offset + chunkSize),
-        stagedOutboxIntents: [],
-      });
-    }
-    this.#store.commitGroup(waves, counters ?? createWorkCounters());
+    this.#runtime.seedTuples(entries, counters);
     for (const vote of stagedVotes) {
       this.#indexVote(vote);
     }
     return count;
   }
 
-  /** Total stored keyed votes across all calendar days. */
-  get totalVoteCount(): number {
-    return this.#votesByKey.size;
-  }
-
-  #internAuthoredBy(principalDid: string): IntegRecordId {
-    return this.#cfcEngine.integTable.internRecord({
-      valueBound: [authoredByAtom(principalDid)],
-    });
-  }
-
-  #internRepresentsPrincipal(principalDid: string): IntegRecordId {
-    return this.#cfcEngine.integTable.internRecord({
-      valueBound: [
-        representsPrincipalAtom(principalDid),
-        authoredByAtom(principalDid),
-      ],
-    });
-  }
-
-  #internCallerInteg(principalDid: string): IntegRecordId {
-    const currentHostDid = this.#getMeta("hostDid");
-    if (currentHostDid !== undefined && currentHostDid === principalDid) {
-      return this.#cfcEngine.integTable.internRecord({
-        hereditary: [
-          isAdminAtom(this.#store.spaceDid, currentHostDid),
-          `cfc-is-admin:${this.#store.spaceDid}:${currentHostDid}`,
-        ],
-        valueBound: [authoredByAtom(principalDid)],
-      });
-    }
-    return this.#cfcEngine.integTable.internRecord({
-      valueBound: [authoredByAtom(principalDid)],
-    });
-  }
-
-  #assertIsAdminFloor(
-    viewerPrincipal: string,
-    baseSchema: RelationSchema,
-  ): void {
-    const currentHostDid = this.#getMeta("hostDid");
-    const targetHost = currentHostDid ?? "__no_host__";
-    const requiredAtom = isAdminAtom(this.#store.spaceDid, targetHost);
-    const requiredFloorTag =
-      `cfc-is-admin:${this.#store.spaceDid}:${targetHost}`;
-    const callerIntegId = this.#internCallerInteg(viewerPrincipal);
-    if (
-      !this.#cfcEngine.integTable.satisfiesRequiredFloor(callerIntegId, [
-        requiredAtom,
-        requiredFloorTag,
-      ])
-    ) {
-      throw new Error(
-        `CFC_INTEGRITY_FLOOR_UNMET: LunchPoll admin mutation requires IsAdmin integrity claim for host ${
-          currentHostDid ?? "none"
-        } (caller=${viewerPrincipal})`,
-      );
-    }
-    const verdict = this.#cfcEngine.verifyCommitAttempt({
-      actorContext: makePollActorContext(
-        viewerPrincipal,
-        Math.floor(this.#nowMs / 1000),
-      ),
-      pcConfId: PUBLIC_CONF_ID,
-      pcIntegId: callerIntegId,
-      writes: [{
-        relation: baseSchema,
-        slotId: 0,
-        writtenConfId: PUBLIC_CONF_ID,
-        writtenIntegId: callerIntegId,
-        targetMaxConfId: PUBLIC_CONF_ID,
-        requiredIntegFloor: [requiredFloorTag],
-      }],
-    });
-    if (!verdict.permitted) {
-      throw new Error(verdict.refusedReasons.join("; "));
-    }
-  }
-
-  #verifyReviewedPollGesture(input: {
-    readonly actorDid: string;
-    readonly expectedSurfaceId: string;
-    readonly expectedActionId: string;
-    readonly override?: TrustedPollGestureOverride;
-  }): number {
-    const ov = input.override;
-    if (ov?.bypassTrustedSurface) {
-      throw new TrustedSurfacePolicyError(
-        `Unreviewed write refused: ${input.expectedSurfaceId}/${input.expectedActionId} requires a <TrustedSurface> attestation`,
-      );
-    }
-    const actualSurfaceId = ov?.surfaceId ?? input.expectedSurfaceId;
-    const actualActionId = ov?.actionId ?? input.expectedActionId;
-    if (
-      actualSurfaceId !== input.expectedSurfaceId ||
-      actualActionId !== input.expectedActionId
-    ) {
-      throw new TrustedSurfacePolicyError(
-        `TrustedSurface mismatch: expected ${input.expectedSurfaceId}/${input.expectedActionId}, received ${actualSurfaceId}/${actualActionId}`,
-      );
-    }
-
-    const nowSec = Math.floor(this.#nowMs / 1000) + this.#eventSeq;
-    const attestation = this.#hostChrome.renderAndAttest({
-      planHash: ov?.planHash ?? this.#planBundle.planHash,
-      surfaceId: actualSurfaceId,
-      sourceState: ov?.sourceState ?? "confirmed",
-      guardScope: ov?.guardScope ?? "space",
-      containsIframe: ov?.containsIframe ?? false,
-      visualState: {
-        chromeMode: ov?.visualState?.chromeMode ?? "inline-action",
-        isTrusted: ov?.visualState?.isTrusted ?? true,
-        dwellMs: ov?.visualState?.dwellMs ?? 420,
-        opacity: ov?.visualState?.opacity ?? 1,
-        hasAncestorTransformOrFilter:
-          ov?.visualState?.hasAncestorTransformOrFilter ?? false,
-        boundingRectStationary: ov?.visualState?.boundingRectStationary ?? true,
-      },
-      renderSeq: this.#store.headSeq(),
-      gestureTimeSec: nowSec,
-      actorDid: input.actorDid,
-      policyEpoch: 1,
-      grantEpoch: 1,
-      gestureNonce: ov?.gestureNonce ?? `nonce-poll-${this.#eventSeq++}`,
-      disclosedSlots: [],
-    });
-    const res = this.#surfaceVerifier.verifyGestureAtHead({
-      attestation,
-      store: this.#store,
-      endorsedPlanHashes: new Set([this.#planBundle.planHash]),
-      livePolicyEpoch: 1,
-      liveGrantEpoch: 1,
-      commitTimeSec: nowSec + 1,
-    });
-    return res.verificationLatencyUs;
-  }
-
+  /** Helper converting epoch milliseconds to a 1-hour bucket key. */
   #hourBucketOf(ms: number): number {
     return Math.floor(ms / 3_600_000);
   }
 
+  /** Helper indexing a committed `PollVoteRecord` into active-day hour buckets. */
   #indexVote(record: PollVoteRecord): void {
     const prev = this.#votesByKey.get(record.voteKey);
-    if (prev) {
+    if (prev !== undefined) {
       const prevBucket = this.#votesByHourBucket.get(
         this.#hourBucketOf(prev.castAt),
       );
@@ -1945,28 +1388,32 @@ export class CompiledLunchPollWorkspace {
     this.#votesByKey.set(record.voteKey, record);
     const hourKey = this.#hourBucketOf(record.castAt);
     let bucket = this.#votesByHourBucket.get(hourKey);
-    if (!bucket) {
+    if (bucket === undefined) {
       bucket = new Map<string, PollVoteRecord>();
       this.#votesByHourBucket.set(hourKey, bucket);
     }
     bucket.set(record.voteKey, record);
   }
 
+  /** Helper removing a deleted `voteKey` from the active-day hour buckets. */
   #unindexVote(voteKey: string): void {
     const prev = this.#votesByKey.get(voteKey);
-    if (!prev) return;
+    if (prev === undefined) return;
     this.#votesByKey.delete(voteKey);
-    const bucket = this.#votesByHourBucket.get(
-      this.#hourBucketOf(prev.castAt),
-    );
-    if (bucket) {
+    const hourKey = this.#hourBucketOf(prev.castAt);
+    const bucket = this.#votesByHourBucket.get(hourKey);
+    if (bucket !== undefined) {
       bucket.delete(voteKey);
       if (bucket.size === 0) {
-        this.#votesByHourBucket.delete(this.#hourBucketOf(prev.castAt));
+        this.#votesByHourBucket.delete(hourKey);
       }
     }
   }
 
+  /**
+   * Helper scanning only the `±36` hour buckets around `nowMs` so `#now/300`
+   * timezone rollover stays `O(activeDayVotes)` regardless of historical WAL size.
+   */
   #activeVotesForDay(
     nowMs: number,
     timeZone: string | undefined,
@@ -1976,7 +1423,7 @@ export class CompiledLunchPollWorkspace {
     const active: PollVoteRecord[] = [];
     for (let h = centerHour - 36; h <= centerHour + 36; h++) {
       const bucket = this.#votesByHourBucket.get(h);
-      if (!bucket) continue;
+      if (bucket === undefined) continue;
       for (const vote of bucket.values()) {
         if (dayKeyOf(vote.castAt, timeZone) === todayDate) {
           active.push(vote);
@@ -1986,191 +1433,38 @@ export class CompiledLunchPollWorkspace {
     return active;
   }
 
-  #hydrateVotesFromStore(): void {
+  /** Helper restoring sequence counters and vote buckets on cold DB reopen. */
+  #hydrateFromRuntime(): void {
     this.#votesByKey.clear();
     this.#votesByHourBucket.clear();
-    let maxIntegId = 0;
-    const principalByIntegId = new Map<IntegRecordId, string>();
-    for (const vt of this.#store.scanRelation(VOTE_REL_ID)) {
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(vt, slotStr(vt, 1), principalByIntegId),
-      );
+    for (const vt of this.#runtime.scanProjectedRelation("votes")) {
       this.#indexVote({
-        voteKey: slotStr(vt, 0),
-        profileDid: slotStr(vt, 1),
-        optionId: slotStr(vt, 2),
-        voteType: toVoteColor(slotStr(vt, 3)),
-        castAt: slotNum(vt, 4),
+        voteKey: recStr(vt.record, "voteKey"),
+        profileDid: recStr(vt.record, "profileDid"),
+        optionId: recStr(vt.record, "optionId"),
+        voteType: toVoteColor(recStr(vt.record, "voteType")),
+        castAt: recNum(vt.record, "castAt"),
       });
     }
-    hydratePersistedIntegTable(
-      this.#cfcEngine.integTable,
-      maxIntegId,
-      principalByIntegId,
-    );
-  }
-
-  #assertJoined(principalDid: string): void {
-    if (!this.#store.getTuple(USER_REL_ID, principalDid)) {
-      throw new Error(`Principal ${principalDid} has not joined the poll`);
+    for (const opt of this.#runtime.scanProjectedRelation("options")) {
+      const seq = parsePrefixedSeq(opt.primaryKey, "opt-");
+      if (seq >= this.#optionSeq) {
+        this.#optionSeq = seq + 1;
+      }
+    }
+    for (const hist of this.#runtime.scanProjectedRelation("history")) {
+      const seq = Math.max(
+        parsePrefixedSeq(hist.primaryKey, "visit-"),
+        recNum(hist.record, "seq"),
+      );
+      if (seq >= this.#historySeq) {
+        this.#historySeq = seq + 1;
+      }
     }
   }
 
-  #getMeta(key: string): string | undefined {
-    const tuple = this.#store.getTuple(META_REL_ID, key);
-    return tuple ? slotStr(tuple, 1) : undefined;
-  }
-
-  #setMeta(key: string, value: string, actorDid: string): void {
-    const integId = this.#internAuthoredBy(actorDid);
-    const fullTuple = buildPollTuple({
-      relationId: META_REL_ID,
-      primaryKey: key,
-      values: [key, value],
-      seq: this.#store.headSeq() + 1,
-      integId,
-      header: createRowLabelHeader({
-        declaredConfId: PUBLIC_CONF_ID,
-        declaredIntegId: integId,
-        derivedConfId: PUBLIC_CONF_ID,
-        derivedIntegId: integId,
-        shapeConfId: PUBLIC_CONF_ID,
-        linkCarriedConfId: PUBLIC_CONF_ID,
-      }),
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: actorDid,
-    });
-    const existing = this.#store.getTuple(META_REL_ID, key);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: META_REL_ID, tuple: existing, weight: -1 },
-        { relationId: META_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: META_REL_ID, tuple: fullTuple, weight: 1 }];
-    this.#store.commitWave({
-      eventId: `ev-poll-meta-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas,
-      stagedOutboxIntents: [],
-    });
-  }
-
-  #writeOptionTuple(
-    id: string,
-    title: string,
-    order: number,
-    addedByName: string,
-    actorDid: string,
-  ): void {
-    const integId = this.#internCallerInteg(actorDid);
-    const fullTuple = buildPollTuple({
-      relationId: OPTION_REL_ID,
-      primaryKey: id,
-      values: [id, title, BigInt(order), addedByName],
-      seq: this.#store.headSeq() + 1,
-      integId,
-      header: createRowLabelHeader({
-        declaredConfId: PUBLIC_CONF_ID,
-        declaredIntegId: integId,
-        derivedConfId: PUBLIC_CONF_ID,
-        derivedIntegId: integId,
-        shapeConfId: PUBLIC_CONF_ID,
-        linkCarriedConfId: PUBLIC_CONF_ID,
-      }),
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: actorDid,
-    });
-    this.#store.commitWave({
-      eventId: `ev-poll-opt-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas: [{ relationId: OPTION_REL_ID, tuple: fullTuple, weight: 1 }],
-      stagedOutboxIntents: [],
-    });
-  }
-
-  #writeUserTuple(
-    profileDid: string,
-    id: string,
-    name: string,
-    color: string,
-    joinOrder: number,
-    actorDid: string,
-  ): void {
-    const integId = this.#internRepresentsPrincipal(profileDid);
-    const fullTuple = buildPollTuple({
-      relationId: USER_REL_ID,
-      primaryKey: profileDid,
-      values: [profileDid, id, name, color, BigInt(joinOrder)],
-      seq: this.#store.headSeq() + 1,
-      integId,
-      header: createRowLabelHeader({
-        declaredConfId: PUBLIC_CONF_ID,
-        declaredIntegId: integId,
-        derivedConfId: PUBLIC_CONF_ID,
-        derivedIntegId: integId,
-        shapeConfId: PUBLIC_CONF_ID,
-        linkCarriedConfId: PUBLIC_CONF_ID,
-      }),
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: actorDid,
-    });
-    this.#store.commitWave({
-      eventId: `ev-poll-user-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas: [{ relationId: USER_REL_ID, tuple: fullTuple, weight: 1 }],
-      stagedOutboxIntents: [],
-    });
-  }
-
-  #writeHistoryTuple(
-    entry: HistoryEntry,
-    seq: number,
-    actorDid: string,
-  ): void {
-    const integId = this.#internCallerInteg(actorDid);
-    const fullTuple = buildPollTuple({
-      relationId: HISTORY_REL_ID,
-      primaryKey: entry.id,
-      values: [
-        entry.id,
-        entry.optionId,
-        entry.title,
-        entry.wentAt,
-        JSON.stringify(entry.votes),
-        BigInt(seq),
-      ],
-      seq: this.#store.headSeq() + 1,
-      integId,
-      header: createRowLabelHeader({
-        declaredConfId: PUBLIC_CONF_ID,
-        declaredIntegId: integId,
-        derivedConfId: PUBLIC_CONF_ID,
-        derivedIntegId: integId,
-        shapeConfId: PUBLIC_CONF_ID,
-        linkCarriedConfId: PUBLIC_CONF_ID,
-      }),
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: actorDid,
-    });
-    this.#store.commitWave({
-      eventId: `ev-poll-hist-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: Math.floor(this.#nowMs / 1000),
-      partition: { kind: "space" },
-      deltas: [{ relationId: HISTORY_REL_ID, tuple: fullTuple, weight: 1 }],
-      stagedOutboxIntents: [],
-    });
-  }
-
+  /** Helper seeding initial participants, options, votes, and visit history. */
   #seedInitialPoll(): void {
-    this.#setMeta("hostDid", ALICE_DID, ALICE_DID);
     const aliceName = this.#profiles?.profileFace(ALICE_DID)?.name ??
       "Alice Chen";
     const bobName = this.#profiles?.profileFace(BOB_DID)?.name ?? "Bob Rivera";
@@ -2183,35 +1477,138 @@ export class CompiledLunchPollWorkspace {
       "Sushi Ran",
       "Tartine Manufactory",
     ];
+    const seedEntries: SeedTupleEntry[] = [
+      {
+        relation: "pollMeta",
+        primaryKey: "hostDid",
+        values: { key: "hostDid", value: ALICE_DID },
+        actorDid: ALICE_DID,
+        nowMs: this.#nowMs,
+      },
+      {
+        relation: "users",
+        primaryKey: ALICE_DID,
+        values: {
+          profileDid: ALICE_DID,
+          id: "user-1",
+          name: aliceName,
+          color: PLAYER_COLORS[0],
+          joinOrder: 0n,
+        },
+        actorDid: ALICE_DID,
+        nowMs: this.#nowMs,
+      },
+      {
+        relation: "users",
+        primaryKey: BOB_DID,
+        values: {
+          profileDid: BOB_DID,
+          id: "user-2",
+          name: bobName,
+          color: PLAYER_COLORS[1],
+          joinOrder: 1n,
+        },
+        actorDid: BOB_DID,
+        nowMs: this.#nowMs,
+      },
+      {
+        relation: "users",
+        primaryKey: CHARLIE_DID,
+        values: {
+          profileDid: CHARLIE_DID,
+          id: "user-3",
+          name: charlieName,
+          color: PLAYER_COLORS[2],
+          joinOrder: 2n,
+        },
+        actorDid: CHARLIE_DID,
+        nowMs: this.#nowMs,
+      },
+    ];
+
     for (let i = 0; i < spots.length; i++) {
       const id = `opt-${this.#optionSeq++}`;
-      this.#writeOptionTuple(id, spots[i], i, aliceName, ALICE_DID);
+      seedEntries.push({
+        relation: "options",
+        primaryKey: id,
+        values: {
+          id,
+          title: spots[i],
+          order: BigInt(i),
+          addedByName: aliceName,
+        },
+        actorDid: ALICE_DID,
+        nowMs: this.#nowMs,
+      });
     }
 
-    this.#writeUserTuple(
-      ALICE_DID,
-      "user-1",
-      aliceName,
-      PLAYER_COLORS[0],
-      0,
-      ALICE_DID,
+    const visit1Votes: readonly VoteSnapshot[] = [
+      {
+        voter: aliceName,
+        voterProfileDid: ALICE_DID,
+        optionTitle: "La Taqueria",
+        color: "green",
+      },
+      {
+        voter: bobName,
+        voterProfileDid: BOB_DID,
+        optionTitle: "La Taqueria",
+        color: "green",
+      },
+    ];
+    const visit2Votes: readonly VoteSnapshot[] = [
+      {
+        voter: aliceName,
+        voterProfileDid: ALICE_DID,
+        optionTitle: "Mensho Tokyo Ramen",
+        color: "green",
+      },
+      {
+        voter: bobName,
+        voterProfileDid: BOB_DID,
+        optionTitle: "Mensho Tokyo Ramen",
+        color: "green",
+      },
+      {
+        voter: charlieName,
+        voterProfileDid: CHARLIE_DID,
+        optionTitle: "Mensho Tokyo Ramen",
+        color: "yellow",
+      },
+    ];
+    seedEntries.push(
+      {
+        relation: "history",
+        primaryKey: "visit-1",
+        values: {
+          id: "visit-1",
+          optionId: "opt-2",
+          title: "La Taqueria",
+          wentAt: "2026-12-03",
+          votesJson: JSON.stringify(visit1Votes),
+          seq: 1n,
+        },
+        actorDid: ALICE_DID,
+        nowMs: this.#nowMs,
+      },
+      {
+        relation: "history",
+        primaryKey: "visit-2",
+        values: {
+          id: "visit-2",
+          optionId: "opt-1",
+          title: "Mensho Tokyo Ramen",
+          wentAt: "2026-12-05",
+          votesJson: JSON.stringify(visit2Votes),
+          seq: 2n,
+        },
+        actorDid: ALICE_DID,
+        nowMs: this.#nowMs,
+      },
     );
-    this.#writeUserTuple(
-      BOB_DID,
-      "user-2",
-      bobName,
-      PLAYER_COLORS[1],
-      1,
-      BOB_DID,
-    );
-    this.#writeUserTuple(
-      CHARLIE_DID,
-      "user-3",
-      charlieName,
-      PLAYER_COLORS[2],
-      2,
-      CHARLIE_DID,
-    );
+    this.#historySeq = 3;
+
+    this.#runtime.seedTuples(seedEntries);
 
     this.castVote({
       viewerPrincipal: ALICE_DID,
@@ -2231,7 +1628,6 @@ export class CompiledLunchPollWorkspace {
       voteType: "yellow",
       castAtMs: this.#nowMs,
     });
-
     this.castVote({
       viewerPrincipal: ALICE_DID,
       optionId: "opt-2",
@@ -2244,69 +1640,45 @@ export class CompiledLunchPollWorkspace {
       voteType: "red",
       castAtMs: this.#nowMs,
     });
-
     this.castVote({
       viewerPrincipal: CHARLIE_DID,
       optionId: "opt-3",
       voteType: "green",
       castAtMs: this.#nowMs,
     });
+  }
 
-    this.#historySeq += 1;
-    this.#writeHistoryTuple(
-      {
-        id: "visit-1",
-        optionId: "opt-2",
-        title: "La Taqueria",
-        wentAt: "2026-12-03",
-        votes: [
-          {
-            voter: aliceName,
-            voterProfileDid: ALICE_DID,
-            optionTitle: "La Taqueria",
-            color: "green",
-          },
-          {
-            voter: bobName,
-            voterProfileDid: BOB_DID,
-            optionTitle: "La Taqueria",
-            color: "green",
-          },
-        ],
-      },
-      1,
-      ALICE_DID,
-    );
-    this.#historySeq += 1;
-    this.#writeHistoryTuple(
-      {
-        id: "visit-2",
-        optionId: "opt-1",
-        title: "Mensho Tokyo Ramen",
-        wentAt: "2026-12-05",
-        votes: [
-          {
-            voter: aliceName,
-            voterProfileDid: ALICE_DID,
-            optionTitle: "Mensho Tokyo Ramen",
-            color: "green",
-          },
-          {
-            voter: bobName,
-            voterProfileDid: BOB_DID,
-            optionTitle: "Mensho Tokyo Ramen",
-            color: "green",
-          },
-          {
-            voter: charlieName,
-            voterProfileDid: CHARLIE_DID,
-            optionTitle: "Mensho Tokyo Ramen",
-            color: "yellow",
-          },
-        ],
-      },
-      2,
-      ALICE_DID,
-    );
+  //
+  // Static members
+  //
+
+  /**
+   * Compiles `patterns/lunch-poll.tsx` and instantiates a `.wasm`-verified
+   * `CompiledLunchPollWorkspace` backed by `PlanBundleRuntime`.
+   */
+  static async create(options?: {
+    readonly profiles?: CompiledProfileWorkspace;
+    readonly spaceDid?: string;
+    readonly dbPath?: string;
+    readonly nowMs?: number;
+  }): Promise<CompiledLunchPollWorkspace> {
+    const defaultNowMs = Date.UTC(2026, 11, 8, 19, 30, 0);
+    const nowMs = options?.nowMs ?? defaultNowMs;
+    const bundle = compilePatternSource({
+      file: "patterns/lunch-poll.tsx",
+      sourceText: LUNCH_POLL_PATTERN_SOURCE,
+      patternName: "LunchPoll",
+    });
+    const runtime = await PlanBundleRuntime.create({
+      bundle,
+      spaceDid: options?.spaceDid ?? "did:key:space:lunch-poll",
+      dbPath: options?.dbPath ?? ":memory:",
+      strictWasmIsolation: true,
+      nowMs,
+      ...(options?.profiles !== undefined
+        ? { companionSpaces: { "#profile": options.profiles.runtime } }
+        : {}),
+    });
+    return new CompiledLunchPollWorkspace(runtime, options?.profiles, nowMs);
   }
 }

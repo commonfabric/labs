@@ -1,54 +1,35 @@
 /**
- * Faithful `ProfileHome`, `profileFace`, and `PrivateInbox` (`ShareInbox`)
- * pattern module and compiled relational workspace backed by
- * `SqliteTupleStore`, `SplitCfcEngine`, `WasmCoreEngine`, kernel
- * `represents-principal` and per-slot `authored-by` integrity claims, Loom
- * `RequiresIntegrity` floors, and `OwnerPrivate` per-user inbox partitions.
+ * Typed client workspace wrapper around `PlanBundleRuntime` and
+ * `compilePatternSource()` for `patterns/profile-home.tsx` (`ProfileHome`,
+ * `profileFace()`, Loom `VerifiedIdentities`, and `OwnerPrivate` `ShareInbox`).
  */
 
-import { cfcAtom } from "@commonfabric/api/cfc";
-
-import {
-  type ActorContext,
-  createRowLabelHeader,
-  EMPTY_INTEG_ID,
-  PUBLIC_CONF_ID,
-  SplitCfcEngine,
-} from "../cfc/mod.ts";
+import type { SplitCfcEngine } from "../cfc/mod.ts";
 import { compilePatternSource } from "../compiler/mod.ts";
-import { SqliteTupleStore } from "../store/mod.ts";
+import {
+  type DispatchHandlerInput,
+  type DispatchHandlerResult,
+  PlanBundleRuntime,
+} from "../runtime/mod.ts";
 import type {
-  ConfClassId,
-  IntegRecordId,
   PlanBundle,
-  RelationId,
-  RelationSchema,
-  RowLabelHeader,
   ScalarValue,
-  StoredTuple,
-  TupleSlotMeta,
+  TupleStore,
   WorkCounters,
-  ZSetDelta,
 } from "../types.ts";
-import { createWorkCounters } from "../types.ts";
-import {
-  type TrustedChromeVisualState,
-  TrustedSurfaceHostChrome,
-  TrustedSurfacePolicyError,
-  TrustedSurfaceVerifier,
-} from "../ui/mod.ts";
-import { encodeBinaryTuple, WasmCoreEngine } from "../vm/mod.ts";
-import {
-  authoredByAtom,
-  readPrincipalClaimFromInteg,
-  representsPrincipalAtom,
-} from "./entity-id.ts";
+import type { TrustedChromeVisualState } from "../ui/mod.ts";
 
-/** Trusted surface ID matching `patterns/system/profile-home/profile-home.tsx`. */
+/** Trusted surface ID matching `patterns/profile-home.tsx`. */
 export const TRUSTED_PROFILE_HOME_SURFACE = "ProfileHome";
 
-/** Trusted action ID matching `patterns/system/profile-home/profile-home.tsx`. */
+/** Alias for `TRUSTED_PROFILE_HOME_SURFACE`. */
+export const PROFILE_HOME_SURFACE = TRUSTED_PROFILE_HOME_SURFACE;
+
+/** Trusted action ID matching `patterns/profile-home.tsx`. */
 export const TRUSTED_PROFILE_EDIT_ACTION = "EditProfile";
+
+/** Alias for `TRUSTED_PROFILE_EDIT_ACTION`. */
+export const PROFILE_EDIT_ACTION = TRUSTED_PROFILE_EDIT_ACTION;
 
 /** Trusted surface ID for `PrivateInbox` recovery (`PrivateInboxRefusalSurface`). */
 export const PRIVATE_INBOX_REFUSAL_SURFACE = "PrivateInboxRefusalSurface";
@@ -61,12 +42,25 @@ export const REPLACE_REFUSED_PRIVATE_INBOX_ACTION =
 export const LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY =
   "cfc-loom-verified-external-identity";
 
-/** Pre-seeded principal DIDs across `ProfileHome` and companion spaces. */
+/** Pre-seeded Alice principal DID across `ProfileHome` and companion spaces. */
 export const ALICE_DID = "did:key:z6MkAliceChen";
+
+/** Pre-seeded Bob principal DID across `ProfileHome` and companion spaces. */
 export const BOB_DID = "did:key:z6MkBobRivera";
+
+/** Pre-seeded Charlie principal DID across `ProfileHome` and companion spaces. */
 export const CHARLIE_DID = "did:key:z6MkCharlieKim";
+
+/** Guest visitor principal DID starting without an initial `#profile`. */
 export const VISITOR_DID = "did:key:z6MkGuestVisitor";
+
+/** Loom verifier principal DID authorized to mint external identity claims. */
 export const LOOM_VERIFIER_DID = "did:key:z6MkLoomVerifier";
+
+/** Verbatim untrusted TSX source loaded from `patterns/profile-home.tsx`. */
+export const PROFILE_HOME_PATTERN_SOURCE = Deno.readTextFileSync(
+  new URL("../../patterns/profile-home.tsx", import.meta.url),
+);
 
 /** Profile slot names carrying individual `authored-by` integrity claims. */
 export type ProfileAuthoredSlot = "name" | "avatar" | "picture" | "bio";
@@ -113,6 +107,9 @@ export interface ProfileExternalLink {
   readonly url: string;
 }
 
+/** Alias for `ProfileExternalLink`. */
+export type ExternalLink = ProfileExternalLink;
+
 /** Loom-verified external identity claim attached to a `ProfileHome`. */
 export interface VerifiedExternalIdentity {
   /** Identity provider claim type (e.g. `"github.login"`). */
@@ -128,6 +125,9 @@ export interface VerifiedExternalIdentity {
   readonly issuerDid: string;
 }
 
+/** Alias for `VerifiedExternalIdentity`. */
+export type VerifiedIdentity = VerifiedExternalIdentity;
+
 /** Private share-offer item delivered into a user's isolated `ShareInbox`. */
 export interface ShareInboxOffer {
   /** Offer primary key. */
@@ -142,10 +142,10 @@ export interface ShareInboxOffer {
   /** Target resource identifier. */
   readonly resourceId: string;
 
-  /** Sender principal DID verified against `actorPrincipal` at delivery time. */
+  /** Sender principal DID verified against `callerDid` inside `.wasm`. */
   readonly fromPrincipalDid: string;
 
-  /** Recipient principal DID owning the `OwnerPrivate` partition. */
+  /** Recipient principal DID owning the `OwnerPrivate` `.uhot` partition. */
   readonly toPrincipalDid: string;
 
   /** Lifecycle state of the offer. */
@@ -157,6 +157,9 @@ export interface ShareInboxOffer {
   /** Optional target FabriChat room ID. */
   readonly roomId?: string;
 }
+
+/** Alias for `ShareInboxOffer`. */
+export type InboxOffer = ShareInboxOffer;
 
 /**
  * Canonical `profileFace` union matching
@@ -175,17 +178,13 @@ export interface ProfileFaceView {
   /** Principal DID extracted from the kernel `represents-principal` atom. */
   readonly principalDid: string;
 
-  /** Profile display name (verified when `writtenPrincipalOf(name) === owner`). */
+  /** Profile display name. */
   readonly name: string;
 
-  /** Owner-authored picture bytes when `writtenPrincipalOf(picture) === owner`. */
+  /** Owner-authored picture bytes when verified by `PlanBundleRuntime`. */
   readonly picture?: Uint8Array;
 
-  /**
-   * Owner-authored avatar string when no owner-authored `picture` is present
-   * and `writtenPrincipalOf(avatar) === owner` (or fallback display avatar when
-   * `picture` is active).
-   */
+  /** Owner-authored avatar string when verified by `PlanBundleRuntime`. */
   readonly avatar: string | undefined;
 
   /** Exact `{ picture } | { avatar } | {}` union matching `profile-face.ts`. */
@@ -231,374 +230,16 @@ export interface ProfileHomeRecord {
   readonly updatedAt: string;
 }
 
-/** Verbatim Common Fabric TSX source for `ProfileHome` + `profileFace`. */
-export const PROFILE_HOME_PATTERN_SOURCE = `
-import {
-  action,
-  computed,
-  Default,
-  handler,
-  NAME,
-  OwnerProtectedProfileWrite,
-  pattern,
-  PerSpace,
-  PerUser,
-  UI,
-  Writable,
-} from "commonfabric";
+/** Alias for `ProfileHomeRecord`. */
+export type ProfileRecord = ProfileHomeRecord;
 
-export const TRUSTED_PROFILE_HOME_SURFACE = "ProfileHome";
-export const TRUSTED_PROFILE_EDIT_ACTION = "EditProfile";
-export const PRIVATE_INBOX_REFUSAL_SURFACE = "PrivateInboxRefusalSurface";
-export const REPLACE_REFUSED_PRIVATE_INBOX_ACTION = "ReplaceRefusedPrivateInbox";
-
-export interface ProfileExternalLink {
-  id: string;
-  label: string;
-  url: string;
-}
-
-export interface VerifiedExternalIdentity {
-  type: string;
-  value: string;
-  verifiedAt: string;
-}
-
-export interface ShareInboxOffer {
-  id: string;
-  kind: string;
-  title: string;
-  resourceId: string;
-  fromPrincipalDid: string;
-  status: string;
-  deliveredAt: string;
-}
-
-export interface ProfileHomeInput {
-  principalDid: Writable<string>;
-  name: OwnerProtectedProfileWrite<Writable<string | Default<string, "">>>;
-  avatar: OwnerProtectedProfileWrite<Writable<string | Default<string, "">>>;
-  bio: OwnerProtectedProfileWrite<Writable<string | Default<string, "">>>;
-  externalLinks: OwnerProtectedProfileWrite<
-    Writable<ProfileExternalLink[] | Default<ProfileExternalLink[], []>>
-  >;
-  verifiedIdentities: PerSpace<
-    VerifiedExternalIdentity[] | Default<VerifiedExternalIdentity[], []>
-  >;
-  inbox: PerUser<ShareInboxOffer[] | Default<ShareInboxOffer[], []>>;
-}
-
-export interface ProfileHomeOutput {
-  principalDid: string;
-  name: string;
-  avatar: string;
-  bio: string;
-  externalLinks: ProfileExternalLink[];
-  verifiedIdentities: VerifiedExternalIdentity[];
-}
-
-const updateBio = handler<
-  { bio: string },
-  { bio: Writable<string> }
->((event, state) => {
-  state.bio.set(event.bio.trim());
-});
-
-const addExternalLink = action<
-  { id: string; label: string; url: string },
-  void
->((event) => {
-  const cleanUrl = event.url.trim();
-  if (cleanUrl.startsWith("https://") || cleanUrl.startsWith("http://")) {
-    externalLinks.push({
-      id: event.id,
-      label: event.label.trim(),
-      url: cleanUrl,
-    });
-  }
-});
-
-export default pattern<ProfileHomeInput, ProfileHomeOutput>(({
-  principalDid,
-  name,
-  avatar,
-  bio,
-  externalLinks,
-  verifiedIdentities,
-  inbox,
-}) => {
-  const verifiedBadge = computed(() =>
-    verifiedIdentities.get().slice(0, 8)
-  );
-  const faceAvatar = computed(() => avatar.get());
-
-  return {
-    [NAME]: computed(() => \`\${name.get()} Profile\`),
-    [UI]: (
-      <cf-theme>
-        <cf-screen
-          data-ui-pattern={TRUSTED_PROFILE_HOME_SURFACE}
-          data-ui-action={TRUSTED_PROFILE_EDIT_ACTION}
-        >
-          <cf-card>
-            <cf-avatar src={faceAvatar} />
-            <cf-input $value={name} />
-            <cf-input $value={avatar} />
-            <cf-textarea $value={bio} />
-            <cf-button onClick={updateBio({ bio })}>Save Profile</cf-button>
-            <cf-button onClick={addExternalLink({ id: "l1", label: "Web", url: "https://example.com" })}>
-              Add Link
-            </cf-button>
-          </cf-card>
-          <TrustedSurface id={PRIVATE_INBOX_REFUSAL_SURFACE}>
-            <cf-button data-ui-action={REPLACE_REFUSED_PRIVATE_INBOX_ACTION}>
-              Replace Refused Private Inbox
-            </cf-button>
-          </TrustedSurface>
-        </cf-screen>
-      </cf-theme>
-    ),
-    principalDid,
-    name,
-    avatar,
-    bio,
-    externalLinks,
-    verifiedIdentities: verifiedBadge,
-  };
-});
-`;
-
-const PROFILE_REL_ID = 1;
-const LINK_REL_ID = 2;
-const VERIFIED_ID_REL_ID = 3;
-const INBOX_REL_ID = 4;
-
-const SLOT_PROFILE_ID = 0;
-const SLOT_PRINCIPAL_DID = 1;
 const SLOT_NAME = 2;
 const SLOT_AVATAR = 3;
 const SLOT_PICTURE = 4;
 const SLOT_BIO = 5;
-const SLOT_TEAM_ENG = 6;
 const SLOT_WRITER_DID = 7;
-const SLOT_UPDATED_AT = 8;
 
-const LOOM_FLOOR_ATOM = cfcAtom.builtin(
-  LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY,
-);
-
-const PROFILE_SCHEMA: RelationSchema = {
-  relationId: PROFILE_REL_ID,
-  descriptorId: 1,
-  name: "profiles",
-  tableKind: "relation",
-  primaryKeyFieldUids: [1],
-  columns: [
-    {
-      slotId: SLOT_PROFILE_ID,
-      fieldUid: 1,
-      name: "profileId",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: SLOT_PRINCIPAL_DID,
-      fieldUid: 2,
-      name: "principalDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: SLOT_NAME,
-      fieldUid: 3,
-      name: "name",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: SLOT_AVATAR,
-      fieldUid: 4,
-      name: "avatar",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: SLOT_PICTURE,
-      fieldUid: 5,
-      name: "picture",
-      kind: "bytes",
-      nullable: true,
-    },
-    {
-      slotId: SLOT_BIO,
-      fieldUid: 6,
-      name: "bio",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: SLOT_TEAM_ENG,
-      fieldUid: 7,
-      name: "hasTeamEngClearance",
-      kind: "bool",
-      nullable: false,
-    },
-    {
-      slotId: SLOT_WRITER_DID,
-      fieldUid: 8,
-      name: "writerPrincipalDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: SLOT_UPDATED_AT,
-      fieldUid: 9,
-      name: "updatedAt",
-      kind: "utf8",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const LINKS_SCHEMA: RelationSchema = {
-  relationId: LINK_REL_ID,
-  descriptorId: 1,
-  name: "externalLinks",
-  tableKind: "relation",
-  primaryKeyFieldUids: [10],
-  columns: [
-    { slotId: 0, fieldUid: 10, name: "id", kind: "utf8", nullable: false },
-    {
-      slotId: 1,
-      fieldUid: 11,
-      name: "ownerDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 12, name: "label", kind: "utf8", nullable: false },
-    { slotId: 3, fieldUid: 13, name: "url", kind: "utf8", nullable: false },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const VERIFIED_IDS_SCHEMA: RelationSchema = {
-  relationId: VERIFIED_ID_REL_ID,
-  descriptorId: 1,
-  name: "verifiedIdentities",
-  tableKind: "relation",
-  primaryKeyFieldUids: [20],
-  columns: [
-    { slotId: 0, fieldUid: 20, name: "id", kind: "utf8", nullable: false },
-    {
-      slotId: 1,
-      fieldUid: 21,
-      name: "ownerDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 22, name: "type", kind: "utf8", nullable: false },
-    {
-      slotId: 3,
-      fieldUid: 23,
-      name: "value",
-      kind: "utf8",
-      nullable: false,
-      requiredIntegFloor: [LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY],
-    },
-    {
-      slotId: 4,
-      fieldUid: 24,
-      name: "verifiedAt",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 5,
-      fieldUid: 25,
-      name: "issuerDid",
-      kind: "utf8",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const INBOX_SCHEMA: RelationSchema = {
-  relationId: INBOX_REL_ID,
-  descriptorId: 1,
-  name: "inbox",
-  tableKind: "relation",
-  primaryKeyFieldUids: [30],
-  columns: [
-    { slotId: 0, fieldUid: 30, name: "id", kind: "utf8", nullable: false },
-    { slotId: 1, fieldUid: 31, name: "kind", kind: "utf8", nullable: false },
-    { slotId: 2, fieldUid: 32, name: "title", kind: "utf8", nullable: false },
-    {
-      slotId: 3,
-      fieldUid: 33,
-      name: "resourceId",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 4,
-      fieldUid: 34,
-      name: "fromPrincipalDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 5,
-      fieldUid: 35,
-      name: "toPrincipalDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 6, fieldUid: 36, name: "status", kind: "utf8", nullable: false },
-    {
-      slotId: 7,
-      fieldUid: 37,
-      name: "deliveredAt",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 8, fieldUid: 38, name: "roomId", kind: "utf8", nullable: true },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-function slotStr(tuple: StoredTuple, idx: number): string {
-  const v = tuple.values[idx];
-  return typeof v === "string" ? v : "";
-}
-
-function slotOptStr(tuple: StoredTuple, idx: number): string | undefined {
-  const v = tuple.values[idx];
-  return typeof v === "string" && v.length > 0 ? v : undefined;
-}
-
-function slotOptBytes(tuple: StoredTuple, idx: number): Uint8Array | undefined {
-  const v = tuple.values[idx];
-  return v instanceof Uint8Array && v.byteLength > 0 ? v : undefined;
-}
-
-function slotBool(tuple: StoredTuple, idx: number): boolean {
-  return tuple.values[idx] === true;
-}
-
+/** Helper for `writtenPrincipalOfSlot()`, which maps slot names to indices. */
 function slotIndexForAuthoredField(slot: ProfileAuthoredSlot): number {
   switch (slot) {
     case "name":
@@ -612,6 +253,42 @@ function slotIndexForAuthoredField(slot: ProfileAuthoredSlot): number {
   }
 }
 
+/** Helper for reading a string field from a projected view record. */
+function recStr(
+  record: Readonly<Record<string, ScalarValue>>,
+  key: string,
+): string {
+  const val = record[key];
+  return typeof val === "string" ? val : "";
+}
+
+/** Helper for reading an optional non-empty string field from a view record. */
+function recOptStr(
+  record: Readonly<Record<string, ScalarValue>>,
+  key: string,
+): string | undefined {
+  const val = record[key];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+/** Helper for reading an optional non-empty `Uint8Array` from a view record. */
+function recOptBytes(
+  record: Readonly<Record<string, ScalarValue>>,
+  key: string,
+): Uint8Array | undefined {
+  const val = record[key];
+  return val instanceof Uint8Array && val.byteLength > 0 ? val : undefined;
+}
+
+/** Helper for reading a boolean field from a projected view record. */
+function recBool(
+  record: Readonly<Record<string, ScalarValue>>,
+  key: string,
+): boolean {
+  return record[key] === true;
+}
+
+/** Helper for narrowing a stored offer `kind` tag. */
 function toOfferKind(value: string): ShareInboxOffer["kind"] {
   if (
     value === "fabrichat-room-offer" ||
@@ -623,176 +300,80 @@ function toOfferKind(value: string): ShareInboxOffer["kind"] {
   return "piece-share";
 }
 
+/** Helper for narrowing a stored offer `status` tag. */
 function toOfferStatus(value: string): ShareInboxOffer["status"] {
-  if (value === "accepted" || value === "dismissed") return value;
+  if (value === "accepted" || value === "dismissed") {
+    return value;
+  }
   return "pending";
 }
 
-function makeActorContext(principal: string, nowSec: number): ActorContext {
-  return {
-    viewerPrincipal: principal,
-    trustsFlowPrecisionVerifier: true,
-    viewerEpoch: 1,
-    policyEpoch: 1,
-    grantEpoch: 1,
-    nowSec,
-  };
-}
-
-function buildEncodedTuple(input: {
-  readonly relationId: RelationId;
-  readonly primaryKey: string;
-  readonly values: readonly ScalarValue[];
-  readonly seq: number;
-  readonly confId: ConfClassId;
-  readonly integId: IntegRecordId;
-  readonly slotIntegIds?: readonly IntegRecordId[];
-  readonly header: RowLabelHeader;
-  readonly writerPlanHash: string;
-  readonly issuerDid?: string;
-}): StoredTuple {
-  const slots: TupleSlotMeta[] = input.values.map((_value, slotId) => ({
-    slotId,
-    confId: input.confId,
-    integId: input.slotIntegIds?.[slotId] ?? input.integId,
-    lastSlotWriteSeq: input.seq,
-  }));
-  const tuple: StoredTuple = {
-    relationId: input.relationId,
-    descriptorId: 1,
-    primaryKey: input.primaryKey,
-    createdSeq: input.seq,
-    opIdx: 0,
-    updatedSeq: input.seq,
-    header: input.header,
-    slots,
-    values: input.values,
-    encodedBytes: new Uint8Array(0),
-    writerPlanHash: input.writerPlanHash,
-    ...(input.issuerDid !== undefined ? { issuerDid: input.issuerDid } : {}),
-  };
-  return {
-    ...tuple,
-    encodedBytes: encodeBinaryTuple(tuple),
-  };
-}
-
-function validateHttpUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
-    throw new Error(`External link URL must use http(s)://: "${trimmed}"`);
+/** Helper for parsing the trailing integer sequence from `prefix-N` IDs. */
+function parsePrefixedSeq(id: string, prefix: string): number {
+  if (!id.startsWith(prefix)) {
+    return 0;
   }
-  return trimmed;
+  const parsed = Number.parseInt(id.slice(prefix.length), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 /**
- * Live compiled runtime workspace for `ProfileHome`, `profileFace()`, and
- * per-user `OwnerPrivate` `ShareInbox` partitions.
+ * Typed client workspace driving `patterns/profile-home.tsx` exclusively
+ * through `PlanBundleRuntime`.
  */
 export class CompiledProfileWorkspace {
-  readonly #store: SqliteTupleStore;
-  readonly #cfcEngine: SplitCfcEngine;
-  readonly #wasmEngine: WasmCoreEngine;
-  readonly #planBundle: PlanBundle;
-  readonly #hostChrome = new TrustedSurfaceHostChrome();
-  readonly #surfaceVerifier = new TrustedSurfaceVerifier();
-  readonly #loomIntegId: IntegRecordId;
+  readonly #runtime: PlanBundleRuntime;
   readonly #listeners = new Set<(principalDid: string) => void>();
-  #eventSeq = 1;
+  #clockMs = 1_765_100_000_000;
   #offerSeq = 1;
   #linkSeq = 1;
   #verifiedIdSeq = 1;
-  #clockSec = 1_765_100_000;
 
-  private constructor(
-    store: SqliteTupleStore,
-    cfcEngine: SplitCfcEngine,
-    wasmEngine: WasmCoreEngine,
-    planBundle: PlanBundle,
-  ) {
-    this.#store = store;
-    this.#cfcEngine = cfcEngine;
-    this.#wasmEngine = wasmEngine;
-    this.#planBundle = planBundle;
-    this.#loomIntegId = this.#cfcEngine.integTable.internRecord({
-      hereditary: [
-        LOOM_FLOOR_ATOM,
-        LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY,
-      ],
-      valueBound: [
-        authoredByAtom(LOOM_VERIFIER_DID),
-      ],
-      provenance: [
-        cfcAtom.hasRole(
-          LOOM_VERIFIER_DID,
-          store.spaceDid,
-          "writer",
-        ),
-      ],
-    });
-
-    this.#store.registerSchema(PROFILE_SCHEMA);
-    this.#store.registerSchema(LINKS_SCHEMA);
-    this.#store.registerSchema(VERIFIED_IDS_SCHEMA);
-    this.#store.registerSchema(INBOX_SCHEMA);
-    this.#seedInitialProfiles();
-  }
-
-  /** Creates a new `CompiledProfileWorkspace` backed by SQLite + `.wasm`. */
-  static async create(options?: {
-    readonly spaceDid?: string;
-    readonly dbPath?: string;
-  }): Promise<CompiledProfileWorkspace> {
-    const wasmEngine = await WasmCoreEngine.create();
-    const cfcEngine = new SplitCfcEngine();
-    const store = new SqliteTupleStore({
-      spaceDid: options?.spaceDid ?? "did:key:space:profile-home",
-      dbPath: options?.dbPath ?? ":memory:",
-    });
-    const planBundle = compilePatternSource({
-      file: "patterns/system/profile-home/profile-home.tsx",
-      sourceText: PROFILE_HOME_PATTERN_SOURCE,
-      patternName: "ProfileHome",
-    });
-    return new CompiledProfileWorkspace(
-      store,
-      cfcEngine,
-      wasmEngine,
-      planBundle,
-    );
+  /** Constructs an instance wrapping a verified `PlanBundleRuntime`. */
+  constructor(runtime: PlanBundleRuntime) {
+    this.#runtime = runtime;
+    this.#runtime.acquireViewLease("profileFaces");
+    this.#runtime.acquireViewLease("externalLinksView");
+    this.#runtime.acquireViewLease("verifiedIdentitiesView");
+    if (this.#runtime.tupleStore.headSeq() > 0) {
+      this.#hydrateCountersFromRuntime();
+    } else {
+      this.#seedInitialProfiles();
+    }
   }
 
   //
   // Instance members
   //
 
+  /** Underlying `PlanBundleRuntime` connected as `"#profile"` companion space. */
+  get runtime(): PlanBundleRuntime {
+    return this.#runtime;
+  }
+
   /** Compiled `PlanBundle` produced from `PROFILE_HOME_PATTERN_SOURCE`. */
   get planBundle(): PlanBundle {
-    return this.#planBundle;
+    return this.#runtime.bundle;
   }
 
-  /** Backing `SqliteTupleStore` for cross-space/metrics inspection. */
-  get tupleStore(): SqliteTupleStore {
-    return this.#store;
+  /** Backing `TupleStore` for cross-space and sequence metrics inspection. */
+  get tupleStore(): TupleStore {
+    return this.#runtime.tupleStore;
   }
 
-  /** Backing `SplitCfcEngine` for clearance and trust-gate checks. */
+  /** Backing `SplitCfcEngine` for clearance and integrity inspection. */
   get cfcEngine(): SplitCfcEngine {
-    return this.#cfcEngine;
+    return this.#runtime.cfcEngine;
   }
 
-  /** Releases the underlying SQLite handle cleanly. */
+  /** Releases the underlying runtime and SQLite handle cleanly. */
   close(): void {
-    this.#store.close();
+    this.#runtime.close();
   }
 
-  /** Verifies every emitted `TypedSsaFunction` using `WasmCoreEngine`. */
+  /** Verifies every emitted `TypedSsaFunction` via `PlanBundleRuntime`. */
   verifyCompiledFunctions(): boolean {
-    for (const fn of this.#planBundle.functions) {
-      const verdict = this.#wasmEngine.verifyFunction(fn);
-      if (!verdict.ok) return false;
-    }
-    return true;
+    return this.#runtime.verifyBundleFunctions();
   }
 
   /** Registers a listener fired whenever any profile is created or edited. */
@@ -804,43 +385,39 @@ export class CompiledProfileWorkspace {
   }
 
   /**
-   * Reads the kernel `represents-principal` integrity claim directly from the
-   * stored profile tuple's `RowLabelHeader` in `SplitCfcEngine.integTable`.
+   * Returns the kernel-attested `represents-principal` DID for a profile row,
+   * or `undefined` when absent or unverified.
    */
   profileOwnerOf(profileIdOrPrincipalDid: string): string | undefined {
-    const row = this.#store.getTuple(PROFILE_REL_ID, profileIdOrPrincipalDid);
-    if (!row) {
-      return undefined;
-    }
-    return readPrincipalClaimFromInteg(
-      this.#cfcEngine.integTable,
-      row.header.derivedIntegId,
-      "represents-principal",
-    );
+    return this.#runtime.representedPrincipalOf(
+      "profiles",
+      profileIdOrPrincipalDid,
+    ) ??
+      this.#runtime.representedPrincipalOf(
+        "unverifiedProfiles",
+        profileIdOrPrincipalDid,
+      );
   }
 
   /**
-   * Reads the kernel `authored-by` integrity claim of an individual profile
-   * slot (`name`, `avatar`, `picture`, or `bio`) from `SplitCfcEngine.integTable`.
+   * Returns the kernel-attested `authored-by` principal DID for an individual
+   * profile slot (`name`, `avatar`, `picture`, or `bio`).
    */
   writtenPrincipalOfSlot(
     profileIdOrPrincipalDid: string,
     slot: ProfileAuthoredSlot,
   ): string | undefined {
-    const row = this.#store.getTuple(PROFILE_REL_ID, profileIdOrPrincipalDid);
-    if (!row) {
-      return undefined;
-    }
-    const slotIdx = slotIndexForAuthoredField(slot);
-    const meta = row.slots[slotIdx];
-    if (!meta) {
-      return undefined;
-    }
-    return readPrincipalClaimFromInteg(
-      this.#cfcEngine.integTable,
-      meta.integId,
-      "authored-by",
-    );
+    const slotId = slotIndexForAuthoredField(slot);
+    return this.#runtime.authoredPrincipalOf(
+      "profiles",
+      profileIdOrPrincipalDid,
+      slotId,
+    ) ??
+      this.#runtime.authoredPrincipalOf(
+        "unverifiedProfiles",
+        profileIdOrPrincipalDid,
+        slotId,
+      );
   }
 
   /**
@@ -848,117 +425,114 @@ export class CompiledProfileWorkspace {
    * default `#profile`), returning `undefined` until created.
    */
   wishProfile(profileIdOrPrincipalDid: string): ProfileHomeRecord | undefined {
-    const row = this.#store.getTuple(PROFILE_REL_ID, profileIdOrPrincipalDid);
-    if (!row) return undefined;
-
-    const ownerPrincipalDid = slotStr(row, SLOT_PRINCIPAL_DID);
-    const links = this.#store
-      .scanRelation(LINKS_SCHEMA.relationId)
-      .filter((t) => slotStr(t, 1) === ownerPrincipalDid)
-      .map((t) => ({
-        id: slotStr(t, 0),
-        label: slotStr(t, 2),
-        url: slotStr(t, 3),
-      }));
-
-    const verifiedIdentities = this.#store
-      .scanRelation(VERIFIED_IDS_SCHEMA.relationId)
-      .filter((t) => slotStr(t, 1) === ownerPrincipalDid)
-      .map((t) => ({
-        type: slotStr(t, 2),
-        value: slotStr(t, 3),
-        verifiedAt: slotStr(t, 4),
-        issuerDid: slotStr(t, 5),
-      }));
-
-    const picture = slotOptBytes(row, SLOT_PICTURE);
-    return {
-      profileId: slotStr(row, SLOT_PROFILE_ID),
-      principalDid: ownerPrincipalDid,
-      name: slotStr(row, SLOT_NAME),
-      avatar: slotStr(row, SLOT_AVATAR),
-      ...(picture !== undefined ? { picture } : {}),
-      bio: slotStr(row, SLOT_BIO),
-      hasTeamEngClearance: slotBool(row, SLOT_TEAM_ENG),
-      externalLinks: links,
-      verifiedIdentities,
-      writerPrincipalDid: slotStr(row, SLOT_WRITER_DID),
-      updatedAt: slotStr(row, SLOT_UPDATED_AT),
-    };
+    const viewRes = this.#runtime.queryView("profileFaces", {
+      lookupKey: profileIdOrPrincipalDid,
+    });
+    const baseRec = viewRes.records[0] ??
+      this.#runtime.getProjectedTuple(
+        "unverifiedProfiles",
+        profileIdOrPrincipalDid,
+      )?.record;
+    if (baseRec === undefined) {
+      return undefined;
+    }
+    return this.#materializeProfileRecord(baseRec);
   }
 
-  /** Lists all materialized primary and secondary profiles in key order. */
+  /** Lists all materialized primary (and optional secondary) profiles. */
   listProfiles(options?: {
     readonly includeSecondary?: boolean;
   }): readonly ProfileHomeRecord[] {
+    const viewRes = this.#runtime.queryView("profileFaces");
+    const sorted = [...viewRes.records].sort((a, b) =>
+      recStr(a, "profileId").localeCompare(recStr(b, "profileId"))
+    );
     const out: ProfileHomeRecord[] = [];
-    for (const row of this.#store.scanRelation(PROFILE_REL_ID)) {
-      const profileId = slotStr(row, SLOT_PROFILE_ID);
-      const ownerDid = slotStr(row, SLOT_PRINCIPAL_DID);
+    for (const rec of sorted) {
+      const profileId = recStr(rec, "profileId");
+      const ownerDid = recStr(rec, "principalDid");
       if (!options?.includeSecondary && profileId !== ownerDid) {
         continue;
       }
-      const profile = this.wishProfile(profileId);
-      if (profile) out.push(profile);
+      out.push(this.#materializeProfileRecord(rec));
     }
     return out;
   }
 
   /**
-   * Computes `profileFace()` matching `patterns/system/profile-face/profile-face.ts`:
-   * 1. Reads `owner = profileOwnerOf(profile)` from the `represents-principal`
-   *    kernel integrity atom.
-   * 2. If `picture` is non-empty and `writtenPrincipalOf(picture) === owner`,
-   *    returns `{ picture }`!
-   * 3. Else if `avatar` is non-blank and `writtenPrincipalOf(avatar) === owner`,
-   *    returns `{ avatar }`!
-   * 4. Otherwise returns `{}` (ignoring tampered/unattributed slots).
+   * Projects `profileFace()` using `PlanBundleRuntime`'s
+   * `verifyOwnerSlotIntegrity: true` (`ownerColumn: "principalDid"`), so any
+   * `picture` or `avatar` slot lacking `authored-by(principalDid)` is
+   * automatically redacted to `null` by `PlanBundleRuntime`.
    */
   profileFace(profileIdOrPrincipalDid: string): ProfileFaceView | undefined {
-    const row = this.#store.getTuple(PROFILE_REL_ID, profileIdOrPrincipalDid);
-    if (!row) return undefined;
-
-    const profileId = slotStr(row, SLOT_PROFILE_ID);
-    const ownerDid = this.profileOwnerOf(profileId);
-    const rawName = slotStr(row, SLOT_NAME);
-    const rawAvatar = slotStr(row, SLOT_AVATAR);
-    const rawPicture = slotOptBytes(row, SLOT_PICTURE);
-
-    if (ownerDid === undefined) {
+    const verifiedRes = this.#runtime.queryView("profileFaces", {
+      lookupKey: profileIdOrPrincipalDid,
+      verifyOwnerSlotIntegrity: true,
+    });
+    const verifiedRec = verifiedRes.records[0];
+    if (verifiedRec === undefined) {
+      const unverified = this.#runtime.getProjectedTuple(
+        "unverifiedProfiles",
+        profileIdOrPrincipalDid,
+      );
+      if (unverified === undefined) {
+        return undefined;
+      }
       return {
-        profileId,
+        profileId: recStr(unverified.record, "profileId"),
         principalDid: "",
-        name: rawName,
+        name: recStr(unverified.record, "name"),
         avatar: undefined,
         face: {},
         writerVerified: false,
       };
     }
 
-    const pictureWriter = this.writtenPrincipalOfSlot(profileId, "picture");
-    if (rawPicture !== undefined && pictureWriter === ownerDid) {
+    const profileId = recStr(verifiedRec, "profileId");
+    const ownerDid = this.profileOwnerOf(profileId);
+    const rawRec = this.#runtime.getProjectedTuple("profiles", profileId)
+      ?.record;
+    const displayName = recOptStr(verifiedRec, "name") ??
+      (rawRec !== undefined ? recStr(rawRec, "name") : "");
+
+    if (ownerDid === undefined) {
+      return {
+        profileId,
+        principalDid: "",
+        name: displayName,
+        avatar: undefined,
+        face: {},
+        writerVerified: false,
+      };
+    }
+
+    const verifiedPicture = recOptBytes(verifiedRec, "picture");
+    const rawAvatar = verifiedRec.avatar;
+    const verifiedAvatar =
+      typeof rawAvatar === "string" && rawAvatar.trim() !== ""
+        ? rawAvatar
+        : undefined;
+
+    if (verifiedPicture !== undefined) {
       return {
         profileId,
         principalDid: ownerDid,
-        name: rawName,
-        picture: rawPicture,
-        avatar: this.writtenPrincipalOfSlot(profileId, "avatar") === ownerDid &&
-            rawAvatar.trim() !== ""
-          ? rawAvatar
-          : undefined,
-        face: { picture: rawPicture },
+        name: displayName,
+        picture: verifiedPicture,
+        avatar: verifiedAvatar,
+        face: { picture: verifiedPicture },
         writerVerified: true,
       };
     }
 
-    const avatarWriter = this.writtenPrincipalOfSlot(profileId, "avatar");
-    if (rawAvatar.trim() !== "" && avatarWriter === ownerDid) {
+    if (verifiedAvatar !== undefined) {
       return {
         profileId,
         principalDid: ownerDid,
-        name: rawName,
-        avatar: rawAvatar,
-        face: { avatar: rawAvatar },
+        name: displayName,
+        avatar: verifiedAvatar,
+        face: { avatar: verifiedAvatar },
         writerVerified: true,
       };
     }
@@ -966,7 +540,7 @@ export class CompiledProfileWorkspace {
     return {
       profileId,
       principalDid: ownerDid,
-      name: rawName,
+      name: displayName,
       avatar: undefined,
       face: {},
       writerVerified: false,
@@ -975,14 +549,16 @@ export class CompiledProfileWorkspace {
 
   /** Returns whether `principalDid` holds `TeamEng` clearance. */
   hasTeamEngClearance(principalDid: string): boolean {
-    const row = this.#store.getTuple(PROFILE_REL_ID, principalDid);
-    return row ? slotBool(row, SLOT_TEAM_ENG) : false;
+    const res = this.#runtime.queryView("profileFaces", {
+      lookupKey: principalDid,
+    });
+    const rec = res.records[0];
+    return rec !== undefined ? recBool(rec, "hasTeamEngClearance") : false;
   }
 
   /**
-   * Creates a primary (`profileId === principalDid`) or secondary (`profileId`
-   * specified, e.g. `"profile:alice-alt"`) profile stamped with
-   * `represents-principal(principalDid)` and per-slot `authored-by(principalDid)`.
+   * Creates a primary or secondary profile through the `.wasm` `createProfile`
+   * handler in `PlanBundleRuntime`.
    */
   createProfile(input: {
     readonly principalDid: string;
@@ -993,44 +569,34 @@ export class CompiledProfileWorkspace {
     readonly bio?: string;
     readonly hasTeamEngClearance?: boolean;
   }): ProfileHomeRecord {
-    const cleanName = input.name.trim();
-    if (cleanName.length === 0) {
-      throw new Error("Profile name cannot be empty");
-    }
-    const profileId = (input.profileId ?? input.principalDid).trim();
-    if (profileId.length === 0) {
-      throw new Error("Profile ID cannot be empty");
-    }
-    const cleanAvatar = input.avatar.trim() || "🙂";
-    const cleanBio = (input.bio ?? "").trim();
-    const hasTeamEng = input.hasTeamEngClearance ?? false;
-    const ownerAuthoredId = this.#internAuthoredBy(input.principalDid);
-    this.#commitProfileTuple({
-      profileId,
-      principalDid: input.principalDid,
-      name: cleanName,
-      avatar: cleanAvatar,
-      picture: input.picture,
-      bio: cleanBio,
-      hasTeamEngClearance: hasTeamEng,
-      writerPrincipalDid: input.principalDid,
-      actorDid: input.principalDid,
-      carryRepresentsPrincipal: true,
-      slotWriters: {
-        name: ownerAuthoredId,
-        avatar: ownerAuthoredId,
-        picture: input.picture !== undefined ? ownerAuthoredId : EMPTY_INTEG_ID,
-        bio: ownerAuthoredId,
+    const res = this.#dispatch("createProfile", {
+      callerDid: input.principalDid,
+      nowMs: this.#nextClockMs(),
+      args: {
+        principalDid: input.principalDid,
+        profileId: input.profileId ?? null,
+        name: input.name,
+        avatar: input.avatar,
+        picture: input.picture ?? null,
+        bio: input.bio ?? "",
+        hasTeamEngClearance: input.hasTeamEngClearance ?? false,
       },
     });
+    const createdProfileId = typeof res.returnValue === "string"
+      ? res.returnValue
+      : (input.profileId ?? input.principalDid).trim();
     this.#emitChange(input.principalDid);
-    return this.wishProfile(profileId)!;
+    const created = this.wishProfile(createdProfileId);
+    if (created === undefined) {
+      throw new Error(`Failed to materialize profile ${createdProfileId}`);
+    }
+    return created;
   }
 
   /**
-   * Creates an unverified profile record lacking the kernel
-   * `represents-principal` integrity atom so tests can prove consumers reject
-   * forged profile handles.
+   * Creates an unverified profile fixture (`stampRepresentsCaller: false`)
+   * through `.wasm` `stageUnverifiedProfileForTesting` so tests can verify
+   * downstream patterns reject forged profile handles.
    */
   createForgedUnverifiedProfileForTesting(input: {
     readonly profileId: string;
@@ -1039,196 +605,179 @@ export class CompiledProfileWorkspace {
     readonly name: string;
     readonly avatar: string;
   }): ProfileHomeRecord {
-    const actorAuthoredId = this.#internAuthoredBy(input.actorDid);
-    this.#commitProfileTuple({
-      profileId: input.profileId,
-      principalDid: input.claimedPrincipalDid,
-      name: input.name.trim() || "Forged",
-      avatar: input.avatar.trim() || "🕵️",
-      bio: "",
-      hasTeamEngClearance: false,
-      writerPrincipalDid: input.actorDid,
-      actorDid: input.actorDid,
-      carryRepresentsPrincipal: false,
-      slotWriters: {
-        name: actorAuthoredId,
-        avatar: actorAuthoredId,
-        picture: EMPTY_INTEG_ID,
-        bio: actorAuthoredId,
+    this.#dispatch("stageUnverifiedProfileForTesting", {
+      callerDid: input.actorDid,
+      nowMs: this.#nextClockMs(),
+      args: {
+        profileId: input.profileId,
+        claimedPrincipalDid: input.claimedPrincipalDid,
+        name: input.name,
+        avatar: input.avatar,
       },
     });
-    return this.wishProfile(input.profileId)!;
+    const staged = this.wishProfile(input.profileId);
+    if (staged === undefined) {
+      throw new Error(
+        `Failed to materialize unverified profile ${input.profileId}`,
+      );
+    }
+    return staged;
   }
 
-  /** Updates profile `name` after owner write-authorization verification. */
+  /**
+   * Edits one or more fields on an owned profile via the `<TrustedSurface>`
+   * `.wasm` `editProfile` handler.
+   */
+  editProfile(
+    input: {
+      readonly actorDid: string;
+      readonly profileIdOrOwnerDid?: string;
+      readonly name?: string;
+      readonly avatar?: string;
+      readonly picture?: Uint8Array | null;
+      readonly bio?: string;
+      readonly gesture?: TrustedProfileGestureOverride;
+    },
+    counters?: WorkCounters,
+  ): ProfileHomeRecord {
+    const refKey = input.profileIdOrOwnerDid ?? input.actorDid;
+    const existing = this.wishProfile(refKey);
+    const ownerDid = existing?.principalDid ?? refKey;
+    const profileId = existing?.profileId ?? refKey;
+
+    this.#dispatch("editProfile", {
+      callerDid: input.actorDid,
+      nowMs: this.#nextClockMs(),
+      args: {
+        ownerDid,
+        profileId,
+        name: input.name ?? null,
+        avatar: input.avatar ?? null,
+        picture: input.picture instanceof Uint8Array ? input.picture : null,
+        clearPicture: input.picture === null,
+        bio: input.bio ?? null,
+      },
+      gestureOverride: input.gesture,
+      counters,
+    });
+    this.#emitChange(ownerDid);
+    const updated = this.wishProfile(profileId);
+    if (updated === undefined) {
+      throw new Error(`No ProfileHome exists for ${profileId}`);
+    }
+    return updated;
+  }
+
+  /** Updates profile `name` via the `.wasm` `editProfile` handler. */
   setName(
     actorDid: string,
     profileIdOrOwnerDid: string,
     name: string,
     counters?: WorkCounters,
   ): ProfileHomeRecord {
-    const existing = this.#requireOwnedProfileForWrite(
-      actorDid,
-      profileIdOrOwnerDid,
-    );
-    const clean = name.trim();
-    if (clean.length === 0) {
-      throw new Error("Profile name cannot be empty");
-    }
-    const prevSlots = this.#readSlotWriters(existing.profileId);
-    this.#commitProfileTuple(
-      {
-        ...existing,
-        name: clean,
-        writerPrincipalDid: actorDid,
-        actorDid,
-        carryRepresentsPrincipal: true,
-        slotWriters: {
-          ...prevSlots,
-          name: this.#internAuthoredBy(actorDid),
-        },
-      },
+    return this.editProfile(
+      { actorDid, profileIdOrOwnerDid, name },
       counters,
     );
-    this.#emitChange(existing.principalDid);
-    return this.wishProfile(existing.profileId)!;
   }
 
-  /** Updates profile `avatar` after owner write-authorization verification. */
+  /** Updates profile `avatar` via the `.wasm` `editProfile` handler. */
   setAvatar(
     actorDid: string,
     profileIdOrOwnerDid: string,
     avatar: string,
     counters?: WorkCounters,
   ): ProfileHomeRecord {
-    const existing = this.#requireOwnedProfileForWrite(
-      actorDid,
-      profileIdOrOwnerDid,
-    );
-    const prevSlots = this.#readSlotWriters(existing.profileId);
-    this.#commitProfileTuple(
-      {
-        ...existing,
-        avatar: avatar.trim(),
-        writerPrincipalDid: actorDid,
-        actorDid,
-        carryRepresentsPrincipal: true,
-        slotWriters: {
-          ...prevSlots,
-          avatar: this.#internAuthoredBy(actorDid),
-        },
-      },
+    return this.editProfile(
+      { actorDid, profileIdOrOwnerDid, avatar },
       counters,
     );
-    this.#emitChange(existing.principalDid);
-    return this.wishProfile(existing.profileId)!;
   }
 
-  /** Updates profile `picture` bytes after owner write-authorization verification. */
+  /** Updates profile `picture` bytes via the `.wasm` `editProfile` handler. */
   setPicture(
     actorDid: string,
     profileIdOrOwnerDid: string,
     picture: Uint8Array | undefined,
     counters?: WorkCounters,
   ): ProfileHomeRecord {
-    const existing = this.#requireOwnedProfileForWrite(
-      actorDid,
-      profileIdOrOwnerDid,
-    );
-    const prevSlots = this.#readSlotWriters(existing.profileId);
-    this.#commitProfileTuple(
+    return this.editProfile(
       {
-        ...existing,
-        picture,
-        writerPrincipalDid: actorDid,
         actorDid,
-        carryRepresentsPrincipal: true,
-        slotWriters: {
-          ...prevSlots,
-          picture: picture !== undefined
-            ? this.#internAuthoredBy(actorDid)
-            : EMPTY_INTEG_ID,
-        },
+        profileIdOrOwnerDid,
+        picture: picture ?? null,
       },
       counters,
     );
-    this.#emitChange(existing.principalDid);
-    return this.wishProfile(existing.profileId)!;
   }
 
-  /** Updates profile `bio` after owner write-authorization verification. */
+  /** Updates profile `bio` via the `.wasm` `editProfile` handler. */
   setBio(
     actorDid: string,
     profileIdOrOwnerDid: string,
     bio: string,
     counters?: WorkCounters,
   ): ProfileHomeRecord {
-    const existing = this.#requireOwnedProfileForWrite(
-      actorDid,
-      profileIdOrOwnerDid,
-    );
-    const prevSlots = this.#readSlotWriters(existing.profileId);
-    this.#commitProfileTuple(
-      {
-        ...existing,
-        bio: bio.trim(),
-        writerPrincipalDid: actorDid,
-        actorDid,
-        carryRepresentsPrincipal: true,
-        slotWriters: {
-          ...prevSlots,
-          bio: this.#internAuthoredBy(actorDid),
-        },
-      },
+    return this.editProfile(
+      { actorDid, profileIdOrOwnerDid, bio },
       counters,
     );
-    this.#emitChange(existing.principalDid);
-    return this.wishProfile(existing.profileId)!;
   }
 
-  /** Adds a validated `http(s)://` external link owned by `ownerDid`. */
+  /** Adds a validated `http(s)://` external link via `.wasm` `addExternalLink`. */
   addExternalLink(
     actorDid: string,
     ownerDid: string,
     label: string,
     url: string,
   ): ProfileExternalLink {
-    this.#assertOwnerWrite(actorDid, ownerDid);
-    this.#requireProfile(ownerDid);
-    const cleanUrl = validateHttpUrl(url);
-    const cleanLabel = label.trim() || cleanUrl;
     const id = `link-${this.#linkSeq++}`;
-    this.#commitLinkTuple(id, ownerDid, cleanLabel, cleanUrl, actorDid);
+    this.#dispatch("addExternalLink", {
+      callerDid: actorDid,
+      nowMs: this.#nextClockMs(),
+      args: {
+        ownerDid,
+        linkId: id,
+        label,
+        url,
+      },
+    });
     this.#emitChange(ownerDid);
-    return { id, label: cleanLabel, url: cleanUrl };
+    const created = this.#runtime.getProjectedTuple("externalLinks", id);
+    return {
+      id,
+      label: created !== undefined
+        ? recStr(created.record, "label")
+        : (label.trim() || url.trim()),
+      url: created !== undefined ? recStr(created.record, "url") : url.trim(),
+    };
   }
 
-  /** Removes an owner-protected external link. */
+  /** Removes an owner-protected external link via `.wasm` `removeExternalLink`. */
   removeExternalLink(
     actorDid: string,
     ownerDid: string,
     linkId: string,
   ): boolean {
-    this.#assertOwnerWrite(actorDid, ownerDid);
-    const tuple = this.#store.getTuple(LINK_REL_ID, linkId);
-    if (!tuple || slotStr(tuple, 1) !== ownerDid) return false;
-    this.#store.commitWave({
-      eventId: `ev-profile-rmlink-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "space" },
-      deltas: [{ relationId: LINK_REL_ID, tuple, weight: -1 }],
-      stagedOutboxIntents: [],
+    const res = this.#dispatch("removeExternalLink", {
+      callerDid: actorDid,
+      nowMs: this.#nextClockMs(),
+      args: {
+        ownerDid,
+        linkId,
+      },
     });
-    this.#emitChange(ownerDid);
-    return true;
+    if (res.returnValue === true) {
+      this.#emitChange(ownerDid);
+      return true;
+    }
+    return false;
   }
 
   /**
-   * Attaches an external identity claim after enforcing
-   * `RequiresIntegrity<..., ["cfc-loom-verified-external-identity"]>` via
-   * `SplitCfcEngine.integTable.satisfiesRequiredFloor()` and
-   * `SplitCfcEngine.verifyCommitAttempt()`.
+   * Attaches a Loom-verified external identity claim via `.wasm`
+   * `attachVerifiedIdentity` (`requiredIntegFloor` enforced by
+   * `PlanBundleRuntime`).
    */
   addVerifiedIdentity(input: {
     readonly actorDid: string;
@@ -1238,72 +787,56 @@ export class CompiledProfileWorkspace {
     readonly verifiedAt?: string;
     readonly carryLoomIntegrity?: boolean;
   }): VerifiedExternalIdentity {
-    this.#requireProfile(input.ownerDid);
-    const cleanType = input.type.trim();
-    const cleanValue = input.value.trim();
-    if (cleanType.length === 0 || cleanValue.length === 0) {
-      throw new Error("VerifiedExternalIdentity requires type and value");
-    }
-
-    const useLoomIntegrity = input.carryLoomIntegrity === true &&
-      input.actorDid === LOOM_VERIFIER_DID;
-    const writtenIntegId = useLoomIntegrity
-      ? this.#loomIntegId
-      : this.#internAuthoredBy(input.actorDid);
-
-    const floorAtoms = [
-      LOOM_FLOOR_ATOM,
-      LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY,
-    ];
-    if (
-      !this.#cfcEngine.integTable.satisfiesRequiredFloor(
-        writtenIntegId,
-        floorAtoms,
-      )
-    ) {
-      throw new Error(
-        `CFC_INTEGRITY_FLOOR_UNMET: VerifiedExternalIdentity requires "${LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY}" minted by Loom`,
-      );
-    }
-
-    const verdict = this.#cfcEngine.verifyCommitAttempt({
-      actorContext: makeActorContext(input.actorDid, this.#clockSec),
-      pcConfId: PUBLIC_CONF_ID,
-      pcIntegId: writtenIntegId,
-      writes: [{
-        relation: VERIFIED_IDS_SCHEMA,
-        slotId: 3,
-        writtenConfId: PUBLIC_CONF_ID,
-        writtenIntegId,
-        targetMaxConfId: PUBLIC_CONF_ID,
-        requiredIntegFloor: [LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY],
-      }],
+    const id = `vid-${this.#verifiedIdSeq++}`;
+    const callerIntegAtoms = input.carryLoomIntegrity === true &&
+        input.actorDid === LOOM_VERIFIER_DID
+      ? [LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY]
+      : [];
+    this.#dispatch("attachVerifiedIdentity", {
+      callerDid: input.actorDid,
+      nowMs: this.#nextClockMs(),
+      callerIntegAtoms,
+      args: {
+        identityId: id,
+        ownerDid: input.ownerDid,
+        claimType: input.type,
+        claimValue: input.value,
+        verifiedAt: input.verifiedAt ?? null,
+      },
     });
-    if (!verdict.permitted) {
-      throw new Error(verdict.refusedReasons.join("; "));
-    }
-
-    const identity: VerifiedExternalIdentity = {
-      type: cleanType,
-      value: cleanValue,
-      verifiedAt: input.verifiedAt ??
-        new Date(this.#clockSec * 1000).toISOString(),
+    this.#emitChange(input.ownerDid);
+    const stored = this.#runtime.getProjectedTuple("verifiedIdentities", id);
+    return {
+      type: stored !== undefined
+        ? recStr(stored.record, "type")
+        : input.type.trim(),
+      value: stored !== undefined
+        ? recStr(stored.record, "value")
+        : input.value.trim(),
+      verifiedAt: stored !== undefined
+        ? recStr(stored.record, "verifiedAt")
+        : (input.verifiedAt ?? new Date(this.#clockMs).toISOString()),
       issuerDid: input.actorDid,
     };
-    this.#commitVerifiedIdTuple(
-      `vid-${this.#verifiedIdSeq++}`,
-      input.ownerDid,
-      identity,
-      writtenIntegId,
-    );
-    this.#emitChange(input.ownerDid);
-    return identity;
+  }
+
+  /** Alias for `addVerifiedIdentity()`. */
+  attachVerifiedIdentity(input: {
+    readonly actorDid: string;
+    readonly ownerDid: string;
+    readonly type: string;
+    readonly value: string;
+    readonly verifiedAt?: string;
+    readonly carryLoomIntegrity?: boolean;
+  }): VerifiedExternalIdentity {
+    return this.addVerifiedIdentity(input);
   }
 
   /**
-   * Simulates a forged or foreign `avatar` write; refused by
+   * Exercises a foreign `avatar` write: refused by `PlanBundleRuntime`
    * `OwnerProtectedProfileWrite` unless `allowTamperedRecordForFaceTest`
-   * explicitly exercises `profileFace()` kernel `authored-by` verification.
+   * explicitly seeds a mixed-authorship fixture via `seedTuples()` to test
+   * `profileFace()` `verifyOwnerSlotIntegrity`.
    */
   attemptForeignFaceWrite(input: {
     readonly actorDid: string;
@@ -1313,7 +846,12 @@ export class CompiledProfileWorkspace {
   }): { readonly permitted: boolean; readonly reason?: string } {
     if (!input.allowTamperedRecordForFaceTest) {
       try {
-        this.#assertOwnerWrite(input.actorDid, input.ownerDid);
+        this.editProfile({
+          actorDid: input.actorDid,
+          profileIdOrOwnerDid: input.ownerDid,
+          avatar: input.avatar,
+        });
+        return { permitted: true };
       } catch (err) {
         return {
           permitted: false,
@@ -1321,26 +859,47 @@ export class CompiledProfileWorkspace {
         };
       }
     }
-    const existing = this.#requireProfile(input.ownerDid);
-    const prevSlots = this.#readSlotWriters(existing.profileId);
-    this.#commitProfileTuple({
-      ...existing,
+
+    const existing = this.wishProfile(input.ownerDid);
+    if (existing === undefined) {
+      throw new Error(`No ProfileHome exists for ${input.ownerDid}`);
+    }
+    this.#seedMixedAuthorshipProfile({
+      existing,
       avatar: input.avatar,
-      writerPrincipalDid: input.actorDid,
-      actorDid: input.actorDid,
-      carryRepresentsPrincipal: true,
-      slotWriters: {
-        ...prevSlots,
-        avatar: this.#internAuthoredBy(input.actorDid),
-      },
+      picture: existing.picture,
+      tamperedSlot: SLOT_AVATAR,
+      foreignActorDid: input.actorDid,
     });
     this.#emitChange(input.ownerDid);
     return { permitted: true };
   }
 
+  /** Alias for `attemptForeignFaceWrite()`. */
+  attemptSpoofWrite(input: {
+    readonly actorDid: string;
+    readonly ownerDid: string;
+    readonly avatar: string;
+    readonly allowTamperedRecordForFaceTest?: boolean;
+  }): { readonly permitted: boolean; readonly reason?: string } {
+    return this.attemptForeignFaceWrite(input);
+  }
+
+  /** Alias for `attemptForeignFaceWrite()`. */
+  spoofProfileWrite(input: {
+    readonly actorDid: string;
+    readonly ownerDid: string;
+    readonly avatar: string;
+    readonly allowTamperedRecordForFaceTest?: boolean;
+  }): { readonly permitted: boolean; readonly reason?: string } {
+    return this.attemptForeignFaceWrite(input);
+  }
+
   /**
-   * Simulates a foreign `picture` write so tests can verify `profileFace()`
-   * ignores an unowned `picture` slot and falls back to the owner's `avatar`.
+   * Exercises a foreign `picture` write: refused by `PlanBundleRuntime`
+   * `OwnerProtectedProfileWrite` unless `allowTamperedRecordForFaceTest`
+   * seeds a mixed-authorship fixture to test `profileFace()` fallback to the
+   * owner-authored `avatar`.
    */
   attemptForeignPictureWrite(input: {
     readonly actorDid: string;
@@ -1350,7 +909,12 @@ export class CompiledProfileWorkspace {
   }): { readonly permitted: boolean; readonly reason?: string } {
     if (!input.allowTamperedRecordForFaceTest) {
       try {
-        this.#assertOwnerWrite(input.actorDid, input.ownerDid);
+        this.editProfile({
+          actorDid: input.actorDid,
+          profileIdOrOwnerDid: input.ownerDid,
+          picture: input.picture,
+        });
+        return { permitted: true };
       } catch (err) {
         return {
           permitted: false,
@@ -1358,27 +922,25 @@ export class CompiledProfileWorkspace {
         };
       }
     }
-    const existing = this.#requireProfile(input.ownerDid);
-    const prevSlots = this.#readSlotWriters(existing.profileId);
-    this.#commitProfileTuple({
-      ...existing,
+
+    const existing = this.wishProfile(input.ownerDid);
+    if (existing === undefined) {
+      throw new Error(`No ProfileHome exists for ${input.ownerDid}`);
+    }
+    this.#seedMixedAuthorshipProfile({
+      existing,
+      avatar: existing.avatar,
       picture: input.picture,
-      writerPrincipalDid: input.actorDid,
-      actorDid: input.actorDid,
-      carryRepresentsPrincipal: true,
-      slotWriters: {
-        ...prevSlots,
-        picture: this.#internAuthoredBy(input.actorDid),
-      },
+      tamperedSlot: SLOT_PICTURE,
+      foreignActorDid: input.actorDid,
     });
     this.#emitChange(input.ownerDid);
     return { permitted: true };
   }
 
   /**
-   * Delivers a private offer into `toPrincipalDid`'s `OwnerPrivate`
-   * (`Confidential` `cfcAtom.user(toPrincipalDid)`) `ShareInbox`, enforcing
-   * `fromPrincipalDid === actorPrincipal` anti-spoofing.
+   * Delivers a private offer into `toPrincipalDid`'s `OwnerPrivate` `.uhot`
+   * partition via `.wasm` `sendInboxOffer`.
    */
   deliverOffer(input: {
     readonly actorPrincipalDid?: string;
@@ -1389,15 +951,23 @@ export class CompiledProfileWorkspace {
     readonly resourceId: string;
     readonly roomId?: string;
   }): ShareInboxOffer {
-    const actorPrincipal = input.actorPrincipalDid ?? input.fromPrincipalDid;
-    if (actorPrincipal !== input.fromPrincipalDid) {
-      throw new Error(
-        `ShareInbox anti-spoofing: actor ${actorPrincipal} cannot claim fromPrincipalDid ${input.fromPrincipalDid}`,
-      );
-    }
+    const callerDid = input.actorPrincipalDid ?? input.fromPrincipalDid;
     const id = `offer-${this.#offerSeq++}`;
-    const deliveredAt = new Date(this.#clockSec * 1000).toISOString();
-    const offer: ShareInboxOffer = {
+    const nowMs = this.#nextClockMs();
+    this.#dispatch("sendInboxOffer", {
+      callerDid,
+      nowMs,
+      args: {
+        offerId: id,
+        fromPrincipalDid: input.fromPrincipalDid,
+        toPrincipalDid: input.toPrincipalDid,
+        kind: input.kind,
+        title: input.title,
+        resourceId: input.resourceId,
+        roomId: input.roomId ?? null,
+      },
+    });
+    return {
       id,
       kind: input.kind,
       title: input.title,
@@ -1405,140 +975,135 @@ export class CompiledProfileWorkspace {
       fromPrincipalDid: input.fromPrincipalDid,
       toPrincipalDid: input.toPrincipalDid,
       status: "pending",
-      deliveredAt,
+      deliveredAt: new Date(nowMs).toISOString(),
       ...(input.roomId !== undefined ? { roomId: input.roomId } : {}),
     };
-    this.#commitInboxTuple(offer, actorPrincipal);
-    return offer;
+  }
+
+  /** Alias for `deliverOffer()`. */
+  sendInboxOffer(input: {
+    readonly actorPrincipalDid?: string;
+    readonly fromPrincipalDid: string;
+    readonly toPrincipalDid: string;
+    readonly kind: ShareInboxOffer["kind"];
+    readonly title: string;
+    readonly resourceId: string;
+    readonly roomId?: string;
+  }): ShareInboxOffer {
+    return this.deliverOffer(input);
   }
 
   /**
    * Reads offers from `targetInboxOwnerDid ?? viewerDid`'s `OwnerPrivate`
-   * partition, enforcing `SplitCfcEngine.checkBoundary()` against `viewerDid`'s
-   * display ceiling (`cfcAtom.user(viewerDid)`).
+   * `.uhot` partition via `PlanBundleRuntime.queryView("inboxView")`.
    */
   listInboxOffers(
     viewerDid: string,
     options?: { readonly targetInboxOwnerDid?: string },
   ): readonly ShareInboxOffer[] {
     const targetOwnerDid = options?.targetInboxOwnerDid ?? viewerDid;
-    const ownerConfId = this.#cfcEngine.confInterner.intern([
-      cfcAtom.user(targetOwnerDid),
-    ]);
-    const boundary = this.#cfcEngine.createDisplayBoundaryProfile(viewerDid);
-    const actorContext = makeActorContext(viewerDid, this.#clockSec);
-    const partitionCheck = this.#cfcEngine.checkBoundary({
-      exchangedConfId: ownerConfId,
-      derivedIntegId: EMPTY_INTEG_ID,
-      boundary,
-      actorContext,
+    const viewRes = this.#runtime.queryView("inboxView", {
+      viewerDid,
+      includeUserPartitionDid: targetOwnerDid,
     });
-    if (!partitionCheck.permitted) {
+    if (viewRes.status === "refused") {
       throw new Error(
-        `CFC_BOUNDARY_REFUSED: PrivateInbox for ${targetOwnerDid} is OwnerPrivate and cannot flow to ${viewerDid}`,
+        `CFC_BOUNDARY_REFUSED: PrivateInbox for ${targetOwnerDid} is OwnerPrivate and cannot flow to ${viewerDid} (${
+          viewRes.reason ?? "USER_PARTITION_ISOLATION_VIOLATION"
+        })`,
       );
     }
 
-    const rows = this.#store.scanRelation(INBOX_REL_ID, {
-      includeUserPartitionDid: targetOwnerDid,
-    });
     const out: ShareInboxOffer[] = [];
-    for (const row of rows) {
-      if (slotStr(row, 5) !== targetOwnerDid) {
+    for (const rec of viewRes.records) {
+      if (recStr(rec, "toPrincipalDid") !== targetOwnerDid) {
         continue;
       }
-      const rowCheck = this.#cfcEngine.checkBoundary({
-        exchangedConfId: row.header.derivedConfId,
-        derivedIntegId: row.header.derivedIntegId,
-        boundary,
-        actorContext,
-      });
-      if (!rowCheck.permitted) {
-        throw new Error(
-          `CFC_BOUNDARY_REFUSED: PrivateInbox row ${row.primaryKey} cannot flow to ${viewerDid}`,
-        );
-      }
-      const roomId = slotOptStr(row, 8);
+      const roomId = recOptStr(rec, "roomId");
       out.push({
-        id: slotStr(row, 0),
-        kind: toOfferKind(slotStr(row, 1)),
-        title: slotStr(row, 2),
-        resourceId: slotStr(row, 3),
-        fromPrincipalDid: slotStr(row, 4),
-        toPrincipalDid: slotStr(row, 5),
-        status: toOfferStatus(slotStr(row, 6)),
-        deliveredAt: slotStr(row, 7),
+        id: recStr(rec, "id"),
+        kind: toOfferKind(recStr(rec, "kind")),
+        title: recStr(rec, "title"),
+        resourceId: recStr(rec, "resourceId"),
+        fromPrincipalDid: recStr(rec, "fromPrincipalDid"),
+        toPrincipalDid: recStr(rec, "toPrincipalDid"),
+        status: toOfferStatus(recStr(rec, "status")),
+        deliveredAt: recStr(rec, "deliveredAt"),
         ...(roomId !== undefined ? { roomId } : {}),
       });
     }
-    return out;
+    return out.sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  /** Accepts an offer in `viewerDid`'s isolated `ShareInbox`. */
+  /** Accepts an offer in `viewerDid`'s `OwnerPrivate` inbox via `.wasm`. */
   acceptOffer(viewerDid: string, offerId: string): ShareInboxOffer {
-    const current = this.listInboxOffers(viewerDid).find((o) =>
+    this.#dispatch("acceptInboxOffer", {
+      callerDid: viewerDid,
+      nowMs: this.#nextClockMs(),
+      args: { offerId },
+    });
+    const updated = this.listInboxOffers(viewerDid).find((o) =>
       o.id === offerId
     );
-    if (!current) {
+    if (updated === undefined) {
       throw new Error(`Inbox offer ${offerId} not found for ${viewerDid}`);
     }
-    const updated: ShareInboxOffer = { ...current, status: "accepted" };
-    this.#commitInboxTuple(updated, viewerDid);
     return updated;
   }
 
-  /** Dismisses an offer in `viewerDid`'s isolated `ShareInbox`. */
+  /** Alias for `acceptOffer()`. */
+  acceptInboxOffer(viewerDid: string, offerId: string): ShareInboxOffer {
+    return this.acceptOffer(viewerDid, offerId);
+  }
+
+  /** Dismisses an offer in `viewerDid`'s `OwnerPrivate` inbox via `.wasm`. */
   dismissOffer(viewerDid: string, offerId: string): ShareInboxOffer {
-    const current = this.listInboxOffers(viewerDid).find((o) =>
+    this.#dispatch("dismissInboxOffer", {
+      callerDid: viewerDid,
+      nowMs: this.#nextClockMs(),
+      args: { offerId },
+    });
+    const updated = this.listInboxOffers(viewerDid).find((o) =>
       o.id === offerId
     );
-    if (!current) {
+    if (updated === undefined) {
       throw new Error(`Inbox offer ${offerId} not found for ${viewerDid}`);
     }
-    const updated: ShareInboxOffer = { ...current, status: "dismissed" };
-    this.#commitInboxTuple(updated, viewerDid);
     return updated;
+  }
+
+  /** Alias for `dismissOffer()`. */
+  dismissInboxOffer(viewerDid: string, offerId: string): ShareInboxOffer {
+    return this.dismissOffer(viewerDid, offerId);
   }
 
   /**
-   * Replaces a refused `PrivateInbox` for `actorDid` only when attested by the
-   * reviewed `PrivateInboxRefusalSurface` / `ReplaceRefusedPrivateInbox`
-   * `<TrustedSurface>`.
+   * Replaces a refused `PrivateInbox` for `actorDid` via the `<TrustedSurface>`
+   * `.wasm` `replaceRefusedPrivateInbox` handler.
    */
   replaceRefusedPrivateInbox(input: {
     readonly actorDid: string;
     readonly gesture?: TrustedProfileGestureOverride;
   }): { readonly replaced: boolean; readonly verificationLatencyUs: number } {
-    const verificationLatencyUs = this.#verifyReviewedSurfaceGesture({
-      actorDid: input.actorDid,
-      expectedSurfaceId: PRIVATE_INBOX_REFUSAL_SURFACE,
-      expectedActionId: REPLACE_REFUSED_PRIVATE_INBOX_ACTION,
-      guardScope: "user",
-      override: input.gesture,
+    const existingIds = this.listInboxOffers(input.actorDid).map((o) => o.id);
+    const res = this.#dispatch("replaceRefusedPrivateInbox", {
+      callerDid: input.actorDid,
+      nowMs: this.#nextClockMs(),
+      args: {
+        offerIdsNl: existingIds.length > 0 ? existingIds.join("\n") : null,
+      },
+      gestureOverride: input.gesture,
     });
-    const existingRows = this.#store
-      .scanRelation(INBOX_REL_ID, {
-        includeUserPartitionDid: input.actorDid,
-      })
-      .filter((t) => slotStr(t, 5) === input.actorDid);
-    if (existingRows.length > 0) {
-      this.#store.commitWave({
-        eventId: `ev-inbox-replace-${this.#eventSeq++}`,
-        actorDid: input.actorDid,
-        timeSec: this.#clockSec++,
-        partition: { kind: "user", ownerDid: input.actorDid },
-        deltas: existingRows.map((tuple) => ({
-          relationId: INBOX_REL_ID,
-          tuple,
-          weight: -1,
-        })),
-        stagedOutboxIntents: [],
-      });
-    }
-    return { replaced: true, verificationLatencyUs };
+    return {
+      replaced: true,
+      verificationLatencyUs: res.wasmExecUs,
+    };
   }
 
-  /** Attests an owner profile edit via `TrustedSurfaceHostChrome` & `Verifier`. */
+  /**
+   * Attests an owner profile edit via the `<TrustedSurface>` `.wasm`
+   * `verifyOwnerEdit` handler in `PlanBundleRuntime`.
+   */
   verifyOwnerEditGesture(
     actorDid: string,
     ownerDid: string,
@@ -1547,405 +1112,173 @@ export class CompiledProfileWorkspace {
     readonly ok: boolean;
     readonly elapsedUs: number;
   } {
-    this.#assertOwnerWrite(actorDid, ownerDid);
-    const elapsedUs = this.#verifyReviewedSurfaceGesture({
-      actorDid,
-      expectedSurfaceId: TRUSTED_PROFILE_HOME_SURFACE,
-      expectedActionId: TRUSTED_PROFILE_EDIT_ACTION,
-      guardScope: "user",
-      override: gesture,
+    const res = this.#dispatch("verifyOwnerEdit", {
+      callerDid: actorDid,
+      nowMs: this.#nextClockMs(),
+      args: { ownerDid },
+      gestureOverride: gesture,
     });
-    return { ok: true, elapsedUs };
-  }
-
-  #verifyReviewedSurfaceGesture(input: {
-    readonly actorDid: string;
-    readonly expectedSurfaceId: string;
-    readonly expectedActionId: string;
-    readonly guardScope: "space" | "user" | "session";
-    readonly override?: TrustedProfileGestureOverride;
-  }): number {
-    const ov = input.override;
-    if (ov?.bypassTrustedSurface) {
-      throw new TrustedSurfacePolicyError(
-        `Unreviewed write refused: ${input.expectedSurfaceId}/${input.expectedActionId} requires a <TrustedSurface> attestation`,
-      );
-    }
-    const actualSurfaceId = ov?.surfaceId ?? input.expectedSurfaceId;
-    const actualActionId = ov?.actionId ?? input.expectedActionId;
-    if (
-      actualSurfaceId !== input.expectedSurfaceId ||
-      actualActionId !== input.expectedActionId
-    ) {
-      throw new TrustedSurfacePolicyError(
-        `TrustedSurface mismatch: expected ${input.expectedSurfaceId}/${input.expectedActionId}, received ${actualSurfaceId}/${actualActionId}`,
-      );
-    }
-
-    const nowSec = this.#clockSec++;
-    const renderSeq = this.#store.headSeq();
-    const attestation = this.#hostChrome.renderAndAttest({
-      planHash: ov?.planHash ?? this.#planBundle.planHash,
-      surfaceId: actualSurfaceId,
-      sourceState: ov?.sourceState ?? "confirmed",
-      guardScope: ov?.guardScope ?? input.guardScope,
-      containsIframe: ov?.containsIframe ?? false,
-      visualState: {
-        chromeMode: ov?.visualState?.chromeMode ?? "inline-action",
-        isTrusted: ov?.visualState?.isTrusted ?? true,
-        dwellMs: ov?.visualState?.dwellMs ?? 420,
-        opacity: ov?.visualState?.opacity ?? 1,
-        hasAncestorTransformOrFilter:
-          ov?.visualState?.hasAncestorTransformOrFilter ?? false,
-        boundingRectStationary: ov?.visualState?.boundingRectStationary ?? true,
-      },
-      renderSeq,
-      gestureTimeSec: nowSec,
-      actorDid: input.actorDid,
-      policyEpoch: 1,
-      grantEpoch: 1,
-      gestureNonce: ov?.gestureNonce ?? `nonce-profile-${this.#eventSeq++}`,
-      disclosedSlots: [],
-    });
-    const result = this.#surfaceVerifier.verifyGestureAtHead({
-      attestation,
-      store: this.#store,
-      endorsedPlanHashes: new Set([this.#planBundle.planHash]),
-      livePolicyEpoch: 1,
-      liveGrantEpoch: 1,
-      commitTimeSec: nowSec + 1,
-    });
-    return result.verificationLatencyUs;
-  }
-
-  #internAuthoredBy(principalDid: string): IntegRecordId {
-    return this.#cfcEngine.integTable.internRecord({
-      valueBound: [authoredByAtom(principalDid)],
-    });
-  }
-
-  #internRepresentsPrincipal(principalDid: string): IntegRecordId {
-    return this.#cfcEngine.integTable.internRecord({
-      valueBound: [representsPrincipalAtom(principalDid)],
-    });
-  }
-
-  #readSlotWriters(profileId: string): {
-    readonly name: IntegRecordId;
-    readonly avatar: IntegRecordId;
-    readonly picture: IntegRecordId;
-    readonly bio: IntegRecordId;
-  } {
-    const row = this.#store.getTuple(PROFILE_REL_ID, profileId);
-    if (!row) {
-      return {
-        name: EMPTY_INTEG_ID,
-        avatar: EMPTY_INTEG_ID,
-        picture: EMPTY_INTEG_ID,
-        bio: EMPTY_INTEG_ID,
-      };
-    }
     return {
-      name: row.slots[SLOT_NAME]?.integId ?? EMPTY_INTEG_ID,
-      avatar: row.slots[SLOT_AVATAR]?.integId ?? EMPTY_INTEG_ID,
-      picture: row.slots[SLOT_PICTURE]?.integId ?? EMPTY_INTEG_ID,
-      bio: row.slots[SLOT_BIO]?.integId ?? EMPTY_INTEG_ID,
+      ok: true,
+      elapsedUs: res.wasmExecUs,
     };
   }
 
-  #requireOwnedProfileForWrite(
-    actorDid: string,
-    profileIdOrOwnerDid: string,
+  /**
+   * Helper for all mutations, which dispatches `handlerName` through
+   * `PlanBundleRuntime` and annotates `CFC_OWNER_PROTECTED_WRITE` refusals with
+   * `OwnerProtectedProfileWrite`.
+   */
+  #dispatch(
+    handlerName: string,
+    input: DispatchHandlerInput,
+  ): DispatchHandlerResult {
+    try {
+      return this.#runtime.dispatchHandler(handlerName, input);
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.includes("CFC_OWNER_PROTECTED_WRITE") &&
+        !err.message.includes("OwnerProtectedProfileWrite")
+      ) {
+        throw new Error(`OwnerProtectedProfileWrite: ${err.message}`);
+      }
+      throw err;
+    }
+  }
+
+  /** Helper for `wishProfile()` and `listProfiles()`, which joins child views. */
+  #materializeProfileRecord(
+    baseRec: Readonly<Record<string, ScalarValue>>,
   ): ProfileHomeRecord {
-    const existing = this.wishProfile(profileIdOrOwnerDid);
-    const expectedOwner = existing?.principalDid ?? profileIdOrOwnerDid;
-    this.#assertOwnerWrite(actorDid, expectedOwner);
-    if (!existing) {
-      throw new Error(`No ProfileHome exists for ${profileIdOrOwnerDid}`);
-    }
-    const kernelOwner = this.profileOwnerOf(existing.profileId);
-    if (kernelOwner !== actorDid) {
-      throw new Error(
-        `OwnerProtectedProfileWrite: profile ${existing.profileId} represents ${
-          kernelOwner ?? "unverified"
-        }, not ${actorDid}`,
+    const ownerPrincipalDid = recStr(baseRec, "principalDid");
+    const linksRes = this.#runtime.queryView("externalLinksView");
+    const externalLinks: ProfileExternalLink[] = linksRes.records
+      .filter((r) => recStr(r, "ownerDid") === ownerPrincipalDid)
+      .map((r) => ({
+        id: recStr(r, "id"),
+        label: recStr(r, "label"),
+        url: recStr(r, "url"),
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+
+    const verifiedRes = this.#runtime.queryView("verifiedIdentitiesView");
+    const verifiedIdentities: VerifiedExternalIdentity[] = verifiedRes.records
+      .filter((r) => recStr(r, "ownerDid") === ownerPrincipalDid)
+      .map((r) => ({
+        type: recStr(r, "type"),
+        value: recStr(r, "value"),
+        verifiedAt: recStr(r, "verifiedAt"),
+        issuerDid: recStr(r, "issuerDid"),
+      }));
+
+    const picture = recOptBytes(baseRec, "picture");
+    return {
+      profileId: recStr(baseRec, "profileId"),
+      principalDid: ownerPrincipalDid,
+      name: recStr(baseRec, "name"),
+      avatar: recStr(baseRec, "avatar"),
+      ...(picture !== undefined ? { picture } : {}),
+      bio: recStr(baseRec, "bio"),
+      hasTeamEngClearance: recBool(baseRec, "hasTeamEngClearance"),
+      externalLinks,
+      verifiedIdentities,
+      writerPrincipalDid: recStr(baseRec, "writerPrincipalDid"),
+      updatedAt: recStr(baseRec, "updatedAt"),
+    };
+  }
+
+  /**
+   * Helper for `allowTamperedRecordForFaceTest` negative tests, which seeds a
+   * mixed-authorship row via `PlanBundleRuntime.seedTuples()`.
+   */
+  #seedMixedAuthorshipProfile(input: {
+    readonly existing: ProfileHomeRecord;
+    readonly avatar: string;
+    readonly picture: Uint8Array | undefined;
+    readonly tamperedSlot: number;
+    readonly foreignActorDid: string;
+  }): void {
+    const profileId = input.existing.profileId;
+    const ownerDid = input.existing.principalDid;
+    const slotAuthorDids: Record<number, string> = {};
+    for (
+      const slotIdx of [
+        SLOT_NAME,
+        SLOT_AVATAR,
+        SLOT_PICTURE,
+        SLOT_BIO,
+        SLOT_WRITER_DID,
+      ]
+    ) {
+      const prevAuthor = this.#runtime.authoredPrincipalOf(
+        "profiles",
+        profileId,
+        slotIdx,
       );
+      if (prevAuthor !== undefined && prevAuthor !== ownerDid) {
+        slotAuthorDids[slotIdx] = prevAuthor;
+      }
     }
-    return existing;
+    slotAuthorDids[input.tamperedSlot] = input.foreignActorDid;
+    slotAuthorDids[SLOT_WRITER_DID] = input.foreignActorDid;
+
+    const nowMs = this.#nextClockMs();
+    this.#runtime.seedTuples([
+      {
+        relation: "profiles",
+        primaryKey: profileId,
+        values: {
+          profileId,
+          principalDid: ownerDid,
+          name: input.existing.name,
+          avatar: input.avatar,
+          picture: input.picture ?? null,
+          bio: input.existing.bio,
+          hasTeamEngClearance: input.existing.hasTeamEngClearance,
+          writerPrincipalDid: input.foreignActorDid,
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+        actorDid: ownerDid,
+        slotAuthorDids,
+        nowMs,
+      },
+    ]);
   }
 
-  #assertOwnerWrite(actorDid: string, ownerDid: string): void {
-    if (actorDid !== ownerDid) {
-      throw new Error(
-        `OwnerProtectedProfileWrite: principal ${actorDid} cannot mutate ${ownerDid}'s profile`,
-      );
-    }
-    const actorCtx = makeActorContext(actorDid, this.#clockSec);
-    const authoredIntegId = this.#internAuthoredBy(actorDid);
-    const verdict = this.#cfcEngine.verifyCommitAttempt({
-      actorContext: actorCtx,
-      pcConfId: PUBLIC_CONF_ID,
-      pcIntegId: authoredIntegId,
-      writes: [{
-        relation: PROFILE_SCHEMA,
-        slotId: SLOT_NAME,
-        writtenConfId: PUBLIC_CONF_ID,
-        writtenIntegId: authoredIntegId,
-        targetMaxConfId: PUBLIC_CONF_ID,
-      }],
-    });
-    if (!verdict.permitted) {
-      throw new Error(verdict.refusedReasons.join("; "));
-    }
+  /** Helper advancing the deterministic workspace timestamp by 1 second. */
+  #nextClockMs(): number {
+    const current = this.#clockMs;
+    this.#clockMs += 1_000;
+    return current;
   }
 
-  #requireProfile(profileIdOrOwnerDid: string): ProfileHomeRecord {
-    const profile = this.wishProfile(profileIdOrOwnerDid);
-    if (!profile) {
-      throw new Error(`No ProfileHome exists for ${profileIdOrOwnerDid}`);
-    }
-    return profile;
-  }
-
+  /** Helper notifying subscribed profile-change listeners. */
   #emitChange(principalDid: string): void {
     for (const listener of this.#listeners) {
       listener(principalDid);
     }
   }
 
-  #commitProfileTuple(
-    input: {
-      readonly profileId: string;
-      readonly principalDid: string;
-      readonly name: string;
-      readonly avatar: string;
-      readonly picture?: Uint8Array;
-      readonly bio: string;
-      readonly hasTeamEngClearance: boolean;
-      readonly writerPrincipalDid: string;
-      readonly actorDid: string;
-      readonly carryRepresentsPrincipal: boolean;
-      readonly slotWriters: {
-        readonly name: IntegRecordId;
-        readonly avatar: IntegRecordId;
-        readonly picture: IntegRecordId;
-        readonly bio: IntegRecordId;
-      };
-    },
-    counters?: WorkCounters,
-  ): void {
-    const updatedAt = new Date(this.#clockSec * 1000).toISOString();
-    const rowIntegId = input.carryRepresentsPrincipal
-      ? this.#internRepresentsPrincipal(input.principalDid)
-      : EMPTY_INTEG_ID;
-    const actorAuthoredId = this.#internAuthoredBy(input.actorDid);
-    const values: readonly ScalarValue[] = [
-      input.profileId,
-      input.principalDid,
-      input.name,
-      input.avatar,
-      input.picture ?? null,
-      input.bio,
-      input.hasTeamEngClearance,
-      input.writerPrincipalDid,
-      updatedAt,
-    ];
-    const slotIntegIds: readonly IntegRecordId[] = [
-      rowIntegId,
-      rowIntegId,
-      input.slotWriters.name,
-      input.slotWriters.avatar,
-      input.slotWriters.picture,
-      input.slotWriters.bio,
-      actorAuthoredId,
-      actorAuthoredId,
-      actorAuthoredId,
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: rowIntegId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: rowIntegId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildEncodedTuple({
-      relationId: PROFILE_REL_ID,
-      primaryKey: input.profileId,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId: rowIntegId,
-      slotIntegIds,
-      header,
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: input.actorDid,
-    });
-    const existing = this.#store.getTuple(PROFILE_REL_ID, input.profileId);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: PROFILE_REL_ID, tuple: existing, weight: -1 },
-        { relationId: PROFILE_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: PROFILE_REL_ID, tuple: fullTuple, weight: 1 }];
-
-    this.#store.commitWave(
-      {
-        eventId: `ev-profile-${this.#eventSeq++}`,
-        actorDid: input.actorDid,
-        timeSec: this.#clockSec++,
-        partition: { kind: "space" },
-        deltas,
-        stagedOutboxIntents: [],
-      },
-      counters ?? createWorkCounters(),
-    );
+  /** Helper restoring ID sequence counters when reopening an on-disk store. */
+  #hydrateCountersFromRuntime(): void {
+    for (const row of this.#runtime.scanProjectedRelation("externalLinks")) {
+      const seq = parsePrefixedSeq(row.primaryKey, "link-");
+      if (seq >= this.#linkSeq) {
+        this.#linkSeq = seq + 1;
+      }
+    }
+    for (
+      const row of this.#runtime.scanProjectedRelation("verifiedIdentities")
+    ) {
+      const seq = parsePrefixedSeq(row.primaryKey, "vid-");
+      if (seq >= this.#verifiedIdSeq) {
+        this.#verifiedIdSeq = seq + 1;
+      }
+    }
   }
 
-  #commitLinkTuple(
-    id: string,
-    ownerDid: string,
-    label: string,
-    url: string,
-    actorDid: string,
-  ): void {
-    const authoredIntegId = this.#internAuthoredBy(actorDid);
-    const values = [id, ownerDid, label, url];
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: authoredIntegId,
-      derivedIntegId: authoredIntegId,
-      derivedConfId: PUBLIC_CONF_ID,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildEncodedTuple({
-      relationId: LINK_REL_ID,
-      primaryKey: id,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId: authoredIntegId,
-      header,
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: actorDid,
-    });
-    this.#store.commitWave({
-      eventId: `ev-profile-link-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "space" },
-      deltas: [{
-        relationId: LINK_REL_ID,
-        tuple: fullTuple,
-        weight: 1,
-      }],
-      stagedOutboxIntents: [],
-    });
-  }
-
-  #commitVerifiedIdTuple(
-    id: string,
-    ownerDid: string,
-    identity: VerifiedExternalIdentity,
-    integId: IntegRecordId,
-  ): void {
-    const values = [
-      id,
-      ownerDid,
-      identity.type,
-      identity.value,
-      identity.verifiedAt,
-      identity.issuerDid,
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildEncodedTuple({
-      relationId: VERIFIED_ID_REL_ID,
-      primaryKey: id,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: identity.issuerDid,
-    });
-    this.#store.commitWave({
-      eventId: `ev-profile-vid-${this.#eventSeq++}`,
-      actorDid: identity.issuerDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "space" },
-      deltas: [{
-        relationId: VERIFIED_ID_REL_ID,
-        tuple: fullTuple,
-        weight: 1,
-      }],
-      stagedOutboxIntents: [],
-    });
-  }
-
-  #commitInboxTuple(offer: ShareInboxOffer, actorDid: string): void {
-    const ownerConfId = this.#cfcEngine.confInterner.intern([
-      cfcAtom.user(offer.toPrincipalDid),
-    ]);
-    const authoredIntegId = this.#internAuthoredBy(actorDid);
-    const values = [
-      offer.id,
-      offer.kind,
-      offer.title,
-      offer.resourceId,
-      offer.fromPrincipalDid,
-      offer.toPrincipalDid,
-      offer.status,
-      offer.deliveredAt,
-      offer.roomId ?? "",
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: ownerConfId,
-      declaredIntegId: authoredIntegId,
-      derivedConfId: ownerConfId,
-      derivedIntegId: authoredIntegId,
-      shapeConfId: ownerConfId,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildEncodedTuple({
-      relationId: INBOX_REL_ID,
-      primaryKey: offer.id,
-      values,
-      seq: this.#store.userHeadSeq(offer.toPrincipalDid) + 1,
-      confId: ownerConfId,
-      integId: authoredIntegId,
-      header,
-      writerPlanHash: this.#planBundle.planHash,
-      issuerDid: actorDid,
-    });
-    const existing = this.#store.getTuple(INBOX_REL_ID, offer.id, {
-      userPartitionDid: offer.toPrincipalDid,
-    });
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: INBOX_REL_ID, tuple: existing, weight: -1 },
-        { relationId: INBOX_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: INBOX_REL_ID, tuple: fullTuple, weight: 1 }];
-
-    this.#store.commitWave({
-      eventId: `ev-inbox-${this.#eventSeq++}`,
-      actorDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "user", ownerDid: offer.toPrincipalDid },
-      deltas,
-      stagedOutboxIntents: [],
-    });
-  }
-
+  /** Helper seeding Alice, Bob, and Charlie's initial `#profile` records. */
   #seedInitialProfiles(): void {
     this.createProfile({
       principalDid: ALICE_DID,
@@ -1954,12 +1287,11 @@ export class CompiledProfileWorkspace {
       bio: "Runtime & CFC verification · building Common Fabric",
       hasTeamEngClearance: true,
     });
-    this.#commitLinkTuple(
-      `link-${this.#linkSeq++}`,
+    this.addExternalLink(
+      ALICE_DID,
       ALICE_DID,
       "GitHub",
       "https://github.com/alicechen",
-      ALICE_DID,
     );
     this.addVerifiedIdentity({
       actorDid: LOOM_VERIFIER_DID,
@@ -1977,12 +1309,11 @@ export class CompiledProfileWorkspace {
       bio: "Patterns, Cozy Lunch Poll host & Topics gardener",
       hasTeamEngClearance: true,
     });
-    this.#commitLinkTuple(
-      `link-${this.#linkSeq++}`,
+    this.addExternalLink(
+      BOB_DID,
       BOB_DID,
       "Site",
       "https://bob.example",
-      BOB_DID,
     );
     this.addVerifiedIdentity({
       actorDid: LOOM_VERIFIER_DID,
@@ -2000,5 +1331,32 @@ export class CompiledProfileWorkspace {
       bio: "Design systems & cf-* Lit components",
       hasTeamEngClearance: false,
     });
+  }
+
+  //
+  // Static members
+  //
+
+  /**
+   * Compiles `patterns/profile-home.tsx` and instantiates a `.wasm`-verified
+   * `CompiledProfileWorkspace` backed by `PlanBundleRuntime`.
+   */
+  static async create(options?: {
+    readonly spaceDid?: string;
+    readonly dbPath?: string;
+  }): Promise<CompiledProfileWorkspace> {
+    const bundle = compilePatternSource({
+      file: "patterns/profile-home.tsx",
+      sourceText: PROFILE_HOME_PATTERN_SOURCE,
+      patternName: "ProfileHome",
+    });
+    const runtime = await PlanBundleRuntime.create({
+      bundle,
+      spaceDid: options?.spaceDid ?? "did:key:space:profile-home",
+      dbPath: options?.dbPath ?? ":memory:",
+      strictWasmIsolation: true,
+      nowMs: 1_765_100_000_000,
+    });
+    return new CompiledProfileWorkspace(runtime);
   }
 }

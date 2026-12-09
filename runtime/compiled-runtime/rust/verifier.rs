@@ -4,7 +4,7 @@
 //! Thompson NFA regex compiler (`O(|pattern|)` states, zero backtracking).
 
 use crate::core_types::{
-    CapRight, FunctionRole, SsaInstruction, SsaValueType, TypedSsaFunction,
+    collect_chars, CapRight, FunctionRole, SsaInstruction, SsaValueType, TypedSsaFunction,
 };
 
 pub const MAX_ALLOWED_FUEL: u32 = 50_000;
@@ -150,7 +150,9 @@ fn inst_spec(inst: &SsaInstruction) -> InstSpec {
                 (*rhs, Some(SsaValueType::Utf8)),
             ],
         ),
-        SsaInstruction::StrLenUtf16 { dst, src } => InstSpec::new(
+        SsaInstruction::StrLenUtf16 { dst, src }
+        | SsaInstruction::Utf8ToI64 { dst, src }
+        | SsaInstruction::StrSplitCount { dst, src, .. } => InstSpec::new(
             Some((*dst, SsaValueType::I64)),
             &[(*src, Some(SsaValueType::Utf8))],
         ),
@@ -167,8 +169,31 @@ fn inst_spec(inst: &SsaInstruction) -> InstSpec {
                 (*end, Some(SsaValueType::I64)),
             ],
         ),
-        SsaInstruction::RegexExtract { dst, src, .. } => InstSpec::new(
+        SsaInstruction::RegexExtract { dst, src, .. }
+        | SsaInstruction::RegexExtractAll { dst, src, .. }
+        | SsaInstruction::StrTrim { dst, src }
+        | SsaInstruction::StrToLower { dst, src } => InstSpec::new(
             Some((*dst, SsaValueType::Utf8)),
+            &[(*src, Some(SsaValueType::Utf8))],
+        ),
+        SsaInstruction::I64ToUtf8 { dst, src } => InstSpec::new(
+            Some((*dst, SsaValueType::Utf8)),
+            &[(*src, Some(SsaValueType::I64))],
+        ),
+        SsaInstruction::StrSplitAt {
+            dst,
+            src,
+            index_reg,
+            ..
+        } => InstSpec::new(
+            Some((*dst, SsaValueType::Utf8)),
+            &[
+                (*src, Some(SsaValueType::Utf8)),
+                (*index_reg, Some(SsaValueType::I64)),
+            ],
+        ),
+        SsaInstruction::IsSingleEmoji { dst, src } => InstSpec::new(
+            Some((*dst, SsaValueType::Bool)),
             &[(*src, Some(SsaValueType::Utf8))],
         ),
         SsaInstruction::CapNarrow {
@@ -179,6 +204,19 @@ fn inst_spec(inst: &SsaInstruction) -> InstSpec {
             Some((*dst, SsaValueType::from_cap_right(*target_right))),
             &[(*src, None)],
         ),
+        SsaInstruction::MintCap {
+            dst,
+            target_space_reg,
+            right,
+            ..
+        } => InstSpec::new(
+            Some((*dst, SsaValueType::from_cap_right(*right))),
+            &[(*target_space_reg, Some(SsaValueType::Utf8))],
+        ),
+        SsaInstruction::CapHandleId { dst, src }
+        | SsaInstruction::CapTargetSpace { dst, src } => {
+            InstSpec::new(Some((*dst, SsaValueType::Utf8)), &[(*src, None)])
+        }
         SsaInstruction::TupleGet {
             dst,
             tuple_reg,
@@ -188,8 +226,20 @@ fn inst_spec(inst: &SsaInstruction) -> InstSpec {
             Some((*dst, *expected_type)),
             &[(*tuple_reg, Some(SsaValueType::Tuple))],
         ),
-        SsaInstruction::ReadTuple { dst, key_reg, .. } => InstSpec::new(
+        SsaInstruction::TupleSlotIsNull { dst, tuple_reg, .. } => InstSpec::new(
+            Some((*dst, SsaValueType::Bool)),
+            &[(*tuple_reg, Some(SsaValueType::Tuple))],
+        ),
+        SsaInstruction::ArgIsNull { dst, .. } => {
+            InstSpec::new(Some((*dst, SsaValueType::Bool)), &[])
+        }
+        SsaInstruction::ReadTuple { dst, key_reg, .. }
+        | SsaInstruction::MakeTuple { dst, key_reg, .. } => InstSpec::new(
             Some((*dst, SsaValueType::Tuple)),
+            &[(*key_reg, Some(SsaValueType::Utf8))],
+        ),
+        SsaInstruction::TupleExists { dst, key_reg, .. } => InstSpec::new(
+            Some((*dst, SsaValueType::Bool)),
             &[(*key_reg, Some(SsaValueType::Utf8))],
         ),
         SsaInstruction::WriteTuple { key_reg, .. }
@@ -209,7 +259,9 @@ fn inst_spec(inst: &SsaInstruction) -> InstSpec {
                 (*idempotency_key_reg, Some(SsaValueType::Utf8)),
             ],
         ),
-        SsaInstruction::PcPush { cond_reg } | SsaInstruction::BranchIfNot { cond_reg, .. } => {
+        SsaInstruction::PcPush { cond_reg }
+        | SsaInstruction::BranchIfNot { cond_reg, .. }
+        | SsaInstruction::AssertTrue { cond_reg, .. } => {
             InstSpec::new(None, &[(*cond_reg, Some(SsaValueType::Bool))])
         }
         SsaInstruction::PcPop => InstSpec::new(None, &[]),
@@ -289,8 +341,25 @@ fn verify_pass1(
                     ));
                 }
             }
-            SsaInstruction::RegexExtract { pattern, .. } => {
+            SsaInstruction::ArgIsNull { arg_index, .. } => {
+                if (*arg_index as usize) >= func.param_types.len() {
+                    return Err(VerifyError::new(
+                        "ArgIndexOutOfBounds",
+                        "argIndex out of bounds",
+                    ));
+                }
+            }
+            SsaInstruction::RegexExtract { pattern, .. }
+            | SsaInstruction::RegexExtractAll { pattern, .. } => {
                 compile_regex(pattern).map_err(|msg| VerifyError::new("InvalidRegex", msg))?;
+            }
+            SsaInstruction::StrSplitCount { sep, .. } | SsaInstruction::StrSplitAt { sep, .. } => {
+                if sep.is_empty() {
+                    return Err(VerifyError::new(
+                        "InvalidSeparator",
+                        "split separator must not be empty",
+                    ));
+                }
             }
             SsaInstruction::CapNarrow { target_right, .. } => {
                 if !matches!(target_right, CapRight::Compare | CapRight::Read) {
@@ -300,15 +369,21 @@ fn verify_pass1(
                     ));
                 }
             }
-            SsaInstruction::StageOutbox { .. } => {
+            SsaInstruction::StageOutbox { .. } | SsaInstruction::MintCap { .. } => {
                 check_mutation_role(func.role, &func.declared_write_relations, None)?;
             }
-            SsaInstruction::ReadTuple { relation_id, .. } => {
+            SsaInstruction::ReadTuple { relation_id, .. }
+            | SsaInstruction::TupleExists { relation_id, .. } => {
                 if !func.declared_read_relations.contains(relation_id) {
                     return Err(VerifyError::new(
                         "UndeclaredRelationRead",
-                        "read_tuple relation not in declaredReadRelations",
+                        "relation not in declaredReadRelations",
                     ));
+                }
+            }
+            SsaInstruction::MakeTuple { slot_values, .. } => {
+                for sv in slot_values {
+                    check_reg_bound(sv.reg, reg_count)?;
                 }
             }
             SsaInstruction::WriteTuple {
@@ -392,18 +467,17 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
     verify_pass1(func, &mut reg_types)?;
     let n = func.instructions.len();
     let mut visited_depth: Vec<Option<usize>> = vec![None; n];
-    let mut visited_assigned: Vec<Option<Vec<bool>>> = vec![None; n];
+    let mut visited_assigned: Vec<bool> = vec![false; n * reg_count];
+    let mut assigned: Vec<bool> = vec![false; reg_count];
     let mut queue: Vec<usize> = Vec::new();
 
     visited_depth[0] = Some(0);
-    visited_assigned[0] = Some(vec![false; reg_count]);
     queue.push(0);
 
     while let Some(pc) = queue.pop() {
         let mut depth = visited_depth[pc].unwrap_or(0);
-        let mut assigned = visited_assigned[pc]
-            .clone()
-            .unwrap_or_else(|| vec![false; reg_count]);
+        let base_off = pc * reg_count;
+        assigned.copy_from_slice(&visited_assigned[base_off..base_off + reg_count]);
         let inst = &func.instructions[pc];
         let spec = inst_spec(inst);
 
@@ -459,13 +533,25 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 }
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::WriteTuple { slot_values, .. } => {
+            SsaInstruction::CapHandleId { src, .. }
+            | SsaInstruction::CapTargetSpace { src, .. } => {
+                let src_ty = reg_types[*src as usize].unwrap_or(SsaValueType::Null);
+                if !src_ty.is_cap() {
+                    return Err(VerifyError::new(
+                        "CapabilityForgery",
+                        "cap accessor src register is not a capability",
+                    ));
+                }
+                next_pcs[0] = Some(pc + 1);
+            }
+            SsaInstruction::WriteTuple { slot_values, .. }
+            | SsaInstruction::MakeTuple { slot_values, .. } => {
                 for sv in slot_values {
                     let ty = require_assigned_reg(&reg_types, &assigned, sv.reg, None)?;
                     if ty == SsaValueType::Tuple {
                         return Err(VerifyError::new(
                             "TypeMismatch",
-                            "write_tuple slot cannot hold a nested tuple",
+                            "tuple slot cannot hold a nested tuple",
                         ));
                     }
                 }
@@ -527,10 +613,11 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                     "instruction falls off end without ret",
                 ));
             }
+            let succ_off = succ * reg_count;
             match visited_depth[succ] {
                 None => {
                     visited_depth[succ] = Some(depth);
-                    visited_assigned[succ] = Some(assigned.clone());
+                    visited_assigned[succ_off..succ_off + reg_count].copy_from_slice(&assigned);
                     queue.push(succ);
                 }
                 Some(prev_depth) => {
@@ -540,18 +627,17 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                             "conflicting pc_push depths at control-flow join",
                         ));
                     }
-                    if let Some(prev_assigned) = &mut visited_assigned[succ] {
-                        let mut changed = false;
-                        for r in 0..reg_count {
-                            let merged = prev_assigned[r] && assigned[r];
-                            if prev_assigned[r] != merged {
-                                prev_assigned[r] = merged;
-                                changed = true;
-                            }
+                    let prev_slice = &mut visited_assigned[succ_off..succ_off + reg_count];
+                    let mut changed = false;
+                    for r in 0..reg_count {
+                        let merged = prev_slice[r] && assigned[r];
+                        if prev_slice[r] != merged {
+                            prev_slice[r] = merged;
+                            changed = true;
                         }
-                        if changed {
-                            queue.push(succ);
-                        }
+                    }
+                    if changed {
+                        queue.push(succ);
                     }
                 }
             }
@@ -602,6 +688,7 @@ pub enum CharMatcher {
 }
 
 impl CharMatcher {
+    #[inline(never)]
     fn matches(&self, ch: char) -> bool {
         match self {
             Self::Literal(c) => ch == *c,
@@ -667,7 +754,7 @@ struct RegexParser {
 impl RegexParser {
     fn new(pattern: &str) -> Self {
         Self {
-            chars: pattern.chars().collect(),
+            chars: collect_chars(pattern),
             pos: 0,
         }
     }
@@ -682,6 +769,7 @@ impl RegexParser {
         Some(c)
     }
 
+    #[inline(never)]
     fn parse_alt(&mut self) -> Result<RegexAst, &'static str> {
         let mut branches = vec![self.parse_concat()?];
         while self.peek() == Some('|') {
@@ -695,6 +783,7 @@ impl RegexParser {
         }
     }
 
+    #[inline(never)]
     fn parse_concat(&mut self) -> Result<RegexAst, &'static str> {
         let mut items = Vec::new();
         while let Some(c) = self.peek() {
@@ -712,6 +801,7 @@ impl RegexParser {
         }
     }
 
+    #[inline(never)]
     fn parse_repeat(&mut self) -> Result<RegexAst, &'static str> {
         let mut atom = self.parse_atom()?;
         while let Some(q) = self.peek() {
@@ -882,12 +972,14 @@ impl NfaBuilder {
         Self { states: Vec::new() }
     }
 
+    #[inline(never)]
     fn push(&mut self, state: NfaState) -> usize {
         let id = self.states.len();
         self.states.push(state);
         id
     }
 
+    #[inline(never)]
     fn compile(&mut self, ast: &RegexAst, next: usize) -> usize {
         match ast {
             RegexAst::Empty => next,
@@ -962,16 +1054,15 @@ pub fn compile_regex(pattern: &str) -> Result<NfaProgram, &'static str> {
     })
 }
 
-/// Extracts the leftmost-longest match of `program` in `text`, or `""` if none.
 #[inline(never)]
-pub fn regex_extract_nfa(program: &NfaProgram, text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
+fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usize)> {
     let total = chars.len();
     let num_states = program.states.len();
 
     let mut current: Vec<(usize, usize)> = Vec::new();
     let mut best_match: Option<(usize, usize)> = None;
 
+    #[inline(never)]
     fn add_state(
         program: &NfaProgram,
         state_id: usize,
@@ -1089,10 +1180,64 @@ pub fn regex_extract_nfa(program: &NfaProgram, text: &str) -> String {
         }
     }
 
-    match best_match {
-        Some((s, e)) => chars[s..e].iter().collect(),
-        None => String::new(),
+    best_match
+}
+
+#[inline(never)]
+fn slice_chars_to_string(chars: &[char]) -> String {
+    let mut out = String::new();
+    for &c in chars {
+        out.push(c);
     }
+    out
+}
+
+/// Finds the leftmost-longest match of `program` in `slice`, returning char
+/// offsets `(start_char, end_char, matched_string)` if found.
+#[inline(never)]
+pub fn regex_find_nfa(program: &NfaProgram, slice: &str) -> Option<(usize, usize, String)> {
+    let chars = collect_chars(slice);
+    let (s, e) = regex_find_chars(program, &chars)?;
+    Some((s, e, slice_chars_to_string(&chars[s..e])))
+}
+
+/// Extracts the leftmost-longest match of `program` in `text`, or `""` if none.
+#[inline(never)]
+pub fn regex_extract_nfa(program: &NfaProgram, text: &str) -> String {
+    regex_find_nfa(program, text).map_or_else(String::new, |(_, _, m)| m)
+}
+
+/// Scans `text` left-to-right repeatedly with `program`, collecting non-empty
+/// matches deduplicated in first-seen order and joined with `"\n"`.
+#[inline(never)]
+pub fn regex_extract_all_nfa(program: &NfaProgram, text: &str) -> String {
+    let chars = collect_chars(text);
+    let mut results: Vec<String> = Vec::new();
+    let mut offset = 0usize;
+    while offset <= chars.len() {
+        let Some((s, e)) = regex_find_chars(program, &chars[offset..]) else {
+            break;
+        };
+        if e > s {
+            let matched = slice_chars_to_string(&chars[offset + s..offset + e]);
+            if !results.contains(&matched) {
+                results.push(matched);
+            }
+            offset += e;
+        } else if offset + s < chars.len() {
+            offset += s + 1;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::new();
+    for (idx, item) in results.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(item);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1202,5 +1347,72 @@ mod tests {
         let pathological = compile_regex(r"(a|aa)+b").unwrap();
         let text = format!("{}c", "a".repeat(2000));
         assert_eq!(regex_extract_nfa(&pathological, &text), "");
+
+        assert_eq!(
+            regex_extract_all_nfa(&mention_prog, "cc @top/42 and @top/7 and @top/42!"),
+            "@top/42\n@top/7"
+        );
+    }
+
+    #[test]
+    fn verifies_extended_opcodes_and_rejects_invalid_forms() {
+        let bad_sep = base_fn(
+            FunctionRole::Kernel,
+            vec![
+                SsaInstruction::ConstUtf8 {
+                    dst: 0,
+                    value: "a".to_string(),
+                },
+                SsaInstruction::StrSplitCount {
+                    dst: 1,
+                    src: 0,
+                    sep: String::new(),
+                },
+                SsaInstruction::Ret { src: 1 },
+            ],
+        );
+        assert_eq!(
+            verify_ssa_function(&bad_sep).unwrap_err().code,
+            "InvalidSeparator"
+        );
+
+        let kernel_mint = base_fn(
+            FunctionRole::Kernel,
+            vec![
+                SsaInstruction::ConstUtf8 {
+                    dst: 0,
+                    value: "did:cf:s".to_string(),
+                },
+                SsaInstruction::MintCap {
+                    dst: 1,
+                    target_space_reg: 0,
+                    domain_tag: "item".to_string(),
+                    right: CapRight::Write,
+                },
+                SsaInstruction::ConstI64 { dst: 2, value: 0 },
+                SsaInstruction::Ret { src: 2 },
+            ],
+        );
+        assert_eq!(
+            verify_ssa_function(&kernel_mint).unwrap_err().code,
+            "KernelMutationForbidden"
+        );
+
+        let forge_handle = base_fn(
+            FunctionRole::Kernel,
+            vec![
+                SsaInstruction::ConstUtf8 {
+                    dst: 0,
+                    value: "fake".to_string(),
+                },
+                SsaInstruction::CapHandleId { dst: 1, src: 0 },
+                SsaInstruction::ConstI64 { dst: 2, value: 0 },
+                SsaInstruction::Ret { src: 2 },
+            ],
+        );
+        assert_eq!(
+            verify_ssa_function(&forge_handle).unwrap_err().code,
+            "CapabilityForgery"
+        );
     }
 }

@@ -23,6 +23,7 @@ import {
   ByteReader,
   ByteWriter,
   capRightToCode,
+  codeToCapRight,
   type Decimal128Value,
   decodeBinaryTuple,
   type DecodedTupleSlot,
@@ -86,6 +87,24 @@ export interface VmExecutionInput {
 
   /** Optional host-supplied CFC lattice transition table. */
   readonly lattice?: VmLatticeConfig;
+
+  /**
+   * Optional on-demand keyed tuple lookup callback invoked when WASM or
+   * reference execution suspends on `NeedsTuple(relationId, primaryKey)`.
+   */
+  readonly tupleResolver?: (
+    relationId: RelationId,
+    primaryKey: string,
+  ) => StoredTuple | undefined;
+
+  /** Keys already confirmed absent during on-demand tuple resolution. */
+  readonly knownMissingKeys?: readonly {
+    readonly relationId: RelationId;
+    readonly primaryKey: string;
+  }[];
+
+  /** Whether missing base tuples suspend with `NeedsTuple` instead of immediate fault/false. */
+  readonly onDemandReads?: boolean;
 }
 
 /** Primary key deleted inside a handler turn's `TxOverlay`. */
@@ -141,6 +160,8 @@ interface WasmCoreExports {
   readonly wasmLtHashDigest: (handle: number) => number;
   readonly wasmBlake3Hash: () => number;
 }
+
+const MAX_TUPLE_RESOLUTION_ITERATIONS = 128;
 
 const THIS_DIR = dirname(fromFileUrl(import.meta.url));
 const DEFAULT_WASM_PATH = join(
@@ -299,11 +320,112 @@ export class WasmCoreEngine {
 
   /** Executes `input` deterministically inside the Rust `SsaVm`. */
   executeFunction(input: VmExecutionInput): VmExecutionOutput {
-    const w = new ByteWriter();
-    encodeVmExecutionInput(w, input);
-    this.#writeInput(w.toUint8Array());
-    this.#exports.wasmExecuteFunction();
-    return decodeVmExecutionOutput(this.#readOutput());
+    const onDemandReads = input.onDemandReads ??
+      (input.tupleResolver !== undefined);
+    if (!onDemandReads) {
+      const w = new ByteWriter();
+      encodeVmExecutionInput(w, input);
+      this.#writeInput(w.toUint8Array());
+      this.#exports.wasmExecuteFunction();
+      const outcome = decodeVmWireOutcome(this.#readOutput());
+      if (outcome.kind === "done") {
+        return outcome.output;
+      }
+      return {
+        ok: false,
+        fuelUsed: outcome.fuelUsed,
+        writtenTuples: [],
+        deletedKeys: [],
+        stagedOutbox: [],
+        fault: {
+          code: "NeedsTuple",
+          message:
+            `missing tuple (${outcome.relationId}, ${outcome.primaryKey})`,
+        },
+      };
+    }
+
+    const workingBaseTuples: StoredTuple[] = [...(input.baseTuples ?? [])];
+    const workingKnownMissing: {
+      readonly relationId: RelationId;
+      readonly primaryKey: string;
+    }[] = [...(input.knownMissingKeys ?? [])];
+
+    for (let iter = 0; iter <= MAX_TUPLE_RESOLUTION_ITERATIONS; iter++) {
+      const w = new ByteWriter();
+      encodeVmExecutionInput(w, {
+        ...input,
+        baseTuples: workingBaseTuples,
+        knownMissingKeys: workingKnownMissing,
+        onDemandReads: true,
+      });
+      this.#writeInput(w.toUint8Array());
+      this.#exports.wasmExecuteFunction();
+      const outcome = decodeVmWireOutcome(this.#readOutput());
+      if (outcome.kind === "done") {
+        return outcome.output;
+      }
+      if (input.tupleResolver === undefined) {
+        return {
+          ok: false,
+          fuelUsed: outcome.fuelUsed,
+          writtenTuples: [],
+          deletedKeys: [],
+          stagedOutbox: [],
+          fault: {
+            code: "NeedsTuple",
+            message:
+              `missing tuple (${outcome.relationId}, ${outcome.primaryKey})`,
+          },
+        };
+      }
+      if (iter === MAX_TUPLE_RESOLUTION_ITERATIONS) {
+        return {
+          ok: false,
+          fuelUsed: outcome.fuelUsed,
+          writtenTuples: [],
+          deletedKeys: [],
+          stagedOutbox: [],
+          fault: {
+            code: "TupleResolutionLimitExceeded",
+            message: "exceeded 128 on-demand tuple resolution iterations",
+          },
+        };
+      }
+      const resolved = input.tupleResolver(
+        outcome.relationId,
+        outcome.primaryKey,
+      );
+      if (resolved !== undefined) {
+        workingBaseTuples.push(resolved);
+        if (
+          resolved.relationId !== outcome.relationId ||
+          resolved.primaryKey !== outcome.primaryKey
+        ) {
+          workingKnownMissing.push({
+            relationId: outcome.relationId,
+            primaryKey: outcome.primaryKey,
+          });
+        }
+      } else {
+        workingKnownMissing.push({
+          relationId: outcome.relationId,
+          primaryKey: outcome.primaryKey,
+        });
+      }
+    }
+
+    return {
+      ok: false,
+      fuelUsed: 0,
+      writtenTuples: [],
+      deletedKeys: [],
+      stagedOutbox: [],
+      fault: {
+        code: "TupleResolutionLimitExceeded",
+        message: "exceeded 128 on-demand tuple resolution iterations",
+      },
+    };
   }
 
   /** Reads one `slotId` from `encodedBytes` via the Rust `O(1)` tuple reader. */
@@ -495,6 +617,84 @@ function valueTypeToCode(ty: SsaValueType): number {
     case "tuple":
       return 11;
   }
+}
+
+function codeToValueType(code: number): SsaValueType {
+  switch (code) {
+    case 0:
+      return "null";
+    case 1:
+      return "bool";
+    case 2:
+      return "i64";
+    case 3:
+      return "f64";
+    case 4:
+      return "decimal128";
+    case 5:
+      return "utf8";
+    case 6:
+      return "bytes";
+    case 7:
+      return "cap_compare";
+    case 8:
+      return "cap_read";
+    case 9:
+      return "cap_write";
+    case 10:
+      return "cap_stream";
+    case 11:
+      return "tuple";
+    default:
+      throw new Error(`Invalid SsaValueType wire tag ${code}`);
+  }
+}
+
+/** Decodes a `TypedSsaFunction` from its binary wire representation. */
+export function decodeSsaFunction(r: ByteReader): TypedSsaFunction {
+  const name = r.readStr();
+  const roleCode = r.readU8();
+  if (roleCode !== 0 && roleCode !== 1) {
+    throw new Error(`Invalid FunctionRole wire tag ${roleCode}`);
+  }
+  const role = roleCode === 0 ? "kernel" : "handler";
+  const paramCount = r.readU32();
+  const paramTypes: SsaValueType[] = [];
+  for (let i = 0; i < paramCount; i++) {
+    paramTypes.push(codeToValueType(r.readU8()));
+  }
+  const returnType = codeToValueType(r.readU8());
+  const registerCount = r.readU32();
+  const maxFuel = r.readU32();
+
+  const readRelCount = r.readU32();
+  const declaredReadRelations: RelationId[] = [];
+  for (let i = 0; i < readRelCount; i++) {
+    declaredReadRelations.push(r.readU32());
+  }
+  const writeRelCount = r.readU32();
+  const declaredWriteRelations: RelationId[] = [];
+  for (let i = 0; i < writeRelCount; i++) {
+    declaredWriteRelations.push(r.readU32());
+  }
+
+  const instCount = r.readU32();
+  const instructions: SsaInstruction[] = [];
+  for (let i = 0; i < instCount; i++) {
+    instructions.push(decodeInstruction(r));
+  }
+
+  return {
+    name,
+    role,
+    paramTypes,
+    returnType,
+    registerCount,
+    maxFuel,
+    declaredReadRelations,
+    declaredWriteRelations,
+    instructions,
+  };
 }
 
 /** Encodes `func` into the binary wire format consumed by `rust/core_types.rs`. */
@@ -744,6 +944,410 @@ function encodeInstruction(w: ByteWriter, inst: SsaInstruction): void {
       w.writeU8(36);
       w.writeU32(inst.src);
       break;
+    case "tuple_exists":
+      w.writeU8(37);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.relationId);
+      w.writeU32(inst.keyReg);
+      break;
+    case "tuple_slot_is_null":
+      w.writeU8(38);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.tupleReg);
+      w.writeU16(inst.slotId);
+      break;
+    case "arg_is_null":
+      w.writeU8(39);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.argIndex);
+      break;
+    case "assert_true":
+      w.writeU8(40);
+      w.writeU32(inst.condReg);
+      w.writeStr(inst.errorCode);
+      w.writeStr(inst.message);
+      break;
+    case "str_trim":
+      w.writeU8(41);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      break;
+    case "str_to_lower":
+      w.writeU8(42);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      break;
+    case "i64_to_utf8":
+      w.writeU8(43);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      break;
+    case "utf8_to_i64":
+      w.writeU8(44);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      break;
+    case "regex_extract_all":
+      w.writeU8(45);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      w.writeStr(inst.pattern);
+      break;
+    case "str_split_count":
+      w.writeU8(46);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      w.writeStr(inst.sep);
+      break;
+    case "str_split_at":
+      w.writeU8(47);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      w.writeStr(inst.sep);
+      w.writeU32(inst.indexReg);
+      break;
+    case "is_single_emoji":
+      w.writeU8(48);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      break;
+    case "mint_cap":
+      w.writeU8(49);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.targetSpaceReg);
+      w.writeStr(inst.domainTag);
+      w.writeU8(capRightToCode(inst.right));
+      break;
+    case "cap_handle_id":
+      w.writeU8(50);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      break;
+    case "cap_target_space":
+      w.writeU8(51);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.src);
+      break;
+    case "make_tuple":
+      w.writeU8(52);
+      w.writeU32(inst.dst);
+      w.writeU32(inst.relationId);
+      w.writeU32(inst.keyReg);
+      w.writeU32(inst.slotValues.length);
+      for (const sv of inst.slotValues) {
+        w.writeU16(sv.slotId);
+        w.writeU32(sv.reg);
+      }
+      break;
+  }
+}
+
+function decodeSlotWrites(
+  r: ByteReader,
+): { readonly slotId: SlotId; readonly reg: number }[] {
+  const count = r.readU32();
+  const out: { readonly slotId: SlotId; readonly reg: number }[] = [];
+  for (let i = 0; i < count; i++) {
+    out.push({ slotId: r.readU16(), reg: r.readU32() });
+  }
+  return out;
+}
+
+function decodeInstruction(r: ByteReader): SsaInstruction {
+  const op = r.readU8();
+  switch (op) {
+    case 0:
+      return { op: "const_null", dst: r.readU32() };
+    case 1:
+      return { op: "const_bool", dst: r.readU32(), value: r.readU8() !== 0 };
+    case 2:
+      return { op: "const_i64", dst: r.readU32(), value: r.readI64() };
+    case 3:
+      return { op: "const_f64", dst: r.readU32(), value: r.readF64() };
+    case 4:
+      return { op: "const_utf8", dst: r.readU32(), value: r.readStr() };
+    case 5:
+      return {
+        op: "load_arg",
+        dst: r.readU32(),
+        argIndex: r.readU32(),
+        expectedType: codeToValueType(r.readU8()),
+      };
+    case 6:
+      return {
+        op: "add_i64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 7:
+      return {
+        op: "sub_i64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 8:
+      return {
+        op: "mul_i64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 9:
+      return {
+        op: "div_i64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 10:
+      return {
+        op: "add_f64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 11:
+      return {
+        op: "sub_f64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 12:
+      return {
+        op: "mul_f64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 13:
+      return {
+        op: "div_f64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 14:
+      return { op: "eq", dst: r.readU32(), lhs: r.readU32(), rhs: r.readU32() };
+    case 15:
+      return {
+        op: "lt_i64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 16:
+      return {
+        op: "le_i64",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 17:
+      return {
+        op: "and_bool",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 18:
+      return {
+        op: "or_bool",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 19:
+      return { op: "not_bool", dst: r.readU32(), src: r.readU32() };
+    case 20:
+      return {
+        op: "str_concat",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 21:
+      return { op: "str_len_utf16", dst: r.readU32(), src: r.readU32() };
+    case 22:
+      return {
+        op: "str_slice_utf16",
+        dst: r.readU32(),
+        src: r.readU32(),
+        start: r.readU32(),
+        end: r.readU32(),
+      };
+    case 23:
+      return {
+        op: "regex_extract",
+        dst: r.readU32(),
+        src: r.readU32(),
+        pattern: r.readStr(),
+      };
+    case 24:
+      return {
+        op: "cap_eq",
+        dst: r.readU32(),
+        lhs: r.readU32(),
+        rhs: r.readU32(),
+      };
+    case 25: {
+      const dst = r.readU32();
+      const src = r.readU32();
+      const targetRight = codeToCapRight(r.readU8());
+      if (targetRight !== "compare" && targetRight !== "read") {
+        throw new Error(`Invalid cap_narrow targetRight ${targetRight}`);
+      }
+      return { op: "cap_narrow", dst, src, targetRight };
+    }
+    case 26:
+      return {
+        op: "seeded_rand_u64",
+        dst: r.readU32(),
+        domainTag: r.readStr(),
+      };
+    case 27:
+      return {
+        op: "tuple_get",
+        dst: r.readU32(),
+        tupleReg: r.readU32(),
+        slotId: r.readU16(),
+        expectedType: codeToValueType(r.readU8()),
+      };
+    case 28:
+      return {
+        op: "read_tuple",
+        dst: r.readU32(),
+        relationId: r.readU32(),
+        keyReg: r.readU32(),
+      };
+    case 29: {
+      const relationId = r.readU32();
+      const keyReg = r.readU32();
+      const slotValues = decodeSlotWrites(r);
+      const targetMaxConfId = r.readU32();
+      return {
+        op: "write_tuple",
+        relationId,
+        keyReg,
+        slotValues,
+        targetMaxConfId,
+      };
+    }
+    case 30:
+      return {
+        op: "delete_tuple",
+        relationId: r.readU32(),
+        keyReg: r.readU32(),
+        targetMaxConfId: r.readU32(),
+      };
+    case 31:
+      return {
+        op: "stage_outbox",
+        sinkName: r.readStr(),
+        destinationReg: r.readU32(),
+        payloadReg: r.readU32(),
+        idempotencyKeyReg: r.readU32(),
+        targetMaxConfId: r.readU32(),
+      };
+    case 32:
+      return { op: "pc_push", condReg: r.readU32() };
+    case 33:
+      return { op: "pc_pop" };
+    case 34:
+      return {
+        op: "select",
+        dst: r.readU32(),
+        condReg: r.readU32(),
+        whenTrueReg: r.readU32(),
+        whenFalseReg: r.readU32(),
+      };
+    case 35:
+      return {
+        op: "branch_if_not",
+        condReg: r.readU32(),
+        targetPc: r.readU32(),
+      };
+    case 36:
+      return { op: "ret", src: r.readU32() };
+    case 37:
+      return {
+        op: "tuple_exists",
+        dst: r.readU32(),
+        relationId: r.readU32(),
+        keyReg: r.readU32(),
+      };
+    case 38:
+      return {
+        op: "tuple_slot_is_null",
+        dst: r.readU32(),
+        tupleReg: r.readU32(),
+        slotId: r.readU16(),
+      };
+    case 39:
+      return { op: "arg_is_null", dst: r.readU32(), argIndex: r.readU32() };
+    case 40:
+      return {
+        op: "assert_true",
+        condReg: r.readU32(),
+        errorCode: r.readStr(),
+        message: r.readStr(),
+      };
+    case 41:
+      return { op: "str_trim", dst: r.readU32(), src: r.readU32() };
+    case 42:
+      return { op: "str_to_lower", dst: r.readU32(), src: r.readU32() };
+    case 43:
+      return { op: "i64_to_utf8", dst: r.readU32(), src: r.readU32() };
+    case 44:
+      return { op: "utf8_to_i64", dst: r.readU32(), src: r.readU32() };
+    case 45:
+      return {
+        op: "regex_extract_all",
+        dst: r.readU32(),
+        src: r.readU32(),
+        pattern: r.readStr(),
+      };
+    case 46:
+      return {
+        op: "str_split_count",
+        dst: r.readU32(),
+        src: r.readU32(),
+        sep: r.readStr(),
+      };
+    case 47:
+      return {
+        op: "str_split_at",
+        dst: r.readU32(),
+        src: r.readU32(),
+        sep: r.readStr(),
+        indexReg: r.readU32(),
+      };
+    case 48:
+      return { op: "is_single_emoji", dst: r.readU32(), src: r.readU32() };
+    case 49:
+      return {
+        op: "mint_cap",
+        dst: r.readU32(),
+        targetSpaceReg: r.readU32(),
+        domainTag: r.readStr(),
+        right: codeToCapRight(r.readU8()),
+      };
+    case 50:
+      return { op: "cap_handle_id", dst: r.readU32(), src: r.readU32() };
+    case 51:
+      return { op: "cap_target_space", dst: r.readU32(), src: r.readU32() };
+    case 52:
+      return {
+        op: "make_tuple",
+        dst: r.readU32(),
+        relationId: r.readU32(),
+        keyReg: r.readU32(),
+        slotValues: decodeSlotWrites(r),
+      };
+    default:
+      throw new Error(`Unknown SSA instruction opcode ${op}`);
   }
 }
 
@@ -964,22 +1568,49 @@ function encodeVmExecutionInput(w: ByteWriter, input: VmExecutionInput): void {
     w.writeU32(b);
     w.writeU32(m);
   }
+
+  const onDemandReads = input.onDemandReads ??
+    (input.tupleResolver !== undefined);
+  w.writeU8(onDemandReads ? 1 : 0);
+  const missing = input.knownMissingKeys ?? [];
+  w.writeU32(missing.length);
+  for (const entry of missing) {
+    w.writeU32(entry.relationId);
+    w.writeStr(entry.primaryKey);
+  }
 }
 
-function decodeVmExecutionOutput(bytes: Uint8Array): VmExecutionOutput {
+type DecodedVmWireOutcome =
+  | { readonly kind: "done"; readonly output: VmExecutionOutput }
+  | {
+    readonly kind: "needs_tuple";
+    readonly fuelUsed: number;
+    readonly relationId: RelationId;
+    readonly primaryKey: string;
+  };
+
+function decodeVmWireOutcome(bytes: Uint8Array): DecodedVmWireOutcome {
   const r = new ByteReader(bytes);
-  const ok = r.readU8() === 1;
+  const status = r.readU8();
   const fuelUsed = r.readU32();
-  if (!ok) {
+  if (status === 2) {
+    const relationId = r.readU32();
+    const primaryKey = r.readStr();
+    return { kind: "needs_tuple", fuelUsed, relationId, primaryKey };
+  }
+  if (status !== 1) {
     const code = r.readStr();
     const message = r.readStr();
     return {
-      ok: false,
-      fuelUsed,
-      writtenTuples: [],
-      deletedKeys: [],
-      stagedOutbox: [],
-      fault: { code, message },
+      kind: "done",
+      output: {
+        ok: false,
+        fuelUsed,
+        writtenTuples: [],
+        deletedKeys: [],
+        stagedOutbox: [],
+        fault: { code, message },
+      },
     };
   }
 
@@ -1025,11 +1656,14 @@ function decodeVmExecutionOutput(bytes: Uint8Array): VmExecutionOutput {
   }
 
   return {
-    ok: true,
-    fuelUsed,
-    returnValue,
-    writtenTuples,
-    deletedKeys,
-    stagedOutbox,
+    kind: "done",
+    output: {
+      ok: true,
+      fuelUsed,
+      returnValue,
+      writtenTuples,
+      deletedKeys,
+      stagedOutbox,
+    },
   };
 }

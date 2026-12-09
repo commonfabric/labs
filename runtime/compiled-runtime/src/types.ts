@@ -132,6 +132,22 @@ export interface RelationSchema {
   readonly announcedAcrossSpaces: boolean;
   /** Principals or roles authorized to write to an owned relation. */
   readonly writeAuthorizedPrincipals: readonly string[];
+  /** Optional slot holding the row owner's principal DID. */
+  readonly ownerPrincipalSlot?: SlotId;
+  /** Optional slot holding a recipient principal DID for targeted visibility. */
+  readonly recipientPrincipalSlot?: SlotId;
+  /** Whether writes to this relation stamp `authored-by` for the caller DID. */
+  readonly stampAuthoredByCaller?: boolean;
+  /** Whether writes to this relation stamp `represents-principal` for the caller DID. */
+  readonly stampRepresentsCaller?: boolean;
+  /** Physical slot positions forming a stand-off statement composite key. */
+  readonly statementKeyLayout?: {
+    readonly subjectSlot: SlotId;
+    readonly targetSlot: SlotId;
+    readonly issuerSlot: SlotId;
+    readonly idSlot: SlotId;
+    readonly payloadSlot: SlotId;
+  };
 }
 
 /**
@@ -435,6 +451,80 @@ export type SsaInstruction =
   | {
     readonly op: "ret";
     readonly src: number;
+  }
+  | {
+    readonly op: "tuple_exists";
+    readonly dst: number;
+    readonly relationId: RelationId;
+    readonly keyReg: number;
+  }
+  | {
+    readonly op: "tuple_slot_is_null";
+    readonly dst: number;
+    readonly tupleReg: number;
+    readonly slotId: SlotId;
+  }
+  | {
+    readonly op: "arg_is_null";
+    readonly dst: number;
+    readonly argIndex: number;
+  }
+  | {
+    readonly op: "assert_true";
+    readonly condReg: number;
+    readonly errorCode: string;
+    readonly message: string;
+  }
+  | {
+    readonly op: "str_trim" | "str_to_lower" | "i64_to_utf8" | "utf8_to_i64";
+    readonly dst: number;
+    readonly src: number;
+  }
+  | {
+    readonly op: "regex_extract_all";
+    readonly dst: number;
+    readonly src: number;
+    readonly pattern: string;
+  }
+  | {
+    readonly op: "str_split_count";
+    readonly dst: number;
+    readonly src: number;
+    readonly sep: string;
+  }
+  | {
+    readonly op: "str_split_at";
+    readonly dst: number;
+    readonly src: number;
+    readonly sep: string;
+    readonly indexReg: number;
+  }
+  | {
+    readonly op: "is_single_emoji";
+    readonly dst: number;
+    readonly src: number;
+  }
+  | {
+    readonly op: "mint_cap";
+    readonly dst: number;
+    readonly targetSpaceReg: number;
+    readonly domainTag: string;
+    readonly right: CapabilityRef["right"];
+  }
+  | {
+    readonly op: "cap_handle_id" | "cap_target_space";
+    readonly dst: number;
+    readonly src: number;
+  }
+  | {
+    readonly op: "make_tuple";
+    readonly dst: number;
+    readonly relationId: RelationId;
+    readonly keyReg: number;
+    readonly slotValues: readonly {
+      readonly slotId: SlotId;
+      readonly reg: number;
+    }[];
   };
 
 /** Verified `TypedSSA` scalar kernel or deterministic event handler. */
@@ -579,6 +669,102 @@ export interface RuleManifest {
   readonly fuelBudgetPerWindow: number;
 }
 
+/** Parameter metadata and optional host system binding for a compiled handler. */
+export interface HandlerParamDescriptor {
+  /** Parameter identifier in source order. */
+  readonly name: string;
+
+  /** Static `TypedSSA` value type expected at this argument index. */
+  readonly kind: SsaValueType;
+
+  /** Whether callers may omit the argument (passing `null` to `arg_is_null`). */
+  readonly optional: boolean;
+
+  /** Automatic kernel-injected context binding when omitted by user input. */
+  readonly systemBinding?:
+    | "callerDid"
+    | "callerCap"
+    | "spaceDid"
+    | "nowMs"
+    | "nowNsec"
+    | "nowIso"
+    | "eventId";
+}
+
+/** Declarative authorization and parameter binding manifest for a compiled handler. */
+export interface HandlerManifest {
+  /** Public handler or action name exposed by the pattern. */
+  readonly name: string;
+
+  /** Target `TypedSsaFunction.name` inside `PlanBundle.functions`. */
+  readonly ssaFunctionName: string;
+
+  /** Ordered parameter descriptors aligned with `TypedSsaFunction.paramTypes`. */
+  readonly params: readonly HandlerParamDescriptor[];
+
+  /** Required attested `<TrustedSurface>` gesture binding, when applicable. */
+  readonly trustedSurface?: {
+    readonly surfaceId: string;
+    readonly actionId: string;
+  };
+
+  /** Required caller integrity floor atom kinds or expressions. */
+  readonly requiredIntegFloor?: readonly string[];
+
+  /** Optional host/admin metadata tuple check required before execution. */
+  readonly adminMetaCheck?: {
+    readonly relationId: RelationId;
+    readonly metaKey: string;
+    readonly slotId: SlotId;
+  };
+
+  /** Optional room/space membership access-level check before execution. */
+  readonly spaceAccessCheck?: {
+    readonly memberRelationId: RelationId;
+    readonly roomIdParam: string;
+    readonly accessSlotId: SlotId;
+    readonly minLevel: "READ" | "WRITE" | "OWNER";
+  };
+
+  /** Tuples whose `authored-by` integrity claim must match the caller DID. */
+  readonly authoredByTupleChecks?: readonly {
+    readonly relationId: RelationId;
+    readonly keyParam: string;
+  }[];
+
+  /** Parameter name whose string value must equal the authenticated caller DID. */
+  readonly ownerKeyParam?: string;
+
+  /** Companion profile `represents-principal` check required before execution. */
+  readonly representsCallerCheck?: {
+    readonly companionProfileSpace: string;
+  };
+}
+
+/** Declarative read-view manifest binding a `GraphIr` root operator to output columns. */
+export interface ViewManifest {
+  /** Public view or query name exposed by the pattern. */
+  readonly name: string;
+
+  /** Root `GraphOperator.operatorId` producing this view's tuples. */
+  readonly rootOperatorId: string;
+
+  /** Primary base relation identifier backing point lookups or scans. */
+  readonly baseRelationId: RelationId;
+
+  /** Ordered output column descriptors projected by the view. */
+  readonly outputColumns: readonly ColumnDescriptor[];
+
+  /** Optional slot used for `O(1)` keyed view lookups. */
+  readonly keyLookupSlot?: SlotId;
+
+  /** Foreign profile slots resolved via companion profile sub-plans. */
+  readonly companionProfileSlots?: readonly {
+    readonly didOrCapSlot: SlotId;
+    readonly targetPrefix: string;
+  }[];
+}
+
 /** Signed, content-addressed ahead-of-time compiled pattern bundle. */
 export interface PlanBundle {
   /** Content-addressed BLAKE3 digest over canonical bundle payload. */
@@ -603,6 +789,10 @@ export interface PlanBundle {
   readonly legacyNodes: readonly LegacyCompartmentNode[];
   /** Explicit compile-time cost and fallback diagnostics. */
   readonly diagnostics: readonly CompileDiagnostic[];
+  /** Declarative compiled event handler and action manifests. */
+  readonly handlers?: readonly HandlerManifest[];
+  /** Declarative compiled read-view projection manifests. */
+  readonly views?: readonly ViewManifest[];
 }
 
 /** Freshness watermark vector checked in `O(1)` by `Parked` views. */

@@ -1,8 +1,9 @@
 /**
  * Ahead-of-time TypeScript/JSX pattern compiler producing verified,
  * content-addressed `PlanBundle` artifacts (`GraphIr`, `TypedSSA`,
- * `RelationSchema`, `UiSurfaceManifest`, `RuleManifest`,
- * `LegacyCompartmentNode`, and explicit compile-time diagnostics).
+ * `RelationSchema`, `HandlerManifest`, `ViewManifest`, `UiSurfaceManifest`,
+ * `RuleManifest`, `LegacyCompartmentNode`, and explicit compile-time
+ * diagnostics).
  */
 
 import { basename } from "@std/path";
@@ -13,6 +14,7 @@ import ts from "typescript";
 
 import type {
   AcceptScope,
+  CapabilityRef,
   ColumnDescriptor,
   ColumnKind,
   CompileDiagnostic,
@@ -20,18 +22,22 @@ import type {
   ContentDigest,
   FieldUid,
   GraphOperator,
+  HandlerManifest,
+  HandlerParamDescriptor,
   LegacyCompartmentNode,
   PlanBundle,
   RelationId,
   RelationSchema,
   RowMode,
   RuleManifest,
+  ScalarValue,
   SkipPolicy,
   SlotId,
   SsaInstruction,
   SsaValueType,
   TypedSsaFunction,
   UiSurfaceManifest,
+  ViewManifest,
 } from "../types.ts";
 import {
   type CallbackKind,
@@ -67,6 +73,9 @@ const DEFAULT_SPONSOR_DID = "did:key:compiled-runtime-default";
 
 /** Hard fuel ceiling enforced per `TypedSsaFunction` turn. */
 const MAX_TURN_FUEL = 50_000;
+
+/** Default instruction fuel budget assigned to `defineHandler()` functions. */
+const DEFAULT_HANDLER_FUEL = 25_000;
 
 /** Hard cascade depth limit for autonomous rules. */
 const MAX_RULE_HOPS = 8;
@@ -142,8 +151,11 @@ interface UnwrappedCfType {
   readonly isStream: boolean;
 }
 
+type ConstScalarValue = string | bigint | number | boolean | null;
+
 interface OperatorMeta {
   readonly operatorId: string;
+  readonly baseRelationId?: RelationId;
   readonly relationSchema?: RelationSchema;
   readonly attachedAspectIds: readonly RelationId[];
   readonly isBounded: boolean;
@@ -154,6 +166,11 @@ interface OperatorMeta {
   };
 }
 
+interface OptionalArgSpec {
+  readonly argIndex: number;
+  readonly kind: SsaValueType;
+}
+
 interface SsaBinding {
   readonly reg: number;
   readonly type: SsaValueType;
@@ -161,6 +178,23 @@ interface SsaBinding {
   readonly isSecretOrTuple?: boolean;
   readonly keyBinding?: SsaBinding;
   readonly slotName?: string;
+  readonly mutable?: boolean;
+  readonly argIndex?: number;
+  readonly optionalArg?: OptionalArgSpec;
+}
+
+interface LoopControlFrame {
+  readonly continuePatches: number[];
+  readonly breakPatches: number[];
+  readonly pcDepthAtLoop: number;
+}
+
+interface LowerFunctionOptions {
+  readonly defaultTupleSchema?: RelationSchema;
+  readonly manifestParams?: readonly HandlerParamDescriptor[];
+  readonly explicitReturnType?: SsaValueType;
+  readonly explicitMaxFuel?: number;
+  readonly coerceReturnToBool?: boolean;
 }
 
 interface SlotBindingSpec {
@@ -380,23 +414,89 @@ function readBooleanValue(
 }
 
 /**
- * Helper for `compilePatternSource()`, which reads an array of strings from an
- * array literal or single string literal.
+ * Helper for `compilePatternSource()`, which reads a string literal or
+ * resolves a module-level constant string identifier.
  */
-function readStringArray(expr: ts.Expression | undefined): string[] {
+function readStringOrConst(
+  expr: ts.Expression | undefined,
+  constStrings?: ReadonlyMap<string, string>,
+): string | undefined {
+  const direct = readStringValue(expr);
+  if (direct !== undefined) return direct;
+  if (!expr || !constStrings) return undefined;
+  const unwrapped = unwrapExpression(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return constStrings.get(unwrapped.text);
+  }
+  return undefined;
+}
+
+/**
+ * Helper for `compilePatternSource()`, which reads an array of strings from an
+ * array literal or single string literal, resolving constant identifiers when
+ * `constStrings` is provided.
+ */
+function readStringArray(
+  expr: ts.Expression | undefined,
+  constStrings?: ReadonlyMap<string, string>,
+): string[] {
   if (!expr) return [];
   const unwrapped = unwrapExpression(expr);
-  const single = readStringValue(unwrapped);
+  const single = readStringOrConst(unwrapped, constStrings);
   if (single !== undefined) return [single];
   if (ts.isArrayLiteralExpression(unwrapped)) {
     const out: string[] = [];
     for (const el of unwrapped.elements) {
-      const s = readStringValue(el);
+      const s = readStringOrConst(el, constStrings);
       if (s !== undefined) out.push(s);
     }
     return out;
   }
   return [];
+}
+
+/**
+ * Helper for `compilePatternSource()`, which reads a scalar literal (`null`,
+ * `boolean`, `number`, `bigint`, or `string`) from an AST expression.
+ */
+function readScalarLiteral(
+  expr: ts.Expression | undefined,
+  constScalars?: ReadonlyMap<string, ConstScalarValue>,
+): ConstScalarValue | undefined {
+  if (!expr) return undefined;
+  const unwrapped = unwrapExpression(expr);
+  if (
+    unwrapped.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(unwrapped) && unwrapped.text === "undefined")
+  ) {
+    return null;
+  }
+  const b = readBooleanValue(unwrapped);
+  if (b !== undefined) return b;
+  const s = readStringValue(unwrapped);
+  if (s !== undefined) return s;
+  if (ts.isBigIntLiteral(unwrapped)) {
+    const raw = unwrapped.text.endsWith("n")
+      ? unwrapped.text.slice(0, -1)
+      : unwrapped.text;
+    return BigInt(raw);
+  }
+  if (
+    ts.isPrefixUnaryExpression(unwrapped) &&
+    unwrapped.operator === ts.SyntaxKind.MinusToken &&
+    ts.isBigIntLiteral(unwrapped.operand)
+  ) {
+    const raw = unwrapped.operand.text.endsWith("n")
+      ? unwrapped.operand.text.slice(0, -1)
+      : unwrapped.operand.text;
+    return -BigInt(raw);
+  }
+  const n = readNumberValue(unwrapped);
+  if (n !== undefined) return n;
+  if (ts.isIdentifier(unwrapped) && constScalars?.has(unwrapped.text)) {
+    return constScalars.get(unwrapped.text);
+  }
+  return undefined;
 }
 
 /**
@@ -415,6 +515,11 @@ function parseColumnKind(raw: string | undefined): ColumnKind {
     case "cap":
     case "crdtText":
       return raw;
+    case "cap_compare":
+    case "cap_read":
+    case "cap_write":
+    case "cap_stream":
+      return "cap";
     case "string":
       return "utf8";
     case "number":
@@ -429,13 +534,135 @@ function parseColumnKind(raw: string | undefined): ColumnKind {
 }
 
 /**
- * Helper for `compilePatternSource()`, which strips surrounding `/.../` flags
- * from a RegExp literal string so `regex_extract` receives a raw RE2 pattern.
+ * Helper for `compilePatternSource()`, which parses a `TypedSSA` register type
+ * tag (`"utf8"`, `"i64"`, `"cap_read"`, etc.).
+ */
+function parseSsaValueType(raw: string | undefined): SsaValueType {
+  switch (raw) {
+    case "null":
+    case "bool":
+    case "i64":
+    case "f64":
+    case "decimal128":
+    case "utf8":
+    case "bytes":
+    case "cap_compare":
+    case "cap_read":
+    case "cap_write":
+    case "cap_stream":
+    case "tuple":
+      return raw;
+    case "cap":
+      return "cap_read";
+    case "string":
+    case "crdtText":
+      return "utf8";
+    case "boolean":
+      return "bool";
+    case "bigint":
+      return "i64";
+    case "number":
+      return "f64";
+    default:
+      return "utf8";
+  }
+}
+
+/**
+ * Helper for `compilePatternSource()`, which parses a capability right tag.
+ */
+function parseCapRight(raw: string | undefined): CapabilityRef["right"] {
+  switch (raw) {
+    case "compare":
+    case "read":
+    case "write":
+    case "stream":
+      return raw;
+    default:
+      return "read";
+  }
+}
+
+/**
+ * Helper for `compilePatternSource()`, which maps a capability right to its
+ * corresponding `SsaValueType`.
+ */
+function capRightToSsaType(right: CapabilityRef["right"]): SsaValueType {
+  switch (right) {
+    case "compare":
+      return "cap_compare";
+    case "read":
+      return "cap_read";
+    case "write":
+      return "cap_write";
+    case "stream":
+      return "cap_stream";
+  }
+}
+
+/**
+ * Helper for `compilePatternSource()`, which parses an optional host system
+ * binding tag on a handler parameter descriptor.
+ */
+function parseSystemBinding(
+  raw: string | undefined,
+): HandlerParamDescriptor["systemBinding"] {
+  switch (raw) {
+    case "callerDid":
+    case "callerCap":
+    case "spaceDid":
+    case "nowMs":
+    case "nowNsec":
+    case "nowIso":
+    case "eventId":
+      return raw;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Helper for `compilePatternSource()`, which checks whether `expr` unwraps to a
+ * literal `null` or `undefined`.
+ */
+function isNullLiteralExpr(expr: ts.Expression): boolean {
+  const unwrapped = unwrapExpression(expr);
+  return (
+    unwrapped.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(unwrapped) && unwrapped.text === "undefined")
+  );
+}
+
+/**
+ * Helper for `compilePatternSource()`, which parses an error message string of
+ * the form `"ERR_CODE: human message"` into `{ errorCode, message }`.
+ */
+function splitErrorCodeAndMessage(
+  raw: string | undefined,
+  fallbackCode = "HANDLER_ERROR",
+): { readonly errorCode: string; readonly message: string } {
+  if (!raw || raw.length === 0) {
+    return { errorCode: fallbackCode, message: "Assertion failed" };
+  }
+  const match = /^([A-Za-z][A-Za-z0-9_.-]*)\s*:\s*(.+)$/s.exec(raw);
+  if (match) {
+    return { errorCode: match[1], message: match[2] };
+  }
+  if (/^[A-Z][A-Z0-9_]+$/.test(raw)) {
+    return { errorCode: raw, message: raw };
+  }
+  return { errorCode: fallbackCode, message: raw };
+}
+
+/**
+ * Helper for `compilePatternSource()`, which strips surrounding `/.../flags`
+ * from a RegExp literal string so `regex_extract` and `regex_extract_all`
+ * receive a raw NFA pattern.
  */
 function stripRegexLiteral(raw: string): string {
   if (raw.startsWith("/")) {
     const lastSlash = raw.lastIndexOf("/");
-    if (lastSlash > 0) {
+    if (lastSlash > 0 && /^[gimsuvy]*$/.test(raw.slice(lastSlash + 1))) {
       return raw.slice(1, lastSlash).replaceAll("\\/", "/");
     }
   }
@@ -453,14 +680,32 @@ class SsaEmitter {
   #readRelations = new Set<RelationId>();
   #writeRelations = new Set<RelationId>();
   #relationsByName: ReadonlyMap<string, RelationSchema>;
+  #constScalars: ReadonlyMap<string, ConstScalarValue>;
+  #constStrings: ReadonlyMap<string, string>;
+  #localFunctions: ReadonlyMap<string, FunctionLike>;
+  #capColumnSsaTypes: ReadonlyMap<string, SsaValueType>;
+  #inliningFunctions = new Set<string>();
+  #loopStack: LoopControlFrame[] = [];
   #loopCount = 0;
   #pcDepth = 0;
   #usedDateNow = false;
   #targetReturnType: SsaValueType | undefined;
+  #coerceReturnToBool = false;
+  #outputRelationSchema: RelationSchema | undefined;
 
   /** Constructs an instance for lowering one function body. */
-  constructor(relationsByName: ReadonlyMap<string, RelationSchema>) {
+  constructor(
+    relationsByName: ReadonlyMap<string, RelationSchema>,
+    constScalars: ReadonlyMap<string, ConstScalarValue> = new Map(),
+    constStrings: ReadonlyMap<string, string> = new Map(),
+    localFunctions: ReadonlyMap<string, FunctionLike> = new Map(),
+    capColumnSsaTypes: ReadonlyMap<string, SsaValueType> = new Map(),
+  ) {
     this.#relationsByName = relationsByName;
+    this.#constScalars = constScalars;
+    this.#constStrings = constStrings;
+    this.#localFunctions = localFunctions;
+    this.#capColumnSsaTypes = capColumnSsaTypes;
   }
 
   //
@@ -472,31 +717,50 @@ class SsaEmitter {
     return this.#usedDateNow;
   }
 
+  /** Output tuple schema inferred when the function returns `makeTuple(...)`. */
+  get outputRelationSchema(): RelationSchema | undefined {
+    return this.#outputRelationSchema;
+  }
+
   /** Emits a `TypedSsaFunction` from `fn` with the given `name` and `role`. */
   lowerFunction(
     fn: FunctionLike,
     name: string,
     role: "kernel" | "handler",
-    defaultTupleSchema?: RelationSchema,
+    options: LowerFunctionOptions = {},
   ): TypedSsaFunction {
+    this.#targetReturnType = options.explicitReturnType;
+    this.#coerceReturnToBool = Boolean(options.coerceReturnToBool);
+    if (this.#coerceReturnToBool && this.#targetReturnType === undefined) {
+      this.#targetReturnType = "bool";
+    }
+
     const paramTypes: SsaValueType[] = [];
-    for (let i = 0; i < fn.parameters.length; i++) {
-      const param = fn.parameters[i];
-      const paramType: SsaValueType = "tuple";
-      paramTypes.push(paramType);
-      const reg = this.#allocReg();
-      this.#instructions.push({
-        op: "load_arg",
-        dst: reg,
-        argIndex: i,
-        expectedType: paramType,
-      });
-      this.#bindParameterPattern(
-        param.name,
-        reg,
-        paramType,
-        defaultTupleSchema,
-      );
+    if (options.manifestParams !== undefined) {
+      for (const p of options.manifestParams) {
+        paramTypes.push(p.kind);
+      }
+      this.#bindManifestParameters(fn.parameters, options.manifestParams);
+    } else {
+      for (let i = 0; i < fn.parameters.length; i++) {
+        const param = fn.parameters[i];
+        const paramType: SsaValueType = "tuple";
+        paramTypes.push(paramType);
+        const reg = this.#allocReg();
+        this.#instructions.push({
+          op: "load_arg",
+          dst: reg,
+          argIndex: i,
+          expectedType: paramType,
+        });
+        this.#bindParameterPattern(
+          param.name,
+          reg,
+          paramType,
+          options.defaultTupleSchema,
+          i,
+        );
+      }
     }
 
     let retBinding: SsaBinding | undefined;
@@ -508,30 +772,46 @@ class SsaEmitter {
       }
     }
 
+    if (retBinding) {
+      if (this.#coerceReturnToBool) {
+        retBinding = this.#coerceToBool(retBinding);
+      }
+      if (retBinding.relationSchema && !this.#outputRelationSchema) {
+        this.#outputRelationSchema = retBinding.relationSchema;
+      }
+    }
+
     const retType = this.#targetReturnType ?? retBinding?.type ?? "null";
-    if (!retBinding) {
-      retBinding = this.#emitDefaultOfType(retType);
-    } else if (retBinding.type !== retType) {
-      retBinding = this.#coerceReturnBinding(retBinding, retType);
-    }
-
-    const last = this.#instructions[this.#instructions.length - 1];
-    if (!last || last.op !== "ret") {
-      this.#emitPcPopsForReturn();
-      this.#instructions.push({ op: "ret", src: retBinding.reg });
-    }
-
-    const maxFuel = Math.min(
-      MAX_TURN_FUEL,
-      Math.max(16, this.#instructions.length * 4 + this.#loopCount * 256),
+    const hasBranchToEnd = this.#instructions.some(
+      (inst) =>
+        inst.op === "branch_if_not" &&
+        inst.targetPc >= this.#instructions.length,
     );
+    const last = this.#instructions[this.#instructions.length - 1];
+    if (!last || last.op !== "ret" || hasBranchToEnd) {
+      let epilogueRet = retBinding;
+      if (!epilogueRet) {
+        epilogueRet = this.#emitDefaultOfType(retType);
+      } else if (epilogueRet.type !== retType) {
+        epilogueRet = this.#coerceReturnBinding(epilogueRet, retType);
+      }
+      this.#emitPcPopsForReturn();
+      this.#instructions.push({ op: "ret", src: epilogueRet.reg });
+    }
+
+    const maxFuel = options.explicitMaxFuel !== undefined
+      ? Math.min(MAX_TURN_FUEL, Math.max(1, options.explicitMaxFuel))
+      : Math.min(
+        MAX_TURN_FUEL,
+        Math.max(16, this.#instructions.length * 4 + this.#loopCount * 256),
+      );
 
     return {
       name,
       role,
       paramTypes,
       returnType: retType,
-      registerCount: this.#nextReg,
+      registerCount: Math.max(1, this.#nextReg),
       maxFuel,
       declaredReadRelations: Array.from(this.#readRelations).sort((a, b) =>
         a - b
@@ -557,8 +837,145 @@ class SsaEmitter {
     return undefined;
   }
 
-  #setVar(name: string, binding: SsaBinding): void {
+  #lookupScope(
+    name: string,
+  ):
+    | { readonly scope: Map<string, SsaBinding>; readonly binding: SsaBinding }
+    | undefined {
+    for (let i = this.#scopes.length - 1; i >= 0; i--) {
+      const scope = this.#scopes[i];
+      const binding = scope.get(name);
+      if (binding) return { scope, binding };
+    }
+    return undefined;
+  }
+
+  #defineVar(name: string, binding: SsaBinding): void {
     this.#scopes[this.#scopes.length - 1].set(name, binding);
+  }
+
+  /**
+   * Copies `srcReg` into `targetReg` with identical `SsaValueType` while
+   * preserving `srcReg`'s CFC `(conf_id, integ_id)` label sidecar.
+   */
+  #emitCopyToReg(targetReg: number, srcReg: number, ty: SsaValueType): void {
+    const condReg = this.#allocReg();
+    if (ty.startsWith("cap_")) {
+      this.#instructions.push({
+        op: "cap_eq",
+        dst: condReg,
+        lhs: srcReg,
+        rhs: srcReg,
+      });
+    } else if (ty !== "tuple") {
+      this.#instructions.push({
+        op: "eq",
+        dst: condReg,
+        lhs: srcReg,
+        rhs: srcReg,
+      });
+    } else {
+      this.#instructions.push({
+        op: "const_bool",
+        dst: condReg,
+        value: true,
+      });
+    }
+    this.#instructions.push({
+      op: "select",
+      dst: targetReg,
+      condReg,
+      whenTrueReg: srcReg,
+      whenFalseReg: srcReg,
+    });
+  }
+
+  #bindManifestParameters(
+    cbParams: ts.NodeArray<ts.ParameterDeclaration>,
+    manifestParams: readonly HandlerParamDescriptor[],
+  ): void {
+    if (
+      cbParams.length === 1 &&
+      ts.isObjectBindingPattern(cbParams[0].name)
+    ) {
+      const pattern = cbParams[0].name;
+      for (const el of pattern.elements) {
+        if (!ts.isIdentifier(el.name)) continue;
+        const propName = el.propertyName &&
+            (ts.isIdentifier(el.propertyName) ||
+              ts.isStringLiteral(el.propertyName))
+          ? el.propertyName.text
+          : el.name.text;
+        const localName = el.name.text;
+        const argIndex = manifestParams.findIndex((p) => p.name === propName);
+        if (argIndex < 0) continue;
+        this.#bindSingleManifestParam(
+          localName,
+          argIndex,
+          manifestParams[argIndex],
+          el.initializer,
+        );
+      }
+      return;
+    }
+
+    for (let i = 0; i < manifestParams.length; i++) {
+      const desc = manifestParams[i];
+      const cbParam = cbParams[i];
+      if (!cbParam || !ts.isIdentifier(cbParam.name)) continue;
+      this.#bindSingleManifestParam(
+        cbParam.name.text,
+        i,
+        desc,
+        cbParam.initializer,
+      );
+    }
+  }
+
+  #bindSingleManifestParam(
+    localName: string,
+    argIndex: number,
+    desc: HandlerParamDescriptor,
+    defaultInitializer?: ts.Expression,
+  ): void {
+    if (desc.optional) {
+      if (defaultInitializer) {
+        const loaded = this.#emitSafeOptionalArgCoalesce(
+          argIndex,
+          desc.kind,
+          defaultInitializer,
+        );
+        const mutReg = this.#allocReg();
+        this.#emitCopyToReg(mutReg, loaded.reg, desc.kind);
+        this.#defineVar(localName, {
+          reg: mutReg,
+          type: desc.kind,
+          mutable: true,
+        });
+        return;
+      }
+      this.#defineVar(localName, {
+        reg: -1,
+        type: desc.kind,
+        optionalArg: { argIndex, kind: desc.kind },
+      });
+      return;
+    }
+
+    const reg = this.#allocReg();
+    this.#instructions.push({
+      op: "load_arg",
+      dst: reg,
+      argIndex,
+      expectedType: desc.kind,
+    });
+    const directRel = this.#relationsByName.get(localName);
+    this.#defineVar(localName, {
+      reg,
+      type: desc.kind,
+      relationSchema: directRel,
+      argIndex,
+    });
   }
 
   #bindParameterPattern(
@@ -566,14 +983,16 @@ class SsaEmitter {
     reg: number,
     type: SsaValueType,
     schema?: RelationSchema,
+    argIndex?: number,
   ): void {
     if (ts.isIdentifier(pattern)) {
       const directRel = this.#relationsByName.get(pattern.text);
-      this.#setVar(pattern.text, {
+      this.#defineVar(pattern.text, {
         reg,
         type,
         relationSchema: schema ?? directRel,
         isSecretOrTuple: schema !== undefined,
+        ...(argIndex !== undefined ? { argIndex } : {}),
       });
       return;
     }
@@ -596,7 +1015,7 @@ class SsaEmitter {
           expectedType: slot.ssaType,
         });
         if (ts.isIdentifier(el.name)) {
-          this.#setVar(el.name.text, {
+          this.#defineVar(el.name.text, {
             reg: dst,
             type: slot.ssaType,
             relationSchema: nestedRel,
@@ -620,9 +1039,12 @@ class SsaEmitter {
     if (schema) {
       const col = schema.columns.find((c) => c.name === propName);
       if (col) {
+        const capOverride = this.#capColumnSsaTypes.get(
+          `${schema.relationId}:${col.slotId}`,
+        );
         return {
           slotId: col.slotId,
-          ssaType: columnKindToSsaType(col.kind),
+          ssaType: capOverride ?? columnKindToSsaType(col.kind),
           isSecret: col.declaredConfId !== undefined && col.declaredConfId > 0,
         };
       }
@@ -655,6 +1077,29 @@ class SsaEmitter {
     }
   }
 
+  #emitScalarConstant(val: ConstScalarValue): SsaBinding {
+    if (val === null) return this.#emitConstNull();
+    const dst = this.#allocReg();
+    if (typeof val === "boolean") {
+      this.#instructions.push({ op: "const_bool", dst, value: val });
+      return { reg: dst, type: "bool" };
+    }
+    if (typeof val === "bigint") {
+      this.#instructions.push({ op: "const_i64", dst, value: val });
+      return { reg: dst, type: "i64" };
+    }
+    if (typeof val === "number") {
+      if (Number.isInteger(val)) {
+        this.#instructions.push({ op: "const_i64", dst, value: BigInt(val) });
+        return { reg: dst, type: "i64" };
+      }
+      this.#instructions.push({ op: "const_f64", dst, value: val });
+      return { reg: dst, type: "f64" };
+    }
+    this.#instructions.push({ op: "const_utf8", dst, value: val });
+    return { reg: dst, type: "utf8" };
+  }
+
   #emitDefaultOfType(ty: SsaValueType): SsaBinding {
     const dst = this.#allocReg();
     switch (ty) {
@@ -676,12 +1121,27 @@ class SsaEmitter {
     }
   }
 
+  #coerceToType(binding: SsaBinding, targetType: SsaValueType): SsaBinding {
+    if (binding.type === targetType) return binding;
+    if (targetType === "bool") return this.#coerceToBool(binding);
+    if (targetType === "utf8") return this.#coerceToUtf8(binding);
+    if (targetType === "i64" && binding.type === "utf8") {
+      const dst = this.#allocReg();
+      this.#instructions.push({ op: "utf8_to_i64", dst, src: binding.reg });
+      return {
+        reg: dst,
+        type: "i64",
+        isSecretOrTuple: binding.isSecretOrTuple,
+      };
+    }
+    return this.#emitDefaultOfType(targetType);
+  }
+
   #coerceReturnBinding(
     binding: SsaBinding,
     targetType: SsaValueType,
   ): SsaBinding {
-    if (binding.type === targetType) return binding;
-    return this.#emitDefaultOfType(targetType);
+    return this.#coerceToType(binding, targetType);
   }
 
   #coerceToBool(binding: SsaBinding): SsaBinding {
@@ -737,6 +1197,24 @@ class SsaEmitter {
 
   #coerceToUtf8(binding: SsaBinding): SsaBinding {
     if (binding.type === "utf8") return binding;
+    if (binding.type === "i64") {
+      const dst = this.#allocReg();
+      this.#instructions.push({ op: "i64_to_utf8", dst, src: binding.reg });
+      return {
+        reg: dst,
+        type: "utf8",
+        isSecretOrTuple: binding.isSecretOrTuple,
+      };
+    }
+    if (binding.type.startsWith("cap_")) {
+      const dst = this.#allocReg();
+      this.#instructions.push({ op: "cap_handle_id", dst, src: binding.reg });
+      return {
+        reg: dst,
+        type: "utf8",
+        isSecretOrTuple: binding.isSecretOrTuple,
+      };
+    }
     const dst = this.#allocReg();
     this.#instructions.push({ op: "const_utf8", dst, value: "" });
     return {
@@ -746,11 +1224,88 @@ class SsaEmitter {
     };
   }
 
+  #emitVariableDeclarationList(declList: ts.VariableDeclarationList): void {
+    const isMutable = (declList.flags & ts.NodeFlags.Const) === 0;
+    for (const decl of declList.declarations) {
+      if (ts.isIdentifier(decl.name)) {
+        let val: SsaBinding;
+        if (decl.initializer) {
+          val = this.#emitExpr(decl.initializer);
+        } else if (decl.type) {
+          const colSpec = typeNodeToColumn(decl.type);
+          val = this.#emitDefaultOfType(columnKindToSsaType(colSpec.kind));
+        } else {
+          val = this.#emitConstNull();
+        }
+        if (isMutable) {
+          const mutReg = this.#allocReg();
+          this.#emitCopyToReg(mutReg, val.reg, val.type);
+          this.#defineVar(decl.name.text, {
+            ...val,
+            reg: mutReg,
+            mutable: true,
+            argIndex: undefined,
+            optionalArg: undefined,
+          });
+        } else if (val.mutable) {
+          const snapReg = this.#allocReg();
+          this.#emitCopyToReg(snapReg, val.reg, val.type);
+          this.#defineVar(decl.name.text, {
+            ...val,
+            reg: snapReg,
+            mutable: false,
+            argIndex: undefined,
+            optionalArg: undefined,
+          });
+        } else {
+          this.#defineVar(decl.name.text, val);
+        }
+      } else if (ts.isObjectBindingPattern(decl.name) && decl.initializer) {
+        const init = this.#emitExpr(decl.initializer);
+        this.#bindParameterPattern(
+          decl.name,
+          init.reg,
+          init.type,
+          init.relationSchema,
+        );
+      }
+    }
+  }
+
+  #emitUnconditionalJump(targetPc: number): number {
+    const falseReg = this.#allocReg();
+    this.#instructions.push({ op: "const_bool", dst: falseReg, value: false });
+    const jumpIdx = this.#instructions.length;
+    this.#instructions.push({
+      op: "branch_if_not",
+      condReg: falseReg,
+      targetPc,
+    });
+    return jumpIdx;
+  }
+
+  #patchJump(jumpIdx: number, targetPc: number): void {
+    const inst = this.#instructions[jumpIdx];
+    if (inst && inst.op === "branch_if_not") {
+      this.#instructions[jumpIdx] = {
+        op: "branch_if_not",
+        condReg: inst.condReg,
+        targetPc,
+      };
+    }
+  }
+
   #emitStatement(stmt: ts.Statement): SsaBinding | undefined {
     if (ts.isReturnStatement(stmt)) {
       let val = stmt.expression
         ? this.#emitExpr(stmt.expression)
         : this.#emitConstNull();
+      if (this.#coerceReturnToBool) {
+        val = this.#coerceToBool(val);
+      }
+      if (val.relationSchema && !this.#outputRelationSchema) {
+        this.#outputRelationSchema = val.relationSchema;
+      }
       if (this.#targetReturnType === undefined) {
         this.#targetReturnType = val.type;
       }
@@ -762,51 +1317,64 @@ class SsaEmitter {
       return val;
     }
 
+    if (ts.isThrowStatement(stmt)) {
+      this.#emitThrowStatement(stmt);
+      return undefined;
+    }
+
     if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name)) {
-          const val = decl.initializer
-            ? this.#emitExpr(decl.initializer)
-            : this.#emitConstNull();
-          this.#setVar(decl.name.text, val);
-        } else if (ts.isObjectBindingPattern(decl.name) && decl.initializer) {
-          const init = this.#emitExpr(decl.initializer);
-          this.#bindParameterPattern(
-            decl.name,
-            init.reg,
-            init.type,
-            init.relationSchema,
-          );
-        }
-      }
+      this.#emitVariableDeclarationList(stmt.declarationList);
       return undefined;
     }
 
     if (ts.isExpressionStatement(stmt)) {
-      return this.#emitExpr(stmt.expression);
+      this.#emitExpr(stmt.expression);
+      return undefined;
     }
 
     if (ts.isIfStatement(stmt)) {
       return this.#emitIfStatement(stmt);
     }
 
-    if (
-      ts.isForStatement(stmt) ||
-      ts.isForOfStatement(stmt) ||
-      ts.isWhileStatement(stmt) ||
-      ts.isDoStatement(stmt)
-    ) {
-      this.#loopCount += 1;
-      if (ts.isForStatement(stmt) && stmt.initializer) {
-        if (ts.isVariableDeclarationList(stmt.initializer)) {
-          for (const decl of stmt.initializer.declarations) {
-            if (ts.isIdentifier(decl.name) && decl.initializer) {
-              this.#setVar(decl.name.text, this.#emitExpr(decl.initializer));
-            }
-          }
+    if (ts.isWhileStatement(stmt)) {
+      this.#emitWhileStatement(stmt);
+      return undefined;
+    }
+
+    if (ts.isForStatement(stmt)) {
+      this.#emitForStatement(stmt);
+      return undefined;
+    }
+
+    if (ts.isForOfStatement(stmt)) {
+      this.#emitForOfStatement(stmt);
+      return undefined;
+    }
+
+    if (ts.isDoStatement(stmt)) {
+      this.#emitDoStatement(stmt);
+      return undefined;
+    }
+
+    if (ts.isBreakStatement(stmt)) {
+      const top = this.#loopStack[this.#loopStack.length - 1];
+      if (top) {
+        for (let i = top.pcDepthAtLoop; i < this.#pcDepth; i++) {
+          this.#instructions.push({ op: "pc_pop" });
         }
+        top.breakPatches.push(this.#emitUnconditionalJump(0));
       }
-      this.#emitStatement(stmt.statement);
+      return undefined;
+    }
+
+    if (ts.isContinueStatement(stmt)) {
+      const top = this.#loopStack[this.#loopStack.length - 1];
+      if (top) {
+        for (let i = top.pcDepthAtLoop; i < this.#pcDepth; i++) {
+          this.#instructions.push({ op: "pc_pop" });
+        }
+        top.continuePatches.push(this.#emitUnconditionalJump(0));
+      }
       return undefined;
     }
 
@@ -815,6 +1383,276 @@ class SsaEmitter {
     }
 
     return undefined;
+  }
+
+  #emitThrowStatement(stmt: ts.ThrowStatement): void {
+    const raw = unwrapExpression(stmt.expression);
+    let rawMsg: string | undefined;
+    if (
+      (ts.isNewExpression(raw) || ts.isCallExpression(raw)) &&
+      raw.arguments &&
+      raw.arguments.length > 0
+    ) {
+      rawMsg = readStringOrConst(raw.arguments[0], this.#constStrings);
+      if (
+        raw.arguments.length >= 2 &&
+        rawMsg !== undefined &&
+        !rawMsg.includes(":")
+      ) {
+        const second = readStringOrConst(raw.arguments[1], this.#constStrings);
+        if (second !== undefined) {
+          const falseReg = this.#allocReg();
+          this.#instructions.push({
+            op: "const_bool",
+            dst: falseReg,
+            value: false,
+          });
+          this.#instructions.push({
+            op: "assert_true",
+            condReg: falseReg,
+            errorCode: rawMsg,
+            message: second,
+          });
+          return;
+        }
+      }
+    } else {
+      rawMsg = readStringOrConst(raw, this.#constStrings);
+    }
+    const { errorCode, message } = splitErrorCodeAndMessage(rawMsg);
+    const falseReg = this.#allocReg();
+    this.#instructions.push({
+      op: "const_bool",
+      dst: falseReg,
+      value: false,
+    });
+    this.#instructions.push({
+      op: "assert_true",
+      condReg: falseReg,
+      errorCode,
+      message,
+    });
+  }
+
+  #emitWhileStatement(stmt: ts.WhileStatement): void {
+    this.#loopCount += 1;
+    const headerPc = this.#instructions.length;
+    const cond = this.#coerceToBool(this.#emitExpr(stmt.expression));
+    const exitJumpIdx = this.#instructions.length;
+    this.#instructions.push({
+      op: "branch_if_not",
+      condReg: cond.reg,
+      targetPc: 0,
+    });
+
+    const frame: LoopControlFrame = {
+      continuePatches: [],
+      breakPatches: [],
+      pcDepthAtLoop: this.#pcDepth,
+    };
+    this.#loopStack.push(frame);
+    this.#scopes.push(new Map());
+    this.#emitStatement(stmt.statement);
+    this.#scopes.pop();
+    this.#loopStack.pop();
+
+    for (const cIdx of frame.continuePatches) {
+      this.#patchJump(cIdx, headerPc);
+    }
+    this.#emitUnconditionalJump(headerPc);
+
+    const exitPc = this.#instructions.length;
+    this.#patchJump(exitJumpIdx, exitPc);
+    for (const bIdx of frame.breakPatches) {
+      this.#patchJump(bIdx, exitPc);
+    }
+  }
+
+  #emitForStatement(stmt: ts.ForStatement): void {
+    this.#loopCount += 1;
+    this.#scopes.push(new Map());
+    if (stmt.initializer) {
+      if (ts.isVariableDeclarationList(stmt.initializer)) {
+        this.#emitVariableDeclarationList(stmt.initializer);
+      } else {
+        this.#emitExpr(stmt.initializer);
+      }
+    }
+
+    const headerPc = this.#instructions.length;
+    let exitJumpIdx: number | undefined;
+    if (stmt.condition) {
+      const cond = this.#coerceToBool(this.#emitExpr(stmt.condition));
+      exitJumpIdx = this.#instructions.length;
+      this.#instructions.push({
+        op: "branch_if_not",
+        condReg: cond.reg,
+        targetPc: 0,
+      });
+    }
+
+    const frame: LoopControlFrame = {
+      continuePatches: [],
+      breakPatches: [],
+      pcDepthAtLoop: this.#pcDepth,
+    };
+    this.#loopStack.push(frame);
+    this.#scopes.push(new Map());
+    this.#emitStatement(stmt.statement);
+    this.#scopes.pop();
+    this.#loopStack.pop();
+
+    const updatePc = this.#instructions.length;
+    for (const cIdx of frame.continuePatches) {
+      this.#patchJump(cIdx, updatePc);
+    }
+    if (stmt.incrementor) {
+      this.#emitExpr(stmt.incrementor);
+    }
+    this.#emitUnconditionalJump(headerPc);
+
+    const exitPc = this.#instructions.length;
+    if (exitJumpIdx !== undefined) {
+      this.#patchJump(exitJumpIdx, exitPc);
+    }
+    for (const bIdx of frame.breakPatches) {
+      this.#patchJump(bIdx, exitPc);
+    }
+    this.#scopes.pop();
+  }
+
+  #emitForOfStatement(stmt: ts.ForOfStatement): void {
+    this.#loopCount += 1;
+    const expr = unwrapExpression(stmt.expression);
+    let sep = "\n";
+    let srcBinding: SsaBinding;
+    if (
+      ts.isCallExpression(expr) &&
+      ts.isPropertyAccessExpression(expr.expression) &&
+      expr.expression.name.text === "split"
+    ) {
+      srcBinding = this.#coerceToUtf8(
+        this.#emitExpr(expr.expression.expression),
+      );
+      sep = readStringOrConst(expr.arguments[0], this.#constStrings) || "\n";
+    } else {
+      srcBinding = this.#coerceToUtf8(this.#emitExpr(expr));
+    }
+
+    const countReg = this.#allocReg();
+    this.#instructions.push({
+      op: "str_split_count",
+      dst: countReg,
+      src: srcBinding.reg,
+      sep,
+    });
+
+    const zeroReg = this.#allocReg();
+    this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
+    const idxReg = this.#allocReg();
+    this.#emitCopyToReg(idxReg, zeroReg, "i64");
+
+    const headerPc = this.#instructions.length;
+    const condReg = this.#allocReg();
+    this.#instructions.push({
+      op: "lt_i64",
+      dst: condReg,
+      lhs: idxReg,
+      rhs: countReg,
+    });
+    const exitJumpIdx = this.#instructions.length;
+    this.#instructions.push({
+      op: "branch_if_not",
+      condReg,
+      targetPc: 0,
+    });
+
+    const elemReg = this.#allocReg();
+    this.#instructions.push({
+      op: "str_split_at",
+      dst: elemReg,
+      src: srcBinding.reg,
+      sep,
+      indexReg: idxReg,
+    });
+
+    this.#scopes.push(new Map());
+    if (ts.isVariableDeclarationList(stmt.initializer)) {
+      const decl = stmt.initializer.declarations[0];
+      if (decl && ts.isIdentifier(decl.name)) {
+        this.#defineVar(decl.name.text, {
+          reg: elemReg,
+          type: "utf8",
+          isSecretOrTuple: srcBinding.isSecretOrTuple,
+        });
+      }
+    }
+
+    const frame: LoopControlFrame = {
+      continuePatches: [],
+      breakPatches: [],
+      pcDepthAtLoop: this.#pcDepth,
+    };
+    this.#loopStack.push(frame);
+    this.#emitStatement(stmt.statement);
+    this.#loopStack.pop();
+    this.#scopes.pop();
+
+    const updatePc = this.#instructions.length;
+    for (const cIdx of frame.continuePatches) {
+      this.#patchJump(cIdx, updatePc);
+    }
+    const oneReg = this.#allocReg();
+    this.#instructions.push({ op: "const_i64", dst: oneReg, value: 1n });
+    const nextIdxReg = this.#allocReg();
+    this.#instructions.push({
+      op: "add_i64",
+      dst: nextIdxReg,
+      lhs: idxReg,
+      rhs: oneReg,
+    });
+    this.#emitCopyToReg(idxReg, nextIdxReg, "i64");
+    this.#emitUnconditionalJump(headerPc);
+
+    const exitPc = this.#instructions.length;
+    this.#patchJump(exitJumpIdx, exitPc);
+    for (const bIdx of frame.breakPatches) {
+      this.#patchJump(bIdx, exitPc);
+    }
+  }
+
+  #emitDoStatement(stmt: ts.DoStatement): void {
+    this.#loopCount += 1;
+    const bodyStartPc = this.#instructions.length;
+    const frame: LoopControlFrame = {
+      continuePatches: [],
+      breakPatches: [],
+      pcDepthAtLoop: this.#pcDepth,
+    };
+    this.#loopStack.push(frame);
+    this.#scopes.push(new Map());
+    this.#emitStatement(stmt.statement);
+    this.#scopes.pop();
+    this.#loopStack.pop();
+
+    const condPc = this.#instructions.length;
+    for (const cIdx of frame.continuePatches) {
+      this.#patchJump(cIdx, condPc);
+    }
+    const cond = this.#coerceToBool(this.#emitExpr(stmt.expression));
+    const exitJumpIdx = this.#instructions.length;
+    this.#instructions.push({
+      op: "branch_if_not",
+      condReg: cond.reg,
+      targetPc: 0,
+    });
+    this.#emitUnconditionalJump(bodyStartPc);
+
+    const exitPc = this.#instructions.length;
+    this.#patchJump(exitJumpIdx, exitPc);
+    for (const bIdx of frame.breakPatches) {
+      this.#patchJump(bIdx, exitPc);
+    }
   }
 
   #emitIfStatement(stmt: ts.IfStatement): SsaBinding | undefined {
@@ -833,8 +1671,7 @@ class SsaEmitter {
       targetPc: 0,
     });
 
-    const outerScopeSnapshot = new Map(this.#scopes[this.#scopes.length - 1]);
-    this.#scopes.push(new Map(outerScopeSnapshot));
+    this.#scopes.push(new Map());
     this.#emitStatement(stmt.thenStatement);
     const thenEndedInRet = this.#instructions.length > 0 &&
       this.#instructions[this.#instructions.length - 1].op === "ret";
@@ -844,51 +1681,23 @@ class SsaEmitter {
     if (stmt.elseStatement) {
       let skipElseIdx: number | undefined;
       if (!thenEndedInRet) {
-        const falseReg = this.#allocReg();
-        this.#instructions.push({
-          op: "const_bool",
-          dst: falseReg,
-          value: false,
-        });
-        skipElseIdx = this.#instructions.length;
-        this.#instructions.push({
-          op: "branch_if_not",
-          condReg: falseReg,
-          targetPc: 0,
-        });
+        skipElseIdx = this.#emitUnconditionalJump(0);
       }
 
       const elseStartPc = this.#instructions.length;
-      this.#instructions[branchIdx] = {
-        op: "branch_if_not",
-        condReg: cond.reg,
-        targetPc: elseStartPc,
-      };
+      this.#patchJump(branchIdx, elseStartPc);
 
-      this.#scopes.push(new Map(outerScopeSnapshot));
+      this.#scopes.push(new Map());
       this.#emitStatement(stmt.elseStatement);
       elseEndedInRet = this.#instructions.length > 0 &&
         this.#instructions[this.#instructions.length - 1].op === "ret";
       this.#scopes.pop();
 
       if (skipElseIdx !== undefined) {
-        const afterPc = this.#instructions.length;
-        const skipInst = this.#instructions[skipElseIdx];
-        if (skipInst.op === "branch_if_not") {
-          this.#instructions[skipElseIdx] = {
-            op: "branch_if_not",
-            condReg: skipInst.condReg,
-            targetPc: afterPc,
-          };
-        }
+        this.#patchJump(skipElseIdx, this.#instructions.length);
       }
     } else {
-      const afterPc = this.#instructions.length;
-      this.#instructions[branchIdx] = {
-        op: "branch_if_not",
-        condReg: cond.reg,
-        targetPc: afterPc,
-      };
+      this.#patchJump(branchIdx, this.#instructions.length);
     }
 
     if (usePcPush) {
@@ -905,6 +1714,181 @@ class SsaEmitter {
     const dst = this.#allocReg();
     this.#instructions.push({ op: "const_null", dst });
     return { reg: dst, type: "null" };
+  }
+
+  #emitIsNullCheck(targetExpr: ts.Expression | undefined): SsaBinding {
+    if (!targetExpr) {
+      const dst = this.#allocReg();
+      this.#instructions.push({ op: "const_bool", dst, value: true });
+      return { reg: dst, type: "bool" };
+    }
+    const target = unwrapExpression(targetExpr);
+    if (isNullLiteralExpr(target)) {
+      const dst = this.#allocReg();
+      this.#instructions.push({ op: "const_bool", dst, value: true });
+      return { reg: dst, type: "bool" };
+    }
+    if (ts.isIdentifier(target)) {
+      const bound = this.#lookup(target.text);
+      if (bound?.optionalArg !== undefined) {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "arg_is_null",
+          dst,
+          argIndex: bound.optionalArg.argIndex,
+        });
+        return { reg: dst, type: "bool" };
+      }
+      if (bound?.argIndex !== undefined) {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "arg_is_null",
+          dst,
+          argIndex: bound.argIndex,
+        });
+        return { reg: dst, type: "bool" };
+      }
+    }
+    if (ts.isPropertyAccessExpression(target)) {
+      const obj = this.#emitExpr(target.expression);
+      if (obj.type === "tuple") {
+        const slot = this.#resolveSlot(obj.relationSchema, target.name.text);
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "tuple_slot_is_null",
+          dst,
+          tupleReg: obj.reg,
+          slotId: slot.slotId,
+        });
+        return {
+          reg: dst,
+          type: "bool",
+          isSecretOrTuple: true,
+        };
+      }
+    }
+    const evaluated = this.#emitExpr(target);
+    const dst = this.#allocReg();
+    this.#instructions.push({
+      op: "const_bool",
+      dst,
+      value: evaluated.type === "null",
+    });
+    return {
+      reg: dst,
+      type: "bool",
+      isSecretOrTuple: evaluated.isSecretOrTuple,
+    };
+  }
+
+  #emitSafeOptionalArgCoalesce(
+    argIndex: number,
+    kind: SsaValueType,
+    fallbackExpr: ts.Expression,
+  ): SsaBinding {
+    const nullReg = this.#allocReg();
+    this.#instructions.push({ op: "arg_is_null", dst: nullReg, argIndex });
+    const resReg = this.#allocReg();
+    const branchToLoadIdx = this.#instructions.length;
+    this.#instructions.push({
+      op: "branch_if_not",
+      condReg: nullReg,
+      targetPc: 0,
+    });
+
+    const fallback = this.#coerceToType(this.#emitExpr(fallbackExpr), kind);
+    this.#instructions.push({
+      op: "select",
+      dst: resReg,
+      condReg: nullReg,
+      whenTrueReg: fallback.reg,
+      whenFalseReg: fallback.reg,
+    });
+    const skipLoadIdx = this.#emitUnconditionalJump(0);
+
+    const loadPc = this.#instructions.length;
+    this.#patchJump(branchToLoadIdx, loadPc);
+    const loadedReg = this.#allocReg();
+    this.#instructions.push({
+      op: "load_arg",
+      dst: loadedReg,
+      argIndex,
+      expectedType: kind,
+    });
+    this.#instructions.push({
+      op: "select",
+      dst: resReg,
+      condReg: nullReg,
+      whenTrueReg: loadedReg,
+      whenFalseReg: loadedReg,
+    });
+
+    this.#patchJump(skipLoadIdx, this.#instructions.length);
+    return {
+      reg: resReg,
+      type: kind,
+      isSecretOrTuple: fallback.isSecretOrTuple,
+    };
+  }
+
+  #emitSafeTupleSlotCoalesce(
+    tupleObj: SsaBinding,
+    propName: string,
+    fallbackExpr: ts.Expression,
+  ): SsaBinding {
+    const slot = this.#resolveSlot(tupleObj.relationSchema, propName);
+    const nullReg = this.#allocReg();
+    this.#instructions.push({
+      op: "tuple_slot_is_null",
+      dst: nullReg,
+      tupleReg: tupleObj.reg,
+      slotId: slot.slotId,
+    });
+    const resReg = this.#allocReg();
+    const branchToLoadIdx = this.#instructions.length;
+    this.#instructions.push({
+      op: "branch_if_not",
+      condReg: nullReg,
+      targetPc: 0,
+    });
+
+    const fallback = this.#coerceToType(
+      this.#emitExpr(fallbackExpr),
+      slot.ssaType,
+    );
+    this.#instructions.push({
+      op: "select",
+      dst: resReg,
+      condReg: nullReg,
+      whenTrueReg: fallback.reg,
+      whenFalseReg: fallback.reg,
+    });
+    const skipLoadIdx = this.#emitUnconditionalJump(0);
+
+    const loadPc = this.#instructions.length;
+    this.#patchJump(branchToLoadIdx, loadPc);
+    const loadedReg = this.#allocReg();
+    this.#instructions.push({
+      op: "tuple_get",
+      dst: loadedReg,
+      tupleReg: tupleObj.reg,
+      slotId: slot.slotId,
+      expectedType: slot.ssaType,
+    });
+    this.#instructions.push({
+      op: "select",
+      dst: resReg,
+      condReg: nullReg,
+      whenTrueReg: loadedReg,
+      whenFalseReg: loadedReg,
+    });
+
+    this.#patchJump(skipLoadIdx, this.#instructions.length);
+    return {
+      reg: resReg,
+      type: slot.ssaType,
+      isSecretOrTuple: true,
+    };
   }
 
   #emitExpr(rawExpr: ts.Expression): SsaBinding {
@@ -950,17 +1934,44 @@ class SsaEmitter {
       this.#instructions.push({ op: "const_utf8", dst, value: expr.text });
       return { reg: dst, type: "utf8" };
     }
+    if (ts.isRegularExpressionLiteral(expr)) {
+      const dst = this.#allocReg();
+      this.#instructions.push({
+        op: "const_utf8",
+        dst,
+        value: stripRegexLiteral(expr.text),
+      });
+      return { reg: dst, type: "utf8" };
+    }
     if (ts.isTemplateExpression(expr)) {
       return this.#emitTemplateExpr(expr);
     }
     if (ts.isIdentifier(expr)) {
       const bound = this.#lookup(expr.text);
-      if (bound) return bound;
+      if (bound) {
+        if (bound.optionalArg !== undefined) {
+          const dst = this.#allocReg();
+          this.#instructions.push({
+            op: "load_arg",
+            dst,
+            argIndex: bound.optionalArg.argIndex,
+            expectedType: bound.optionalArg.kind,
+          });
+          return {
+            reg: dst,
+            type: bound.optionalArg.kind,
+          };
+        }
+        return bound;
+      }
       const rel = this.#relationsByName.get(expr.text);
       if (rel) {
         const dst = this.#allocReg();
         this.#instructions.push({ op: "const_utf8", dst, value: rel.name });
         return { reg: dst, type: "utf8", relationSchema: rel };
+      }
+      if (this.#constScalars.has(expr.text)) {
+        return this.#emitScalarConstant(this.#constScalars.get(expr.text)!);
       }
       return this.#emitConstNull();
     }
@@ -970,31 +1981,14 @@ class SsaEmitter {
     if (ts.isPrefixUnaryExpression(expr)) {
       return this.#emitPrefixUnary(expr);
     }
+    if (ts.isPostfixUnaryExpression(expr)) {
+      return this.#emitPostfixUnary(expr);
+    }
     if (ts.isBinaryExpression(expr)) {
       return this.#emitBinary(expr);
     }
     if (ts.isConditionalExpression(expr)) {
-      const cond = this.#coerceToBool(this.#emitExpr(expr.condition));
-      const whenTrue = this.#emitExpr(expr.whenTrue);
-      let whenFalse = this.#emitExpr(expr.whenFalse);
-      if (whenFalse.type !== whenTrue.type) {
-        whenFalse = this.#emitDefaultOfType(whenTrue.type);
-      }
-      const dst = this.#allocReg();
-      this.#instructions.push({
-        op: "select",
-        dst,
-        condReg: cond.reg,
-        whenTrueReg: whenTrue.reg,
-        whenFalseReg: whenFalse.reg,
-      });
-      return {
-        reg: dst,
-        type: whenTrue.type,
-        isSecretOrTuple: cond.isSecretOrTuple ||
-          whenTrue.isSecretOrTuple ||
-          whenFalse.isSecretOrTuple,
-      };
+      return this.#emitConditionalExpr(expr);
     }
     if (ts.isCallExpression(expr)) {
       return this.#emitCall(expr);
@@ -1012,6 +2006,54 @@ class SsaEmitter {
     }
 
     return this.#emitConstNull();
+  }
+
+  #emitConditionalExpr(expr: ts.ConditionalExpression): SsaBinding {
+    const cond = this.#coerceToBool(this.#emitExpr(expr.condition));
+    const resReg = this.#allocReg();
+    const branchToElseIdx = this.#instructions.length;
+    this.#instructions.push({
+      op: "branch_if_not",
+      condReg: cond.reg,
+      targetPc: 0,
+    });
+
+    const whenTrue = this.#emitExpr(expr.whenTrue);
+    this.#instructions.push({
+      op: "select",
+      dst: resReg,
+      condReg: cond.reg,
+      whenTrueReg: whenTrue.reg,
+      whenFalseReg: whenTrue.reg,
+    });
+    const skipElseIdx = this.#emitUnconditionalJump(0);
+
+    const elsePc = this.#instructions.length;
+    this.#patchJump(branchToElseIdx, elsePc);
+
+    let whenFalse = this.#emitExpr(expr.whenFalse);
+    if (whenFalse.type !== whenTrue.type) {
+      whenFalse = this.#coerceToType(whenFalse, whenTrue.type);
+    }
+    this.#instructions.push({
+      op: "select",
+      dst: resReg,
+      condReg: cond.reg,
+      whenTrueReg: whenFalse.reg,
+      whenFalseReg: whenFalse.reg,
+    });
+
+    this.#patchJump(skipElseIdx, this.#instructions.length);
+    return {
+      reg: resReg,
+      type: whenTrue.type,
+      relationSchema: whenTrue.relationSchema ?? whenFalse.relationSchema,
+      isSecretOrTuple: Boolean(
+        cond.isSecretOrTuple ||
+          whenTrue.isSecretOrTuple ||
+          whenFalse.isSecretOrTuple,
+      ),
+    };
   }
 
   #emitTemplateExpr(expr: ts.TemplateExpression): SsaBinding {
@@ -1063,6 +2105,18 @@ class SsaEmitter {
       this.#instructions.push({ op: "str_len_utf16", dst, src: obj.reg });
       return { reg: dst, type: "i64", isSecretOrTuple: obj.isSecretOrTuple };
     }
+    if (obj.type.startsWith("cap_")) {
+      if (propName === "handleId") {
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "cap_handle_id", dst, src: obj.reg });
+        return { reg: dst, type: "utf8", isSecretOrTuple: obj.isSecretOrTuple };
+      }
+      if (propName === "targetSpaceDid" || propName === "targetSpace") {
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "cap_target_space", dst, src: obj.reg });
+        return { reg: dst, type: "utf8", isSecretOrTuple: obj.isSecretOrTuple };
+      }
+    }
     if (obj.type !== "tuple") {
       if (directRel) {
         return {
@@ -1094,7 +2148,114 @@ class SsaEmitter {
     };
   }
 
+  #emitIncrementVar(
+    varName: string,
+    delta: 1 | -1,
+    returnPrevious: boolean,
+  ): SsaBinding {
+    const entry = this.#lookupScope(varName);
+    if (!entry || entry.binding.reg < 0) return this.#emitConstZeroI64();
+    const { scope, binding } = entry;
+    let prevReg = binding.reg;
+    if (returnPrevious) {
+      prevReg = this.#allocReg();
+      this.#emitCopyToReg(prevReg, binding.reg, binding.type);
+    }
+
+    if (binding.type === "f64") {
+      const stepReg = this.#allocReg();
+      this.#instructions.push({
+        op: "const_f64",
+        dst: stepReg,
+        value: delta === 1 ? 1 : -1,
+      });
+      const nextReg = this.#allocReg();
+      this.#instructions.push({
+        op: "add_f64",
+        dst: nextReg,
+        lhs: binding.reg,
+        rhs: stepReg,
+      });
+      this.#emitCopyToReg(binding.reg, nextReg, "f64");
+      scope.set(varName, { ...binding });
+      return {
+        ...binding,
+        reg: returnPrevious ? prevReg : nextReg,
+        mutable: false,
+      };
+    }
+
+    const oneReg = this.#allocReg();
+    this.#instructions.push({ op: "const_i64", dst: oneReg, value: 1n });
+    const nextReg = this.#allocReg();
+    this.#instructions.push({
+      op: delta === 1 ? "add_i64" : "sub_i64",
+      dst: nextReg,
+      lhs: binding.reg,
+      rhs: oneReg,
+    });
+    this.#emitCopyToReg(binding.reg, nextReg, "i64");
+    scope.set(varName, { ...binding });
+    return {
+      ...binding,
+      reg: returnPrevious ? prevReg : nextReg,
+      mutable: false,
+    };
+  }
+
+  #emitPostfixUnary(expr: ts.PostfixUnaryExpression): SsaBinding {
+    const target = unwrapExpression(expr.operand);
+    if (
+      ts.isIdentifier(target) &&
+      (expr.operator === ts.SyntaxKind.PlusPlusToken ||
+        expr.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      return this.#emitIncrementVar(
+        target.text,
+        expr.operator === ts.SyntaxKind.PlusPlusToken ? 1 : -1,
+        true,
+      );
+    }
+    return this.#emitExpr(expr.operand);
+  }
+
   #emitPrefixUnary(expr: ts.PrefixUnaryExpression): SsaBinding {
+    const target = unwrapExpression(expr.operand);
+    if (
+      ts.isIdentifier(target) &&
+      (expr.operator === ts.SyntaxKind.PlusPlusToken ||
+        expr.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      return this.#emitIncrementVar(
+        target.text,
+        expr.operator === ts.SyntaxKind.PlusPlusToken ? 1 : -1,
+        false,
+      );
+    }
+    if (expr.operator === ts.SyntaxKind.MinusToken) {
+      if (ts.isBigIntLiteral(target)) {
+        const dst = this.#allocReg();
+        const raw = target.text.endsWith("n")
+          ? target.text.slice(0, -1)
+          : target.text;
+        this.#instructions.push({ op: "const_i64", dst, value: -BigInt(raw) });
+        return { reg: dst, type: "i64" };
+      }
+      if (
+        ts.isNumericLiteral(target) &&
+        Number.isInteger(Number(target.text)) &&
+        !target.text.includes(".")
+      ) {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "const_i64",
+          dst,
+          value: -BigInt(Number(target.text)),
+        });
+        return { reg: dst, type: "i64" };
+      }
+    }
+
     const operand = this.#emitExpr(expr.operand);
     if (expr.operator === ts.SyntaxKind.ExclamationToken) {
       const boolOp = this.#coerceToBool(operand);
@@ -1142,12 +2303,238 @@ class SsaEmitter {
     return operand;
   }
 
+  #assignToExistingVar(varName: string, newVal: SsaBinding): SsaBinding {
+    const existing = this.#lookupScope(varName);
+    if (!existing || existing.binding.reg < 0) {
+      this.#defineVar(varName, newVal);
+      return newVal;
+    }
+    const { scope, binding } = existing;
+    const coerced = this.#coerceToType(newVal, binding.type);
+    this.#emitCopyToReg(binding.reg, coerced.reg, binding.type);
+    const updated: SsaBinding = {
+      ...binding,
+      relationSchema: coerced.relationSchema ?? binding.relationSchema,
+      isSecretOrTuple: Boolean(
+        binding.isSecretOrTuple || coerced.isSecretOrTuple,
+      ),
+      keyBinding: coerced.keyBinding ?? binding.keyBinding,
+      slotName: coerced.slotName ?? binding.slotName,
+    };
+    scope.set(varName, updated);
+    return updated;
+  }
+
   #emitBinary(expr: ts.BinaryExpression): SsaBinding {
     const op = expr.operatorToken.kind;
-    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(expr.left)) {
+    const leftUnwrapped = unwrapExpression(expr.left);
+    const rightUnwrapped = unwrapExpression(expr.right);
+
+    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(leftUnwrapped)) {
       const rhs = this.#emitExpr(expr.right);
-      this.#setVar(expr.left.text, rhs);
-      return rhs;
+      return this.#assignToExistingVar(leftUnwrapped.text, rhs);
+    }
+
+    if (
+      (op === ts.SyntaxKind.PlusEqualsToken ||
+        op === ts.SyntaxKind.MinusEqualsToken ||
+        op === ts.SyntaxKind.AsteriskEqualsToken ||
+        op === ts.SyntaxKind.SlashEqualsToken) &&
+      ts.isIdentifier(leftUnwrapped)
+    ) {
+      const cur = this.#emitExpr(leftUnwrapped);
+      const rhs = this.#emitExpr(expr.right);
+      const secret = Boolean(cur.isSecretOrTuple || rhs.isSecretOrTuple);
+      let computed: SsaBinding;
+      if (op === ts.SyntaxKind.PlusEqualsToken && cur.type === "utf8") {
+        const rStr = this.#coerceToUtf8(rhs);
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "str_concat",
+          dst,
+          lhs: cur.reg,
+          rhs: rStr.reg,
+        });
+        computed = { reg: dst, type: "utf8", isSecretOrTuple: secret };
+      } else {
+        const isInt = cur.type === "i64";
+        const opRight = isInt
+          ? (rhs.type === "i64" ? rhs : this.#coerceToType(rhs, "i64"))
+          : (rhs.type === "f64" ? rhs : this.#emitDefaultOfType("f64"));
+        const opLeft = isInt
+          ? cur
+          : (cur.type === "f64" ? cur : this.#emitDefaultOfType("f64"));
+        const opCode = op === ts.SyntaxKind.PlusEqualsToken
+          ? (isInt ? "add_i64" : "add_f64")
+          : op === ts.SyntaxKind.MinusEqualsToken
+          ? (isInt ? "sub_i64" : "sub_f64")
+          : op === ts.SyntaxKind.AsteriskEqualsToken
+          ? (isInt ? "mul_i64" : "mul_f64")
+          : (isInt ? "div_i64" : "div_f64");
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: opCode,
+          dst,
+          lhs: opLeft.reg,
+          rhs: opRight.reg,
+        });
+        computed = {
+          reg: dst,
+          type: isInt ? "i64" : "f64",
+          isSecretOrTuple: secret,
+        };
+      }
+      return this.#assignToExistingVar(leftUnwrapped.text, computed);
+    }
+
+    if (
+      op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      op === ts.SyntaxKind.EqualsEqualsToken ||
+      op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      op === ts.SyntaxKind.ExclamationEqualsToken
+    ) {
+      const isNeg = op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsToken;
+      const leftIsNull = isNullLiteralExpr(leftUnwrapped);
+      const rightIsNull = isNullLiteralExpr(rightUnwrapped);
+      if (leftIsNull || rightIsNull) {
+        const check = leftIsNull && rightIsNull
+          ? this.#emitIsNullCheck(undefined)
+          : this.#emitIsNullCheck(leftIsNull ? rightUnwrapped : leftUnwrapped);
+        if (!isNeg) return check;
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "not_bool", dst, src: check.reg });
+        return {
+          reg: dst,
+          type: "bool",
+          isSecretOrTuple: check.isSecretOrTuple,
+        };
+      }
+    }
+
+    if (op === ts.SyntaxKind.QuestionQuestionToken) {
+      if (ts.isIdentifier(leftUnwrapped)) {
+        const bound = this.#lookup(leftUnwrapped.text);
+        if (bound?.optionalArg !== undefined) {
+          return this.#emitSafeOptionalArgCoalesce(
+            bound.optionalArg.argIndex,
+            bound.optionalArg.kind,
+            expr.right,
+          );
+        }
+      }
+      if (ts.isPropertyAccessExpression(leftUnwrapped)) {
+        const obj = this.#emitExpr(leftUnwrapped.expression);
+        if (obj.type === "tuple") {
+          return this.#emitSafeTupleSlotCoalesce(
+            obj,
+            leftUnwrapped.name.text,
+            expr.right,
+          );
+        }
+      }
+      const lhs = this.#emitExpr(expr.left);
+      if (lhs.type === "null") {
+        return this.#emitExpr(expr.right);
+      }
+      return lhs;
+    }
+
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const lBool = this.#coerceToBool(this.#emitExpr(expr.left));
+      const resReg = this.#allocReg();
+      this.#emitCopyToReg(resReg, lBool.reg, "bool");
+      const skipRhsIdx = this.#instructions.length;
+      this.#instructions.push({
+        op: "branch_if_not",
+        condReg: lBool.reg,
+        targetPc: 0,
+      });
+
+      const rBool = this.#coerceToBool(this.#emitExpr(expr.right));
+      const joinedReg = this.#allocReg();
+      this.#instructions.push({
+        op: "and_bool",
+        dst: joinedReg,
+        lhs: lBool.reg,
+        rhs: rBool.reg,
+      });
+      this.#emitCopyToReg(resReg, joinedReg, "bool");
+      this.#patchJump(skipRhsIdx, this.#instructions.length);
+      return {
+        reg: resReg,
+        type: "bool",
+        isSecretOrTuple: Boolean(
+          lBool.isSecretOrTuple || rBool.isSecretOrTuple,
+        ),
+      };
+    }
+
+    if (op === ts.SyntaxKind.BarBarToken) {
+      const lhs = this.#emitExpr(expr.left);
+      if (lhs.type === "bool") {
+        const resReg = this.#allocReg();
+        this.#emitCopyToReg(resReg, lhs.reg, "bool");
+        const notLReg = this.#allocReg();
+        this.#instructions.push({ op: "not_bool", dst: notLReg, src: lhs.reg });
+        const skipRhsIdx = this.#instructions.length;
+        this.#instructions.push({
+          op: "branch_if_not",
+          condReg: notLReg,
+          targetPc: 0,
+        });
+
+        const rBool = this.#coerceToBool(this.#emitExpr(expr.right));
+        const joinedReg = this.#allocReg();
+        this.#instructions.push({
+          op: "or_bool",
+          dst: joinedReg,
+          lhs: lhs.reg,
+          rhs: rBool.reg,
+        });
+        this.#emitCopyToReg(resReg, joinedReg, "bool");
+        this.#patchJump(skipRhsIdx, this.#instructions.length);
+        return {
+          reg: resReg,
+          type: "bool",
+          isSecretOrTuple: Boolean(
+            lhs.isSecretOrTuple || rBool.isSecretOrTuple,
+          ),
+        };
+      }
+      if (lhs.type === "null") {
+        return this.#emitExpr(expr.right);
+      }
+      const cond = this.#coerceToBool(lhs);
+      const resReg = this.#allocReg();
+      this.#emitCopyToReg(resReg, lhs.reg, lhs.type);
+      const notCondReg = this.#allocReg();
+      this.#instructions.push({
+        op: "not_bool",
+        dst: notCondReg,
+        src: cond.reg,
+      });
+      const skipRhsIdx = this.#instructions.length;
+      this.#instructions.push({
+        op: "branch_if_not",
+        condReg: notCondReg,
+        targetPc: 0,
+      });
+
+      const rhs = this.#coerceToType(this.#emitExpr(expr.right), lhs.type);
+      this.#instructions.push({
+        op: "select",
+        dst: resReg,
+        condReg: cond.reg,
+        whenTrueReg: lhs.reg,
+        whenFalseReg: rhs.reg,
+      });
+      this.#patchJump(skipRhsIdx, this.#instructions.length);
+      return {
+        reg: resReg,
+        type: lhs.type,
+        isSecretOrTuple: Boolean(lhs.isSecretOrTuple || rhs.isSecretOrTuple),
+      };
     }
 
     const lhs = this.#emitExpr(expr.left);
@@ -1246,18 +2633,6 @@ class SsaEmitter {
         const dst = this.#allocReg();
         this.#instructions.push({ op: "eq", dst, lhs: lhs.reg, rhs: rhs.reg });
         eqResult = { reg: dst, type: "bool", isSecretOrTuple: secret };
-      } else if (lhs.type === "utf8" && rhs.type === "null") {
-        const lenReg = this.#allocReg();
-        const zeroReg = this.#allocReg();
-        const dst = this.#allocReg();
-        this.#instructions.push({
-          op: "str_len_utf16",
-          dst: lenReg,
-          src: lhs.reg,
-        });
-        this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
-        this.#instructions.push({ op: "eq", dst, lhs: lenReg, rhs: zeroReg });
-        eqResult = { reg: dst, type: "bool", isSecretOrTuple: secret };
       } else {
         const dst = this.#allocReg();
         this.#instructions.push({
@@ -1295,48 +2670,6 @@ class SsaEmitter {
         rhs: flip ? lInt.reg : rInt.reg,
       });
       return { reg: dst, type: "bool", isSecretOrTuple: secret };
-    }
-
-    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
-      const lBool = this.#coerceToBool(lhs);
-      const rBool = this.#coerceToBool(rhs);
-      const dst = this.#allocReg();
-      this.#instructions.push({
-        op: "and_bool",
-        dst,
-        lhs: lBool.reg,
-        rhs: rBool.reg,
-      });
-      return { reg: dst, type: "bool", isSecretOrTuple: secret };
-    }
-
-    if (
-      op === ts.SyntaxKind.BarBarToken ||
-      op === ts.SyntaxKind.QuestionQuestionToken
-    ) {
-      if (lhs.type === "bool" && rhs.type === "bool") {
-        const dst = this.#allocReg();
-        this.#instructions.push({
-          op: "or_bool",
-          dst,
-          lhs: lhs.reg,
-          rhs: rhs.reg,
-        });
-        return { reg: dst, type: "bool", isSecretOrTuple: secret };
-      }
-      if (lhs.type === rhs.type && lhs.type !== "null") {
-        const cond = this.#coerceToBool(lhs);
-        const dst = this.#allocReg();
-        this.#instructions.push({
-          op: "select",
-          dst,
-          condReg: cond.reg,
-          whenTrueReg: lhs.reg,
-          whenFalseReg: rhs.reg,
-        });
-        return { reg: dst, type: lhs.type, isSecretOrTuple: secret };
-      }
-      return lhs.type !== "null" ? lhs : rhs;
     }
 
     return lhs;
@@ -1421,15 +2754,139 @@ class SsaEmitter {
     return { reg: nextValReg, type: "i64" };
   }
 
+  #readRegexPatternArg(
+    arg: ts.Expression | undefined,
+    fallback = ".*",
+  ): string {
+    if (!arg) return fallback;
+    const unwrapped = unwrapExpression(arg);
+    if (ts.isRegularExpressionLiteral(unwrapped)) {
+      return stripRegexLiteral(unwrapped.text);
+    }
+    const str = readStringOrConst(unwrapped, this.#constStrings);
+    return str !== undefined ? stripRegexLiteral(str) : fallback;
+  }
+
+  #resolveRelationExpr(
+    arg: ts.Expression | undefined,
+  ): RelationSchema | undefined {
+    if (!arg) return undefined;
+    const unwrapped = unwrapExpression(arg);
+    if (ts.isIdentifier(unwrapped)) {
+      return this.#relationsByName.get(unwrapped.text);
+    }
+    const name = readStringOrConst(unwrapped, this.#constStrings);
+    return name !== undefined ? this.#relationsByName.get(name) : undefined;
+  }
+
+  #tryInlineLocalFunction(
+    fnName: string,
+    args: ts.NodeArray<ts.Expression>,
+  ): SsaBinding | undefined {
+    if (this.#inliningFunctions.has(fnName)) return undefined;
+    const fn = this.#localFunctions.get(fnName);
+    if (!fn || !fn.body) return undefined;
+
+    if (ts.isBlock(fn.body)) {
+      let nestedReturn = false;
+      const checkNestedReturn = (node: ts.Node): void => {
+        if (nestedReturn) return;
+        if (
+          node !== fn.body &&
+          (ts.isArrowFunction(node) ||
+            ts.isFunctionExpression(node) ||
+            ts.isFunctionDeclaration(node))
+        ) {
+          return;
+        }
+        if (ts.isReturnStatement(node)) {
+          const stmts = (fn.body as ts.Block).statements;
+          if (stmts[stmts.length - 1] !== node) {
+            nestedReturn = true;
+          }
+          return;
+        }
+        ts.forEachChild(node, checkNestedReturn);
+      };
+      checkNestedReturn(fn.body);
+      if (nestedReturn) return undefined;
+    }
+
+    const argBindings = args.map((a) => this.#emitExpr(a));
+    this.#inliningFunctions.add(fnName);
+    this.#scopes.push(new Map());
+    for (let i = 0; i < fn.parameters.length; i++) {
+      const p = fn.parameters[i];
+      const val = argBindings[i] ??
+        (p.initializer ? this.#emitExpr(p.initializer) : this.#emitConstNull());
+      if (ts.isIdentifier(p.name)) {
+        const mutReg = this.#allocReg();
+        this.#emitCopyToReg(mutReg, val.reg, val.type);
+        this.#defineVar(p.name.text, { ...val, reg: mutReg, mutable: true });
+      }
+    }
+
+    let result: SsaBinding | undefined;
+    if (!ts.isBlock(fn.body)) {
+      result = this.#emitExpr(fn.body);
+    } else {
+      for (let i = 0; i < fn.body.statements.length; i++) {
+        const s = fn.body.statements[i];
+        if (
+          i === fn.body.statements.length - 1 &&
+          ts.isReturnStatement(s)
+        ) {
+          result = s.expression
+            ? this.#emitExpr(s.expression)
+            : this.#emitConstNull();
+        } else {
+          this.#emitStatement(s);
+        }
+      }
+    }
+    this.#scopes.pop();
+    this.#inliningFunctions.delete(fnName);
+    return result ?? this.#emitConstNull();
+  }
+
   #emitCall(expr: ts.CallExpression): SsaBinding {
     if (ts.isIdentifier(expr.expression)) {
       const fnName = expr.expression.text;
+      if (fnName === "isNull" || fnName === "isNullOrUndefined") {
+        return this.#emitIsNullCheck(expr.arguments[0]);
+      }
+      if (fnName === "assert" && expr.arguments.length >= 1) {
+        const cond = this.#coerceToBool(this.#emitExpr(expr.arguments[0]));
+        let errorCode = "ASSERTION_FAILED";
+        let message = "Assertion failed";
+        if (expr.arguments.length >= 3) {
+          errorCode =
+            readStringOrConst(expr.arguments[1], this.#constStrings) ??
+              "ASSERTION_FAILED";
+          message = readStringOrConst(expr.arguments[2], this.#constStrings) ??
+            errorCode;
+        } else if (expr.arguments.length === 2) {
+          const raw = readStringOrConst(expr.arguments[1], this.#constStrings);
+          const split = splitErrorCodeAndMessage(raw, "ASSERTION_FAILED");
+          errorCode = split.errorCode;
+          message = split.message;
+        }
+        this.#instructions.push({
+          op: "assert_true",
+          condReg: cond.reg,
+          errorCode,
+          message,
+        });
+        return this.#emitConstNull();
+      }
       if (fnName === "allocateSeq" || fnName === "nextSeq") {
-        const key = readStringValue(expr.arguments[0]) ?? "default";
+        const key = readStringOrConst(expr.arguments[0], this.#constStrings) ??
+          "default";
         return this.#emitTransactionalCounterAlloc(key);
       }
       if (fnName === "seededRand") {
-        const tag = readStringValue(expr.arguments[0]) ?? "default";
+        const tag = readStringOrConst(expr.arguments[0], this.#constStrings) ??
+          "default";
         const dst = this.#allocReg();
         this.#instructions.push({
           op: "seeded_rand_u64",
@@ -1438,12 +2895,48 @@ class SsaEmitter {
         });
         return { reg: dst, type: "i64" };
       }
+      if (fnName === "mintCap" && expr.arguments.length >= 1) {
+        const targetSpace = this.#coerceToUtf8(
+          this.#emitExpr(expr.arguments[0]),
+        );
+        const domainTag =
+          readStringOrConst(expr.arguments[1], this.#constStrings) ?? "entity";
+        const right = parseCapRight(
+          readStringOrConst(expr.arguments[2], this.#constStrings),
+        );
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "mint_cap",
+          dst,
+          targetSpaceReg: targetSpace.reg,
+          domainTag,
+          right,
+        });
+        return {
+          reg: dst,
+          type: capRightToSsaType(right),
+          isSecretOrTuple: targetSpace.isSecretOrTuple,
+        };
+      }
+      if (fnName === "capHandleId" && expr.arguments.length >= 1) {
+        const src = this.#emitExpr(expr.arguments[0]);
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "cap_handle_id", dst, src: src.reg });
+        return { reg: dst, type: "utf8", isSecretOrTuple: src.isSecretOrTuple };
+      }
+      if (fnName === "capTargetSpace" && expr.arguments.length >= 1) {
+        const src = this.#emitExpr(expr.arguments[0]);
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "cap_target_space", dst, src: src.reg });
+        return { reg: dst, type: "utf8", isSecretOrTuple: src.isSecretOrTuple };
+      }
       if (
         (fnName === "capEq" || fnName === "equals") &&
         expr.arguments.length >= 2
       ) {
         const lhs = this.#emitExpr(expr.arguments[0]);
         const rhs = this.#emitExpr(expr.arguments[1]);
+        const secret = Boolean(lhs.isSecretOrTuple || rhs.isSecretOrTuple);
         if (lhs.type.startsWith("cap_") && rhs.type.startsWith("cap_")) {
           const dst = this.#allocReg();
           this.#instructions.push({
@@ -1452,7 +2945,7 @@ class SsaEmitter {
             lhs: lhs.reg,
             rhs: rhs.reg,
           });
-          return { reg: dst, type: "bool" };
+          return { reg: dst, type: "bool", isSecretOrTuple: secret };
         }
         if (lhs.type === rhs.type && lhs.type !== "tuple") {
           const dst = this.#allocReg();
@@ -1462,17 +2955,18 @@ class SsaEmitter {
             lhs: lhs.reg,
             rhs: rhs.reg,
           });
-          return { reg: dst, type: "bool" };
+          return { reg: dst, type: "bool", isSecretOrTuple: secret };
         }
         const dst = this.#allocReg();
         this.#instructions.push({ op: "const_bool", dst, value: false });
-        return { reg: dst, type: "bool" };
+        return { reg: dst, type: "bool", isSecretOrTuple: secret };
       }
       if (fnName === "capNarrow" && expr.arguments.length >= 2) {
         const src = this.#emitExpr(expr.arguments[0]);
-        const target = readStringValue(expr.arguments[1]) === "compare"
-          ? "compare"
-          : "read";
+        const target =
+          readStringOrConst(expr.arguments[1], this.#constStrings) === "compare"
+            ? "compare"
+            : "read";
         if (src.type.startsWith("cap_")) {
           const dst = this.#allocReg();
           this.#instructions.push({
@@ -1484,15 +2978,55 @@ class SsaEmitter {
           return {
             reg: dst,
             type: target === "compare" ? "cap_compare" : "cap_read",
+            isSecretOrTuple: src.isSecretOrTuple,
           };
         }
         return src;
       }
+      if (fnName === "strTrim" && expr.arguments.length >= 1) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "str_trim", dst, src: src.reg });
+        return { reg: dst, type: "utf8", isSecretOrTuple: src.isSecretOrTuple };
+      }
+      if (fnName === "strToLower" && expr.arguments.length >= 1) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "str_to_lower", dst, src: src.reg });
+        return { reg: dst, type: "utf8", isSecretOrTuple: src.isSecretOrTuple };
+      }
+      if (fnName === "strLen" && expr.arguments.length >= 1) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "str_len_utf16", dst, src: src.reg });
+        return { reg: dst, type: "i64", isSecretOrTuple: src.isSecretOrTuple };
+      }
+      if (fnName === "strSlice" && expr.arguments.length >= 2) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        return this.#emitUtf16Slice(src, expr.arguments[1], expr.arguments[2]);
+      }
+      if (
+        (fnName === "i64ToUtf8" || fnName === "String") &&
+        expr.arguments.length >= 1
+      ) {
+        return this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+      }
+      if (
+        (fnName === "utf8ToI64" ||
+          fnName === "parseI64" ||
+          fnName === "BigInt") &&
+        expr.arguments.length >= 1
+      ) {
+        const arg = this.#emitExpr(expr.arguments[0]);
+        if (arg.type === "i64") return arg;
+        const src = this.#coerceToUtf8(arg);
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "utf8_to_i64", dst, src: src.reg });
+        return { reg: dst, type: "i64", isSecretOrTuple: src.isSecretOrTuple };
+      }
       if (fnName === "regexExtract" && expr.arguments.length >= 2) {
         const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
-        const pattern = stripRegexLiteral(
-          readStringValue(expr.arguments[1]) ?? ".*",
-        );
+        const pattern = this.#readRegexPatternArg(expr.arguments[1], ".*");
         const dst = this.#allocReg();
         this.#instructions.push({
           op: "regex_extract",
@@ -1502,8 +3036,87 @@ class SsaEmitter {
         });
         return { reg: dst, type: "utf8", isSecretOrTuple: src.isSecretOrTuple };
       }
+      if (fnName === "regexExtractAll" && expr.arguments.length >= 2) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const pattern = this.#readRegexPatternArg(expr.arguments[1], ".*");
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "regex_extract_all",
+          dst,
+          src: src.reg,
+          pattern,
+        });
+        return { reg: dst, type: "utf8", isSecretOrTuple: src.isSecretOrTuple };
+      }
+      if (fnName === "strSplitCount" && expr.arguments.length >= 2) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const sep = readStringOrConst(expr.arguments[1], this.#constStrings) ||
+          "\n";
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "str_split_count",
+          dst,
+          src: src.reg,
+          sep,
+        });
+        return { reg: dst, type: "i64", isSecretOrTuple: src.isSecretOrTuple };
+      }
+      if (fnName === "strSplitAt" && expr.arguments.length >= 3) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const sep = readStringOrConst(expr.arguments[1], this.#constStrings) ||
+          "\n";
+        const rawIdx = this.#emitExpr(expr.arguments[2]);
+        const idx = rawIdx.type === "i64"
+          ? rawIdx
+          : this.#coerceToType(rawIdx, "i64");
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "str_split_at",
+          dst,
+          src: src.reg,
+          sep,
+          indexReg: idx.reg,
+        });
+        return {
+          reg: dst,
+          type: "utf8",
+          isSecretOrTuple: Boolean(
+            src.isSecretOrTuple || idx.isSecretOrTuple,
+          ),
+        };
+      }
+      if (fnName === "isSingleEmoji" && expr.arguments.length >= 1) {
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "is_single_emoji", dst, src: src.reg });
+        return { reg: dst, type: "bool", isSecretOrTuple: src.isSecretOrTuple };
+      }
+      if (fnName === "makeTuple" && expr.arguments.length >= 3) {
+        const rel = this.#resolveRelationExpr(expr.arguments[0]) ??
+          this.#relationsByName.values().next().value;
+        const key = this.#coerceToUtf8(this.#emitExpr(expr.arguments[1]));
+        const slotValues = rel
+          ? this.#buildTupleSlotValues(rel, expr.arguments[2], key)
+          : [];
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "make_tuple",
+          dst,
+          relationId: rel?.relationId ?? 1,
+          keyReg: key.reg,
+          slotValues,
+        });
+        return {
+          reg: dst,
+          type: "tuple",
+          relationSchema: rel,
+          isSecretOrTuple: true,
+          keyBinding: key,
+        };
+      }
       if (fnName === "stageOutbox" && expr.arguments.length >= 4) {
-        const sinkName = readStringValue(expr.arguments[0]) ?? "https";
+        const sinkName =
+          readStringOrConst(expr.arguments[0], this.#constStrings) ?? "https";
         const dest = this.#coerceToUtf8(this.#emitExpr(expr.arguments[1]));
         const payload = this.#coerceToUtf8(this.#emitExpr(expr.arguments[2]));
         const idem = this.#coerceToUtf8(this.#emitExpr(expr.arguments[3]));
@@ -1518,6 +3131,8 @@ class SsaEmitter {
         });
         return this.#emitConstNull();
       }
+      const inlined = this.#tryInlineLocalFunction(fnName, expr.arguments);
+      if (inlined) return inlined;
     }
 
     if (ts.isPropertyAccessExpression(expr.expression)) {
@@ -1578,51 +3193,72 @@ class SsaEmitter {
       const recv = this.#emitExpr(recvExpr);
       if (method === "trim") {
         const strRecv = this.#coerceToUtf8(recv);
-        const zeroReg = this.#allocReg();
-        const lenReg = this.#allocReg();
         const dst = this.#allocReg();
-        this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
-        this.#instructions.push({
-          op: "str_len_utf16",
-          dst: lenReg,
-          src: strRecv.reg,
-        });
-        this.#instructions.push({
-          op: "str_slice_utf16",
-          dst,
-          src: strRecv.reg,
-          start: zeroReg,
-          end: lenReg,
-        });
+        this.#instructions.push({ op: "str_trim", dst, src: strRecv.reg });
         return {
           reg: dst,
           type: "utf8",
           isSecretOrTuple: recv.isSecretOrTuple,
         };
       }
-      if (method === "slice" && recv.type === "utf8") {
-        const startRaw = expr.arguments[0]
-          ? this.#emitExpr(expr.arguments[0])
-          : this.#emitConstZeroI64();
-        const start = startRaw.type === "i64"
-          ? startRaw
-          : this.#emitConstZeroI64();
-        const endRaw = expr.arguments[1]
-          ? this.#emitExpr(expr.arguments[1])
-          : this.#emitConstZeroI64();
-        const end = endRaw.type === "i64" ? endRaw : this.#emitConstZeroI64();
+      if (method === "toLowerCase") {
+        const strRecv = this.#coerceToUtf8(recv);
         const dst = this.#allocReg();
-        this.#instructions.push({
-          op: "str_slice_utf16",
-          dst,
-          src: recv.reg,
-          start: start.reg,
-          end: end.reg,
-        });
+        this.#instructions.push({ op: "str_to_lower", dst, src: strRecv.reg });
         return {
           reg: dst,
           type: "utf8",
           isSecretOrTuple: recv.isSecretOrTuple,
+        };
+      }
+      if (method === "toString" && expr.arguments.length === 0) {
+        return this.#coerceToUtf8(recv);
+      }
+      if (
+        (method === "slice" || method === "substring") &&
+        recv.type === "utf8"
+      ) {
+        return this.#emitUtf16Slice(
+          recv,
+          expr.arguments[0],
+          expr.arguments[1],
+        );
+      }
+      if (
+        method === "startsWith" &&
+        recv.type === "utf8" &&
+        expr.arguments[0]
+      ) {
+        const prefix = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const zeroReg = this.#allocReg();
+        this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
+        const lenReg = this.#allocReg();
+        this.#instructions.push({
+          op: "str_len_utf16",
+          dst: lenReg,
+          src: prefix.reg,
+        });
+        const headReg = this.#allocReg();
+        this.#instructions.push({
+          op: "str_slice_utf16",
+          dst: headReg,
+          src: recv.reg,
+          start: zeroReg,
+          end: lenReg,
+        });
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "eq",
+          dst,
+          lhs: headReg,
+          rhs: prefix.reg,
+        });
+        return {
+          reg: dst,
+          type: "bool",
+          isSecretOrTuple: Boolean(
+            recv.isSecretOrTuple || prefix.isSecretOrTuple,
+          ),
         };
       }
       if (
@@ -1636,14 +3272,10 @@ class SsaEmitter {
           ? expr.expression.expression
           : expr.arguments[0];
         const strSrc = this.#coerceToUtf8(srcExpr);
-        const unwrappedPat = unwrapExpression(patExpr);
-        const rawPat = ts.isRegularExpressionLiteral(unwrappedPat)
-          ? unwrappedPat.text
-          : (readStringValue(unwrappedPat) ?? "@top/[0-9]+");
-        const pat = stripRegexLiteral(rawPat);
+        const pat = this.#readRegexPatternArg(patExpr, "@top/[0-9]+");
         const dst = this.#allocReg();
         this.#instructions.push({
-          op: "regex_extract",
+          op: method === "matchAll" ? "regex_extract_all" : "regex_extract",
           dst,
           src: strSrc.reg,
           pattern: pat,
@@ -1670,7 +3302,8 @@ class SsaEmitter {
           isSecretOrTuple: recv.isSecretOrTuple,
           keyBinding: keyArg,
           slotName: method === "key"
-            ? (readStringValue(expr.arguments[0]) ?? recv.slotName)
+            ? (readStringOrConst(expr.arguments[0], this.#constStrings) ??
+              recv.slotName)
             : recv.slotName,
         };
       }
@@ -1678,6 +3311,7 @@ class SsaEmitter {
         return recv;
       }
       if (
+        method === "has" ||
         method === "get" ||
         method === "read" ||
         method === "set" ||
@@ -1707,10 +3341,245 @@ class SsaEmitter {
     return this.#emitConstNull();
   }
 
+  #emitUtf16Slice(
+    src: SsaBinding,
+    startArg: ts.Expression | undefined,
+    endArg: ts.Expression | undefined,
+  ): SsaBinding {
+    const startRaw = startArg
+      ? this.#emitExpr(startArg)
+      : this.#emitConstZeroI64();
+    const start = startRaw.type === "i64" ? startRaw : this.#emitConstZeroI64();
+    let endReg: number;
+    let endSecret = false;
+    if (endArg) {
+      const endRaw = this.#emitExpr(endArg);
+      const end = endRaw.type === "i64" ? endRaw : this.#emitConstZeroI64();
+      endReg = end.reg;
+      endSecret = Boolean(end.isSecretOrTuple);
+    } else {
+      endReg = this.#allocReg();
+      this.#instructions.push({
+        op: "str_len_utf16",
+        dst: endReg,
+        src: src.reg,
+      });
+    }
+    const dst = this.#allocReg();
+    this.#instructions.push({
+      op: "str_slice_utf16",
+      dst,
+      src: src.reg,
+      start: start.reg,
+      end: endReg,
+    });
+    return {
+      reg: dst,
+      type: "utf8",
+      isSecretOrTuple: Boolean(
+        src.isSecretOrTuple || start.isSecretOrTuple || endSecret,
+      ),
+    };
+  }
+
   #emitConstZeroI64(): SsaBinding {
     const dst = this.#allocReg();
     this.#instructions.push({ op: "const_i64", dst, value: 0n });
     return { reg: dst, type: "i64" };
+  }
+
+  #emitExprForColumn(
+    rawExpr: ts.Expression,
+    col: ColumnDescriptor | undefined,
+  ): SsaBinding {
+    const unwrapped = unwrapExpression(rawExpr);
+    if (isNullLiteralExpr(unwrapped)) {
+      return this.#emitConstNull();
+    }
+    if (col?.kind === "f64") {
+      if (ts.isNumericLiteral(unwrapped)) {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "const_f64",
+          dst,
+          value: Number(unwrapped.text),
+        });
+        return { reg: dst, type: "f64" };
+      }
+      if (
+        ts.isPrefixUnaryExpression(unwrapped) &&
+        unwrapped.operator === ts.SyntaxKind.MinusToken &&
+        ts.isNumericLiteral(unwrapped.operand)
+      ) {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "const_f64",
+          dst,
+          value: -Number(unwrapped.operand.text),
+        });
+        return { reg: dst, type: "f64" };
+      }
+    }
+    const val = this.#emitExpr(unwrapped);
+    if (val.type === "tuple") {
+      return this.#emitDefaultOfType(
+        col ? columnKindToSsaType(col.kind) : "utf8",
+      );
+    }
+    return val;
+  }
+
+  #emitColumnDefault(col: ColumnDescriptor): number {
+    if (col.defaultValue !== undefined) {
+      if (col.defaultValue === null) {
+        return this.#emitConstNull().reg;
+      }
+      if (typeof col.defaultValue === "boolean") {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "const_bool",
+          dst,
+          value: col.defaultValue,
+        });
+        return dst;
+      }
+      if (typeof col.defaultValue === "bigint") {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "const_i64",
+          dst,
+          value: col.defaultValue,
+        });
+        return dst;
+      }
+      if (typeof col.defaultValue === "number") {
+        const dst = this.#allocReg();
+        if (col.kind === "i64") {
+          this.#instructions.push({
+            op: "const_i64",
+            dst,
+            value: BigInt(Math.trunc(col.defaultValue)),
+          });
+        } else {
+          this.#instructions.push({
+            op: "const_f64",
+            dst,
+            value: col.defaultValue,
+          });
+        }
+        return dst;
+      }
+      if (typeof col.defaultValue === "string") {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "const_utf8",
+          dst,
+          value: col.defaultValue,
+        });
+        return dst;
+      }
+    }
+    if (col.nullable || col.kind === "cap" || col.kind === "null") {
+      return this.#emitConstNull().reg;
+    }
+    return this.#emitDefaultOfType(columnKindToSsaType(col.kind)).reg;
+  }
+
+  #buildTupleSlotValues(
+    rel: RelationSchema,
+    payloadExpr: ts.Expression | undefined,
+    key: SsaBinding,
+    seqKeyReg?: number,
+  ): readonly { readonly slotId: SlotId; readonly reg: number }[] {
+    const bySlot = new Map<SlotId, number>();
+    let spreadTuple: SsaBinding | undefined;
+
+    if (payloadExpr) {
+      const unwrapped = unwrapExpression(payloadExpr);
+      if (ts.isObjectLiteralExpression(unwrapped)) {
+        for (const prop of unwrapped.properties) {
+          if (ts.isSpreadAssignment(prop)) {
+            const sp = this.#emitExpr(prop.expression);
+            if (sp.type === "tuple") {
+              spreadTuple = sp;
+            }
+          } else if (
+            ts.isPropertyAssignment(prop) &&
+            (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+          ) {
+            const propName = prop.name.text;
+            const col = rel.columns.find((c) => c.name === propName);
+            const val = this.#emitExprForColumn(prop.initializer, col);
+            bySlot.set(col ? col.slotId : bySlot.size, val.reg);
+          } else if (ts.isShorthandPropertyAssignment(prop)) {
+            const col = rel.columns.find((c) => c.name === prop.name.text);
+            const val = this.#emitExprForColumn(prop.name, col);
+            bySlot.set(col ? col.slotId : bySlot.size, val.reg);
+          }
+        }
+      } else {
+        const val = this.#emitExpr(unwrapped);
+        const safeVal = val.type === "tuple"
+          ? this.#emitDefaultOfType("utf8")
+          : val;
+        if (
+          rel.columns.length === 2 &&
+          rel.columns[0].name === "id" &&
+          rel.primaryKeyFieldUids.includes(rel.columns[0].fieldUid)
+        ) {
+          bySlot.set(0, key.reg);
+          bySlot.set(1, safeVal.reg);
+        } else {
+          bySlot.set(0, safeVal.reg);
+        }
+      }
+    }
+
+    if (seqKeyReg !== undefined && bySlot.size === 0) {
+      bySlot.set(0, seqKeyReg);
+    }
+
+    const singlePkUid = rel.primaryKeyFieldUids.length === 1
+      ? rel.primaryKeyFieldUids[0]
+      : undefined;
+    let sharedNullReg: number | undefined;
+    const getNullReg = (): number => {
+      if (sharedNullReg === undefined) {
+        sharedNullReg = this.#emitConstNull().reg;
+      }
+      return sharedNullReg;
+    };
+
+    for (const col of rel.columns) {
+      if (bySlot.has(col.slotId)) continue;
+      if (spreadTuple && !col.nullable) {
+        const capOverride = this.#capColumnSsaTypes.get(
+          `${rel.relationId}:${col.slotId}`,
+        );
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "tuple_get",
+          dst,
+          tupleReg: spreadTuple.reg,
+          slotId: col.slotId,
+          expectedType: capOverride ?? columnKindToSsaType(col.kind),
+        });
+        bySlot.set(col.slotId, dst);
+      } else if (singlePkUid === col.fieldUid && col.kind === "utf8") {
+        bySlot.set(col.slotId, key.reg);
+      } else if (
+        col.defaultValue === undefined &&
+        (col.nullable || col.kind === "cap" || col.kind === "null")
+      ) {
+        bySlot.set(col.slotId, getNullReg());
+      } else {
+        bySlot.set(col.slotId, this.#emitColumnDefault(col));
+      }
+    }
+
+    return Array.from(bySlot.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([slotId, reg]) => ({ slotId, reg }));
   }
 
   #emitRelationCall(
@@ -1719,6 +3588,27 @@ class SsaEmitter {
     args: ts.NodeArray<ts.Expression>,
     boundKey?: SsaBinding,
   ): SsaBinding {
+    if (method === "has") {
+      this.#readRelations.add(rel.relationId);
+      const rawKey = args[0]
+        ? this.#emitExpr(args[0])
+        : (boundKey ?? this.#emitDefaultOfType("utf8"));
+      const key = this.#coerceToUtf8(rawKey);
+      const dst = this.#allocReg();
+      this.#instructions.push({
+        op: "tuple_exists",
+        dst,
+        relationId: rel.relationId,
+        keyReg: key.reg,
+      });
+      return {
+        reg: dst,
+        type: "bool",
+        isSecretOrTuple: Boolean(key.isSecretOrTuple) ||
+          rel.sharedPartitionMaxExistenceConfId > 0,
+      };
+    }
+
     if (method === "get" || method === "read") {
       this.#readRelations.add(rel.relationId);
       const rawKey = args[0]
@@ -1741,24 +3631,18 @@ class SsaEmitter {
       };
     }
 
-    if (method === "set" && args.length === 1) {
-      const argUnwrapped = unwrapExpression(args[0]);
-      if (
-        argUnwrapped.kind === ts.SyntaxKind.NullKeyword ||
-        (ts.isIdentifier(argUnwrapped) && argUnwrapped.text === "undefined")
-      ) {
-        this.#writeRelations.add(rel.relationId);
-        const key = this.#coerceToUtf8(
-          boundKey ?? this.#emitDefaultOfType("utf8"),
-        );
-        this.#instructions.push({
-          op: "delete_tuple",
-          relationId: rel.relationId,
-          keyReg: key.reg,
-          targetMaxConfId: rel.sharedPartitionMaxExistenceConfId,
-        });
-        return this.#emitConstNull();
-      }
+    if (method === "set" && args.length === 1 && isNullLiteralExpr(args[0])) {
+      this.#writeRelations.add(rel.relationId);
+      const key = this.#coerceToUtf8(
+        boundKey ?? this.#emitDefaultOfType("utf8"),
+      );
+      this.#instructions.push({
+        op: "delete_tuple",
+        relationId: rel.relationId,
+        keyReg: key.reg,
+        targetMaxConfId: rel.sharedPartitionMaxExistenceConfId,
+      });
+      return this.#emitConstNull();
     }
 
     if (
@@ -1796,55 +3680,24 @@ class SsaEmitter {
         : (boundKey ?? this.#emitPayloadKey(rel, args[0]));
       const key = this.#coerceToUtf8(rawKey);
       const payloadExpr = hasExplicitKey ? args[1] : args[0];
-      const slotValues: { readonly slotId: SlotId; readonly reg: number }[] =
-        [];
-
-      if (payloadExpr) {
-        const unwrapped = unwrapExpression(payloadExpr);
-        if (ts.isObjectLiteralExpression(unwrapped)) {
-          for (const prop of unwrapped.properties) {
-            if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
-              const propName = prop.name.text;
-              const col = rel.columns.find((c) => c.name === propName);
-              const val = this.#emitExpr(prop.initializer);
-              const safeVal = val.type === "tuple"
-                ? this.#emitDefaultOfType("utf8")
-                : val;
-              slotValues.push({
-                slotId: col ? col.slotId : slotValues.length,
-                reg: safeVal.reg,
-              });
-            } else if (ts.isShorthandPropertyAssignment(prop)) {
-              const col = rel.columns.find((c) => c.name === prop.name.text);
-              const val = this.#emitExpr(prop.name);
-              const safeVal = val.type === "tuple"
-                ? this.#emitDefaultOfType("utf8")
-                : val;
-              slotValues.push({
-                slotId: col ? col.slotId : slotValues.length,
-                reg: safeVal.reg,
-              });
-            }
-          }
-        } else {
-          const val = this.#emitExpr(unwrapped);
-          const safeVal = val.type === "tuple"
-            ? this.#emitDefaultOfType("utf8")
-            : val;
-          slotValues.push({ slotId: 0, reg: safeVal.reg });
-        }
-      }
-
-      if (seqKeyReg !== undefined && slotValues.length === 0) {
-        slotValues.push({ slotId: 0, reg: seqKeyReg });
-      }
+      const slotValues = this.#buildTupleSlotValues(
+        rel,
+        payloadExpr,
+        key,
+        seqKeyReg,
+      );
+      const explicitTargetConf = hasExplicitKey && args[2]
+        ? readNumberValue(args[2])
+        : undefined;
+      const targetMaxConfId = explicitTargetConf ??
+        rel.sharedPartitionMaxExistenceConfId;
 
       this.#instructions.push({
         op: "write_tuple",
         relationId: rel.relationId,
         keyReg: key.reg,
         slotValues,
-        targetMaxConfId: rel.sharedPartitionMaxExistenceConfId,
+        targetMaxConfId,
       });
       return key;
     }
@@ -1859,11 +3712,13 @@ class SsaEmitter {
         ? this.#emitExpr(args[0])
         : (boundKey ?? this.#emitDefaultOfType("utf8"));
       const key = this.#coerceToUtf8(rawKey);
+      const explicitTargetConf = args[1] ? readNumberValue(args[1]) : undefined;
       this.#instructions.push({
         op: "delete_tuple",
         relationId: rel.relationId,
         keyReg: key.reg,
-        targetMaxConfId: rel.sharedPartitionMaxExistenceConfId,
+        targetMaxConfId: explicitTargetConf ??
+          rel.sharedPartitionMaxExistenceConfId,
       });
       return this.#emitConstNull();
     }
@@ -1995,6 +3850,13 @@ class JsxSurfaceLowerer {
     const unwrapped = unwrapExpression(expr);
     if (ts.isPropertyAccessExpression(unwrapped)) {
       const propName = unwrapped.name.text;
+      if (ts.isIdentifier(unwrapped.expression)) {
+        const boundOp = this.#bindingOperators.get(unwrapped.expression.text);
+        const opCol = boundOp?.relationSchema?.columns.find((c) =>
+          c.name === propName
+        );
+        if (opCol) return opCol.slotId;
+      }
       for (const rel of this.#relationsByName.values()) {
         const col = rel.columns.find((c) => c.name === propName);
         if (col) return col.slotId;
@@ -2236,20 +4098,25 @@ export function compilePatternSource(
     sourceFile,
   );
   const constStrings = collectConstStrings(sourceFile);
+  const constScalars = collectConstScalars(sourceFile);
 
   const relations: RelationSchema[] = [];
   const relationsByName = new Map<string, RelationSchema>();
   const relationsById = new Map<RelationId, RelationSchema>();
+  const capColumnSsaTypes = new Map<string, SsaValueType>();
   const operators: GraphOperator[] = [];
   const operatorsById = new Map<string, OperatorMeta>();
   const bindingOperators = new Map<string, OperatorMeta>();
   const wishCompanionEdges: CompanionEdgeSpec[] = [];
   const functions: TypedSsaFunction[] = [];
   const functionNames = new Map<string, string>();
+  const handlers: HandlerManifest[] = [];
+  const views: ViewManifest[] = [];
   const surfaces: UiSurfaceManifest[] = [];
   const rules: RuleManifest[] = [];
   const legacyNodes: LegacyCompartmentNode[] = [];
   const diagnostics: CompileDiagnostic[] = [];
+  const loweredBuilderCalls = new Set<ts.CallExpression>();
 
   let nextRelationId = 1;
   let nextFieldUid = 1;
@@ -2258,6 +4125,32 @@ export function compilePatternSource(
   let nextLegacyId = 1;
   let nextSurfaceId = 1;
   let nextRuleId = 1;
+  let nextHandlerId = 1;
+  let nextViewId = 1;
+  let insideDefineViewDepth = 0;
+
+  const allocRelationId = (explicitId?: number): RelationId => {
+    if (explicitId !== undefined) {
+      if (explicitId >= nextRelationId) {
+        nextRelationId = explicitId + 1;
+      }
+      return explicitId;
+    }
+    while (relationsById.has(nextRelationId)) {
+      nextRelationId += 1;
+    }
+    return nextRelationId++;
+  };
+
+  const allocFieldUid = (explicitUid?: number): FieldUid => {
+    if (explicitUid !== undefined) {
+      if (explicitUid >= nextFieldUid) {
+        nextFieldUid = explicitUid + 1;
+      }
+      return explicitUid;
+    }
+    return nextFieldUid++;
+  };
 
   const lineOf = (node: ts.Node): number =>
     sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line +
@@ -2275,28 +4168,49 @@ export function compilePatternSource(
   ): RelationSchema => {
     const firstArg = args?.[0];
     const secondArg = args?.[1];
-    const explicitName = readStringValue(firstArg);
+    const explicitName = readStringOrConst(firstArg, constStrings);
     const configObj = asObjectLiteral(secondArg) ?? asObjectLiteral(firstArg);
+
+    const explicitRelationId = configObj
+      ? readNumberValue(findObjectProp(configObj, "relationId"))
+      : undefined;
+    const relationId = allocRelationId(explicitRelationId);
+    const descriptorId =
+      (configObj
+        ? readNumberValue(findObjectProp(configObj, "descriptorId"))
+        : undefined) ?? 1;
 
     const name = explicitName ??
       (configObj
-        ? readStringValue(findObjectProp(configObj, "name"))
+        ? readStringOrConst(findObjectProp(configObj, "name"), constStrings)
         : undefined) ??
       symbolName ??
-      `rel_${nextRelationId}`;
+      `rel_${relationId}`;
 
     const skipPolicyRaw = configObj
-      ? readStringValue(findObjectProp(configObj, "skipPolicy"))
+      ? readStringOrConst(findObjectProp(configObj, "skipPolicy"), constStrings)
       : undefined;
     const skipPolicy: SkipPolicy = skipPolicyRaw === "audited"
       ? "audited"
       : "forbidden";
 
-    const maxExistenceConf: ConfClassId = (configObj
+    const explicitMaxExistenceConf = configObj
       ? readNumberValue(
         findObjectProp(configObj, "sharedPartitionMaxExistenceConfId"),
       )
-      : undefined) ?? 0;
+      : undefined;
+    const confidentialityTier = configObj
+      ? readStringOrConst(
+        findObjectProp(configObj, "confidentiality"),
+        constStrings,
+      )
+      : undefined;
+    const maxExistenceConf: ConfClassId = explicitMaxExistenceConf ??
+      (confidentialityTier === "owner-private"
+        ? 2
+        : confidentialityTier === "team-eng"
+        ? 1
+        : 0);
 
     const announcedAcrossSpaces =
       (configObj
@@ -2304,7 +4218,10 @@ export function compilePatternSource(
         : undefined) ?? false;
 
     const writeAuthorizedPrincipals = configObj
-      ? readStringArray(findObjectProp(configObj, "writeAuthorizedPrincipals"))
+      ? readStringArray(
+        findObjectProp(configObj, "writeAuthorizedPrincipals"),
+        constStrings,
+      )
       : [];
 
     const columns: ColumnDescriptor[] = [];
@@ -2328,34 +4245,69 @@ export function compilePatternSource(
           const init = unwrapExpression(prop.initializer);
           let kind: ColumnKind = "utf8";
           let nullable = false;
+          let explicitFieldUid: number | undefined;
           let declaredConfId: ConfClassId | undefined;
           let requiredIntegFloor: readonly string[] | undefined;
+          let defaultValue: ScalarValue | undefined;
 
-          if (ts.isStringLiteral(init)) {
-            kind = parseColumnKind(init.text);
+          const directKind = readStringOrConst(init, constStrings);
+          let capSsaOverride: SsaValueType | undefined;
+          if (directKind !== undefined) {
+            kind = parseColumnKind(directKind);
+            if (directKind.startsWith("cap_")) {
+              capSsaOverride = parseSsaValueType(directKind);
+            }
           } else if (ts.isObjectLiteralExpression(init)) {
-            kind = parseColumnKind(
-              readStringValue(findObjectProp(init, "kind")),
+            const rawKind = readStringOrConst(
+              findObjectProp(init, "kind"),
+              constStrings,
             );
+            kind = parseColumnKind(rawKind);
+            if (rawKind?.startsWith("cap_")) {
+              capSsaOverride = parseSsaValueType(rawKind);
+            } else {
+              const rawRight = readStringOrConst(
+                findObjectProp(init, "right"),
+                constStrings,
+              );
+              if (kind === "cap" && rawRight !== undefined) {
+                capSsaOverride = capRightToSsaType(parseCapRight(rawRight));
+              }
+            }
             nullable = readBooleanValue(findObjectProp(init, "nullable")) ??
               false;
+            explicitFieldUid = readNumberValue(
+              findObjectProp(init, "fieldUid"),
+            );
             declaredConfId = readNumberValue(
               findObjectProp(init, "declaredConfId"),
             );
             const floor = readStringArray(
               findObjectProp(init, "requiredIntegFloor"),
+              constStrings,
             );
             if (floor.length > 0) requiredIntegFloor = floor;
+            const defExpr = findObjectProp(init, "defaultValue");
+            if (defExpr !== undefined) {
+              const lit = readScalarLiteral(defExpr, constScalars);
+              if (lit !== undefined) defaultValue = lit;
+            }
+          }
+
+          const slotId = columns.length;
+          if (capSsaOverride !== undefined) {
+            capColumnSsaTypes.set(`${relationId}:${slotId}`, capSsaOverride);
           }
 
           columns.push({
-            slotId: columns.length,
-            fieldUid: nextFieldUid++,
+            slotId,
+            fieldUid: allocFieldUid(explicitFieldUid),
             name: colName,
             kind,
             nullable,
             ...(declaredConfId !== undefined ? { declaredConfId } : {}),
             ...(requiredIntegFloor !== undefined ? { requiredIntegFloor } : {}),
+            ...(defaultValue !== undefined ? { defaultValue } : {}),
           });
         }
       }
@@ -2368,7 +4320,7 @@ export function compilePatternSource(
         seenColNames.add(f.name);
         columns.push({
           slotId: columns.length,
-          fieldUid: nextFieldUid++,
+          fieldUid: allocFieldUid(),
           name: f.name,
           kind: f.kind,
           nullable: f.nullable,
@@ -2381,6 +4333,7 @@ export function compilePatternSource(
         findObjectProp(configObj, "primaryKey") ??
           findObjectProp(configObj, "primaryKeys") ??
           findObjectProp(configObj, "pk"),
+        constStrings,
       )
       : [];
     const primaryKeyFieldUids: FieldUid[] = [];
@@ -2393,9 +4346,83 @@ export function compilePatternSource(
       primaryKeyFieldUids.push(idCol.fieldUid);
     }
 
+    const resolveOptionalColumnSlot = (
+      slotPropName: string,
+      colPropName: string,
+    ): SlotId | undefined => {
+      if (!configObj) return undefined;
+      const slotExpr = findObjectProp(configObj, slotPropName);
+      const slotNum = readNumberValue(slotExpr);
+      if (slotNum !== undefined) return slotNum;
+      const colName = readStringOrConst(
+        slotExpr ?? findObjectProp(configObj, colPropName),
+        constStrings,
+      );
+      if (colName !== undefined) {
+        return columns.find((c) => c.name === colName)?.slotId;
+      }
+      return undefined;
+    };
+
+    const ownerPrincipalSlot = resolveOptionalColumnSlot(
+      "ownerPrincipalSlot",
+      "ownerColumn",
+    );
+    const recipientPrincipalSlot = resolveOptionalColumnSlot(
+      "recipientPrincipalSlot",
+      "recipientColumn",
+    );
+    const stampAuthoredByCaller = configObj
+      ? readBooleanValue(findObjectProp(configObj, "stampAuthoredByCaller"))
+      : undefined;
+    const stampRepresentsCaller = configObj
+      ? readBooleanValue(findObjectProp(configObj, "stampRepresentsCaller"))
+      : undefined;
+
+    let statementKeyLayout: RelationSchema["statementKeyLayout"];
+    if (configObj) {
+      const keyColsObj = asObjectLiteral(
+        findObjectProp(configObj, "statementKeyColumns"),
+      );
+      const directLayoutObj = asObjectLiteral(
+        findObjectProp(configObj, "statementKeyLayout"),
+      );
+      if (keyColsObj) {
+        const colSlot = (prop: string): SlotId => {
+          const colName = readStringOrConst(
+            findObjectProp(keyColsObj, prop),
+            constStrings,
+          );
+          return columns.find((c) => c.name === colName)?.slotId ?? 0;
+        };
+        statementKeyLayout = {
+          subjectSlot: colSlot("subject"),
+          targetSlot: colSlot("target"),
+          issuerSlot: colSlot("issuer"),
+          idSlot: colSlot("id"),
+          payloadSlot: colSlot("payload"),
+        };
+      } else if (directLayoutObj) {
+        statementKeyLayout = {
+          subjectSlot:
+            readNumberValue(findObjectProp(directLayoutObj, "subjectSlot")) ??
+              0,
+          targetSlot:
+            readNumberValue(findObjectProp(directLayoutObj, "targetSlot")) ?? 0,
+          issuerSlot:
+            readNumberValue(findObjectProp(directLayoutObj, "issuerSlot")) ?? 0,
+          idSlot: readNumberValue(findObjectProp(directLayoutObj, "idSlot")) ??
+            0,
+          payloadSlot:
+            readNumberValue(findObjectProp(directLayoutObj, "payloadSlot")) ??
+              0,
+        };
+      }
+    }
+
     const schema: RelationSchema = {
-      relationId: nextRelationId++,
-      descriptorId: 1,
+      relationId,
+      descriptorId,
       name,
       tableKind,
       primaryKeyFieldUids,
@@ -2404,6 +4431,13 @@ export function compilePatternSource(
       sharedPartitionMaxExistenceConfId: maxExistenceConf,
       announcedAcrossSpaces,
       writeAuthorizedPrincipals,
+      ...(ownerPrincipalSlot !== undefined ? { ownerPrincipalSlot } : {}),
+      ...(recipientPrincipalSlot !== undefined
+        ? { recipientPrincipalSlot }
+        : {}),
+      ...(stampAuthoredByCaller !== undefined ? { stampAuthoredByCaller } : {}),
+      ...(stampRepresentsCaller !== undefined ? { stampRepresentsCaller } : {}),
+      ...(statementKeyLayout !== undefined ? { statementKeyLayout } : {}),
     };
 
     relations.push(schema);
@@ -2603,7 +4637,7 @@ export function compilePatternSource(
     const primaryKeyFieldUids = pkCol ? [pkCol.fieldUid] : [];
 
     const schema: RelationSchema = {
-      relationId: nextRelationId++,
+      relationId: allocRelationId(),
       descriptorId: 1,
       name: field.name,
       tableKind,
@@ -2673,7 +4707,7 @@ export function compilePatternSource(
         nullable: true,
       };
       schema = {
-        relationId: nextRelationId++,
+        relationId: allocRelationId(),
         descriptorId: 1,
         name: capName,
         tableKind: "relation",
@@ -2696,6 +4730,7 @@ export function compilePatternSource(
     });
     const meta: OperatorMeta = {
       operatorId,
+      baseRelationId: schema.relationId,
       relationSchema: schema,
       attachedAspectIds: [],
       isBounded: true,
@@ -2776,8 +4811,11 @@ export function compilePatternSource(
     name: string,
     kind: CallbackKind,
     callNode: ts.Node,
-    defaultTupleSchema?: RelationSchema,
-  ): TypedSsaFunction | undefined => {
+    lowerOpts: LowerFunctionOptions = {},
+  ): {
+    readonly ssaFn: TypedSsaFunction;
+    readonly outputSchema?: RelationSchema;
+  } | undefined => {
     const verdict = classifyCallback(fn, kind);
     if (verdict.classification === "reactive-write-refactor") {
       addDiagnostic({
@@ -2800,13 +4838,14 @@ export function compilePatternSource(
       }
     }
     const role = kind === "handler" || kind === "action" ? "handler" : "kernel";
-    const emitter = new SsaEmitter(relationsByName);
-    const ssaFn = emitter.lowerFunction(
-      fn,
-      name,
-      role,
-      defaultTupleSchema,
+    const emitter = new SsaEmitter(
+      relationsByName,
+      constScalars,
+      constStrings,
+      localFunctions,
+      capColumnSsaTypes,
     );
+    const ssaFn = emitter.lowerFunction(fn, name, role, lowerOpts);
     if (emitter.usedDateNow) {
       addDiagnostic({
         code: "NON_INCREMENTAL_FALLBACK",
@@ -2818,7 +4857,7 @@ export function compilePatternSource(
       });
     }
     functions.push(ssaFn);
-    return ssaFn;
+    return { ssaFn, outputSchema: emitter.outputRelationSchema };
   };
 
   const resolveSlotId = (
@@ -2839,7 +4878,7 @@ export function compilePatternSource(
     if (ts.isIdentifier(unwrapped)) {
       return relationsByName.get(unwrapped.text);
     }
-    const name = readStringValue(unwrapped);
+    const name = readStringOrConst(unwrapped, constStrings);
     if (name) return relationsByName.get(name);
     return undefined;
   };
@@ -2894,6 +4933,7 @@ export function compilePatternSource(
     });
     const meta: OperatorMeta = {
       operatorId,
+      baseRelationId: schema.relationId,
       relationSchema: schema,
       attachedAspectIds: [],
       isBounded: false,
@@ -3226,13 +5266,20 @@ export function compilePatternSource(
       const cb = extractCallback(expr, localFunctions);
       const fnName = `pred_${nextFnId++}`;
       if (cb) {
-        lowerCallback(cb, fnName, "computed", expr, upstream.relationSchema);
+        lowerCallback(cb, fnName, "computed", expr, {
+          defaultTupleSchema: upstream.relationSchema,
+          coerceReturnToBool: true,
+        });
         const optsExpr = asObjectLiteral(expr.arguments[1]);
         const hasIndexHint = optsExpr !== undefined &&
           (findObjectProp(optsExpr, "indexHint") !== undefined ||
             findObjectProp(optsExpr, "useIndex") !== undefined);
 
-        if (!hasIndexHint && upstream.relationSchema) {
+        if (
+          insideDefineViewDepth === 0 &&
+          !hasIndexHint &&
+          upstream.relationSchema
+        ) {
           const cols = collectFilterColumns(cb);
           if (cols.length > 0) {
             const pkUids = new Set(
@@ -3278,13 +5325,18 @@ export function compilePatternSource(
     if (method === "map") {
       const cb = extractCallback(expr, localFunctions);
       const fnName = `proj_${nextFnId++}`;
+      let projectedSchema: RelationSchema | undefined;
       if (cb) {
-        lowerCallback(cb, fnName, "computed", expr, upstream.relationSchema);
+        const lowered = lowerCallback(cb, fnName, "computed", expr, {
+          defaultTupleSchema: upstream.relationSchema,
+        });
+        projectedSchema = lowered?.outputSchema;
       }
       const operatorId = `op_${nextOpId++}`;
-      const preservedSlots = upstream.relationSchema?.columns.map((c) =>
-        c.slotId
-      );
+      const effectiveSchema = projectedSchema ?? upstream.relationSchema;
+      const preservedSlots = projectedSchema
+        ? undefined
+        : upstream.relationSchema?.columns.map((c) => c.slotId);
       operators.push({
         kind: "map_project",
         operatorId,
@@ -3295,41 +5347,38 @@ export function compilePatternSource(
       const meta: OperatorMeta = {
         ...upstream,
         operatorId,
+        relationSchema: effectiveSchema,
       };
       operatorsById.set(operatorId, meta);
       return meta;
     }
 
-    if (method === "innerJoin") {
+    if (method === "innerJoin" || method === "join") {
       const rightArg = expr.arguments[0];
-      let rightMeta = rightArg ? lowerQueryExpr(rightArg) : undefined;
+      let rightMeta = rightArg ? lowerQueryExpr(rightArg, true) : undefined;
       if (!rightMeta) {
         const rightRel = resolveRelationArg(rightArg);
         if (rightRel) {
-          const scanId = `op_${nextOpId++}`;
-          operators.push({
-            kind: "scan",
-            operatorId: scanId,
-            relationId: rightRel.relationId,
-          });
-          rightMeta = {
-            operatorId: scanId,
-            relationSchema: rightRel,
-            attachedAspectIds: [],
-            isBounded: false,
-          };
-          operatorsById.set(scanId, rightMeta);
+          rightMeta = ensureScan(rightRel);
         }
       }
       if (!rightMeta) return upstream;
 
       const optsExpr = asObjectLiteral(expr.arguments[1]);
       const leftKeyName = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "leftKey"))
-        : readStringValue(expr.arguments[1]);
+        ? readStringOrConst(
+          findObjectProp(optsExpr, "leftKey") ??
+            findObjectProp(optsExpr, "leftColumn"),
+          constStrings,
+        )
+        : readStringOrConst(expr.arguments[1], constStrings);
       const rightKeyName = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "rightKey"))
-        : readStringValue(expr.arguments[2]);
+        ? readStringOrConst(
+          findObjectProp(optsExpr, "rightKey") ??
+            findObjectProp(optsExpr, "rightColumn"),
+          constStrings,
+        )
+        : readStringOrConst(expr.arguments[2], constStrings);
       const hasIndexHint = optsExpr !== undefined &&
         (findObjectProp(optsExpr, "indexHint") !== undefined ||
           findObjectProp(optsExpr, "useIndex") !== undefined);
@@ -3340,7 +5389,7 @@ export function compilePatternSource(
         rightKeyName,
       );
 
-      if (!hasIndexHint) {
+      if (insideDefineViewDepth === 0 && !hasIndexHint) {
         const leftCol = upstream.relationSchema?.columns.find((c) =>
           c.name === leftKeyName
         );
@@ -3377,9 +5426,37 @@ export function compilePatternSource(
         leftKeySlot,
         rightKeySlot,
       });
+
+      let joinedSchema = upstream.relationSchema;
+      if (upstream.relationSchema && rightMeta.relationSchema) {
+        const combinedCols: ColumnDescriptor[] = [];
+        const usedNames = new Set<string>();
+        for (const lCol of upstream.relationSchema.columns) {
+          combinedCols.push({ ...lCol, slotId: combinedCols.length });
+          usedNames.add(lCol.name);
+        }
+        for (const rCol of rightMeta.relationSchema.columns) {
+          const colName = usedNames.has(rCol.name)
+            ? `${rightMeta.relationSchema.name}_${rCol.name}`
+            : rCol.name;
+          combinedCols.push({
+            ...rCol,
+            slotId: combinedCols.length,
+            name: colName,
+          });
+          usedNames.add(colName);
+        }
+        joinedSchema = {
+          ...upstream.relationSchema,
+          columns: combinedCols,
+        };
+      }
+
       const meta: OperatorMeta = {
         operatorId,
-        relationSchema: upstream.relationSchema,
+        baseRelationId: upstream.baseRelationId ??
+          upstream.relationSchema?.relationId,
+        relationSchema: joinedSchema,
         attachedAspectIds: [
           ...upstream.attachedAspectIds,
           ...rightMeta.attachedAspectIds,
@@ -3400,12 +5477,17 @@ export function compilePatternSource(
         : (firstArg ? [firstArg] : []);
 
       const optsExpr = asObjectLiteral(expr.arguments[1]);
-      const cardinality =
-        readStringValue(findObjectProp(optsExpr, "cardinality")) === "many"
-          ? "many"
-          : "one";
+      const cardinality = readStringOrConst(
+          findObjectProp(optsExpr, "cardinality"),
+          constStrings,
+        ) === "many"
+        ? "many"
+        : "one";
       const acceptScopeRaw = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "acceptScope"))
+        ? readStringOrConst(
+          findObjectProp(optsExpr, "acceptScope"),
+          constStrings,
+        )
         : undefined;
       const acceptScope: AcceptScope = acceptScopeRaw === "spaceOwner" ||
           acceptScopeRaw === "anySpaceMember" ||
@@ -3413,13 +5495,23 @@ export function compilePatternSource(
         ? acceptScopeRaw
         : "currentUser";
       const rowMode: RowMode = optsExpr &&
-          readStringValue(findObjectProp(optsExpr, "rowMode")) === "cleared"
+          readStringOrConst(
+              findObjectProp(optsExpr, "rowMode"),
+              constStrings,
+            ) === "cleared"
         ? "cleared"
         : "fail";
-      const capColName = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "leftCap"))
+      const explicitCapSlot = optsExpr
+        ? readNumberValue(findObjectProp(optsExpr, "leftCapSlot"))
         : undefined;
-      const leftCapSlot = resolveSlotId(
+      const capColName = optsExpr
+        ? readStringOrConst(
+          findObjectProp(optsExpr, "leftCapColumn") ??
+            findObjectProp(optsExpr, "leftCap"),
+          constStrings,
+        )
+        : undefined;
+      const leftCapSlot = explicitCapSlot ?? resolveSlotId(
         upstream.relationSchema,
         capColName,
         upstream.relationSchema?.columns.find((c) => c.kind === "cap")
@@ -3455,6 +5547,7 @@ export function compilePatternSource(
         });
         currentMeta = {
           operatorId,
+          baseRelationId: currentMeta.baseRelationId,
           relationSchema: currentMeta.relationSchema,
           attachedAspectIds: [
             ...currentMeta.attachedAspectIds,
@@ -3477,7 +5570,7 @@ export function compilePatternSource(
     ) {
       const optsExpr = asObjectLiteral(expr.arguments[0]);
       const explicitRowMode = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "rowMode"))
+        ? readStringOrConst(findObjectProp(optsExpr, "rowMode"), constStrings)
         : undefined;
       const rowMode: RowMode = method === "clearedAggregate" ||
           method === "clearedCount" ||
@@ -3488,13 +5581,18 @@ export function compilePatternSource(
       checkClearedPolicy(upstream, rowMode, expr);
 
       const groupByNames = optsExpr
-        ? readStringArray(findObjectProp(optsExpr, "groupBy"))
+        ? readStringArray(findObjectProp(optsExpr, "groupBy"), constStrings)
         : [];
       const groupBySlots = groupByNames.map((name) =>
         resolveSlotId(upstream.relationSchema, name)
       );
       const opName = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "op"))
+        ? readStringOrConst(
+          findObjectProp(optsExpr, "kind") ??
+            findObjectProp(optsExpr, "aggKind") ??
+            findObjectProp(optsExpr, "op"),
+          constStrings,
+        )
         : undefined;
       const aggKind: "count" | "sum_i64" | "sum_decimal128" =
         method === "sum" || opName === "sum_i64"
@@ -3502,14 +5600,22 @@ export function compilePatternSource(
           : opName === "sum_decimal128"
           ? "sum_decimal128"
           : "count";
-      const valColName = method === "sum"
-        ? readStringValue(expr.arguments[0])
-        : (optsExpr
-          ? readStringValue(findObjectProp(optsExpr, "value"))
-          : undefined);
-      const valueSlot = valColName !== undefined
-        ? resolveSlotId(upstream.relationSchema, valColName)
+      const explicitValSlot = optsExpr
+        ? readNumberValue(findObjectProp(optsExpr, "valueSlot"))
         : undefined;
+      const valColName = method === "sum"
+        ? readStringOrConst(expr.arguments[0], constStrings)
+        : (optsExpr
+          ? readStringOrConst(
+            findObjectProp(optsExpr, "valueColumn") ??
+              findObjectProp(optsExpr, "value"),
+            constStrings,
+          )
+          : undefined);
+      const valueSlot = explicitValSlot ??
+        (valColName !== undefined
+          ? resolveSlotId(upstream.relationSchema, valColName)
+          : undefined);
 
       const operatorId = `op_${nextOpId++}`;
       operators.push({
@@ -3521,9 +5627,34 @@ export function compilePatternSource(
         ...(valueSlot !== undefined ? { valueSlot } : {}),
         rowMode,
       });
+
+      let aggSchema = upstream.relationSchema;
+      if (upstream.relationSchema) {
+        const aggCols: ColumnDescriptor[] = [];
+        for (const gSlot of groupBySlots) {
+          const srcCol = upstream.relationSchema.columns[gSlot];
+          if (srcCol) {
+            aggCols.push({ ...srcCol, slotId: aggCols.length });
+          }
+        }
+        aggCols.push({
+          slotId: aggCols.length,
+          fieldUid: allocFieldUid(),
+          name: aggKind === "count" ? "count" : "sum",
+          kind: aggKind === "sum_decimal128" ? "decimal128" : "i64",
+          nullable: false,
+        });
+        aggSchema = {
+          ...upstream.relationSchema,
+          columns: aggCols,
+        };
+      }
+
       const meta: OperatorMeta = {
         operatorId,
-        relationSchema: upstream.relationSchema,
+        baseRelationId: upstream.baseRelationId ??
+          upstream.relationSchema?.relationId,
+        relationSchema: aggSchema,
         attachedAspectIds: upstream.attachedAspectIds,
         isBounded: true,
       };
@@ -3570,6 +5701,7 @@ export function compilePatternSource(
       });
       const meta: OperatorMeta = {
         operatorId,
+        baseRelationId: upstream.baseRelationId,
         relationSchema: upstream.relationSchema,
         attachedAspectIds: upstream.attachedAspectIds,
         isBounded: true,
@@ -3581,11 +5713,15 @@ export function compilePatternSource(
     if (method === "topK") {
       const optsExpr = asObjectLiteral(expr.arguments[0]);
       const colName = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "orderBy"))
-        : readStringValue(expr.arguments[0]);
+        ? readStringOrConst(
+          findObjectProp(optsExpr, "orderBy") ??
+            findObjectProp(optsExpr, "column"),
+          constStrings,
+        )
+        : readStringOrConst(expr.arguments[0], constStrings);
       const dirRaw = optsExpr
-        ? readStringValue(findObjectProp(optsExpr, "direction"))
-        : readStringValue(expr.arguments[1]);
+        ? readStringOrConst(findObjectProp(optsExpr, "direction"), constStrings)
+        : readStringOrConst(expr.arguments[1], constStrings);
       const limitVal = optsExpr
         ? (readNumberValue(findObjectProp(optsExpr, "limit")) ?? 50)
         : (readNumberValue(expr.arguments[2]) ?? 50);
@@ -3601,6 +5737,7 @@ export function compilePatternSource(
       });
       const meta: OperatorMeta = {
         operatorId,
+        baseRelationId: upstream.baseRelationId,
         relationSchema: upstream.relationSchema,
         attachedAspectIds: upstream.attachedAspectIds,
         isBounded: true,
@@ -3610,7 +5747,7 @@ export function compilePatternSource(
     }
 
     if (method === "distinct") {
-      const keyNames = readStringArray(expr.arguments[0]);
+      const keyNames = readStringArray(expr.arguments[0], constStrings);
       const keySlots = keyNames.length > 0
         ? keyNames.map((n) => resolveSlotId(upstream.relationSchema, n))
         : [0];
@@ -3621,15 +5758,476 @@ export function compilePatternSource(
         inputId: upstream.operatorId,
         keySlots,
       });
+
+      let distinctSchema = upstream.relationSchema;
+      if (upstream.relationSchema) {
+        const distinctCols: ColumnDescriptor[] = [];
+        for (const kSlot of keySlots) {
+          const srcCol = upstream.relationSchema.columns[kSlot];
+          if (srcCol) {
+            distinctCols.push({ ...srcCol, slotId: distinctCols.length });
+          }
+        }
+        if (distinctCols.length > 0) {
+          distinctSchema = {
+            ...upstream.relationSchema,
+            columns: distinctCols,
+          };
+        }
+      }
+
       const meta: OperatorMeta = {
         ...upstream,
         operatorId,
+        relationSchema: distinctSchema,
       };
       operatorsById.set(operatorId, meta);
       return meta;
     }
 
     return undefined;
+  };
+
+  const lowerDefineHandlerCall = (
+    call: ts.CallExpression,
+    fallbackVarName?: string,
+  ): HandlerManifest | undefined => {
+    if (loweredBuilderCalls.has(call)) return undefined;
+    loweredBuilderCalls.add(call);
+
+    const firstArg = call.arguments[0];
+    const secondArg = call.arguments[1];
+    const explicitName = readStringOrConst(firstArg, constStrings);
+    const manifestObj = explicitName !== undefined
+      ? asObjectLiteral(secondArg)
+      : asObjectLiteral(firstArg);
+    const handlerName = explicitName ??
+      (manifestObj
+        ? readStringOrConst(findObjectProp(manifestObj, "name"), constStrings)
+        : undefined) ??
+      fallbackVarName ??
+      `handler_${nextHandlerId++}`;
+
+    const cb = extractCallback(call, localFunctions);
+    if (!cb) return undefined;
+
+    const params: HandlerParamDescriptor[] = [];
+    const paramsExpr = manifestObj
+      ? findObjectProp(manifestObj, "params")
+      : undefined;
+    if (paramsExpr) {
+      const unwrappedParams = unwrapExpression(paramsExpr);
+      if (ts.isArrayLiteralExpression(unwrappedParams)) {
+        for (const el of unwrappedParams.elements) {
+          const pObj = asObjectLiteral(el);
+          if (!pObj) continue;
+          const pName = readStringOrConst(
+            findObjectProp(pObj, "name"),
+            constStrings,
+          );
+          if (!pName) continue;
+          const pKind = parseSsaValueType(
+            readStringOrConst(findObjectProp(pObj, "kind"), constStrings),
+          );
+          const pOptional =
+            readBooleanValue(findObjectProp(pObj, "optional")) ?? false;
+          const systemBinding = parseSystemBinding(
+            readStringOrConst(
+              findObjectProp(pObj, "systemBinding"),
+              constStrings,
+            ),
+          );
+          params.push({
+            name: pName,
+            kind: pKind,
+            optional: pOptional,
+            ...(systemBinding !== undefined ? { systemBinding } : {}),
+          });
+        }
+      }
+    }
+
+    const explicitReturnRaw = manifestObj
+      ? readStringOrConst(
+        findObjectProp(manifestObj, "returnType"),
+        constStrings,
+      )
+      : undefined;
+    const explicitReturnType = explicitReturnRaw !== undefined
+      ? parseSsaValueType(explicitReturnRaw)
+      : undefined;
+    const explicitMaxFuel =
+      (manifestObj
+        ? readNumberValue(findObjectProp(manifestObj, "maxFuel"))
+        : undefined) ?? DEFAULT_HANDLER_FUEL;
+
+    const lowered = lowerCallback(cb, handlerName, "handler", call, {
+      manifestParams: params,
+      explicitReturnType,
+      explicitMaxFuel,
+    });
+    if (!lowered) return undefined;
+    const ssaFn = lowered.ssaFn;
+    functionNames.set(handlerName, ssaFn.name);
+    if (fallbackVarName) {
+      functionNames.set(fallbackVarName, ssaFn.name);
+    }
+
+    let trustedSurface: HandlerManifest["trustedSurface"];
+    const tsObj = manifestObj
+      ? asObjectLiteral(findObjectProp(manifestObj, "trustedSurface"))
+      : undefined;
+    if (tsObj) {
+      const surfaceId = readStringOrConst(
+        findObjectProp(tsObj, "surfaceId"),
+        constStrings,
+      );
+      const actionId = readStringOrConst(
+        findObjectProp(tsObj, "actionId"),
+        constStrings,
+      );
+      if (surfaceId && actionId) {
+        trustedSurface = { surfaceId, actionId };
+      }
+    }
+
+    const floorArr = manifestObj
+      ? readStringArray(
+        findObjectProp(manifestObj, "requiredIntegFloor"),
+        constStrings,
+      )
+      : [];
+    const requiredIntegFloor = floorArr.length > 0 ? floorArr : undefined;
+
+    let adminMetaCheck: HandlerManifest["adminMetaCheck"];
+    const adminObj = manifestObj
+      ? asObjectLiteral(findObjectProp(manifestObj, "adminMetaCheck"))
+      : undefined;
+    if (adminObj) {
+      const relExpr = findObjectProp(adminObj, "relation") ??
+        findObjectProp(adminObj, "relationId");
+      const relSchema = resolveRelationArg(relExpr);
+      const relationId = relSchema?.relationId ?? readNumberValue(relExpr) ?? 1;
+      const resolvedSchema = relSchema ?? relationsById.get(relationId);
+      const metaKey =
+        readStringOrConst(findObjectProp(adminObj, "metaKey"), constStrings) ??
+          "admin";
+      const slotExpr = findObjectProp(adminObj, "slot") ??
+        findObjectProp(adminObj, "slotId");
+      const slotNum = readNumberValue(slotExpr);
+      const slotId = slotNum !== undefined ? slotNum : resolveSlotId(
+        resolvedSchema,
+        readStringOrConst(slotExpr, constStrings),
+        0,
+      );
+      adminMetaCheck = { relationId, metaKey, slotId };
+    }
+
+    let spaceAccessCheck: HandlerManifest["spaceAccessCheck"];
+    const accessObj = manifestObj
+      ? asObjectLiteral(findObjectProp(manifestObj, "spaceAccessCheck"))
+      : undefined;
+    if (accessObj) {
+      const relExpr = findObjectProp(accessObj, "memberRelation") ??
+        findObjectProp(accessObj, "memberRelationId") ??
+        findObjectProp(accessObj, "relation");
+      const relSchema = resolveRelationArg(relExpr);
+      const memberRelationId = relSchema?.relationId ??
+        readNumberValue(relExpr) ?? 1;
+      const resolvedSchema = relSchema ?? relationsById.get(memberRelationId);
+      const roomIdParam = readStringOrConst(
+        findObjectProp(accessObj, "roomIdParam"),
+        constStrings,
+      ) ?? "roomId";
+      const slotExpr = findObjectProp(accessObj, "accessSlot") ??
+        findObjectProp(accessObj, "accessSlotId") ??
+        findObjectProp(accessObj, "slot");
+      const slotNum = readNumberValue(slotExpr);
+      const accessSlotId = slotNum !== undefined ? slotNum : resolveSlotId(
+        resolvedSchema,
+        readStringOrConst(slotExpr, constStrings),
+        0,
+      );
+      const minLevelRaw = readStringOrConst(
+        findObjectProp(accessObj, "minLevel"),
+        constStrings,
+      );
+      const minLevel: "READ" | "WRITE" | "OWNER" =
+        minLevelRaw === "OWNER" || minLevelRaw === "WRITE"
+          ? minLevelRaw
+          : "READ";
+      spaceAccessCheck = {
+        memberRelationId,
+        roomIdParam,
+        accessSlotId,
+        minLevel,
+      };
+    }
+
+    let authoredByTupleChecks: HandlerManifest["authoredByTupleChecks"];
+    const authoredExpr = manifestObj
+      ? findObjectProp(manifestObj, "authoredByTupleChecks")
+      : undefined;
+    if (authoredExpr) {
+      const unwrappedAuth = unwrapExpression(authoredExpr);
+      if (ts.isArrayLiteralExpression(unwrappedAuth)) {
+        const checks: {
+          readonly relationId: RelationId;
+          readonly keyParam: string;
+        }[] = [];
+        for (const el of unwrappedAuth.elements) {
+          const chkObj = asObjectLiteral(el);
+          if (!chkObj) continue;
+          const relExpr = findObjectProp(chkObj, "relation") ??
+            findObjectProp(chkObj, "relationId");
+          const relSchema = resolveRelationArg(relExpr);
+          const relationId = relSchema?.relationId ??
+            readNumberValue(relExpr) ?? 1;
+          const keyParam = readStringOrConst(
+            findObjectProp(chkObj, "keyParam"),
+            constStrings,
+          ) ?? "id";
+          checks.push({ relationId, keyParam });
+        }
+        if (checks.length > 0) authoredByTupleChecks = checks;
+      }
+    }
+
+    const ownerKeyParam = manifestObj
+      ? readStringOrConst(
+        findObjectProp(manifestObj, "ownerKeyParam"),
+        constStrings,
+      )
+      : undefined;
+
+    let representsCallerCheck: HandlerManifest["representsCallerCheck"];
+    const repObj = manifestObj
+      ? asObjectLiteral(findObjectProp(manifestObj, "representsCallerCheck"))
+      : undefined;
+    if (repObj) {
+      const companionProfileSpace = readStringOrConst(
+        findObjectProp(repObj, "companionProfileSpace"),
+        constStrings,
+      );
+      if (companionProfileSpace) {
+        representsCallerCheck = { companionProfileSpace };
+      }
+    }
+
+    const manifest: HandlerManifest = {
+      name: handlerName,
+      ssaFunctionName: ssaFn.name,
+      params,
+      ...(trustedSurface !== undefined ? { trustedSurface } : {}),
+      ...(requiredIntegFloor !== undefined ? { requiredIntegFloor } : {}),
+      ...(adminMetaCheck !== undefined ? { adminMetaCheck } : {}),
+      ...(spaceAccessCheck !== undefined ? { spaceAccessCheck } : {}),
+      ...(authoredByTupleChecks !== undefined ? { authoredByTupleChecks } : {}),
+      ...(ownerKeyParam !== undefined ? { ownerKeyParam } : {}),
+      ...(representsCallerCheck !== undefined ? { representsCallerCheck } : {}),
+    };
+    handlers.push(manifest);
+    return manifest;
+  };
+
+  const lowerDefineViewCall = (
+    call: ts.CallExpression,
+    fallbackVarName?: string,
+  ): OperatorMeta | undefined => {
+    if (loweredBuilderCalls.has(call)) {
+      return fallbackVarName
+        ? bindingOperators.get(fallbackVarName)
+        : undefined;
+    }
+    loweredBuilderCalls.add(call);
+
+    const firstName = readStringOrConst(call.arguments[0], constStrings);
+    const hasExplicitName = firstName !== undefined &&
+      call.arguments.length >= 2;
+    const viewName = (hasExplicitName ? firstName : undefined) ??
+      fallbackVarName ??
+      `view_${nextViewId++}`;
+    const queryArg = hasExplicitName ? call.arguments[1] : call.arguments[0];
+    const specObj = asObjectLiteral(
+      hasExplicitName ? call.arguments[2] : call.arguments[1],
+    );
+    if (!queryArg) return undefined;
+
+    insideDefineViewDepth += 1;
+    let queryMeta: OperatorMeta | undefined;
+    try {
+      queryMeta = lowerQueryExpr(queryArg, true);
+    } finally {
+      insideDefineViewDepth -= 1;
+    }
+    if (!queryMeta) return undefined;
+
+    const baseRelationId = queryMeta.baseRelationId ??
+      queryMeta.relationSchema?.relationId ??
+      relations[0]?.relationId ??
+      1;
+    const explicitOutRel = specObj
+      ? resolveRelationArg(findObjectProp(specObj, "outputRelation"))
+      : undefined;
+    const outputColumns = explicitOutRel?.columns ??
+      queryMeta.relationSchema?.columns ??
+      relationsById.get(baseRelationId)?.columns ??
+      [];
+
+    let keyLookupSlot: SlotId | undefined;
+    if (specObj) {
+      const slotExpr = findObjectProp(specObj, "keyLookupSlot");
+      const slotNum = readNumberValue(slotExpr);
+      if (slotNum !== undefined) {
+        keyLookupSlot = slotNum;
+      } else {
+        const keyColName = readStringOrConst(
+          findObjectProp(specObj, "keyLookupColumn") ?? slotExpr,
+          constStrings,
+        );
+        if (keyColName !== undefined) {
+          keyLookupSlot = outputColumns.find((c) =>
+            c.name === keyColName
+          )?.slotId ??
+            resolveSlotId(relationsById.get(baseRelationId), keyColName, 0);
+        }
+      }
+    }
+
+    let companionProfileSlots: ViewManifest["companionProfileSlots"];
+    const compExpr = specObj
+      ? findObjectProp(specObj, "companionProfileSlots")
+      : undefined;
+    if (compExpr) {
+      const unwrappedComp = unwrapExpression(compExpr);
+      if (ts.isArrayLiteralExpression(unwrappedComp)) {
+        const parsedComp: {
+          readonly didOrCapSlot: SlotId;
+          readonly targetPrefix: string;
+        }[] = [];
+        for (const el of unwrappedComp.elements) {
+          const elObj = asObjectLiteral(el);
+          if (!elObj) continue;
+          const slotExpr = findObjectProp(elObj, "didOrCapSlot") ??
+            findObjectProp(elObj, "slot");
+          const slotNum = readNumberValue(slotExpr);
+          let didOrCapSlot = slotNum ?? 0;
+          if (slotNum === undefined) {
+            const colName = readStringOrConst(
+              findObjectProp(elObj, "didOrCapColumn") ??
+                findObjectProp(elObj, "column") ??
+                slotExpr,
+              constStrings,
+            );
+            if (colName !== undefined) {
+              didOrCapSlot = outputColumns.find((c) =>
+                c.name === colName
+              )?.slotId ?? 0;
+            }
+          }
+          const targetPrefix = readStringOrConst(
+            findObjectProp(elObj, "targetPrefix") ??
+              findObjectProp(elObj, "prefix"),
+            constStrings,
+          ) ?? "author";
+          parsedComp.push({ didOrCapSlot, targetPrefix });
+        }
+        if (parsedComp.length > 0) {
+          companionProfileSlots = parsedComp;
+        }
+      }
+    }
+
+    views.push({
+      name: viewName,
+      rootOperatorId: queryMeta.operatorId,
+      baseRelationId,
+      outputColumns,
+      ...(keyLookupSlot !== undefined ? { keyLookupSlot } : {}),
+      ...(companionProfileSlots !== undefined ? { companionProfileSlots } : {}),
+    });
+
+    const boundedMeta: OperatorMeta = {
+      ...queryMeta,
+      baseRelationId,
+      isBounded: true,
+    };
+    operatorsById.set(boundedMeta.operatorId, boundedMeta);
+    bindingOperators.set(viewName, boundedMeta);
+    if (fallbackVarName) {
+      bindingOperators.set(fallbackVarName, boundedMeta);
+    }
+    return boundedMeta;
+  };
+
+  const hasDeclarativeHandlerInside = (root: ts.Node): boolean => {
+    let found = false;
+    const scan = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) {
+        const name = n.expression.text;
+        if (
+          name === "defineHandler" ||
+          name === "defineRule" ||
+          name === "Rule"
+        ) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(n, scan);
+    };
+    scan(root);
+    return found;
+  };
+
+  const hasTopLevelReactiveWrite = (fn: FunctionLike): boolean => {
+    if (!fn.body) return false;
+    let found = false;
+    const scan = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isJsxAttribute(n) && /^on([A-Z]|cf-|-)/.test(n.name.getText())) {
+        return;
+      }
+      if (
+        n !== fn.body &&
+        ts.isCallExpression(n) &&
+        ts.isIdentifier(n.expression)
+      ) {
+        const callee = n.expression.text;
+        if (
+          callee === "defineHandler" ||
+          callee === "defineRule" ||
+          callee === "Rule" ||
+          callee === "handler" ||
+          callee === "action" ||
+          callee === "computed" ||
+          callee === "lift" ||
+          callee === "derive" ||
+          callee === "pattern"
+        ) {
+          return;
+        }
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression)
+      ) {
+        const method = n.expression.name.text;
+        if (
+          method === "set" ||
+          method === "push" ||
+          method === "update" ||
+          method === "send"
+        ) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(n, scan);
+    };
+    scan(fn.body);
+    return found;
   };
 
   const lowerStatementsAndBindings = (node: ts.Node): void => {
@@ -3639,6 +6237,18 @@ export function compilePatternSource(
     ) {
       const varName = node.name.text;
       const init = unwrapExpression(node.initializer);
+
+      if (ts.isCallExpression(init) && ts.isIdentifier(init.expression)) {
+        const callee = init.expression.text;
+        if (callee === "defineHandler") {
+          lowerDefineHandlerCall(init, varName);
+          return;
+        }
+        if (callee === "defineView") {
+          lowerDefineViewCall(init, varName);
+          return;
+        }
+      }
 
       const queryMeta = lowerQueryExpr(init);
       if (queryMeta) {
@@ -3707,15 +6317,15 @@ export function compilePatternSource(
               bindingOperators.set(varName, innerQuery);
               return;
             }
-            const ssaFn = lowerCallback(
+            const lowered = lowerCallback(
               cb,
               varName,
               callee as CallbackKind,
               init,
-              relations[0],
+              { defaultTupleSchema: relations[0] },
             );
-            if (ssaFn) {
-              functionNames.set(varName, ssaFn.name);
+            if (lowered) {
+              functionNames.set(varName, lowered.ssaFn.name);
             }
           }
           return;
@@ -3723,14 +6333,14 @@ export function compilePatternSource(
         if (callee === "handler" || callee === "action") {
           const cb = extractCallback(init, localFunctions);
           if (cb) {
-            const ssaFn = lowerCallback(
+            const lowered = lowerCallback(
               cb,
               varName,
               callee as CallbackKind,
               init,
             );
-            if (ssaFn) {
-              functionNames.set(varName, ssaFn.name);
+            if (lowered) {
+              functionNames.set(varName, lowered.ssaFn.name);
             }
           }
           return;
@@ -3749,20 +6359,28 @@ export function compilePatternSource(
         ts.isIdentifier(propInit.expression)
       ) {
         const callee = propInit.expression.text;
+        if (callee === "defineHandler") {
+          lowerDefineHandlerCall(propInit, propName);
+          return;
+        }
+        if (callee === "defineView") {
+          lowerDefineViewCall(propInit, propName);
+          return;
+        }
         if (
           (callee === "handler" || callee === "action") &&
           !functionNames.has(propName)
         ) {
           const cb = extractCallback(propInit, localFunctions);
           if (cb) {
-            const ssaFn = lowerCallback(
+            const lowered = lowerCallback(
               cb,
               propName,
               callee as CallbackKind,
               propInit,
             );
-            if (ssaFn) {
-              functionNames.set(propName, ssaFn.name);
+            if (lowered) {
+              functionNames.set(propName, lowered.ssaFn.name);
             }
           }
           return;
@@ -3772,6 +6390,14 @@ export function compilePatternSource(
 
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
       const callee = node.expression.text;
+      if (callee === "defineHandler") {
+        lowerDefineHandlerCall(node);
+        return;
+      }
+      if (callee === "defineView") {
+        lowerDefineViewCall(node);
+        return;
+      }
       if (callee === "Rule" || callee === "defineRule") {
         lowerRuleCall(node);
         return;
@@ -3781,16 +6407,23 @@ export function compilePatternSource(
         if (cb) {
           const verdict = classifyCallback(cb, "pattern");
           if (verdict.classification === "reactive-write-refactor") {
-            addDiagnostic({
-              code: "REACTIVE_WRITE_FORBIDDEN",
-              severity: "error",
-              file: options.file,
-              line: lineOf(node),
-              message: `Pattern body performs reactive write (${
-                verdict.reason ?? "reactive-write"
-              }).`,
-            });
-          } else if (verdict.classification === "legacy-compartment") {
+            const realViolation = !hasDeclarativeHandlerInside(cb) ||
+              hasTopLevelReactiveWrite(cb);
+            if (realViolation) {
+              addDiagnostic({
+                code: "REACTIVE_WRITE_FORBIDDEN",
+                severity: "error",
+                file: options.file,
+                line: lineOf(node),
+                message: `Pattern body performs reactive write (${
+                  verdict.reason ?? "reactive-write"
+                }).`,
+              });
+            }
+          } else if (
+            verdict.classification === "legacy-compartment" &&
+            !hasDeclarativeHandlerInside(cb)
+          ) {
             emitLegacy(cb, verdict.reason ?? "legacy-js", node);
           }
         }
@@ -3860,8 +6493,8 @@ export function compilePatternSource(
         ts.isArrowFunction(unwrapped) ||
         ts.isFunctionExpression(unwrapped)
       ) {
-        const ssaFn = lowerCallback(unwrapped, handlerFn, "handler", call);
-        if (ssaFn) handlerFn = ssaFn.name;
+        const lowered = lowerCallback(unwrapped, handlerFn, "handler", call);
+        if (lowered) handlerFn = lowered.ssaFn.name;
       }
     }
 
@@ -4082,6 +6715,8 @@ export function compilePatternSource(
     relations,
     operators,
     functions,
+    handlers,
+    views,
     surfaces,
     rules,
     legacyNodes,
@@ -4103,7 +6738,7 @@ export function compilePatternSource(
 /**
  * Helper for `compilePatternSource()`, which collects constant string
  * bindings (e.g. `CHAT_SEND_SURFACE = "ChatSendSurface"`) so JSX surface
- * attributes referencing them resolve deterministically.
+ * attributes and manifests referencing them resolve deterministically.
  */
 function collectConstStrings(sourceFile: ts.SourceFile): Map<string, string> {
   const result = new Map<string, string>();
@@ -4111,7 +6746,10 @@ function collectConstStrings(sourceFile: ts.SourceFile): Map<string, string> {
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
-      node.initializer
+      node.initializer &&
+      node.parent &&
+      ts.isVariableDeclarationList(node.parent) &&
+      (node.parent.flags & ts.NodeFlags.Const) !== 0
     ) {
       const unwrapped = unwrapExpression(node.initializer);
       if (
@@ -4124,6 +6762,29 @@ function collectConstStrings(sourceFile: ts.SourceFile): Map<string, string> {
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
+  return result;
+}
+
+/**
+ * Helper for `compilePatternSource()`, which collects module-level `const`
+ * scalar literals so references inside `TypedSSA` kernels and handlers resolve
+ * deterministically.
+ */
+function collectConstScalars(
+  sourceFile: ts.SourceFile,
+): Map<string, ConstScalarValue> {
+  const result = new Map<string, ConstScalarValue>();
+  for (const stmt of sourceFile.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      const val = readScalarLiteral(decl.initializer, result);
+      if (val !== undefined) {
+        result.set(decl.name.text, val);
+      }
+    }
+  }
   return result;
 }
 

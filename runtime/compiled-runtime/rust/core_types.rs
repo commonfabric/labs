@@ -34,6 +34,24 @@ pub fn canonicalize_f64(v: f64) -> f64 {
     }
 }
 
+/// Allocates an owned `String` copy without inlining slice growth at every callsite.
+#[inline(never)]
+pub fn owned_str(s: &str) -> String {
+    let mut out = String::new();
+    out.push_str(s);
+    out
+}
+
+/// Collects Unicode scalar values of `s` without monomorphizing `SpecFromIterNested`.
+#[inline(never)]
+pub fn collect_chars(s: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    for ch in s.chars() {
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -102,11 +120,13 @@ pub enum ScalarValue {
 }
 
 impl ScalarValue {
+    #[inline(never)]
     pub fn utf8(text: String) -> Self {
         let is_ascii = text.is_ascii();
         Self::Utf8 { text, is_ascii }
     }
 
+    #[inline(never)]
     pub fn matches_ssa_type(&self, expected: SsaValueType) -> bool {
         match (self, expected) {
             (Self::Null, SsaValueType::Null) => true,
@@ -315,6 +335,81 @@ pub enum SsaInstruction {
     },
     BranchIfNot { cond_reg: u32, target_pc: u32 },
     Ret { src: u32 },
+    TupleExists {
+        dst: u32,
+        relation_id: u32,
+        key_reg: u32,
+    },
+    TupleSlotIsNull {
+        dst: u32,
+        tuple_reg: u32,
+        slot_id: u16,
+    },
+    ArgIsNull {
+        dst: u32,
+        arg_index: u32,
+    },
+    AssertTrue {
+        cond_reg: u32,
+        error_code: String,
+        message: String,
+    },
+    StrTrim {
+        dst: u32,
+        src: u32,
+    },
+    StrToLower {
+        dst: u32,
+        src: u32,
+    },
+    I64ToUtf8 {
+        dst: u32,
+        src: u32,
+    },
+    Utf8ToI64 {
+        dst: u32,
+        src: u32,
+    },
+    RegexExtractAll {
+        dst: u32,
+        src: u32,
+        pattern: String,
+    },
+    StrSplitCount {
+        dst: u32,
+        src: u32,
+        sep: String,
+    },
+    StrSplitAt {
+        dst: u32,
+        src: u32,
+        sep: String,
+        index_reg: u32,
+    },
+    IsSingleEmoji {
+        dst: u32,
+        src: u32,
+    },
+    MintCap {
+        dst: u32,
+        target_space_reg: u32,
+        domain_tag: String,
+        right: CapRight,
+    },
+    CapHandleId {
+        dst: u32,
+        src: u32,
+    },
+    CapTargetSpace {
+        dst: u32,
+        src: u32,
+    },
+    MakeTuple {
+        dst: u32,
+        relation_id: u32,
+        key_reg: u32,
+        slot_values: Vec<SlotWrite>,
+    },
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -344,47 +439,50 @@ impl ByteWriter {
         Self { buf: Vec::new() }
     }
 
-    pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
+    pub fn with_capacity(_cap: usize) -> Self {
+        Self { buf: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
+    #[inline(never)]
     pub fn write_u8(&mut self, v: u8) {
         self.buf.push(v);
     }
 
+    #[inline(never)]
     pub fn write_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_raw(&v.to_le_bytes());
     }
 
     #[inline(never)]
     pub fn write_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_raw(&v.to_le_bytes());
     }
 
     #[inline(never)]
     pub fn write_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_raw(&v.to_le_bytes());
     }
 
+    #[inline(never)]
     pub fn write_i64(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_raw(&v.to_le_bytes());
     }
 
+    #[inline(never)]
     pub fn write_i128(&mut self, v: i128) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_raw(&v.to_le_bytes());
     }
 
+    #[inline(never)]
     pub fn write_f64(&mut self, v: f64) {
-        self.buf
-            .extend_from_slice(&canonicalize_f64(v).to_bits().to_le_bytes());
+        self.write_raw(&canonicalize_f64(v).to_bits().to_le_bytes());
     }
 
+    #[inline(never)]
     pub fn write_raw(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
@@ -392,7 +490,7 @@ impl ByteWriter {
     #[inline(never)]
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         self.write_u32(bytes.len() as u32);
-        self.buf.extend_from_slice(bytes);
+        self.write_raw(bytes);
     }
 
     #[inline(never)]
@@ -418,6 +516,10 @@ pub struct ByteReader<'a> {
 impl<'a> ByteReader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
     }
 
     pub fn at(bytes: &'a [u8], pos: usize) -> Result<Self, CodecError> {
@@ -815,8 +917,8 @@ pub fn decode_binary_tuple(bytes: &[u8]) -> Result<StoredTuple, CodecError> {
     let op_idx = hr.read_u32()?;
     let meta_offset = hr.read_u32()? as usize;
 
-    let mut slots = Vec::with_capacity(slot_count as usize);
-    let mut values = Vec::with_capacity(slot_count as usize);
+    let mut slots = Vec::new();
+    let mut values = Vec::new();
     for slot_id in 0..slot_count {
         let decoded = read_binary_tuple_slot(bytes, slot_id)?;
         slots.push(decoded.meta);
@@ -868,199 +970,686 @@ fn read_2u32(r: &mut ByteReader<'_>) -> Result<(u32, u32), CodecError> {
     Ok((r.read_u32()?, r.read_u32()?))
 }
 
+#[inline(never)]
+fn read_slot_writes(r: &mut ByteReader<'_>) -> Result<Vec<SlotWrite>, CodecError> {
+    let sv_count = r.read_u32()? as usize;
+    let mut slot_values = Vec::new();
+    for _ in 0..sv_count {
+        slot_values.push(SlotWrite {
+            slot_id: r.read_u16()?,
+            reg: r.read_u32()?,
+        });
+    }
+    Ok(slot_values)
+}
+
+#[inline(never)]
+fn write_slot_writes(w: &mut ByteWriter, slot_values: &[SlotWrite]) {
+    w.write_u32(slot_values.len() as u32);
+    for sv in slot_values {
+        w.write_u16(sv.slot_id);
+        w.write_u32(sv.reg);
+    }
+}
+
+/// Encodes a `TypedSsaFunction` into the binary wire frame.
+#[inline(never)]
+pub fn encode_ssa_function(w: &mut ByteWriter, func: &TypedSsaFunction) {
+    w.write_str(&func.name);
+    w.write_u8(func.role as u8);
+    w.write_u32(func.param_types.len() as u32);
+    for pt in &func.param_types {
+        w.write_u8(*pt as u8);
+    }
+    w.write_u8(func.return_type as u8);
+    w.write_u32(func.register_count);
+    w.write_u32(func.max_fuel);
+    w.write_u32(func.declared_read_relations.len() as u32);
+    for rel in &func.declared_read_relations {
+        w.write_u32(*rel);
+    }
+    w.write_u32(func.declared_write_relations.len() as u32);
+    for rel in &func.declared_write_relations {
+        w.write_u32(*rel);
+    }
+    w.write_u32(func.instructions.len() as u32);
+    for inst in &func.instructions {
+        match inst {
+            SsaInstruction::ConstNull { dst } => {
+                w.write_u8(0);
+                w.write_u32(*dst);
+            }
+            SsaInstruction::ConstBool { dst, value } => {
+                w.write_u8(1);
+                w.write_u32(*dst);
+                w.write_u8(if *value { 1 } else { 0 });
+            }
+            SsaInstruction::ConstI64 { dst, value } => {
+                w.write_u8(2);
+                w.write_u32(*dst);
+                w.write_i64(*value);
+            }
+            SsaInstruction::ConstF64 { dst, value } => {
+                w.write_u8(3);
+                w.write_u32(*dst);
+                w.write_f64(*value);
+            }
+            SsaInstruction::ConstUtf8 { dst, value } => {
+                w.write_u8(4);
+                w.write_u32(*dst);
+                w.write_str(value);
+            }
+            SsaInstruction::LoadArg {
+                dst,
+                arg_index,
+                expected_type,
+            } => {
+                w.write_u8(5);
+                w.write_u32(*dst);
+                w.write_u32(*arg_index);
+                w.write_u8(*expected_type as u8);
+            }
+            SsaInstruction::AddI64 { dst, lhs, rhs } => {
+                w.write_u8(6);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::SubI64 { dst, lhs, rhs } => {
+                w.write_u8(7);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::MulI64 { dst, lhs, rhs } => {
+                w.write_u8(8);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::DivI64 { dst, lhs, rhs } => {
+                w.write_u8(9);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::AddF64 { dst, lhs, rhs } => {
+                w.write_u8(10);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::SubF64 { dst, lhs, rhs } => {
+                w.write_u8(11);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::MulF64 { dst, lhs, rhs } => {
+                w.write_u8(12);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::DivF64 { dst, lhs, rhs } => {
+                w.write_u8(13);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::Eq { dst, lhs, rhs } => {
+                w.write_u8(14);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::LtI64 { dst, lhs, rhs } => {
+                w.write_u8(15);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::LeI64 { dst, lhs, rhs } => {
+                w.write_u8(16);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::AndBool { dst, lhs, rhs } => {
+                w.write_u8(17);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::OrBool { dst, lhs, rhs } => {
+                w.write_u8(18);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::NotBool { dst, src } => {
+                w.write_u8(19);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::StrConcat { dst, lhs, rhs } => {
+                w.write_u8(20);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::StrLenUtf16 { dst, src } => {
+                w.write_u8(21);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::StrSliceUtf16 {
+                dst,
+                src,
+                start,
+                end,
+            } => {
+                w.write_u8(22);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+                w.write_u32(*start);
+                w.write_u32(*end);
+            }
+            SsaInstruction::RegexExtract { dst, src, pattern } => {
+                w.write_u8(23);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+                w.write_str(pattern);
+            }
+            SsaInstruction::CapEq { dst, lhs, rhs } => {
+                w.write_u8(24);
+                w.write_u32(*dst);
+                w.write_u32(*lhs);
+                w.write_u32(*rhs);
+            }
+            SsaInstruction::CapNarrow {
+                dst,
+                src,
+                target_right,
+            } => {
+                w.write_u8(25);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+                w.write_u8(*target_right as u8);
+            }
+            SsaInstruction::SeededRandU64 { dst, domain_tag } => {
+                w.write_u8(26);
+                w.write_u32(*dst);
+                w.write_str(domain_tag);
+            }
+            SsaInstruction::TupleGet {
+                dst,
+                tuple_reg,
+                slot_id,
+                expected_type,
+            } => {
+                w.write_u8(27);
+                w.write_u32(*dst);
+                w.write_u32(*tuple_reg);
+                w.write_u16(*slot_id);
+                w.write_u8(*expected_type as u8);
+            }
+            SsaInstruction::ReadTuple {
+                dst,
+                relation_id,
+                key_reg,
+            } => {
+                w.write_u8(28);
+                w.write_u32(*dst);
+                w.write_u32(*relation_id);
+                w.write_u32(*key_reg);
+            }
+            SsaInstruction::WriteTuple {
+                relation_id,
+                key_reg,
+                slot_values,
+                target_max_conf_id,
+            } => {
+                w.write_u8(29);
+                w.write_u32(*relation_id);
+                w.write_u32(*key_reg);
+                write_slot_writes(w, slot_values);
+                w.write_u32(*target_max_conf_id);
+            }
+            SsaInstruction::DeleteTuple {
+                relation_id,
+                key_reg,
+                target_max_conf_id,
+            } => {
+                w.write_u8(30);
+                w.write_u32(*relation_id);
+                w.write_u32(*key_reg);
+                w.write_u32(*target_max_conf_id);
+            }
+            SsaInstruction::StageOutbox {
+                sink_name,
+                destination_reg,
+                payload_reg,
+                idempotency_key_reg,
+                target_max_conf_id,
+            } => {
+                w.write_u8(31);
+                w.write_str(sink_name);
+                w.write_u32(*destination_reg);
+                w.write_u32(*payload_reg);
+                w.write_u32(*idempotency_key_reg);
+                w.write_u32(*target_max_conf_id);
+            }
+            SsaInstruction::PcPush { cond_reg } => {
+                w.write_u8(32);
+                w.write_u32(*cond_reg);
+            }
+            SsaInstruction::PcPop => {
+                w.write_u8(33);
+            }
+            SsaInstruction::Select {
+                dst,
+                cond_reg,
+                when_true_reg,
+                when_false_reg,
+            } => {
+                w.write_u8(34);
+                w.write_u32(*dst);
+                w.write_u32(*cond_reg);
+                w.write_u32(*when_true_reg);
+                w.write_u32(*when_false_reg);
+            }
+            SsaInstruction::BranchIfNot {
+                cond_reg,
+                target_pc,
+            } => {
+                w.write_u8(35);
+                w.write_u32(*cond_reg);
+                w.write_u32(*target_pc);
+            }
+            SsaInstruction::Ret { src } => {
+                w.write_u8(36);
+                w.write_u32(*src);
+            }
+            SsaInstruction::TupleExists {
+                dst,
+                relation_id,
+                key_reg,
+            } => {
+                w.write_u8(37);
+                w.write_u32(*dst);
+                w.write_u32(*relation_id);
+                w.write_u32(*key_reg);
+            }
+            SsaInstruction::TupleSlotIsNull {
+                dst,
+                tuple_reg,
+                slot_id,
+            } => {
+                w.write_u8(38);
+                w.write_u32(*dst);
+                w.write_u32(*tuple_reg);
+                w.write_u16(*slot_id);
+            }
+            SsaInstruction::ArgIsNull { dst, arg_index } => {
+                w.write_u8(39);
+                w.write_u32(*dst);
+                w.write_u32(*arg_index);
+            }
+            SsaInstruction::AssertTrue {
+                cond_reg,
+                error_code,
+                message,
+            } => {
+                w.write_u8(40);
+                w.write_u32(*cond_reg);
+                w.write_str(error_code);
+                w.write_str(message);
+            }
+            SsaInstruction::StrTrim { dst, src } => {
+                w.write_u8(41);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::StrToLower { dst, src } => {
+                w.write_u8(42);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::I64ToUtf8 { dst, src } => {
+                w.write_u8(43);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::Utf8ToI64 { dst, src } => {
+                w.write_u8(44);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::RegexExtractAll { dst, src, pattern } => {
+                w.write_u8(45);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+                w.write_str(pattern);
+            }
+            SsaInstruction::StrSplitCount { dst, src, sep } => {
+                w.write_u8(46);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+                w.write_str(sep);
+            }
+            SsaInstruction::StrSplitAt {
+                dst,
+                src,
+                sep,
+                index_reg,
+            } => {
+                w.write_u8(47);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+                w.write_str(sep);
+                w.write_u32(*index_reg);
+            }
+            SsaInstruction::IsSingleEmoji { dst, src } => {
+                w.write_u8(48);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::MintCap {
+                dst,
+                target_space_reg,
+                domain_tag,
+                right,
+            } => {
+                w.write_u8(49);
+                w.write_u32(*dst);
+                w.write_u32(*target_space_reg);
+                w.write_str(domain_tag);
+                w.write_u8(*right as u8);
+            }
+            SsaInstruction::CapHandleId { dst, src } => {
+                w.write_u8(50);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::CapTargetSpace { dst, src } => {
+                w.write_u8(51);
+                w.write_u32(*dst);
+                w.write_u32(*src);
+            }
+            SsaInstruction::MakeTuple {
+                dst,
+                relation_id,
+                key_reg,
+                slot_values,
+            } => {
+                w.write_u8(52);
+                w.write_u32(*dst);
+                w.write_u32(*relation_id);
+                w.write_u32(*key_reg);
+                write_slot_writes(w, slot_values);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn read_u32_vec(r: &mut ByteReader<'_>) -> Result<Vec<u32>, CodecError> {
+    let count = r.read_u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(r.read_u32()?);
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn push_inst(instructions: &mut Vec<SsaInstruction>, inst: SsaInstruction) {
+    instructions.push(inst);
+}
+
+#[inline(never)]
+fn decode_one_instruction(r: &mut ByteReader<'_>) -> Result<SsaInstruction, CodecError> {
+    let op = r.read_u8()?;
+    let inst = match op {
+        0 => SsaInstruction::ConstNull { dst: r.read_u32()? },
+        1 => SsaInstruction::ConstBool {
+            dst: r.read_u32()?,
+            value: r.read_u8()? != 0,
+        },
+        2 => SsaInstruction::ConstI64 {
+            dst: r.read_u32()?,
+            value: r.read_i64()?,
+        },
+        3 => SsaInstruction::ConstF64 {
+            dst: r.read_u32()?,
+            value: r.read_f64()?,
+        },
+        4 => SsaInstruction::ConstUtf8 {
+            dst: r.read_u32()?,
+            value: r.read_str()?,
+        },
+        5 => {
+            let (dst, arg_index) = read_2u32(r)?;
+            SsaInstruction::LoadArg {
+                dst,
+                arg_index,
+                expected_type: SsaValueType::from_u8(r.read_u8()?)?,
+            }
+        }
+        6..=18 | 20 | 24 => {
+            let (dst, lhs, rhs) = read_3u32(r)?;
+            match op {
+                6 => SsaInstruction::AddI64 { dst, lhs, rhs },
+                7 => SsaInstruction::SubI64 { dst, lhs, rhs },
+                8 => SsaInstruction::MulI64 { dst, lhs, rhs },
+                9 => SsaInstruction::DivI64 { dst, lhs, rhs },
+                10 => SsaInstruction::AddF64 { dst, lhs, rhs },
+                11 => SsaInstruction::SubF64 { dst, lhs, rhs },
+                12 => SsaInstruction::MulF64 { dst, lhs, rhs },
+                13 => SsaInstruction::DivF64 { dst, lhs, rhs },
+                14 => SsaInstruction::Eq { dst, lhs, rhs },
+                15 => SsaInstruction::LtI64 { dst, lhs, rhs },
+                16 => SsaInstruction::LeI64 { dst, lhs, rhs },
+                17 => SsaInstruction::AndBool { dst, lhs, rhs },
+                18 => SsaInstruction::OrBool { dst, lhs, rhs },
+                20 => SsaInstruction::StrConcat { dst, lhs, rhs },
+                _ => SsaInstruction::CapEq { dst, lhs, rhs },
+            }
+        }
+        19 | 21 | 39 | 41..=44 | 48 | 50 | 51 => {
+            let (dst, src) = read_2u32(r)?;
+            match op {
+                19 => SsaInstruction::NotBool { dst, src },
+                21 => SsaInstruction::StrLenUtf16 { dst, src },
+                39 => SsaInstruction::ArgIsNull {
+                    dst,
+                    arg_index: src,
+                },
+                41 => SsaInstruction::StrTrim { dst, src },
+                42 => SsaInstruction::StrToLower { dst, src },
+                43 => SsaInstruction::I64ToUtf8 { dst, src },
+                44 => SsaInstruction::Utf8ToI64 { dst, src },
+                48 => SsaInstruction::IsSingleEmoji { dst, src },
+                50 => SsaInstruction::CapHandleId { dst, src },
+                _ => SsaInstruction::CapTargetSpace { dst, src },
+            }
+        }
+        22 | 34 => {
+            let (a, b) = read_2u32(r)?;
+            let (c, d) = read_2u32(r)?;
+            if op == 22 {
+                SsaInstruction::StrSliceUtf16 {
+                    dst: a,
+                    src: b,
+                    start: c,
+                    end: d,
+                }
+            } else {
+                SsaInstruction::Select {
+                    dst: a,
+                    cond_reg: b,
+                    when_true_reg: c,
+                    when_false_reg: d,
+                }
+            }
+        }
+        23 | 45 | 46 => {
+            let (dst, src) = read_2u32(r)?;
+            let s = r.read_str()?;
+            match op {
+                23 => SsaInstruction::RegexExtract {
+                    dst,
+                    src,
+                    pattern: s,
+                },
+                45 => SsaInstruction::RegexExtractAll {
+                    dst,
+                    src,
+                    pattern: s,
+                },
+                _ => SsaInstruction::StrSplitCount { dst, src, sep: s },
+            }
+        }
+        25 => {
+            let (dst, src) = read_2u32(r)?;
+            SsaInstruction::CapNarrow {
+                dst,
+                src,
+                target_right: CapRight::from_u8(r.read_u8()?)?,
+            }
+        }
+        26 => SsaInstruction::SeededRandU64 {
+            dst: r.read_u32()?,
+            domain_tag: r.read_str()?,
+        },
+        27 => {
+            let (dst, tuple_reg) = read_2u32(r)?;
+            SsaInstruction::TupleGet {
+                dst,
+                tuple_reg,
+                slot_id: r.read_u16()?,
+                expected_type: SsaValueType::from_u8(r.read_u8()?)?,
+            }
+        }
+        28 | 30 | 37 => {
+            let (a, b, c) = read_3u32(r)?;
+            match op {
+                28 => SsaInstruction::ReadTuple {
+                    dst: a,
+                    relation_id: b,
+                    key_reg: c,
+                },
+                30 => SsaInstruction::DeleteTuple {
+                    relation_id: a,
+                    key_reg: b,
+                    target_max_conf_id: c,
+                },
+                _ => SsaInstruction::TupleExists {
+                    dst: a,
+                    relation_id: b,
+                    key_reg: c,
+                },
+            }
+        }
+        29 => {
+            let (relation_id, key_reg) = read_2u32(r)?;
+            let slot_values = read_slot_writes(r)?;
+            SsaInstruction::WriteTuple {
+                relation_id,
+                key_reg,
+                slot_values,
+                target_max_conf_id: r.read_u32()?,
+            }
+        }
+        31 => {
+            let sink_name = r.read_str()?;
+            let (destination_reg, payload_reg, idempotency_key_reg) = read_3u32(r)?;
+            SsaInstruction::StageOutbox {
+                sink_name,
+                destination_reg,
+                payload_reg,
+                idempotency_key_reg,
+                target_max_conf_id: r.read_u32()?,
+            }
+        }
+        32 => SsaInstruction::PcPush {
+            cond_reg: r.read_u32()?,
+        },
+        33 => SsaInstruction::PcPop,
+        35 => {
+            let (cond_reg, target_pc) = read_2u32(r)?;
+            SsaInstruction::BranchIfNot {
+                cond_reg,
+                target_pc,
+            }
+        }
+        36 => SsaInstruction::Ret { src: r.read_u32()? },
+        38 => {
+            let (dst, tuple_reg) = read_2u32(r)?;
+            SsaInstruction::TupleSlotIsNull {
+                dst,
+                tuple_reg,
+                slot_id: r.read_u16()?,
+            }
+        }
+        40 => SsaInstruction::AssertTrue {
+            cond_reg: r.read_u32()?,
+            error_code: r.read_str()?,
+            message: r.read_str()?,
+        },
+        47 => {
+            let (dst, src) = read_2u32(r)?;
+            SsaInstruction::StrSplitAt {
+                dst,
+                src,
+                sep: r.read_str()?,
+                index_reg: r.read_u32()?,
+            }
+        }
+        49 => {
+            let (dst, target_space_reg) = read_2u32(r)?;
+            SsaInstruction::MintCap {
+                dst,
+                target_space_reg,
+                domain_tag: r.read_str()?,
+                right: CapRight::from_u8(r.read_u8()?)?,
+            }
+        }
+        52 => {
+            let (dst, relation_id, key_reg) = read_3u32(r)?;
+            SsaInstruction::MakeTuple {
+                dst,
+                relation_id,
+                key_reg,
+                slot_values: read_slot_writes(r)?,
+            }
+        }
+        _ => return Err(CodecError("unknown SSA instruction opcode")),
+    };
+    Ok(inst)
+}
+
 /// Decodes a `TypedSsaFunction` from the binary wire frame.
 #[inline(never)]
 pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, CodecError> {
     let name = r.read_str()?;
     let role = FunctionRole::from_u8(r.read_u8()?)?;
     let param_count = r.read_u32()? as usize;
-    let mut param_types = Vec::with_capacity(param_count.min(4096));
+    let mut param_types = Vec::new();
     for _ in 0..param_count {
         param_types.push(SsaValueType::from_u8(r.read_u8()?)?);
     }
     let return_type = SsaValueType::from_u8(r.read_u8()?)?;
     let register_count = r.read_u32()?;
     let max_fuel = r.read_u32()?;
-
-    let read_rel_count = r.read_u32()? as usize;
-    let mut declared_read_relations = Vec::with_capacity(read_rel_count.min(4096));
-    for _ in 0..read_rel_count {
-        declared_read_relations.push(r.read_u32()?);
-    }
-
-    let write_rel_count = r.read_u32()? as usize;
-    let mut declared_write_relations = Vec::with_capacity(write_rel_count.min(4096));
-    for _ in 0..write_rel_count {
-        declared_write_relations.push(r.read_u32()?);
-    }
+    let declared_read_relations = read_u32_vec(r)?;
+    let declared_write_relations = read_u32_vec(r)?;
 
     let inst_count = r.read_u32()? as usize;
-    let mut instructions = Vec::with_capacity(inst_count.min(65536));
+    let mut instructions = Vec::new();
     for _ in 0..inst_count {
-        let op = r.read_u8()?;
-        let inst = match op {
-            0 => SsaInstruction::ConstNull { dst: r.read_u32()? },
-            1 => SsaInstruction::ConstBool {
-                dst: r.read_u32()?,
-                value: r.read_u8()? != 0,
-            },
-            2 => SsaInstruction::ConstI64 {
-                dst: r.read_u32()?,
-                value: r.read_i64()?,
-            },
-            3 => SsaInstruction::ConstF64 {
-                dst: r.read_u32()?,
-                value: r.read_f64()?,
-            },
-            4 => SsaInstruction::ConstUtf8 {
-                dst: r.read_u32()?,
-                value: r.read_str()?,
-            },
-            5 => {
-                let (dst, arg_index) = read_2u32(r)?;
-                SsaInstruction::LoadArg {
-                    dst,
-                    arg_index,
-                    expected_type: SsaValueType::from_u8(r.read_u8()?)?,
-                }
-            }
-            6..=18 | 20 => {
-                let (dst, lhs, rhs) = read_3u32(r)?;
-                match op {
-                    6 => SsaInstruction::AddI64 { dst, lhs, rhs },
-                    7 => SsaInstruction::SubI64 { dst, lhs, rhs },
-                    8 => SsaInstruction::MulI64 { dst, lhs, rhs },
-                    9 => SsaInstruction::DivI64 { dst, lhs, rhs },
-                    10 => SsaInstruction::AddF64 { dst, lhs, rhs },
-                    11 => SsaInstruction::SubF64 { dst, lhs, rhs },
-                    12 => SsaInstruction::MulF64 { dst, lhs, rhs },
-                    13 => SsaInstruction::DivF64 { dst, lhs, rhs },
-                    14 => SsaInstruction::Eq { dst, lhs, rhs },
-                    15 => SsaInstruction::LtI64 { dst, lhs, rhs },
-                    16 => SsaInstruction::LeI64 { dst, lhs, rhs },
-                    17 => SsaInstruction::AndBool { dst, lhs, rhs },
-                    18 => SsaInstruction::OrBool { dst, lhs, rhs },
-                    _ => SsaInstruction::StrConcat { dst, lhs, rhs },
-                }
-            }
-            19 | 21 => {
-                let (dst, src) = read_2u32(r)?;
-                if op == 19 {
-                    SsaInstruction::NotBool { dst, src }
-                } else {
-                    SsaInstruction::StrLenUtf16 { dst, src }
-                }
-            }
-            22 => {
-                let (dst, src) = read_2u32(r)?;
-                let (start, end) = read_2u32(r)?;
-                SsaInstruction::StrSliceUtf16 {
-                    dst,
-                    src,
-                    start,
-                    end,
-                }
-            }
-            23 => SsaInstruction::RegexExtract {
-                dst: r.read_u32()?,
-                src: r.read_u32()?,
-                pattern: r.read_str()?,
-            },
-            24 => {
-                let (dst, lhs, rhs) = read_3u32(r)?;
-                SsaInstruction::CapEq { dst, lhs, rhs }
-            }
-            25 => {
-                let (dst, src) = read_2u32(r)?;
-                SsaInstruction::CapNarrow {
-                    dst,
-                    src,
-                    target_right: CapRight::from_u8(r.read_u8()?)?,
-                }
-            }
-            26 => SsaInstruction::SeededRandU64 {
-                dst: r.read_u32()?,
-                domain_tag: r.read_str()?,
-            },
-            27 => {
-                let (dst, tuple_reg) = read_2u32(r)?;
-                SsaInstruction::TupleGet {
-                    dst,
-                    tuple_reg,
-                    slot_id: r.read_u16()?,
-                    expected_type: SsaValueType::from_u8(r.read_u8()?)?,
-                }
-            }
-            28 => {
-                let (dst, relation_id, key_reg) = read_3u32(r)?;
-                SsaInstruction::ReadTuple {
-                    dst,
-                    relation_id,
-                    key_reg,
-                }
-            }
-            29 => {
-                let (relation_id, key_reg) = read_2u32(r)?;
-                let sv_count = r.read_u32()? as usize;
-                let mut slot_values = Vec::with_capacity(sv_count.min(4096));
-                for _ in 0..sv_count {
-                    slot_values.push(SlotWrite {
-                        slot_id: r.read_u16()?,
-                        reg: r.read_u32()?,
-                    });
-                }
-                let target_max_conf_id = r.read_u32()?;
-                SsaInstruction::WriteTuple {
-                    relation_id,
-                    key_reg,
-                    slot_values,
-                    target_max_conf_id,
-                }
-            }
-            30 => {
-                let (relation_id, key_reg, target_max_conf_id) = read_3u32(r)?;
-                SsaInstruction::DeleteTuple {
-                    relation_id,
-                    key_reg,
-                    target_max_conf_id,
-                }
-            }
-            31 => {
-                let sink_name = r.read_str()?;
-                let (destination_reg, payload_reg, idempotency_key_reg) = read_3u32(r)?;
-                SsaInstruction::StageOutbox {
-                    sink_name,
-                    destination_reg,
-                    payload_reg,
-                    idempotency_key_reg,
-                    target_max_conf_id: r.read_u32()?,
-                }
-            }
-            32 => SsaInstruction::PcPush {
-                cond_reg: r.read_u32()?,
-            },
-            33 => SsaInstruction::PcPop,
-            34 => {
-                let (dst, cond_reg) = read_2u32(r)?;
-                let (when_true_reg, when_false_reg) = read_2u32(r)?;
-                SsaInstruction::Select {
-                    dst,
-                    cond_reg,
-                    when_true_reg,
-                    when_false_reg,
-                }
-            }
-            35 => {
-                let (cond_reg, target_pc) = read_2u32(r)?;
-                SsaInstruction::BranchIfNot {
-                    cond_reg,
-                    target_pc,
-                }
-            }
-            36 => SsaInstruction::Ret { src: r.read_u32()? },
-            _ => return Err(CodecError("unknown SSA instruction opcode")),
-        };
-        instructions.push(inst);
+        push_inst(&mut instructions, decode_one_instruction(r)?);
     }
 
     Ok(TypedSsaFunction {
@@ -1077,6 +1666,7 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
 }
 
 /// Encodes a `DecodedTupleSlot` result frame `[ok=1, conf, integ, seq, has_exp, exp?, tag, ...]`.
+#[inline(never)]
 pub fn encode_decoded_slot_frame(slot: &DecodedTupleSlot) -> Vec<u8> {
     let mut w = ByteWriter::new();
     w.write_u8(1);
@@ -1095,6 +1685,7 @@ pub fn encode_decoded_slot_frame(slot: &DecodedTupleSlot) -> Vec<u8> {
     w.into_vec()
 }
 
+#[inline(never)]
 pub fn write_scalar_value(w: &mut ByteWriter, val: &ScalarValue) {
     match val {
         ScalarValue::Null => w.write_u8(TAG_NULL),
@@ -1135,8 +1726,14 @@ pub fn write_scalar_value(w: &mut ByteWriter, val: &ScalarValue) {
     }
 }
 
+#[inline(never)]
 pub fn read_scalar_value(r: &mut ByteReader<'_>) -> Result<ScalarValue, CodecError> {
     let tag = r.read_u8()?;
+    read_scalar_with_tag(r, tag)
+}
+
+#[inline(never)]
+pub fn read_scalar_with_tag(r: &mut ByteReader<'_>, tag: u8) -> Result<ScalarValue, CodecError> {
     match tag {
         TAG_NULL => Ok(ScalarValue::Null),
         TAG_BOOL => Ok(ScalarValue::Bool(r.read_u8()? != 0)),
@@ -1231,5 +1828,90 @@ mod tests {
         assert_eq!(decoded.issuer_did.as_deref(), Some("did:cf:alice"));
         assert_eq!(decoded.slots.len(), 3);
         assert_eq!(decoded.values[2], tuple.values[2]);
+    }
+
+    #[test]
+    fn ssa_function_round_trips_all_extended_opcodes() {
+        let func = TypedSsaFunction {
+            name: "extended_ops".to_string(),
+            role: FunctionRole::Handler,
+            param_types: vec![SsaValueType::Utf8],
+            return_type: SsaValueType::Tuple,
+            register_count: 20,
+            max_fuel: 200,
+            declared_read_relations: vec![1],
+            declared_write_relations: vec![2],
+            instructions: vec![
+                SsaInstruction::ArgIsNull {
+                    dst: 0,
+                    arg_index: 0,
+                },
+                SsaInstruction::AssertTrue {
+                    cond_reg: 0,
+                    error_code: "ERR_CODE".to_string(),
+                    message: "bad arg".to_string(),
+                },
+                SsaInstruction::ConstUtf8 {
+                    dst: 1,
+                    value: "  Hello,World  ".to_string(),
+                },
+                SsaInstruction::StrTrim { dst: 2, src: 1 },
+                SsaInstruction::StrToLower { dst: 3, src: 2 },
+                SsaInstruction::StrSplitCount {
+                    dst: 4,
+                    src: 3,
+                    sep: ",".to_string(),
+                },
+                SsaInstruction::I64ToUtf8 { dst: 5, src: 4 },
+                SsaInstruction::Utf8ToI64 { dst: 6, src: 5 },
+                SsaInstruction::StrSplitAt {
+                    dst: 7,
+                    src: 3,
+                    sep: ",".to_string(),
+                    index_reg: 6,
+                },
+                SsaInstruction::RegexExtractAll {
+                    dst: 8,
+                    src: 3,
+                    pattern: "[a-z]+".to_string(),
+                },
+                SsaInstruction::IsSingleEmoji { dst: 9, src: 3 },
+                SsaInstruction::TupleExists {
+                    dst: 10,
+                    relation_id: 1,
+                    key_reg: 3,
+                },
+                SsaInstruction::MintCap {
+                    dst: 11,
+                    target_space_reg: 3,
+                    domain_tag: "msg".to_string(),
+                    right: CapRight::Write,
+                },
+                SsaInstruction::CapHandleId { dst: 12, src: 11 },
+                SsaInstruction::CapTargetSpace { dst: 13, src: 11 },
+                SsaInstruction::MakeTuple {
+                    dst: 14,
+                    relation_id: 2,
+                    key_reg: 12,
+                    slot_values: vec![
+                        SlotWrite { slot_id: 0, reg: 12 },
+                        SlotWrite { slot_id: 1, reg: 13 },
+                    ],
+                },
+                SsaInstruction::TupleSlotIsNull {
+                    dst: 15,
+                    tuple_reg: 14,
+                    slot_id: 0,
+                },
+                SsaInstruction::Ret { src: 14 },
+            ],
+        };
+        let mut w = ByteWriter::new();
+        encode_ssa_function(&mut w, &func);
+        let bytes = w.into_vec();
+        let mut r = ByteReader::new(&bytes);
+        let decoded = decode_ssa_function(&mut r).expect("decode ssa");
+        assert_eq!(decoded, func);
+        assert!(r.is_eof());
     }
 }

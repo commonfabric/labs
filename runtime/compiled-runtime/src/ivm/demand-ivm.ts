@@ -51,6 +51,7 @@ import {
   isDecimal128Value,
   verifySsaFunctionReference,
   type VmLatticeConfig,
+  type WasmCoreEngine,
 } from "../vm/mod.ts";
 
 import {
@@ -107,6 +108,16 @@ export interface ViewDefinition {
 
   /** Default `AcceptScopeConfig` per `left_aspect_join` operator ID. */
   readonly acceptFilters?: Readonly<Record<string, AcceptScopeConfig>>;
+
+  /** Optional statement slot layouts keyed by `statementRelationId`. */
+  readonly statementKeyLayouts?: Readonly<
+    Record<
+      number,
+      NonNullable<RelationSchema["statementKeyLayout"]> & {
+        readonly targetKind?: RelationSchema["columns"][number]["kind"];
+      }
+    >
+  >;
 
   /** Optional Magic-Sets parameterized point-lookup key target. */
   readonly keyLookupParam?: {
@@ -262,6 +273,12 @@ export interface SubscriptionHandle {
 export interface DemandIvmEngineOptions {
   /** Maximum number of `"Parked"` views held in the bounded LRU grace cache. */
   readonly maxParkedViews?: number;
+
+  /**
+   * Optional safe-Rust WASM core engine verifying and executing `filter` and
+   * `map_project` `TypedSSA` kernels.
+   */
+  readonly wasmEngine?: WasmCoreEngine;
 }
 
 /** Custom error recognized as a per-tuple `FuelExhausted` fault by native kernels. */
@@ -531,6 +548,26 @@ function meetActiveIntegs(
   return acc ?? EMPTY_INTEG_ID;
 }
 
+/** Type guard distinguishing a `MakeTuple` `StoredTuple` from a `ScalarValue`. */
+function isStoredTupleValue(
+  value: ScalarValue | StoredTuple,
+): value is StoredTuple {
+  return (
+    isObjectNotArray(value) &&
+    "relationId" in value &&
+    typeof value.relationId === "number" &&
+    "primaryKey" in value &&
+    typeof value.primaryKey === "string" &&
+    "header" in value &&
+    "slots" in value &&
+    Array.isArray(value.slots) &&
+    "values" in value &&
+    Array.isArray(value.values) &&
+    "encodedBytes" in value &&
+    value.encodedBytes instanceof Uint8Array
+  );
+}
+
 /** Topological order of operators in `GraphIr` (sources before sinks). */
 function topoSortOperators(
   operators: readonly GraphOperator[],
@@ -589,12 +626,17 @@ function topoSortOperators(
 export class DemandIvmEngine {
   readonly #store: TupleStore;
   readonly #cfcEngine: SplitCfcEngine;
+  readonly #wasmEngine: WasmCoreEngine | undefined;
   readonly #maxParkedViews: number;
   readonly #views = new Map<string, ViewRecord>();
   readonly #parkedLru: string[] = [];
   readonly #trackedRelationSeqs = new Map<RelationId, SeqNo>();
   readonly #registeredViewers = new Map<string, RegisteredViewerProfile>();
   readonly #magicActiveKeys = new Map<RelationId, Set<string>>();
+  readonly #cachedTableCounts = new Map<
+    RelationId,
+    { readonly seq: SeqNo; readonly count: number }
+  >();
   readonly #subscribers = new Map<number, SubscriberCursor>();
   readonly #skipAuditLog: SkipAuditRecord[] = [];
   #nextSubscriberId = 1;
@@ -608,6 +650,7 @@ export class DemandIvmEngine {
   ) {
     this.#store = store;
     this.#cfcEngine = cfcEngine;
+    this.#wasmEngine = options.wasmEngine;
     this.#maxParkedViews = options.maxParkedViews ?? 64;
     if (this.#maxParkedViews < 1) {
       throw new RangeError("maxParkedViews must be >= 1");
@@ -700,7 +743,9 @@ export class DemandIvmEngine {
 
     const fnByName = new Map<string, TypedSsaFunction>();
     for (const fn of def.functions ?? []) {
-      const verifyRes = verifySsaFunctionReference(fn);
+      const verifyRes = this.#wasmEngine !== undefined
+        ? this.#wasmEngine.verifyFunction(fn)
+        : verifySsaFunctionReference(fn);
       if (!verifyRes.ok) {
         throw new Error(
           `Invalid TypedSsaFunction ${fn.name}: ${verifyRes.code} (${verifyRes.message})`,
@@ -974,8 +1019,21 @@ export class DemandIvmEngine {
         this.#magicActiveKeys.set(param.relationId, activeKeys);
       }
       activeKeys.add(lookupKey);
-      const tableCount = param.tableRowCountHint ??
-        this.#store.scanRelation(param.relationId).length;
+      let tableCount = param.tableRowCountHint;
+      if (tableCount === undefined) {
+        const relSeq = this.#currentRelationSeq(param.relationId);
+        const cached = this.#cachedTableCounts.get(param.relationId);
+        if (cached !== undefined && cached.seq === relSeq) {
+          tableCount = cached.count;
+        } else {
+          const counted = this.#store.scanRelation(param.relationId).length;
+          this.#cachedTableCounts.set(param.relationId, {
+            seq: relSeq,
+            count: counted,
+          });
+          tableCount = counted;
+        }
+      }
       if (
         tableCount > 0 &&
         activeKeys.size > MAGIC_SETS_PROMOTE_RATIO * tableCount
@@ -3046,13 +3104,22 @@ export class DemandIvmEngine {
         continue;
       }
 
+      const stmtLayout = view.def.statementKeyLayouts?.[op.statementRelationId];
       const capVal = leftTuple.values[op.leftCapSlot];
-      const candidates = isCapabilityRef(capVal)
+      const targetHandleId = isCapabilityRef(capVal)
+        ? capVal.handleId
+        : stmtLayout !== undefined && typeof capVal === "string" &&
+            capVal.length > 0
+        ? capVal
+        : undefined;
+      const candidates = targetHandleId !== undefined
         ? this.#loadStatementMatches(
           op.statementRelationId,
-          capVal.handleId,
+          targetHandleId,
           options.includeUserPartitionDid,
           options.counters,
+          stmtLayout?.targetSlot,
+          stmtLayout?.targetKind,
         )
         : [];
 
@@ -3060,7 +3127,15 @@ export class DemandIvmEngine {
       let rowConf = leftCheck.effectiveConfId;
 
       for (const stmt of candidates) {
-        if (!matchesAcceptScope(stmt.issuerDid, acceptConfig)) {
+        const stmtIssuer = stmt.issuerDid ??
+          (stmtLayout !== undefined &&
+              typeof stmt.values[stmtLayout.issuerSlot] === "string"
+            ? stmt.values[stmtLayout.issuerSlot]
+            : undefined);
+        const issuerDidStr = typeof stmtIssuer === "string"
+          ? stmtIssuer
+          : undefined;
+        if (!matchesAcceptScope(issuerDidStr, acceptConfig)) {
           continue;
         }
         const linkConf = isCapabilityRef(capVal)
@@ -3106,12 +3181,14 @@ export class DemandIvmEngine {
           stmtCheck.effectiveConfId,
           options.counters,
         );
+        const payloadSlot = stmtLayout?.payloadSlot ?? 2;
         clearedMatches.push({
-          value: stmt.values[2] ?? null,
-          issuerDid: stmt.issuerDid ?? "",
+          value: stmt.values[payloadSlot] ?? null,
+          issuerDid: issuerDidStr ?? "",
           planHash: stmt.writerPlanHash ?? "",
           presenceConfId,
-          payloadIntegId: stmt.slots[2]?.integId ?? stmt.header.derivedIntegId,
+          payloadIntegId: stmt.slots[payloadSlot]?.integId ??
+            stmt.header.derivedIntegId,
         });
       }
 
@@ -3167,9 +3244,14 @@ export class DemandIvmEngine {
     boundary: BoundaryProfile,
   ): ViewPullResult {
     const tuple = this.#store.getTuple(relationId, lookupKey, {
-      userPartitionDid: options.includeUserPartitionDid,
       counters: options.counters,
-    });
+    }) ??
+      (options.includeUserPartitionDid !== undefined
+        ? this.#store.getTuple(relationId, lookupKey, {
+          userPartitionDid: options.includeUserPartitionDid,
+          counters: options.counters,
+        })
+        : undefined);
     if (tuple === undefined) {
       return {
         status: "ok",
@@ -3221,6 +3303,23 @@ export class DemandIvmEngine {
         }
         currentTuples = next;
       }
+    }
+
+    const rootOp = view.opById.get(view.def.rootOperatorId);
+    if (rootOp?.kind === "left_aspect_join") {
+      const singleKeyState: LeftAspectJoinState = {
+        leftRows: new Map(currentTuples.map((t) => [t.primaryKey, t])),
+      };
+      return this.#evalLeftAspectJoinTier2(
+        view,
+        rootOp,
+        singleKeyState,
+        "Cold",
+        false,
+        options,
+        boundary,
+        quarantinedRows,
+      );
     }
 
     const rowMode = options.rowModeOverride ?? "fail";
@@ -3326,16 +3425,20 @@ export class DemandIvmEngine {
     } {
     const fn = view.fnByName.get(op.predicateFn);
     if (fn !== undefined) {
-      const exec = executeSsaFunctionReference({
+      const vmInput = {
         func: fn,
         eventId: `ivm:${op.operatorId}:${tuple.primaryKey}`,
+        commitSeq: tuple.updatedSeq,
         args: [{
           confId: tuple.header.derivedConfId,
           integId: tuple.header.derivedIntegId,
           value: tuple,
         }],
         lattice: this.#buildLatticeConfig(tuple, counters),
-      });
+      };
+      const exec = this.#wasmEngine !== undefined
+        ? this.#wasmEngine.executeFunction(vmInput)
+        : executeSsaFunctionReference(vmInput);
       if (!exec.ok) {
         return {
           ok: false,
@@ -3387,16 +3490,20 @@ export class DemandIvmEngine {
     } {
     const fn = view.fnByName.get(op.projectFn);
     if (fn !== undefined) {
-      const exec = executeSsaFunctionReference({
+      const vmInput = {
         func: fn,
         eventId: `ivm:${op.operatorId}:${tuple.primaryKey}`,
+        commitSeq: tuple.updatedSeq,
         args: [{
           confId: tuple.header.derivedConfId,
           integId: tuple.header.derivedIntegId,
           value: tuple,
         }],
         lattice: this.#buildLatticeConfig(tuple, counters),
-      });
+      };
+      const exec = this.#wasmEngine !== undefined
+        ? this.#wasmEngine.executeFunction(vmInput)
+        : executeSsaFunctionReference(vmInput);
       if (!exec.ok) {
         return {
           ok: false,
@@ -3405,13 +3512,43 @@ export class DemandIvmEngine {
         };
       }
       const ret = exec.returnValue!;
-      if (
-        typeof ret.value === "object" &&
-        ret.value !== null &&
-        "slots" in ret.value &&
-        "values" in ret.value
-      ) {
-        return { ok: true, tuple: ret.value as StoredTuple };
+      if (isStoredTupleValue(ret.value)) {
+        const projected = ret.value;
+        const needsRebuild = projected.encodedBytes.length === 0 ||
+          projected.createdSeq !== tuple.createdSeq ||
+          projected.opIdx !== tuple.opIdx ||
+          projected.updatedSeq !== tuple.updatedSeq;
+        if (!needsRebuild) {
+          return { ok: true, tuple: projected };
+        }
+        const rebuiltLogical: Omit<StoredTuple, "encodedBytes"> = {
+          relationId: projected.relationId,
+          descriptorId: projected.descriptorId,
+          primaryKey: projected.primaryKey,
+          createdSeq: tuple.createdSeq,
+          opIdx: tuple.opIdx,
+          updatedSeq: tuple.updatedSeq,
+          header: projected.header,
+          slots: projected.slots,
+          values: projected.values,
+          ...(projected.issuerDid !== undefined
+            ? { issuerDid: projected.issuerDid }
+            : tuple.issuerDid !== undefined
+            ? { issuerDid: tuple.issuerDid }
+            : {}),
+          ...(projected.writerPlanHash !== undefined
+            ? { writerPlanHash: projected.writerPlanHash }
+            : tuple.writerPlanHash !== undefined
+            ? { writerPlanHash: tuple.writerPlanHash }
+            : {}),
+        };
+        return {
+          ok: true,
+          tuple: {
+            ...rebuiltLogical,
+            encodedBytes: encodeBinaryTuple(rebuiltLogical),
+          },
+        };
       }
       const projectedSlots: TupleSlotMeta[] = [];
       const projectedValues: ScalarValue[] = [];
@@ -3430,7 +3567,7 @@ export class DemandIvmEngine {
         integId: ret.integId,
         lastSlotWriteSeq: tuple.updatedSeq,
       });
-      projectedValues.push(ret.value as ScalarValue);
+      projectedValues.push(ret.value);
 
       const header = createRowLabelHeader({
         declaredConfId: tuple.header.declaredConfId,
@@ -3500,8 +3637,32 @@ export class DemandIvmEngine {
       confSet.add(s.confId);
       integSet.add(s.integId);
     }
+    for (const v of tuple.values) {
+      if (isCapabilityRef(v)) {
+        confSet.add(v.linkConfId);
+        integSet.add(v.linkIntegId);
+      }
+    }
     const confs = [...confSet];
+    for (let i = 0; i < confs.length; i++) {
+      for (let j = 0; j <= i; j++) {
+        const joined = confInterner.joinConf(confs[i], confs[j], counters);
+        if (!confSet.has(joined)) {
+          confSet.add(joined);
+          confs.push(joined);
+        }
+      }
+    }
     const integs = [...integSet];
+    for (let i = 0; i < integs.length; i++) {
+      for (let j = 0; j <= i; j++) {
+        const met = integTable.meetBranchPc(integs[i], integs[j]);
+        if (!integSet.has(met)) {
+          integSet.add(met);
+          integs.push(met);
+        }
+      }
+    }
     const confJoins: [ConfClassId, ConfClassId, ConfClassId][] = [];
     for (const a of confs) {
       for (const b of confs) {
@@ -3573,31 +3734,49 @@ export class DemandIvmEngine {
     targetHandleId: string,
     includeUserPartitionDid: string | undefined,
     counters?: WorkCounters,
+    explicitTargetSlot?: SlotId,
+    targetKind?: RelationSchema["columns"][number]["kind"],
   ): StoredTuple[] {
-    const shared = this.#store.probeByTargetCap(
-      statementRelationId,
-      targetHandleId,
-      counters,
-    );
+    const matchesTarget = (t: StoredTuple): boolean => {
+      if (explicitTargetSlot === undefined) {
+        return true;
+      }
+      const val = t.values[explicitTargetSlot];
+      return isCapabilityRef(val)
+        ? val.handleId === targetHandleId
+        : val === targetHandleId;
+    };
+    const shared = targetKind !== undefined && targetKind !== "cap"
+      ? this.#store
+        .scanRelation(statementRelationId, { counters })
+        .filter(matchesTarget)
+      : this.#store
+        .probeByTargetCap(statementRelationId, targetHandleId, counters)
+        .filter(matchesTarget);
     if (includeUserPartitionDid === undefined) {
       return [...shared];
     }
+    const targetSlot = explicitTargetSlot ?? 1;
     const userMatches = this.#store instanceof InMemoryTupleStore
-      ? this.#store.probeUserPartitionByTargetCap(
-        statementRelationId,
-        targetHandleId,
-        includeUserPartitionDid,
-        counters,
-      )
+      ? this.#store
+        .probeUserPartitionByTargetCap(
+          statementRelationId,
+          targetHandleId,
+          includeUserPartitionDid,
+          counters,
+        )
+        .filter(matchesTarget)
       : this.#store
         .scanRelation(statementRelationId, {
           includeUserPartitionDid,
           counters,
         })
-        .filter((t) =>
-          isCapabilityRef(t.values[1]) &&
-          t.values[1].handleId === targetHandleId
-        );
+        .filter((t) => {
+          const val = t.values[targetSlot];
+          return isCapabilityRef(val)
+            ? val.handleId === targetHandleId
+            : explicitTargetSlot !== undefined && val === targetHandleId;
+        });
     const merged = new Map<string, StoredTuple>();
     for (const t of shared) merged.set(t.primaryKey, t);
     for (const t of userMatches) merged.set(t.primaryKey, t);

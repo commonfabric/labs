@@ -1,62 +1,35 @@
 /**
- * Faithful `FabriChatManager` & `FabriChatRoom` pattern sources plus a compiled
- * relational workspace featuring opaque `of:fid1:...` entity IDs,
- * `CapabilityRef` message/thread/quote/reaction references, all 8 reviewed
- * `<TrustedSurface>` actions, kernel `authored-by` integrity ownership,
- * per-room `SpaceAccess` (`OWNER` / `WRITE` / `READ` / `NONE`), flat-thread
- * `checkedReply` confinement, single-emoji validation, and `Confidential`
- * per-user manager catalogs.
+ * Typed client workspace for the pure untrusted `FabriChatManager`
+ * (`patterns/fabrichat-manager.tsx`) and `FabriChatRoom`
+ * (`patterns/fabrichat-room.tsx`) pattern modules, compiling both `.tsx`
+ * sources via `compilePatternSource()` and executing all 8 `<TrustedSurface>`
+ * gesture mutations, `SpaceAccess` checks, kernel `authored-by` checks, `.uhot`
+ * per-user `UserCatalog` partitions, and incremental views exclusively through
+ * `PlanBundleRuntime`.
  */
 
-import { cfcAtom } from "@commonfabric/api/cfc";
+import { blake3 } from "@noble/hashes/blake3.js";
 
-import {
-  type ActorContext,
-  type BoundaryProfile,
-  createRowLabelHeader,
-  EMPTY_INTEG_ID,
-  PUBLIC_CONF_ID,
-  SplitCfcEngine,
-} from "../cfc/mod.ts";
+import type { SplitCfcEngine } from "../cfc/mod.ts";
 import { compilePatternSource } from "../compiler/mod.ts";
-import { StatementUniverseManager } from "../ivm/mod.ts";
-import { SpaceSecurityPlane, SqliteTupleStore } from "../store/mod.ts";
+import {
+  PlanBundleRuntime,
+  type SeedTupleEntry,
+  type TrustedGestureOverride,
+} from "../runtime/mod.ts";
+import type { SqliteTupleStore } from "../store/mod.ts";
 import type {
   CapabilityRef,
-  CommitWaveInput,
   ConfClassId,
-  IntegRecordId,
   PlanBundle,
-  RelationId,
-  RelationSchema,
-  RowLabelHeader,
   ScalarValue,
-  StoredTuple,
-  TypedSsaFunction,
+  TupleStore,
   WorkCounters,
-  ZSetDelta,
 } from "../types.ts";
-import { createWorkCounters } from "../types.ts";
 import {
-  type TrustedChromeVisualState,
-  TrustedSurfaceHostChrome,
-  TrustedSurfacePolicyError,
-  TrustedSurfaceVerifier,
-} from "../ui/mod.ts";
-import {
-  encodeBinaryTuple,
-  isCapabilityRef,
-  WasmCoreEngine,
-} from "../vm/mod.ts";
-import {
-  authoredByAtom,
-  capRefEquals,
-  hydratePersistedIntegTable,
+  encodeBase64UrlNoPad,
   makeEntityCapRef,
-  mintEntityId,
   normalizeEntityId,
-  readPrincipalClaimFromInteg,
-  recordTupleIntegPrincipal,
 } from "./entity-id.ts";
 import {
   ALICE_DID,
@@ -101,6 +74,25 @@ export const SAME_NAME_MARK_LENGTH = 6;
 /** Most code points shown in an automatically excerpted thread title. */
 export const THREAD_EXCERPT_LENGTH = 50;
 
+/** Pure untrusted `.tsx` pattern source for `FabriChatManager`. */
+export const FABRICHAT_MANAGER_PATTERN_SOURCE: string = Deno.readTextFileSync(
+  new URL("../../patterns/fabrichat-manager.tsx", import.meta.url),
+);
+
+/** Pure untrusted `.tsx` pattern source for `FabriChatRoom`. */
+export const FABRICHAT_ROOM_PATTERN_SOURCE: string = Deno.readTextFileSync(
+  new URL("../../patterns/fabrichat-room.tsx", import.meta.url),
+);
+
+const PUBLIC_CONF: ConfClassId = 0;
+const TEAM_ENG_CONF: ConfClassId = 1;
+const OWNER_PRIVATE_CONF: ConfClassId = 2;
+const TEAM_ENG_ATOM = "team-eng";
+const OWNER_PRIVATE_ATOM = "owner-private";
+
+const REACTION_FIELD_SEP = "||CF||";
+const UTF8_ENCODER = new TextEncoder();
+
 /** Where a reply appears inside a room (`"main" | "thread" | "both"`). */
 export type ShownIn = "main" | "thread" | "both";
 
@@ -128,7 +120,7 @@ export interface TrustedChatGestureOverride {
   readonly containsIframe?: boolean;
 
   /** Override visual chrome state (`dwellMs`, `opacity`, etc.). */
-  readonly visualState?: Partial<TrustedChromeVisualState>;
+  readonly visualState?: TrustedGestureOverride["visualState"];
 
   /** Override gesture nonce for replay testing. */
   readonly gestureNonce?: string;
@@ -660,532 +652,59 @@ export function reactionTalliesOf(
   });
 }
 
-/** Verbatim Common Fabric TSX source for `patterns/system/fabrichat/manager.tsx`. */
-export const FABRICHAT_MANAGER_PATTERN_SOURCE = `
-import {
-  computed,
-  Default,
-  handler,
-  NAME,
-  pattern,
-  PerSession,
-  PerUser,
-  UI,
-  wish,
-  Writable,
-} from "commonfabric";
-
-export const CHAT_START_SURFACE = "ChatStartSurface";
-export const CHAT_START_ACTION = "ChatStart";
-
-export interface RoomCatalogEntry {
-  id: string;
-  title: string;
-  kind: string;
-  state: string;
+interface IndexedRoomRecord {
+  readonly id: string;
+  readonly spaceDid: string;
+  readonly cellCap: CapabilityRef;
+  readonly slug: string;
+  readonly title: string;
+  readonly kind: "group" | "direct";
+  readonly joinable: boolean;
+  readonly requiresTeamEng: boolean;
+  readonly ownersMayObliterate: boolean;
+  readonly ownerDid: string;
+  readonly createdAt: string;
 }
 
-export interface ManagerInput {
-  rooms: Writable<RoomCatalogEntry[] | Default<RoomCatalogEntry[], []>>;
-  savedStates: PerUser<Record<string, string> | Default<Record<string, string>, {}>>;
-  draftRoomTitle: PerSession<string | Default<string, "">>;
+interface StoredReactionMeta {
+  readonly reactionId: string;
+  readonly roomId: string;
+  readonly roomSpaceDid: string;
+  readonly messageId: string;
+  readonly emoji: string;
+  readonly issuerDid: string;
+  readonly authorProfile?: string;
+  readonly sentAt: bigint;
 }
 
-export interface ManagerOutput {
-  rooms: RoomCatalogEntry[];
-  activeRooms: RoomCatalogEntry[];
+interface FabriChatWorkspaceInit {
+  readonly runtime: PlanBundleRuntime;
+  readonly managerBundle: PlanBundle;
+  readonly profiles: CompiledProfileWorkspace | undefined;
 }
 
-const startGroupRoom = handler<
-  { id: string; title: string },
-  { rooms: Writable<RoomCatalogEntry[]> }
->((event, state) => {
-  const clean = event.title.trim();
-  if (clean.length > 0) {
-    state.rooms.push({
-      id: event.id,
-      title: clean,
-      kind: "group",
-      state: "saved",
-    });
-  }
-});
+function isSqliteTupleStore(store: TupleStore): store is SqliteTupleStore {
+  return "dbPath" in store && "readSnapshotAtSeq" in store;
+}
 
-export default pattern<ManagerInput, ManagerOutput>(({
-  rooms,
-  savedStates,
-  draftRoomTitle,
-}) => {
-  const profileWish = wish({ query: "#profile" });
-  const activeRooms = computed(() =>
-    rooms.get().filter((r) => r.state === "saved").slice(0, 50)
+function isCapValue(value: ScalarValue | undefined): value is CapabilityRef {
+  return typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "kind" in value &&
+    value.kind === "cap";
+}
+
+function deriveDeterministicEntityId(
+  spaceDid: string,
+  causeTag: string,
+  opIdx: number,
+): string {
+  const digest = blake3(
+    UTF8_ENCODER.encode(`${spaceDid}\0${causeTag}\0${opIdx}`),
   );
-
-  return {
-    [NAME]: "FabriChat",
-    [UI]: (
-      <cf-theme>
-        <cf-screen
-          data-ui-pattern={CHAT_START_SURFACE}
-          data-ui-event-integrity={CHAT_START_SURFACE}
-        >
-          <cf-profile-badge $profile={profileWish.result} />
-          <cf-input $value={draftRoomTitle} />
-          <cf-button
-            data-ui-action={CHAT_START_ACTION}
-            onClick={startGroupRoom({ id: "of:fid1:seed", title: draftRoomTitle })}
-          >
-            New Group Chat
-          </cf-button>
-          <div>
-            {activeRooms.map((room) => (
-              <cf-card>
-                <span>{room.title}</span>
-              </cf-card>
-            ))}
-          </div>
-        </cf-screen>
-      </cf-theme>
-    ),
-    rooms,
-    activeRooms,
-  };
-});
-`;
-
-/** Verbatim Common Fabric TSX source for `patterns/system/fabrichat/room.tsx`. */
-export const FABRICHAT_ROOM_PATTERN_SOURCE = `
-import {
-  computed,
-  Default,
-  handler,
-  NAME,
-  pattern,
-  PerSession,
-  UI,
-  wish,
-  Writable,
-} from "commonfabric";
-
-export const CHAT_SEND_SURFACE = "ChatSendSurface";
-export const CHAT_SEND_ACTION = "ChatSend";
-export const CHAT_EDIT_SURFACE = "ChatEditSurface";
-export const CHAT_EDIT_ACTION = "ChatEdit";
-export const CHAT_DELETE_SURFACE = "ChatDeleteSurface";
-export const CHAT_DELETE_ACTION = "ChatDelete";
-export const CHAT_OBLITERATE_SURFACE = "ChatObliterateSurface";
-export const CHAT_OBLITERATE_ACTION = "ChatObliterate";
-export const CHAT_REACT_SURFACE = "ChatReactSurface";
-export const CHAT_REACT_ACTION = "ChatReact";
-export const CHAT_UNREACT_ACTION = "ChatUnreact";
-export const CHAT_ADD_MEMBER_SURFACE = "ChatAddMemberSurface";
-export const CHAT_ADD_MEMBER_ACTION = "ChatAddMember";
-export const CHAT_RETITLE_SURFACE = "ChatRetitleSurface";
-export const CHAT_RETITLE_ACTION = "ChatRetitle";
-
-export interface ChatMessage {
-  id: string;
-  body: string;
-  authorProfile: string;
-  sentAtNsec: number;
+  return `of:fid1:${encodeBase64UrlNoPad(digest)}`;
 }
-
-export interface ChatReactionRow {
-  id: string;
-  messageId: string;
-  emoji: string;
-  issuerDid: string;
-}
-
-export interface RoomInput {
-  title: Writable<string | Default<string, "Room">>;
-  messages: Writable<ChatMessage[] | Default<ChatMessage[], []>>;
-  participants: Writable<string[] | Default<string[], []>>;
-  reactions: Statement<ChatReactionRow[] | Default<ChatReactionRow[], []>>;
-  draftBody: PerSession<string | Default<string, "">>;
-}
-
-export interface RoomOutput {
-  title: string;
-  messages: ChatMessage[];
-  reactions: ChatReactionRow[];
-}
-
-const sendMessage = handler<
-  { id: string; body: string; authorProfile: string },
-  { messages: Writable<ChatMessage[]> }
->((event, state) => {
-  const clean = event.body.trim();
-  const ts = Date.now();
-  if (clean.length > 0) {
-    state.messages.push({
-      id: event.id,
-      body: clean,
-      authorProfile: event.authorProfile,
-      sentAtNsec: ts,
-    });
-  }
-});
-
-const editMessage = handler<
-  { id: string; body: string },
-  { messages: Writable<Record<string, ChatMessage>> }
->((event, state) => {
-  const clean = event.body.trim();
-  const existing = state.messages.elementById(event.id).get();
-  if (existing && clean.length > 0) {
-    state.messages.elementById(event.id).set({
-      id: event.id,
-      body: clean,
-      authorProfile: existing.authorProfile,
-      sentAtNsec: existing.sentAtNsec,
-    });
-  }
-});
-
-export default pattern<RoomInput, RoomOutput>(({
-  title,
-  messages,
-  participants,
-  reactions,
-  draftBody,
-}) => {
-  const profileWish = wish({ query: "#profile" });
-  const visibleMessages = computed(() =>
-    messages.get().slice(0, 100)
-  );
-  const tallies = computed(() => reactionTalliesOf(reactions.get()));
-
-  return {
-    [NAME]: computed(() => title.get()),
-    [UI]: (
-      <cf-theme>
-        <cf-screen>
-          <header
-            data-ui-pattern={CHAT_RETITLE_SURFACE}
-            data-ui-event-integrity={CHAT_RETITLE_SURFACE}
-          >
-            <h1>{title}</h1>
-            <cf-button data-ui-action={CHAT_RETITLE_ACTION}>Rename</cf-button>
-          </header>
-          <div
-            data-ui-pattern={CHAT_ADD_MEMBER_SURFACE}
-            data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
-          >
-            <cf-button data-ui-action={CHAT_ADD_MEMBER_ACTION}>Add member</cf-button>
-          </div>
-          <section>
-            {visibleMessages.map((msg) => (
-              <cf-card>
-                <span>{msg.body}</span>
-                <cf-button
-                  data-ui-pattern={CHAT_EDIT_SURFACE}
-                  data-ui-action={CHAT_EDIT_ACTION}
-                >
-                  Edit
-                </cf-button>
-                <cf-button
-                  data-ui-pattern={CHAT_DELETE_SURFACE}
-                  data-ui-action={CHAT_DELETE_ACTION}
-                >
-                  Delete
-                </cf-button>
-                <cf-button
-                  data-ui-pattern={CHAT_OBLITERATE_SURFACE}
-                  data-ui-action={CHAT_OBLITERATE_ACTION}
-                >
-                  Remove
-                </cf-button>
-                <cf-button
-                  data-ui-pattern={CHAT_REACT_SURFACE}
-                  data-ui-action={CHAT_REACT_ACTION}
-                >
-                  👍
-                </cf-button>
-                <cf-button
-                  data-ui-pattern={CHAT_REACT_SURFACE}
-                  data-ui-action={CHAT_UNREACT_ACTION}
-                >
-                  Unreact
-                </cf-button>
-              </cf-card>
-            ))}
-          </section>
-          <footer
-            data-ui-pattern={CHAT_SEND_SURFACE}
-            data-ui-event-integrity={CHAT_SEND_SURFACE}
-          >
-            <cf-profile-badge $profile={profileWish.result} />
-            <cf-message-input $value={draftBody} />
-            <cf-button
-              data-ui-action={CHAT_SEND_ACTION}
-              onClick={sendMessage({ id: "of:fid1:draft", body: draftBody, authorProfile: "me" })}
-            >
-              Send
-            </cf-button>
-          </footer>
-        </cf-screen>
-      </cf-theme>
-    ),
-    title,
-    messages,
-    reactions,
-  };
-});
-`;
-
-const ROOM_REL_ID = 30;
-const MSG_REL_ID = 31;
-const REACTION_REL_ID = 32;
-const ROOM_ABOUT_REL_ID = 33;
-const THREAD_INFO_REL_ID = 34;
-const USER_CATALOG_REL_ID = 35;
-const FABRICHAT_UNIVERSE_ID = "universe:fabrichat";
-const TEAM_ENG_CONCEPT = "https://commonfabric.org/team/TeamEng";
-
-const ROOM_SCHEMA: RelationSchema = {
-  relationId: ROOM_REL_ID,
-  descriptorId: 1,
-  name: "rooms",
-  tableKind: "relation",
-  primaryKeyFieldUids: [300],
-  columns: [
-    { slotId: 0, fieldUid: 300, name: "id", kind: "utf8", nullable: false },
-    { slotId: 1, fieldUid: 301, name: "slug", kind: "utf8", nullable: false },
-    { slotId: 2, fieldUid: 302, name: "title", kind: "utf8", nullable: false },
-    { slotId: 3, fieldUid: 303, name: "kind", kind: "utf8", nullable: false },
-    {
-      slotId: 4,
-      fieldUid: 304,
-      name: "joinable",
-      kind: "bool",
-      nullable: false,
-    },
-    {
-      slotId: 5,
-      fieldUid: 305,
-      name: "requiresTeamEng",
-      kind: "bool",
-      nullable: false,
-    },
-    {
-      slotId: 6,
-      fieldUid: 306,
-      name: "ownerDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 7,
-      fieldUid: 307,
-      name: "membersJson",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 8,
-      fieldUid: 308,
-      name: "createdAt",
-      kind: "utf8",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const ROOM_ABOUT_SCHEMA: RelationSchema = {
-  relationId: ROOM_ABOUT_REL_ID,
-  descriptorId: 1,
-  name: "room_about",
-  tableKind: "relation",
-  primaryKeyFieldUids: [330],
-  columns: [
-    { slotId: 0, fieldUid: 330, name: "roomId", kind: "utf8", nullable: false },
-    {
-      slotId: 1,
-      fieldUid: 331,
-      name: "spaceDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 332, name: "kind", kind: "utf8", nullable: false },
-    {
-      slotId: 3,
-      fieldUid: 333,
-      name: "joinable",
-      kind: "bool",
-      nullable: false,
-    },
-    {
-      slotId: 4,
-      fieldUid: 334,
-      name: "ownersMayObliterate",
-      kind: "bool",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const THREAD_INFO_SCHEMA: RelationSchema = {
-  relationId: THREAD_INFO_REL_ID,
-  descriptorId: 1,
-  name: "thread_info",
-  tableKind: "relation",
-  primaryKeyFieldUids: [340],
-  columns: [
-    {
-      slotId: 0,
-      fieldUid: 340,
-      name: "threadKey",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 1, fieldUid: 341, name: "roomId", kind: "utf8", nullable: false },
-    {
-      slotId: 2,
-      fieldUid: 342,
-      name: "rootCap",
-      kind: "cap",
-      nullable: false,
-    },
-    { slotId: 3, fieldUid: 343, name: "title", kind: "utf8", nullable: false },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const USER_CATALOG_SCHEMA: RelationSchema = {
-  relationId: USER_CATALOG_REL_ID,
-  descriptorId: 1,
-  name: "user_catalog",
-  tableKind: "relation",
-  primaryKeyFieldUids: [350],
-  columns: [
-    {
-      slotId: 0,
-      fieldUid: 350,
-      name: "catalogKey",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 1,
-      fieldUid: 351,
-      name: "ownerDid",
-      kind: "utf8",
-      nullable: false,
-    },
-    { slotId: 2, fieldUid: 352, name: "roomId", kind: "utf8", nullable: false },
-    {
-      slotId: 3,
-      fieldUid: 353,
-      name: "roomCap",
-      kind: "cap",
-      nullable: false,
-    },
-    { slotId: 4, fieldUid: 354, name: "state", kind: "utf8", nullable: false },
-    {
-      slotId: 5,
-      fieldUid: 355,
-      name: "lastTitle",
-      kind: "utf8",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const MSG_SCHEMA: RelationSchema = {
-  relationId: MSG_REL_ID,
-  descriptorId: 1,
-  name: "messages",
-  tableKind: "relation",
-  primaryKeyFieldUids: [310],
-  columns: [
-    { slotId: 0, fieldUid: 310, name: "id", kind: "utf8", nullable: false },
-    { slotId: 1, fieldUid: 311, name: "roomId", kind: "utf8", nullable: false },
-    {
-      slotId: 2,
-      fieldUid: 312,
-      name: "authorProfile",
-      kind: "utf8",
-      nullable: true,
-    },
-    { slotId: 3, fieldUid: 313, name: "body", kind: "utf8", nullable: true },
-    {
-      slotId: 4,
-      fieldUid: 314,
-      name: "sentAtNsec",
-      kind: "i64",
-      nullable: false,
-    },
-    {
-      slotId: 5,
-      fieldUid: 315,
-      name: "editedAtNsec",
-      kind: "i64",
-      nullable: true,
-    },
-    {
-      slotId: 6,
-      fieldUid: 316,
-      name: "replyToJson",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 7,
-      fieldUid: 317,
-      name: "topicMentionsJson",
-      kind: "utf8",
-      nullable: false,
-    },
-    {
-      slotId: 8,
-      fieldUid: 318,
-      name: "attachmentsJson",
-      kind: "utf8",
-      nullable: false,
-    },
-  ],
-  skipPolicy: "forbidden",
-  sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-  announcedAcrossSpaces: false,
-  writeAuthorizedPrincipals: ["*"],
-};
-
-const MSG_EXTRACT_MENTION_FN: TypedSsaFunction = {
-  name: "fabrichat_extract_mention",
-  role: "kernel",
-  paramTypes: ["utf8"],
-  returnType: "utf8",
-  registerCount: 2,
-  maxFuel: 10_000,
-  declaredReadRelations: [],
-  declaredWriteRelations: [],
-  instructions: [
-    { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
-    {
-      op: "regex_extract",
-      dst: 1,
-      src: 0,
-      pattern: "@top/[0-9]+",
-    },
-    { op: "ret", src: 1 },
-  ],
-};
 
 function roomSpaceDidFor(roomId: string): string {
   return `did:key:space:fabrichat-room:${normalizeEntityId(roomId)}`;
@@ -1196,289 +715,91 @@ function messageCapRef(roomSpaceDid: string, messageId: string): CapabilityRef {
     spaceDid: roomSpaceDid,
     entityId: messageId,
     right: "read",
+    linkConfId: PUBLIC_CONF,
   });
-}
-
-function slotStr(tuple: StoredTuple, idx: number): string {
-  const v = tuple.values[idx];
-  return typeof v === "string" ? v : "";
-}
-
-function slotOptStr(tuple: StoredTuple, idx: number): string | undefined {
-  const v = tuple.values[idx];
-  return typeof v === "string" ? v : undefined;
-}
-
-function slotCap(tuple: StoredTuple, idx: number): CapabilityRef | undefined {
-  const v = tuple.values[idx];
-  return isCapabilityRef(v) ? v : undefined;
-}
-
-function slotBigInt(tuple: StoredTuple, idx: number): bigint {
-  const v = tuple.values[idx];
-  if (typeof v === "bigint") return v;
-  return typeof v === "number" ? BigInt(v) : 0n;
-}
-
-function slotOptBigInt(tuple: StoredTuple, idx: number): bigint | undefined {
-  const v = tuple.values[idx];
-  if (typeof v === "bigint" && v > 0n) return v;
-  if (typeof v === "number" && v > 0) return BigInt(v);
-  return undefined;
-}
-
-function slotBool(tuple: StoredTuple, idx: number): boolean {
-  return tuple.values[idx] === true;
 }
 
 function toRoomKind(val: string): "group" | "direct" {
   return val === "direct" ? "direct" : "group";
 }
 
+function toAccessLevel(val: string): RoomAccessLevel {
+  if (val === "OWNER" || val === "WRITE" || val === "READ") return val;
+  return "NONE";
+}
+
 function toCatalogState(val: string): "saved" | "archived" {
   return val === "archived" ? "archived" : "saved";
 }
 
-function parseStringArray(raw: string): string[] {
-  if (!raw) return [];
-  const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed)) return [];
-  const out: string[] = [];
-  for (const item of parsed) {
-    if (typeof item === "string") out.push(item);
+function toShownIn(val: string): ShownIn {
+  if (val === "thread" || val === "both") return val;
+  return "main";
+}
+
+function parseTopicMentionsField(raw: string): readonly string[] {
+  if (raw.length === 0) return [];
+  const out = new Set<string>();
+  const re = /top\/[0-9]+/g;
+  for (const m of raw.matchAll(re)) {
+    if (m[0].length > 0) {
+      out.add(m[0]);
+    }
   }
-  return out;
+  return [...out];
 }
 
-function serializeReplyTo(replyTo: ChatReplyTo | undefined): string {
-  if (replyTo === undefined) return "{}";
-  return JSON.stringify({
-    ...(replyTo.thread !== undefined ? { thread: replyTo.thread } : {}),
-    ...(replyTo.threadCap !== undefined
-      ? {
-        threadSpaceDid: replyTo.threadCap.targetSpaceDid,
-        threadHandleId: replyTo.threadCap.handleId,
-      }
-      : {}),
-    ...(replyTo.quotes !== undefined ? { quotes: replyTo.quotes } : {}),
-    ...(replyTo.quotesCap !== undefined
-      ? {
-        quotesSpaceDid: replyTo.quotesCap.targetSpaceDid,
-        quotesHandleId: replyTo.quotesCap.handleId,
-      }
-      : {}),
-    shownIn: replyTo.shownIn,
-  });
-}
-
-function parseReplyTo(
-  raw: string,
-  defaultRoomSpaceDid: string,
-): ChatReplyTo | undefined {
-  if (!raw || raw === "{}") return undefined;
-  const parsed: unknown = JSON.parse(raw);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return undefined;
+function parseStringArray(raw: string): readonly string[] {
+  if (raw.length === 0 || raw === "[]") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === "string") out.push(item);
+    }
+    return out;
+  } catch {
+    return [];
   }
-  const fields = new Map<string, unknown>(Object.entries(parsed));
-  const shownRaw = fields.get("shownIn");
-  const shownIn: ShownIn = shownRaw === "thread" || shownRaw === "both"
-    ? shownRaw
-    : "main";
-  const threadRaw = fields.get("thread");
-  const quotesRaw = fields.get("quotes");
-  const threadSpaceRaw = fields.get("threadSpaceDid");
-  const threadHandleRaw = fields.get("threadHandleId");
-  const quotesSpaceRaw = fields.get("quotesSpaceDid");
-  const quotesHandleRaw = fields.get("quotesHandleId");
-
-  const thread = typeof threadHandleRaw === "string"
-    ? threadHandleRaw
-    : typeof threadRaw === "string"
-    ? threadRaw
-    : undefined;
-  const quotes = typeof quotesHandleRaw === "string"
-    ? quotesHandleRaw
-    : typeof quotesRaw === "string"
-    ? quotesRaw
-    : undefined;
-
-  const threadCap = thread !== undefined
-    ? makeEntityCapRef({
-      spaceDid: typeof threadSpaceRaw === "string"
-        ? threadSpaceRaw
-        : defaultRoomSpaceDid,
-      entityId: thread,
-    })
-    : undefined;
-  const quotesCap = quotes !== undefined
-    ? makeEntityCapRef({
-      spaceDid: typeof quotesSpaceRaw === "string"
-        ? quotesSpaceRaw
-        : defaultRoomSpaceDid,
-      entityId: quotes,
-    })
-    : undefined;
-
-  return {
-    ...(thread !== undefined ? { thread } : {}),
-    ...(threadCap !== undefined ? { threadCap } : {}),
-    ...(quotes !== undefined ? { quotes } : {}),
-    ...(quotesCap !== undefined ? { quotesCap } : {}),
-    shownIn,
-  };
 }
 
-function parseReaction(
+function parseReactionPayload(
   raw: string,
-  fallbackStatementId: string,
+  fallbackReactionId: string,
 ): ChatReaction | undefined {
-  const parsed: unknown = JSON.parse(raw);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return undefined;
+  if (raw.includes(REACTION_FIELD_SEP)) {
+    const parts = raw.split(REACTION_FIELD_SEP);
+    if (parts.length < 5) return undefined;
+    const sentAt = /^-?[0-9]+$/.test(parts[4]) ? BigInt(parts[4]) : 0n;
+    return {
+      id: parts[0].length > 0 ? parts[0] : fallbackReactionId,
+      emoji: parts[1],
+      reactorDid: parts[2],
+      ...(parts[3].length > 0 ? { authorProfile: parts[3] } : {}),
+      sentAt,
+    };
   }
-  const fields = new Map<string, unknown>(Object.entries(parsed));
-  const emoji = fields.get("emoji");
-  const reactorDid = fields.get("reactorDid");
-  if (typeof emoji !== "string" || typeof reactorDid !== "string") {
-    return undefined;
-  }
-  const idRaw = fields.get("id");
-  const authorProfileRaw = fields.get("authorProfile");
-  const sentAtRaw = fields.get("sentAt");
-  const sentAt = typeof sentAtRaw === "bigint"
-    ? sentAtRaw
-    : typeof sentAtRaw === "number"
-    ? BigInt(sentAtRaw)
-    : typeof sentAtRaw === "string"
-    ? BigInt(sentAtRaw)
-    : 0n;
-  return {
-    id: typeof idRaw === "string" && idRaw.length > 0
-      ? idRaw
-      : fallbackStatementId,
-    emoji,
-    reactorDid,
-    ...(typeof authorProfileRaw === "string" && authorProfileRaw.length > 0
-      ? { authorProfile: authorProfileRaw }
-      : {}),
-    sentAt,
-  };
-}
-
-function makeChatActorContext(principal: string, nowSec: number): ActorContext {
-  return {
-    viewerPrincipal: principal,
-    trustsFlowPrecisionVerifier: true,
-    viewerEpoch: 1,
-    policyEpoch: 1,
-    grantEpoch: 1,
-    nowSec,
-  };
-}
-
-function decodeMessageTuple(tuple: StoredTuple): ChatMessageRecord {
-  const id = slotStr(tuple, 0);
-  const roomId = slotStr(tuple, 1);
-  const roomSpaceDid = roomSpaceDidFor(roomId);
-  const replyJson = slotStr(tuple, 6);
-  const mentionsJson = slotStr(tuple, 7);
-  const attachmentsJson = slotStr(tuple, 8);
-  const authorVal = slotOptStr(tuple, 2);
-  const bodyVal = slotOptStr(tuple, 3);
-  const edited = slotOptBigInt(tuple, 5);
-  const replyTo = parseReplyTo(replyJson, roomSpaceDid);
-  return {
-    id,
-    entityId: id,
-    roomId,
-    roomSpaceDid,
-    cellCap: messageCapRef(roomSpaceDid, id),
-    authorProfile: authorVal !== undefined && authorVal !== "__OBLITERATED__"
-      ? authorVal
-      : undefined,
-    body: bodyVal !== undefined && bodyVal !== "__DELETED__"
-      ? bodyVal
-      : undefined,
-    attachments: attachmentsJson ? parseStringArray(attachmentsJson) : [],
-    sentAtNsec: slotBigInt(tuple, 4),
-    ...(edited !== undefined ? { editedAtNsec: edited } : {}),
-    ...(replyTo !== undefined ? { replyTo } : {}),
-    topicMentions: mentionsJson ? parseStringArray(mentionsJson) : [],
-  };
-}
-
-function buildChatTuple(input: {
-  readonly relationId: RelationId;
-  readonly primaryKey: string;
-  readonly values: readonly ScalarValue[];
-  readonly seq: number;
-  readonly confId: ConfClassId;
-  readonly integId: IntegRecordId;
-  readonly header: RowLabelHeader;
-  readonly writerPlanHash: string;
-  readonly issuerDid?: string;
-}): StoredTuple {
-  const tuple: StoredTuple = {
-    relationId: input.relationId,
-    descriptorId: 1,
-    primaryKey: input.primaryKey,
-    createdSeq: input.seq,
-    opIdx: 0,
-    updatedSeq: input.seq,
-    header: input.header,
-    slots: input.values.map((_v, slotId) => ({
-      slotId,
-      confId: input.confId,
-      integId: input.integId,
-      lastSlotWriteSeq: input.seq,
-    })),
-    values: input.values,
-    encodedBytes: new Uint8Array(0),
-    writerPlanHash: input.writerPlanHash,
-    ...(input.issuerDid !== undefined ? { issuerDid: input.issuerDid } : {}),
-  };
-  return {
-    ...tuple,
-    encodedBytes: encodeBinaryTuple(tuple),
-  };
-}
-
-interface StoredReactionMeta {
-  readonly statementId: string;
-  readonly roomId: string;
-  readonly roomSpaceDid: string;
-  readonly messageId: string;
-  readonly emoji: string;
-  readonly issuerDid: string;
-  readonly subjectHandleId: string;
-  readonly targetHandleId: string;
-  readonly integId: IntegRecordId;
+  return undefined;
 }
 
 /**
- * Live compiled runtime workspace for `FabriChatManager` & `FabriChatRoom`
- * backed by `SqliteTupleStore`, `WasmCoreEngine`, `SpaceSecurityPlane`,
- * `StatementUniverseManager`, `<TrustedSurface>` attestation verification,
- * opaque `of:fid1:...` entity IDs, and kernel `authored-by` integrity atoms.
+ * Typed client workspace wrapping `PlanBundleRuntime` over compiled
+ * `patterns/fabrichat-manager.tsx` and `patterns/fabrichat-room.tsx`.
  */
 export class CompiledFabriChatWorkspace {
-  readonly #store: SqliteTupleStore;
-  readonly #cfcEngine: SplitCfcEngine;
-  readonly #wasmEngine: WasmCoreEngine;
-  readonly #securityPlane: SpaceSecurityPlane;
-  readonly #universe: StatementUniverseManager;
-  readonly #hostChrome = new TrustedSurfaceHostChrome();
-  readonly #surfaceVerifier = new TrustedSurfaceVerifier();
-  readonly #profiles: CompiledProfileWorkspace | undefined;
+  readonly #runtime: PlanBundleRuntime;
   readonly #managerBundle: PlanBundle;
-  readonly #roomBundle: PlanBundle;
-  readonly #reactionSchema: RelationSchema;
-  readonly #teamEngConfId: ConfClassId;
+  readonly #profiles: CompiledProfileWorkspace | undefined;
+  readonly #roomsById = new Map<string, IndexedRoomRecord>();
+  readonly #roomIdBySlug = new Map<string, string>();
+  readonly #roomMembersByRoomId = new Map<
+    string,
+    Map<string, "OWNER" | "WRITE" | "READ">
+  >();
+  readonly #revokedMembersByRoomId = new Map<string, Set<string>>();
   readonly #catalogStates = new Map<string, "saved" | "archived">();
   readonly #threadTitles = new Map<string, string>();
-  readonly #roomIdBySlug = new Map<string, string>();
-  readonly #explicitRoomAccess = new Map<string, RoomAccessLevel>();
   readonly #reactionsById = new Map<string, StoredReactionMeta>();
   readonly #reactionIdsByMessageId = new Map<string, Set<string>>();
   readonly #messagesByRoomId = new Map<string, ChatMessageRecord[]>();
@@ -1486,385 +807,209 @@ export class CompiledFabriChatWorkspace {
     string,
     { readonly roomId: string; readonly index: number }
   >();
+  readonly #authoredByMessageId = new Map<string, string>();
   readonly #roomAuthorCounts = new Map<string, Map<string, number>>();
   readonly #threadStatsByRoomId = new Map<
     string,
     Map<string, { readonly count: number; readonly latestAt: bigint }>
   >();
-  #eventSeq = 1;
   #roomMintSeq = 1;
   #msgMintSeq = 1;
   #reactionMintSeq = 1;
   #nsecClock = 1_765_100_000_000_000_000n;
   #clockSec = 1_765_100_000;
 
-  private constructor(
-    store: SqliteTupleStore,
-    cfcEngine: SplitCfcEngine,
-    wasmEngine: WasmCoreEngine,
-    profiles: CompiledProfileWorkspace | undefined,
-    managerBundle: PlanBundle,
-    roomBundle: PlanBundle,
-  ) {
-    this.#store = store;
-    this.#cfcEngine = cfcEngine;
-    this.#wasmEngine = wasmEngine;
-    this.#profiles = profiles;
-    this.#managerBundle = managerBundle;
-    this.#roomBundle = roomBundle;
-    this.#securityPlane = new SpaceSecurityPlane();
-    this.#teamEngConfId = this.#cfcEngine.confInterner.intern([
-      cfcAtom.concept(TEAM_ENG_CONCEPT),
-    ]);
+  /** Constructs a workspace around a pre-verified `PlanBundleRuntime`. */
+  constructor(init: FabriChatWorkspaceInit) {
+    this.#runtime = init.runtime;
+    this.#managerBundle = init.managerBundle;
+    this.#profiles = init.profiles;
 
-    this.#reactionSchema = {
-      relationId: REACTION_REL_ID,
-      descriptorId: 1,
-      name: "reactions",
-      tableKind: "statement",
-      primaryKeyFieldUids: [320],
-      columns: [
-        {
-          slotId: 0,
-          fieldUid: 320,
-          name: "statementId",
-          kind: "utf8",
-          nullable: false,
-        },
-        {
-          slotId: 1,
-          fieldUid: 321,
-          name: "subject",
-          kind: "cap",
-          nullable: false,
-        },
-        {
-          slotId: 2,
-          fieldUid: 322,
-          name: "target",
-          kind: "cap",
-          nullable: false,
-        },
-        {
-          slotId: 3,
-          fieldUid: 323,
-          name: "payload",
-          kind: "utf8",
-          nullable: false,
-        },
-        {
-          slotId: 4,
-          fieldUid: 324,
-          name: "issuerDid",
-          kind: "utf8",
-          nullable: false,
-        },
-      ],
-      skipPolicy: "audited",
-      sharedPartitionMaxExistenceConfId: this.#teamEngConfId,
-      announcedAcrossSpaces: false,
-      writeAuthorizedPrincipals: ["*"],
-    };
-
-    this.#universe = new StatementUniverseManager(this.#store, this.#cfcEngine);
-    this.#store.registerSchema(ROOM_SCHEMA);
-    this.#store.registerSchema(ROOM_ABOUT_SCHEMA);
-    this.#store.registerSchema(THREAD_INFO_SCHEMA);
-    this.#store.registerSchema(USER_CATALOG_SCHEMA);
-    this.#store.registerSchema(MSG_SCHEMA);
-    this.#universe.registerUniverse({
-      universeId: FABRICHAT_UNIVERSE_ID,
-      spaceDid: this.#store.spaceDid,
-      relationIds: [ROOM_REL_ID, MSG_REL_ID, REACTION_REL_ID],
-    });
-    this.#universe.registerAspect({
-      relationId: REACTION_REL_ID,
-      aspectName: "reactions",
-      universeId: FABRICHAT_UNIVERSE_ID,
-      schema: this.#reactionSchema,
-    });
-
-    if (this.#store.headSeq() > 0) {
-      this.#hydrateFromStore();
+    if (this.#runtime.tupleStore.headSeq() > 0) {
+      this.#hydrateFromRuntime();
     } else {
       this.#seedInitialRooms();
     }
-  }
-
-  /** Creates a `CompiledFabriChatWorkspace`, optionally wired to `profiles`. */
-  static async create(options?: {
-    readonly profiles?: CompiledProfileWorkspace;
-    readonly spaceDid?: string;
-    readonly dbPath?: string;
-  }): Promise<CompiledFabriChatWorkspace> {
-    const wasmEngine = await WasmCoreEngine.create();
-    const cfcEngine = new SplitCfcEngine();
-    const store = new SqliteTupleStore({
-      spaceDid: options?.spaceDid ?? "did:key:space:fabrichat",
-      dbPath: options?.dbPath ?? ":memory:",
-    });
-    const managerBundle = compilePatternSource({
-      file: "patterns/system/fabrichat/manager.tsx",
-      sourceText: FABRICHAT_MANAGER_PATTERN_SOURCE,
-      patternName: "FabriChatManager",
-    });
-    const roomBundle = compilePatternSource({
-      file: "patterns/system/fabrichat/room.tsx",
-      sourceText: FABRICHAT_ROOM_PATTERN_SOURCE,
-      patternName: "FabriChatRoom",
-    });
-    return new CompiledFabriChatWorkspace(
-      store,
-      cfcEngine,
-      wasmEngine,
-      options?.profiles,
-      managerBundle,
-      roomBundle,
-    );
   }
 
   //
   // Instance members
   //
 
-  /** Compiled `PlanBundle` for `FABRICHAT_MANAGER_PATTERN_SOURCE`. */
+  /** Underlying `PlanBundleRuntime` executing compiled `.wasm` handlers/views. */
+  get runtime(): PlanBundleRuntime {
+    return this.#runtime;
+  }
+
+  /** Compiled `PlanBundle` for `patterns/fabrichat-manager.tsx`. */
   get managerPlanBundle(): PlanBundle {
     return this.#managerBundle;
   }
 
-  /** Compiled `PlanBundle` for `FABRICHAT_ROOM_PATTERN_SOURCE`. */
+  /** Compiled `PlanBundle` for `patterns/fabrichat-room.tsx`. */
   get roomPlanBundle(): PlanBundle {
-    return this.#roomBundle;
+    return this.#runtime.bundle;
   }
 
-  /** Backing `SqliteTupleStore`. */
+  /** Backing `SqliteTupleStore` managed by `PlanBundleRuntime`. */
   get tupleStore(): SqliteTupleStore {
-    return this.#store;
-  }
-
-  /** Backing `SplitCfcEngine` storing `authored-by` and `Confidential` labels. */
-  get cfcEngine(): SplitCfcEngine {
-    return this.#cfcEngine;
-  }
-
-  /** Releases SQLite resources cleanly. */
-  close(): void {
-    this.#store.close();
-  }
-
-  /** Verifies emitted SSA kernels and `MSG_EXTRACT_MENTION_FN` via `.wasm`. */
-  verifyCompiledFunctions(): boolean {
-    const fns = [
-      MSG_EXTRACT_MENTION_FN,
-      ...this.#managerBundle.functions,
-      ...this.#roomBundle.functions,
-    ];
-    for (const fn of fns) {
-      if (!this.#wasmEngine.verifyFunction(fn).ok) return false;
+    const store = this.#runtime.tupleStore;
+    if (!isSqliteTupleStore(store)) {
+      throw new Error("Expected SqliteTupleStore backing PlanBundleRuntime");
     }
-    return true;
+    return store;
   }
 
-  /**
-   * Reads the kernel `authored-by` integrity atom directly from the stored
-   * `SentMessage` tuple in `SplitCfcEngine.integTable`.
-   */
+  /** Backing `SplitCfcEngine` managed by `PlanBundleRuntime`. */
+  get cfcEngine(): SplitCfcEngine {
+    return this.#runtime.cfcEngine;
+  }
+
+  /** Closes the underlying SQLite store cleanly. */
+  close(): void {
+    this.#runtime.close();
+  }
+
+  /** Verifies all compiled SSA functions in both `PlanBundle`s. */
+  verifyCompiledFunctions(): boolean {
+    return this.#runtime.verifyBundleFunctions(this.#managerBundle) &&
+      this.#runtime.verifyBundleFunctions();
+  }
+
+  /** Reads the kernel-attested `authored-by` principal DID of `messageId`. */
   authoredPrincipalOfMessage(messageId: string): string | undefined {
-    const tuple = this.#store.getTuple(
-      MSG_REL_ID,
-      normalizeEntityId(messageId),
-    );
-    if (!tuple) return undefined;
-    return readPrincipalClaimFromInteg(
-      this.#cfcEngine.integTable,
-      tuple.header.derivedIntegId,
-      "authored-by",
-    );
+    const normalized = normalizeEntityId(messageId);
+    return this.#runtime.authoredPrincipalOf("messages", normalized);
   }
 
-  /**
-   * Reads the kernel `authored-by` integrity atom directly from a stored
-   * `SentReaction` statement in `SplitCfcEngine.integTable`.
-   */
+  /** Reads the kernel-attested `authored-by` principal DID of `reactionEntityId`. */
   authoredPrincipalOfReaction(reactionEntityId: string): string | undefined {
     const normalized = normalizeEntityId(reactionEntityId);
-    const meta = this.#reactionsById.get(normalized);
-    if (meta !== undefined) {
-      const pk =
-        `${meta.subjectHandleId}\0${meta.targetHandleId}\0${meta.issuerDid}\0${meta.statementId}`;
-      const tuple = this.#store.getTuple(REACTION_REL_ID, pk);
-      const integId = tuple?.header.derivedIntegId ?? meta.integId;
-      return readPrincipalClaimFromInteg(
-        this.#cfcEngine.integTable,
-        integId,
-        "authored-by",
-      );
-    }
-    for (const tuple of this.#store.scanRelation(REACTION_REL_ID)) {
-      if (
-        slotStr(tuple, 3) === normalized || slotStr(tuple, 0) === normalized
-      ) {
-        return readPrincipalClaimFromInteg(
-          this.#cfcEngine.integTable,
-          tuple.header.derivedIntegId,
-          "authored-by",
-        );
-      }
-    }
-    return undefined;
+    return this.#runtime.authoredPrincipalOf("reactions", normalized);
   }
 
   /** Reads the immutable `StoredAbout` record written once at room creation. */
   getRoomAbout(roomRef: string): StoredRoomAbout | undefined {
     const roomId = this.#resolveRoomId(roomRef);
-    const tuple = this.#store.getTuple(ROOM_ABOUT_REL_ID, roomId);
-    if (!tuple) return undefined;
-    const authoredPrincipal = readPrincipalClaimFromInteg(
-      this.#cfcEngine.integTable,
-      tuple.header.derivedIntegId,
-      "authored-by",
-    );
+    const projected = this.#runtime.getProjectedTuple("roomAbout", roomId, {
+      viewerDid: ALICE_DID,
+    });
+    if (projected === undefined) return undefined;
     return {
-      roomId: slotStr(tuple, 0),
-      spaceDid: slotStr(tuple, 1),
-      kind: toRoomKind(slotStr(tuple, 2)),
-      joinable: slotBool(tuple, 3),
-      ownersMayObliterate: slotBool(tuple, 4),
-      authoredPrincipal,
+      roomId: typeof projected.record.roomId === "string"
+        ? projected.record.roomId
+        : roomId,
+      spaceDid: typeof projected.record.spaceDid === "string"
+        ? projected.record.spaceDid
+        : roomSpaceDidFor(roomId),
+      kind: toRoomKind(
+        typeof projected.record.kind === "string"
+          ? projected.record.kind
+          : "group",
+      ),
+      joinable: projected.record.joinable === true,
+      ownersMayObliterate: projected.record.ownersMayObliterate === true,
+      authoredPrincipal: this.#runtime.authoredPrincipalOf("roomAbout", roomId),
     };
   }
 
-  /**
-   * Sets a principal's explicit per-room `SpaceAccess` role
-   * (`"OWNER" | "WRITE" | "READ" | "NONE"`) on `SpaceSecurityPlane`.
-   */
+  /** Sets or revokes a principal's explicit per-room `SpaceAccess` role. */
   setRoomAccess(
     roomRef: string,
     principalDid: string,
     level: RoomAccessLevel,
   ): RoomAccessLevel {
-    const rt = this.#requireRoomTuple(roomRef);
-    const roomId = slotStr(rt, 0);
-    const key = `${roomId}:${principalDid}`;
-    this.#explicitRoomAccess.set(key, level);
+    const room = this.#requireRoom(roomRef);
+    this.#runtime.dispatchHandler("configureRoomAccess", {
+      callerDid: room.ownerDid,
+      args: {
+        roomId: room.id,
+        targetDid: principalDid,
+        accessLevel: level,
+      },
+      nowMs: this.#clockSec++ * 1000,
+    });
 
-    this.#securityPlane.revokeAcl(principalDid, `room-owner:${roomId}`);
-    this.#securityPlane.revokeAcl(principalDid, `room-write:${roomId}`);
-    this.#securityPlane.revokeAcl(principalDid, `room-read:${roomId}`);
-    this.#securityPlane.revokeAcl(principalDid, `room-member:${roomId}`);
-
-    if (level === "OWNER") {
-      this.#securityPlane.grantAcl(principalDid, `room-owner:${roomId}`);
-      this.#securityPlane.grantAcl(principalDid, `room-write:${roomId}`);
-      this.#securityPlane.grantAcl(principalDid, `room-read:${roomId}`);
-      this.#securityPlane.grantAcl(principalDid, `room-member:${roomId}`);
-    } else if (level === "WRITE") {
-      this.#securityPlane.grantAcl(principalDid, `room-write:${roomId}`);
-      this.#securityPlane.grantAcl(principalDid, `room-read:${roomId}`);
-      this.#securityPlane.grantAcl(principalDid, `room-member:${roomId}`);
-    } else if (level === "READ") {
-      this.#securityPlane.grantAcl(principalDid, `room-read:${roomId}`);
-      this.#securityPlane.grantAcl(principalDid, `room-member:${roomId}`);
+    let members = this.#roomMembersByRoomId.get(room.id);
+    if (members === undefined) {
+      members = new Map();
+      this.#roomMembersByRoomId.set(room.id, members);
     }
-
-    const existingMembers = parseStringArray(slotStr(rt, 7));
     if (level === "NONE") {
-      const filtered = existingMembers.filter((m) => m !== principalDid);
-      if (filtered.length !== existingMembers.length) {
-        this.#writeRoomTuple({
-          id: roomId,
-          slug: slotStr(rt, 1),
-          title: slotStr(rt, 2),
-          kind: toRoomKind(slotStr(rt, 3)),
-          joinable: slotBool(rt, 4),
-          requiresTeamEng: slotBool(rt, 5),
-          ownerDid: slotStr(rt, 6),
-          memberDids: filtered,
-          createdAt: slotStr(rt, 8),
-          actorDid: slotStr(rt, 6),
-        });
+      members.delete(principalDid);
+      let revoked = this.#revokedMembersByRoomId.get(room.id);
+      if (revoked === undefined) {
+        revoked = new Set();
+        this.#revokedMembersByRoomId.set(room.id, revoked);
       }
-    } else if (!existingMembers.includes(principalDid)) {
-      this.#writeRoomTuple({
-        id: roomId,
-        slug: slotStr(rt, 1),
-        title: slotStr(rt, 2),
-        kind: toRoomKind(slotStr(rt, 3)),
-        joinable: slotBool(rt, 4),
-        requiresTeamEng: slotBool(rt, 5),
-        ownerDid: slotStr(rt, 6),
-        memberDids: [...existingMembers, principalDid],
-        createdAt: slotStr(rt, 8),
-        actorDid: slotStr(rt, 6),
-      });
+      revoked.add(principalDid);
+    } else {
+      members.set(principalDid, level);
+      this.#revokedMembersByRoomId.get(room.id)?.delete(principalDid);
     }
     return level;
   }
 
   /** Returns `principalDid`'s effective `SpaceAccess` role on `roomRef`. */
   getRoomAccess(roomRef: string, principalDid: string): RoomAccessLevel {
-    const rt = this.#requireRoomTuple(roomRef);
-    return this.#resolveRoomAccessFromTuple(rt, principalDid);
+    const room = this.#requireRoom(roomRef);
+    return this.#effectiveRoomAccess(room, principalDid);
   }
 
   /**
    * Reads `targetCatalogOwnerDid ?? viewerPrincipal`'s `Confidential`
-   * `FabriChatManager` room catalog, refusing cross-user reads via
-   * `SplitCfcEngine.canFlowToBoundary` / `checkBoundary`.
+   * per-user `.uhot` room catalog, refusing cross-user reads via
+   * `PlanBundleRuntime` user-partition isolation.
    */
   readUserCatalog(
     viewerPrincipal: string,
     options?: { readonly targetCatalogOwnerDid?: string },
   ): readonly UserRoomCatalogRecord[] {
     const targetOwnerDid = options?.targetCatalogOwnerDid ?? viewerPrincipal;
-    const ownerConfId = this.#cfcEngine.confInterner.intern([
-      cfcAtom.user(targetOwnerDid),
-    ]);
-    const boundary = this.#cfcEngine.createDisplayBoundaryProfile(
-      viewerPrincipal,
-    );
-    const actorContext = makeChatActorContext(viewerPrincipal, this.#clockSec);
-    const partitionCheck = this.#cfcEngine.checkBoundary({
-      exchangedConfId: ownerConfId,
-      derivedIntegId: EMPTY_INTEG_ID,
-      boundary,
-      actorContext,
+    const viewCheck = this.#runtime.queryView("userCatalogView", {
+      viewerDid: viewerPrincipal,
+      viewerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      includeUserPartitionDid: targetOwnerDid,
+      nowMs: this.#clockSec * 1000,
     });
-    if (!partitionCheck.permitted) {
+    if (viewCheck.status === "refused") {
       throw new Error(
-        `CFC_BOUNDARY_REFUSED: FabriChatManager catalog for ${targetOwnerDid} is Confidential and cannot flow to ${viewerPrincipal}`,
+        `CFC_BOUNDARY_REFUSED: FabriChatManager catalog for ${targetOwnerDid} is Confidential and cannot flow to ${viewerPrincipal} (${
+          viewCheck.reason ?? "USER_PARTITION_ISOLATION_VIOLATION"
+        })`,
       );
     }
 
-    const rows = this.#store.scanRelation(USER_CATALOG_REL_ID, {
+    const rows = this.#runtime.scanProjectedRelation("userCatalog", {
+      viewerDid: viewerPrincipal,
+      viewerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
       includeUserPartitionDid: targetOwnerDid,
+      nowMs: this.#clockSec * 1000,
     });
     const out: UserRoomCatalogRecord[] = [];
     for (const row of rows) {
-      if (slotStr(row, 1) !== targetOwnerDid) continue;
-      const check = this.#cfcEngine.checkBoundary({
-        exchangedConfId: row.header.derivedConfId,
-        derivedIntegId: row.header.derivedIntegId,
-        boundary,
-        actorContext,
+      const ownerDid = typeof row.record.principalDid === "string"
+        ? row.record.principalDid
+        : "";
+      if (ownerDid !== targetOwnerDid) continue;
+      const roomId = typeof row.record.roomId === "string"
+        ? row.record.roomId
+        : "";
+      const cap = row.record.roomCap;
+      const roomCap = isCapValue(cap) ? cap : makeEntityCapRef({
+        spaceDid: roomSpaceDidFor(roomId),
+        entityId: roomId,
       });
-      if (!check.permitted) {
-        throw new Error(
-          `CFC_BOUNDARY_REFUSED: catalog row ${row.primaryKey} cannot flow to ${viewerPrincipal}`,
-        );
-      }
-      const roomId = slotStr(row, 2);
-      const roomCap = slotCap(row, 3) ??
-        makeEntityCapRef({
-          spaceDid: roomSpaceDidFor(roomId),
-          entityId: roomId,
-        });
-      const lastTitle = slotStr(row, 5);
+      const lastTitle = typeof row.record.lastTitle === "string"
+        ? row.record.lastTitle
+        : "";
       out.push({
         ownerDid: targetOwnerDid,
         roomId,
         roomCap,
-        state: toCatalogState(slotStr(row, 4)),
+        state: toCatalogState(
+          typeof row.record.state === "string" ? row.record.state : "saved",
+        ),
         ...(lastTitle.length > 0 ? { lastTitle } : {}),
       });
     }
@@ -1877,40 +1022,44 @@ export class CompiledFabriChatWorkspace {
     stateFilter?: "saved" | "archived",
   ): readonly ChatRoomSummary[] {
     const out: ChatRoomSummary[] = [];
-    for (const rt of this.#store.scanRelation(ROOM_REL_ID)) {
-      const access = this.#resolveRoomAccessFromTuple(rt, viewerPrincipal);
+    for (const room of this.#roomsById.values()) {
+      const access = this.#effectiveRoomAccess(room, viewerPrincipal);
       if (access === "NONE") continue;
-      const id = slotStr(rt, 0);
       const catalogState =
-        this.#catalogStates.get(`${viewerPrincipal}:${id}`) ??
-          "saved";
-      if (stateFilter && catalogState !== stateFilter) continue;
-      out.push(this.#buildRoomSummary(rt, catalogState));
+        this.#catalogStates.get(`${viewerPrincipal}:${room.id}`) ?? "saved";
+      if (stateFilter !== undefined && catalogState !== stateFilter) continue;
+      out.push(this.#buildRoomSummary(room, catalogState));
     }
     return out;
   }
 
-  /** Updates per-user `Confidential` saved/archived catalog status for a room. */
+  /** Dispatches `.wasm` `setCatalogState` into `viewerPrincipal`'s `.uhot` partition. */
   setRoomArchiveState(input: {
     readonly viewerPrincipal: string;
     readonly roomId: string;
     readonly state: "saved" | "archived";
   }): void {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    this.#writeUserCatalogTuple({
-      ownerDid: input.viewerPrincipal,
-      roomId,
-      state: input.state,
-      lastTitle: slotStr(rt, 2),
-      actorDid: input.viewerPrincipal,
+    const room = this.#requireRoom(input.roomId);
+    this.#runtime.dispatchHandler("setCatalogState", {
+      callerDid: input.viewerPrincipal,
+      callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      args: {
+        roomId: room.id,
+        roomCap: room.cellCap,
+        state: input.state,
+        lastTitle: room.title,
+      },
+      nowMs: this.#clockSec++ * 1000,
     });
+    this.#catalogStates.set(
+      `${input.viewerPrincipal}:${room.id}`,
+      input.state,
+    );
   }
 
   /**
-   * Creates a standalone group room (`CHAT_START_SURFACE` / `CHAT_START_ACTION`),
-   * writes immutable `StoredAbout` stamped `authored-by(creatorPrincipal)`, and
-   * delivers invites via `ShareInbox`.
+   * Dispatches `.wasm` `createRoom` (`CHAT_START_SURFACE` / `CHAT_START_ACTION`),
+   * registers invited members, and delivers `ShareInbox` room offers.
    */
   startGroupRoom(input: {
     readonly creatorPrincipal: string;
@@ -1922,94 +1071,12 @@ export class CompiledFabriChatWorkspace {
     readonly slug?: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): ChatRoomSummary {
-    const clean = input.title.trim();
-    if (clean.length === 0) {
-      throw new Error("Group room title cannot be empty");
-    }
-    this.#verifyReviewedChatGesture({
-      actorDid: input.creatorPrincipal,
-      planHash: this.#managerBundle.planHash,
-      expectedSurfaceId: CHAT_START_SURFACE,
-      expectedActionId: CHAT_START_ACTION,
-      override: input.gesture,
-    });
-
-    const members = Array.from(
-      new Set([input.creatorPrincipal, ...(input.memberPrincipals ?? [])]),
-    );
-    const id = mintEntityId(
-      this.#wasmEngine,
-      this.#store.spaceDid,
-      "room:group",
-      this.#roomMintSeq++,
-    );
-    const slug = input.slug ??
-      clean.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    const joinable = input.joinable ?? false;
-    const ownersMayOblit = ownersMayObliterateIn(
-      "group",
-      input.ownersMayObliterate,
-    );
-    const createdAt = new Date(this.#clockSec++ * 1000).toISOString();
-
-    this.#writeRoomAboutOnce({
-      roomId: id,
-      kind: "group",
-      joinable,
-      ownersMayObliterate: ownersMayOblit,
-      actorDid: input.creatorPrincipal,
-    });
-    this.#writeRoomTuple({
-      id,
-      slug,
-      title: clean,
-      kind: "group",
-      joinable,
-      requiresTeamEng: input.requiresTeamEng ?? false,
-      ownerDid: input.creatorPrincipal,
-      memberDids: members,
-      createdAt,
-      actorDid: input.creatorPrincipal,
-    });
-    this.setRoomAccess(id, input.creatorPrincipal, "OWNER");
-    this.#writeUserCatalogTuple({
-      ownerDid: input.creatorPrincipal,
-      roomId: id,
-      state: "saved",
-      lastTitle: clean,
-      actorDid: input.creatorPrincipal,
-    });
-
-    for (const m of members) {
-      if (m !== input.creatorPrincipal) {
-        this.setRoomAccess(id, m, "WRITE");
-        this.#writeUserCatalogTuple({
-          ownerDid: m,
-          roomId: id,
-          state: "saved",
-          lastTitle: clean,
-          actorDid: input.creatorPrincipal,
-        });
-        if (this.#profiles) {
-          this.#profiles.deliverOffer({
-            actorPrincipalDid: input.creatorPrincipal,
-            fromPrincipalDid: input.creatorPrincipal,
-            toPrincipalDid: m,
-            kind: "fabrichat-room-offer",
-            title: `Invite to ${clean}`,
-            resourceId: id,
-            roomId: id,
-          });
-        }
-      }
-    }
-    return this.listRooms(input.creatorPrincipal).find((r) => r.id === id)!;
+    return this.#createGroupRoomInternal(input, true);
   }
 
   /**
-   * Opens or reuses a deduplicated 1:1 `"direct"` room between two principals
-   * (`CHAT_START_SURFACE` / `CHAT_START_ACTION`), granting `"OWNER"` to both
-   * participants while fixing `ownersMayObliterateIn("direct") === false`.
+   * Opens or reuses a deduplicated 1:1 `"direct"` room via `.wasm`
+   * `openDirectRoom` (`CHAT_START_SURFACE` / `CHAT_START_ACTION`).
    */
   openDirect(input: {
     readonly viewerPrincipal: string;
@@ -2019,74 +1086,89 @@ export class CompiledFabriChatWorkspace {
     if (input.viewerPrincipal === input.counterpartPrincipal) {
       throw new Error("Cannot start a 1:1 DM with yourself");
     }
-    this.#verifyReviewedChatGesture({
-      actorDid: input.viewerPrincipal,
-      planHash: this.#managerBundle.planHash,
-      expectedSurfaceId: CHAT_START_SURFACE,
-      expectedActionId: CHAT_START_ACTION,
-      override: input.gesture,
-    });
-
     const pair = [input.viewerPrincipal, input.counterpartPrincipal].sort();
-    for (const rt of this.#store.scanRelation(ROOM_REL_ID)) {
-      if (slotStr(rt, 3) !== "direct") continue;
-      const members = parseStringArray(slotStr(rt, 7)).slice().sort();
-      if (
-        members.length === 2 &&
-        members[0] === pair[0] &&
-        members[1] === pair[1]
-      ) {
-        const roomId = slotStr(rt, 0);
+
+    if (input.gesture === undefined) {
+      const existingDm = this.#findExistingDirectRoom(pair[0], pair[1]);
+      if (existingDm !== undefined) {
         return this.listRooms(input.viewerPrincipal).find((r) =>
-          r.id === roomId
+          r.id === existingDm.id
         )!;
       }
     }
 
+    const existingDm = this.#findExistingDirectRoom(pair[0], pair[1]);
     const nameA = this.#profiles?.profileFace(input.viewerPrincipal)?.name ??
       input.viewerPrincipal;
     const nameB =
       this.#profiles?.profileFace(input.counterpartPrincipal)?.name ??
         input.counterpartPrincipal;
-    const id = mintEntityId(
-      this.#wasmEngine,
-      this.#store.spaceDid,
+    const id = deriveDeterministicEntityId(
+      this.#runtime.spaceDid,
       "room:direct",
       this.#roomMintSeq++,
     );
+    const spaceDid = roomSpaceDidFor(id);
+    const seedCap = makeEntityCapRef({
+      spaceDid,
+      entityId: id,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
+    });
+    const slug = `dm-${pair[0].slice(-6)}-${pair[1].slice(-6)}`;
     const title = `DM: ${nameA} ↔ ${nameB}`;
     const createdAt = new Date(this.#clockSec++ * 1000).toISOString();
 
-    this.#writeRoomAboutOnce({
-      roomId: id,
-      kind: "direct",
-      joinable: false,
-      ownersMayObliterate: ownersMayObliterateIn("direct"),
-      actorDid: input.viewerPrincipal,
+    this.#runtime.dispatchHandler("openDirectRoom", {
+      callerDid: input.viewerPrincipal,
+      callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      args: {
+        counterpartDid: input.counterpartPrincipal,
+        title,
+        slug,
+        createdAt,
+        seedCap,
+      },
+      gestureOverride: this.#normalizeManagerGesture(input.gesture),
+      nowMs: this.#clockSec * 1000,
     });
-    this.#writeRoomTuple({
+
+    if (existingDm !== undefined) {
+      return this.listRooms(input.viewerPrincipal).find((r) =>
+        r.id === existingDm.id
+      )!;
+    }
+
+    const indexed: IndexedRoomRecord = {
       id,
-      slug: `dm-${pair[0].slice(-6)}-${pair[1].slice(-6)}`,
+      spaceDid,
+      cellCap: seedCap,
+      slug,
       title,
       kind: "direct",
       joinable: false,
       requiresTeamEng: false,
+      ownersMayObliterate: false,
       ownerDid: input.viewerPrincipal,
-      memberDids: pair,
       createdAt,
-      actorDid: input.viewerPrincipal,
-    });
-    for (const m of pair) {
-      this.setRoomAccess(id, m, "OWNER");
-      this.#writeUserCatalogTuple({
-        ownerDid: m,
-        roomId: id,
-        state: "saved",
-        lastTitle: title,
-        actorDid: input.viewerPrincipal,
-      });
-    }
-    if (this.#profiles) {
+    };
+    this.#roomsById.set(id, indexed);
+    this.#roomIdBySlug.set(slug, id);
+    this.#roomMembersByRoomId.set(
+      id,
+      new Map([
+        [pair[0], "OWNER"],
+        [pair[1], "OWNER"],
+      ]),
+    );
+    this.#catalogStates.set(`${input.viewerPrincipal}:${id}`, "saved");
+    this.#writeCatalogForPrincipal(
+      input.counterpartPrincipal,
+      indexed,
+      "saved",
+    );
+
+    if (this.#profiles !== undefined) {
       this.#profiles.deliverOffer({
         actorPrincipalDid: input.viewerPrincipal,
         fromPrincipalDid: input.viewerPrincipal,
@@ -2105,40 +1187,30 @@ export class CompiledFabriChatWorkspace {
     readonly viewerPrincipal: string;
     readonly offerId: string;
   }): ChatRoomSummary {
-    if (!this.#profiles) {
+    if (this.#profiles === undefined) {
       throw new Error("ProfileWorkspace is required to accept room offers");
     }
     const offer = this.#profiles.acceptOffer(
       input.viewerPrincipal,
       input.offerId,
     );
-    const roomId = this.#resolveRoomId(offer.roomId ?? offer.resourceId);
-    const rt = this.#requireRoomTuple(roomId);
-    const kind = toRoomKind(slotStr(rt, 3));
-    const currentAccess = this.#explicitRoomAccess.get(
-      `${roomId}:${input.viewerPrincipal}`,
-    );
-    const targetAccess: RoomAccessLevel = currentAccess &&
-        currentAccess !== "NONE"
+    const room = this.#requireRoom(offer.roomId ?? offer.resourceId);
+    const currentAccess = this.#roomMembersByRoomId
+      .get(room.id)
+      ?.get(input.viewerPrincipal);
+    const targetAccess: RoomAccessLevel = currentAccess !== undefined
       ? currentAccess
-      : kind === "direct"
+      : room.kind === "direct"
       ? "OWNER"
       : "WRITE";
-    this.setRoomAccess(roomId, input.viewerPrincipal, targetAccess);
-    this.#writeUserCatalogTuple({
-      ownerDid: input.viewerPrincipal,
-      roomId,
-      state: "saved",
-      lastTitle: slotStr(rt, 2),
-      actorDid: input.viewerPrincipal,
-    });
-    return this.listRooms(input.viewerPrincipal).find((r) => r.id === roomId)!;
+    this.setRoomAccess(room.id, input.viewerPrincipal, targetAccess);
+    this.#writeCatalogForPrincipal(input.viewerPrincipal, room, "saved");
+    return this.listRooms(input.viewerPrincipal).find((r) => r.id === room.id)!;
   }
 
   /**
-   * Reviewed `<TrustedSurface>` owner verb (`CHAT_ADD_MEMBER_SURFACE` /
-   * `CHAT_ADD_MEMBER_ACTION`) refusing `"direct"` rooms and non-owners, and
-   * delivering a `ShareInbox` invitation on group rooms.
+   * Dispatches `.wasm` `addMember` (`CHAT_ADD_MEMBER_SURFACE` /
+   * `CHAT_ADD_MEMBER_ACTION`), refusing `"direct"` rooms and non-owners.
    */
   addMember(input: {
     readonly actorPrincipal: string;
@@ -2147,88 +1219,90 @@ export class CompiledFabriChatWorkspace {
     readonly accessLevel?: "OWNER" | "WRITE" | "READ";
     readonly gesture?: TrustedChatGestureOverride;
   }): { readonly ok: true; readonly verifyLatencyUs: number } {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const kind = toRoomKind(slotStr(rt, 3));
-    if (kind === "direct") {
-      throw new Error("Direct chats have a fixed pair of participants.");
+    const room = this.#requireRoom(input.roomId);
+    const level = input.accessLevel ?? "WRITE";
+
+    const t0 = performance.now();
+    try {
+      this.#runtime.dispatchHandler("addMember", {
+        callerDid: input.actorPrincipal,
+        args: {
+          roomId: room.id,
+          targetDid: input.targetPrincipal,
+          accessLevel: level,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("CFC_SPACE_ACCESS_DENIED")) {
+        if (room.kind === "direct") {
+          throw new Error("Direct chats have a fixed pair of participants.");
+        }
+        throw new Error(`Only an owner of ${room.id} can add members`);
+      }
+      throw err;
     }
-    const actorAccess = this.#resolveRoomAccessFromTuple(
-      rt,
-      input.actorPrincipal,
-    );
-    if (actorAccess !== "OWNER") {
-      throw new Error(
-        `Only an owner of ${roomId} can add members`,
-      );
+    const verifyLatencyUs = (performance.now() - t0) * 1000;
+
+    let members = this.#roomMembersByRoomId.get(room.id);
+    if (members === undefined) {
+      members = new Map();
+      this.#roomMembersByRoomId.set(room.id, members);
     }
+    members.set(input.targetPrincipal, level);
+    this.#revokedMembersByRoomId.get(room.id)?.delete(input.targetPrincipal);
+    this.#writeCatalogForPrincipal(input.targetPrincipal, room, "saved");
 
-    const verifyLatencyUs = this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_ADD_MEMBER_SURFACE,
-      expectedActionId: CHAT_ADD_MEMBER_ACTION,
-      requiredRole: `room-owner:${roomId}`,
-      userInputValues: { targetPrincipal: input.targetPrincipal },
-      override: input.gesture,
-    });
-
-    this.setRoomAccess(
-      roomId,
-      input.targetPrincipal,
-      input.accessLevel ?? "WRITE",
-    );
-    this.#writeUserCatalogTuple({
-      ownerDid: input.targetPrincipal,
-      roomId,
-      state: "saved",
-      lastTitle: slotStr(rt, 2),
-      actorDid: input.actorPrincipal,
-    });
-
-    if (this.#profiles) {
+    if (this.#profiles !== undefined) {
       this.#profiles.deliverOffer({
         actorPrincipalDid: input.actorPrincipal,
         fromPrincipalDid: input.actorPrincipal,
         toPrincipalDid: input.targetPrincipal,
         kind: "fabrichat-room-offer",
-        title: `Invited to ${slotStr(rt, 2)}`,
-        resourceId: roomId,
-        roomId,
+        title: `Invited to ${room.title}`,
+        resourceId: room.id,
+        roomId: room.id,
       });
     }
     return { ok: true, verifyLatencyUs };
   }
 
-  /** Allows a viewer to join a `joinable` group room directly. */
+  /** Dispatches `.wasm` `joinJoinableRoom` for a cleared viewer. */
   joinRoomByLink(input: {
     readonly viewerPrincipal: string;
     readonly roomId: string;
   }): ChatRoomSummary {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    if (!slotBool(rt, 4) || slotStr(rt, 3) === "direct") {
-      throw new Error(`Room ${roomId} is invite-only`);
-    }
-    if (slotBool(rt, 5) && !this.#hasTeamEng(input.viewerPrincipal)) {
-      throw new Error(`Room ${roomId} requires TeamEng clearance`);
-    }
-    this.setRoomAccess(roomId, input.viewerPrincipal, "WRITE");
-    this.#writeUserCatalogTuple({
-      ownerDid: input.viewerPrincipal,
-      roomId,
-      state: "saved",
-      lastTitle: slotStr(rt, 2),
-      actorDid: input.viewerPrincipal,
+    const room = this.#requireRoom(input.roomId);
+    this.#runtime.dispatchHandler("joinJoinableRoom", {
+      callerDid: input.viewerPrincipal,
+      callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      args: {
+        roomId: room.id,
+        callerHasTeamEng: this.#hasTeamEng(input.viewerPrincipal),
+      },
+      nowMs: this.#clockSec++ * 1000,
     });
-    return this.listRooms(input.viewerPrincipal).find((r) => r.id === roomId)!;
+
+    let members = this.#roomMembersByRoomId.get(room.id);
+    if (members === undefined) {
+      members = new Map();
+      this.#roomMembersByRoomId.set(room.id, members);
+    }
+    if (!members.has(input.viewerPrincipal)) {
+      members.set(input.viewerPrincipal, "WRITE");
+    }
+    this.#revokedMembersByRoomId.get(room.id)?.delete(input.viewerPrincipal);
+    this.#catalogStates.set(`${input.viewerPrincipal}:${room.id}`, "saved");
+    return this.listRooms(input.viewerPrincipal).find((r) => r.id === room.id)!;
   }
 
   /**
-   * Sends a message (`CHAT_SEND_SURFACE` / `CHAT_SEND_ACTION`) with an opaque
-   * `of:fid1:...` entity ID, kernel `authored-by(senderPrincipal)` integrity
-   * atom, verified `represents-principal` profile handle, and `checkedReply`
-   * flat-thread / cross-space confinement.
+   * Dispatches `.wasm` `sendMessage` (`CHAT_SEND_SURFACE` / `CHAT_SEND_ACTION`)
+   * enforcing `SpaceAccess`, `<TrustedSurface>`, `represents-principal`,
+   * flat-thread `checkedReply`, cross-space confinement, and `@top/N` NFA
+   * extraction inside `.wasm`.
    */
   sendMessage(
     input: {
@@ -2247,111 +1321,131 @@ export class CompiledFabriChatWorkspace {
     },
     counters?: WorkCounters,
   ): ChatMessageRecord {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    this.#assertRoomWriteAccess(rt, input.senderPrincipal);
-
-    this.#verifyReviewedChatGesture({
-      actorDid: input.senderPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_SEND_SURFACE,
-      expectedActionId: CHAT_SEND_ACTION,
-      override: input.gesture,
-    });
-
+    const room = this.#requireRoom(input.roomId);
+    this.#ensureJoinableMembership(room, input.senderPrincipal);
     const authorProfile = this.#resolveVerifiedProfileHandle(
       input.senderPrincipal,
       input.selectedProfileId,
     );
-
-    const clean = input.body.trim();
-    if (clean.length === 0 && (input.attachments?.length ?? 0) === 0) {
-      throw new Error("A message needs some text or an attachment.");
-    }
-
-    const replyTo = this.#checkedReply({
-      roomId,
-      roomSpaceDid,
-      replyToMessageId: input.replyToMessageId,
-      replyToMessageCap: input.replyToMessageCap,
-      threadRootId: input.threadRootId,
-      threadRootCap: input.threadRootCap,
-      alsoToMain: input.alsoToMain,
+    const authorProfileCap = makeEntityCapRef({
+      spaceDid: this.#profiles?.tupleStore.spaceDid ?? "did:key:space:profile",
+      entityId: authorProfile,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
     });
 
-    if (input.threadTitle !== undefined) {
-      if (replyTo?.thread === undefined || replyTo.threadCap === undefined) {
-        throw new Error("Only a send in a thread can give the thread a title.");
-      }
-      const cleanThreadTitle = input.threadTitle.trim();
-      if (cleanThreadTitle.length === 0) {
-        throw new Error("A thread's title needs some text.");
-      }
-      const threadKey = `${roomId}:${replyTo.thread}`;
-      if (this.#threadTitles.has(threadKey)) {
-        throw new Error(
-          "This thread has a title already; rename it instead.",
-        );
-      }
-    }
+    const quotesCap = input.replyToMessageCap ??
+      (input.replyToMessageId !== undefined
+        ? this.#capForMessageId(room, input.replyToMessageId)
+        : null);
+    const threadRootCap = input.threadRootCap ??
+      (input.threadRootId !== undefined
+        ? this.#capForMessageId(room, input.threadRootId)
+        : null);
 
-    const vmOut = this.#wasmEngine.executeFunction({
-      func: MSG_EXTRACT_MENTION_FN,
-      eventId: `ev-chat-send-${this.#eventSeq}`,
-      commitSeq: this.#store.headSeq() + 1,
-      args: [{ confId: PUBLIC_CONF_ID, integId: EMPTY_INTEG_ID, value: clean }],
-    });
-    if (!vmOut.ok) {
-      throw new Error(vmOut.fault?.message ?? "WASM mention extract failed");
-    }
-
-    const id = mintEntityId(
-      this.#wasmEngine,
-      roomSpaceDid,
+    const id = deriveDeterministicEntityId(
+      room.spaceDid,
       "message",
       this.#msgMintSeq++,
     );
+    const seedCap = makeEntityCapRef({
+      spaceDid: room.spaceDid,
+      entityId: id,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
+    });
     const sentAtNsec = this.#nsecClock;
     this.#nsecClock += 1_000_000n;
-    this.#clockSec += 1;
+    const attachments = input.attachments !== undefined
+      ? [...input.attachments]
+      : [];
 
-    const topicMentions: string[] = [];
-    const firstMention = vmOut.returnValue?.value;
-    if (typeof firstMention === "string" && firstMention.length > 0) {
-      topicMentions.push(firstMention.slice(1));
-    }
-
-    if (input.threadTitle !== undefined && replyTo?.threadCap !== undefined) {
-      this.#writeThreadInfoTuple({
-        roomId,
-        rootCap: replyTo.threadCap,
-        title: input.threadTitle.trim(),
-        actorDid: input.senderPrincipal,
+    try {
+      this.#runtime.dispatchHandler("sendMessage", {
+        callerDid: input.senderPrincipal,
+        args: {
+          roomId: room.id,
+          body: input.body,
+          authorProfileId: authorProfile,
+          authorProfileCap,
+          attachmentsJson: JSON.stringify(attachments),
+          hasAttachment: attachments.length > 0,
+          sentAtNsec,
+          alsoToMain: input.alsoToMain ?? false,
+          quotesCap,
+          threadRootCap,
+          threadTitle: input.threadTitle ?? null,
+          seedCap,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+        counters,
       });
+    } catch (err) {
+      throw this.#translateWriteAccessError(
+        err,
+        input.senderPrincipal,
+        room.id,
+      );
     }
 
+    const cleanBody = input.body.trim();
+    const shownIn: ShownIn = threadRootCap !== null
+      ? (input.alsoToMain ? "both" : "thread")
+      : "main";
+    const replyTo: ChatReplyTo | undefined =
+      quotesCap !== null || threadRootCap !== null
+        ? {
+          ...(threadRootCap !== null
+            ? {
+              thread: threadRootCap.handleId,
+              threadCap: threadRootCap,
+            }
+            : {}),
+          ...(quotesCap !== null
+            ? {
+              quotes: quotesCap.handleId,
+              quotesCap,
+            }
+            : {}),
+          shownIn,
+        }
+        : undefined;
+
+    if (input.threadTitle !== undefined && threadRootCap !== null) {
+      this.#threadTitles.set(
+        `${room.id}:${threadRootCap.handleId}`,
+        input.threadTitle.trim(),
+      );
+    }
+
+    const projected = this.#runtime.getProjectedTuple("messages", id, {
+      viewerDid: input.senderPrincipal,
+    });
+    const rawMentions = typeof projected?.record.topicMentions === "string"
+      ? projected.record.topicMentions
+      : "";
     const record: ChatMessageRecord = {
       id,
       entityId: id,
-      roomId,
-      roomSpaceDid,
-      cellCap: messageCapRef(roomSpaceDid, id),
+      roomId: room.id,
+      roomSpaceDid: room.spaceDid,
+      cellCap: seedCap,
       authorProfile,
-      body: clean,
-      attachments: input.attachments ? [...input.attachments] : [],
+      body: cleanBody,
+      attachments,
       sentAtNsec,
       ...(replyTo !== undefined ? { replyTo } : {}),
-      topicMentions,
+      topicMentions: parseTopicMentionsField(rawMentions),
     };
-    this.#writeMessageTuple(record, input.senderPrincipal, counters);
+    this.#authoredByMessageId.set(id, input.senderPrincipal);
+    this.#indexMessageRecord(record);
     return record;
   }
 
   /**
-   * Author-only edit verb (`CHAT_EDIT_SURFACE` / `CHAT_EDIT_ACTION`), checking
-   * the stored tuple's kernel `authored-by` integrity atom rather than
-   * `record.authorProfile` and refusing deleted/removed messages.
+   * Dispatches `.wasm` `editMessage` (`CHAT_EDIT_SURFACE` / `CHAT_EDIT_ACTION`)
+   * enforcing kernel `authored-by` ownership and rejecting tombstones.
    */
   editMessage(input: {
     readonly actorPrincipal: string;
@@ -2362,60 +1456,85 @@ export class CompiledFabriChatWorkspace {
     readonly newBody: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): ChatMessageRecord {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
-
-    this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_EDIT_SURFACE,
-      expectedActionId: CHAT_EDIT_ACTION,
-      override: input.gesture,
-    });
-
+    const room = this.#requireRoom(input.roomId);
     if (input.selectedProfileId !== undefined) {
       this.#resolveVerifiedProfileHandle(
         input.actorPrincipal,
         input.selectedProfileId,
       );
     }
-
-    const existing = this.#requireMessageInRoom(
-      roomId,
-      roomSpaceDid,
-      input.messageId,
-      input.targetCap,
+    if (
+      input.targetCap !== undefined &&
+      input.targetCap.targetSpaceDid !== room.spaceDid
+    ) {
+      this.#requireRoomWriteAccessBeforeCrossSpaceError(
+        room.id,
+        input.actorPrincipal,
+      );
+      throw new Error("That message isn't in this chat.");
+    }
+    const targetId = normalizeEntityId(
+      input.targetCap?.handleId ?? input.messageId ?? "",
     );
-    if (existing.body === undefined) {
-      throw new Error("That message was deleted.");
-    }
-    const kernelAuthor = this.authoredPrincipalOfMessage(existing.id);
-    if (kernelAuthor !== input.actorPrincipal) {
-      throw new Error("Only its author can edit a message.");
-    }
-
-    const clean = input.newBody.trim();
-    if (clean.length === 0) {
-      throw new Error("A message needs some text.");
-    }
+    const existing = this.#findMessageInRoom(room.id, targetId);
     const editedAtNsec = this.#nsecClock;
     this.#nsecClock += 1_000_000n;
+
+    try {
+      this.#runtime.dispatchHandler("editMessage", {
+        callerDid: input.actorPrincipal,
+        args: {
+          roomId: room.id,
+          messageId: targetId,
+          newBody: input.newBody,
+          editedAtNsec,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("CFC_SPACE_ACCESS_DENIED")) {
+        throw this.#translateWriteAccessError(
+          err,
+          input.actorPrincipal,
+          room.id,
+        );
+      }
+      if (msg.includes("CFC_AUTHORSHIP_VIOLATION")) {
+        if (existing === undefined) {
+          throw new Error("That message isn't in this chat.");
+        }
+        if (existing.body === undefined) {
+          throw new Error("That message was deleted.");
+        }
+        throw new Error("Only its author can edit a message.");
+      }
+      throw err;
+    }
+
+    const base = existing!;
+    const cleanBody = input.newBody.trim();
+    const projected = this.#runtime.getProjectedTuple("messages", base.id, {
+      viewerDid: input.actorPrincipal,
+    });
+    const rawMentions = typeof projected?.record.topicMentions === "string"
+      ? projected.record.topicMentions
+      : "";
     const updated: ChatMessageRecord = {
-      ...existing,
-      body: clean,
+      ...base,
+      body: cleanBody,
       editedAtNsec,
+      topicMentions: parseTopicMentionsField(rawMentions),
     };
-    this.#writeMessageTuple(updated, input.actorPrincipal);
+    this.#indexMessageRecord(updated);
     return updated;
   }
 
   /**
-   * Author-only soft-delete verb (`CHAT_DELETE_SURFACE` / `CHAT_DELETE_ACTION`,
-   * `leaveTombstone(keepsAuthor: true)`): clears `body`, `attachments`, and
-   * `reactions`, sets `editedAtNsec`, and preserves `authorProfile`,
-   * `sentAtNsec`, `replyTo`, and `authored-by`.
+   * Dispatches `.wasm` `deleteMessage` (`CHAT_DELETE_SURFACE` /
+   * `CHAT_DELETE_ACTION`), leaving a soft-delete tombstone (`body: undefined`)
+   * while preserving `authorProfile` and `authored-by`.
    */
   deleteMessage(input: {
     readonly actorPrincipal: string;
@@ -2425,63 +1544,78 @@ export class CompiledFabriChatWorkspace {
     readonly selectedProfileId?: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): ChatMessageRecord {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
-
-    this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_DELETE_SURFACE,
-      expectedActionId: CHAT_DELETE_ACTION,
-      override: input.gesture,
-    });
-
+    const room = this.#requireRoom(input.roomId);
     if (input.selectedProfileId !== undefined) {
       this.#resolveVerifiedProfileHandle(
         input.actorPrincipal,
         input.selectedProfileId,
       );
     }
-
-    const existing = this.#requireMessageInRoom(
-      roomId,
-      roomSpaceDid,
-      input.messageId,
-      input.targetCap,
+    if (
+      input.targetCap !== undefined &&
+      input.targetCap.targetSpaceDid !== room.spaceDid
+    ) {
+      this.#requireRoomWriteAccessBeforeCrossSpaceError(
+        room.id,
+        input.actorPrincipal,
+      );
+      throw new Error("That message isn't in this chat.");
+    }
+    const targetId = normalizeEntityId(
+      input.targetCap?.handleId ?? input.messageId ?? "",
     );
-    if (existing.body === undefined) {
-      throw new Error("That message was deleted.");
-    }
-    const kernelAuthor = this.authoredPrincipalOfMessage(existing.id);
-    if (kernelAuthor !== input.actorPrincipal) {
-      throw new Error("Only its author can delete a message.");
-    }
-
-    this.#retractAllReactionsOnMessage(existing.id);
+    const existing = this.#findMessageInRoom(room.id, targetId);
     const editedAtNsec = this.#nsecClock;
     this.#nsecClock += 1_000_000n;
+
+    try {
+      this.#runtime.dispatchHandler("deleteMessage", {
+        callerDid: input.actorPrincipal,
+        args: {
+          roomId: room.id,
+          messageId: targetId,
+          editedAtNsec,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("CFC_SPACE_ACCESS_DENIED")) {
+        throw this.#translateWriteAccessError(
+          err,
+          input.actorPrincipal,
+          room.id,
+        );
+      }
+      if (msg.includes("CFC_AUTHORSHIP_VIOLATION")) {
+        if (existing === undefined) {
+          throw new Error("That message isn't in this chat.");
+        }
+        if (existing.body === undefined) {
+          throw new Error("That message was deleted.");
+        }
+        throw new Error("Only its author can delete a message.");
+      }
+      throw err;
+    }
+
+    const base = existing!;
+    this.#retractAllReactionsOnMessage(base.id);
     const updated: ChatMessageRecord = {
-      ...existing,
+      ...base,
       body: undefined,
       attachments: [],
       editedAtNsec,
     };
-    this.#writeMessageTuple(updated, input.actorPrincipal);
+    this.#indexMessageRecord(updated);
     return updated;
   }
 
   /**
-   * Obliteration verb (`CHAT_OBLITERATE_SURFACE` / `CHAT_OBLITERATE_ACTION`,
-   * `leaveTombstone(keepsAuthor: false)`):
-   * - In `"direct"` rooms (`ownersMayObliterate === false`): only the message's
-   *   kernel `authored-by` principal may obliterate it.
-   * - In `"group"` rooms (`ownersMayObliterate === true`): only a room
-   *   `"OWNER"` may obliterate an authored message (live or soft-deleted).
-   * Clears `authorProfile`, `body`, `attachments`, and `reactions`, sets
-   * `editedAtNsec`, preserves `sentAtNsec` and `replyTo`, and re-stamps the
-   * tuple's kernel `authored-by` integrity atom to the obliterating actor.
+   * Dispatches `.wasm` `obliterateMessage` (`CHAT_OBLITERATE_SURFACE` /
+   * `CHAT_OBLITERATE_ACTION`), clearing both `body` and `authorProfile` and
+   * re-stamping kernel `authored-by` to the obliterating actor.
    */
   obliterateMessage(input: {
     readonly actorPrincipal: string;
@@ -2491,73 +1625,71 @@ export class CompiledFabriChatWorkspace {
     readonly selectedProfileId?: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): ChatMessageRecord {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    const kind = toRoomKind(slotStr(rt, 3));
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
-
-    this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_OBLITERATE_SURFACE,
-      expectedActionId: CHAT_OBLITERATE_ACTION,
-      override: input.gesture,
-    });
-
+    const room = this.#requireRoom(input.roomId);
     if (input.selectedProfileId !== undefined) {
       this.#resolveVerifiedProfileHandle(
         input.actorPrincipal,
         input.selectedProfileId,
       );
     }
-
-    const existing = this.#requireMessageInRoom(
-      roomId,
-      roomSpaceDid,
-      input.messageId,
-      input.targetCap,
-    );
-    if (existing.authorProfile === undefined) {
-      throw new Error("That message was already removed.");
-    }
-
-    const access = this.#resolveRoomAccessFromTuple(rt, input.actorPrincipal);
-    const isOwner = access === "OWNER";
-    const about = this.getRoomAbout(roomId);
-    const ownersMayOblit = about?.ownersMayObliterate ??
-      ownersMayObliterateIn(kind);
-    const kernelAuthor = this.authoredPrincipalOfMessage(existing.id);
-    const isAuthor = kernelAuthor === input.actorPrincipal;
-
-    const allowed = (isOwner && ownersMayOblit) ||
-      (kind === "direct" && isAuthor);
-    if (!allowed) {
-      throw new Error(
-        kind === "direct"
-          ? "Only its author can remove a message in this chat."
-          : "Only an owner of this chat can remove a message.",
+    if (
+      input.targetCap !== undefined &&
+      input.targetCap.targetSpaceDid !== room.spaceDid
+    ) {
+      this.#requireRoomWriteAccessBeforeCrossSpaceError(
+        room.id,
+        input.actorPrincipal,
       );
+      throw new Error("That message isn't in this chat.");
     }
-
-    this.#retractAllReactionsOnMessage(existing.id);
+    const targetId = normalizeEntityId(
+      input.targetCap?.handleId ?? input.messageId ?? "",
+    );
+    const existing = this.#findMessageInRoom(room.id, targetId);
+    if (
+      room.kind === "direct" &&
+      input.gesture === undefined &&
+      existing !== undefined &&
+      existing.authorProfile !== undefined &&
+      this.authoredPrincipalOfMessage(existing.id) !== input.actorPrincipal
+    ) {
+      throw new Error("Only its author can remove a message in this chat.");
+    }
     const editedAtNsec = this.#nsecClock;
     this.#nsecClock += 1_000_000n;
+
+    try {
+      this.#runtime.dispatchHandler("obliterateMessage", {
+        callerDid: input.actorPrincipal,
+        args: {
+          roomId: room.id,
+          messageId: targetId,
+          editedAtNsec,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+    } catch (err) {
+      throw this.#translateWriteAccessError(err, input.actorPrincipal, room.id);
+    }
+
+    const base = existing!;
+    this.#retractAllReactionsOnMessage(base.id);
     const updated: ChatMessageRecord = {
-      ...existing,
+      ...base,
       authorProfile: undefined,
       body: undefined,
       attachments: [],
       editedAtNsec,
     };
-    this.#writeMessageTuple(updated, input.actorPrincipal);
+    this.#authoredByMessageId.set(base.id, input.actorPrincipal);
+    this.#indexMessageRecord(updated);
     return updated;
   }
 
   /**
-   * Adds a stand-off reaction (`CHAT_REACT_SURFACE` / `CHAT_REACT_ACTION`) with
-   * its own opaque `of:fid1:...` entity ID, single-emoji validation, live
-   * message check, cross-space target confinement, and kernel `authored-by`.
+   * Dispatches `.wasm` `reactMessage` (`CHAT_REACT_SURFACE` /
+   * `CHAT_REACT_ACTION`) validating `isSingleEmoji` and live message state.
    */
   sendReaction(input: {
     readonly actorPrincipal: string;
@@ -2568,103 +1700,67 @@ export class CompiledFabriChatWorkspace {
     readonly selectedProfileId?: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): SentReactionRecord {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
-
-    this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_REACT_SURFACE,
-      expectedActionId: CHAT_REACT_ACTION,
-      override: input.gesture,
-    });
-
-    if (!isSingleEmoji(input.emoji)) {
-      throw new Error("A reaction is a single emoji.");
-    }
-
+    const room = this.#requireRoom(input.roomId);
+    this.#ensureJoinableMembership(room, input.actorPrincipal);
     const authorProfile = this.#resolveVerifiedProfileHandle(
       input.actorPrincipal,
       input.selectedProfileId,
     );
+    const targetCap = input.targetCap ??
+      this.#capForMessageId(room, input.messageId ?? "");
 
-    const targetMsg = this.#requireMessageInRoom(
-      roomId,
-      roomSpaceDid,
-      input.messageId,
-      input.targetCap,
-    );
-    if (targetMsg.body === undefined) {
-      throw new Error("That message was deleted.");
-    }
-
-    const statementId = mintEntityId(
-      this.#wasmEngine,
-      roomSpaceDid,
-      `reaction:${targetMsg.id}:${input.actorPrincipal}:${input.emoji}`,
+    const reactionId = deriveDeterministicEntityId(
+      room.spaceDid,
+      `reaction:${targetCap.handleId}:${input.actorPrincipal}:${input.emoji}`,
       this.#reactionMintSeq++,
     );
     const reactionCap = makeEntityCapRef({
-      spaceDid: roomSpaceDid,
-      entityId: statementId,
+      spaceDid: room.spaceDid,
+      entityId: reactionId,
       right: "read",
+      linkConfId: PUBLIC_CONF,
     });
-    const targetCap = targetMsg.cellCap;
     const sentAt = this.#nsecClock;
     this.#nsecClock += 1_000_000n;
-    const authoredIntegId = this.#internAuthoredBy(input.actorPrincipal);
-    const actorContext = makeChatActorContext(
-      input.actorPrincipal,
-      this.#clockSec++,
-    );
 
-    const payload: ChatReaction = {
-      id: statementId,
+    try {
+      this.#runtime.dispatchHandler("reactMessage", {
+        callerDid: input.actorPrincipal,
+        args: {
+          roomId: room.id,
+          targetCap,
+          emoji: input.emoji,
+          authorProfileId: authorProfile,
+          sentAtNsec: sentAt,
+          seedCap: reactionCap,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+    } catch (err) {
+      throw this.#translateWriteAccessError(err, input.actorPrincipal, room.id);
+    }
+
+    const meta: StoredReactionMeta = {
+      reactionId,
+      roomId: room.id,
+      roomSpaceDid: room.spaceDid,
+      messageId: targetCap.handleId,
       emoji: input.emoji,
-      reactorDid: input.actorPrincipal,
+      issuerDid: input.actorPrincipal,
       authorProfile,
       sentAt,
     };
-    this.#universe.commitStatement({
-      universeId: FABRICHAT_UNIVERSE_ID,
-      relationId: REACTION_REL_ID,
-      subject: reactionCap,
-      target: targetCap,
-      issuerDid: input.actorPrincipal,
-      statementId,
-      payload: JSON.stringify(
-        payload,
-        (_k, v) => (typeof v === "bigint" ? v.toString() : v),
-      ),
-      payloadConfId: PUBLIC_CONF_ID,
-      payloadIntegId: authoredIntegId,
-      actorContext,
-      writerPlanHash: this.#roomBundle.planHash,
-    });
-
-    const meta: StoredReactionMeta = {
-      statementId,
-      roomId,
-      roomSpaceDid,
-      messageId: targetMsg.id,
-      emoji: input.emoji,
-      issuerDid: input.actorPrincipal,
-      subjectHandleId: reactionCap.handleId,
-      targetHandleId: targetCap.handleId,
-      integId: authoredIntegId,
-    };
-    this.#reactionsById.set(statementId, meta);
-    let set = this.#reactionIdsByMessageId.get(targetMsg.id);
-    if (!set) {
-      set = new Set<string>();
-      this.#reactionIdsByMessageId.set(targetMsg.id, set);
+    this.#reactionsById.set(reactionId, meta);
+    let set = this.#reactionIdsByMessageId.get(targetCap.handleId);
+    if (set === undefined) {
+      set = new Set();
+      this.#reactionIdsByMessageId.set(targetCap.handleId, set);
     }
-    set.add(statementId);
+    set.add(reactionId);
 
     return {
-      id: statementId,
+      id: reactionId,
       cellCap: reactionCap,
       targetCap,
       emoji: input.emoji,
@@ -2675,9 +1771,8 @@ export class CompiledFabriChatWorkspace {
   }
 
   /**
-   * Removes a stand-off reaction (`CHAT_REACT_SURFACE` / `CHAT_UNREACT_ACTION`),
-   * checking the stored reaction's kernel `authored-by` integrity atom rather
-   * than `authorProfile`.
+   * Dispatches `.wasm` `unreactMessage` (`CHAT_REACT_SURFACE` /
+   * `CHAT_UNREACT_ACTION`) enforcing kernel `authored-by` ownership.
    */
   deleteReaction(input: {
     readonly actorPrincipal: string;
@@ -2687,68 +1782,52 @@ export class CompiledFabriChatWorkspace {
     readonly selectedProfileId?: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): boolean {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
-
-    this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_REACT_SURFACE,
-      expectedActionId: CHAT_UNREACT_ACTION,
-      override: input.gesture,
-    });
-
+    const room = this.#requireRoom(input.roomId);
     if (input.selectedProfileId !== undefined) {
       this.#resolveVerifiedProfileHandle(
         input.actorPrincipal,
         input.selectedProfileId,
       );
     }
-
-    if (
-      input.reactionCap !== undefined &&
-      input.reactionCap.targetSpaceDid !== roomSpaceDid
-    ) {
-      throw new Error("That reaction isn't in this chat.");
-    }
-
     const normalizedId = normalizeEntityId(input.reactionId);
     const meta = this.#reactionsById.get(normalizedId);
-    if (!meta || meta.roomSpaceDid !== roomSpaceDid) {
-      throw new Error("That reaction isn't in this chat.");
-    }
-    const kernelAuthor = this.authoredPrincipalOfReaction(normalizedId);
-    if (kernelAuthor !== input.actorPrincipal) {
-      throw new Error("Only the person who reacted can remove a reaction.");
-    }
 
-    const actorContext = makeChatActorContext(
-      input.actorPrincipal,
-      this.#clockSec++,
-    );
-    const retractRes = this.#universe.retractStatement({
-      universeId: FABRICHAT_UNIVERSE_ID,
-      relationId: REACTION_REL_ID,
-      subjectHandleId: meta.subjectHandleId,
-      targetHandleId: meta.targetHandleId,
-      issuerDid: meta.issuerDid,
-      statementId: meta.statementId,
-      actorContext,
-    });
-    const didRetract = retractRes.permitted && retractRes.retracted;
-    if (didRetract) {
-      this.#reactionsById.delete(normalizedId);
-      this.#reactionIdsByMessageId.get(meta.messageId)?.delete(normalizedId);
+    try {
+      const out = this.#runtime.dispatchHandler("unreactMessage", {
+        callerDid: input.actorPrincipal,
+        args: {
+          roomId: room.id,
+          reactionId: normalizedId,
+          reactionCap: input.reactionCap ?? null,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+      if (out.returnValue === true && meta !== undefined) {
+        this.#reactionsById.delete(normalizedId);
+        this.#reactionIdsByMessageId.get(meta.messageId)?.delete(normalizedId);
+      }
+      return out.returnValue === true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("CFC_SPACE_ACCESS_DENIED")) {
+        throw this.#translateWriteAccessError(
+          err,
+          input.actorPrincipal,
+          room.id,
+        );
+      }
+      if (msg.includes("CFC_AUTHORSHIP_VIOLATION")) {
+        if (meta === undefined || meta.roomSpaceDid !== room.spaceDid) {
+          throw new Error("That reaction isn't in this chat.");
+        }
+        throw new Error("Only the person who reacted can remove a reaction.");
+      }
+      throw err;
     }
-    return didRetract;
   }
 
-  /**
-   * Toggles a single-emoji reaction on `messageId` via `sendReaction()` or
-   * `deleteReaction()`.
-   */
+  /** Toggles a single-emoji reaction via `sendReaction()` or `deleteReaction()`. */
   toggleReaction(input: {
     readonly actorPrincipal: string;
     readonly roomId: string;
@@ -2758,32 +1837,16 @@ export class CompiledFabriChatWorkspace {
     readonly selectedProfileId?: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): { readonly active: boolean; readonly reactionId?: string } {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
-
-    if (!isSingleEmoji(input.emoji)) {
-      throw new Error("A reaction is a single emoji.");
-    }
-
-    const targetMsg = this.#requireMessageInRoom(
-      roomId,
-      roomSpaceDid,
-      input.messageId,
-      input.targetCap,
-    );
-    if (targetMsg.body === undefined) {
-      throw new Error("That message was deleted.");
-    }
-
-    const ids = this.#reactionIdsByMessageId.get(targetMsg.id);
+    const room = this.#requireRoom(input.roomId);
+    const targetCap = input.targetCap ??
+      this.#capForMessageId(room, input.messageId ?? "");
+    const ids = this.#reactionIdsByMessageId.get(targetCap.handleId);
     let existingMineId: string | undefined;
-    if (ids) {
+    if (ids !== undefined) {
       for (const id of ids) {
         const meta = this.#reactionsById.get(id);
         if (
-          meta &&
+          meta !== undefined &&
           meta.emoji === input.emoji &&
           this.authoredPrincipalOfReaction(id) === input.actorPrincipal
         ) {
@@ -2796,7 +1859,7 @@ export class CompiledFabriChatWorkspace {
     if (existingMineId !== undefined) {
       this.deleteReaction({
         actorPrincipal: input.actorPrincipal,
-        roomId,
+        roomId: room.id,
         reactionId: existingMineId,
         selectedProfileId: input.selectedProfileId,
         gesture: input.gesture,
@@ -2806,9 +1869,9 @@ export class CompiledFabriChatWorkspace {
 
     const created = this.sendReaction({
       actorPrincipal: input.actorPrincipal,
-      roomId,
-      messageId: targetMsg.id,
-      targetCap: input.targetCap,
+      roomId: room.id,
+      messageId: targetCap.handleId,
+      targetCap,
       emoji: input.emoji,
       selectedProfileId: input.selectedProfileId,
       gesture: input.gesture,
@@ -2816,60 +1879,47 @@ export class CompiledFabriChatWorkspace {
     return { active: true, reactionId: created.id };
   }
 
-  /**
-   * Retitles a room (`CHAT_RETITLE_SURFACE` / `CHAT_RETITLE_ACTION`), stamping
-   * `authored-by(actorPrincipal)` and updating `Confidential` catalog state.
-   */
+  /** Dispatches `.wasm` `retitleRoom` (`CHAT_RETITLE_SURFACE` / `CHAT_RETITLE_ACTION`). */
   setRoomTitle(input: {
     readonly actorPrincipal: string;
     readonly roomId: string;
     readonly title: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): ChatRoomSummary {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
+    const room = this.#requireRoom(input.roomId);
+    this.#ensureJoinableMembership(room, input.actorPrincipal);
+    const currentState =
+      this.#catalogStates.get(`${input.actorPrincipal}:${room.id}`) ?? "saved";
 
-    this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_RETITLE_SURFACE,
-      expectedActionId: CHAT_RETITLE_ACTION,
-      override: input.gesture,
-    });
+    try {
+      this.#runtime.dispatchHandler("retitleRoom", {
+        callerDid: input.actorPrincipal,
+        callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+        args: {
+          roomId: room.id,
+          title: input.title,
+          catalogState: currentState,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+    } catch (err) {
+      throw this.#translateWriteAccessError(err, input.actorPrincipal, room.id);
+    }
 
     const clean = input.title.trim();
-    if (clean.length === 0) {
-      throw new Error("Room title cannot be empty");
-    }
-    this.#writeRoomTuple({
-      id: roomId,
-      slug: slotStr(rt, 1),
+    this.#roomsById.set(room.id, {
+      ...room,
       title: clean,
-      kind: toRoomKind(slotStr(rt, 3)),
-      joinable: slotBool(rt, 4),
-      requiresTeamEng: slotBool(rt, 5),
-      ownerDid: slotStr(rt, 6),
-      memberDids: parseStringArray(slotStr(rt, 7)),
-      createdAt: slotStr(rt, 8),
-      actorDid: input.actorPrincipal,
     });
-    this.#writeUserCatalogTuple({
-      ownerDid: input.actorPrincipal,
-      roomId,
-      state: this.#catalogStates.get(`${input.actorPrincipal}:${roomId}`) ??
-        "saved",
-      lastTitle: clean,
-      actorDid: input.actorPrincipal,
-    });
-    return this.listRooms(input.actorPrincipal).find((r) => r.id === roomId)!;
+    this.#catalogStates.set(
+      `${input.actorPrincipal}:${room.id}`,
+      currentState,
+    );
+    return this.listRooms(input.actorPrincipal).find((r) => r.id === room.id)!;
   }
 
-  /**
-   * Explicitly titles or renames a thread inside `roomId`
-   * (`CHAT_RETITLE_SURFACE` / `CHAT_RETITLE_ACTION`), verifying cross-space
-   * confinement and flat-thread root validity.
-   */
+  /** Dispatches `.wasm` `retitleThread` (`CHAT_RETITLE_SURFACE` / `CHAT_RETITLE_ACTION`). */
   setThreadTitle(input: {
     readonly actorPrincipal: string;
     readonly roomId: string;
@@ -2878,45 +1928,34 @@ export class CompiledFabriChatWorkspace {
     readonly title: string;
     readonly gesture?: TrustedChatGestureOverride;
   }): string {
-    const rt = this.#requireRoomTuple(input.roomId);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
-    this.#assertRoomWriteAccess(rt, input.actorPrincipal);
+    const room = this.#requireRoom(input.roomId);
+    this.#ensureJoinableMembership(room, input.actorPrincipal);
+    const rootCap = input.threadRootCap ??
+      this.#capForMessageId(room, input.threadRootId ?? "");
 
-    this.#verifyReviewedChatGesture({
-      actorDid: input.actorPrincipal,
-      planHash: this.#roomBundle.planHash,
-      expectedSurfaceId: CHAT_RETITLE_SURFACE,
-      expectedActionId: CHAT_RETITLE_ACTION,
-      override: input.gesture,
-    });
-
-    const root = this.#requireMessageInRoom(
-      roomId,
-      roomSpaceDid,
-      input.threadRootId,
-      input.threadRootCap,
-    );
-    if (root.replyTo?.thread !== undefined) {
-      throw new Error("That message is in a thread, so it can't start one.");
+    try {
+      this.#runtime.dispatchHandler("retitleThread", {
+        callerDid: input.actorPrincipal,
+        args: {
+          roomId: room.id,
+          threadRootCap: rootCap,
+          title: input.title,
+        },
+        gestureOverride: input.gesture,
+        nowMs: this.#clockSec++ * 1000,
+      });
+    } catch (err) {
+      throw this.#translateWriteAccessError(err, input.actorPrincipal, room.id);
     }
+
     const clean = input.title.trim();
-    if (clean.length === 0) {
-      throw new Error("A thread's title needs some text.");
-    }
-    this.#writeThreadInfoTuple({
-      roomId,
-      rootCap: root.cellCap,
-      title: clean,
-      actorDid: input.actorPrincipal,
-    });
+    this.#threadTitles.set(`${room.id}:${rootCap.handleId}`, clean);
     return clean;
   }
 
   /**
-   * Demonstrates that attempting to write a message or reaction tuple directly
-   * without an endorsed `<TrustedSurface>` `planHash` and gesture attestation
-   * fails closed.
+   * Verifies that attempting to write without an endorsed `<TrustedSurface>`
+   * `planHash` and gesture attestation fails closed inside `PlanBundleRuntime`.
    */
   attemptDirectUnreviewedTupleWrite(input: {
     readonly actorPrincipal: string;
@@ -2947,142 +1986,118 @@ export class CompiledFabriChatWorkspace {
     throw new Error("Expected unreviewed tuple write to be rejected");
   }
 
-  /**
-   * Seeds `count` chronological room messages with opaque `of:fid1:...` IDs in
-   * batched `commitGroup()` waves for `N = 100` vs `N = 10,000` benchmarks.
-   */
+  /** Seeds `count` chronological room messages via `PlanBundleRuntime.seedTuples()`. */
   seedBulkMessages(
     roomRef: string,
     count: number,
     counters?: WorkCounters,
   ): number {
-    const rt = this.#requireRoomTuple(roomRef);
-    const roomId = slotStr(rt, 0);
-    const roomSpaceDid = roomSpaceDidFor(roomId);
+    const room = this.#requireRoom(roomRef);
     if (count <= 0) return 0;
-    const rawMembers = parseStringArray(slotStr(rt, 7));
-    const authors = rawMembers.length > 0
-      ? rawMembers
+    const memberDids = [
+      ...(this.#roomMembersByRoomId.get(room.id)?.keys() ?? []),
+    ];
+    const authors = memberDids.length > 0
+      ? memberDids
       : [ALICE_DID, BOB_DID, CHARLIE_DID];
+    const profSpaceDid = this.#profiles?.tupleStore.spaceDid ??
+      "did:key:space:profile";
 
-    const integByAuthor = new Map<string, IntegRecordId>();
-    for (const authorDid of authors) {
-      integByAuthor.set(authorDid, this.#internAuthoredBy(authorDid));
-    }
-
-    const pendingDeltas: ZSetDelta[] = [];
+    const entries: SeedTupleEntry[] = [];
     const stagedRecords: ChatMessageRecord[] = [];
-    let syntheticSeq = this.#store.headSeq() + 1;
+    const stagedAuthors: string[] = [];
 
     for (let i = 0; i < count; i++) {
       const seqNum = this.#msgMintSeq++;
-      const id = mintEntityId(
-        this.#wasmEngine,
-        roomSpaceDid,
+      const id = deriveDeterministicEntityId(
+        room.spaceDid,
         "message:bulk",
         seqNum,
       );
       const authorDid = authors[i % authors.length];
-      const integId = integByAuthor.get(authorDid) ?? EMPTY_INTEG_ID;
       const sentAtNsec = this.#nsecClock;
       this.#nsecClock += 1_000_000n;
       const body = `Historical message #${seqNum}: relational window check`;
-      const record: ChatMessageRecord = {
+      const msgCap = messageCapRef(room.spaceDid, id);
+      const profCap = makeEntityCapRef({
+        spaceDid: profSpaceDid,
+        entityId: authorDid,
+        right: "read",
+        linkConfId: PUBLIC_CONF,
+      });
+
+      entries.push({
+        relation: "messages",
+        primaryKey: id,
+        values: {
+          msgId: id,
+          roomId: room.id,
+          roomCap: room.cellCap,
+          msgCap,
+          authorDid,
+          authorProfileId: authorDid,
+          authorProfileCap: profCap,
+          body,
+          sentAtNsec,
+          editedAtNsec: null,
+          quotesCap: null,
+          threadRootCap: null,
+          shownIn: "main",
+          topicMentions: "",
+          attachmentsJson: "[]",
+        },
+        actorDid: authorDid,
+      });
+      stagedRecords.push({
         id,
         entityId: id,
-        roomId,
-        roomSpaceDid,
-        cellCap: messageCapRef(roomSpaceDid, id),
+        roomId: room.id,
+        roomSpaceDid: room.spaceDid,
+        cellCap: msgCap,
         authorProfile: authorDid,
         body,
         attachments: [],
         sentAtNsec,
         topicMentions: [],
-      };
-      const header = createRowLabelHeader({
-        declaredConfId: PUBLIC_CONF_ID,
-        declaredIntegId: integId,
-        derivedConfId: PUBLIC_CONF_ID,
-        derivedIntegId: integId,
-        shapeConfId: PUBLIC_CONF_ID,
-        linkCarriedConfId: PUBLIC_CONF_ID,
       });
-      const fullTuple = buildChatTuple({
-        relationId: MSG_REL_ID,
-        primaryKey: id,
-        values: [
-          id,
-          roomId,
-          authorDid,
-          body,
-          sentAtNsec,
-          0n,
-          "{}",
-          "[]",
-          "[]",
-        ],
-        seq: syntheticSeq++,
-        confId: PUBLIC_CONF_ID,
-        integId,
-        header,
-        writerPlanHash: this.#roomBundle.planHash,
-        issuerDid: authorDid,
-      });
-      pendingDeltas.push({
-        relationId: MSG_REL_ID,
-        tuple: fullTuple,
-        weight: 1,
-      });
-      stagedRecords.push(record);
+      stagedAuthors.push(authorDid);
     }
 
-    const chunkSize = 512;
-    const waves: CommitWaveInput[] = [];
-    for (let offset = 0; offset < pendingDeltas.length; offset += chunkSize) {
-      waves.push({
-        eventId: `ev-chat-bulk-${this.#eventSeq++}`,
-        actorDid: authors[0],
-        timeSec: this.#clockSec++,
-        partition: { kind: "space" },
-        deltas: pendingDeltas.slice(offset, offset + chunkSize),
-        stagedOutboxIntents: [],
-      });
-    }
-    this.#store.commitGroup(waves, counters ?? createWorkCounters());
-    for (const record of stagedRecords) {
-      this.#indexMessageRecord(record);
+    this.#runtime.seedTuples(entries, counters);
+    for (let i = 0; i < stagedRecords.length; i++) {
+      this.#authoredByMessageId.set(stagedRecords[i].id, stagedAuthors[i]);
+      this.#indexMessageRecord(stagedRecords[i]);
     }
     return count;
   }
 
-  /** Materializes the room view for `viewerPrincipal` with ACL & CFC checks. */
+  /**
+   * Materializes the bounded `O(K)` room view for `viewerPrincipal`, resolving
+   * stand-off `Reactions` through `PlanBundleRuntime` `messageReactions`.
+   */
   getRoomView(
     roomRef: string,
     viewerPrincipal: string,
     options?: ChatRoomViewOptions,
   ): ChatRoomView {
-    const rt = this.#requireRoomTuple(roomRef);
-    const roomId = slotStr(rt, 0);
-    const kind = toRoomKind(slotStr(rt, 3));
-    const accessLevel = this.#resolveRoomAccessFromTuple(rt, viewerPrincipal);
+    const room = this.#requireRoom(roomRef);
+    const accessLevel = this.#effectiveRoomAccess(room, viewerPrincipal);
     if (accessLevel === "NONE") {
-      const requiresTeamEng = slotBool(rt, 5);
       return {
         status: "refused",
-        reason: requiresTeamEng && !this.#hasTeamEng(viewerPrincipal)
-          ? `Room ${roomId} requires TeamEng clearance`
-          : `Principal ${viewerPrincipal} is not authorized to read ${roomId}`,
+        reason: room.requiresTeamEng && !this.#hasTeamEng(viewerPrincipal)
+          ? `Room ${room.id} requires TeamEng clearance`
+          : `Principal ${viewerPrincipal} is not authorized to read ${room.id}`,
       };
     }
 
     const canSend = accessLevel === "OWNER" || accessLevel === "WRITE";
     const isViewerOwner = accessLevel === "OWNER";
-    const about = this.getRoomAbout(roomId);
-    const ownersMayOblit = about?.ownersMayObliterate ??
-      ownersMayObliterateIn(kind);
+    const ownersMayOblit = room.ownersMayObliterate;
 
-    const memberDids = parseStringArray(slotStr(rt, 7));
-    const roomMsgs = this.#messagesByRoomId.get(roomId) ?? [];
+    const roomMembers = this.#roomMembersByRoomId.get(room.id);
+    const memberDids = roomMembers !== undefined ? [...roomMembers.keys()] : [];
+    const roomMsgs = this.#messagesByRoomId.get(room.id) ?? [];
     const windowMsgs = options?.windowLimit !== undefined
       ? (() => {
         const limit = Math.max(0, Math.floor(options.windowLimit));
@@ -3108,8 +2123,8 @@ export class CompiledFabriChatWorkspace {
     };
 
     const participantSet = new Set<string>(memberDids);
-    const authorCounts = this.#roomAuthorCounts.get(roomId);
-    if (authorCounts) {
+    const authorCounts = this.#roomAuthorCounts.get(room.id);
+    if (authorCounts !== undefined) {
       for (const [profileRef, count] of authorCounts) {
         if (count > 0) {
           participantSet.add(resolveOwnerDidOfProfile(profileRef));
@@ -3124,7 +2139,7 @@ export class CompiledFabriChatWorkspace {
 
     const participants: ChatParticipantView[] = peopleList.map((p) => {
       const face = resolveFace(p.principal);
-      const pAccess = this.#resolveRoomAccessFromTuple(rt, p.principal);
+      const pAccess = this.#effectiveRoomAccess(room, p.principal);
       return {
         principalDid: p.principal,
         name: face?.name ?? p.principal,
@@ -3135,50 +2150,58 @@ export class CompiledFabriChatWorkspace {
       };
     });
 
-    const roomThreadStats = this.#threadStatsByRoomId.get(roomId);
-    const actorContext = makeChatActorContext(viewerPrincipal, this.#clockSec);
-    const boundary = this.#displayBoundaryFor(viewerPrincipal);
+    const roomThreadStats = this.#threadStatsByRoomId.get(room.id);
 
     const allMessages: ChatMessageView[] = windowMsgs.map((record) => {
-      const authoredPrincipal = this.authoredPrincipalOfMessage(record.id);
+      const authoredPrincipal = this.#authoredByMessageId.get(record.id) ??
+        this.authoredPrincipalOfMessage(record.id);
       const authorProfileId = record.authorProfile;
-      const authorFace = authorProfileId
+      const authorFace = authorProfileId !== undefined
         ? resolveFace(authorProfileId)
         : undefined;
-      const authorOwnerDid = authorProfileId
+      const authorOwnerDid = authorProfileId !== undefined
         ? resolveOwnerDidOfProfile(authorProfileId)
         : undefined;
-      const authorName = authorProfileId
+      const authorName = authorProfileId !== undefined
         ? (authorFace?.name ?? authorOwnerDid ?? authorProfileId)
         : "Removed user";
       const displayBody = bodyText(record);
-      const quotedRaw = record.replyTo?.quotes
-        ? this.#findMessageInRoom(roomId, record.replyTo.quotes)
+      const quotedRaw = record.replyTo?.quotes !== undefined
+        ? this.#findMessageInRoom(room.id, record.replyTo.quotes)
         : undefined;
       const quotedProfileId = quotedRaw?.authorProfile;
-      const quotedAuthorName = quotedProfileId
+      const quotedAuthorName = quotedProfileId !== undefined
         ? (resolveFace(quotedProfileId)?.name ??
           resolveOwnerDidOfProfile(quotedProfileId))
         : "Removed user";
 
       let reactions: readonly ChatReactionTally[] = [];
-      if (record.body !== undefined) {
-        const reactQuery = this.#universe.queryStatements({
+      const activeReactionSet = this.#reactionIdsByMessageId.get(record.id);
+      if (
+        record.body !== undefined &&
+        activeReactionSet !== undefined &&
+        activeReactionSet.size > 0
+      ) {
+        const reactRes = this.#runtime.queryView("messageReactions", {
           queryId: `fabrichat:reactions:${record.id}`,
-          universeId: FABRICHAT_UNIVERSE_ID,
-          relationId: REACTION_REL_ID,
-          targetHandleId: record.cellCap.handleId,
+          viewerDid: viewerPrincipal,
+          lookupKey: record.id,
           rowMode: "cleared",
-          accept: { scope: "anySpaceMember" },
-          actorContext,
-          boundary,
+          nowMs: this.#clockSec * 1000,
         });
         const rawReacts: ChatReaction[] = [];
-        if (reactQuery.status === "ok") {
-          for (const item of reactQuery.items) {
-            if (typeof item.value !== "string") continue;
-            const parsed = parseReaction(item.value, "reaction-unknown");
-            if (parsed) rawReacts.push(parsed);
+        if (reactRes.status === "ok") {
+          for (const row of reactRes.rows) {
+            for (const match of row.aspectMatches ?? []) {
+              if (typeof match.value !== "string") continue;
+              const parsed = parseReactionPayload(
+                match.value,
+                "reaction-unknown",
+              );
+              if (parsed !== undefined) {
+                rawReacts.push(parsed);
+              }
+            }
           }
         }
         reactions = reactionTalliesOf(
@@ -3192,7 +2215,7 @@ export class CompiledFabriChatWorkspace {
       }
 
       const explicitThreadTitle = this.#threadTitles.get(
-        `${roomId}:${record.id}`,
+        `${room.id}:${record.id}`,
       );
       const thread = record.replyTo?.thread;
       const ownThreadStats = roomThreadStats?.get(record.id);
@@ -3213,7 +2236,7 @@ export class CompiledFabriChatWorkspace {
         isAuthor: authoredPrincipal === viewerPrincipal,
         live: record.body !== undefined,
         hasAuthor: record.authorProfile !== undefined,
-        kind,
+        kind: room.kind,
         isOwner: isViewerOwner,
         ownersMayObliterate: ownersMayOblit,
         canSend,
@@ -3227,7 +2250,9 @@ export class CompiledFabriChatWorkspace {
         ...(authorFace?.avatar !== undefined
           ? { authorAvatar: authorFace.avatar }
           : {}),
-        authorSameNameMark: authorOwnerDid ? (marks[authorOwnerDid] ?? "") : "",
+        authorSameNameMark: authorOwnerDid !== undefined
+          ? (marks[authorOwnerDid] ?? "")
+          : "",
         messageRights,
         ...(quotedRaw !== undefined
           ? {
@@ -3251,23 +2276,21 @@ export class CompiledFabriChatWorkspace {
     const threadTitles: Record<string, string> = {};
     for (const msg of allMessages) {
       const root = msg.place.thread;
-      if (root) {
-        if (!threads[root]) threads[root] = [];
+      if (root !== undefined) {
+        if (threads[root] === undefined) threads[root] = [];
         threads[root].push(msg);
       }
-      if (msg.threadTitle) {
+      if (msg.threadTitle !== undefined) {
         threadTitles[msg.record.id] = msg.threadTitle;
       }
     }
 
     const catalogState =
-      this.#catalogStates.get(`${viewerPrincipal}:${roomId}`) ??
-        "saved";
-    const room = this.#buildRoomSummary(rt, catalogState);
+      this.#catalogStates.get(`${viewerPrincipal}:${room.id}`) ?? "saved";
 
     return {
       status: "ok",
-      room,
+      room: this.#buildRoomSummary(room, catalogState),
       accessLevel,
       canSend,
       participants,
@@ -3278,45 +2301,205 @@ export class CompiledFabriChatWorkspace {
     };
   }
 
+  #normalizeManagerGesture(
+    override: TrustedChatGestureOverride | undefined,
+  ): TrustedChatGestureOverride | undefined {
+    if (
+      override?.planHash !== undefined &&
+      override.planHash === this.#managerBundle.planHash
+    ) {
+      return { ...override, planHash: this.#runtime.planHash };
+    }
+    return override;
+  }
+
+  #translateWriteAccessError(
+    err: unknown,
+    principalDid: string,
+    roomId: string,
+  ): unknown {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("CFC_SPACE_ACCESS_DENIED")) {
+      return new Error(
+        `Principal ${principalDid} lacks WRITE access on room ${roomId}`,
+      );
+    }
+    return err;
+  }
+
+  #effectiveRoomAccess(
+    room: IndexedRoomRecord,
+    principalDid: string,
+  ): RoomAccessLevel {
+    if (this.#revokedMembersByRoomId.get(room.id)?.has(principalDid) === true) {
+      return "NONE";
+    }
+    const explicit = this.#roomMembersByRoomId.get(room.id)?.get(principalDid);
+    if (explicit !== undefined) {
+      return explicit;
+    }
+    if (
+      room.joinable &&
+      room.kind !== "direct" &&
+      (!room.requiresTeamEng || this.#hasTeamEng(principalDid))
+    ) {
+      return "WRITE";
+    }
+    return "NONE";
+  }
+
+  #ensureJoinableMembership(
+    room: IndexedRoomRecord,
+    principalDid: string,
+  ): void {
+    if (this.#revokedMembersByRoomId.get(room.id)?.has(principalDid) === true) {
+      return;
+    }
+    const explicit = this.#roomMembersByRoomId.get(room.id)?.get(principalDid);
+    if (explicit !== undefined) {
+      return;
+    }
+    if (
+      room.joinable &&
+      room.kind !== "direct" &&
+      (!room.requiresTeamEng || this.#hasTeamEng(principalDid))
+    ) {
+      this.joinRoomByLink({
+        viewerPrincipal: principalDid,
+        roomId: room.id,
+      });
+    }
+  }
+
+  #requireRoomWriteAccessBeforeCrossSpaceError(
+    roomId: string,
+    principalDid: string,
+  ): void {
+    const room = this.#roomsById.get(roomId);
+    const level = room !== undefined
+      ? this.#effectiveRoomAccess(room, principalDid)
+      : "NONE";
+    if (level !== "OWNER" && level !== "WRITE") {
+      throw new Error(
+        `Principal ${principalDid} lacks WRITE access on room ${roomId}`,
+      );
+    }
+  }
+
+  #writeCatalogForPrincipal(
+    principalDid: string,
+    room: IndexedRoomRecord,
+    state: "saved" | "archived",
+  ): void {
+    this.#runtime.dispatchHandler("setCatalogState", {
+      callerDid: principalDid,
+      callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      args: {
+        roomId: room.id,
+        roomCap: room.cellCap,
+        state,
+        lastTitle: room.title,
+      },
+      nowMs: this.#clockSec++ * 1000,
+    });
+    this.#catalogStates.set(`${principalDid}:${room.id}`, state);
+  }
+
+  #findExistingDirectRoom(
+    principalA: string,
+    principalB: string,
+  ): IndexedRoomRecord | undefined {
+    for (const room of this.#roomsById.values()) {
+      if (room.kind !== "direct") continue;
+      const members = this.#roomMembersByRoomId.get(room.id);
+      if (
+        members !== undefined &&
+        members.size === 2 &&
+        members.has(principalA) &&
+        members.has(principalB)
+      ) {
+        return room;
+      }
+    }
+    return undefined;
+  }
+
+  #resolveRoomId(roomRef: string): string {
+    const clean = normalizeEntityId(roomRef);
+    if (this.#roomsById.has(clean)) return clean;
+    const bySlug = this.#roomIdBySlug.get(clean);
+    if (bySlug !== undefined) return bySlug;
+    return clean;
+  }
+
+  #requireRoom(roomRef: string): IndexedRoomRecord {
+    const roomId = this.#resolveRoomId(roomRef);
+    const room = this.#roomsById.get(roomId);
+    if (room === undefined) {
+      throw new Error(`Room ${roomRef} not found`);
+    }
+    return room;
+  }
+
+  #capForMessageId(
+    room: IndexedRoomRecord,
+    rawMessageId: string,
+  ): CapabilityRef {
+    const cleanId = normalizeEntityId(rawMessageId);
+    const loc = this.#messageLocById.get(cleanId);
+    const targetSpaceDid = loc !== undefined
+      ? roomSpaceDidFor(loc.roomId)
+      : room.spaceDid;
+    return messageCapRef(targetSpaceDid, cleanId);
+  }
+
+  #findMessageInRoom(
+    roomId: string,
+    rawMessageId: string,
+  ): ChatMessageRecord | undefined {
+    const cleanId = normalizeEntityId(rawMessageId);
+    const loc = this.#messageLocById.get(cleanId);
+    if (loc === undefined || loc.roomId !== roomId) return undefined;
+    return this.#messagesByRoomId.get(roomId)?.[loc.index];
+  }
+
   #buildRoomSummary(
-    rt: StoredTuple,
+    room: IndexedRoomRecord,
     catalogState: "saved" | "archived",
   ): ChatRoomSummary {
-    const id = slotStr(rt, 0);
-    const spaceDid = roomSpaceDidFor(id);
-    const kind = toRoomKind(slotStr(rt, 3));
-    const about = this.getRoomAbout(id);
+    const members = this.#roomMembersByRoomId.get(room.id);
+    const memberDids = members !== undefined ? [...members.keys()] : [];
     return {
-      id,
-      entityId: id,
-      spaceDid,
-      cellCap: makeEntityCapRef({ spaceDid, entityId: id }),
-      slug: slotStr(rt, 1),
-      title: slotStr(rt, 2),
-      kind,
-      joinable: slotBool(rt, 4),
-      requiresTeamEng: slotBool(rt, 5),
-      ownersMayObliterate: about?.ownersMayObliterate ??
-        ownersMayObliterateIn(kind),
-      ownerDid: slotStr(rt, 6),
-      memberDids: parseStringArray(slotStr(rt, 7)),
+      id: room.id,
+      entityId: room.id,
+      spaceDid: room.spaceDid,
+      cellCap: room.cellCap,
+      slug: room.slug,
+      title: room.title,
+      kind: room.kind,
+      joinable: room.joinable,
+      requiresTeamEng: room.requiresTeamEng,
+      ownersMayObliterate: room.ownersMayObliterate,
+      ownerDid: room.ownerDid,
+      memberDids,
       catalogState,
-      messageCount: this.#messagesByRoomId.get(id)?.length ?? 0,
-      createdAt: slotStr(rt, 8),
+      messageCount: this.#messagesByRoomId.get(room.id)?.length ?? 0,
+      createdAt: room.createdAt,
     };
   }
 
-  #internAuthoredBy(principalDid: string): IntegRecordId {
-    return this.#cfcEngine.integTable.internRecord({
-      valueBound: [authoredByAtom(principalDid)],
-    });
+  #hasTeamEng(principalDid: string): boolean {
+    if (this.#profiles !== undefined) {
+      return this.#profiles.hasTeamEngClearance(principalDid);
+    }
+    return principalDid === ALICE_DID || principalDid === BOB_DID;
   }
 
   #resolveVerifiedProfileHandle(
     actorPrincipal: string,
     selectedProfileId?: string,
   ): string {
-    if (!this.#profiles) {
+    if (this.#profiles === undefined) {
       return selectedProfileId ?? actorPrincipal;
     }
     if (selectedProfileId !== undefined) {
@@ -3341,584 +2524,27 @@ export class CompiledFabriChatWorkspace {
     return actorPrincipal;
   }
 
-  #verifyReviewedChatGesture(input: {
-    readonly actorDid: string;
-    readonly planHash: string;
-    readonly expectedSurfaceId: string;
-    readonly expectedActionId: string;
-    readonly requiredRole?: string;
-    readonly userInputValues?: Readonly<Record<string, string>>;
-    readonly override?: TrustedChatGestureOverride;
-  }): number {
-    const ov = input.override;
-    if (ov?.bypassTrustedSurface) {
-      throw new TrustedSurfacePolicyError(
-        `Unreviewed write refused: ${input.expectedSurfaceId}/${input.expectedActionId} requires a <TrustedSurface> attestation`,
-      );
-    }
-    const actualSurfaceId = ov?.surfaceId ?? input.expectedSurfaceId;
-    const actualActionId = ov?.actionId ?? input.expectedActionId;
-    if (
-      actualSurfaceId !== input.expectedSurfaceId ||
-      actualActionId !== input.expectedActionId
-    ) {
-      throw new TrustedSurfacePolicyError(
-        `TrustedSurface mismatch: expected ${input.expectedSurfaceId}/${input.expectedActionId}, received ${actualSurfaceId}/${actualActionId}`,
-      );
-    }
-
-    const nowSec = this.#clockSec++;
-    const attestation = this.#hostChrome.renderAndAttest({
-      planHash: ov?.planHash ?? input.planHash,
-      surfaceId: actualSurfaceId,
-      sourceState: ov?.sourceState ?? "confirmed",
-      guardScope: ov?.guardScope ?? "space",
-      containsIframe: ov?.containsIframe ?? false,
-      visualState: {
-        chromeMode: ov?.visualState?.chromeMode ?? "inline-action",
-        isTrusted: ov?.visualState?.isTrusted ?? true,
-        dwellMs: ov?.visualState?.dwellMs ?? 450,
-        opacity: ov?.visualState?.opacity ?? 1,
-        hasAncestorTransformOrFilter:
-          ov?.visualState?.hasAncestorTransformOrFilter ?? false,
-        boundingRectStationary: ov?.visualState?.boundingRectStationary ?? true,
-      },
-      renderSeq: this.#store.headSeq(),
-      gestureTimeSec: nowSec,
-      actorDid: input.actorDid,
-      policyEpoch: 1,
-      grantEpoch: 1,
-      gestureNonce: ov?.gestureNonce ?? `nonce-chat-${this.#eventSeq++}`,
-      disclosedSlots: [],
-      ...(input.userInputValues !== undefined
-        ? { userInputValues: input.userInputValues }
-        : {}),
-    });
-
-    const verifyRes = this.#surfaceVerifier.verifyGestureAtHead({
-      attestation,
-      store: this.#store,
-      endorsedPlanHashes: new Set([input.planHash]),
-      livePolicyEpoch: 1,
-      liveGrantEpoch: 1,
-      securityPlane: this.#securityPlane,
-      ...(input.requiredRole !== undefined
-        ? { requiredRole: input.requiredRole }
-        : {}),
-      commitTimeSec: nowSec + 1,
-    });
-    return verifyRes.verificationLatencyUs;
-  }
-
-  #checkedReply(input: {
-    readonly roomId: string;
-    readonly roomSpaceDid: string;
-    readonly replyToMessageId?: string;
-    readonly replyToMessageCap?: CapabilityRef;
-    readonly threadRootId?: string;
-    readonly threadRootCap?: CapabilityRef;
-    readonly alsoToMain?: boolean;
-  }): ChatReplyTo | undefined {
-    const hasThread = input.threadRootId !== undefined ||
-      input.threadRootCap !== undefined;
-    const hasQuote = input.replyToMessageId !== undefined ||
-      input.replyToMessageCap !== undefined;
-
-    if (!hasThread && !hasQuote) {
-      return undefined;
-    }
-
-    if (hasThread) {
-      const rootMsg = this.#requireMessageInRoom(
-        input.roomId,
-        input.roomSpaceDid,
-        input.threadRootId,
-        input.threadRootCap,
-      );
-      if (rootMsg.replyTo?.thread !== undefined) {
-        throw new Error(
-          "That message is in a thread, so it can't start one.",
-        );
-      }
-
-      let quoteMsg: ChatMessageRecord | undefined;
-      if (hasQuote) {
-        quoteMsg = this.#requireMessageInRoom(
-          input.roomId,
-          input.roomSpaceDid,
-          input.replyToMessageId,
-          input.replyToMessageCap,
-        );
-        const isRoot = capRefEquals(quoteMsg.cellCap, rootMsg.cellCap);
-        const isSameThread = capRefEquals(
-          quoteMsg.replyTo?.threadCap,
-          rootMsg.cellCap,
-        );
-        if (!isRoot && !isSameThread) {
-          throw new Error(
-            "A reply in a thread can quote only a message of that thread.",
-          );
-        }
-      }
-
-      const shownIn: ShownIn = input.alsoToMain ? "both" : "thread";
-      return {
-        thread: rootMsg.id,
-        threadCap: rootMsg.cellCap,
-        ...(quoteMsg !== undefined
-          ? { quotes: quoteMsg.id, quotesCap: quoteMsg.cellCap }
-          : {}),
-        shownIn,
-      };
-    }
-
-    const quoteMsg = this.#requireMessageInRoom(
-      input.roomId,
-      input.roomSpaceDid,
-      input.replyToMessageId,
-      input.replyToMessageCap,
-    );
-    if (quoteMsg.replyTo?.shownIn === "thread") {
-      throw new Error(
-        "A reply in the conversation can quote only a message shown there.",
-      );
-    }
-    return {
-      quotes: quoteMsg.id,
-      quotesCap: quoteMsg.cellCap,
-      shownIn: "main",
-    };
-  }
-
   #retractAllReactionsOnMessage(messageId: string): void {
     const ids = this.#reactionIdsByMessageId.get(messageId);
-    if (!ids || ids.size === 0) return;
-    for (const statementId of [...ids]) {
-      const meta = this.#reactionsById.get(statementId);
-      if (!meta) continue;
-      this.#universe.retractStatement({
-        universeId: FABRICHAT_UNIVERSE_ID,
-        relationId: REACTION_REL_ID,
-        subjectHandleId: meta.subjectHandleId,
-        targetHandleId: meta.targetHandleId,
-        issuerDid: meta.issuerDid,
-        statementId: meta.statementId,
-        actorContext: makeChatActorContext(meta.issuerDid, this.#clockSec++),
-      });
-      this.#reactionsById.delete(statementId);
+    if (ids === undefined || ids.size === 0) return;
+    for (const reactionId of [...ids]) {
+      const meta = this.#reactionsById.get(reactionId);
+      const issuerDid = this.authoredPrincipalOfReaction(reactionId) ??
+        meta?.issuerDid;
+      if (issuerDid !== undefined) {
+        try {
+          this.#runtime.dispatchHandler("purgeReactionOnTombstone", {
+            callerDid: issuerDid,
+            args: { reactionId },
+            nowMs: this.#clockSec++ * 1000,
+          });
+        } catch {
+          // Ignore already-retracted statements.
+        }
+      }
+      this.#reactionsById.delete(reactionId);
+      ids.delete(reactionId);
     }
-    ids.clear();
-  }
-
-  #displayBoundaryFor(principalDid: string): BoundaryProfile {
-    const atoms = [
-      cfcAtom.user(principalDid),
-      cfcAtom.personalSpace(principalDid),
-      ...(this.#hasTeamEng(principalDid)
-        ? [cfcAtom.concept(TEAM_ENG_CONCEPT)]
-        : []),
-    ];
-    const ceilingConfId = this.#cfcEngine.confInterner.intern(atoms);
-    return {
-      boundaryProfileId: `fabrichat:display:${principalDid}:${ceilingConfId}`,
-      sinkClass: "display",
-      sinkName: "render",
-      fieldRole: "content",
-      ceilingConfId,
-    };
-  }
-
-  #hasTeamEng(principalDid: string): boolean {
-    if (this.#profiles) return this.#profiles.hasTeamEngClearance(principalDid);
-    return principalDid === ALICE_DID || principalDid === BOB_DID;
-  }
-
-  #resolveRoomAccessFromTuple(
-    rt: StoredTuple,
-    principalDid: string,
-  ): RoomAccessLevel {
-    const roomId = slotStr(rt, 0);
-    const requiresTeamEng = slotBool(rt, 5);
-    const explicit = this.#explicitRoomAccess.get(`${roomId}:${principalDid}`);
-    if (explicit !== undefined) {
-      return explicit;
-    }
-
-    const kind = toRoomKind(slotStr(rt, 3));
-    const ownerDid = slotStr(rt, 6);
-    const memberDids = parseStringArray(slotStr(rt, 7));
-    const joinable = slotBool(rt, 4);
-
-    if (
-      this.#securityPlane.isAuthorizedNow(
-        principalDid,
-        `room-owner:${roomId}`,
-      ) ||
-      principalDid === ownerDid ||
-      (kind === "direct" && memberDids.includes(principalDid))
-    ) {
-      return "OWNER";
-    }
-    if (
-      this.#securityPlane.isAuthorizedNow(
-        principalDid,
-        `room-write:${roomId}`,
-      ) ||
-      memberDids.includes(principalDid)
-    ) {
-      return "WRITE";
-    }
-    if (
-      this.#securityPlane.isAuthorizedNow(principalDid, `room-read:${roomId}`)
-    ) {
-      return "READ";
-    }
-    if (joinable && (!requiresTeamEng || this.#hasTeamEng(principalDid))) {
-      return "WRITE";
-    }
-    return "NONE";
-  }
-
-  #assertRoomWriteAccess(rt: StoredTuple, actorDid: string): void {
-    const access = this.#resolveRoomAccessFromTuple(rt, actorDid);
-    if (access !== "OWNER" && access !== "WRITE") {
-      throw new Error(
-        `Principal ${actorDid} lacks WRITE access to room ${
-          slotStr(rt, 0)
-        } (access=${access})`,
-      );
-    }
-  }
-
-  #resolveRoomId(roomRef: string): string {
-    const normalized = normalizeEntityId(roomRef);
-    const bySlug = this.#roomIdBySlug.get(normalized);
-    if (bySlug !== undefined) return bySlug;
-    return normalized;
-  }
-
-  #requireRoomTuple(roomRef: string): StoredTuple {
-    const resolvedId = this.#resolveRoomId(roomRef);
-    const rt = this.#store.getTuple(ROOM_REL_ID, resolvedId);
-    if (!rt) throw new Error(`FabriChat room ${roomRef} not found`);
-    return rt;
-  }
-
-  #findMessageInRoom(
-    roomId: string,
-    messageId: string,
-  ): ChatMessageRecord | undefined {
-    const normalized = normalizeEntityId(messageId);
-    const loc = this.#messageLocById.get(normalized);
-    if (!loc || loc.roomId !== roomId) return undefined;
-    return this.#messagesByRoomId.get(roomId)?.[loc.index];
-  }
-
-  #requireMessageInRoom(
-    roomId: string,
-    roomSpaceDid: string,
-    messageId?: string,
-    targetCap?: CapabilityRef,
-  ): ChatMessageRecord {
-    if (
-      targetCap !== undefined &&
-      targetCap.targetSpaceDid !== roomSpaceDid
-    ) {
-      throw new Error("That message isn't in this chat.");
-    }
-    const rawId = targetCap?.handleId ?? messageId;
-    if (rawId === undefined || rawId.trim().length === 0) {
-      throw new Error("That message isn't in this chat.");
-    }
-    const normalizedId = normalizeEntityId(rawId);
-    const loc = this.#messageLocById.get(normalizedId);
-    if (loc && loc.roomId !== roomId) {
-      throw new Error("That message isn't in this chat.");
-    }
-    const indexed = this.#findMessageInRoom(roomId, normalizedId);
-    if (indexed) return indexed;
-    const tuple = this.#store.getTuple(MSG_REL_ID, normalizedId);
-    if (!tuple || slotStr(tuple, 1) !== roomId) {
-      throw new Error("That message isn't in this chat.");
-    }
-    return decodeMessageTuple(tuple);
-  }
-
-  #writeRoomAboutOnce(input: {
-    readonly roomId: string;
-    readonly kind: "group" | "direct";
-    readonly joinable: boolean;
-    readonly ownersMayObliterate: boolean;
-    readonly actorDid: string;
-  }): void {
-    if (this.#store.getTuple(ROOM_ABOUT_REL_ID, input.roomId)) {
-      throw new Error(`StoredAbout for ${input.roomId} is already written`);
-    }
-    const spaceDid = roomSpaceDidFor(input.roomId);
-    const integId = this.#internAuthoredBy(input.actorDid);
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const tuple = buildChatTuple({
-      relationId: ROOM_ABOUT_REL_ID,
-      primaryKey: input.roomId,
-      values: [
-        input.roomId,
-        spaceDid,
-        input.kind,
-        input.joinable,
-        input.ownersMayObliterate,
-      ],
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#managerBundle.planHash,
-      issuerDid: input.actorDid,
-    });
-    this.#store.commitWave({
-      eventId: `ev-chat-about-${this.#eventSeq++}`,
-      actorDid: input.actorDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "space" },
-      deltas: [{ relationId: ROOM_ABOUT_REL_ID, tuple, weight: 1 }],
-      stagedOutboxIntents: [],
-    });
-  }
-
-  #writeThreadInfoTuple(input: {
-    readonly roomId: string;
-    readonly rootCap: CapabilityRef;
-    readonly title: string;
-    readonly actorDid: string;
-  }): void {
-    const threadKey = `${input.roomId}:${input.rootCap.handleId}`;
-    const integId = this.#internAuthoredBy(input.actorDid);
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const tuple = buildChatTuple({
-      relationId: THREAD_INFO_REL_ID,
-      primaryKey: threadKey,
-      values: [threadKey, input.roomId, input.rootCap, input.title],
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#roomBundle.planHash,
-      issuerDid: input.actorDid,
-    });
-    const existing = this.#store.getTuple(THREAD_INFO_REL_ID, threadKey);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: THREAD_INFO_REL_ID, tuple: existing, weight: -1 },
-        { relationId: THREAD_INFO_REL_ID, tuple: tuple, weight: 1 },
-      ]
-      : [{ relationId: THREAD_INFO_REL_ID, tuple, weight: 1 }];
-    this.#store.commitWave({
-      eventId: `ev-chat-thread-info-${this.#eventSeq++}`,
-      actorDid: input.actorDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "space" },
-      deltas,
-      stagedOutboxIntents: [],
-    });
-    this.#threadTitles.set(threadKey, input.title);
-  }
-
-  #writeUserCatalogTuple(input: {
-    readonly ownerDid: string;
-    readonly roomId: string;
-    readonly state: "saved" | "archived";
-    readonly lastTitle: string;
-    readonly actorDid: string;
-  }): void {
-    const catalogKey = `${input.ownerDid}:${input.roomId}`;
-    const userConfId = this.#cfcEngine.confInterner.intern([
-      cfcAtom.user(input.ownerDid),
-    ]);
-    const integId = this.#internAuthoredBy(input.actorDid);
-    const roomCap = makeEntityCapRef({
-      spaceDid: roomSpaceDidFor(input.roomId),
-      entityId: input.roomId,
-      linkConfId: userConfId,
-      linkIntegId: integId,
-    });
-    const header = createRowLabelHeader({
-      declaredConfId: userConfId,
-      declaredIntegId: integId,
-      derivedConfId: userConfId,
-      derivedIntegId: integId,
-      shapeConfId: userConfId,
-      linkCarriedConfId: userConfId,
-    });
-    const fullTuple = buildChatTuple({
-      relationId: USER_CATALOG_REL_ID,
-      primaryKey: catalogKey,
-      values: [
-        catalogKey,
-        input.ownerDid,
-        input.roomId,
-        roomCap,
-        input.state,
-        input.lastTitle,
-      ],
-      seq: this.#store.userHeadSeq(input.ownerDid) + 1,
-      confId: userConfId,
-      integId,
-      header,
-      writerPlanHash: this.#managerBundle.planHash,
-      issuerDid: input.actorDid,
-    });
-    const existing = this.#store.getTuple(USER_CATALOG_REL_ID, catalogKey, {
-      userPartitionDid: input.ownerDid,
-    });
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: USER_CATALOG_REL_ID, tuple: existing, weight: -1 },
-        { relationId: USER_CATALOG_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: USER_CATALOG_REL_ID, tuple: fullTuple, weight: 1 }];
-    this.#store.commitWave({
-      eventId: `ev-chat-catalog-${this.#eventSeq++}`,
-      actorDid: input.actorDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "user", ownerDid: input.ownerDid },
-      deltas,
-      stagedOutboxIntents: [],
-    });
-    this.#catalogStates.set(catalogKey, input.state);
-  }
-
-  #writeRoomTuple(input: {
-    readonly id: string;
-    readonly slug: string;
-    readonly title: string;
-    readonly kind: "group" | "direct";
-    readonly joinable: boolean;
-    readonly requiresTeamEng: boolean;
-    readonly ownerDid: string;
-    readonly memberDids: readonly string[];
-    readonly createdAt: string;
-    readonly actorDid: string;
-  }): void {
-    const confId = input.requiresTeamEng ? this.#teamEngConfId : PUBLIC_CONF_ID;
-    const integId = this.#internAuthoredBy(input.actorDid);
-    const values = [
-      input.id,
-      input.slug,
-      input.title,
-      input.kind,
-      input.joinable,
-      input.requiresTeamEng,
-      input.ownerDid,
-      JSON.stringify(input.memberDids),
-      input.createdAt,
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: confId,
-      declaredIntegId: integId,
-      derivedConfId: confId,
-      derivedIntegId: integId,
-      shapeConfId: confId,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildChatTuple({
-      relationId: ROOM_REL_ID,
-      primaryKey: input.id,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId,
-      integId,
-      header,
-      writerPlanHash: this.#managerBundle.planHash,
-      issuerDid: input.actorDid,
-    });
-    const existing = this.#store.getTuple(ROOM_REL_ID, input.id);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: ROOM_REL_ID, tuple: existing, weight: -1 },
-        { relationId: ROOM_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: ROOM_REL_ID, tuple: fullTuple, weight: 1 }];
-
-    this.#store.commitWave({
-      eventId: `ev-chat-room-${this.#eventSeq++}`,
-      actorDid: input.actorDid,
-      timeSec: this.#clockSec++,
-      partition: { kind: "space" },
-      deltas,
-      stagedOutboxIntents: [],
-    });
-    this.#roomIdBySlug.set(input.slug, input.id);
-  }
-
-  #writeMessageTuple(
-    record: ChatMessageRecord,
-    actorDid: string,
-    counters?: WorkCounters,
-  ): void {
-    const integId = this.#internAuthoredBy(actorDid);
-    const values = [
-      record.id,
-      record.roomId,
-      record.authorProfile ?? "__OBLITERATED__",
-      record.body ?? "__DELETED__",
-      record.sentAtNsec,
-      record.editedAtNsec ?? 0n,
-      serializeReplyTo(record.replyTo),
-      JSON.stringify(record.topicMentions),
-      JSON.stringify(record.attachments),
-    ];
-    const header = createRowLabelHeader({
-      declaredConfId: PUBLIC_CONF_ID,
-      declaredIntegId: integId,
-      derivedConfId: PUBLIC_CONF_ID,
-      derivedIntegId: integId,
-      shapeConfId: PUBLIC_CONF_ID,
-      linkCarriedConfId: PUBLIC_CONF_ID,
-    });
-    const fullTuple = buildChatTuple({
-      relationId: MSG_REL_ID,
-      primaryKey: record.id,
-      values,
-      seq: this.#store.headSeq() + 1,
-      confId: PUBLIC_CONF_ID,
-      integId,
-      header,
-      writerPlanHash: this.#roomBundle.planHash,
-      issuerDid: actorDid,
-    });
-    const existing = this.#store.getTuple(MSG_REL_ID, record.id);
-    const deltas: ZSetDelta[] = existing
-      ? [
-        { relationId: MSG_REL_ID, tuple: existing, weight: -1 },
-        { relationId: MSG_REL_ID, tuple: fullTuple, weight: 1 },
-      ]
-      : [{ relationId: MSG_REL_ID, tuple: fullTuple, weight: 1 }];
-
-    this.#store.commitWave(
-      {
-        eventId: `ev-chat-msg-${this.#eventSeq++}`,
-        actorDid,
-        timeSec: this.#clockSec++,
-        partition: { kind: "space" },
-        deltas,
-        stagedOutboxIntents: [],
-      },
-      counters ?? createWorkCounters(),
-    );
-    this.#indexMessageRecord(record);
   }
 
   #adjustRoomAuthorCount(
@@ -3926,10 +2552,10 @@ export class CompiledFabriChatWorkspace {
     authorProfile: string | undefined,
     delta: number,
   ): void {
-    if (!authorProfile) return;
+    if (authorProfile === undefined) return;
     let map = this.#roomAuthorCounts.get(roomId);
-    if (!map) {
-      map = new Map<string, number>();
+    if (map === undefined) {
+      map = new Map();
       this.#roomAuthorCounts.set(roomId, map);
     }
     const next = (map.get(authorProfile) ?? 0) + delta;
@@ -3939,9 +2565,9 @@ export class CompiledFabriChatWorkspace {
 
   #indexMessageRecord(record: ChatMessageRecord): void {
     const existingLoc = this.#messageLocById.get(record.id);
-    if (existingLoc) {
+    if (existingLoc !== undefined) {
       const roomArr = this.#messagesByRoomId.get(existingLoc.roomId);
-      if (roomArr) {
+      if (roomArr !== undefined) {
         const prev = roomArr[existingLoc.index];
         roomArr[existingLoc.index] = record;
         if (prev?.authorProfile !== record.authorProfile) {
@@ -3953,7 +2579,7 @@ export class CompiledFabriChatWorkspace {
     }
 
     let roomArr = this.#messagesByRoomId.get(record.roomId);
-    if (!roomArr) {
+    if (roomArr === undefined) {
       roomArr = [];
       this.#messagesByRoomId.set(record.roomId, roomArr);
     }
@@ -3965,13 +2591,10 @@ export class CompiledFabriChatWorkspace {
     this.#adjustRoomAuthorCount(record.roomId, record.authorProfile, 1);
 
     const threadRoot = record.replyTo?.thread;
-    if (threadRoot) {
+    if (threadRoot !== undefined) {
       let roomThreads = this.#threadStatsByRoomId.get(record.roomId);
-      if (!roomThreads) {
-        roomThreads = new Map<
-          string,
-          { readonly count: number; readonly latestAt: bigint }
-        >();
+      if (roomThreads === undefined) {
+        roomThreads = new Map();
         this.#threadStatsByRoomId.set(record.roomId, roomThreads);
       }
       const known = roomThreads.get(threadRoot);
@@ -3984,61 +2607,178 @@ export class CompiledFabriChatWorkspace {
     }
   }
 
-  #hydrateFromStore(): void {
+  #hydrateFromRuntime(): void {
+    this.#roomsById.clear();
+    this.#roomIdBySlug.clear();
+    this.#roomMembersByRoomId.clear();
+    this.#revokedMembersByRoomId.clear();
     this.#messagesByRoomId.clear();
     this.#messageLocById.clear();
+    this.#authoredByMessageId.clear();
     this.#roomAuthorCounts.clear();
     this.#threadStatsByRoomId.clear();
-    this.#roomIdBySlug.clear();
     this.#threadTitles.clear();
+    this.#reactionsById.clear();
+    this.#reactionIdsByMessageId.clear();
 
-    for (const rt of this.#store.scanRelation(ROOM_REL_ID)) {
-      const id = slotStr(rt, 0);
-      const slug = slotStr(rt, 1);
-      const kind = toRoomKind(slotStr(rt, 3));
-      const ownerDid = slotStr(rt, 6);
-      const members = parseStringArray(slotStr(rt, 7));
+    const readOpts = {
+      viewerDid: ALICE_DID,
+      viewerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+    };
+
+    for (const rt of this.#runtime.scanProjectedRelation("rooms", readOpts)) {
+      const id = rt.primaryKey;
+      const spaceDid = typeof rt.record.roomSpaceDid === "string"
+        ? rt.record.roomSpaceDid
+        : roomSpaceDidFor(id);
+      const cap = rt.record.roomCap;
+      const cellCap = isCapValue(cap)
+        ? cap
+        : makeEntityCapRef({ spaceDid, entityId: id });
+      const slug = typeof rt.record.slug === "string" ? rt.record.slug : id;
+      const kind = toRoomKind(
+        typeof rt.record.kind === "string" ? rt.record.kind : "group",
+      );
+      const indexed: IndexedRoomRecord = {
+        id,
+        spaceDid,
+        cellCap,
+        slug,
+        title: typeof rt.record.title === "string" ? rt.record.title : slug,
+        kind,
+        joinable: rt.record.joinable === true,
+        requiresTeamEng: rt.record.requiresTeamEng === true,
+        ownersMayObliterate: rt.record.ownersMayObliterate === true,
+        ownerDid: typeof rt.record.ownerDid === "string"
+          ? rt.record.ownerDid
+          : ALICE_DID,
+        createdAt: typeof rt.record.createdAt === "string"
+          ? rt.record.createdAt
+          : "",
+      };
+      this.#roomsById.set(id, indexed);
       this.#roomIdBySlug.set(slug, id);
-      if (kind === "direct") {
-        for (const m of members) {
-          this.setRoomAccess(id, m, "OWNER");
-        }
-      } else {
-        this.setRoomAccess(id, ownerDid, "OWNER");
-        for (const m of members) {
-          if (m !== ownerDid) {
-            this.setRoomAccess(id, m, "WRITE");
-          }
-        }
-      }
+      this.#roomMintSeq += 1;
     }
 
-    for (const ti of this.#store.scanRelation(THREAD_INFO_REL_ID)) {
-      this.#threadTitles.set(slotStr(ti, 0), slotStr(ti, 3));
+    for (
+      const rm of this.#runtime.scanProjectedRelation("roomMembers", readOpts)
+    ) {
+      const roomId = typeof rm.record.roomId === "string"
+        ? rm.record.roomId
+        : "";
+      const principalDid = typeof rm.record.principalDid === "string"
+        ? rm.record.principalDid
+        : "";
+      const level = toAccessLevel(
+        typeof rm.record.accessLevel === "string"
+          ? rm.record.accessLevel
+          : "NONE",
+      );
+      if (
+        roomId.length === 0 || principalDid.length === 0 || level === "NONE"
+      ) {
+        continue;
+      }
+      let map = this.#roomMembersByRoomId.get(roomId);
+      if (map === undefined) {
+        map = new Map();
+        this.#roomMembersByRoomId.set(roomId, map);
+      }
+      map.set(principalDid, level);
+    }
+
+    for (
+      const ti of this.#runtime.scanProjectedRelation("threadInfo", readOpts)
+    ) {
+      const key = ti.primaryKey;
+      const title = typeof ti.record.title === "string" ? ti.record.title : "";
+      if (title.length > 0) {
+        this.#threadTitles.set(key, title);
+      }
     }
 
     const byRoom = new Map<string, ChatMessageRecord[]>();
-    let maxIntegId = 0;
-    const principalByIntegId = new Map<IntegRecordId, string>();
-    for (const rt of this.#store.scanRelation(ROOM_REL_ID)) {
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(rt, slotStr(rt, 6), principalByIntegId),
+    for (
+      const mt of this.#runtime.scanProjectedRelation("messages", readOpts)
+    ) {
+      const id = mt.primaryKey;
+      const roomId = typeof mt.record.roomId === "string"
+        ? mt.record.roomId
+        : "";
+      const roomSpaceDid = roomSpaceDidFor(roomId);
+      const rawMsgCap = mt.record.msgCap;
+      const cellCap = isCapValue(rawMsgCap)
+        ? rawMsgCap
+        : messageCapRef(roomSpaceDid, id);
+      const authorProfile = typeof mt.record.authorProfileId === "string"
+        ? mt.record.authorProfileId
+        : undefined;
+      const body = typeof mt.record.body === "string"
+        ? mt.record.body
+        : undefined;
+      const sentAtNsec = typeof mt.record.sentAtNsec === "bigint"
+        ? mt.record.sentAtNsec
+        : 0n;
+      if (sentAtNsec >= this.#nsecClock) {
+        this.#nsecClock = sentAtNsec + 1_000_000n;
+      }
+      const editedAtNsec = typeof mt.record.editedAtNsec === "bigint"
+        ? mt.record.editedAtNsec
+        : undefined;
+      const quotesCap = isCapValue(mt.record.quotesCap)
+        ? mt.record.quotesCap
+        : undefined;
+      const threadCap = isCapValue(mt.record.threadRootCap)
+        ? mt.record.threadRootCap
+        : undefined;
+      const shownIn = toShownIn(
+        typeof mt.record.shownIn === "string" ? mt.record.shownIn : "main",
       );
-    }
-    for (const tuple of this.#store.scanRelation(MSG_REL_ID)) {
-      maxIntegId = Math.max(
-        maxIntegId,
-        recordTupleIntegPrincipal(tuple, tuple.issuerDid, principalByIntegId),
-      );
-      const rec = decodeMessageTuple(tuple);
-      let list = byRoom.get(rec.roomId);
-      if (!list) {
+      const replyTo: ChatReplyTo | undefined =
+        quotesCap !== undefined || threadCap !== undefined
+          ? {
+            ...(threadCap !== undefined
+              ? { thread: threadCap.handleId, threadCap }
+              : {}),
+            ...(quotesCap !== undefined
+              ? { quotes: quotesCap.handleId, quotesCap }
+              : {}),
+            shownIn,
+          }
+          : undefined;
+
+      const rec: ChatMessageRecord = {
+        id,
+        entityId: id,
+        roomId,
+        roomSpaceDid,
+        cellCap,
+        authorProfile,
+        body,
+        attachments: typeof mt.record.attachmentsJson === "string"
+          ? parseStringArray(mt.record.attachmentsJson)
+          : [],
+        sentAtNsec,
+        ...(editedAtNsec !== undefined ? { editedAtNsec } : {}),
+        ...(replyTo !== undefined ? { replyTo } : {}),
+        topicMentions: typeof mt.record.topicMentions === "string"
+          ? parseTopicMentionsField(mt.record.topicMentions)
+          : [],
+      };
+      const authored = this.#runtime.authoredPrincipalOf("messages", id);
+      if (authored !== undefined) {
+        this.#authoredByMessageId.set(id, authored);
+      }
+      let list = byRoom.get(roomId);
+      if (list === undefined) {
         list = [];
-        byRoom.set(rec.roomId, list);
+        byRoom.set(roomId, list);
       }
       list.push(rec);
+      this.#msgMintSeq += 1;
     }
+
     for (const list of byRoom.values()) {
       list.sort((a, b) =>
         a.sentAtNsec < b.sentAtNsec ? -1 : a.sentAtNsec > b.sentAtNsec ? 1 : 0
@@ -4047,134 +2787,229 @@ export class CompiledFabriChatWorkspace {
         this.#indexMessageRecord(rec);
       }
     }
-    hydratePersistedIntegTable(
-      this.#cfcEngine.integTable,
-      maxIntegId,
-      principalByIntegId,
+
+    for (
+      const rx of this.#runtime.scanProjectedRelation("reactions", readOpts)
+    ) {
+      const reactionId = rx.primaryKey;
+      const targetCap = rx.record.targetCap;
+      if (!isCapValue(targetCap)) continue;
+      const roomSpaceDid = typeof rx.record.roomSpaceDid === "string"
+        ? rx.record.roomSpaceDid
+        : targetCap.targetSpaceDid;
+      const loc = this.#messageLocById.get(targetCap.handleId);
+      const roomId = loc?.roomId ?? "";
+      const emoji = typeof rx.record.emoji === "string" ? rx.record.emoji : "";
+      const issuerDid = typeof rx.record.issuerDid === "string"
+        ? rx.record.issuerDid
+        : "";
+      const authorProfile = typeof rx.record.authorProfileId === "string" &&
+          rx.record.authorProfileId.length > 0
+        ? rx.record.authorProfileId
+        : undefined;
+      const sentAt = typeof rx.record.sentAtNsec === "bigint"
+        ? rx.record.sentAtNsec
+        : 0n;
+      this.#reactionsById.set(reactionId, {
+        reactionId,
+        roomId,
+        roomSpaceDid,
+        messageId: targetCap.handleId,
+        emoji,
+        issuerDid,
+        ...(authorProfile !== undefined ? { authorProfile } : {}),
+        sentAt,
+      });
+      let set = this.#reactionIdsByMessageId.get(targetCap.handleId);
+      if (set === undefined) {
+        set = new Set();
+        this.#reactionIdsByMessageId.set(targetCap.handleId, set);
+      }
+      set.add(reactionId);
+      this.#reactionMintSeq += 1;
+    }
+  }
+
+  #createGroupRoomInternal(
+    input: {
+      readonly creatorPrincipal: string;
+      readonly title: string;
+      readonly memberPrincipals?: readonly string[];
+      readonly joinable?: boolean;
+      readonly requiresTeamEng?: boolean;
+      readonly ownersMayObliterate?: boolean;
+      readonly slug?: string;
+      readonly gesture?: TrustedChatGestureOverride;
+    },
+    deliverInboxOffers: boolean,
+  ): ChatRoomSummary {
+    const clean = input.title.trim();
+    const id = deriveDeterministicEntityId(
+      this.#runtime.spaceDid,
+      "room:group",
+      this.#roomMintSeq++,
     );
+    const spaceDid = roomSpaceDidFor(id);
+    const seedCap = makeEntityCapRef({
+      spaceDid,
+      entityId: id,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
+    });
+    const slug = input.slug ??
+      clean.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const joinable = input.joinable ?? false;
+    const requiresTeamEng = input.requiresTeamEng ?? false;
+    const ownersMayOblit = ownersMayObliterateIn(
+      "group",
+      input.ownersMayObliterate,
+    );
+    const createdAt = new Date(this.#clockSec++ * 1000).toISOString();
+
+    this.#runtime.dispatchHandler("createRoom", {
+      callerDid: input.creatorPrincipal,
+      callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      args: {
+        title: input.title,
+        slug,
+        joinable,
+        requiresTeamEng,
+        ownersMayObliterate: ownersMayOblit,
+        createdAt,
+        seedCap,
+      },
+      gestureOverride: this.#normalizeManagerGesture(input.gesture),
+      nowMs: this.#clockSec * 1000,
+    });
+
+    const indexed: IndexedRoomRecord = {
+      id,
+      spaceDid,
+      cellCap: seedCap,
+      slug,
+      title: clean,
+      kind: "group",
+      joinable,
+      requiresTeamEng,
+      ownersMayObliterate: ownersMayOblit,
+      ownerDid: input.creatorPrincipal,
+      createdAt,
+    };
+    this.#roomsById.set(id, indexed);
+    this.#roomIdBySlug.set(slug, id);
+    const membersMap = new Map<string, "OWNER" | "WRITE" | "READ">([
+      [input.creatorPrincipal, "OWNER"],
+    ]);
+    this.#roomMembersByRoomId.set(id, membersMap);
+    this.#catalogStates.set(`${input.creatorPrincipal}:${id}`, "saved");
+
+    const members = Array.from(
+      new Set([input.creatorPrincipal, ...(input.memberPrincipals ?? [])]),
+    );
+    for (const m of members) {
+      if (m === input.creatorPrincipal) continue;
+      this.setRoomAccess(id, m, "WRITE");
+      this.#writeCatalogForPrincipal(m, indexed, "saved");
+      if (deliverInboxOffers && this.#profiles !== undefined) {
+        this.#profiles.deliverOffer({
+          actorPrincipalDid: input.creatorPrincipal,
+          fromPrincipalDid: input.creatorPrincipal,
+          toPrincipalDid: m,
+          kind: "fabrichat-room-offer",
+          title: `Invite to ${clean}`,
+          resourceId: id,
+          roomId: id,
+        });
+      }
+    }
+    return this.listRooms(input.creatorPrincipal).find((r) => r.id === id)!;
   }
 
   #seedInitialRooms(): void {
-    const generalId = mintEntityId(
-      this.#wasmEngine,
-      this.#store.spaceDid,
-      "room:seed:general",
-      this.#roomMintSeq++,
+    const general = this.#createGroupRoomInternal(
+      {
+        creatorPrincipal: ALICE_DID,
+        title: "Common Fabric General",
+        slug: "fabrichat-general",
+        memberPrincipals: [BOB_DID, CHARLIE_DID],
+        joinable: true,
+        requiresTeamEng: false,
+      },
+      false,
     );
-    this.#writeRoomAboutOnce({
-      roomId: generalId,
-      kind: "group",
-      joinable: true,
-      ownersMayObliterate: ownersMayObliterateIn("group"),
-      actorDid: ALICE_DID,
-    });
-    this.#writeRoomTuple({
-      id: generalId,
-      slug: "fabrichat-general",
-      title: "Common Fabric General",
-      kind: "group",
-      joinable: true,
-      requiresTeamEng: false,
-      ownerDid: ALICE_DID,
-      memberDids: [ALICE_DID, BOB_DID, CHARLIE_DID],
-      createdAt: new Date(this.#clockSec++ * 1000).toISOString(),
-      actorDid: ALICE_DID,
-    });
-    this.setRoomAccess(generalId, ALICE_DID, "OWNER");
-    for (const m of [ALICE_DID, BOB_DID, CHARLIE_DID]) {
-      if (m !== ALICE_DID) {
-        this.setRoomAccess(generalId, m, "WRITE");
-      }
-      this.#writeUserCatalogTuple({
-        ownerDid: m,
-        roomId: generalId,
-        state: "saved",
-        lastTitle: "Common Fabric General",
-        actorDid: ALICE_DID,
-      });
-    }
 
-    const cfcId = mintEntityId(
-      this.#wasmEngine,
-      this.#store.spaceDid,
-      "room:seed:cfc-wg",
-      this.#roomMintSeq++,
+    const cfcWg = this.#createGroupRoomInternal(
+      {
+        creatorPrincipal: ALICE_DID,
+        title: "Compiler & CFC Working Group",
+        slug: "compiler-cfc-wg",
+        memberPrincipals: [BOB_DID],
+        joinable: false,
+        requiresTeamEng: true,
+      },
+      false,
     );
-    this.#writeRoomAboutOnce({
-      roomId: cfcId,
-      kind: "group",
-      joinable: false,
-      ownersMayObliterate: ownersMayObliterateIn("group"),
-      actorDid: ALICE_DID,
-    });
-    this.#writeRoomTuple({
-      id: cfcId,
-      slug: "compiler-cfc-wg",
-      title: "Compiler & CFC Working Group",
-      kind: "group",
-      joinable: false,
-      requiresTeamEng: true,
-      ownerDid: ALICE_DID,
-      memberDids: [ALICE_DID, BOB_DID],
-      createdAt: new Date(this.#clockSec++ * 1000).toISOString(),
-      actorDid: ALICE_DID,
-    });
-    this.setRoomAccess(cfcId, ALICE_DID, "OWNER");
-    this.setRoomAccess(cfcId, BOB_DID, "WRITE");
-    for (const m of [ALICE_DID, BOB_DID]) {
-      this.#writeUserCatalogTuple({
-        ownerDid: m,
-        roomId: cfcId,
-        state: "saved",
-        lastTitle: "Compiler & CFC Working Group",
-        actorDid: ALICE_DID,
-      });
-    }
 
-    const dmId = mintEntityId(
-      this.#wasmEngine,
-      this.#store.spaceDid,
+    const dmId = deriveDeterministicEntityId(
+      this.#runtime.spaceDid,
       "room:seed:dm-alice-bob",
       this.#roomMintSeq++,
     );
-    this.#writeRoomAboutOnce({
-      roomId: dmId,
-      kind: "direct",
-      joinable: false,
-      ownersMayObliterate: ownersMayObliterateIn("direct"),
-      actorDid: ALICE_DID,
+    const dmSpaceDid = roomSpaceDidFor(dmId);
+    const dmCap = makeEntityCapRef({
+      spaceDid: dmSpaceDid,
+      entityId: dmId,
+      right: "read",
+      linkConfId: PUBLIC_CONF,
     });
-    this.#writeRoomTuple({
+    const dmTitle = "DM: Alice Chen ↔ Bob Rivera";
+    const dmSlug = "dm-alice-bob";
+    const dmCreatedAt = new Date(this.#clockSec++ * 1000).toISOString();
+    this.#runtime.dispatchHandler("openDirectRoom", {
+      callerDid: ALICE_DID,
+      callerClearanceAtoms: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      args: {
+        counterpartDid: BOB_DID,
+        title: dmTitle,
+        slug: dmSlug,
+        createdAt: dmCreatedAt,
+        seedCap: dmCap,
+      },
+      nowMs: this.#clockSec * 1000,
+    });
+    const dmIndexed: IndexedRoomRecord = {
       id: dmId,
-      slug: "dm-alice-bob",
-      title: "DM: Alice Chen ↔ Bob Rivera",
+      spaceDid: dmSpaceDid,
+      cellCap: dmCap,
+      slug: dmSlug,
+      title: dmTitle,
       kind: "direct",
       joinable: false,
       requiresTeamEng: false,
+      ownersMayObliterate: false,
       ownerDid: ALICE_DID,
-      memberDids: [ALICE_DID, BOB_DID],
-      createdAt: new Date(this.#clockSec++ * 1000).toISOString(),
-      actorDid: ALICE_DID,
-    });
-    for (const m of [ALICE_DID, BOB_DID]) {
-      this.setRoomAccess(dmId, m, "OWNER");
-      this.#writeUserCatalogTuple({
-        ownerDid: m,
-        roomId: dmId,
-        state: "saved",
-        lastTitle: "DM: Alice Chen ↔ Bob Rivera",
-        actorDid: ALICE_DID,
-      });
-    }
+      createdAt: dmCreatedAt,
+    };
+    this.#roomsById.set(dmId, dmIndexed);
+    this.#roomIdBySlug.set(dmSlug, dmId);
+    this.#roomMembersByRoomId.set(
+      dmId,
+      new Map([
+        [ALICE_DID, "OWNER"],
+        [BOB_DID, "OWNER"],
+      ]),
+    );
+    this.#catalogStates.set(`${ALICE_DID}:${dmId}`, "saved");
+    this.#writeCatalogForPrincipal(BOB_DID, dmIndexed, "saved");
 
     const m1 = this.sendMessage({
       senderPrincipal: ALICE_DID,
-      roomId: generalId,
+      roomId: general.id,
       body: "Welcome to #fabrichat-general! Track the compiler RFC in @top/1.",
     });
     this.sendMessage({
       senderPrincipal: BOB_DID,
-      roomId: generalId,
+      roomId: general.id,
       body: "Where should we eat today? Lunch Poll has 4 spots live!",
       replyToMessageId: m1.id,
       threadRootId: m1.id,
@@ -4183,20 +3018,56 @@ export class CompiledFabriChatWorkspace {
     });
     this.toggleReaction({
       actorPrincipal: CHARLIE_DID,
-      roomId: generalId,
+      roomId: general.id,
       messageId: m1.id,
       emoji: "🎉",
     });
 
     this.sendMessage({
       senderPrincipal: ALICE_DID,
-      roomId: cfcId,
+      roomId: cfcWg.id,
       body: "TeamEng sync: check @top/4 and §8.17 SkipAuditRecord coverage.",
     });
     this.sendMessage({
       senderPrincipal: BOB_DID,
       roomId: dmId,
       body: "Hey Alice, ready to review the Lunch Poll keyed vote burst?",
+    });
+  }
+
+  //
+  // Static members
+  //
+
+  /** Compiles `fabrichat-manager.tsx` & `fabrichat-room.tsx` into a workspace. */
+  static async create(options?: {
+    readonly profiles?: CompiledProfileWorkspace;
+    readonly spaceDid?: string;
+    readonly dbPath?: string;
+  }): Promise<CompiledFabriChatWorkspace> {
+    const managerBundle = compilePatternSource({
+      file: "patterns/fabrichat-manager.tsx",
+      sourceText: FABRICHAT_MANAGER_PATTERN_SOURCE,
+      patternName: "FabriChatManager",
+    });
+    const roomBundle = compilePatternSource({
+      file: "patterns/fabrichat-room.tsx",
+      sourceText: FABRICHAT_ROOM_PATTERN_SOURCE,
+      patternName: "FabriChatRoom",
+    });
+    const runtime = await PlanBundleRuntime.create({
+      bundle: roomBundle,
+      spaceDid: options?.spaceDid ?? "did:key:space:fabrichat",
+      dbPath: options?.dbPath ?? ":memory:",
+      confidentialityAtomsById: {
+        [TEAM_ENG_CONF]: [TEAM_ENG_ATOM],
+        [OWNER_PRIVATE_CONF]: [TEAM_ENG_ATOM, OWNER_PRIVATE_ATOM],
+      },
+    });
+    return new CompiledFabriChatWorkspace({
+      runtime,
+      managerBundle,
+      profiles: options?.profiles,
     });
   }
 }

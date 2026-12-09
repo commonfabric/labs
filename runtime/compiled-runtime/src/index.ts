@@ -19,6 +19,8 @@ export {
   type FieldUid,
   type FreshnessFrontier,
   type GraphOperator,
+  type HandlerManifest,
+  type HandlerParamDescriptor,
   type IntegRecordId,
   type LegacyCompartmentNode,
   type PatternCallbackCensusEntry,
@@ -42,6 +44,7 @@ export {
   type TypedSsaFunction,
   type UiSurfaceManifest,
   type UserSeqNo,
+  type ViewManifest,
   type WorkCounters,
   type ZSetDelta,
 } from "./types.ts";
@@ -52,6 +55,20 @@ export {
   compilePatternSource,
   runPatternCorpusCensus,
 } from "./compiler/mod.ts";
+
+export {
+  type DispatchHandlerInput,
+  type DispatchHandlerResult,
+  PlanBundleRuntime,
+  type PlanBundleRuntimeOptions,
+  type ProjectedReadOptions,
+  type ProjectedRelationTuple,
+  type QueryViewInput,
+  type QueryViewResult,
+  type SeedTupleEntry,
+  type SeedTuplesResult,
+  type TrustedGestureOverride,
+} from "./runtime/mod.ts";
 
 export {
   ByteReader,

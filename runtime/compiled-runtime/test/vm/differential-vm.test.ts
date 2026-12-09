@@ -682,4 +682,626 @@ describe("differential-vm", () => {
       );
     });
   });
+
+  describe("extended string, conversion, split, regex_extract_all, and emoji opcodes", () => {
+    it("matches on str_trim, str_to_lower, i64_to_utf8, utf8_to_i64, str_split_count, and str_split_at", async () => {
+      const { wasmOut } = await runDifferential({
+        eventId: "ev-str-conv",
+        func: {
+          name: "str_conv_kernel",
+          role: "kernel",
+          paramTypes: ["utf8", "i64"],
+          returnType: "utf8",
+          registerCount: 16,
+          maxFuel: 100,
+          declaredReadRelations: [],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "i64" },
+            { op: "str_trim", dst: 2, src: 0 },
+            { op: "str_to_lower", dst: 3, src: 2 },
+            { op: "str_split_count", dst: 4, src: 3, sep: "::" },
+            { op: "const_i64", dst: 5, value: 1n },
+            { op: "str_split_at", dst: 6, src: 3, sep: "::", indexReg: 5 },
+            { op: "utf8_to_i64", dst: 7, src: 6 },
+            { op: "add_i64", dst: 8, lhs: 7, rhs: 1 },
+            { op: "add_i64", dst: 9, lhs: 8, rhs: 4 },
+            { op: "i64_to_utf8", dst: 10, src: 9 },
+            { op: "const_i64", dst: 11, value: 0n },
+            { op: "str_split_at", dst: 12, src: 3, sep: "::", indexReg: 11 },
+            { op: "const_utf8", dst: 13, value: "=" },
+            { op: "str_concat", dst: 14, lhs: 12, rhs: 13 },
+            { op: "str_concat", dst: 15, lhs: 14, rhs: 10 },
+            { op: "ret", src: 15 },
+          ],
+        },
+        args: [
+          {
+            confId: 2,
+            integId: 5,
+            value: "\uFEFF\u3000  CAFÉ_ÉCLAIR:: -100 ::END \t\n",
+          },
+          { confId: 1, integId: 5, value: 25n },
+        ],
+      });
+      expect(wasmOut.ok).toBe(true);
+      expect(wasmOut.returnValue?.value).toBe("café_éclair=-72");
+      expect(wasmOut.returnValue?.confId).toBe(2);
+      // Concatenating with `const_utf8` (`EMPTY_INTEG = 0`) meets integrity to `0`.
+      expect(wasmOut.returnValue?.integId).toBe(0);
+
+      // Verify non-zero integrity propagates intact when all operands carry `integId = 5`.
+      const { wasmOut: preservedInteg } = await runDifferential({
+        eventId: "ev-str-integ",
+        func: {
+          name: "str_integ_preserve",
+          role: "kernel",
+          paramTypes: ["utf8", "i64"],
+          returnType: "utf8",
+          registerCount: 7,
+          maxFuel: 40,
+          declaredReadRelations: [],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "i64" },
+            { op: "str_trim", dst: 2, src: 0 },
+            { op: "str_to_lower", dst: 3, src: 2 },
+            { op: "str_split_at", dst: 4, src: 3, sep: ":", indexReg: 1 },
+            { op: "utf8_to_i64", dst: 5, src: 4 },
+            { op: "i64_to_utf8", dst: 6, src: 5 },
+            { op: "ret", src: 6 },
+          ],
+        },
+        args: [
+          { confId: 2, integId: 5, value: "  ITEM:420  " },
+          { confId: 1, integId: 5, value: 1n },
+        ],
+      });
+      expect(preservedInteg.ok).toBe(true);
+      expect(preservedInteg.returnValue?.value).toBe("420");
+      expect(preservedInteg.returnValue?.confId).toBe(2);
+      expect(preservedInteg.returnValue?.integId).toBe(5);
+
+      // Verify boundary and invalid `utf8_to_i64` / `str_split_*` cases never fault.
+      const parseAndSplitEdgeFn: VmExecutionInput["func"] = {
+        name: "parse_and_split_edges",
+        role: "kernel",
+        paramTypes: ["utf8", "i64"],
+        returnType: "utf8",
+        registerCount: 8,
+        maxFuel: 60,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "i64" },
+          { op: "utf8_to_i64", dst: 2, src: 0 },
+          { op: "i64_to_utf8", dst: 3, src: 2 },
+          { op: "str_split_count", dst: 4, src: 0, sep: "," },
+          { op: "i64_to_utf8", dst: 5, src: 4 },
+          { op: "str_split_at", dst: 6, src: 0, sep: ",", indexReg: 1 },
+          { op: "str_concat", dst: 7, lhs: 3, rhs: 5 },
+          { op: "str_concat", dst: 7, lhs: 7, rhs: 6 },
+          { op: "ret", src: 7 },
+        ],
+      };
+
+      const edgeInputs: readonly {
+        readonly text: string;
+        readonly idx: bigint;
+        readonly expected: string;
+      }[] = [
+        { text: "", idx: 0n, expected: "00" },
+        { text: "   ", idx: -1n, expected: "01" },
+        {
+          text: "-9223372036854775808",
+          idx: 0n,
+          expected: "-92233720368547758081-9223372036854775808",
+        },
+        {
+          text: "9223372036854775807",
+          idx: 5_000_000_000n,
+          expected: "92233720368547758071",
+        },
+        {
+          text: "9223372036854775808",
+          idx: 0n,
+          expected: "019223372036854775808",
+        },
+        {
+          text: "-9223372036854775809",
+          idx: 0n,
+          expected: "01-9223372036854775809",
+        },
+        { text: "0x10", idx: 0n, expected: "010x10" },
+        { text: "12abc,second", idx: 1n, expected: "02second" },
+      ];
+      for (const tc of edgeInputs) {
+        const { wasmOut: edgeOut } = await runDifferential({
+          eventId: "ev-edges",
+          func: parseAndSplitEdgeFn,
+          args: [
+            { confId: 0, integId: 0, value: tc.text },
+            { confId: 0, integId: 0, value: tc.idx },
+          ],
+        });
+        expect(edgeOut.ok).toBe(true);
+        expect(edgeOut.returnValue?.value).toBe(tc.expected);
+      }
+    });
+
+    it("extracts deduplicated multi-matches with regex_extract_all and validates single emoji clusters", async () => {
+      const { wasmOut: mentions } = await runDifferential({
+        eventId: "ev-regex-all",
+        func: {
+          name: "extract_all_mentions",
+          role: "kernel",
+          paramTypes: ["utf8"],
+          returnType: "utf8",
+          registerCount: 2,
+          maxFuel: 30,
+          declaredReadRelations: [],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+            {
+              op: "regex_extract_all",
+              dst: 1,
+              src: 0,
+              pattern: "@top/[0-9]+",
+            },
+            { op: "ret", src: 1 },
+          ],
+        },
+        args: [
+          {
+            confId: 3,
+            integId: 7,
+            value: "🚀 see @top/42, @top/7, @top/42, and @top/109!",
+          },
+        ],
+      });
+      expect(mentions.ok).toBe(true);
+      expect(mentions.returnValue?.value).toBe("@top/42\n@top/7\n@top/109");
+      expect(mentions.returnValue?.confId).toBe(3);
+      expect(mentions.returnValue?.integId).toBe(7);
+
+      // Zero-length-capable pattern advances cleanly without looping.
+      const { wasmOut: zeroLen } = await runDifferential({
+        eventId: "ev-regex-zero-len",
+        func: {
+          name: "zero_len_pattern",
+          role: "kernel",
+          paramTypes: ["utf8"],
+          returnType: "utf8",
+          registerCount: 2,
+          maxFuel: 30,
+          declaredReadRelations: [],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+            { op: "regex_extract_all", dst: 1, src: 0, pattern: "a*" },
+            { op: "ret", src: 1 },
+          ],
+        },
+        args: [{ confId: 0, integId: 0, value: "baaba" }],
+      });
+      expect(zeroLen.ok).toBe(true);
+      expect(zeroLen.returnValue?.value).toBe("aa\na");
+
+      const emojiFn: VmExecutionInput["func"] = {
+        name: "check_emoji",
+        role: "kernel",
+        paramTypes: ["utf8"],
+        returnType: "bool",
+        registerCount: 2,
+        maxFuel: 20,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "is_single_emoji", dst: 1, src: 0 },
+          { op: "ret", src: 1 },
+        ],
+      };
+
+      for (
+        const valid of [
+          "👍",
+          "❤️",
+          "😂",
+          "🎉",
+          "👍🏽",
+          "👨‍👩‍👧",
+          "🇺🇸",
+          "1️⃣",
+          "🏳️‍🌈",
+          "🏴󠁧󠁢󠁥󠁮󠁧󠁿",
+        ]
+      ) {
+        const { wasmOut: res } = await runDifferential({
+          eventId: "ev-emoji-ok",
+          func: emojiFn,
+          args: [{ confId: 1, integId: 2, value: valid }],
+        });
+        expect(res.returnValue?.value).toBe(true);
+        expect(res.returnValue?.confId).toBe(1);
+        expect(res.returnValue?.integId).toBe(2);
+      }
+
+      for (
+        const invalid of [
+          "",
+          "a",
+          "1",
+          "12",
+          "👍❤️",
+          "hello",
+          " ",
+          " 👍",
+          "👍\u200D",
+          "🇺",
+          "🇺🇸🇬🇧",
+        ]
+      ) {
+        const { wasmOut: res } = await runDifferential({
+          eventId: "ev-emoji-bad",
+          func: emojiFn,
+          args: [{ confId: 0, integId: 0, value: invalid }],
+        });
+        expect(res.returnValue?.value).toBe(false);
+      }
+    });
+  });
+
+  describe("arg_is_null, assert_true, mint_cap, cap accessors, make_tuple, and tuple_slot_is_null", () => {
+    it("branches on arg_is_null, faults with dynamic assert_true error codes, mints capabilities, and constructs pure tuples", async () => {
+      const optionalArgAndAssertFn: VmExecutionInput["func"] = {
+        name: "optional_arg_assert",
+        role: "handler",
+        paramTypes: ["utf8", "bool"],
+        returnType: "utf8",
+        registerCount: 6,
+        maxFuel: 60,
+        declaredReadRelations: [],
+        declaredWriteRelations: [1],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 1, expectedType: "bool" },
+          { op: "const_utf8", dst: 1, value: "row-before-assert" },
+          {
+            op: "write_tuple",
+            relationId: 1,
+            keyReg: 1,
+            slotValues: [{ slotId: 0, reg: 1 }],
+            targetMaxConfId: 3,
+          },
+          {
+            op: "assert_true",
+            condReg: 0,
+            errorCode: "CUSTOM_DENIED",
+            message: "caller precondition failed",
+          },
+          { op: "arg_is_null", dst: 2, argIndex: 0 },
+          { op: "not_bool", dst: 3, src: 2 },
+          { op: "branch_if_not", condReg: 3, targetPc: 9 },
+          { op: "load_arg", dst: 4, argIndex: 0, expectedType: "utf8" },
+          { op: "ret", src: 4 },
+          { op: "const_utf8", dst: 5, value: "default-title" },
+          { op: "ret", src: 5 },
+        ],
+      };
+
+      const { wasmOut: withNullArg } = await runDifferential({
+        eventId: "ev-opt-null",
+        func: optionalArgAndAssertFn,
+        args: [
+          { confId: 1, integId: 3, value: null },
+          { confId: 0, integId: 3, value: true },
+        ],
+      });
+      expect(withNullArg.ok).toBe(true);
+      expect(withNullArg.returnValue?.value).toBe("default-title");
+      expect(withNullArg.writtenTuples.length).toBe(1);
+
+      const { wasmOut: withProvidedArg } = await runDifferential({
+        eventId: "ev-opt-str",
+        func: optionalArgAndAssertFn,
+        args: [
+          { confId: 2, integId: 4, value: "explicit-title" },
+          { confId: 0, integId: 4, value: true },
+        ],
+      });
+      expect(withProvidedArg.ok).toBe(true);
+      expect(withProvidedArg.returnValue?.value).toBe("explicit-title");
+      expect(withProvidedArg.returnValue?.confId).toBe(2);
+
+      const { wasmOut: failedAssert, refOut: failedAssertRef } =
+        await runDifferential({
+          eventId: "ev-assert-fail",
+          func: optionalArgAndAssertFn,
+          args: [
+            { confId: 0, integId: 0, value: null },
+            { confId: 0, integId: 0, value: false },
+          ],
+        });
+      expect(failedAssert.ok).toBe(false);
+      expect(failedAssert.fault).toEqual({
+        code: "CUSTOM_DENIED",
+        message: "caller precondition failed",
+      });
+      expect(failedAssertRef.fault).toEqual(failedAssert.fault);
+      expect(failedAssert.writtenTuples).toEqual([]);
+
+      // Mint capabilities and construct pure tuple with unwritten gap slot.
+      const mintAndMakeTupleFn: VmExecutionInput["func"] = {
+        name: "mint_and_make_tuple",
+        role: "handler",
+        paramTypes: ["utf8"],
+        returnType: "tuple",
+        registerCount: 10,
+        maxFuel: 80,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          {
+            op: "mint_cap",
+            dst: 1,
+            targetSpaceReg: 0,
+            domainTag: "msg",
+            right: "write",
+          },
+          {
+            op: "mint_cap",
+            dst: 2,
+            targetSpaceReg: 0,
+            domainTag: "msg",
+            right: "read",
+          },
+          { op: "cap_handle_id", dst: 3, src: 1 },
+          { op: "cap_target_space", dst: 4, src: 1 },
+          { op: "cap_handle_id", dst: 5, src: 2 },
+          {
+            op: "make_tuple",
+            dst: 6,
+            relationId: 9,
+            keyReg: 3,
+            slotValues: [
+              { slotId: 0, reg: 3 },
+              { slotId: 2, reg: 4 },
+              { slotId: 3, reg: 5 },
+            ],
+          },
+          { op: "tuple_slot_is_null", dst: 7, tupleReg: 6, slotId: 1 },
+          { op: "tuple_slot_is_null", dst: 8, tupleReg: 6, slotId: 0 },
+          {
+            op: "assert_true",
+            condReg: 7,
+            errorCode: "GAP_NOT_NULL",
+            message: "expected unwritten gap slot 1 to be null",
+          },
+          { op: "not_bool", dst: 9, src: 8 },
+          {
+            op: "assert_true",
+            condReg: 9,
+            errorCode: "SLOT0_NULL",
+            message: "expected written slot 0 to be non-null",
+          },
+          { op: "ret", src: 6 },
+        ],
+      };
+
+      const { wasmOut: minted } = await runDifferential({
+        eventId: "ev-mint-42",
+        commitSeq: 19,
+        func: mintAndMakeTupleFn,
+        args: [{ confId: 2, integId: 6, value: "did:cf:room-space" }],
+      });
+      expect(minted.ok).toBe(true);
+      expect(minted.writtenTuples).toEqual([]);
+      const tup = minted.returnValue?.value as StoredTuple;
+      expect(tup.relationId).toBe(9);
+      expect(tup.primaryKey).toMatch(/^of:fid1:[0-9a-f]{32}$/);
+      expect(tup.values[0]).toBe(tup.primaryKey);
+      expect(tup.values[1]).toBeNull();
+      expect(tup.values[2]).toBe("did:cf:room-space");
+      expect(tup.values[3]).toMatch(/^of:fid1:[0-9a-f]{32}$/);
+      expect(tup.values[3]).not.toBe(tup.values[0]);
+      expect(minted.returnValue?.confId).toBe(2);
+    });
+  });
+
+  describe("on-demand tupleResolver multi-hop reads and tuple_exists", () => {
+    it("resolves multi-hop read_tuple and tuple_exists on demand with zero table scan", async () => {
+      const makeHopTuple = (
+        relationId: number,
+        primaryKey: string,
+        nextKey: string,
+        hopValue: bigint,
+        shapeConfId = 1,
+      ): StoredTuple => {
+        const logical: Omit<StoredTuple, "encodedBytes"> = {
+          relationId,
+          descriptorId: 1,
+          primaryKey,
+          createdSeq: 1,
+          opIdx: 0,
+          updatedSeq: 1,
+          header: {
+            declaredConfId: shapeConfId,
+            declaredIntegId: 4,
+            derivedConfId: shapeConfId,
+            derivedIntegId: 4,
+            shapeConfId,
+            linkCarriedConfId: 0,
+          },
+          slots: [
+            { slotId: 0, confId: shapeConfId, integId: 4, lastSlotWriteSeq: 1 },
+            { slotId: 1, confId: shapeConfId, integId: 4, lastSlotWriteSeq: 1 },
+          ],
+          values: [nextKey, hopValue],
+        };
+        return { ...logical, encodedBytes: encodeBinaryTuple(logical) };
+      };
+
+      const backingStore = new Map<string, StoredTuple>();
+      for (let i = 0; i < 5_000; i++) {
+        const pk = `noise-${i}`;
+        backingStore.set(`1:${pk}`, makeHopTuple(1, pk, "end", BigInt(i), 0));
+      }
+      backingStore.set("1:hop-a", makeHopTuple(1, "hop-a", "hop-b", 10n, 1));
+      backingStore.set("2:hop-b", makeHopTuple(2, "hop-b", "hop-c", 20n, 2));
+      backingStore.set("3:hop-c", makeHopTuple(3, "hop-c", "done", 12n, 1));
+
+      const multiHopFn: VmExecutionInput["func"] = {
+        name: "three_hop_lookup",
+        role: "handler",
+        paramTypes: ["utf8"],
+        returnType: "i64",
+        registerCount: 14,
+        maxFuel: 120,
+        declaredReadRelations: [1, 2, 3],
+        declaredWriteRelations: [3],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "const_utf8", dst: 1, value: "absent-key" },
+          { op: "tuple_exists", dst: 2, relationId: 1, keyReg: 1 },
+          { op: "not_bool", dst: 3, src: 2 },
+          {
+            op: "assert_true",
+            condReg: 3,
+            errorCode: "UNEXPECTED_ROW",
+            message: "expected absent-key to resolve false",
+          },
+          { op: "tuple_exists", dst: 4, relationId: 1, keyReg: 0 },
+          {
+            op: "assert_true",
+            condReg: 4,
+            errorCode: "MISSING_START",
+            message: "expected hop-a to exist",
+          },
+          { op: "read_tuple", dst: 5, relationId: 1, keyReg: 0 },
+          {
+            op: "tuple_get",
+            dst: 6,
+            tupleReg: 5,
+            slotId: 0,
+            expectedType: "utf8",
+          },
+          {
+            op: "tuple_get",
+            dst: 7,
+            tupleReg: 5,
+            slotId: 1,
+            expectedType: "i64",
+          },
+          { op: "read_tuple", dst: 8, relationId: 2, keyReg: 6 },
+          {
+            op: "tuple_get",
+            dst: 9,
+            tupleReg: 8,
+            slotId: 0,
+            expectedType: "utf8",
+          },
+          {
+            op: "tuple_get",
+            dst: 10,
+            tupleReg: 8,
+            slotId: 1,
+            expectedType: "i64",
+          },
+          { op: "read_tuple", dst: 11, relationId: 3, keyReg: 9 },
+          {
+            op: "tuple_get",
+            dst: 12,
+            tupleReg: 11,
+            slotId: 1,
+            expectedType: "i64",
+          },
+          { op: "add_i64", dst: 13, lhs: 7, rhs: 10 },
+          { op: "add_i64", dst: 13, lhs: 13, rhs: 12 },
+          {
+            op: "write_tuple",
+            relationId: 3,
+            keyReg: 9,
+            slotValues: [
+              { slotId: 0, reg: 9 },
+              { slotId: 1, reg: 13 },
+            ],
+            targetMaxConfId: 3,
+          },
+          { op: "ret", src: 13 },
+        ],
+      };
+
+      const engine = await WasmCoreEngine.create();
+      const wasmLookups: string[] = [];
+      const wasmOut = engine.executeFunction({
+        eventId: "ev-multihop",
+        commitSeq: 5,
+        func: multiHopFn,
+        args: [{ confId: 0, integId: 4, value: "hop-a" }],
+        tupleResolver: (relId, pk) => {
+          wasmLookups.push(`${relId}:${pk}`);
+          return backingStore.get(`${relId}:${pk}`);
+        },
+      });
+
+      const refLookups: string[] = [];
+      const refOut = executeSsaFunctionReference({
+        eventId: "ev-multihop",
+        commitSeq: 5,
+        func: multiHopFn,
+        args: [{ confId: 0, integId: 4, value: "hop-a" }],
+        tupleResolver: (relId, pk) => {
+          refLookups.push(`${relId}:${pk}`);
+          return backingStore.get(`${relId}:${pk}`);
+        },
+      });
+
+      assertOutputsBitExact(wasmOut, refOut);
+      expect(wasmOut.ok).toBe(true);
+      expect(wasmOut.returnValue?.value).toBe(42n);
+      expect(wasmOut.returnValue?.confId).toBe(2);
+      expect(wasmOut.returnValue?.integId).toBe(4);
+      expect(wasmLookups).toEqual([
+        "1:absent-key",
+        "1:hop-a",
+        "2:hop-b",
+        "3:hop-c",
+      ]);
+      expect(refLookups).toEqual(wasmLookups);
+
+      // Missing `read_tuple` with `tupleResolver` faults with `TupleNotFound` after 1 lookup.
+      let missCalls = 0;
+      const { wasmOut: missFault } = await runDifferential({
+        eventId: "ev-read-miss",
+        func: {
+          name: "read_missing_on_demand",
+          role: "kernel",
+          paramTypes: [],
+          returnType: "tuple",
+          registerCount: 2,
+          maxFuel: 20,
+          declaredReadRelations: [1],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "const_utf8", dst: 0, value: "does-not-exist" },
+            { op: "read_tuple", dst: 1, relationId: 1, keyReg: 0 },
+            { op: "ret", src: 1 },
+          ],
+        },
+        args: [],
+        tupleResolver: () => {
+          missCalls += 1;
+          return undefined;
+        },
+      });
+      expect(missFault.ok).toBe(false);
+      expect(missFault.fault?.code).toBe("TupleNotFound");
+      expect(missCalls).toBe(2); // 1 call in WASM + 1 call in ReferenceInterpreter.
+    });
+  });
 });
