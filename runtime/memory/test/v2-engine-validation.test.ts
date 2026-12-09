@@ -2031,6 +2031,58 @@ test("stores a write that leaves a stored defective version-3 CFC label map as i
   });
 });
 
+test("stores a write that leaves as it is a stored defective version-3 CFC label map holding a label reference nothing backs", async () => {
+  // A defective tree produces no labels for any reader, so the store asks
+  // for no label document on its account. In turn, the stored tree holds a
+  // reference outside the `cid:` namespace, and a `cid:` reference to a
+  // document the space does not hold beside a row that names no label. Its
+  // one revision is rewritten in place to stand for a tree stored before
+  // commit admission refused it.
+
+  await withEngine((engine) => {
+    const { tree, write, storedLabelMapOf } = labelTreeCarrier(engine);
+    const unbacked = `cid:${
+      storedCfcLabelHash({ confidentiality: ["stored-nowhere"] })
+    }`;
+    const trees = [
+      ["of:stored-foreign-reference-tree", {
+        version: 2,
+        labels: { "of:elsewhere": { $ref: "of:elsewhere" } },
+        rows: { ".n": { k9: "of:elsewhere" } },
+      }],
+      ["of:stored-unbacked-reference-tree", {
+        version: 2,
+        labels: { ...tree.labels, unbacked: { $ref: unbacked } },
+        rows: { ".n": { k9: "missing" } },
+      }],
+    ] as const;
+    const document = (
+      n: number,
+      labelMap: typeof tree | typeof trees[number][1],
+    ) => ({ value: { n }, cfc: { version: 3, labelMap } });
+    for (const [id, defective] of trees) {
+      write({ op: "set", id, value: document(3, tree) });
+      engine.database.prepare(
+        `UPDATE revision SET data = :data WHERE id = :id`,
+      ).run({ data: encodeMemoryBoundary(document(3, defective)), id });
+      evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+
+      write({ op: "set", id, value: document(4, defective) });
+      write({
+        op: "patch",
+        id,
+        patches: [{
+          op: "add",
+          path: "/cfc/stampPlacement",
+          value: "committed",
+        }],
+      });
+
+      expect(storedLabelMapOf(id)).toEqual(defective);
+    }
+  });
+});
+
 test("throws on a numeric label in a list of entries held beside the members of a tree, in an envelope that is not of version 3", async () => {
   // The envelope's version decides which rule a label map is held to: one
   // that is not of version 3 is held to the rule for a list, whatever

@@ -8203,7 +8203,10 @@ const applyCommitTransaction = (
   // declared above the schema-reference collector so the two stay one
   // scan. A version-3 envelope holds each label once, in the `labels` of
   // its tree, so its references are read from there, a label no row names
-  // included.
+  // included. A defective tree that a write leaves as stored
+  // (`requireInlineLabelMetadata`) is one no reader produces labels from,
+  // so its references are not collected: nothing reads the documents they
+  // name, and requiring them would make the document unwritable.
   const collectCfcLabelRef = (label: unknown): void => {
     if (!isObjectOrArray(label)) return;
     const keys = Object.keys(label);
@@ -8216,12 +8219,16 @@ const applyCommitTransaction = (
     }
     requiredLabelDocs.add(ref.slice("cid:".length));
   };
-  const collectCfcEnvelopeRef = (metadata: unknown): void => {
+  const collectCfcEnvelopeRef = (
+    metadata: unknown,
+    keepsDefectiveTree: boolean,
+  ): void => {
     if (!isObjectOrArray(metadata)) return;
     const schemaHash = (metadata as { schemaHash?: unknown }).schemaHash;
     if (typeof schemaHash === "string" && schemaHash.length > 0) {
       requiredSchemaRefs.add(schemaHash);
     }
+    if (keepsDefectiveTree) return;
     const labelMap = (metadata as {
       labelMap?: { entries?: unknown; labels?: unknown };
     }).labelMap;
@@ -8258,11 +8265,14 @@ const applyCommitTransaction = (
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
     return (cfc as { version?: unknown } | null | undefined)?.version;
   };
+  // Throws on a label map the store does not admit, and returns whether
+  // the document holds a defective version-3 label map that the write
+  // leaves as stored.
   const requireInlineLabelMetadata = (
     id: string,
     document: unknown,
     stored: () => unknown,
-  ): void => {
+  ): boolean => {
     // A version-3 envelope holds its label map as a tree, whose rows name
     // their labels by the names the document's own `labels` holds them
     // under. A name resolves within the document or not at all, so the
@@ -8276,7 +8286,7 @@ const applyCommitTransaction = (
     if (envelopeVersionOf(document) === 3) {
       const labelMap = labelMapOf(document);
       const defect = storedCfcLabelTreeDefect(labelMap);
-      if (defect === undefined) return;
+      if (defect === undefined) return false;
       const prior = stored();
       if (
         envelopeVersionOf(prior) !== 3 ||
@@ -8286,10 +8296,10 @@ const applyCommitTransaction = (
           `memory v2 commit writes document ${id} with a version-3 CFC label map no reader can produce labels from (${defect})`,
         );
       }
-      return;
+      return true;
     }
     const field = findNumericLabelField(document);
-    if (field === undefined) return;
+    if (field === undefined) return false;
     const labelMap = labelMapOf(document);
     const storedMap = labelMapOf(stored());
     if (
@@ -8300,6 +8310,7 @@ const applyCommitTransaction = (
         `memory v2 commit writes document ${id} with a numeric CFC label-map ${field}, which only a transport dictionary could resolve`,
       );
     }
+    return false;
   };
   // A document's reserved `schema` metadata member is a schema position
   // in the link spelling — a self-contained inline schema, or a single
@@ -8471,8 +8482,10 @@ const applyCommitTransaction = (
               noteEnvelopeWrite(opIndex, operation, patched, false);
             }
             if (patchTouchesMetadata(operation.patches)) {
-              requireInlineLabelMetadata(operation.id, patched, () => base);
-              collectCfcEnvelopeRef((patched as { cfc?: unknown }).cfc);
+              collectCfcEnvelopeRef(
+                (patched as { cfc?: unknown }).cfc,
+                requireInlineLabelMetadata(operation.id, patched, () => base),
+              );
               collectSchemaMetaRefs(operation.id, patched);
             }
           } catch (error) {
@@ -8498,7 +8511,7 @@ const applyCommitTransaction = (
         }
       }
       if (operation.op === "set") {
-        requireInlineLabelMetadata(
+        const keepsDefectiveTree = requireInlineLabelMetadata(
           operation.id,
           operation.value,
           () => priorDocument(opIndex, operation),
@@ -8506,6 +8519,7 @@ const applyCommitTransaction = (
         collectLinkSchemaRefs(operation.value);
         collectCfcEnvelopeRef(
           (operation.value as { cfc?: unknown } | null)?.cfc,
+          keepsDefectiveTree,
         );
         collectSchemaMetaRefs(operation.id, operation.value);
         noteEnvelopeWrite(opIndex, operation, operation.value, false);
