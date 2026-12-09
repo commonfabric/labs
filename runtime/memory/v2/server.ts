@@ -7762,6 +7762,18 @@ export class Server {
           principal,
           nowSeconds: this.nowSeconds(),
         });
+        // A chain through a delegating peer that only reads here would let
+        // whoever holds its end act under a grant the peer passed on.
+        const peer = chain?.issuers.find((issuer) =>
+          this.#isReadOnlyPeer(issuer)
+        );
+        if (peer !== undefined) {
+          throw authorizationError(
+            `memory session.open proofs refused: the chain passes through ` +
+              `${peer}, a delegating peer, which only reads on this server ` +
+              "(04-protocol.md §4.3.13)",
+          );
+        }
         capabilityPrincipal = chain?.rootIssuer;
         chainIssuers = chain?.issuers;
         delegationEnd = chain?.expiresAt;
