@@ -27,8 +27,8 @@ import {
   type TestIdentity,
   testIdentityKey,
 } from "@commonfabric/test-support/records";
-import { REPO } from "./config.ts";
-import { CacheFile, dashboardCacheFile } from "./history-files.ts";
+import type { CiDataset } from "./config.ts";
+import { CacheFile, datasetCacheFile } from "./history-files.ts";
 import {
   github,
   GITHUB_REQUEST_CONCURRENCY,
@@ -104,13 +104,14 @@ const comparisonSchema = z.object({
   status: z.enum(["ahead", "behind", "diverged", "identical"]),
 });
 
-/** Asks GitHub whether `commit` contains `fix`. */
+/** Asks GitHub whether `commit` of `repo` contains `fix`. */
 export async function containsOnGitHub(
+  repo: string,
   commit: string,
   fix: string,
 ): Promise<boolean | undefined> {
   // The second page of a comparison carries its status without its files.
-  const path = `/repos/${REPO}/compare/${encodeURIComponent(fix)}...${
+  const path = `/repos/${repo}/compare/${encodeURIComponent(fix)}...${
     encodeURIComponent(commit)
   }?per_page=1&page=2`;
   try {
@@ -126,8 +127,12 @@ export async function containsOnGitHub(
   }
 }
 
-/** The tests marked as fixed, and what has become of each since. */
+/**
+ * The tests of one repository marked as fixed, and what has become of each
+ * since.
+ */
 export class FlakyFixes {
+  #dataset: CiDataset;
   #path: string | undefined;
   #file: CacheFile<z.infer<typeof fileSchema>> | undefined;
   #contains: Contains;
@@ -136,12 +141,20 @@ export class FlakyFixes {
   /** Whether a commit contains a fix, which never changes, by the pair. */
   #answers = new Map<string, Promise<boolean | undefined>>();
 
-  /** Constructs an instance which keeps the marks in `file`. */
+  /**
+   * Constructs an instance which keeps the marks of `dataset`'s tests in
+   * `file`, which defaults to the dataset's cache file, and asks `contains`,
+   * which defaults to GitHub, which commits of the dataset's repository
+   * contain which.
+   */
   constructor(
+    dataset: CiDataset,
     options: { file?: string; contains?: Contains; now?: () => number } = {},
   ) {
+    this.#dataset = dataset;
     this.#path = options.file;
-    this.#contains = options.contains ?? containsOnGitHub;
+    this.#contains = options.contains ??
+      ((commit, fix) => containsOnGitHub(dataset.repo, commit, fix));
     this.#now = options.now ?? Date.now;
   }
 
@@ -298,7 +311,7 @@ export class FlakyFixes {
   /** Returns the file, whose directory is settled by its first use. */
   #cacheFile(): CacheFile<z.infer<typeof fileSchema>> {
     return this.#file ??= new CacheFile(
-      this.#path ?? dashboardCacheFile("fabric-wall-flaky-fixes.json"),
+      this.#path ?? datasetCacheFile(this.#dataset, "flaky-fixes"),
     );
   }
 }
@@ -356,6 +369,3 @@ function without(marks: readonly Mark[], keys: ReadonlySet<string>): Mark[] {
 export function isTentative(state: FixState | undefined): boolean {
   return state?.status === "tentative";
 }
-
-/** The marks of the running dashboard. */
-export const sharedFlakyFixes = new FlakyFixes();

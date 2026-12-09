@@ -268,11 +268,14 @@ difficulties getting coverage checks to pass, consider the information in
 ### Fixing a flaky test
 
 The dashboard serves the tests that are flaky, with the runs in which each one
-failed, at `/test-selection/flaky.json` on `https://dashboard.<tailnet>.ts.net`.
-Skip a test whose `fix.status` is `tentative`, since its fix has already merged.
-After your own fix merges, mark the test as fixed by a `PUT` to
-`/test-selection/flaky/fixes`, or the dashboard goes on asking for a fix.
-`docs/development/TESTING.md`, "Fixing a flaky test", has the detail.
+failed, at `/labs/test-selection/flaky.json` on
+`https://dashboard.<tailnet>.ts.net`, and cfs' at
+`/cfs/test-selection/flaky.json`. Skip a test whose `fix.status` is `tentative`,
+since its fix has already merged. After your own fix merges, mark the test as
+fixed by a `PUT` to `/labs/test-selection/flaky/fixes`, or to
+`/cfs/test-selection/flaky/fixes` for a cfs test, or the dashboard goes on
+asking for a fix. `docs/development/TESTING.md`, "Fixing a flaky test", has the
+detail.
 
 ### Automated gates
 

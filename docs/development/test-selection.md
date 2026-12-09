@@ -1943,7 +1943,7 @@ objects leave the listing. A latest manifest with no tests makes both
 headlines unknown.
 
 The flake tile's page lists the tests held back, and
-`/test-selection/flaky.json` serves the same list as JSON for an agent or a
+`/labs/test-selection/flaky.json` serves the same list as JSON for an agent or a
 script setting out to fix one. Beside each test's share, both give the last day
 it failed on the default branch, for whatever reason, or was seen disagreeing
 with itself anywhere, and the last day anything ran it. The share falls only as

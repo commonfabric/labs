@@ -295,8 +295,11 @@ agree on it, so a run under an override is not read as a flake either.
 #### Fixing a flaky test
 
 The tests withheld as flaky, with the runs each one passed and failed in at one
-commit, are served by the dashboard as JSON at `/test-selection/flaky.json`, on
-the dashboard's tailnet host, `https://dashboard.<tailnet>.ts.net`.
+commit, are served by the dashboard as JSON at
+`/labs/test-selection/flaky.json`, on the dashboard's tailnet host,
+`https://dashboard.<tailnet>.ts.net`. The cfs repository's are at
+`/cfs/test-selection/flaky.json`, and everything below holds for them under
+`/cfs` in place of `/labs`.
 ["Flaky tests as JSON"](../../dashboard/README.md#flaky-tests-as-json)
 defines its fields. Start fixing a flaky test from there. A recent
 `lastFailure` says the test failed lately, so it has probably not been fixed. A
@@ -310,7 +313,7 @@ A test whose `fix` has the status `tentative` has been marked as fixed and has
 not failed with the fix since, so it needs no fixing. Once your own fix of a test
 has merged, mark the test in the same way, so that the dashboard stops asking for
 it to be fixed: send a `PUT` naming the merged commit and the tests it fixes to
-`/test-selection/flaky/fixes`, as ["Marking a flaky test as
+`/labs/test-selection/flaky/fixes`, as ["Marking a flaky test as
 fixed"](../../dashboard/README.md#marking-a-flaky-test-as-fixed) describes.
 
 #### Tomorrow's seed, run a day ahead

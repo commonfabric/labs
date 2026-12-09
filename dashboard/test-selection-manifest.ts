@@ -47,12 +47,17 @@ import {
   writtenAhead,
 } from "@commonfabric/test-support/records";
 
-export const TEST_SELECTION_BUCKET = "cf-ci-metadata";
-// The area is the one the publisher names, rather than a second copy of
-// it here that would part company the first time either moved. The
-// trailing slash is what keeps the listing inside the area, since a bare
-// "v1" prefix also matches "v10".
-export const TEST_SELECTION_PREFIX = `labs/test-selection/${SELECTION_AREA}/`;
+import type { CiDataset } from "./config.ts";
+
+/**
+ * Where `dataset`'s manifests are listed from. The version folder is the one
+ * the publisher names, rather than a second copy of it here that would part
+ * company the first time either moved. The trailing slash is what keeps the
+ * listing inside the folder, since a bare "v1" prefix also matches "v10".
+ */
+export function selectionPrefix(dataset: CiDataset): string {
+  return `${dataset.store.selection}/${SELECTION_AREA}/`;
+}
 
 /** The generation time in a manifest's object name, when it is one. */
 export function generatedAtOf(objectName: string): string | undefined {
@@ -61,27 +66,28 @@ export function generatedAtOf(objectName: string): string | undefined {
   )?.[1];
 }
 
-/** Fetches the newest manifest, or `undefined` when the store holds none. */
-export async function newestManifest(options: {
-  bucket?: string;
-  prefix?: string;
-  fetchImpl?: typeof fetch;
-} = {}): Promise<Manifest | undefined> {
-  const newest = (await manifestNames(options)).at(-1);
+/**
+ * Fetches `dataset`'s newest manifest, or `undefined` when the store holds
+ * none.
+ */
+export async function newestManifest(
+  dataset: CiDataset,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Manifest | undefined> {
+  const newest = (await manifestNames(dataset, fetchImpl)).at(-1);
   if (newest === undefined) return undefined;
-  return readManifest(newest, options);
+  return readManifest(dataset, newest, fetchImpl);
 }
 
-/** Lists the available manifests in generation order. */
-export async function manifestNames(options: {
-  bucket?: string;
-  prefix?: string;
-  fetchImpl?: typeof fetch;
-} = {}): Promise<string[]> {
+/** Lists `dataset`'s available manifests in generation order. */
+export async function manifestNames(
+  dataset: CiDataset,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string[]> {
   const names = await listObjects({
-    bucket: options.bucket ?? TEST_SELECTION_BUCKET,
-    prefix: options.prefix ?? TEST_SELECTION_PREFIX,
-    fetch: options.fetchImpl ?? fetch,
+    bucket: dataset.store.bucket,
+    prefix: selectionPrefix(dataset),
+    fetch: fetchImpl,
   });
   return names.filter((name) => {
     const at = generatedAtOf(name);
@@ -110,14 +116,16 @@ export class ManifestSchemaError extends Error {
   }
 }
 
-/** Fetches and validates a manifest, throwing when the object is unreadable. */
-export async function readManifest(name: string, options: {
-  bucket?: string;
-  fetchImpl?: typeof fetch;
-} = {}): Promise<Manifest> {
-  const response = await (options.fetchImpl ?? fetch)(
-    objectUrl(options.bucket ?? TEST_SELECTION_BUCKET, name),
-  );
+/**
+ * Fetches and validates `dataset`'s manifest `name`, throwing when the object
+ * is unreadable.
+ */
+export async function readManifest(
+  dataset: CiDataset,
+  name: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Manifest> {
+  const response = await fetchImpl(objectUrl(dataset.store.bucket, name));
   if (!response.ok) {
     throw new Error(`manifest ${name}: HTTP ${response.status}`);
   }

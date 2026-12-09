@@ -21,13 +21,14 @@ import {
   testIdentityKey,
 } from "@commonfabric/test-support/records";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
-import { CacheFile, dashboardCacheFile } from "./history-files.ts";
+import type { CiDataset } from "./config.ts";
+import { CacheFile, datasetCacheFile } from "./history-files.ts";
 
-export const TEST_RECORDS_BUCKET = "cf-ci-metadata";
-export const TEST_RECORDS_CI_PREFIX = "labs/test-records/submissions/ci";
+/** Where a repository's relay stores the records of its CI runs. */
+export function ciRecordsPrefix(dataset: CiDataset): string {
+  return `${dataset.store.records}/submissions/ci`;
+}
 
-/** The repository whose CI runs wrote the records under that prefix. */
-export const TEST_RECORDS_REPO = "commonfabric/labs";
 export const TEST_RECORDS_HISTORY_DAYS = 60;
 
 /**
@@ -98,16 +99,15 @@ export function isDayAggregate(value: unknown): value is DayAggregate {
  * alone; the run, failure and skip counts count every record.
  */
 export async function collectDay(
+  dataset: CiDataset,
   day: string,
   options: {
-    bucket?: string;
-    prefix?: string;
     fetchImpl?: typeof fetch;
     aliases?: AliasResolver;
   } = {},
 ): Promise<DayAggregate[]> {
-  const bucket = options.bucket ?? TEST_RECORDS_BUCKET;
-  const prefix = options.prefix ?? TEST_RECORDS_CI_PREFIX;
+  const bucket = dataset.store.bucket;
+  const prefix = ciRecordsPrefix(dataset);
   const listOptions: Parameters<typeof listObjects>[0] = {
     bucket,
     prefix: `${prefix}/v1/${day}/`,
@@ -203,10 +203,19 @@ export interface TestSeries {
 }
 
 export class TestRecordsHistoryStore {
+  #dataset: CiDataset;
   #file: CacheFile;
   #days = new Map<string, DayAggregate[]>();
 
-  constructor(file: string = dashboardCacheFile("test-records-history.json")) {
+  /**
+   * Constructs an instance which keeps `dataset`'s history in `file`, which
+   * defaults to the dataset's cache file.
+   */
+  constructor(
+    dataset: CiDataset,
+    file: string = datasetCacheFile(dataset, "test-records-history"),
+  ) {
+    this.#dataset = dataset;
     this.#file = new CacheFile(file);
   }
 
@@ -246,8 +255,6 @@ export class TestRecordsHistoryStore {
   async refresh(
     now: number,
     options: {
-      bucket?: string;
-      prefix?: string;
       fetchImpl?: typeof fetch;
       windowDays?: number;
       aliases?: AliasResolver;
@@ -266,7 +273,10 @@ export class TestRecordsHistoryStore {
         continue;
       }
       try {
-        this.#days.set(day, await collectDay(day, collectOptions));
+        this.#days.set(
+          day,
+          await collectDay(this.#dataset, day, collectOptions),
+        );
       } catch (error) {
         console.warn(`test records history: ${day} failed: ${error}`);
       }

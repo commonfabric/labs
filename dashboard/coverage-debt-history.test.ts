@@ -32,6 +32,7 @@ import {
   fakeCoverageRuns,
   fakeCoverageStore,
 } from "./test/coverage-store.ts";
+import { LABS_DATASET } from "./config.ts";
 
 const DAY_MS = 86_400_000;
 const NOW = Date.UTC(2026, 8, 2, 13, 30);
@@ -140,7 +141,7 @@ describe("coverage-debt-history", () => {
     it("lists a day's coverage objects alone, and reads one's reports", async () => {
       const run: CoverageRun = { day: "2026-09-02", runId: 7, lines: 78166 };
       const asked: URL[] = [];
-      const source = liveCoverageDebtSource((input) => {
+      const source = liveCoverageDebtSource(LABS_DATASET, (input) => {
         const url = new URL(String(input));
         asked.push(url);
         return Promise.resolve(
