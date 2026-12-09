@@ -24,7 +24,8 @@ import {
   MANIFESTS_LOOKED_BACK,
 } from "@commonfabric/test-support/records";
 
-import { dashboardCacheFile } from "./history-files.ts";
+import type { CiDataset } from "./config.ts";
+import { datasetCacheFile } from "./history-files.ts";
 import { escapeHtml, friendlyError, memo, multiSparkline } from "./lib.ts";
 import {
   flakyCount,
@@ -36,8 +37,7 @@ import {
   readManifest,
   selectedCount,
   selectedShare,
-  TEST_SELECTION_BUCKET,
-  TEST_SELECTION_PREFIX,
+  selectionPrefix,
 } from "./test-selection-manifest.ts";
 import { CHART_LINE } from "./theme.ts";
 import type { TileView } from "./types.ts";
@@ -106,19 +106,23 @@ function countsOf(manifest: Manifest): SelectionCounts {
 }
 
 /**
- * Builds a shared source with bounded downloads and a cache of immutable
- * measurements. Corrupt or incompatible cache contents are reconstructed from
- * the bucket. Cache failures are reported alongside the readable measurements.
+ * Builds a shared source of `dataset`'s manifests, with bounded downloads and
+ * a cache of immutable measurements. Corrupt or incompatible cache contents
+ * are reconstructed from the bucket. Cache failures are reported alongside
+ * the readable measurements.
  */
-export function makeTestSelectionSource(options: {
-  bucket?: string;
-  prefix?: string;
-  fetchImpl?: typeof fetch;
-  cacheFile?: string;
-} = {}): TestSelectionSource {
-  const bucket = options.bucket ?? TEST_SELECTION_BUCKET;
-  const prefix = options.prefix ?? TEST_SELECTION_PREFIX;
-  const list = memo(MANIFEST_SHARE_MS, () => manifestNames(options));
+export function makeTestSelectionSource(
+  dataset: CiDataset,
+  options: { fetchImpl?: typeof fetch; cacheFile?: string } = {},
+): TestSelectionSource {
+  const { bucket } = dataset.store;
+  const prefix = selectionPrefix(dataset);
+  // Left undefined unless given, so each read takes the `fetch` of its moment.
+  const fetchImpl = options.fetchImpl;
+  const list = memo(
+    MANIFEST_SHARE_MS,
+    () => manifestNames(dataset, fetchImpl),
+  );
   let current:
     | { name: string; manifest: Manifest }
     | { name: string; error: ManifestSchemaError }
@@ -147,7 +151,7 @@ export function makeTestSelectionSource(options: {
       let known = refused.get(name);
       if (known === undefined) {
         try {
-          current = { name, manifest: await readManifest(name, options) };
+          current = { name, manifest: await readManifest(dataset, name, fetchImpl) };
           return current;
         } catch (error) {
           // The shape a body declares cannot change, so it is kept and the
@@ -180,7 +184,7 @@ export function makeTestSelectionSource(options: {
       const names = await list();
       const head = await newest();
       const file = options.cacheFile ??
-        dashboardCacheFile("fabric-wall-test-selection.json");
+        datasetCacheFile(dataset, "test-selection");
       const errors: string[] = [];
       if (cached === undefined) {
         cached = {};
@@ -228,7 +232,7 @@ export function makeTestSelectionSource(options: {
                 counts = countsOf(
                   current?.name === name && "manifest" in current
                     ? current.manifest
-                    : await readManifest(name, options),
+                    : await readManifest(dataset, name, fetchImpl),
                 );
               } catch (error) {
                 if (error instanceof ManifestSchemaError) {
@@ -348,6 +352,3 @@ export function withSelectionHistory(
       }">history warning</span>`,
   };
 }
-
-/** Shared source for the running dashboard. */
-export const sharedTestSelection = makeTestSelectionSource();

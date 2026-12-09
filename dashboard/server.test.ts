@@ -35,6 +35,7 @@ import {
   CI_WORKFLOW,
   CFS_CI_WORKFLOW,
   CFS_REPO,
+  LABS_DATASET,
   PORT,
   REPO,
 } from "./config.ts";
@@ -61,7 +62,7 @@ import {
 import { afterEach, beforeEach, describe, it, test } from "@commonfabric/test-support/test";
 import {
   MANIFEST_SHARE_MS,
-  TEST_SELECTION_PREFIX,
+  selectionPrefix,
 } from "./test-selection-manifest.ts";
 
 const req = (path: string) => new Request(`http://localhost${path}`);
@@ -521,21 +522,21 @@ boardTest("an intermediate view with no chart keeps the chart on the tile", asyn
   const final = deferred<TileView>();
   let publishIntermediate = (_view: TileView) => {};
   const tile: Tile = {
-    label: "flaky tests",
+    label: "labs flakes",
     intervalMs: 0,
     collect(_ctx, publish) {
       publishIntermediate = publish ?? publishIntermediate;
       return final.promise;
     },
   };
-  await tick([fake("flaky tests", () => charted)]);
+  await tick([fake("labs flakes", () => charted)]);
   const collection = tick([tile]);
   try {
     publishIntermediate({
       status: "good",
       value: "headline ahead of the chart",
     });
-    const intermediate = tileHtml("flaky tests");
+    const intermediate = tileHtml("labs flakes");
     expect(intermediate).toContain("headline ahead of the chart");
     expect(intermediate).toContain("last chart");
     expect(intermediate).toContain("1 hour");
@@ -546,7 +547,7 @@ boardTest("an intermediate view with no chart keeps the chart on the tile", asyn
       value: "headline with a chart",
       extra: "<span>its own chart</span>",
     });
-    const carried = tileHtml("flaky tests");
+    const carried = tileHtml("labs flakes");
     expect(carried).toContain("its own chart");
     expect(carried).not.toContain("last chart");
   } finally {
@@ -554,7 +555,7 @@ boardTest("an intermediate view with no chart keeps the chart on the tile", asyn
     await collection;
   }
   // The completed view has every part, so a tile it leaves chartless is one.
-  const complete = tileHtml("flaky tests");
+  const complete = tileHtml("labs flakes");
   expect(complete).toContain("complete");
   expect(complete).not.toContain("last chart");
   expect(complete).not.toContain("its own chart");
@@ -2051,7 +2052,7 @@ boardTest("sse: a serving tick sends an open live page its new markup, and only 
     );
   };
   try {
-    const res = await handle(req(`/events?page=${encodeURIComponent("/test-selection")}`));
+    const res = await handle(req(`/events?page=${encodeURIComponent("/labs/test-selection")}`));
     assertEquals(res.headers.get("content-type"), "text/event-stream");
     const reader = res.body!.getReader();
     assertEquals(await chunk(reader), ": connected\n\n");
@@ -2061,7 +2062,7 @@ boardTest("sse: a serving tick sends an open live page its new markup, and only 
     assertEquals(clients.size, 0, "a page's stream is not the dashboard's");
 
     const manifest = sampleManifest({ generatedAt: "2026-09-25T20:00:00.000Z" });
-    published[`${TEST_SELECTION_PREFIX}manifest-${manifest.generatedAt}-x.json.gz`] =
+    published[`${selectionPrefix(LABS_DATASET)}manifest-${manifest.generatedAt}-x.json.gz`] =
       serializeManifest(manifest);
     now += MANIFEST_SHARE_MS + 1;
     await serveTick(() => {});
@@ -2136,6 +2137,25 @@ boardTest("routes: a tile's drill-down path wins over the page; anything else is
   assertEquals(fallback.status, 200);
   assertEquals(fallback.headers.get("content-type"), "text/html; charset=utf-8");
   assertStringIncludes(await fallback.text(), "<title>Dashboard — LIVE</title>");
+
+  // A change sent where no route takes it is refused, rather than answered
+  // with the board as though it had been made.
+  const unrouted = await handle(
+    new Request("http://localhost/test-selection/flaky/fixes", {
+      method: "PUT",
+      body: "{}",
+    }),
+  );
+  assertEquals(unrouted.status, 404);
+  await unrouted.body?.cancel();
+  const routed = await handle(
+    new Request("http://localhost/labs/test-selection/flaky/fixes", {
+      method: "PUT",
+      body: "{}",
+    }),
+  );
+  assertEquals(routed.status, 400);
+  await routed.body?.cancel();
 });
 
 boardTest("routes: /runners is the runners page, marked with the serving version", async () => {
@@ -2393,7 +2413,7 @@ describe("workflow activity", () => {
     let value = "50%";
     let reads = 0;
     let activity = Promise.resolve<boolean | undefined>(true);
-    const tiles: Tile[] = ["test selection", "flaky tests"].map((label) => ({
+    const tiles: Tile[] = ["labs selection", "labs flakes"].map((label) => ({
       label,
       intervalMs: 30_000,
       collectActivity: () => activity,
@@ -2450,7 +2470,7 @@ describe("workflow activity", () => {
     let measurement = Promise.resolve(oldView);
     let running = false;
     const tile: Tile = {
-      label: "test selection",
+      label: "labs selection",
       intervalMs: 0,
       collectActivity: () => Promise.resolve(running),
       collect: () => measurement,
@@ -2487,7 +2507,7 @@ describe("workflow activity", () => {
       extra: "<span>chart</span>",
     };
     const tile: Tile = {
-      label: "flaky tests",
+      label: "labs flakes",
       intervalMs: 0,
       collect: () => Promise.resolve(view),
       collectActivity: () => Promise.reject(new Error('bad "<script>"')),
