@@ -7,6 +7,7 @@
  */
 
 import { assertEquals, assertThrows } from "@std/assert";
+import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 import { storedCfcLabelHash } from "../v2/cfc-stored-envelope.ts";
 import {
@@ -1780,70 +1781,105 @@ test("validates the label documents the label tree of a version-3 CFC envelope r
         ],
       }),
     });
-    assertEquals(
+    expect(
       (read(engine, { id: "of:label-tree-carrier" } as never) as {
         cfc: { labelMap: unknown };
       }).cfc.labelMap,
-      {
-        version: 2,
-        labels: { [REFERENCE]: reference },
-        rows: { ".field": { k9: REFERENCE } },
-      },
-    );
+    ).toEqual({
+      version: 2,
+      labels: { [REFERENCE]: reference },
+      rows: { ".field": { k9: REFERENCE } },
+    });
   });
 });
 
-test("throws on a document whose version-3 CFC label map no reader can produce labels from", async () => {
+/** What the store's refusal of an unreadable version-3 label map says. */
+const UNREADABLE_TREE =
+  "version-3 CFC label map no reader can produce labels from";
+
+/**
+ * A document whose version-3 CFC envelope gives its member `n` one label,
+ * with the commits one session makes to it. `set` writes the document with
+ * the given label map, and `patch` patches it.
+ */
+const labelTreeCarrier = (engine: Engine) => {
+  const id = "of:label-tree-shape-carrier";
+  const inline = { confidentiality: ["secret"] };
+  const INLINE = treeNameOf(inline);
+  const checked = { integrity: ["checked"] };
+  const CHECKED = treeNameOf(checked);
+  const tree = {
+    version: 2,
+    labels: { [INLINE]: inline },
+    rows: { ".n": { k9: INLINE } },
+  };
+  let localSeq = 1;
+  const write = (operation: Record<string, unknown>) =>
+    applyCommit(engine, {
+      sessionId: "s:a",
+      commit: commit(localSeq++, { operations: [operation as never] }),
+    });
+  const set = (labelMap: unknown) =>
+    write({
+      op: "set",
+      id,
+      value: { value: { n: 3 }, cfc: { version: 3, labelMap } },
+    });
+  const patch = (patches: unknown[]) => write({ op: "patch", id, patches });
+  const storedLabelMapOf = (document: string) =>
+    (read(engine, { id: document } as never) as { cfc: { labelMap: unknown } })
+      .cfc.labelMap;
+  return {
+    id,
+    inline,
+    INLINE,
+    checked,
+    CHECKED,
+    tree,
+    write,
+    set,
+    patch,
+    storedLabelMapOf,
+  };
+};
+
+test("throws on a set of a document whose version-3 CFC label map no reader can produce labels from, naming the rule the map breaks", async () => {
   await withEngine((engine) => {
-    const id = "of:label-tree-shape-carrier";
-    const inline = { confidentiality: ["secret"] };
-    const INLINE = treeNameOf(inline);
-    const checked = { integrity: ["checked"] };
-    const CHECKED = treeNameOf(checked);
-    const carrier = (labelMap: unknown) =>
-      ({
-        op: "set",
-        id,
-        value: { value: { n: 3 }, cfc: { version: 3, labelMap } },
-      }) as never;
-    const tree = {
-      version: 2,
-      labels: { [INLINE]: inline },
-      rows: { ".n": { k9: INLINE } },
-    };
-    let localSeq = 1;
-    const set = (labelMap: unknown) =>
-      applyCommit(engine, {
-        sessionId: "s:a",
-        commit: commit(localSeq++, { operations: [carrier(labelMap)] }),
-      });
-    const patch = (patches: unknown[]) =>
-      applyCommit(engine, {
-        sessionId: "s:a",
-        commit: commit(localSeq++, {
-          operations: [{ op: "patch", id, patches }],
-        }),
-      });
-    const refusal = "version-3 CFC label map no reader can produce labels from";
+    const { inline, INLINE, CHECKED, tree, set } = labelTreeCarrier(engine);
+    const withHole = [INLINE, INLINE, INLINE];
+    delete withHole[1];
+    let nested: unknown = "clause";
+    for (let level = 0; level < 100; level++) nested = [nested];
 
     // The name a row holds stands for a label of the document's own
     // `labels`, and is admitted as the label it names.
     set(tree);
 
-    // In turn: a row naming no label of the tree, a node member that is
-    // neither a child node nor a row, a row kind no number spells, a number
-    // and a string held as labels, a label under a name that is not a start
-    // of its content hash, under one shorter than 8 characters, a list of
-    // entries, a table of indexes, and no label map.
+    // In turn: a row naming no label of the tree, a row holding a list of
+    // one name, a row holding a list with no name at an index, a node
+    // member that is neither a child node nor a row, a row kind no number
+    // denotes, a number and a string held as labels, a label that nests
+    // deeper than a tree holds one, a label under a name that is not a
+    // start of its content hash, under one shorter than 8 characters, a
+    // tree holding a list of entries beside its rows, a list of entries, a
+    // table of indexes, and no label map.
     for (
       const [labelMap, defect] of [
         [{ ...tree, rows: { ".n": { k9: CHECKED } } }, "tree-row"],
         [{ ...tree, rows: { ".n": { k9: [INLINE] } } }, "tree-row"],
+        [{ ...tree, rows: { ".n": { k9: withHole } } }, "tree-row"],
         [{ ...tree, rows: { n: { k9: INLINE } } }, "tree-node"],
         [{ ...tree, rows: { ".n": { k62: INLINE } } }, "tree-node"],
         [{ ...tree, labels: { [INLINE]: 0 } }, "entry-label"],
         [
           { ...tree, labels: { [INLINE]: inline, other: "label" } },
+          "entry-label",
+        ],
+        [
+          {
+            ...tree,
+            labels: { [INLINE]: inline, deepdeep: { confidentiality: nested } },
+          },
           "entry-label",
         ],
         [
@@ -1858,6 +1894,7 @@ test("throws on a document whose version-3 CFC label map no reader can produce l
           },
           "label-name",
         ],
+        [{ ...tree, entries: [{ path: 0, label: 0 }] }, "label-map"],
         [
           { version: 1, entries: [{ path: ["n"], label: inline }] },
           "label-map",
@@ -1872,15 +1909,23 @@ test("throws on a document whose version-3 CFC label map no reader can produce l
       assertThrows(
         () => set(labelMap),
         ProtocolError,
-        `${refusal} (${defect})`,
+        `${UNREADABLE_TREE} (${defect})`,
       );
     }
+  });
+});
 
-    // A patch is held to the same rule over the document it leaves: one
-    // that removes the label a row names, moves a number of the document's
-    // value into a label or a row, points a row at a name the tree does not
-    // hold, adds a label under a name that is not a start of its content
-    // hash, or puts a list of entries in the tree's place.
+test("throws on a patch that leaves a version-3 CFC label map no reader can produce labels from, and stores nothing of it", async () => {
+  await withEngine((engine) => {
+    const { id, INLINE, checked, CHECKED, tree, set, patch, storedLabelMapOf } =
+      labelTreeCarrier(engine);
+    set(tree);
+
+    // In turn, a patch that: removes the label a row names, moves a number
+    // of the document's value into a label or a row, points a row at a
+    // name the tree does not hold, adds a label under a name that is not a
+    // start of its content hash, adds a member the tree form does not
+    // define, or puts a list of entries in the tree's place.
     for (
       const patches of [
         [{ op: "remove", path: `/cfc/labelMap/labels/${INLINE}` }],
@@ -1892,22 +1937,34 @@ test("throws on a document whose version-3 CFC label map no reader can produce l
         [{ op: "move", from: "/value/n", path: "/cfc/labelMap/rows/.n/k9" }],
         [{ op: "replace", path: "/cfc/labelMap/rows/.n/k9", value: CHECKED }],
         [{ op: "add", path: "/cfc/labelMap/labels/checked", value: checked }],
+        [{ op: "add", path: "/cfc/labelMap/entries", value: [] }],
         [{ op: "replace", path: "/cfc/version", value: 3 }, {
           op: "replace",
           path: "/cfc/labelMap",
           value: { version: 1, entries: [] },
         }],
       ]
-    ) assertThrows(() => patch(patches), ProtocolError, refusal);
+    ) assertThrows(() => patch(patches), ProtocolError, UNREADABLE_TREE);
 
-    // Nothing a refused commit staged reached the store.
-    assertEquals(
-      (read(engine, { id } as never) as { cfc: unknown }).cfc,
-      { version: 3, labelMap: tree },
-    );
+    expect(storedLabelMapOf(id)).toEqual(tree);
+  });
+});
 
-    // A patch that leaves a tree every reader can read is admitted: a label
-    // and a row naming it, added together.
+test("stores the version-3 CFC label map a patch leaves by adding a label and a row that names it", async () => {
+  await withEngine((engine) => {
+    const {
+      id,
+      inline,
+      INLINE,
+      checked,
+      CHECKED,
+      tree,
+      set,
+      patch,
+      storedLabelMapOf,
+    } = labelTreeCarrier(engine);
+    set(tree);
+
     patch([
       {
         op: "add",
@@ -1916,87 +1973,89 @@ test("throws on a document whose version-3 CFC label map no reader can produce l
       },
       { op: "add", path: "/cfc/labelMap/rows/k24", value: CHECKED },
     ]);
-    assertEquals(
-      (read(engine, { id } as never) as { cfc: { labelMap: unknown } }).cfc
-        .labelMap,
-      {
-        version: 2,
-        labels: { [INLINE]: inline, [CHECKED]: checked },
-        rows: { ".n": { k9: INLINE }, k24: CHECKED },
-      },
-    );
 
-    // A document stored with a tree whose row names no label stays writable
-    // while a write leaves that tree as stored, as one stored with a
-    // numeric label does. Its one revision is rewritten in place to stand
-    // for a tree stored before commit admission refused it.
-    const storedId = "of:stored-dangling-tree";
+    expect(storedLabelMapOf(id)).toEqual({
+      version: 2,
+      labels: { [INLINE]: inline, [CHECKED]: checked },
+      rows: { ".n": { k9: INLINE }, k24: CHECKED },
+    });
+  });
+});
+
+test("stores a write that leaves a stored defective version-3 CFC label map as it is or repairs it, and throws on one that changes it to another defective map", async () => {
+  // A document stored with a tree whose row names no label stays writable
+  // while a write leaves that tree as stored, as one stored with a numeric
+  // label does. Its one revision is rewritten in place to stand for a tree
+  // stored before commit admission refused it.
+
+  await withEngine((engine) => {
+    const { tree, write, storedLabelMapOf } = labelTreeCarrier(engine);
+    const id = "of:stored-dangling-tree";
     const dangling = { ...tree, rows: { ".n": { k9: "missing" } } };
-    const storedDocument = (n: number, labelMap: typeof tree) => ({
+    const document = (n: number, labelMap: typeof tree) => ({
       value: { n },
       cfc: { version: 3, labelMap },
     });
-    const write = (operation: Record<string, unknown>) =>
-      applyCommit(engine, {
-        sessionId: "s:a",
-        commit: commit(localSeq++, { operations: [operation as never] }),
-      });
-    write({ op: "set", id: storedId, value: storedDocument(3, tree) });
+    write({ op: "set", id, value: document(3, tree) });
     engine.database.prepare(
       `UPDATE revision SET data = :data WHERE id = :id`,
-    ).run({
-      data: encodeMemoryBoundary(storedDocument(3, dangling)),
-      id: storedId,
-    });
+    ).run({ data: encodeMemoryBoundary(document(3, dangling)), id });
     evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
-    write({ op: "set", id: storedId, value: storedDocument(4, dangling) });
+
+    write({ op: "set", id, value: document(4, dangling) });
     write({
       op: "patch",
-      id: storedId,
+      id,
       patches: [{
         op: "add",
         path: "/cfc/stampPlacement",
         value: "committed",
       }],
     });
+    expect(storedLabelMapOf(id)).toEqual(dangling);
     assertThrows(
       () =>
         write({
           op: "set",
-          id: storedId,
-          value: storedDocument(4, {
+          id,
+          value: document(4, {
             ...dangling,
             rows: { ".n": { k9: "other" } },
           }),
         }),
       ProtocolError,
-      refusal,
+      UNREADABLE_TREE,
     );
-    write({ op: "set", id: storedId, value: storedDocument(4, tree) });
+    write({ op: "set", id, value: document(4, tree) });
+    expect(storedLabelMapOf(id)).toEqual(tree);
+  });
+});
 
-    // A list map holding a number at a label is refused as before in a
-    // document that is not of version 3, and a tree there is not read as
-    // one.
+test("throws on a numeric label in a list of entries held beside the members of a tree, in an envelope that is not of version 3", async () => {
+  // The envelope's version decides which rule a label map is held to: one
+  // that is not of version 3 is held to the rule for a list, whatever
+  // members of a tree it holds as well.
+
+  await withEngine((engine) => {
+    const { write } = labelTreeCarrier(engine);
+
     assertThrows(
       () =>
-        applyCommit(engine, {
-          sessionId: "s:a",
-          commit: commit(localSeq++, {
-            operations: [{
-              op: "set",
-              id: "of:other-carrier",
-              value: {
-                value: {},
-                cfc: {
-                  version: 2,
-                  labelMap: {
-                    version: 1,
-                    entries: [{ path: ["n"], label: 0 }],
-                  },
-                },
+        write({
+          op: "set",
+          id: "of:other-carrier",
+          value: {
+            value: {},
+            cfc: {
+              version: 2,
+              labelMap: {
+                version: 1,
+                entries: [{ path: ["n"], label: 0 }],
+                labels: {},
+                rows: {},
               },
-            } as never],
-          }),
+            },
+          },
         }),
       ProtocolError,
       "numeric CFC label-map label",
@@ -2015,8 +2074,8 @@ test("throws on a commit that changes which label a name of a stored version-3 C
     const first = { confidentiality: ["collision-9045197"] };
     const second = { confidentiality: ["collision-31026853"] };
     const SHARED = "eGl5O3rb";
-    assertEquals(treeNameOf(first), SHARED);
-    assertEquals(treeNameOf(second), SHARED);
+    expect(treeNameOf(first)).toBe(SHARED);
+    expect(treeNameOf(second)).toBe(SHARED);
     const LONGER = (storedCfcLabelHash(second) as string).slice(0, 16);
     const document = (
       labels: Record<string, unknown>,
@@ -2066,7 +2125,7 @@ test("throws on a commit that changes which label a name of a stored version-3 C
       ProtocolError,
       refusal,
     );
-    assertEquals(storedLabelMap(), {
+    expect(storedLabelMap()).toEqual({
       version: 2,
       labels: { [SHARED]: first },
       rows,
@@ -2084,7 +2143,7 @@ test("throws on a commit that changes which label a name of a stored version-3 C
         { op: "add", path: "/cfc/labelMap/rows/k24", value: LONGER },
       ],
     });
-    assertEquals(storedLabelMap(), {
+    expect(storedLabelMap()).toEqual({
       version: 2,
       labels: { [SHARED]: first, [LONGER]: second },
       rows: { ...rows, k24: LONGER },
@@ -2105,7 +2164,7 @@ test("throws on a commit that changes which label a name of a stored version-3 C
     set({ [LONGER]: second }, { ".n": { k9: LONGER } });
     set({ [SHARED]: second }, rows);
     assertThrows(() => set({ [SHARED]: first }, rows), ProtocolError, refusal);
-    assertEquals(storedLabelMap(), {
+    expect(storedLabelMap()).toEqual({
       version: 2,
       labels: { [SHARED]: second },
       rows,

@@ -242,7 +242,8 @@ export type StoredCfcEnvelope<Leaf = unknown> =
  *   tree holds.
  * - `entry-path`: an entry is not a record with a `path` of strings.
  * - `entry-label`: a label, of an entry or under a name of a version-3
- *   tree, is neither inline nor a reference.
+ *   tree, is neither inline nor a reference, or is an inline label of a
+ *   tree that nests deeper than {@link MAX_TREE_LABEL_DEPTH}.
  * - `label-name`: a version-3 tree holds a label under a name that is not a
  *   start of the label's content hash, so the name does not say which label
  *   a row means.
@@ -336,6 +337,40 @@ export const storedCfcLabelHash = (
 };
 
 /**
+ * How many levels of arrays and records a value within an inline label of a
+ * version-3 tree stands beneath the label, at most. A reader takes the
+ * content hash of every inline label of a tree, and the hash is taken by a
+ * walk that calls itself once for each level, so the bound keeps how deep
+ * that walk goes from depending on what a document stores. The labels the
+ * runtime writes nest fewer than ten levels.
+ */
+export const MAX_TREE_LABEL_DEPTH = 64;
+
+/**
+ * Whether `label`, an inline label, nests deeper than
+ * {@link MAX_TREE_LABEL_DEPTH}, so that a version-3 tree holding it inline
+ * is one a reader refuses. A writer of a tree asks this of a label before
+ * it takes the label's hash. It walks a level at a time, so it calls
+ * nothing once for each level.
+ */
+export const treeLabelNestsTooDeep = (label: unknown): boolean => {
+  let level: unknown[] = [label];
+  for (let depth = 0; level.length > 0; depth++) {
+    if (depth > MAX_TREE_LABEL_DEPTH) return true;
+    const next: unknown[] = [];
+    for (const held of level) {
+      if (Array.isArray(held)) {
+        for (const item of held) next.push(item);
+      } else if (isPlainObject(held)) {
+        for (const member of Object.keys(held)) next.push(held[member]);
+      }
+    }
+    level = next;
+  }
+  return false;
+};
+
+/**
  * The first rule `labelMap` breaks as the label map of a version-3
  * envelope, or `undefined` for a tree whose every row names labels it
  * holds, and which holds under each name a label, inline or by reference,
@@ -353,7 +388,8 @@ export const storedCfcLabelTreeDefect = (
   if (defect !== undefined) return defect;
   const { labels } = labelMap as StoredCfcLabelTree;
   for (const label of Object.values(labels)) {
-    if (!isCfcLabelReference(label) && !isInlineCfcLabelShape(label)) {
+    if (isCfcLabelReference(label)) continue;
+    if (!isInlineCfcLabelShape(label) || treeLabelNestsTooDeep(label)) {
       return "entry-label";
     }
   }

@@ -841,6 +841,31 @@ describe("cfc-anchors-label", () => {
       ).toBeUndefined();
     });
 
+    it("throws `AnchorsLabelError` for a version-3 envelope that would hold inline a label nesting deeper than a tree holds one", () => {
+      let clause: FabricValue = "deep";
+      for (let level = 0; level < 100; level++) clause = [clause];
+
+      expect(() =>
+        anchorsEnvelopeWith(
+          treeEnvelope([{
+            path: ["start"],
+            origin: "derived",
+            observes: "value",
+            label: { confidentiality: ["bob"] },
+          }]),
+          [clause],
+          [],
+          ["end"],
+          "of:anchors",
+          () => undefined,
+        )
+      ).toThrow(
+        new AnchorsLabelError(
+          "the CFC envelope of of:anchors would hold a label that nests deeper than a version-3 label map holds one",
+        ),
+      );
+    });
+
     it("returns an envelope keeping members it does not define", () => {
       const result = withAnchor({
         version: 1,

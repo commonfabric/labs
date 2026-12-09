@@ -9,7 +9,7 @@ document that any number of entries, maps, and tables share.
 ## Status
 
 Implemented. The `cfcContentAddressedLabels` runtime flag is on by default,
-so a `Runtime` writes version 2. Readers interpret every envelope version;
+so a `Runtime` writes version 2. Readers interpret versions 1, 2 and 3;
 the flag decides only which spelling the persist path writes. Version 3
 holds the label map as a tree
 ([the tree form](cfc-stored-envelope.md#the-tree-form)) and holds each
@@ -192,7 +192,7 @@ registered copy is the stored document; the registry shares the schema
 registry's lease-scoped retention. A reference that neither the space nor
 the registry can back throws `UnresolvableCfcLabelDocumentError`. A
 version-3 envelope holds its references in the `labels` of its tree, and
-each is resolved the same way, once for every row that names it.
+each is resolved the same way, once however many rows name it.
 
 Resolved metadata is memoized by the identity of the stored `labelMap`
 object: content addressing makes a resolution result permanent for the
@@ -272,7 +272,7 @@ other.
 
 ## Migration
 
-- **Readers first.** Every version reads; an envelope of any version
+- **Readers first.** Versions 1, 2 and 3 read; an envelope of any of them
   resolves to the same metadata. Ships regardless of the flag.
 - **Writers behind `cfcContentAddressedLabels`** (registered in
   [EXPERIMENTAL_OPTIONS.md](../development/EXPERIMENTAL_OPTIONS.md)), on

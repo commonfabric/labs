@@ -161,7 +161,7 @@ describe("cfc-label-tree", () => {
       ]);
     });
 
-    it("returns the row name `k` and `origin * 8 + observes` for an origin and a class the lists spell", () => {
+    it("returns the row name `k` and `origin * 8 + observes` for an origin and a class the lists hold", () => {
       const rowOf = (members: Members) =>
         Object.keys(treeOf([{ path: [], label: secret, ...members }]).rows)[0];
 
@@ -181,7 +181,7 @@ describe("cfc-label-tree", () => {
       ).toBe("k61");
     });
 
-    it("returns as a row's name the JSON of the entry's other members, keys in order, for an entry no number spells", () => {
+    it("returns as a row's name the JSON of the entry's other members, keys in order, for an entry no number denotes", () => {
       const built = treeOf([
         { path: [], label: secret, origin: "kept-output", observes: "value" },
         { path: [], label: secret, origin: "declared", observes: "count" },
@@ -373,6 +373,29 @@ describe("cfc-label-tree", () => {
 
         expect(Object.keys(built.labels)).toEqual(["toString"]);
       });
+    });
+
+    it("throws a `TypeError` for a label whose whole key is the name another label of the tree holds", () => {
+      // Keys of one length never give this. These two differ in length, and
+      // the shorter is the start the longer is named by.
+      const long: Keyed = { key: `${SHARED_8}-long` };
+      const short: Keyed = { key: SHARED_8 };
+
+      expect(() =>
+        labelTreeOf([{ path: ["a"], label: long }, {
+          path: ["b"],
+          label: short,
+        }], keyOf)
+      ).toThrow(TypeError);
+    });
+
+    it("throws a `TypeError` for a label whose whole key is a name the stored tree gives to another label", () => {
+      const long: Keyed = { key: `${SHARED_8}-long` };
+      const short: Keyed = { key: SHARED_8 };
+
+      expect(() =>
+        labelTreeOf([{ path: [], label: short }], keyOf, { [SHARED_8]: long })
+      ).toThrow(TypeError);
     });
 
     it("throws a `TypeError` for an entry holding a member whose value a row's name cannot hold", () => {
@@ -619,7 +642,7 @@ describe("cfc-label-tree", () => {
       ]);
     });
 
-    it("returns each entry holding the members its row's number spells, and no other", () => {
+    it("returns each entry holding the members its row's number denotes, and no other", () => {
       const decoded = entriesOf(
         treeWith({ k0: SECRET, k1: SECRET, k8: SECRET, k25: SECRET }),
       );
@@ -642,6 +665,19 @@ describe("cfc-label-tree", () => {
       expect(entriesOf(treeWith({ ".a": { ".b": {} }, ".c": {} }))).toEqual(
         [],
       );
+    });
+
+    it("returns the entry of a row nested deeper than a call for each level could read", () => {
+      const depth = 100_000;
+      let rows: StoredLabelTreeNode = { k9: SECRET };
+      for (let level = 0; level < depth; level++) rows = { ".a": rows };
+
+      const decoded = entriesOf(treeWith(rows));
+
+      expect(decoded.length).toBe(1);
+      expect(decoded[0].path.length).toBe(depth);
+      expect(decoded[0].path.every((segment) => segment === "a")).toBe(true);
+      expect(decoded[0].label).toBe(secret);
     });
   });
 
@@ -701,6 +737,21 @@ describe("cfc-label-tree", () => {
       expect(labelTreeRowsWhere(treeWith({ k0: SECRET }), () => false))
         .toEqual([]);
     });
+
+    it("returns a row nested deeper than a call for each level could read", () => {
+      const depth = 100_000;
+      let rows: StoredLabelTreeNode = { k9: SECRET };
+      for (let level = 0; level < depth; level++) rows = { ".a": rows };
+
+      const found = labelTreeRowsWhere(treeWith(rows), () => true);
+
+      expect(found.length).toBe(1);
+      expect(found[0].path.length).toBe(depth);
+      expect(found[0].members).toEqual({
+        origin: "declared",
+        observes: "value",
+      });
+    });
   });
 
   describe("labelTreeDefect()", () => {
@@ -751,6 +802,19 @@ describe("cfc-label-tree", () => {
       ) expect(labelTreeDefect(labelMap)).toBe("label-map");
     });
 
+    it("returns `label-map` for a tree holding a member beside `version`, `labels` and `rows`", () => {
+      const whole = { version: 2, labels: { [SECRET]: secret }, rows: {} };
+
+      for (
+        const extra of [
+          { entries: [] },
+          { entries: [{ path: 0, label: 0 }] },
+          { documentEntries: [] },
+          { note: undefined },
+        ]
+      ) expect(labelTreeDefect({ ...whole, ...extra })).toBe("label-map");
+    });
+
     it("returns `tree-node` for a child node that is not a plain object", () => {
       const instance =
         (decodeMemoryBoundary('fvj1:{"x":{"/Bytes@1":"AQID"}}') as {
@@ -769,8 +833,8 @@ describe("cfc-label-tree", () => {
     });
 
     it("returns `tree-node` for a member whose name is neither a child's nor a row's", () => {
-      const unspelledClass = `k${LABEL_TREE_CLASSES.length}`;
-      const unspelledOrigin = `k${LABEL_TREE_ORIGINS.length * 8}`;
+      const unlistedClass = `k${LABEL_TREE_CLASSES.length}`;
+      const unlistedOrigin = `k${LABEL_TREE_ORIGINS.length * 8}`;
 
       for (
         const member of [
@@ -781,8 +845,8 @@ describe("cfc-label-tree", () => {
           "k01",
           "k0.5",
           "k7",
-          unspelledClass,
-          unspelledOrigin,
+          unlistedClass,
+          unlistedOrigin,
           "K0",
           "0",
           "path",
@@ -828,6 +892,16 @@ describe("cfc-label-tree", () => {
         )
           .toBe("tree-row");
       }
+    });
+
+    it("returns `tree-row` for a row holding a list with no name at one of its indexes", () => {
+      // `every()` passes over an index that holds nothing, so a check
+      // written with it finds every name of this list to be a label's.
+      const row = [SECRET, SECRET, SECRET];
+      delete row[1];
+
+      expect(labelTreeDefect(tree({ [SECRET]: secret }, { ".a": { k9: row } })))
+        .toBe("tree-row");
     });
 
     it("returns `undefined` for a tree nested deeper than a call for each level could check", () => {

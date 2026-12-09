@@ -471,6 +471,22 @@ describe("cfc-bare-did-migration", () => {
         ).toBeUndefined();
       });
 
+      it("returns `undefined` for an envelope whose tree holds by reference a label that, respelled, nests deeper than a tree holds one inline", () => {
+        let nested: unknown = "deep";
+        for (let level = 0; level < 100; level++) nested = [nested];
+        const held = { $ref: "cid:fid1:deepdeepdeep" };
+
+        expect(
+          respellBareDidEnvelope(
+            treeEnvelope({ deepdeep: held }, { k9: "deepdeep" }),
+            (ref) =>
+              ref === held.$ref
+                ? { confidentiality: [OWNER, nested] }
+                : undefined,
+          ),
+        ).toBeUndefined();
+      });
+
       it("returns `undefined` for an envelope whose tree no reader can produce labels from", () => {
         const bare = { confidentiality: [OWNER] };
         const name = nameOf(bare);

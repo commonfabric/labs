@@ -36,6 +36,7 @@ import {
   type StoredCfcLabelEntry,
   storedCfcLabelHash,
   type StoredInlineCfcLabel,
+  treeLabelNestsTooDeep,
 } from "./cfc-stored-envelope.ts";
 
 /**
@@ -398,8 +399,10 @@ export const anchorsEnvelopeWith = (
  * Helper for {@link anchorsEnvelopeWith}, which builds the envelope it
  * returns, and refuses whatever it cannot read.
  *
- * @throws AnchorsLabelError for an envelope the engine cannot read, and for
- *   a label at an anchor's path that it cannot resolve.
+ * @throws AnchorsLabelError for an envelope the engine cannot read, for a
+ *   label at an anchor's path that it cannot resolve, and for a label that
+ *   would stand inline in a version-3 tree and nests deeper than a tree
+ *   holds one.
  */
 const labeledAnchorsEnvelope = (
   envelope: Stored,
@@ -504,6 +507,18 @@ const labeledAnchorsEnvelope = (
   const unchanged = entries.length === held.length &&
     entries.every((entry, index) => valueEqual(entry, held[index]));
   if (unchanged) return undefined;
+  // A tree holds an inline label only to a bound on how deep it nests, and
+  // a tree written past it is one no reader reads.
+  if (
+    stored.version === 3 &&
+    entries.some(({ label }) =>
+      !isCfcLabelReference(label) && treeLabelNestsTooDeep(label)
+    )
+  ) {
+    throw new AnchorsLabelError(
+      `the CFC envelope of ${holder} would hold a label that nests deeper than a version-3 label map holds one`,
+    );
+  }
   // A spread copies own enumerable members only, and the check that found
   // `stored` readable also reads members a class defines, so the members it
   // requires are copied by name. A version-3 envelope keeps its version, so

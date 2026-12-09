@@ -4117,7 +4117,7 @@ function cfcMetaToSigilLink(obj: unknown): SigilLink | undefined {
 
 /**
  * The same-space `cid:` links a `cfc` envelope names its label documents
- * by, one per distinct reference; only version 2 defines the reference,
+ * by, one per distinct reference; versions 2 and 3 define the reference,
  * so an envelope of any other version names none.
  */
 function cfcLabelDocumentLinks(envelope: unknown): SigilLink[] {

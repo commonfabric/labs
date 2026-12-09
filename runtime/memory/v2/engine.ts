@@ -8254,15 +8254,6 @@ const applyCommitTransaction = (
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
     return (cfc as { labelMap?: unknown } | null | undefined)?.labelMap;
   };
-  // A version-3 envelope holds its label map as a tree, whose rows name
-  // their labels by the names the document's own `labels` holds them
-  // under. A name resolves within the document or not at all, so the rule
-  // for one is that every row names labels the tree holds, that each of
-  // those is a label, and that its name is a start of its content hash: a
-  // tree that fails it is one no reader can produce labels from, and the
-  // check that would find a dictionary reference where a label belongs is
-  // the same one. A write that leaves a version-3 envelope's label map
-  // exactly as stored is admitted here too.
   const envelopeVersionOf = (document: unknown): unknown => {
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
     return (cfc as { version?: unknown } | null | undefined)?.version;
@@ -8272,6 +8263,16 @@ const applyCommitTransaction = (
     document: unknown,
     stored: () => unknown,
   ): void => {
+    // A version-3 envelope holds its label map as a tree, whose rows name
+    // their labels by the names the document's own `labels` holds them
+    // under. A name resolves within the document or not at all, so the
+    // rule for one is that the map is a tree and nothing else, that every
+    // row names labels the tree holds, that each of those is a label, and
+    // that its name is a start of its content hash: a tree that fails it
+    // is one no reader can produce labels from, and the check that would
+    // find a dictionary reference where a label belongs is the same one.
+    // A write that leaves a version-3 envelope's label map exactly as
+    // stored is admitted here too.
     if (envelopeVersionOf(document) === 3) {
       const labelMap = labelMapOf(document);
       const defect = storedCfcLabelTreeDefect(labelMap);

@@ -1357,7 +1357,7 @@ describe("CFC content-addressed labels", () => {
           labels,
           rows: { ".secret": NAME },
         },
-        "a row no origin and class spell": {
+        "a row whose number denotes no origin and class": {
           version: 2,
           labels,
           rows: { k6: NAME },
@@ -1419,9 +1419,9 @@ describe("CFC content-addressed labels", () => {
           "a reference outside the `cid:` namespace",
         ]
       ) {
-        it(`fails closed in every reader for ${name}`, () => {
+        it(`throws from the metadata reader, loads as \`unreadable\`, and applies policy to every path for ${name}`, () => {
           // A store refuses to hold such a tree, so the readers are given
-          // one by a transaction that answers every read with it.
+          // one by a transaction that returns it for every read.
 
           const cfc = treeEnvelope(unreadable[name]);
           const id = "of:tree-unreadable" as URI;
