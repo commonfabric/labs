@@ -138,6 +138,7 @@ import { timePiecePhase } from "./piece-phase-timing.ts";
 import { ensurePrivateInboxOf } from "./private-inbox.ts";
 import { repairProfileRootsOf } from "./profile-space-root.ts";
 import { type ShareIntake, startShareIntakeOf } from "./share-intake.ts";
+import { spaceReadFailure } from "./space-access.ts";
 import { addPieceHandlerOf, compileProgram, instanceTx } from "./utils.ts";
 export {
   DEFAULT_APP_PATTERN_SOURCE,
@@ -634,6 +635,9 @@ export class PiecesController<T = unknown> {
    * transaction, so a caller can keep it: every read through it, or through a
    * cell made from it, returns what the replica holds at that read.
    * @returns The default pattern cell, or undefined if not set
+   * @throws The failure `spaceReadFailure()` returns for the space, when the
+   * replica holds no default pattern and the space could not be read, since a
+   * space that was not read would otherwise be reported as one with no root.
    */
   async getDefaultPattern(
     open: boolean | PieceOpen = true,
@@ -654,6 +658,8 @@ export class PiecesController<T = unknown> {
       defaultPattern.getRaw() === undefined &&
       getPatternIdentityRef(defaultPattern) === undefined
     ) {
+      const unread = spaceReadFailure(this.runtime, this.#space);
+      if (unread !== undefined) throw unread;
       return undefined;
     }
     const openRoot = () =>

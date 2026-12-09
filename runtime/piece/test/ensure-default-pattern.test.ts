@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import {
   getPatternRepository,
   getPatternSource,
@@ -9,6 +10,7 @@ import {
 import type { RuntimeProgram } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
 import { createSession, Identity } from "@commonfabric/identity";
+import { firstHandshakeFailedError } from "@commonfabric/memory/v2/client";
 import {
   afterEach,
   beforeEach,
@@ -84,6 +86,88 @@ describe("PiecesController.ensureDefaultPattern", () => {
   it("should not have defaultPattern initially", async () => {
     const pattern = await controller.getDefaultPattern();
     expect(pattern).toBeUndefined();
+  });
+
+  it("rejects `getDefaultPattern()` with the failed first handshake for a space its connection never reached", async () => {
+    const unreachable = firstHandshakeFailedError(
+      5,
+      "wss://memory.test/",
+      new Error("getaddrinfo ENOTFOUND memory.test"),
+    );
+    using _sessionError = stub(
+      storageManager,
+      "spaceSessionError",
+      () => unreachable,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(unreachable);
+  });
+
+  it("rejects `getDefaultPattern()` with the server's refusal of the space", async () => {
+    const refusal = Object.assign(new Error("Principal lacks READ"), {
+      name: "AuthorizationError",
+    });
+    using _accessError = stub(
+      storageManager,
+      "spaceAccessError",
+      () => refusal,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(refusal);
+  });
+
+  it("returns the root its replica holds from `getDefaultPattern()` for a space whose session then failed", async () => {
+    const linked = runtime.getImmutableCell(
+      controller.getSpace(),
+      { name: "Held root" },
+    );
+    await controller.linkDefaultPattern(linked);
+    using _sessionError = stub(
+      storageManager,
+      "spaceSessionError",
+      () =>
+        firstHandshakeFailedError(
+          5,
+          "wss://memory.test/",
+          new Error("getaddrinfo ENOTFOUND memory.test"),
+        ),
+    );
+
+    const root = await controller.getDefaultPattern(false);
+
+    expect(root).toBeDefined();
+  });
+
+  it("rejects `ensureDefaultPattern()` with the failed first handshake, creating no root, for a space its connection never reached", async () => {
+    const unreachable = firstHandshakeFailedError(
+      5,
+      "wss://memory.test/",
+      new Error("getaddrinfo ENOTFOUND memory.test"),
+    );
+    const failure = await (async () => {
+      using _sessionError = stub(
+        storageManager,
+        "spaceSessionError",
+        () => unreachable,
+      );
+      return await controller.ensureDefaultPattern().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    })();
+
+    expect(failure).toBe(unreachable);
+    expect(await controller.getDefaultPattern(false)).toBeUndefined();
   });
 
   it("should link defaultPattern cell successfully", async () => {

@@ -17,6 +17,7 @@ import {
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { Identity } from "@commonfabric/identity";
 import { isWellFormedDID } from "@commonfabric/identity/did";
+import { firstHandshakeFailedError } from "@commonfabric/memory/v2/client";
 import {
   type Cell,
   getDerivedInternalCellLink,
@@ -452,6 +453,40 @@ describe("profile management", () => {
   describe("listProfiles()", () => {
     it("returns no profiles for a person who has none", async () => {
       expect(await listProfiles(CONFIG, { loadPieces })).toEqual([]);
+    });
+
+    it("rejects with the failed first handshake when the home space's connection never reached it", async () => {
+      // A runtime whose connection never reached the home space holds none
+      // of it, so this one reads an empty store of its own.
+
+      const unreachable = firstHandshakeFailedError(
+        5,
+        "wss://memory.test/",
+        new Error("getaddrinfo ENOTFOUND memory.test"),
+      );
+      const storage = EmulatedStorageManager.emulate({ as: signer });
+      using _sessionError = stub(
+        storage,
+        "spaceSessionError",
+        () => unreachable,
+      );
+      const unreached = new Runtime({
+        moduleByteCache,
+        apiUrl: new URL(import.meta.url),
+        storageManager: storage,
+      });
+      const pieces = new PiecesController(
+        { as: signer, space },
+        unreached,
+        { deferSpaceCellSync: true },
+      );
+
+      const failure = await listProfiles(CONFIG, {
+        loadPieces: () => Promise.resolve(pieces),
+      }).then(() => undefined, (error: unknown) => error);
+
+      expect(failure).toBe(unreachable);
+      await storage.close();
     });
 
     it("returns no profiles, creating no home, when the identity's home is not there", async () => {
