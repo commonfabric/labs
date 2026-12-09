@@ -2683,7 +2683,7 @@ publishes from a push to `main`. Nobody has to act:
 
 1. When a run of this workflow for a push to `main` succeeds,
    `.github/workflows/notify-image-pins.yml` starts the roller, with a token of
-   the `common-tools-ci` GitHub App (`RAPIDS_APP_ID` and
+   the `commonfabric-ci` GitHub App (`RAPIDS_APP_ID` and
    `RAPIDS_APP_PRIVATE_KEY`) that can only start infra workflows.
 2. The roller picks the newest run of this workflow that a push to `main`
    started, whose commit is ahead of the commit pinned now, and whose latest
@@ -2707,7 +2707,7 @@ pull request.
 To see that a deploy happened, or where one is held up:
 
 - The pin pull request, which the roller opens and lands as the
-  `common-tools-ci` GitHub App, is in the infra repository's pull requests. A
+  `commonfabric-ci` GitHub App, is in the infra repository's pull requests. A
   merged one has been deployed or is being deployed. An open one is waiting
   for infra's Checks. One closed without merging was replaced by a pin of a
   newer image.
