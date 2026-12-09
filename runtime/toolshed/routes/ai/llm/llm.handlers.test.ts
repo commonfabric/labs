@@ -22,6 +22,7 @@ import {
   refusingFetch,
   textModel,
 } from "@/test/fixtures/llm-models.ts";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 
 const MODEL = "mock:model";
 
@@ -81,7 +82,7 @@ function routes(
     body: unknown,
     headers: Record<string, string> = {},
   ) =>
-    router.request(path, {
+    firstPartyRequest(router, path, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
@@ -403,7 +404,7 @@ describe("llm.handlers", () => {
 
     it("reports a request that fails validation", async () => {
       const { router } = routes(registryOf({}));
-      const response = await router.request("/api/ai/llm", {
+      const response = await firstPartyRequest(router, "/api/ai/llm", {
         method: "POST",
         headers: { "Content-Type": "text/plain" },
         body: JSON.stringify({ model: MODEL, messages: [] }),
@@ -559,11 +560,15 @@ describe("llm.handlers", () => {
 
     it("reports a body that is not JSON", async () => {
       const { router } = routes(registryOf({}));
-      const response = await router.request("/api/ai/llm/generateObject", {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body: "not json",
-      });
+      const response = await firstPartyRequest(
+        router,
+        "/api/ai/llm/generateObject",
+        {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: "not json",
+        },
+      );
       expect(response.status).toBe(400);
       expect((await response.json()).error).toMatch(
         /^Request body is not JSON: /,

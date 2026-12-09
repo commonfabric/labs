@@ -8,12 +8,13 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   newestManifest,
-  TEST_SELECTION_PREFIX,
+  selectionPrefix,
 } from "../test-selection-manifest.ts";
+import { LABS_DATASET } from "../config.ts";
 
 describe("test-selection-manifest", () => {
   it("reads the public store with default settings and reports an empty listing", async () => {
-    const prefix = TEST_SELECTION_PREFIX;
+    const prefix = selectionPrefix(LABS_DATASET);
     const generatedAt = "2026-09-15T04:00:00.000Z";
     const name = `${prefix}manifest-${generatedAt}-latest.json.gz`;
     const expected = sampleManifest({ generatedAt });
@@ -35,8 +36,8 @@ describe("test-selection-manifest", () => {
       return Promise.resolve(new Response(serializeManifest(expected)));
     });
 
-    expect(await newestManifest()).toEqual(expected);
+    expect(await newestManifest(LABS_DATASET)).toEqual(expected);
     available = false;
-    expect(await newestManifest()).toBeUndefined();
+    expect(await newestManifest(LABS_DATASET)).toBeUndefined();
   });
 });

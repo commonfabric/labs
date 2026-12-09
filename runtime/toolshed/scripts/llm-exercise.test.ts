@@ -1,11 +1,16 @@
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
+import { Identity } from "@commonfabric/identity";
+import { verifyFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
+
 import { main, USAGE } from "./llm-exercise.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 
-const API_URL = "http://toolshed.test";
+// The trailing slash is one a person may type, and names the same toolshed.
+const API_URL = "http://toolshed.test/";
+const signer = await Identity.generate();
 
 /**
  * Runs the script against a toolshed serving `models`, where each model
@@ -21,25 +26,28 @@ async function run(
   const asked: string[] = [];
   const code = await main(args, {
     apiUrl: API_URL,
-    fetch: (input, init) => {
+    fetch: async (input, init) => {
       const url = String(input);
-      if (url === `${API_URL}/api/ai/llm/models`) {
-        return Promise.resolve(Response.json(
+      if (url === "http://toolshed.test/api/ai/llm/models") {
+        return Response.json(
           Object.fromEntries(models.map((name) => [name, {}])),
-        ));
+        );
       }
-      expect(url).toBe(`${API_URL}/api/ai/llm`);
-      const { model, cache, stream } = JSON.parse(String(init?.body));
+      expect(url).toBe("http://toolshed.test/api/ai/llm");
+      const request = new Request(input, init);
+      expect((await verifyFirstPartyHttpRequest({ request })).userDid).toBe(
+        signer.did(),
+      );
+      const { model, cache, stream } = await request.json();
       expect({ cache, stream }).toEqual({ cache: false, stream: false });
       asked.push(model);
       const outcome = answer(model);
-      if (outcome instanceof Error) return Promise.reject(outcome);
-      return Promise.resolve(
-        Response.json({ role: "assistant", content: "Blue" }, {
-          status: outcome,
-        }),
-      );
+      if (outcome instanceof Error) throw outcome;
+      return Response.json({ role: "assistant", content: "Blue" }, {
+        status: outcome,
+      });
     },
+    signer,
     log: (line) => lines.push(line),
     logError: (line) => errors.push(line),
   });
@@ -102,6 +110,7 @@ describe("llm-exercise", () => {
         main([], {
           apiUrl: API_URL,
           fetch: () => Promise.resolve(new Response("", { status: 503 })),
+          signer,
           log: () => {},
           logError: () => {},
         }),
@@ -125,6 +134,7 @@ describe("llm-exercise", () => {
           if (new URL(request.url).pathname === "/api/ai/llm/models") {
             return Response.json({ good: {}, bad: {} });
           }
+          await verifyFirstPartyHttpRequest({ request });
           const { model } = await request.json();
           asked.push(model);
           return Response.json({ content: "Blue" }, {

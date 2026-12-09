@@ -1342,12 +1342,15 @@ onto.
 To run it by hand against the store without creating anything:
 
 ```bash
-deno run --allow-read --allow-env --allow-net --allow-write \
+deno run --allow-read --allow-env --allow-net --allow-write --allow-run=git \
   tasks/test-selection-publish.ts --days 1 --dry-run --out /tmp/selection
 ```
 
 That writes the manifest and the aggregate as plain JSON where you can
-read them, and creates nothing in the store.
+read them, and creates nothing in the store. The manifest names the commit
+checked out where the command runs, and the suites are read from the working
+tree there, so a run over uncommitted changes describes suites that commit
+does not hold. A run where git cannot name the commit stops and writes nothing.
 
 ## What a run leaves out
 
@@ -1943,7 +1946,7 @@ objects leave the listing. A latest manifest with no tests makes both
 headlines unknown.
 
 The flake tile's page lists the tests held back, and
-`/test-selection/flaky.json` serves the same list as JSON for an agent or a
+`/labs/test-selection/flaky.json` serves the same list as JSON for an agent or a
 script setting out to fix one. Beside each test's share, both give the last day
 it failed on the default branch, for whatever reason, or was seen disagreeing
 with itself anywhere, and the last day anything ran it. The share falls only as

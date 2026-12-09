@@ -321,6 +321,43 @@ describe("cfc-bare-did-migration", () => {
       });
     });
 
+    it("writes back as recorded a version-3 envelope of a restore whose label, respelled, nests deeper than a tree holds one inline", async () => {
+      let nested: unknown = "deep";
+      for (let level = 0; level < 100; level++) nested = [nested];
+      const label = { confidentiality: [OWNER, nested] };
+      const labelHash = taggedHashStringOf(label as FabricValue);
+      const name = hashStringOf(label as FabricValue).slice(0, 8);
+      const byReference = {
+        version: 3,
+        schemaHash,
+        labelMap: {
+          version: 2,
+          labels: { [name]: { $ref: `cid:${labelHash}` } },
+          rows: { k24: name },
+        },
+      };
+      commit([{ op: "set", id: `cid:${labelHash}`, value: { value: label } }]);
+      const before = seed("of:deep-by-ref", byReference).seq;
+      commit([{
+        op: "patch",
+        id: "of:deep-by-ref",
+        patches: [{ op: "replace", path: "/value/items", value: ["c"] }],
+      }]);
+      await retireBareDidLabels(engine, { space: SPACE });
+
+      restoreBranch(engine, {
+        space: SPACE,
+        sourceSeq: before,
+        sessionId: "s:restore",
+        localSeq: 1,
+      });
+
+      expect(stored("of:deep-by-ref")).toEqual({
+        value: VALUE,
+        cfc: byReference,
+      });
+    });
+
     it("writes back as recorded the labels of a restore on a store not respelled", () => {
       const before = seed("of:space-doc", STALE).seq;
       commit([{

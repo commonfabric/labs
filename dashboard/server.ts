@@ -888,6 +888,12 @@ export async function handle(req: Request): Promise<Response> {
       return withVersionHeader(await r.handler(req, url));
     }
   }
+  // The board answers a read of any other path. A request to change
+  // something at a path no route claims has nothing to change, and an answer
+  // of 200 would tell its sender that it had.
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("Not found", { status: 404 });
+  }
   await refreshDashboardMessage();
   return new Response(page(), { headers: { "content-type": "text/html; charset=utf-8" } });
 }

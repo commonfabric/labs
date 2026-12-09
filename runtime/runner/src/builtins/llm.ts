@@ -352,12 +352,11 @@ async function executeWithToolsLoop(params: {
 
     // An LLM call belongs to the space whose pattern made it, and goes to
     // that space's host or this runtime's deployment (`llmEndpointFor`).
-    const endpoint = runtime.llmEndpointFor(space);
     const llmResult = await client.sendRequest(
       requestParams,
       updatePartial,
       undefined,
-      endpoint ? { endpoint } : undefined,
+      runtime.llmCallOptionsFor(space),
     );
 
     if (thisRun !== getCurrentRun()) return;
@@ -2338,12 +2337,11 @@ export function generateObject<T extends Record<string, unknown>>(
                   messages: currentMessages,
                 };
 
-                const endpoint = runtime.llmEndpointFor(parentCell.space);
                 const llmResult = await client.sendRequest(
                   requestParams,
                   updatePartial,
                   undefined,
-                  endpoint ? { endpoint } : undefined,
+                  runtime.llmCallOptionsFor(parentCell.space),
                 );
 
                 if (isRunCancelled()) return;
@@ -2726,7 +2724,6 @@ export function generateObject<T extends Record<string, unknown>>(
                 ...liveContextDocs.observedConfidentiality,
               ]).length,
             });
-            const endpoint = runtime.llmEndpointFor(parentCell.space);
             const response = await client.generateObject(
               {
                 ...generateObjectParams,
@@ -2734,7 +2731,7 @@ export function generateObject<T extends Record<string, unknown>>(
                   "You are a helpful assistant.",
               },
               undefined,
-              endpoint ? { endpoint } : undefined,
+              runtime.llmCallOptionsFor(parentCell.space),
             ) as {
               object: T;
             };

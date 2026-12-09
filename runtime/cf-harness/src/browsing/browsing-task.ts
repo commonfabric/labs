@@ -78,6 +78,7 @@ const SAID_BEFORE =
  * follow up a run that browsed (`followsBrowsing`) inherit its sign, and may
  * point at what was said. A task the rule is unsure of is not.
  */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const isBrowsingTask = (
   task: string,
   followsBrowsing = false,

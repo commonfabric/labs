@@ -129,7 +129,6 @@ export interface MainBrowsingInputs {
  * the words of the want the standing grant names. A job runs at most one
  * want, so more than one standing grant counts as none.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const mainBrowsingAccess = (
   host: HarnessBrowserHost,
   inputs: MainBrowsingInputs,
