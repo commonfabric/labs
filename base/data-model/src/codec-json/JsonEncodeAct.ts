@@ -1,9 +1,18 @@
 import { utf8SortedKeysOf } from "@commonfabric/text/utf8";
 
 import type { FabricValue } from "@/interface.ts";
-import { BaseEncodeAct } from "@/codec-common";
+import {
+  BaseEncodeAct,
+  codePointCountOf,
+  isWithinCodePointLimit,
+} from "@/codec-common";
 import { CODEC_META_TAGS } from "@/codec-interface/codec-meta-tags.ts";
-import { ENCODING_PREFIX_TAG, type JsonCodecValue } from "./interface.ts";
+import { debugStr } from "@/value-debug";
+import {
+  ENCODING_PREFIX_TAG,
+  type JsonCodecValue,
+  RECORD_KEY_LIMIT,
+} from "./interface.ts";
 
 /**
  * What an act tracks from its first `/`-keyed object on, so that each such
@@ -154,6 +163,12 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
    * implementations and across objects whose keys differ only in insertion
    * order. See `3-json-encoding.md` Section 10.
    *
+   * A key longer than {@link RECORD_KEY_LIMIT} has no text, so a value holding
+   * one is declined (`3-json-encoding.md` Section 4). The check is here
+   * because a record the walk reaches comes here whatever holds it: a
+   * nonterminal codec's state is walked like any other value, and the literal
+   * a `/quote` holds is the record this method built.
+   *
    * A `/`-prefixed key collides with the tag form, so an object bearing one is
    * escaped per `3-json-encoding.md` Section 6. If everything under it is
    * quote-safe, the whole object is wrapped in `/quote`, with each `/quote`
@@ -201,6 +216,7 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
     try {
       for (const key of keys) {
         JsonEncodeAct.assertEncodableKey(key);
+        JsonEncodeAct.#assertKeyWithinLimit(key);
 
         const encoded = this.encodeValue(value[key]!);
 
@@ -277,6 +293,20 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
     }
 
     return false;
+  }
+
+  /**
+   * Refuses a record key longer than this format allows.
+   *
+   * @throws If `key` has more than {@link RECORD_KEY_LIMIT} code points.
+   */
+  static #assertKeyWithinLimit(key: string): void {
+    if (!isWithinCodePointLimit(key, RECORD_KEY_LIMIT)) {
+      throw new Error(
+        `Cannot encode a record key of ${codePointCountOf(key)} code ` +
+          debugStr`points, past the limit of ${RECORD_KEY_LIMIT}: $quote${key}`,
+      );
+    }
   }
 
   /**

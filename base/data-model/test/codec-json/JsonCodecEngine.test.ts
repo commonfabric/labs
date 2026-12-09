@@ -1511,6 +1511,188 @@ describe("JsonCodecEngine", () => {
       });
     });
 
+    describe("a record key at and past the format's limit", () => {
+      // The format allows a record key of 1,024 code points. `atLimit` and
+      // `pastLimit` hold characters outside the Basic Multilingual Plane and a
+      // lone surrogate, so that each is longer than that in UTF-16 code units
+      // but within twice that, where the code points are counted. `longPast`
+      // is past the limit in either count, and `asciiPast` is past it by one.
+
+      const atLimit = "\u{1F600}".repeat(1022) + "\ud800k";
+      const pastLimit = `${atLimit}k`;
+      const asciiPast = "k".repeat(1025);
+      const longPast = "x".repeat(4096);
+      const keysPast = [pastLimit, asciiPast, longPast];
+
+      /** Returns `body`, JSON text written by hand, as an `fvj1:` text. */
+      function textOf(body: string): string {
+        return JsonCodecEngine.wrapEncodedValueForTesting(
+          body,
+          true, // Possibly undecodable, which is what is tested.
+        );
+      }
+
+      /**
+       * The places a record can sit in a text, each a function of the key it
+       * writes, beside the escape the decoder reports the record under: a
+       * bare record, one nested in a record and an array, a type's state,
+       * one under `/object`, and one under `/quote`, at its top and below it.
+       */
+      const placesInText: readonly (readonly [
+        string,
+        (key: string) => string,
+        string,
+      ])[] = [
+        ["a bare record", (key) => `{${JSON.stringify(key)}:1}`, ""],
+        [
+          "a record nested in a record and an array",
+          (key) => `{"a":[1,{${JSON.stringify(key)}:1}]}`,
+          "",
+        ],
+        [
+          "an error's custom property",
+          (key) =>
+            `{"/Error@1":{${JSON.stringify(key)}:1,"message":"m",` +
+            `"name":null,"type":"Error"}}`,
+          "",
+        ],
+        [
+          "a link's payload",
+          (key) => `{"/Link@1":{${JSON.stringify(key)}:1}}`,
+          "",
+        ],
+        [
+          "an unknown tag's state",
+          (key) => `{"/Future@2":{${JSON.stringify(key)}:1}}`,
+          "",
+        ],
+        [
+          "an `/object` escape",
+          (key) => `{"/object":{"/a":1,${JSON.stringify(key)}:1}}`,
+          "object",
+        ],
+        [
+          "a `/quote` escape",
+          (key) => `{"/quote":{"/a":1,${JSON.stringify(key)}:1}}`,
+          "quote",
+        ],
+        [
+          "a record within a `/quote` escape",
+          (key) => `{"/quote":{"/a":[{"b":{${JSON.stringify(key)}:1}}]}}`,
+          "quote",
+        ],
+      ];
+
+      /**
+       * The places a record can sit in a value, each a function of the key it
+       * holds: a bare record, one nested in an array, an error's custom
+       * property, a link's payload, a record under `/object`, and one under
+       * `/quote`.
+       */
+      const placesInValue: readonly (readonly [
+        string,
+        (key: string) => FabricValue,
+      ])[] = [
+        ["a bare record", (key) => ({ [key]: 1 })],
+        ["a record nested in an array", (key) => [1, { [key]: 1 }]],
+        [
+          "an error's custom property",
+          (key) =>
+            new FabricError({
+              type: "Error",
+              message: "m",
+              extras: { [key]: 1 },
+            }),
+        ],
+        ["a link's payload", (key) => new FabricLink({ [key]: 1 })],
+        ["a record under `/object`", (key) => ({ "/a": 1n, [key]: 1 })],
+        ["a record under `/quote`", (key) => ({ "/a": 1, [key]: 1 })],
+      ];
+
+      for (const [where, make] of placesInValue) {
+        it(`round-trips a key of 1,024 code points in ${where}`, () => {
+          const { jsonCodecEngine, runtime } = makeTestCodec();
+          const value = make(atLimit);
+          const text = jsonCodecEngine.encode(value);
+
+          expect(text).toContain(JSON.stringify(atLimit).slice(1, -1));
+          expect(jsonCodecEngine.encode(jsonCodecEngine.decode(text, runtime)))
+            .toBe(text);
+        });
+
+        it(`throws encoding a key past 1,024 code points in ${where}`, () => {
+          const { jsonCodecEngine } = makeTestCodec();
+          for (const key of keysPast) {
+            expect(() => jsonCodecEngine.encode(make(key))).toThrow(
+              "past the limit of 1024",
+            );
+          }
+        });
+      }
+
+      for (const [where, write, escape] of placesInText) {
+        it(`decodes a key of 1,024 code points in ${where}`, () => {
+          const { jsonCodecEngine, runtime } = makeTestCodec();
+          const decoded = jsonCodecEngine.decode(
+            textOf(write(atLimit)),
+            runtime,
+          );
+
+          expect(jsonCodecEngine.encode(decoded))
+            .toContain(JSON.stringify(atLimit).slice(1, -1));
+        });
+
+        it(`throws a \`ProblematicStateError\` decoding a key past 1,024 code points in ${where} when not lenient`, () => {
+          const { jsonCodecEngine, runtime } = makeTestCodec();
+          for (const key of keysPast) {
+            expect(() => jsonCodecEngine.decode(textOf(write(key)), runtime))
+              .toThrow(ProblematicStateError);
+          }
+        });
+
+        it(`returns a \`ProblematicValue\` that re-encodes, decoding a key past 1,024 code points in ${where} when lenient`, () => {
+          const engine = newDefaultJsonCodecEngine({ lenient: true });
+          const runtime = new TestLiveEnvironment();
+          for (const key of keysPast) {
+            const decoded = engine.decode(textOf(write(key)), runtime);
+            const problems = problematicValuesIn(decoded);
+
+            // The record's report is the innermost one, a codec that is
+            // handed it as a state reporting that in turn.
+            const report = problems.at(-1)!;
+            expect({ key, tag: report.wireTypeTag, error: report.error })
+              .toEqual({
+                key,
+                tag: escape,
+                error: expect.stringContaining("past the limit of 1024"),
+              });
+            expect(typeof report.state).toBe("string");
+            expect(() => engine.encode(decoded)).not.toThrow();
+          }
+        });
+      }
+
+      /**
+       * Returns the `ProblematicValue`s in `value`, outermost first: `value`
+       * itself, what an array or record holds, and the state of one or of an
+       * `UnknownValue`.
+       */
+      function problematicValuesIn(value: FabricValue): ProblematicValue[] {
+        if (value instanceof ProblematicValue) {
+          return [value, ...problematicValuesIn(value.state)];
+        } else if (value instanceof UnknownValue) {
+          return problematicValuesIn(value.state);
+        } else if (Array.isArray(value)) {
+          return value.flatMap(problematicValuesIn);
+        } else if (value instanceof FabricError) {
+          return [];
+        } else if (typeof value === "object" && value !== null) {
+          return Object.values(value).flatMap(problematicValuesIn);
+        }
+        return [];
+      }
+    });
+
     describe("key ordering (Section 10)", () => {
       it("emits keys in UTF-8 byte order for a bare plain object", () => {
         const obj = { c: 3, a: 1, b: 2 };

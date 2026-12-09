@@ -8,12 +8,18 @@ import type { FabricValue } from "@/interface.ts";
 import {
   BaseDecodeAct,
   type CodecEngineConfig,
+  codePointCountOf,
+  isWithinCodePointLimit,
   ProblematicStateError,
 } from "@/codec-common";
 import type { LiveEnvironment } from "@/codec-interface/interface.ts";
 import { CODEC_META_TAGS } from "@/codec-interface/codec-meta-tags.ts";
-import { debugStr } from "@/value-debug";
-import { ENCODING_PREFIX_TAG, type JsonCodecValue } from "./interface.ts";
+import { debugStr, toCompactDebugString } from "@/value-debug";
+import {
+  ENCODING_PREFIX_TAG,
+  type JsonCodecValue,
+  RECORD_KEY_LIMIT,
+} from "./interface.ts";
 import { excerptOf } from "./text-scan.ts";
 import {
   isEncodedInstance,
@@ -90,6 +96,13 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
       // `CODEC_META_TAGS.quote` literal handling (`3-json-encoding.md` Section
       // 6).
       if (tag === CODEC_META_TAGS.quote) {
+        // The literal is returned without a walk, so its keys are held to
+        // the limit here, at the cost of a walk of the literal alone.
+        const overlong = JsonDecodeAct.#overlongKeyIn(rawState);
+        if (overlong !== undefined) {
+          return this.#reportOverlongKey(tag, overlong.key, overlong.record);
+        }
+
         // TODO(danfuzz): Quote content is returned whole, so a key this
         // implementation reserves is admitted here where the `/object` and
         // plain-object arms below refuse one. `JSON.parse` makes such a key an
@@ -124,6 +137,9 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
           // cannot rebuild these names.
           if (isUnsafeObjectKey(key)) {
             return this.reportReservedKey(key, inner);
+          }
+          if (!isWithinCodePointLimit(key, RECORD_KEY_LIMIT)) {
+            return this.#reportOverlongKey(tag, key, inner);
           }
           result[key] = this.decodeValue(inner[key]!);
         }
@@ -245,7 +261,9 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
    * and freezing the copy unless mutable. With no change, the parsed object
    * already has the frozenness this act owes. Any `/`-prefixed key is reserved
    * per spec — return `ProblematicValue` on first occurrence rather than
-   * silently round-tripping the object.
+   * silently round-tripping the object. So is a key past
+   * {@link RECORD_KEY_LIMIT}, which no text may write; a type's state reaches
+   * here as any other record does, unless its codec is terminal.
    */
   #decodePlainObject(
     data: Record<string, JsonCodecValue>,
@@ -279,6 +297,9 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
       if (isUnsafeObjectKey(key)) {
         return this.reportReservedKey(key, data);
       }
+      if (!isWithinCodePointLimit(key, RECORD_KEY_LIMIT)) {
+        return this.#reportOverlongKey("", key, data);
+      }
       const value = data[key]!;
       const decoded = this.decodeValue(value);
       if (!Object.is(decoded, value)) (result ??= { ...data })[key] = decoded;
@@ -286,9 +307,66 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
     return result === undefined ? data : this.freezeUnlessMutable(result);
   }
 
+  /**
+   * Reports `record`, which holds `key`, a key longer than
+   * {@link RECORD_KEY_LIMIT}, settled against leniency like any other
+   * malformation (`3-json-encoding.md` Section 4). `tag` is the escape the
+   * record arrived under, or the empty string for a bare one.
+   *
+   * The report carries a rendering of the record rather than the record
+   * itself, so that a lenient result is one this format can write: the record
+   * is a value, but it has no text.
+   *
+   * @throws If this act is not lenient.
+   */
+  #reportOverlongKey(
+    tag: string,
+    key: string,
+    record: JsonCodecValue,
+  ): FabricValue {
+    return this.reportMalformed(
+      tag,
+      toCompactDebugString(record, { maxLength: 50 }),
+      `record key of ${codePointCountOf(key)} code points, past the limit ` +
+        debugStr`of ${RECORD_KEY_LIMIT}: $quote${key}`,
+    );
+  }
+
   static {
     Object.freeze(this);
     Object.freeze(this.prototype);
+  }
+
+  /**
+   * Returns the first key longer than {@link RECORD_KEY_LIMIT} that a record
+   * within `literal` holds, with that record, or `undefined` if there is none.
+   * `literal` is what a `/quote` holds, where every object is a record.
+   *
+   * The walk keeps its own stack rather than recursing, so that it reaches as
+   * deep as the parse that built `literal` did.
+   */
+  static #overlongKeyIn(
+    literal: JsonCodecValue,
+  ): { key: string; record: JsonCodecValue } | undefined {
+    const pending: JsonCodecValue[] = [literal];
+    while (pending.length > 0) {
+      const value = pending.pop()!;
+      if (Array.isArray(value)) {
+        for (const entry of value) {
+          pending.push(entry);
+        }
+      } else if (value !== null && typeof value === "object") {
+        const record = value as Record<string, JsonCodecValue>;
+        for (const key in record) {
+          if (!Object.hasOwn(record, key)) continue;
+          if (!isWithinCodePointLimit(key, RECORD_KEY_LIMIT)) {
+            return { key, record };
+          }
+          pending.push(record[key]!);
+        }
+      }
+    }
+    return undefined;
   }
 
   /**
