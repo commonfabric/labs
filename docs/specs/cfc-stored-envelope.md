@@ -380,16 +380,24 @@ The commit carries a read of each member the write rests on
 - the node of each value path the transaction wrote in the document;
 - `labelMap/rows`, in place of all of the above, where it writes that
   whole;
-- the envelope, in place of all of the above, where it writes that whole
-  to drop the labels no row names.
+- `schemaHash` and `stampPlacement`, where it changes neither;
+- the envelope, in place of all of the above, where it changes `schemaHash`
+  or `stampPlacement`, or writes the envelope whole to drop the labels no
+  row names.
+
+The rows a persist leaves were derived beside the schema the stored
+envelope names and what that envelope says of its stamps. So a persist
+that changes either member reads every row, and every other persist reads
+both members.
 
 The store refuses the commit as a conflict where another writer has
 changed one of those members, or anything above or beneath one, since the
 transaction read the document, and the writer derives its labels again
 against the tree that writer left. So two writers of one row conflict, and
 two writers of different rows do not. A writer of `rows` whole conflicts
-with every writer of a row, and a writer that drops unused labels
-conflicts with every writer of a row or a label. The node of a written
+with every writer of a row. A writer that drops unused labels, or that
+changes `schemaHash` or `stampPlacement`, conflicts with every other writer
+of the document's envelope. The node of a written
 value path is
 read because the rows at and beneath it describe the value the
 transaction replaced: a row another writer added there in the meantime

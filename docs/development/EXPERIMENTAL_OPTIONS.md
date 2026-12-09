@@ -1283,9 +1283,15 @@ holds the measurements and the conditions for revisiting.
   the store holds it, and its commit carries a read of each row it writes, so
   two writers of one row conflict and two writers of different rows of one
   document both keep their rows ("Changing a tree in place" in the same
-  document). Such a persist adds labels and removes none, so where it would
+  document). That holds for rows written by member. Where those writes
+  would take more than 4,096 characters, and more than the whole of the
+  rows, the persist writes `labelMap/rows` whole, which conflicts with
+  every other writer of a row. A persist that changes the envelope's
+  `schemaHash` or `stampPlacement` conflicts with every other writer of the
+  envelope. A persist by member adds labels and removes none, so where it would
   leave more than 16 labels that no row names, and more than the labels in
-  use, it writes the envelope whole, which holds the labels in use alone.
+  use, it writes the envelope whole, which holds the labels in use alone
+  and conflicts in the same way.
   With the flag off, a stored version 3 is left as it is by a write that
   derives the same schema and labels and does not add
   `stampPlacement: "committed"` to it, and is otherwise written in the

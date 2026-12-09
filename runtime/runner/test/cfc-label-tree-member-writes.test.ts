@@ -198,6 +198,32 @@ describe("CFC label tree member writes", () => {
   };
 
   /**
+   * A transaction of `session` that writes what it reads of the note to the
+   * member `member` of the shared document through a schema that declares
+   * that member confidential to the space, which the stored schema does
+   * not, so that the persist changes the schema the envelope names.
+   */
+  const copyNoteThroughDeclaringSchemaTo = (
+    session: Session,
+    member: Member,
+  ): IExtendedStorageTransaction => {
+    const tx = session.runtime.edit();
+    const other = {
+      ...SHARED_SCHEMA as Record<string, unknown>,
+      properties: {
+        ...(SHARED_SCHEMA as { properties: Record<string, unknown> })
+          .properties,
+        [member]: { type: "string", ifc: { confidentiality: [SECRET] } },
+      },
+    } as unknown as JSONSchema;
+    const shared = session.runtime.getCell<Shared>(space, "shared", other, tx);
+    const note = session.runtime
+      .getCell<{ text: string }>(space, "note", NOTE_SCHEMA, tx).get();
+    shared.key(member).set(`${note.text} for ${member}`);
+    return tx;
+  };
+
+  /**
    * A transaction of `session` that writes what it reads of the note
    * numbered `index` to the path `path` of the shared document without
    * reading what that path holds, so that the path's label is derived from
@@ -817,6 +843,48 @@ describe("CFC label tree member writes", () => {
         "c shape",
         "c value",
       ]);
+    });
+
+    it("refuses the second commit as a conflict where both change the schema the envelope names", async () => {
+      const first = connect();
+      const second = connect();
+      await seed(first);
+
+      const firstTx = copyNoteThroughDeclaringSchemaTo(first, "a");
+      const secondTx = copyNoteThroughDeclaringSchemaTo(second, "b");
+      expect(prepare(first, firstTx)).toContain("cfc/schemaHash");
+      expect(prepare(second, secondTx)).toContain("cfc/schemaHash");
+      expect(await commit(first, firstTx)).toBeUndefined();
+      const refusal = await commit(second, secondTx);
+
+      expect(refusal?.name).toBe("ConflictError");
+    });
+
+    it("refuses a commit that labels a member as a conflict where the other session changed the schema the envelope names first", async () => {
+      const first = connect();
+      const second = connect();
+      await seed(first);
+
+      const firstTx = copyNoteThroughDeclaringSchemaTo(first, "a");
+      const secondTx = copyNoteTo(second, "b");
+      expect(prepare(second, secondTx)).not.toContain("cfc/schemaHash");
+      expect(await commit(first, firstTx)).toBeUndefined();
+      const refusal = await commit(second, secondTx);
+
+      expect(refusal?.name).toBe("ConflictError");
+    });
+
+    it("refuses a commit that changes the schema the envelope names as a conflict where the other session labeled a member first", async () => {
+      const first = connect();
+      const second = connect();
+      await seed(first);
+
+      const firstTx = copyNoteTo(first, "a");
+      const secondTx = copyNoteThroughDeclaringSchemaTo(second, "b");
+      expect(await commit(first, firstTx)).toBeUndefined();
+      const refusal = await commit(second, secondTx);
+
+      expect(refusal?.name).toBe("ConflictError");
     });
 
     it("refuses a commit that labels a member as a conflict where the other session replaced the envelope whole first", async () => {

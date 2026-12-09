@@ -98,9 +98,11 @@ export const stableInternalVerifierRead: Metadata = Object.freeze({
 
 /**
  * A persist's read of a member of a stored label map that it is about to
- * write, or of the whole envelope where it replaces that to drop the labels
- * no row names. It is a verifier read in every way but one: the commit
- * carries it, so the store refuses the commit where another writer changed
+ * write, of the envelope's `schemaHash` and `stampPlacement`, or of the
+ * whole envelope where it replaces that to drop the labels no row names or
+ * changes one of those two members. It is a verifier read in every way but
+ * one: the commit carries it, so the store refuses the commit where another
+ * writer changed
  * that member, or anything above or beneath it, since this transaction read
  * the document. A writer that changes one row of a label map leaves every
  * other row as the store holds it, so the rows it does change are the ones

@@ -16793,7 +16793,9 @@ const UNUSED_LABELS_FLOOR = 16;
  * Before it writes anything it reads, with {@link labelMemberWriteRead},
  * each row it writes or removes, each node it removes, and the node of each
  * value path `tx` wrote in the document, or the whole of `rows` or of the
- * envelope where it writes that. The commit carries those reads, so
+ * envelope where it writes that. It also reads `schemaHash` and
+ * `stampPlacement`, and where it changes either of the two it reads the
+ * whole envelope instead of the rows. The commit carries those reads, so
  * the store refuses it where another writer first changed one of those
  * members, or anything above or beneath one, and the persist runs again on
  * the tree that writer left. The node of a written value path is read
@@ -16835,13 +16837,36 @@ const writeStoredTreeMembers = (
   const rowsWhole = writes.size.members > ROWS_WHOLE_FLOOR &&
     writes.size.members > writes.size.whole;
 
+  // The rows this persist leaves were derived beside the schema the stored
+  // envelope names and what it says of its stamps. A persist that changes
+  // either member says something of every row, so its commit has to have
+  // seen all of them. One that changes neither reads both, so that it runs
+  // again where another writer changed one first.
+  const changesEnvelopeMember = stored.schemaHash !== next.schemaHash ||
+    stored.stampPlacement !== next.stampPlacement;
+  if (changesEnvelopeMember) {
+    tx.readOrThrow(at(), { meta: labelMemberWriteRead });
+  } else {
+    tx.readOrThrow(at("schemaHash"), { meta: labelMemberWriteRead });
+    tx.readOrThrow(at("stampPlacement"), { meta: labelMemberWriteRead });
+  }
+
   // The members to read, each as its path beneath `rows`. A read of a member
-  // covers everything beneath it, so a path beneath another is left out.
-  const reads: (readonly string[])[] = rowsWhole ? [[]] : [
-    ...writes.nodes,
-    ...writes.rows.map(({ path }) => path),
-  ];
-  for (const write of rowsWhole ? [] : writeDetailsOf(tx, target)) {
+  // covers everything beneath it, so a path beneath another is left out, and
+  // none is read where the envelope was.
+  const reads: (readonly string[])[] = changesEnvelopeMember
+    ? []
+    : rowsWhole
+    ? [[]]
+    : [
+      ...writes.nodes,
+      ...writes.rows.map(({ path }) => path),
+    ];
+  for (
+    const write of rowsWhole || changesEnvelopeMember
+      ? []
+      : writeDetailsOf(tx, target)
+  ) {
     if (
       sameDocument(write.address, target) &&
       write.address.path[0] === "value"
