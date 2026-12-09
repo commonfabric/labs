@@ -69,6 +69,64 @@ describe("first-party routes", () => {
     );
   });
 
+  for (const path of ["/api/ai/llm", "/api/ai/llm/generateObject"]) {
+    it(`allows the proof headers in the preflight of a cross-origin model call to ${path}`, async () => {
+      const response = await app.request(path, {
+        method: "OPTIONS",
+        headers: {
+          Origin: "https://elsewhere.example",
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
+        },
+      });
+      await response.text();
+
+      expect(response.status).toBe(204);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      expect(response.headers.get("Access-Control-Allow-Methods")).toContain(
+        "POST",
+      );
+      expect(response.headers.get("Access-Control-Allow-Headers")).toContain(
+        FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
+      );
+    });
+
+    it(`answers an unsigned cross-origin model call to ${path}`, async () => {
+      // The call names no model the server has, so the handler answers it
+      // with 400, where the proof check would have answered 401.
+
+      const response = await app.request(path, {
+        method: "POST",
+        headers: {
+          Origin: "https://elsewhere.example",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "no-such-model",
+          messages: [{ role: "user", content: "hi" }],
+          schema: { type: "object" },
+        }),
+      });
+      await response.text();
+
+      expect(response.status).toBe(400);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      expect(response.headers.get("Access-Control-Expose-Headers")).toContain(
+        "x-cf-llm-trace-id",
+      );
+    });
+  }
+
+  it("serves a page on any origin the model list, without a proof", async () => {
+    const response = await app.request("/api/ai/llm/models", {
+      headers: { Origin: "https://elsewhere.example" },
+    });
+    await response.text();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  });
+
   it("serves a page on any origin the files under `/static/`", async () => {
     const response = await app.request("/static/missing", {
       headers: { Origin: "https://elsewhere.example" },

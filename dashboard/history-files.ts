@@ -13,6 +13,7 @@
 
 import { basename, dirname, join } from "@std/path";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import type { CiDataset } from "./config.ts";
 
 type Environment = (name: string) => string | undefined;
 
@@ -31,6 +32,11 @@ export function dashboardCacheFile(
   env: Environment = Deno.env.get,
 ): string {
   return join(dashboardCacheDirectory(env), basename);
+}
+
+/** The cache file in which the dashboard keeps its `kind` of `dataset`. */
+export function datasetCacheFile(dataset: CiDataset, kind: string): string {
+  return dashboardCacheFile(`fabric-wall-${dataset.name}-${kind}.json`);
 }
 
 /**

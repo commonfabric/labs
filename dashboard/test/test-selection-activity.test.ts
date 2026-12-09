@@ -2,10 +2,9 @@ import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
-import { REPO, TEST_SELECTION_WORKFLOW } from "../config.ts";
-import { publisherRunning } from "../test-selection-activity.ts";
-import { makeTestFlakes } from "../tiles/test-flakes.ts";
-import { makeTestSelection } from "../tiles/test-selection.ts";
+import { LABS_DATASET } from "../config.ts";
+import { publisherActivity } from "../test-selection-activity.ts";
+import { selectionTiles } from "../tiles/test-selection.ts";
 import type { Ctx } from "../types.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -17,8 +16,16 @@ function context(token = "test-token"): Ctx {
   };
 }
 
+const labsActivity = publisherActivity(LABS_DATASET);
+
+/** Whether labs' publisher is running, as `ctx` reads it. */
+function running(ctx: Ctx): Promise<boolean | undefined> {
+  if (labsActivity === undefined) throw new Error("labs has a publisher");
+  return labsActivity(ctx);
+}
+
 const runsPath =
-  `/repos/${REPO}/actions/workflows/${TEST_SELECTION_WORKFLOW}/runs`;
+  `/repos/${LABS_DATASET.repo}/actions/workflows/${LABS_DATASET.selectionWorkflow}/runs`;
 
 interface ListedRun {
   id: number;
@@ -95,7 +102,7 @@ describe("test-selection-activity", () => {
     using _fetch = serve(() => ({
       list: [listed(3, "in_progress"), listed(2, "completed")],
     }), requests);
-    expect(await publisherRunning(context())).toBe(true);
+    expect(await running(context())).toBe(true);
     const newest = requests.find((url) => !url.searchParams.has("status"));
     expect(newest?.pathname).toBe(runsPath);
     expect(newest?.searchParams.has("branch")).toBe(false);
@@ -123,7 +130,7 @@ describe("test-selection-activity", () => {
       let publisher: Publisher = { list: [...top, old] };
       using _fetch = serve(() => publisher);
       const ctx = context();
-      expect(await publisherRunning(ctx)).toBe(false);
+      expect(await running(ctx)).toBe(false);
 
       time.tick(30_001);
       const rerun = again(old, status);
@@ -132,7 +139,7 @@ describe("test-selection-activity", () => {
         indexed: { [status]: [rerun] },
         current: { 221: status },
       };
-      expect(await publisherRunning(ctx)).toBe(true);
+      expect(await running(ctx)).toBe(true);
     }
   });
 
@@ -143,7 +150,7 @@ describe("test-selection-activity", () => {
       indexed: { in_progress: [listed(5, "in_progress", 1)] },
       current: { 5: "completed" },
     }), requests);
-    expect(await publisherRunning(context())).toBe(false);
+    expect(await running(context())).toBe(false);
     // Run 5 is at the top of the list, which is current, so it is not read
     // again.
     expect(requests.some((url) => url.pathname.endsWith("/actions/runs/5")))
@@ -161,7 +168,7 @@ describe("test-selection-activity", () => {
     let publisher: Publisher = { list: [...top, ninety, forty] };
     using _fetch = serve(() => publisher);
     const ctx = context();
-    expect(await publisherRunning(ctx)).toBe(false);
+    expect(await running(ctx)).toBe(false);
 
     // Run 90 ran again and has finished, though the index still lists it;
     // run 40 is running again.
@@ -176,14 +183,14 @@ describe("test-selection-activity", () => {
       },
       current: { 90: "completed", 40: "in_progress" },
     };
-    expect(await publisherRunning(ctx)).toBe(true);
+    expect(await running(ctx)).toBe(true);
   });
 
   it("returns false for unfinished runs on other branches", async () => {
     using _fetch = serve(() => ({
       list: [listed(7, "in_progress", 0, "feature")],
     }));
-    expect(await publisherRunning(context())).toBe(false);
+    expect(await running(context())).toBe(false);
   });
 
   it("shares activity reads between both tiles and refreshes after completion", async () => {
@@ -194,7 +201,8 @@ describe("test-selection-activity", () => {
       list: [listed(1, running ? "in_progress" : "completed")],
     }), requests);
     const ctx = context();
-    const tiles = [makeTestFlakes(), makeTestSelection()];
+    const { flakes, selection } = selectionTiles(LABS_DATASET);
+    const tiles = [flakes, selection];
     expect(tiles.map((tile) => tile.intervalMs)).toEqual([30_000, 30_000]);
     const read = () =>
       Promise.all(tiles.map((tile) => tile.collectActivity!(ctx)));
@@ -214,9 +222,9 @@ describe("test-selection-activity", () => {
       requests++;
       return Promise.resolve(new Response(null, { status: 503 }));
     });
-    expect(await publisherRunning(context(""))).toBeUndefined();
+    expect(await running(context(""))).toBeUndefined();
     expect(requests).toBe(0);
-    await expect(publisherRunning(context())).rejects.toThrow();
+    await expect(running(context())).rejects.toThrow();
     expect(requests).toBe(1);
   });
 });

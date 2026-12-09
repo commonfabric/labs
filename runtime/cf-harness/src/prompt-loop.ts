@@ -3446,7 +3446,6 @@ export class CfHarnessPromptLoop {
       (options.requirePieceOutput === true ||
         (!this.engine.structuredResultAvailable && requiredByRun));
     this.engine.setPieceOutputRequired(this.#requirePieceOutput);
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // A run with browser sessions sends the web nothing outside them, and
     // reads nothing that no label covers, since only a session's checks
     // release what the run holds, by its labels. Its only subagents are the
@@ -4361,9 +4360,9 @@ export class CfHarnessPromptLoop {
         const messages = await options.takeMessages(turn);
         lastMessagesTurn = turn;
         for (const taken of messages) {
-          const { content, authorizedBy = undefined } =
+          const { content: words, authorizedBy = undefined } =
             typeof taken === "string" ? { content: taken } : taken;
-          // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+          let content = words;
           // A message the person typed is a gesture, as their first prompt
           // is, so its intent is consent for what the run does from here on.
           // Its driver gives a run that browses no other.
@@ -4374,7 +4373,11 @@ export class CfHarnessPromptLoop {
                 "a run that browses is given only messages the person consented with",
               );
             }
-            browsing.sessions.addIntent({ authorizedBy, prompt: content });
+            // No model reads a payment card number the person wrote.
+            content = browsing.sessions.addIntent({
+              authorizedBy,
+              prompt: words,
+            });
             await this.#observePrompt(browsing.sessions.promptConfidentiality);
           }
           const message: HarnessTranscriptMessage = { role: "user", content };
@@ -5824,7 +5827,6 @@ export class CfHarnessPromptLoop {
       ...(result.cfcModelContextObservations ?? []),
       ...outcomeObservations(result.output, result.resultRef, toolCall.id),
     ];
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // The main agent of a run with browser sessions observes no text a page
     // wrote. Its browsing tools hand it typed values, and anything else that
     // carries the material-risk caveat is withheld.
@@ -7343,7 +7345,6 @@ export class CfHarnessPromptLoop {
    * When what the question tells, the main agent's whole context with it, is
    * above the subagent's ceiling, none starts, and the outcome is no answer.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   async #runBrowsingAgent(
     sessions: BrowsingSessions,
     spec: BrowsingAgentSpec,
