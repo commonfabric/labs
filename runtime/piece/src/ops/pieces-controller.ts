@@ -826,7 +826,11 @@ export class PiecesController<T = unknown> {
    * the root because an untagged export can also be derived.
    *
    * Reconcile before reading so a stale root is healed. Starting is also the
-   * fallback when the root has no stored registry or its passive open fails.
+   * fallback when the root has no stored registry or its passive open fails
+   * for a reason other than the space being unreadable.
+   *
+   * @throws The failure of the passive open, when the space or its root could
+   *   not be read: starting a root cannot repair that.
    */
   async getPieceRegistry(): Promise<Cell<Cell<unknown>[]>> {
     // Reconcile without starting so stored exports can be inspected without
@@ -840,10 +844,12 @@ export class PiecesController<T = unknown> {
       });
     } catch (error) {
       // Starting the root repairs a root that could not be opened, and does
-      // nothing for one that could not be read.
+      // nothing for one that could not be read. Storage builds some refusals
+      // anew on each report, so ask whether the space has a failure rather
+      // than whether this error is that failure.
       if (
         error instanceof DocumentLoadError ||
-        error === this.#unreadSpaceFailure()
+        this.#unreadSpaceFailure() !== undefined
       ) throw error;
       passiveError = error;
       pieceUpdateLogger.warn("passive-registry-open-failed", () => [

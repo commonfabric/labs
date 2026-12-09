@@ -269,6 +269,25 @@ describe("PiecesController.ensureDefaultPattern", () => {
     expect(failure).toBe(refusal);
   });
 
+  it("rejects `getPieceRegistry()` with an `AuthorizationError` for a refusal storage builds anew on each report", async () => {
+    using _authorizationError = stub(
+      storageManager,
+      "authorizationError",
+      () =>
+        Object.assign(new Error("Principal lacks READ"), {
+          name: "AuthorizationError",
+        }),
+    );
+
+    const failure = await controller.getPieceRegistry().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).not.toBeInstanceOf(AggregateError);
+    expect((failure as Error).name).toBe("AuthorizationError");
+  });
+
   it("returns the root its replica holds from `getDefaultPattern()` for a space whose session then failed", async () => {
     const linked = runtime.getImmutableCell(
       controller.getSpace(),
