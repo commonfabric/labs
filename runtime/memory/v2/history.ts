@@ -12,6 +12,7 @@ import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import {
   isRespelled,
   respellBareDidEnvelope,
+  UnrewritableDocumentError,
 } from "./cfc-bare-did-migration.ts";
 import * as Engine from "./engine.ts";
 import {
@@ -343,18 +344,24 @@ export const restoreBranch = (
       })?.document ?? null;
       // A respelled store writes a recorded label back respelled too, so a
       // restore does not bring back what `cfc-bare-did-migration.ts`
-      // retired.
+      // retired. An envelope the respelling cannot rewrite is written back
+      // as recorded, which is what the migration leaves of one as well.
       if (wanted !== null && respells) {
-        const respelled = respellBareDidEnvelope(
-          (wanted as { cfc?: unknown }).cfc,
-          (ref) =>
-            Engine.readState(engine, {
-              id: ref,
-              branch: source,
-              seq: sourceSeq,
-            })
-              ?.document?.value,
-        );
+        let respelled: Record<string, unknown> | undefined;
+        try {
+          respelled = respellBareDidEnvelope(
+            (wanted as { cfc?: unknown }).cfc,
+            (ref) =>
+              Engine.readState(engine, {
+                id: ref,
+                branch: source,
+                seq: sourceSeq,
+              })
+                ?.document?.value,
+          );
+        } catch (error) {
+          if (!(error instanceof UnrewritableDocumentError)) throw error;
+        }
         if (respelled !== undefined) {
           wanted = { ...wanted, cfc: respelled } as typeof wanted;
         }
