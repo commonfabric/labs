@@ -3884,6 +3884,8 @@ export const runCfHarnessCli = async (
         "a run is given browser sessions only with the person's consent to its prompt",
       );
     }
+    // A run with a browser host and no sessions takes the older one-page
+    // path, which this leaves as it is until that path is deleted.
     if (browsing !== undefined && quotedContext !== undefined) {
       throw new Error(
         "a run that browses is given the person's words and nothing else of theirs",
