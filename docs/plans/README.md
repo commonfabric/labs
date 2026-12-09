@@ -74,6 +74,12 @@ a record: archive it to `docs/history/plans/` following the procedure in
   a slice that read the interval clock expires, and a computation the
   scheduler runs without demand may be left unrun while nothing can observe
   what it would write.
+- [Leaving a started piece's space-key computations unrun while their slice is current](stored-output-currency-clean-slice.md)
+  applies that index inside a piece that does start: where a root is refused
+  or held, as for rows at a narrower key, and its piece's `space` slice is
+  clean, the computations whose writes that slice vouches for are registered
+  clean, behind a switch, and a mark of the slice invalidates them as it
+  re-arms a root left unloaded.
 - [What a create leaves on a serving worker's heap](serving-worker-heap.md)
   carries the work on what a piece a handler starts keeps alive on a serving
   worker: what has been released, what is left, and the process for finding the

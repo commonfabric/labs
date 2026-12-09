@@ -1504,6 +1504,7 @@ executing:
      start are the SAME move — activation re-marks the dirty frontier
      by comparing recorded input seqs against current heads (§6), and
      skips still-current nodes instead of recomputing the world.
+     §6 step 2 says how much of this is built.
      Recovery DEPENDS on this index (own derived commits are echo-
      skipped live, so commit replay cannot re-mark the frontier); what
      keeps it on the right side of the no-payload lesson is its shape:
@@ -3119,6 +3120,14 @@ On activate after crash or deploy:
    own co-hosted engine's head (Phase 5); a failed foreign resolution
    degrades to surfacing, never a wedge — correctness rides
    recompute-on-demand either way.
+   *What is built:* the activation scan reads the basis rows to count and
+   log the stale instances, and seeds no scheduler state from them. A
+   serving runtime registers every computation it materializes as never
+   run, so each demanded computation of a piece that starts runs. What a
+   tenure leaves unrun is decided by the currency index (§3b): a root the
+   store can serve is not loaded (§1), and
+   `docs/plans/stored-output-currency-clean-slice.md` plans the same for the
+   computations of a piece that does start.
 3. The first wave recomputes the dirty frontier; memo hits suppress
    re-firing completed effects; memo misses re-fire effects whose
    results never landed. External effects are therefore at-least-once
