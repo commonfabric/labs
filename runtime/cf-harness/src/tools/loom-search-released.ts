@@ -214,6 +214,7 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
         })),
       ],
     };
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // Which hits there are, whether there are any, and which sources are
     // missing is the person's data that the declassifiers decided on for the
     // site, so every answer carries a clause released to the site.

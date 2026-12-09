@@ -194,6 +194,7 @@ export const browsingInputsOf = (
  * no sign of the person's own. A follow-up to a job that browsed
  * (`followsBrowsing`) inherits that job's sign. Any other job is ordinary.
  */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const jobBrowses = (
   task: string,
   consent: Pick<

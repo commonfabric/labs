@@ -656,7 +656,8 @@ The labels and release rules of agent browsing in separate sessions
 (`runtime/cf-harness/src/cfc-browsing.ts`, `runtime/cf-harness/src/browsing/`,
 and the agent runner's `runtime/agent-runner/src/local-jobs/`) implement
 §13.13.19 as [specs#113](https://github.com/commonfabric/specs/pull/113) merged
-it, at `ce9ff248`. The sites where the code departs from it carry the
+it, at `ce9ff248`. Where specs#118 and specs#125 have since changed it, the code
+does not yet follow, and those points are departures too. The sites where the code departs from it carry the
 `SPEC-PENDING` marker naming specs#113, and the conformance statement's §12 and
 the design document list each departure. One of them admits more than
 §13.13.19: an input that enters a value into a field of a form with a card field

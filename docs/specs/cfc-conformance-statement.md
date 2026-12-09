@@ -1272,7 +1272,8 @@ procedure's step 4. Its two deciding sites, the recording in
 A run of the harness may browse through a trusted browser host's sessions, as
 [`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. §13.13.19
 of the specification governs it, as commonfabric/specs#113 merged it at
-`ce9ff248`, which is later than the pin. The harness and the agent runner decide
+`ce9ff248` and as commonfabric/specs#118 and #125 have since changed it, all
+later than the pin. The harness and the agent runner decide
 it, and the kernel decides none of it. It is on wherever a job's browser host
 declares that it keeps sessions and the command host names the person.
 
@@ -1307,11 +1308,21 @@ Where the implementation departs from that text:
   but `sign-in`, since the person signs in in their own profile. This admits
   less than the specification.
 - The sources a search reads are the command host's to keep to the person's own.
-  A hit with a clause that is neither the person's nor a caveat joins that clause
-  to the label of the answer, which no agent's ceiling may then admit.
+  A hit with a clause that is not exactly `User(p)` or caveats alone is withheld,
+  and joins that clause to the label of the answer, which an agent observes only
+  where its ceiling admits it. Since specs#118, §13.13.19.8 releases a clause that has `User(p)`
+  among its alternatives and withholds only for a clause with no `User(p)`. This
+  admits less than the specification.
+- Whether a job browses is decided once, before its first model turn, by a fixed
+  rule over the person's words that refuses any sign of the person's own. Since
+  specs#125, BD33 has the job's own agent decide by its judgment, at any point,
+  by starting a browsing run as a child. This admits less than the
+  specification.
 - The label of a job's result is kept with the job's report, not with the result.
   The receipts and turn texts of a job, which are the person's record of it, carry
-  no label.
+  no label. Since specs#125, BD35 says that whatever stores a run's answer MUST
+  store its label with it, clause by clause, so this departs from a MUST and
+  admits more than the specification.
 - The record of a browsing scope outlives the want it belongs to. The runner bounds the
   length of each record and how many it keeps, and drops a record beyond either
   bound. A later job's list of sessions then lacks the

@@ -821,11 +821,13 @@ declassifier.
     call for, by explicit delivery wording, never negated wording. For
     example, "buy foo and ship it to me" calls for the shipping address.
 - A declassifier that releases a hit adds `released-to-site(S)` as an
-  alternative to each clause of the hit that is the person's alone, `User(p)`,
-  and leaves caveat clauses as they are (§13.13.19.8). A hit with any other
-  clause, the person's account data included, is withheld. What keeps the
-  person's account data out of every release is that no declassifier has a
-  rule for a value read in a session, not the shape of its clause. It adds
+  alternative to each clause of the hit that is exactly `User(p)`, and leaves
+  caveat clauses as they are. A hit with any other clause is withheld,
+  including a clause that has `User(p)` among other alternatives, such as the
+  person's account data or a value already released to another site.
+  §13.13.19.8 releases every clause that has `User(p)` among its alternatives,
+  so this is stricter (see "Where the code departs from the CFC
+  specification"). It adds
   `ifc.integrity: [ReleaseDecided{declassifier, site, valueDigest, intentId}]`,
   where `intentId` is the run's intent, or `want:<id>` for a standing grant.
 - What the main agent sees of a release is the released hits, each as an
@@ -835,7 +837,7 @@ declassifier.
   sees a count of withheld hits or any per-source status. Every answer, an empty
   one, a report of a missing source and a failure included, carries `User(p)`
   with the alternative `released-to-site(S)`, and every clause of the hits
-  searched that is not the person's alone, their caveats among them. So a main
+  searched that is not exactly `User(p)`, their caveats among them. So a main
   agent that has searched for S acts only on S from then on, and an answer that
   any hit of someone else's took part in is withheld whole, as is one with an
   unlabeled hit. `AnswerReleased{person, site, intentId, structureDigest}` is the
@@ -1016,6 +1018,8 @@ the choice is made once, before the first model turn, from the person's words an
 from nothing else of theirs, by a strict rule of its own
 ([`runtime/cf-harness/src/browsing/browsing-task.ts`](../../runtime/cf-harness/src/browsing/browsing-task.ts),
 `isBrowsingTask`).
+BD33 of the CFC specification has the job's own agent decide instead, and
+"Where the code departs from the CFC specification" records the difference.
 
 - A run **browses** when it has a browser host, the person consented to its
   words (an intent over them, or a standing grant for the want they are the text
@@ -1111,12 +1115,14 @@ A released hit holds its source name, its `kind`, and what the site may have:
 of mail its subject and text, otherwise the value alone as `value`. It
 never holds the hit's references or extras, because a message's reference
 can embed the other party's phone number and a mail hit's extras name the
-person's accounts and correspondents. Its label adds the `released-to-site` alternative to every clause that is the person's alone, and keeps every caveat clause unchanged, with no alternative. Text another party
-wrote, a mail message or a text message's code, also carries both page caveats,
-whichever its label lacks. A hit with any clause that is neither the person's
-nor a caveat is withheld. A clause with any other alternative beside the person withholds the hit. The caveats do not keep the hit from
-a page, because the egress ceiling for a web site admits them (CFC
-§13.13.19.8).
+person's accounts and correspondents. Its label adds the `released-to-site`
+alternative to every clause that is exactly `User(p)`, and keeps every caveat
+clause unchanged, with no alternative. Text another party wrote, a mail
+message or a text message's code, also carries both page caveats, whichever
+its label lacks. A hit with any other clause is withheld, a clause with any
+other alternative beside `User(p)` included, which is stricter than
+§13.13.19.8. The caveats do not keep the hit from a page, because the egress
+ceiling for a web site admits them (CFC §13.13.19.8).
 
 The released hit's `ifc.integrity` gains the evidence of the release:
 `{ "type": "https://commonfabric.org/cfc/atom/browser/ReleaseDecided", "declassifier", "site", "valueDigest", "intentId" }`.
@@ -1242,11 +1248,29 @@ exception.
 
 ## Where the code departs from the CFC specification
 
-§13.13.19 of the CFC specification records the rulings this design follows.
-The points where the code departs from it follow. The code at each carries a
-`SPEC-PENDING` marker naming specs#113, and each stands until the code or the
-specification changes:
+§13.13.19 of the CFC specification records the rulings this design follows,
+as specs#113 merged them and as specs#118 and specs#125 have since changed
+them. The points where the code departs from it follow. The code at each
+carries a `SPEC-PENDING` marker naming specs#113, and each stands until the
+code or the specification changes:
 
+- **A release takes only clauses that are exactly `User(p)`.** Since specs#118,
+  §13.13.19.8 applies R-declassify and R-answer to every clause that has
+  `User(p)` among its alternatives, adding `released-to-site(d)` and keeping
+  the others, and withholds a hit only for a clause with no `User(p)` that is
+  not caveats alone. The declassifiers release only a clause that is exactly
+  `User(p)`, so a hit whose clause is the person's account data, a value
+  already released to another site, or a message with an alternative for each
+  participant is withheld, and the answer label joins such clauses as they
+  are. This admits less than the specification.
+- **A fixed rule decides that a job browses.** Since specs#125, BD33 has the
+  job's own agent decide, by its judgment and at any point in its work, by
+  starting a browsing run as a child; nothing decides before the job starts,
+  and a mention of the person's own things is never a reason against it. Here
+  `isBrowsingTask` and `jobBrowses` decide once, before the first model turn,
+  from the person's words, and refuse words with a sign of the person's own.
+  A job that does not browse from its start never does. This admits less than
+  the specification.
 - **The release is decided in the harness when the search returns**, not at
   the commit point where the value leaves for the site (§7.3.6.4). The
   released label travels with the value, and the harness checks it at rule
@@ -1280,9 +1304,14 @@ specification changes:
   it either. A withdrawn job stops at once.
 - **The person's record is not labeled.** The receipts of a job and the text of
   its turns, which the runner keeps for the person to read, hold what its agents
-  were asked and said, without labels. A receipt quotes no value reference. The typed answer that a reader
-  drew from one is in its receipt. The
-  label of the job's result is kept with its report.
+  were asked and said, without labels. A receipt quotes no value reference. The
+  typed answer that a reader drew from one is in its receipt. The label of the
+  job's result is kept with its report. Since specs#125, §13.13.19.14 (BD35)
+  says that whatever stores a run's answer MUST store its label with it,
+  clause by clause, and MUST refuse rather than drop a clause, and so for a
+  transcript a follow-up may continue. The turn texts hold the answer without
+  its label, so this departs from a MUST, and admits more than the
+  specification.
 - **A scope's record is bounded, and does not end with its want.** The runner
   does not hear when a want leaves `live`, so it keeps the record of the scope
   within the bounds that "Browsing scope" states, and a want that is revived
