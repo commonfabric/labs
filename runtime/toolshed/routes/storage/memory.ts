@@ -157,12 +157,12 @@ export async function openMemory(
         "other served read runs under the acting user via the " +
         "actingAs binding; docs/specs/server-side-execution/protocol.md §2b)",
     );
-    if (memoryAclPrincipals.readOnlyPeers === true) {
+    if (delegating.length > 0) {
       console.log(
         `Memory: MEMORY_DELEGATING_DIDS names ${delegating.length} ` +
           "delegating peer(s), which read as each space's owner and change " +
           "nothing here; the memory router's directory names none " +
-          "(docs/specs/memory-v2/04-protocol.md §4.3.12)",
+          "(docs/specs/memory-v2/04-protocol.md §4.3.13)",
       );
     } else if (memoryAclPrincipals.isDelegatingPeer !== undefined) {
       console.log(
@@ -252,9 +252,6 @@ export async function openMemory(
       delegatingDids: memoryAclPrincipals.delegatingDids,
       ...(memoryAclPrincipals.isDelegatingPeer !== undefined
         ? { isDelegatingPeer: memoryAclPrincipals.isDelegatingPeer }
-        : {}),
-      ...(memoryAclPrincipals.readOnlyPeers === true
-        ? { readOnlyPeers: true }
         : {}),
       delegations: environment.MEMORY_ACL_DELEGATIONS,
     },

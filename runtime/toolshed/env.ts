@@ -448,7 +448,7 @@ export const EnvSchema = z.object({
   // serving identities of the provider that person chose. They read as each
   // space's owner and change nothing here. Requires server execution,
   // `MEMORY_ACL_MODE=enforce` and directory storage. See
-  // docs/specs/memory-v2/04-protocol.md §4.3.12.
+  // docs/specs/memory-v2/04-protocol.md §4.3.13.
   MEMORY_DELEGATING_DIDS: z.string().default(""),
 
   //

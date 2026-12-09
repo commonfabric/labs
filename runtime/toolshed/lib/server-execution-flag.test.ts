@@ -151,11 +151,13 @@ describe("memoryAclPrincipalsFor", () => {
     ).toEqual({ serviceDids: [me], delegatingDids: [] });
   });
 
-  describe("with `delegating`, a person's toolshed's peers", () => {
+  describe("with `delegating`", () => {
+    // A person's toolshed: its peers are the provider's serving identities.
+
     const provider = async (byte: number) =>
       (await Identity.fromRaw(new Uint8Array(32).fill(byte))).did();
 
-    it("returns `isDelegatingPeer` naming exactly the listed DIDs, in place of `listsPeer`, with `readOnlyPeers`", async () => {
+    it('returns an `isDelegatingPeer` that answers `"reads"` for exactly the listed DIDs, in place of `listsPeer`', async () => {
       const serving = await provider(41);
       const other = await provider(42);
 
@@ -169,12 +171,11 @@ describe("memoryAclPrincipalsFor", () => {
 
       expect(principals.serviceDids).toEqual([operator]);
       expect(principals.delegatingDids).toEqual([me]);
-      expect(principals.readOnlyPeers).toBe(true);
-      expect(principals.isDelegatingPeer?.(serving)).toBe(true);
+      expect(principals.isDelegatingPeer?.(serving)).toBe("reads");
       expect(principals.isDelegatingPeer?.(other)).toBe(false);
     });
 
-    it("returns no `readOnlyPeers` for an empty list", () => {
+    it("returns no `isDelegatingPeer` for an empty list", () => {
       expect(
         memoryAclPrincipalsFor({
           configured: [],
@@ -185,7 +186,7 @@ describe("memoryAclPrincipalsFor", () => {
       ).toEqual({ serviceDids: [], delegatingDids: [me] });
     });
 
-    it("throws off the flag", async () => {
+    it("throws without server execution", async () => {
       const serving = await provider(41);
 
       expect(() =>

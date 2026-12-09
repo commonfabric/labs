@@ -70,10 +70,10 @@ export function serverExecutionEnabledFromEnv(envGet: EnvReader): boolean {
  *   identity alone, which covers a deployment whose processes share one.
  * - A person's own toolshed names its peers itself: `delegating`, the
  *   operator's `MEMORY_DELEGATING_DIDS`, is then the whole of its peers, the
- *   directory's toolsheds are not, and `readOnlyPeers` is set, so those peers
- *   read as each space's owner and change nothing (04-protocol.md
- *   §4.3.12). The footing is the person's choice of the provider those
- *   identities serve for, not a directory. The list needs the flag, and may
+ *   directory's toolsheds are not, and `isDelegatingPeer` answers
+ *   `"reads"` for each, so those peers read as each space's owner and
+ *   change nothing (04-protocol.md §4.3.13). The footing is the person's
+ *   choice of the provider those identities serve for, not a directory. The list needs the flag, and may
  *   name neither the process identity, which is already of the class, nor
  *   a service DID, which would hold OWNER everywhere.
  *
@@ -94,8 +94,7 @@ export function memoryAclPrincipalsFor(options: {
 }): {
   serviceDids: readonly string[];
   delegatingDids: readonly string[];
-  isDelegatingPeer?: (did: string) => boolean;
-  readOnlyPeers?: true;
+  isDelegatingPeer?: (did: string) => boolean | "reads";
 } {
   const serviceDids = [...options.configured];
   if (
@@ -138,8 +137,7 @@ export function memoryAclPrincipalsFor(options: {
     return {
       serviceDids,
       delegatingDids,
-      isDelegatingPeer: (did) => peers.has(did),
-      readOnlyPeers: true,
+      isDelegatingPeer: (did) => peers.has(did) && "reads",
     };
   }
   return {

@@ -581,7 +581,7 @@ arrives on a toolshed's own connection rather than a routed one, and only where
 the `unlisted` rule places the space: a serving loop can reach a space before
 its creator has made it, and the empty store holds its session until then.
 On a person's own toolshed, whose peers only read (`04-protocol.md`
-§4.3.12), a peer's open creates no store, so only the toolshed's own
+§4.3.13), a peer's open creates no store, so only the toolshed's own
 identity's open does.
 Until its genesis ACL lands, that DID is the only principal that may write
 there, and it may commit only the ACL, carrying the genesis declarations

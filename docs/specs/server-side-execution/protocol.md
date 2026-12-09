@@ -514,7 +514,7 @@ lists, except one it lists `delegating: false`. A person's own toolshed,
 which holds that person's spaces for a deployment it is not part of, takes
 its class from its own configuration instead: its own identity and the
 serving identities of the provider the person chose, which only read there
-(memory-v2 04-protocol.md §4.3.12). A second process of that
+(memory-v2 04-protocol.md §4.3.12, §4.3.13). A second process of that
 class is admitted under the grant rather than refused
 on the holder, which is what makes it a peer
 (verification-coverage.md's stage-F read-row entry records the Phase-1

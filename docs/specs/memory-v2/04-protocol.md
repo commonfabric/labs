@@ -2253,34 +2253,11 @@ Semantics:
   except one it lists `delegating: false` (`routed-mode-a.md`, "Toolshed
   deployment inputs"). The directory is read on each decision, so a toolshed
   removed from it is refused from the next request. A person's own toolshed
-  names its peers itself, as the next item says. The crossing then runs under the actor
+  names its peers itself, and they only read there, so it refuses them every
+  `served` request (section 4.3.13). The crossing then runs under the actor
   its body carries, as the delegated carriage does on the host's own server
   (`protocol.md` §2): the deployment's processes trust each other's carried
   actor claims, and admissibility comes from the validated grant
-- a person's own toolshed, one that holds a person's spaces for a deployment
-  it is not part of, takes its peers from its own configuration
-  (`MEMORY_DELEGATING_DIDS`), in place of any directory's: the serving
-  identities of the provider the person chose. The footing is that choice,
-  with the provider's runtime assumed attested; nothing checks the
-  attestation. The deployment, for its part, lists such a toolshed
-  `delegating: false`, so it is in no other server's class. Its peers only
-  read there (`acl.readOnlyPeers`). A peer opens sessions bound to a space's
-  owner (OW31: READ runs as that owner), reads and watches, and runs a SQLite
-  query carrying a reader, which the holder admits only for a reader the
-  space's access list grants READ (`sqlite-builtin/04-server-execution-and-transactions.md`,
-  "Referenced databases and reader authorization"). It does nothing else: a
-  `served` request from it is refused with `forbidden`; its open of a space
-  with no store here is refused and creates none; its open may neither
-  present a proof chain nor redeem an invitation, and its `space.invite`
-  requests are refused; and every request needing WRITE or OWNER, and a
-  removal of its own access-list entry, is refused with
-  `AuthorizationError`, whatever the list grants it, `ANYONE` included. A
-  list that grants `ANYONE` WRITE still admits any other principal's write
-  as that principal. A peer the configuration stops naming is refused from
-  its next decision, as a directory's is. This holds where the toolshed
-  enforces explicit access lists (`acl.mode` `enforce`, `requireExplicitAcl`)
-  over a store per space, with server execution on and no peer among its
-  service DIDs; the toolshed refuses to start otherwise
 - the server hands the kind, the `body` unread, the space, the principal and
   the session id to the handler its host installed; a server with no handler
   refuses with `unavailable`, and a handler that throws is refused with
@@ -2309,6 +2286,50 @@ Semantics:
   `eventId` horizon dedupes the repeat; a wave fails foreign, withholds its
   home commit, and replays the event, whose next run reads what the lost
   reply applied (`protocol.md` §2b)
+
+### 4.3.13 Peers That Only Read
+
+A person's own toolshed holds that person's spaces for a deployment it is not
+part of. It takes its delegating peers from its own configuration
+(`MEMORY_DELEGATING_DIDS`) and none from any directory: the serving identities
+of the provider the person chose. The footing is that choice, with the
+provider's runtime assumed attested; attesting it is an open problem, and
+nothing here checks it. The deployment in turn lists such a toolshed
+`delegating: false` (`routed-mode-a.md`, "Toolshed deployment inputs"), so it
+is in no other server's class.
+
+Its peers only read there: the server's `acl.isDelegatingPeer` answers
+`"reads"` for each. Such a peer may:
+
+- open a session bound to a space's owner (`actingAs: "space-owner"`), whose
+  READ-class decisions run as that owner, or a session as itself
+- read and watch
+- run a SQLite query carrying a reader, which the server admits only for a
+  reader the space's access list grants READ
+  (`sqlite-builtin/04-server-execution-and-transactions.md`, "Referenced
+  databases and reader authorization")
+
+It does nothing else:
+
+- a `served` request from it is refused with `forbidden` (section 4.3.12)
+- its open of a space with no store on the server is refused, and creates none
+- its open may neither present a proof chain nor redeem an invitation, and
+  its `space.invite` requests are refused
+- every request needing WRITE or OWNER, and a removal of its own access-list
+  entry, is refused with `AuthorizationError`, whatever the list grants it,
+  `ANYONE` included. A list that grants `ANYONE` WRITE still admits any other
+  principal's write as that principal
+
+The server asks `acl.isDelegatingPeer` on each decision, so a peer it stops
+naming is refused from its next request, its owner-bound sessions with
+`SessionRevokedError`. The toolshed reads `MEMORY_DELEGATING_DIDS` when it
+starts, so removing a peer from that list takes effect at the restart, which
+ends every session.
+
+These rules rest on the toolshed enforcing explicit access lists
+(`acl.mode` `enforce`, `requireExplicitAcl`) over a store per space, with
+server execution on and no peer among its service DIDs. The toolshed refuses
+to start otherwise.
 
 ## 4.4 Selectors
 
