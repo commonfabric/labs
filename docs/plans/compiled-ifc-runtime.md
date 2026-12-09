@@ -545,6 +545,81 @@ values follow a strict **four-tier persistence model**:
 - *Stage 4* (rank + per-parent Alice/Bob clearance) & *Stage 5* (DOM slots):
   **Tier 0** / client-only (0 bytes stored).
 
+### Demand-driven execution and autonomous triggers
+
+To avoid both eager push waste (maintaining hundreds of unwatched views) and
+today's dynamic `DemandMirror` cost (300–500 ms per vote walking JSON Schema
+closures to discover demand), downstream execution runs strictly when demanded
+across three explicit demand classes:
+
+1. **Live interactive demand (refcounted static DAG + keyed push-down):**
+   - Every `view` is dormant (`refcount == 0`) by default and executes zero
+     work on commits when unwatched.
+   - Subscribing to a named view walks **backward along static compile-time DAG
+     edges** (~10–50 pointer hops, never a schema closure walk) to increment
+     `refcount` on upstream Tier-1 operators. All viewers of the same view share
+     one Tier-1 refcount while Tier-2 fans out per-principal deltas.
+   - **Parameterized key push-down (Magic Sets):** Subscribing to
+     `TopicDetail(topic_42)` pushes `topic_42` backward into upstream indexes
+     (`Cites.by_dst[topic_42]`, `Comments[topic_42]`). Commits to unrelated keys
+     check `active_keys.contains(k)` in ~5 ns and perform zero downstream work.
+     When the last subscriber leaves, `refcount` drops to `0` and the view
+     deactivates immediately.
+2. **Dormant / on-demand pull (`O(1)` version skip + coalesced catch-up):**
+   - Keyed Tier-0 views probe the materialized CoW B-tree directly at `head_seq`
+     (~10–50 µs).
+   - Stateful Tier-1 views with a checkpoint at `frontier_seq` first compare
+     each upstream Aspect's `last_modified_seq` against `frontier_seq`: if
+     nothing upstream changed, `frontier_seq` advances to `head_seq` in ~10 ns.
+     Otherwise, the runtime pulls only the binary deltas in
+     `(frontier_seq, head_seq]`, cancels opposing updates (`+x`/`-x`), and runs
+     one vectorized DBSP catch-up pass (falling back automatically to a fresh
+     binary scan when the accumulated delta batch exceeds the base table size).
+3. **Autonomous headless triggers ("while nobody is looking"):**
+   - Work that must execute with zero connected clients (such as a household
+     agent detecting schedule collisions in [why.md](../why.md), webhook
+     ingestion, or scheduled wakes) declares an explicit, budgeted `trigger`
+     that acts as a standing demand root when installed:
+
+```text
+trigger DetectScheduleCollision(
+  events: TableCap<CalendarEvent>,
+  emails: TableCap<Email>,
+  alerts: TableCap<HouseholdAlert>,
+) on delta(events, emails where e.tag == "school")
+  coalesce 5s
+  budget { fuel: 500_000, llm_calls: 1 / 60s }
+{
+  // Executes only when a matching delta commits, even with 0 clients connected.
+}
+```
+
+   - **Narrow dispatch, coalescing, and budgets:** Unrelated commits check
+     `armed_triggers_by_aspect[aspect]` in ~5 ns and wake nothing. Burst writes
+     (such as a 500-email connector sync) coalesce into one delta wave before
+     firing, bounded by explicit fuel, rate, and LLM budgets.
+   - **Cross-space demand:** A view or armed `trigger` in Space B depending on
+     a view in Space A holds one refcounted binary delta subscription on Space
+     A, releasing it cleanly when Space B deactivates.
+   - **Automatic CFC trigger-read PC taint (CFC §8.9.2):** Because the wake
+     predicate is an explicit IR/DBSP filter, the runtime injects
+     `trigger_delta.shape_label ⊔ predicate_label` directly into the trigger's
+     initial `pc_label`, closing covert "trigger fired vs. did not fire" leaks
+     without dynamic trigger-index scans while quantized wake windows preserve
+     timing-channel resistance.
+
+Commit-time dispatch therefore reduces to four fast steps:
+
+```text
+On Commit(seq, binary_deltas):
+  1. Stamp `aspect.last_modified_seq = seq` for each touched Aspect (~10 ns).
+  2. Step only active Tier-1 DBSP nodes (`refcount > 0`) whose pushed-down
+     `active_keys` intersect `binary_deltas`, and push Tier-2 deltas to clients.
+  3. Enqueue matching armed `trigger`s into their coalesced wave window with
+     `initial_pc = trigger_delta_label`.
+  4. Touch nothing for dormant views (`refcount == 0`).
+```
+
 ---
 
 ## Pillar 4: Compiled client-side UI, optional precomputation, and server-verifiable trusted surfaces
