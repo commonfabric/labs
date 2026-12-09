@@ -18,6 +18,7 @@ import {
   isMigrationDone,
   migrationSessionId,
   respellBareDidEnvelope,
+  respellBareDidEnvelopeWhereAble,
   retireBareDidLabels,
   runDocumentMigration,
   UnrewritableDocumentError,
@@ -507,6 +508,25 @@ describe("cfc-bare-did-migration", () => {
             () => undefined,
           ),
         ).toBeUndefined();
+      });
+
+      it("`respellBareDidEnvelopeWhereAble()` returns `undefined` for an envelope the respelling cannot rewrite, and throws what reading a label document throws", () => {
+        let nested: unknown = "deep";
+        for (let level = 0; level < 100; level++) nested = [nested];
+        const held = { $ref: "cid:fid1:deepdeepdeep" };
+        const envelope = treeEnvelope({ deepdeep: held }, { k9: "deepdeep" });
+
+        expect(
+          respellBareDidEnvelopeWhereAble(
+            envelope,
+            () => ({ confidentiality: [OWNER, nested] }),
+          ),
+        ).toBeUndefined();
+        expect(() =>
+          respellBareDidEnvelopeWhereAble(envelope, () => {
+            throw new RangeError("unreadable");
+          })
+        ).toThrow(RangeError);
       });
 
       it("throws an `UnrewritableDocumentError` for an envelope whose tree holds by reference a label that, respelled, nests deeper than a tree holds one inline", () => {

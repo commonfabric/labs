@@ -251,6 +251,22 @@ export const respellBareDidEnvelope = (
 /** A scope a migration reaches, as its scope keys begin. */
 export type MigrationScope = "space" | "user" | "session";
 
+/**
+ * What `respellBareDidEnvelope()` returns, or `undefined` for an envelope it
+ * cannot rewrite, which a caller then leaves as stored.
+ */
+export const respellBareDidEnvelopeWhereAble = (
+  cfc: unknown,
+  resolveLabel: (ref: string) => unknown,
+): Record<string, unknown> | undefined => {
+  try {
+    return respellBareDidEnvelope(cfc, resolveLabel);
+  } catch (error) {
+    if (!(error instanceof UnrewritableDocumentError)) throw error;
+    return undefined;
+  }
+};
+
 /** A one-shot rewrite of a store's documents. */
 export interface DocumentMigration {
   /**
