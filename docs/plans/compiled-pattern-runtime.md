@@ -4,8 +4,8 @@ Build one vertical slice first. Compile a keyed vote and its tally into a typed
 query and transaction, run them against the existing space sequencer, and serve
 three viewers from the same committed input. The hypothesis is that changing one vote
 should cost one keyed write, at most two tally deltas and delivery to the interested
-viewers. It should cost zero writes for cards, intermediate cells or rendered
-text. A conformance oracle and a paired measurement decide whether to extend
+viewers, including any rank or badge changes they can see. It should cost
+zero writes for cards, intermediate cells or rendered text. A conformance oracle and a paired measurement decide whether to extend
 this design to a second pattern.
 
 Keep cells as the interface independently authored patterns compose with. Give a cell a stable
@@ -43,17 +43,22 @@ these endpoints when measuring a candidate.
 
 | Workload and measured endpoint | Local result | Where to look |
 | --- | --- | --- |
-| Three Lunch Poll workers, four options, twelve concurrent recasts, until every client's vote list matches | Mean 979 ms, range 750 ms–1.3 s. Whole process peak RSS 2.69 GiB including setup and all workers. | A separate accounting burst recorded zero rejected commits and zero rolled-back writes across all three clients. Eleven serving cycles averaged 111 ms, with 69.5 ms settling and 21.1 ms publishing per cycle. The component spans sit inside the cycle. |
+| Three Lunch Poll workers, four options, twelve concurrent recasts, until every client's vote list matches | Mean 979 ms, range 750 ms–1.3 s. Whole process peak RSS 2.69 GiB including setup and all workers. | Untimed round 2 recorded zero rejected commits and zero rolled-back writes across the three clients. In untimed round 3, eleven serving cycles averaged 111 ms, including 69.5 ms settling and 21.1 ms publishing per cycle. |
 | Extend and release a temporary watch 30 times while a base watch covers 1,001 documents | Repeating a schema averaged 356 ms (346–365). Distinct schemas averaged 732 ms (698–766). | In separate diagnostics, heap after forced collection grew 0.66 MiB and 1.52 MiB respectively from the warm baseline to cycle 30. Sampled process RSS peaked at 324 and 330 MiB. Both arms ended with one base watch before the cleanup check. |
 | Headless mapped render at 11 / 50 / 150 rows, from mounting demand through settlement | Median step times with enforcement disabled and flow labels off were 107 / 278 / 759 ms. The shell posture (enforce-explicit, persist) took 120 / 335 / 796 ms. | At 150 rows both arms recorded 3 runs, 463 document observations and 928 dependencies summed across runs. The work grows in both arms. |
 
-The vote run used an in-process serving harness and worker reconcilers. The
-harness lacked a deployment metadata endpoint, so clients used the explicit
-server-execution flag and build defaults. It logged dropped speculative events
-during the run. Its post-burst settlement and final vote/tally assertions
-passed. The timed endpoint can include speculation and precede painted
-tallies. Treat serving counts as attribution for the separate accounting
-burst. The watch run measures the memory engine in isolation. Its heap samples
+The vote run used worker reconcilers and the in-process serving harness with
+its default access-list mode `off`. The harness lacked a deployment metadata
+endpoint, so clients used the explicit server-execution flag and build
+defaults. It logged dropped speculative events. The timed endpoint can include
+speculation. After settlement, every replica passed checks for vote count and
+color distribution calculated from its raw vote rows, and for render errors.
+The benchmark reads neither the displayed tally nor a painted card to establish
+that result. The security and rendering comparisons below require new controls.
+[Vote benchmark](../../patterns/integration/lunch-poll-vote-burst.bench.ts),
+[harness configuration](../../patterns/integration/multi-runtime-harness.ts).
+
+The watch run measures the memory engine in isolation. Its heap samples
 are whole-isolate measurements after warm-up and every ten cycles. Thirty
 cycles bound this measurement to short-run working-set growth.
 
@@ -93,7 +98,13 @@ Workflows transition on authenticated input records. Views bind keyed regions
 and actions to a query. A manifest publishes field and verb schemas, effects,
 scopes, policies, resource bounds and persistent field identities. Compiler
 diagnostics identify an unsupported construct or a missing interface at its
-source. A general-purpose JavaScript program can run at a guest boundary.
+source. A general-purpose JavaScript program can run at a guest boundary. For
+[Card Piles](../../patterns/showcase/card-piles/main.tsx), which shuffles two
+multiplayer piles in one action, admit broker-supplied entropy for that
+command. Reserve a labeled seed once against the admitted event ID, document
+the generator version and derive the same samples on retry or replay.
+Reevaluation, including an aborted attempt, cannot draw a new seed. An
+authorized later shuffle has its own event.
 
 Compile ahead of time to a canonical, versioned instruction set. The admitted
 binary contains operator plans, branch and loop bodies, constants, templates
@@ -104,11 +115,11 @@ code refines the same value, observation and failure semantics. Keep the
 canonical interpreter available for replay. Bind a reviewed policy or UI
 contract to the exact admitted artifact. A source-level review must also
 verify the source-to-artifact mapping by reproducible compilation with a
-trusted compiler or a checked translation certificate. A small loader checks output from either frontend or
-optimizer. It validates types, totality bounds, allowed imports,
-handle provenance, scope and effects. Use the existing FabricValue canonical encoding and hash
-test vectors at the wire and log boundaries. The trusted interpreter mediates actual
-reads and control flow. Stable authored field and child-slot identities survive
+trusted compiler or a checked translation certificate. A small loader checks
+output from either frontend or optimizer. It validates types, totality bounds,
+allowed imports, handle provenance, scope and effects. Use the existing
+FabricValue canonical encoding and hash test vectors at the wire and log
+boundaries. The trusted interpreter mediates actual reads and control flow. Stable authored field and child-slot identities survive
 optimizer changes. Machine addresses and instruction offsets stay local.
 
 Exclude evaluation of text, ambient module loading, reflection on handles,
@@ -127,9 +138,12 @@ evaluation and its resource charge within the trust domain allowed to observe
 the triggering facts.
 
 Dynamic composition allocates a child from a typed factory handle selected at
-runtime. Its durable identity is the parent's creation event and slot/key. A
-pure mapped child instead uses (parent instance, logical slot, stable member
-key). Reordering preserves identity. A changing factory binding changes the
+runtime. Key a command allocation by parent instance, triggering command ID,
+stable allocation site and a logical key or replay-stable ordinal within that
+command. Two invocations at the same site create different children. Retrying
+one invocation preserves its child identity even if contention changes its
+human topic number. A pure mapped child uses parent instance, logical slot
+and stable member key. Reordering preserves identity. A changing factory binding changes the
 implementation through explicit version checks. A structural interface lets
 one pattern accept a factory or verb it has never imported. A scoped discovery
 query can return several matching offers. The consumer selects according to its
@@ -148,7 +162,9 @@ own trust policy. Schema compatibility alone conveys no authority to invoke.
 A reference has two parts. The store holds a stable causal identity and a
 protected delegation record. The VM holds an opaque typed handle in a table
 owned by the current invocation. Entry points receive only their explicit
-arguments and manifest-approved service ports. Passing a handle can attenuate
+arguments and service ports supplied by the caller or installer. A manifest
+declares an upper bound. Bind only the intersection of that bound and the
+actual attenuated grants. Passing a handle can attenuate
 its operations, path, audience, lifetime, scope and further delegation. At a
 process boundary the host seals this delegation for the recipient and binds it
 to its issuer and revocation generation. The recipient imports it only after
@@ -162,12 +178,20 @@ and the observed target path. See CFC §8.2, `08-02-pass-through-via-references.
 Give discovery its own capability. A registry owner publishes typed offers
 into an authorized collection, and a client with a lookup port may resolve a
 natural key within its namespace. A provider's customer number denotes a key
-in a particular connector account. A URL denotes a requested destination for
-a network broker. Neither string grants access. A public webhook name routes to
+in a particular connector account. A URL passes through a
+delegated network broker. A signed URL may itself carry bearer authority at
+the external service. Protect its path, query and selection like a credential.
+Bind the approved destination and apply the fetch profile to every redirect and
+to the result, including the control context that selected the address. The
+broker's fabric capability and the remote service's authorization are distinct.
+
+A public webhook name routes to
 an ingress adapter that verifies the configured sender credential, signature
 or bearer proof, binds the account, checks replay and body limits, and mints a
-labeled ingress event for its registration. An unauthenticated public ingress
-can mint only explicitly public, low-integrity input. Apply the same rule to
+labeled ingress event for its registration. For public ingress, registration and schema
+determine payload confidentiality. An unauthenticated sender conveys only
+low-integrity origin. A private payload can arrive at a public endpoint.
+See CFC §5.6.1, `05-policy-architecture.md`. Apply the same rule to
 identifiers from model output and to ref-shaped JSON. [Webhook ingress](../specs/webhook-ingress/README.md).
 
 Keep authority to reach a value separate from authority to release it. Every
@@ -182,6 +206,13 @@ rules. Preserve input witnesses at the field they justify. At a boundary the
 verifier uses the acting user's trust closure, the rule's subject and exact
 policy artifact, the observed activity and the current authorization state.
 Check writer authority and writer fit independently. Exchange is clause-local.
+A release also checks the integrity of its guard and routing parameters and
+the integrity of the control context that selected the action. That control
+evidence may gate the decision but never becomes value integrity by itself.
+For endorsement, justify the choice from inputs within the endorser's
+clearance and declared evidence. Varying a hidden input alone cannot change
+which value receives an observer-visible trusted mark. CFC §§3.4 and 3.8.4–5,
+`03-core-concepts.md`.
 Bind declassification, authority-only secret use and prompt-caveat discharge to
 their specific field, purpose, recipient and evidence. Bind every attempted
 write, including overwritten attempts, to its journal position.
@@ -198,13 +229,18 @@ preparation](../specs/cfc-commit-preparation.md), [observation classes](../specs
 
 ### The timing contract
 
-Fix an admitted finite sequence of ingress events, a consistent source cut,
-code and policy versions, an observer and its demand. Between events, pure
-evaluation reaches a unique finite fixed point or a deterministic bounded
-failure. The observer's released values, order, effects and normalized failures
-must agree for all internal schedules, batch boundaries, worker counts and cache
-states. For two runs indistinguishable at that observer, compare the trace at
-the same public delivery windows, allowing only policy-authorized differences.
+For deterministic replay, fix the complete finite input history, committed
+cuts, code, policies, demand and broker completion batches/frontiers. External
+latency is an input to the broker. Between logical events, pure evaluation
+reaches a unique finite fixed point or a deterministic bounded failure.
+Released values, order, effects and normalized failures must agree across
+internal schedules, execution batch sizes, worker counts and cache states.
+
+For timing noninterference, fix only the observer's public inputs, public
+demand, public clock and delivery boundary. Compare runs that differ in
+private data, the arrival of a private event, the presence of a private
+viewer, cache hits or scheduling. At each public window the observer should see
+the same trace except for differences an identified policy authorizes.
 Quiescence with fixed inputs gives no new invocation, tick, message, or counter
 step. This property needs enforcement at the host and at every delivery edge.
 It does not establish constant-time hardware or hide traffic from the operator.
@@ -297,6 +333,16 @@ labels or an explicitly authorized aggregate policy. Never infer the permission
 from an index partition. CFC §8.17.1, `08-17-row-set-reads.md`, states “Skip
 never applies to a derived output.”
 
+A renderer may retain stable row keys while applying patches inside one
+authorized view. For a separately addressable materialized member, mint an
+immutable snapshot in a namespace only the trusted query evaluator can write.
+Derive its address from canonical content and payload label. Its payload and
+existence keep that payload label. A result slot's identity carries selection
+and membership restrictions plus the payload restriction for a content-derived
+address. Retaining a member handle yields the same snapshot after a private
+reselection. A live handle to the original entity still follows its own
+authority and labels. CFC §8.17.6, `08-17-row-set-reads.md`.
+
 An annotation is a new entity with its own author, fields and lifecycle, plus a
 statement linking it to its subject. A typed view can request an order and its
 annotations from selected sources. Return independently labeled base fields
@@ -352,7 +398,8 @@ A verified overwrite replaces the derived component and clears removed
 subtree components as prescribed. For a per-member representation of an
 array edit, carry the paired member's data labels with the member, retain
 existence entries at their logical paths, and apply the attempted-write join
-where the spec requires it. Preserve reference identity separately. Dropping and recreating a physical row, rolling a branch
+where the spec requires it. Preserve reference identity separately. Dropping
+and recreating a physical row, rolling a branch
 or changing a field name cannot reset a logical field's floor. Preserve the
 required tombstones and schema identity across each operation. Verify policy
 artifacts on load. Protect the metadata and its observation outcome. An
@@ -365,16 +412,37 @@ CFC evidence before making a command visible. In one database transaction it
 appends the outcome and updates rows, constraints, receipts and indexes. A
 transaction sees earlier writes in that same transaction. Conflict retries keep
 the input event ID, authored ordering and creation identities stable and
-re-evaluate against a fresh cut. The server deduplicates by principal, command
-ID and payload digest. Reuse with different bytes is refused. A new key for
-one voter can commit past a disjoint vote. Two writers toggling the same vote
+re-evaluate against a fresh cut. The sequencer reserves a unique invocation
+key in the authority's namespace.
+Bind its stored digest to the actor/session, branch, target, verb and ABI,
+arguments, reviewed base and authorization evidence. Reuse with different
+bindings is refused. An identical retry retrieves the recorded outcome only
+through a current read check.
+
+A command built from speculative state also names its confirmed base versions
+and every pending command whose predicted result it observed. Buffer an
+out-of-order submission until each predecessor has a canonical outcome.
+Validate those observed fields and labels against the outcomes before admitting
+the dependent command. A rejected predecessor or changed observation cancels
+the dependent submission. Recompute from the confirmed cut and obtain fresh
+approval if the binding changed. Dropping a client's overlay alone cannot
+cancel a dependent command already in transit. [Single-snapshot and pending
+read rules](../specs/memory-v2/03-commit-model.md).
+
+A new key for one voter can commit past a disjoint vote. Two writers toggling the same vote
 must serialize. A capacity check such as “at most six orders on this route”
 validates the range including inserts, or locks the corresponding quota row.
 For Topics, take the counter row and unique index at admission and commit
 number, child and membership atomically. A gapless allocator is a real point
 of serialization. Allocating blocks is valid only for a contract allowing gaps.
 Use the versioned operation codec for concurrent text edits and preserve its
-integrated order, anchors and per-range provenance.
+integrated order, anchors and per-range provenance. Bind the cursor to branch,
+field, codec epoch and version. A fork inherits the field value and starts a
+distinct epoch on first edit. Restore ends affected epochs. On a wrong epoch
+or a cursor older than retained history, return a fresh baseline and preserve
+unconfirmed edits separately for explicit reconciliation. An anchor carries
+its branch and epoch. Expose an orphan only to readers already authorized for
+the annotation and its existence.
 
 Each single-space commit has one authority. Cross-space reads return an
 authenticated vector of pinned source revisions with causal dependencies.
@@ -413,15 +481,22 @@ requires an explicit time-limited release to that device. Revocation stops
 future delivery and effects. It cannot recall bytes a recipient already saw.
 A missing page or disconnected authority is unknown, never proof of absence.
 
-Acknowledge a durable commit after its history and current state have reached
-the configured durability boundary (synchronous WAL commit, or quorum commit
-if replicas promise failover). On restart replay only decided transactions,
-verify the latest witnessed head, rebuild lagging indexes, recover prepared
-transactions and resume workflow cursors/outbox attempts. Fence a replaced
-writer by epoch. If the only surviving database is older than a witnessed
-head, block live authority until the missing suffix or an authoritative
-recovery decision is obtained. Backups alone cannot prove which intents are
-still unspent.
+A synchronous WAL commit covers a local process crash. For failover or
+rollback-resistant authority, an independent quorum durably advances an
+authenticated per-space head and fences the writer epoch. Include the exact
+revocation, consumption or attempt reservation in that commit before
+acknowledging a security transition or permitting irreversible dispatch. Group
+commit can amortize this round trip. Periodically published audit roots may
+lag the authority quorum.
+
+On restart, obtain the quorum's current epoch and head, verify or recover its
+suffix, rebuild lagging indexes, and resume only decided transactions and
+fenced outbox work. A local backup can equal the latest *published* checkpoint
+while omitting an acknowledged revocation or an in-flight send. Keep recovery
+read-only with external effects disabled until the authority quorum establishes
+the suffix. An unprovable suffix requires reconciliation and explicitly fresh
+authority before live use. Credentials and single-use tokens from that
+uncertain history stay fenced.
 
 ## What to keep and when to run it
 
@@ -462,6 +537,16 @@ sorts. If the full group must be read, charge it as such. On last lease release
 drop the graph after a short bounded grace period. Unobserved inputs need only
 advance durable versions. A later pull rebuilds from the correct cut.
 
+Use the same gap-free subscription protocol for a new view, a retargeted link,
+a durable trigger and migration. At the source, pin the snapshot and its log
+cursor atomically and retain the suffix until covered. Install new ranges at
+that cut, apply entries strictly after the cursor in order, and publish the new
+frontier before retiring old ranges. Deduplicate repeated entries by source
+generation and position. A latest-value view can restart from a fresh snapshot
+after compaction. An every-event rule needs retained inputs from its last
+acknowledged cursor. A missing interval suspends the rule with a protected gap
+record until recovery.
+
 A cross-space reader acquires upstream demand through an authorized port. Bind
 the subscription and return cursor to its viewer and expiry. Missed or repeated
 wakes coalesce to a pull from the last covered frontier. Renew or revoke both
@@ -480,8 +565,13 @@ where declared. With no viewers, an installed delivery rule continues, a webhook
 inbox records ingress, and an ordinary card sleeps. A secret trigger's presence,
 absence, cancellation or coalesced membership contributes to the attempt and
 to every downstream effect. Re-read current labels for the entire trigger set
-at execution, retain the protected causal evidence, and revalidate at admission.
-Keep the trigger in the read journal even when a cache supplies the value.
+at execution and revalidate at admission. Retain a protected activation record
+with all coalesced trigger addresses until the resulting observable decision
+commits. An equivalent reconstruction needs the last delivered frontier, the
+prior dependency set and a complete retained suffix. An evicted cache cannot
+be the sole holder of that evidence. A fresh pull after lease expiry has its
+own labeled activation. Keep triggers in the read journal even when a new
+branch of the computation never rereads what woke it.
 A cache hit replays the verified logical read evidence or falls back to a
 fresh evaluation.
 Secret work must never create an observable public queue item, diagnostic,
@@ -523,10 +613,13 @@ review to commit.
    by that source or withhold certification. A new draft needs a new review.
 3. Materialize a canonical labeled review tree in a protected review space at
    a specific revision. Its `RenderRef` resolves the tree for the CFC verifier.
-   Bind the digest to the template and component hashes, text and attribute
-   sources, nested integrity predicates, locale/format rules, target path,
-   bound argument digest, source vector, actor/session and a fresh challenge
-   with expiry. Keep the proof closure and tree retrievable for the lifetime
+   Compute `snapshotDigest` solely over the canonical labeled tree resolved
+   at that reference (§6.3.1). The tree records the reviewed component,
+   source bindings, effective integrity predicates and formatting contract.
+   Sign a separate action challenge binding the reference and tree digest,
+   recognizer and template versions, target path, source vector, exact verb
+   and arguments, destination/audience, actor/session, nonce and expiry. Keep
+   the proof closure and tree retrievable for the lifetime
    of any evidence that depends on them. Reconstructing the tree from the
    pinned inputs independently establishes reachability. Hash agreement checks
    what bytes survived. A submitted client tree plus its own hash proves
@@ -550,7 +643,12 @@ review to commit.
    reviewed binding or required predicate changed, obtain a new review. Use
    the cross-space fence for live dependencies that must be valid at the
    decision. An unrelated edit outside the reviewed dependency set need not
-   invalidate a gesture. A replay returns only the authorized recorded result.
+   invalidate a gesture. Derive the processed-event and transformation keys
+   from the authenticated gesture and permitted refinement under CFC §§6.2–6.5.
+   Atomically claim the corresponding single-use witnesses when recognizing
+   the event or minting the intent. Wrapping the same gesture in a new command
+   cannot produce a second intent. An identical replay may retrieve the
+   recorded result under current read authority.
 
 The gesture certifies a particular action on a particular rendering. Its
 integrity does not transfer to arbitrary neighboring text or model proposals.
@@ -588,7 +686,12 @@ external receipts or content with their provenance for nondeterministic inputs.
 Verification replays the deterministic interpreter from genesis or a verified
 checkpoint and checks each transition, including authority in its pre-state.
 An authorized auditor can open the corresponding confidential witnesses.
-Someone given only a commitment can verify inclusion and consistency. Release
+To verify inclusion, obtain the leaf commitment, its Merkle path and an
+authenticated checkpoint binding tree size and root to the space's genesis
+trust anchor. To verify append-only extension, obtain a consistency proof
+from a previously trusted sized checkpoint. Positions, sibling paths and tree
+sizes are observations. Issue them to authorized auditors or prove inclusion
+against a separately padded public log whose publication policy admits them. Release
 proofs, sizes and sequence numbers through CFC-aware projections. A raw root
 or sequence change can reveal private activity. Use hiding commitments with
 protected salts and publish padded checkpoints at an authorized cadence when
@@ -618,28 +721,32 @@ external response, human comprehension, durable log availability or a browser
 gesture by itself. Phase 0 requires reproducible replay and leaves remote key
 provisioning and hardware validation to a later gate.
 
-For an external effect keep an append-only attempt ledger at the intent's
-single owning authority, shared by all workers and branches. Reserve the next
-permitted attempt before dispatch. Bind it to the exact audience, endpoint,
-payload, authorization, expiry and a stable provider idempotency key. At the egress fence recheck
-live authority, payload digest, exact destination/audience, intent linkage
-and every single-use grant bound by the release decision. Record an ambiguous
-dispatch as such if the provider never replies. Under CFC §6.5.2, `06-events-and-intents.md`, the
-policy-defined commit condition decides consumption. For a local write, claim
-and write in one transaction. For a remote effect, an outbox reservation and a
-network send are distinct events. On a committed outcome, atomically claim
-consumption and record the receipt. On a known non-commit, keep the attempt
-and retry only within the authorized budget and expiry. For a send authorized
-by a release transaction, keep artifacts that transaction spent even if the
-flush subsequently refuses. Only successful post-commit dispatch creates the
-permanent sent record, keyed by the idempotency key and binding value digest,
-destination, audience evidence, context, time and intent (§8.10.7,
-`08-10-validation-at-boundaries.md`). On an ambiguous
-outcome, recover by provider reconciliation or idempotent retry if still
-authorized. Otherwise freeze the attempt for reconciliation. An arbitrary
-remote system cannot promise exactly-once effects. Revocation fences new sends
-and cannot withdraw bytes already in flight. Recovery may record their outcome
-after revocation without initiating another send.
+Record external effects at the intent's single owning authority. Its durable
+attempt ledger spans workers and branches. Keep these transitions distinct.
+
+1. Reserve an attempt within its budget and expiry. Bind the chosen endpoint,
+   audience, payload digest, authorization and stable provider idempotency key.
+   A release transaction that exercises a single-use grant spends the grant and
+   stages its outbox entry atomically. A reservation alone proves no delivery.
+2. At dispatch, verify the live authority, value digest, concrete destination,
+   grant decision and intent linkage again. A refusal preserves any grant
+   already spent by the release transaction. For `IntentOnce`, record
+   consumption at the policy-defined commit condition. An internal write can
+   claim and write atomically. Where the condition requires a provider outcome,
+   a known non-commit leaves the intent retryable only within its bounds.
+3. When dispatch succeeds, write the create-only sent record **before**
+   retiring the outbox entry. Both local updates can share one transaction.
+   Derive the sent-record identity from the outbox idempotency key. Bind
+   the value digest, destination, audience evidence, context, time and intent.
+   Past disclosure is audit evidence and never authorizes a later send.
+4. A crash after the network send but before the record leaves a live outbox
+   entry. Reconcile against the provider, or retry idempotently if still
+   authorized. An ambiguous outcome at a provider without those facilities
+   stays fenced for reconciliation. Revocation stops new sends. The host may
+   still record the outcome of a send already in flight.
+
+CFC §6.5.2, `06-events-and-intents.md`, and §8.10.7,
+`08-10-validation-at-boundaries.md`, govern the intent and egress records.
 
 | Operation | Behavior and invariant |
 | --- | --- |
@@ -712,6 +819,18 @@ existing enforced engine behind a labeled, versioned interface. It gets no
 ambient access to new storage. An unsupported guest or policy dependency keeps
 its piece on that path.
 
+Some v2 patterns keep SQLite tables beside their cell documents. A
+`db.exec` can commit atomically with a companion cell write. At one fenced
+cut capture the complete atomic group, including side databases, schema,
+row/column policies, link references and documents. Hash this inventory
+independently before import. v2 supplies no historical table revisions for
+a point-in-time restore. Mark the captured cut as its first replayable table
+state. Refuse an earlier whole-group restore or fork requiring that history.
+Keep the whole atomic group on v2 until a candidate can commit its SQL and
+cells together. Preserve the legacy rule that a query following an uncommitted
+`db.exec` in that transaction fails. [SQLite transaction contract](../specs/sqlite-builtin/README.md),
+[v2 restore and branching](../specs/memory-v2/06-branching.md).
+
 At takeover record the v2 snapshot and log frontier, signed authority mapping,
 code/policy pins and reconciled outstanding jobs, consumptions and external
 attempts. Classify unverifiable legacy history explicitly as imported under a
@@ -736,8 +855,11 @@ state tests](../specs/pattern-update-testing.md), [space clone rehearsal](../dev
   sequencer. Skip a general language frontend, new consensus protocol and TEE
   in this experiment. Lower the actual handler's profile-presence read, roster
   membership check and five-minute clock input before the keyed vote edit.
-  Same color today removes the vote, the same color on a prior day recasts
-  it, and a missing tick yields no vote. For a color change emit minus one
+  Pin the effective time zone and time-zone rules version alongside the tick.
+  The pattern uses local calendar dates. Test a daylight-saving transition,
+  midnight with no new vote, and a missing tick. Same color today removes the
+  vote, the same color on a prior day recasts it, and a missing tick yields
+  no vote. For a color change emit minus one
   old row and plus one new row to the option/day group. Track contributor
   label multiplicities as well as the count, so removing the last contributor
   with a clause updates the aggregate's label. A keyed roster lookup can
@@ -749,12 +871,18 @@ state tests](../specs/pattern-update-testing.md), [space clone rehearsal](../dev
   control/trigger evidence, grants consumed, projected rows and authoritative
   effects. Compare histories at logical boundaries after mapping legacy cell
   identities. Check reads and labels after restarting with all caches empty.
-  Reorder independent events, switch viewers and sessions, edit one private
-  vote, revoke a grant between render and cast, attempt a duplicate, and
-  disconnect/reconnect mid-burst. Compare an unauthorized viewer's entire
-  released trace, including missing results, ranks, packets and wakes, across
-  low-equivalent runs. Check two independent issuers and a private annotation
-  as small relation fixtures. For normative decisions use the pinned spec
+  Deliver a dependent command before its predecessor, then refuse that
+  predecessor or lose its acknowledgment. Compare the canonical results after
+  reconnect. Reorder independent events and switch viewer/session identities.
+  For the privacy comparison, vary a private vote, a private ingress event,
+  a private view lease and a cache hit independently. Check missing results,
+  visible marks, ranks, packets and wakes at the same public windows. Retain a
+  projected row across a private reselection and check its payload, its
+  authorized equality behavior and a separately held live entity reference.
+  Keep two independent issuers and a private annotation as relation fixtures.
+  Run the relation and boundary cases against the reference model until the
+  corresponding implementation phase can run them end to end. For normative
+  decisions use the pinned spec
   functions and Lean examples where available. Use specs `main` at
   `603cc13a` for the restore and per-member array rules (§8.12.10 and
   §8.10.2.3). The supplied local specs checkout is `9c9e96d0`. The labs
@@ -763,48 +891,93 @@ state tests](../specs/pattern-update-testing.md), [space clone rehearsal](../dev
   discrepancy with the current runtime needs a spec-grounded verdict. No
   unexplained decision difference passes, including an over-restriction that
   breaks legitimate composition.
-- [ ] **Cost experiment.** Test the same external workload in the two engines
-  with the same authorization, durability, hardware, input sizes and viewer
-  demand. Compare full server execution, identical rendered projection and
-  cold/warm states. Alternate arms for at least five independent paired runs
-  after warm-up. Record median, p95 with sample count, range and paired ratios.
-  Collect enough bursts to estimate tails before applying a tail gate. Measure
-  dispatch to local echo, durable watermark coverage, all-replica visibility,
-  and a separate browser run to painted tally. Capture CPU samples by process,
-  post-GC heap and peak RSS, log/index bytes per command, indexed rows visited,
-  frames/bytes per viewer and memory after lease expiry. Include direct v2
-  writes with the same validation as a storage control. Measure an unfused
-  candidate with the same storage and a fused candidate on the v2 adapter to
-  distinguish execution savings from storage savings.
-- [ ] **Decision.** Require equal oracle outcomes, zero committed UI/intermediate
-  rows for the candidate and one vote-row change per recast. At fixed visible
-  window and three viewers, scale the board behind it by 10× and require
-  incremental visits bounded by changed keys, affected groups and delivered
-  rows, allowing index seeks. At fixed data, vary viewers from zero to one to
-  three, then ten. Check that undemanded tallies perform zero evaluation after
-  lease expiry and a durable rule still processes each input once logically.
-  Proceed with the larger investment if the candidate halves median
-  durable-settle latency and peak process RSS on the three-voter case, with
-  equivalent CFC decisions and no repeatable regression in p95 painted latency. These are targets. If the existing write
-  barrier or fan-out dominates both arms, keep the smaller proven change and
-  rerun the experiment before investing in a compiler or storage migration.
+- [ ] **Control workloads.** Keep the unmodified full-view vote burst as the
+  product control. Every writer in that fixture mounts a view and votes on
+  every option. The poll renders all ranked rows and cards. In a second
+  fixture hold writer identities and submitted commands fixed. Use separate
+  read-only subscriptions, with zero, one, three and ten viewers. Create an
+  explicitly windowed projection with a stable tie break and seed ten times
+  as many off-window records. Exercise one edit that leaves ranks unchanged
+  and one that moves an item across the window boundary. Count necessary
+  fan-out to changed rows and clients for each contract.
+- [ ] **Matched security and durability.** Run both engines with authenticated
+  principals, enforced space ACLs, the same pinned CFC profile, projection,
+  hardware, file-backed store and acknowledgment boundary. Include an admitted
+  viewer, an unauthorized viewer and a viewer revoked between review and
+  commit. Read back the actual labeled tallies, voter badges and order and
+  check the bound browser slots. A roster rename or departure can change a
+  badge without a vote change. Report the ACL-off harness measurements separately.
+- [ ] **Cost experiment.** Alternate arms for at least five independent paired
+  runs after warm-up, with matched cold and warm states. Report median, range
+  and paired ratios. Collect enough bursts to estimate p95 and give the
+  sample count. Time local echo, durable watermark coverage, all-replica vote
+  visibility, and the last viewer's correct tally in the DOM followed by two
+  animation frames. This last measure gives a rendering opportunity. A claim
+  about compositor presentation needs a presentation trace.
+  [Browser benchmark](../../patterns/integration/lunch-poll-vote-burst.browser.ts).
+  Compare direct v2 writes with the same validation, the unfused candidate
+  on the same store, and the fused candidate on the v2 adapter. Collect CPU
+  profiles, log/index bytes per command, keys visited, frames and bytes per
+  viewer. Use an idle, seeded three-worker fixture to measure fixed overhead.
+  Attribute live and peak memory to the evaluator and its indexes, including
+  off-heap pages and any sidecars. Count contributors and bytes after collection
+  and lease expiry. Run each serving engine alone for a comparable whole-system
+  peak over the same process tree. A correctness shadow runs both engines and
+  belongs outside these timing and memory samples.
+- [ ] **Decision.** Require equal oracle outcomes, zero committed UI or
+  intermediate rows, and one vote-row change per recast. In the windowed
+  workload, incremental visits must track changed keys, affected groups,
+  delivered rows and index seeks as off-window data grows. With no subscribers
+  or pending reads, tallies should perform zero work after lease expiry and an
+  independently installed rule must still process each input once logically.
+  The proposed investment threshold is a twofold reduction in median
+  durable-settle latency and in attributable peak evaluator memory for the
+  matched three-viewer case. Check total process-tree peak and p95 time to the
+  rendered tally for regressions. If attribution is inconclusive or the
+  barrier or fan-out dominates both arms, retain the smaller demonstrated
+  improvement and repeat the experiment before investing in migration.
 - [ ] **Phase 1 — broaden the compiler.** Add a source frontend and machine-checked
   admission for the supported subset. Port Topics as the second
-  pattern, including concurrent number allocation and temporary absence of a
-  projection. Add join/retraction, private annotation, trusted review,
-  workflow cancellation and an offline guest fixture. Differentially test
+  pattern. File two topics at one allocation site. Force a conflicting
+  number assignment and replay the command. Check the distinct child IDs,
+  their retry stability and the committed human numbers. Test a missing
+  projection, a retried Card Piles shuffle, and join/retraction. Pause a
+  subscription between snapshot and tail registration, commit a change, then
+  restart. A view must catch up, and an every-event rule must handle each
+  input exactly once logically. Evict and restart after a private wake, then
+  switch to a branch that never reads the trigger. Its cold decision must
+  match the warm one. Check that a hidden comparison cannot change an
+  endorsement marker. Rewrap a trusted gesture under a new command ID and
+  verify that only one intent can be minted. Include workflow cancellation
+  and an offline guest fixture. Differentially test
   every optimization, including with label-only changes. Replay under two
   interpreter builds. Publish the CFC correspondence and deployment profile.
   Time first useful board render and measure surviving heap for repeated
   page changes under a bounded demand window.
-- [ ] **Phase 2 — live coexistence.** Rehearse a populated social space, then
-  FabriChat offers across two authorities and a recorded Deep Research tool
-  loop. Exercise revocation at prepare/dispatch, guest isolation, a crash
-  during external dispatch, key rotation, historical replay and cutover with
-  old callers. Verify immutable inputs, post-upgrade state, label/provenance,
-  delegated verbs and visible UI against the existing compatibility suites.
-  Enable production writes for an opt-in space only when recovery, fencing
-  and the rollback/forward-repair drill pass.
+- [ ] **Phase 2 — live coexistence.** In addition to the existing compatibility
+  suite, freeze raw pre-import v2 databases for a populated social space and
+  its companion spaces, including pattern-owned SQL databases. Adopted
+  fixtures already carry a migrated storage format and current committed
+  fixtures are single-space. Record digests, an independent inventory of
+  rows, grants, labels and links, and expected results from an old caller.
+  Run a concurrent SQL-plus-cell edit at cutover, submit an old command
+  through the gateway, interrupt the generation switch and restart. Verify
+  the complete old or new atomic group, outcomes for in-flight commands,
+  retained authorities, value continuity and visible UI. Treat unexpected
+  value changes as failures. Rehearse a FabriChat offer and a recorded Deep
+  Research tool loop. Reconcile an offline text edit after a fork or restore,
+  including its branch-local private annotation. Refuse stale epochs without
+  losing the draft.
+- [ ] **Recovery drill.** Revoke at prepare and at dispatch. Crash before and
+  after writing the sent record and before outbox retirement. Require a live
+  reconciliation entry or the exact recorded receipt. Require at most one
+  logical provider effect, the same provider key on every permitted retry,
+  and no newly spendable grant. Restore a backup equal to the last published
+  checkpoint after the authority quorum has acknowledged a newer dispatch
+  reservation or revocation. Fence the old writer and verify recovery cannot
+  reuse the old authority. Enable production writes for an opt-in space
+  only after this drill, forward repair, guest isolation, key rotation and
+  historical replay pass.
 - [ ] **Phase 3 — independently verifiable hosting.** Verify inclusion and
   consistency from a second implementation, simulate checkpoint equivocation
   and loss of the latest local database, then measure witnessed checkpoint and
