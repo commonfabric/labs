@@ -92,12 +92,16 @@ const connect = async (server: Server): Promise<Harness> => {
   return { messages, connection, sessionOpen: hello.sessionOpen! };
 };
 
-/** Opens a session on `space` as `principal` over a new connection. */
+/**
+ * Opens a session on `space` as `principal` over a new connection, its
+ * invocation carrying `proofs` when given.
+ */
 const open = async (
   server: Server,
   space: string,
   principal: string,
   session: SessionDescriptor = {},
+  proofs?: string[],
 ): Promise<
   { harness: Harness; opened: ResponseMessage<SessionOpenResult> }
 > => {
@@ -111,6 +115,7 @@ const open = async (
       iss: principal,
       aud: harness.sessionOpen.audience,
       challenge: harness.sessionOpen.challenge.value,
+      ...(proofs === undefined ? {} : { prf: proofs }),
     },
   }));
   return {
@@ -205,6 +210,7 @@ describe("Server with readOnlyPeers", () => {
         return typeof issuer === "string" ? issuer : undefined;
       },
       sessionOpenAuth: { audience: AUDIENCE },
+      inviteHost: "https://invites.example",
       requireExplicitAcl: true,
       acl: { mode: "enforce", ...acl },
     });
@@ -334,6 +340,22 @@ describe("Server with readOnlyPeers", () => {
       expect(await hasStore(holderStore, unknown)).toBe(true);
     });
 
+    it("refuses a peer's open carrying an invitation, before redeeming it", async () => {
+      const { opened } = await open(holder, SPACE, PROVIDER, {
+        invite: { inviteId: "i".repeat(22), code: "c".repeat(43) },
+      });
+
+      expect(opened.ok).toBeUndefined();
+      expect(opened.error?.message).toContain("redeems no invitation");
+    });
+
+    it("refuses a peer's open presenting a proof chain, before verifying it", async () => {
+      const { opened } = await open(holder, SPACE, PROVIDER, {}, ["proof"]);
+
+      expect(opened.ok).toBeUndefined();
+      expect(opened.error?.message).toContain("presents no proof chain");
+    });
+
     it("refuses the bound session's next request once its principal is no longer configured", async () => {
       const { harness, opened } = await open(holder, SPACE, PROVIDER, {
         actingAs: "space-owner",
@@ -406,6 +428,23 @@ describe("Server with readOnlyPeers", () => {
       expect(anyone.error).toBeUndefined();
     });
 
+    it("refuses a peer's removal of its own access-list entry", async () => {
+      const space = "did:key:z6Mk-rop-self-removal";
+      await create(holder, space, { [ALICE]: "OWNER", [PROVIDER]: "READ" });
+      const peer = await openFor(holder, space, PROVIDER);
+
+      const refused = await transact(peer.harness, space, peer.sessionId, [
+        {
+          op: "set",
+          id: `of:${space}`,
+          value: { value: { [ALICE]: "OWNER" } },
+        },
+      ]);
+
+      expect(refused.ok).toBeUndefined();
+      expect(refused.error?.message).toContain("only reads");
+    });
+
     it("refuses a bound peer's write, which the owner's own session makes", async () => {
       const peer = await openFor(holder, SPACE, PROVIDER, "space-owner");
       const owner = await openFor(holder, SPACE, ALICE);
@@ -419,6 +458,29 @@ describe("Server with readOnlyPeers", () => {
 
       expect(refused.error?.message).toContain("only reads");
       expect(admitted.error).toBeUndefined();
+    });
+  });
+
+  describe("space.invite", () => {
+    it("refuses a peer's invitation request with `AuthorizationError`", async () => {
+      await create(holder, "did:key:z6Mk-rop-listed", {
+        [ALICE]: "OWNER",
+        [PROVIDER]: "READ",
+      });
+      const peer = await openFor(holder, "did:key:z6Mk-rop-listed", PROVIDER);
+
+      const refused = await request(
+        peer.harness,
+        "did:key:z6Mk-rop-listed",
+        peer.sessionId,
+        {
+          type: "space.invite",
+          invite: { operation: "list", body: {} },
+        },
+      );
+
+      expect(refused.error?.name).toBe("AuthorizationError");
+      expect(refused.error?.message).toContain("only reads");
     });
   });
 
