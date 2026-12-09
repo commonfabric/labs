@@ -13,6 +13,7 @@ import {
   type JsonCodecValue,
   RECORD_KEY_LIMIT,
 } from "./interface.ts";
+import { overlongRecordKeyIn } from "./overlongRecordKeyIn.ts";
 
 /**
  * What an act tracks from its first `/`-keyed object on, so that each such
@@ -116,6 +117,19 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
   /**
    * @inheritDoc
    *
+   * A record in the state is held to {@link RECORD_KEY_LIMIT}, as one the walk
+   * reaches is in {@link #encodePlainObject}.
+   */
+  protected override checkTerminalState(state: JsonCodecValue): void {
+    const overlong = overlongRecordKeyIn(state);
+    if (overlong !== undefined) {
+      throw JsonEncodeAct.#overlongKeyError(overlong.key);
+    }
+  }
+
+  /**
+   * @inheritDoc
+   *
    * A run of holes is represented as a `/hole` count, JSON having no way
    * to write an absent index.
    */
@@ -167,7 +181,9 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
    * one is declined (`3-json-encoding.md` Section 4). The check is here
    * because a record the walk reaches comes here whatever holds it: a
    * nonterminal codec's state is walked like any other value, and the literal
-   * a `/quote` holds is the record this method built.
+   * a `/quote` holds is the record this method built. A terminal codec's
+   * state is the one record the walk does not reach, and
+   * {@link #checkTerminalState} holds it to the limit instead.
    *
    * A `/`-prefixed key collides with the tag form, so an object bearing one is
    * escaped per `3-json-encoding.md` Section 6. If everything under it is
@@ -302,11 +318,16 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
    */
   static #assertKeyWithinLimit(key: string): void {
     if (!isWithinCodePointLimit(key, RECORD_KEY_LIMIT)) {
-      throw new Error(
-        `Cannot encode a record key of ${codePointCountOf(key)} code ` +
-          debugStr`points, past the limit of ${RECORD_KEY_LIMIT}: $quote${key}`,
-      );
+      throw JsonEncodeAct.#overlongKeyError(key);
     }
+  }
+
+  /** Returns the error refusing `key`, a record key past the limit. */
+  static #overlongKeyError(key: string): Error {
+    return new Error(
+      `Cannot encode a record key of ${codePointCountOf(key)} code ` +
+        debugStr`points, past the limit of ${RECORD_KEY_LIMIT}: $quote${key}`,
+    );
   }
 
   /**

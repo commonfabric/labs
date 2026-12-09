@@ -20,6 +20,7 @@ import {
   type JsonCodecValue,
   RECORD_KEY_LIMIT,
 } from "./interface.ts";
+import { overlongRecordKeyIn } from "./overlongRecordKeyIn.ts";
 import { excerptOf } from "./text-scan.ts";
 import {
   isEncodedInstance,
@@ -98,7 +99,7 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
       if (tag === CODEC_META_TAGS.quote) {
         // The literal is returned without a walk, so its keys are held to
         // the limit here, at the cost of a walk of the literal alone.
-        const overlong = JsonDecodeAct.#overlongKeyIn(rawState);
+        const overlong = overlongRecordKeyIn(rawState);
         if (overlong !== undefined) {
           return this.#reportOverlongKey(tag, overlong.key, overlong.record);
         }
@@ -308,10 +309,27 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
   }
 
   /**
+   * @inheritDoc
+   *
+   * A terminal codec's state is not walked, so a record in it is held to
+   * {@link RECORD_KEY_LIMIT} here, as one anywhere else in the text is.
+   */
+  protected override reportTerminalState(
+    tag: string,
+    state: JsonCodecValue,
+  ): FabricValue | undefined {
+    const overlong = overlongRecordKeyIn(state);
+    return (overlong === undefined)
+      ? undefined
+      : this.#reportOverlongKey(tag, overlong.key, overlong.record);
+  }
+
+  /**
    * Reports `record`, which holds `key`, a key longer than
    * {@link RECORD_KEY_LIMIT}, settled against leniency like any other
-   * malformation (`3-json-encoding.md` Section 4). `tag` is the escape the
-   * record arrived under, or the empty string for a bare one.
+   * malformation (`3-json-encoding.md` Section 4). `tag` is the escape or the
+   * terminal codec's tag the record arrived under, or the empty string for a
+   * bare one.
    *
    * The report carries a rendering of the record rather than the record
    * itself, so that a lenient result is one this format can write: the record
@@ -335,38 +353,6 @@ export class JsonDecodeAct extends BaseDecodeAct<JsonCodecValue, string> {
   static {
     Object.freeze(this);
     Object.freeze(this.prototype);
-  }
-
-  /**
-   * Returns the first key longer than {@link RECORD_KEY_LIMIT} that a record
-   * within `literal` holds, with that record, or `undefined` if there is none.
-   * `literal` is what a `/quote` holds, where every object is a record.
-   *
-   * The walk keeps its own stack rather than recursing, so that it reaches as
-   * deep as the parse that built `literal` did.
-   */
-  static #overlongKeyIn(
-    literal: JsonCodecValue,
-  ): { key: string; record: JsonCodecValue } | undefined {
-    const pending: JsonCodecValue[] = [literal];
-    while (pending.length > 0) {
-      const value = pending.pop()!;
-      if (Array.isArray(value)) {
-        for (const entry of value) {
-          pending.push(entry);
-        }
-      } else if (value !== null && typeof value === "object") {
-        const record = value as Record<string, JsonCodecValue>;
-        for (const key in record) {
-          if (!Object.hasOwn(record, key)) continue;
-          if (!isWithinCodePointLimit(key, RECORD_KEY_LIMIT)) {
-            return { key, record };
-          }
-          pending.push(record[key]!);
-        }
-      }
-    }
-    return undefined;
   }
 
   /**

@@ -382,13 +382,23 @@ describe("conformance-fixtures", () => {
       );
     });
 
-    it("throws given a record holding a key past the format's limit beside another key, or over anything but `null`", () => {
+    it("throws given a record holding a key past the format's limit beside another key, over anything but `null`, or as an instance's field", () => {
       const pastLimit = "x".repeat(
         SIZE_FLOORS_FOR_TESTING_ONLY.recordKeyLength + 1,
       );
-      for (
-        const value of [{ [pastLimit]: null, a: null }, { [pastLimit]: 1 }]
-      ) {
+      const values: readonly FabricValue[] = [
+        { [pastLimit]: null, a: null },
+        { [pastLimit]: 1 },
+        new FabricError({
+          type: "Error",
+          message: "m",
+          stack: undefined,
+          cause: undefined,
+          extras: { [pastLimit]: null },
+        }),
+        new FabricLink({ [pastLimit]: null }),
+      ];
+      for (const value of values) {
         expect(() => textWithModsOfForTestingOnly(value)).toThrow(
           "No text and mods write a record holding a key longer than the " +
             "format allows",

@@ -739,6 +739,71 @@ describe("JsonCodecEngine", () => {
       expect(probe.received).toEqual({ "/Bytes@1": "AQID" });
     });
 
+    describe("a record key in a terminal codec's state", () => {
+      // The walk descends no terminal state, so these hold a record key to
+      // the format's limit there, in a record below the state's top.
+
+      const atLimit = "x".repeat(1024);
+      const pastLimit = "x".repeat(1025);
+
+      /** A probe whose state holds a record under `key`. */
+      function keyedProbe(key: string): ProbeTerminalCodec {
+        return new (class extends ProbeTerminalCodec {
+          override encode(_value: FabricValue): JsonCodecValue {
+            return { a: [{ [key]: 1 }] };
+          }
+        })();
+      }
+
+      /** Returns the text of a probe value whose state holds `key`. */
+      function textOf(key: string): string {
+        return JsonCodecEngine.wrapEncodedValueForTesting(
+          JSON.stringify({ [`/${PROBE_TAG}`]: { a: [{ [key]: 1 }] } }),
+          true, // Possibly undecodable, which is what is tested.
+        );
+      }
+
+      it("writes and reads a key of 1,024 code points", () => {
+        const probe = keyedProbe(atLimit);
+        const engine = codecWith(probe);
+
+        expect(engine.encode(new ProbeInstance())).toBe(textOf(atLimit));
+        engine.decode(textOf(atLimit), new TestLiveEnvironment());
+        expect(probe.received).toEqual({ a: [{ [atLimit]: 1 }] });
+      });
+
+      it("throws encoding a key past 1,024 code points", () => {
+        expect(() =>
+          codecWith(keyedProbe(pastLimit)).encode(new ProbeInstance())
+        )
+          .toThrow("past the limit of 1024");
+      });
+
+      it("throws a `ProblematicStateError` decoding a key past 1,024 code points when not lenient, and hands the codec nothing", () => {
+        const probe = keyedProbe(pastLimit);
+
+        expect(() =>
+          codecWith(probe).decode(textOf(pastLimit), new TestLiveEnvironment())
+        ).toThrow(ProblematicStateError);
+        expect(probe.received).toBe(null);
+      });
+
+      it("returns a `ProblematicValue` under the codec's tag decoding a key past 1,024 code points when lenient", () => {
+        const engine = new JsonCodecEngine({
+          registry: createDefaultJsonRegistry().extend(keyedProbe(pastLimit)),
+          lenient: true,
+        });
+        const result = engine.decode(
+          textOf(pastLimit),
+          new TestLiveEnvironment(),
+        );
+
+        expect(result).toBeInstanceOf(ProblematicValue);
+        expect((result as unknown as ProblematicValue).wireTypeTag)
+          .toBe(PROBE_TAG);
+      });
+    });
+
     it("lets a terminal codec judge a state that names a tag", () => {
       // A terminal codec's state is its own business, so a tag appearing
       // inside one is just data rather than something the walker expands.

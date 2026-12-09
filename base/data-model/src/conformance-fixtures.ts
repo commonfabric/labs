@@ -589,8 +589,8 @@ function holeCountOf(entry: unknown): number | undefined {
  *   format itself decides, which no codec can be left out for, so that no text
  *   and mods write it; if a cycle closes in place of a link's payload, which
  *   no text holds as `null`; if a record holds a key longer than the format
- *   allows beside another key, or over anything but `null`, which no patch
- *   puts; or what this package's JSON encoder throws,
+ *   allows beside another key, over anything but `null`, or as an instance's
+ *   field, which no patch puts; or what this package's JSON encoder throws,
  *   refusing `value` with those replaced.
  */
 export function textWithModsOf(value: FabricValue): TextWithMods {
@@ -689,10 +689,17 @@ function replaceUntextual(
       codePointCountOf(key) > RECORD_KEY_LIMIT
     );
     if (overlong !== undefined) {
-      if (keys.length !== 1 || value[overlong] !== null) {
+      // A patch puts the record where the text holds `null`, which an
+      // instance's field, such as an error's extras or a link's payload,
+      // cannot be.
+      const holder = enclosing.at(-1);
+      const isField = holder !== undefined && !isFabricArray(holder) &&
+        !isFabricPlainObject(holder);
+      if (keys.length !== 1 || value[overlong] !== null || isField) {
         throw new Error(
           "No text and mods write a record holding a key longer than the " +
-            "format allows beside another key, or over anything but `null`.",
+            "format allows beside another key, over anything but `null`, " +
+            "or as an instance's field.",
         );
       }
       patches.push({
