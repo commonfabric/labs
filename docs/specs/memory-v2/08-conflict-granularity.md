@@ -319,7 +319,8 @@ reads stay commit dependencies
 ([cfc-stored-envelope.md](../cfc-stored-envelope.md), "Changing a tree in
 place"). Two writers of one row conflict, and two writers of different rows
 of one document do not. The transaction's read of the envelope at `["cfc"]`
-is dropped as before.
+is dropped, as it is for every transaction with no mergeable op on the
+document.
 
 Handler-initiated label introspection (`inspectConfLabel`) consumes through an
 explicit observation record rather than through the raw read, so its result
