@@ -1,6 +1,7 @@
 import {
   type AsBytes,
   type DIDKey,
+  isCanonicalEd25519DID,
   VerifierIdentity,
 } from "@commonfabric/identity";
 import { isDIDKey } from "@commonfabric/identity/did";
@@ -410,8 +411,10 @@ export async function verifyFirstPartyHttpRequest(params: {
   if (parsedAuth.proofKind !== PROOF_ALGORITHM) {
     throw authError("unsupported first-party proof algorithm");
   }
-  if (!isDIDKey(parsedAuth.did)) {
-    throw authError("first-party auth DID must be a did:key");
+  if (!isCanonicalEd25519DID(parsedAuth.did)) {
+    throw authError(
+      "first-party auth DID must be the canonical did:key of an Ed25519 key",
+    );
   }
 
   const userDid = request.headers.get(FIRST_PARTY_USER_DID_HEADER);

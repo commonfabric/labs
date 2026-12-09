@@ -6,6 +6,7 @@ import {
   Ed25519Signer,
   Ed25519Verifier,
 } from "./ed25519/index.ts";
+import { isCanonicalEd25519DID } from "./ed25519/utils.ts";
 import type { AsBytes, DIDKey, Signer, Verifier } from "./interface.ts";
 import { hash } from "./utils.ts";
 
@@ -179,9 +180,22 @@ export class VerifierIdentity<ID extends DIDKey> implements Verifier<ID> {
     return this.#inner.did();
   }
 
+  /**
+   * The verifier of the principal `did`.
+   *
+   * @throws If `did` is not the canonical `did:key` of an Ed25519 public key
+   *   outside the small-order subgroup. A small-order key verifies a signature
+   *   anyone can make, over any payload.
+   */
   static async fromDid<ID extends DIDKey>(
     did: ID,
   ): Promise<VerifierIdentity<ID>> {
+    if (!isCanonicalEd25519DID(did)) {
+      throw new RangeError(
+        `${did} is not the canonical did:key of an Ed25519 key outside the ` +
+          "small-order subgroup.",
+      );
+    }
     return new VerifierIdentity(await Ed25519Verifier.fromDid(did));
   }
 }

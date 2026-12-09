@@ -605,7 +605,21 @@ describe("first-party toolshed HTTP request proofs", () => {
       requestWithAuth(validAuthHeader("did:web:example"), {
         [FIRST_PARTY_HTTP_AUTH_HEADERS.userDid]: "did:web:example",
       }),
-      "first-party auth DID must be a did:key",
+      "first-party auth DID must be the canonical did:key of an Ed25519 key",
+    );
+
+    // The identity point's DID: a key of small order, under which the
+    // signature R = identity, S = 0 verifies over any payload.
+    const smallOrder =
+      "did:key:z6MkeXATEjyXENzBXBxgC5EHk2JE5aqd7qMGGtDpLUH1e2Sj";
+    const forged = new Uint8Array(64);
+    forged[0] = 1;
+    await expectAuthReject(
+      requestWithAuth(validAuthHeader(smallOrder), {
+        [FIRST_PARTY_HTTP_AUTH_HEADERS.userDid]: smallOrder,
+        [FIRST_PARTY_HTTP_AUTH_HEADERS.proof]: toUnpaddedBase64url(forged),
+      }),
+      "first-party auth DID must be the canonical did:key of an Ed25519 key",
     );
 
     await expectAuthReject(
