@@ -420,7 +420,10 @@ export const stateNeedTool: HarnessToolDefinition<
         person,
         intentId,
       });
-    if (released === undefined) return none(leftOut, derived);
+    // A value the release does not take is no value found, as above.
+    if (released === undefined) {
+      return unread === "none" ? none(leftOut, derived) : notRead(derived);
+    }
     if (site === null) sessions.noteReleasedToTask();
     await record("released", { evidence: [...released.integrity] });
     const held = heldNeedValue(

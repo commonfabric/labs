@@ -4191,18 +4191,24 @@ applies them in this order:
    read and `source-unread` where none was, which includes a search that sends
    no `source_status`. The tool reads each `source_status` row by its status and
    notes alone:
-   - **Left out by the person, and so not asked:** a row with status `ok` or
-     `note:` that carries the note `operator_disabled` (the person switched the
-     source off) or `no_db_path` or `no_catalog` (the person never connected it,
-     so it has no store), and no note outside those and the notes of a source
-     that was read. Such a source does not prevent `none`. The `none` answer and
-     its receipt name each in `leftOut`, as `{ source, reason }` with `reason`
-     `switched-off` or `not-connected`, in the order of the source ids, so that
-     the main agent can say what was not searched. A row whose id is not a
-     connector's id in form is not read. A store that is connected and did not
-     open (`source_store_error`, or a row that raised) is not read, and neither
-     is `no_instance_state_dir`, with which a source says the search could not
-     see the instance's stores.
+   - **Left out by the person, and so not asked:** a row that would count as
+     read (`ok`, `note:` or `warning:filter_ignored`, with no other note outside
+     those of a source that was read) and carries the note `operator_disabled`
+     or `no_db_path` or `no_catalog`. Such a source does not prevent `none`. The
+     `none` answer and its receipt name each in `leftOut`, as
+     `{ source, reason }`, in the order of the source ids, so that the main
+     agent can say what was not searched. `operator_disabled` is named
+     `switched-off`, and covers a source the person never turned on as well as
+     one they turned off. `no_db_path` and `no_catalog` are named
+     `not-connected`: the source has no store. Telegram and WhatsApp also say
+     `no_db_path` where the instance's state directory is not visible at all or
+     a path override points at the wrong place; those two cases, which are
+     unlikely, read as not connected where not read is due. iMessage and Signal
+     have no such note: with no store they answer `ok` with no hits, count as
+     read, and are not named. A row whose id is not a connector's id in form is
+     not read. A store that is connected and did not open (`source_store_error`,
+     or a row that raised) is not read, and neither is `no_instance_state_dir`,
+     with which a source says the search could not see the instance's stores.
    - **Not asked:** `skipped:filtered_out`, `skipped:not_searchable`,
      `skipped:scaffold` and `skipped:not_indexed`, and the retrieval index's own
      row (`loom.retrieval-index`) where it carries the note
@@ -4227,9 +4233,11 @@ applies them in this order:
      `none` may be due and never `none` where a source was not read.
 
    A search whose outputs say `truncated: true` has not shown all it read, so
-   nothing found in it is `failed` (`source-unanswered`) too. The tool sees only
-   the sources that have a row, and rests on CFS to send one for every source it
-   asked.
+   nothing found in it is `failed` too: `source-unanswered` where it read a
+   source, and `source-unread` where it read none. Nothing found covers a search
+   with no hits, a finder that found nothing in them, and a value the release
+   did not take. The tool sees only the sources that have a row, and rests on
+   CFS to send one for every source it asked.
 
    The count of hits on a row does not enter. A connector's row carries the
    worst status of its collections, so a row with hits and a failing status

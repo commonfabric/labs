@@ -663,8 +663,12 @@ describe("state_need", () => {
     const outcomes = [
       await state(hitless.url, OFFICE),
       await state(full.url, OFFICE, { found: { found: false } }),
-      // A value the release refuses names them too.
+      // An answer of no form, and a value the release does not take, name
+      // them too.
       await state(full.url, OFFICE, { found: "94110" }),
+      await state(full.url, OFFICE, {
+        found: { found: true, value: "1 Main St, 94110 San Francisco" },
+      }),
     ];
 
     for (const { output } of outcomes) {
@@ -727,6 +731,10 @@ describe("state_need", () => {
         await state(full.url, OFFICE, { found: { found: false } }),
         // A finder that answered nothing of the form found nothing.
         await state(full.url, OFFICE, { found: undefined }),
+        // A value the release does not take is no value found.
+        await state(full.url, OFFICE, {
+          found: { found: true, value: "1 Main St, 94110 San Francisco" },
+        }),
       ];
 
       for (const { output } of outcomes) {
@@ -750,9 +758,15 @@ describe("state_need", () => {
           },
         }),
     });
-    expect((await state(cut.url, OFFICE, { found: { found: false } })).output)
-      .toEqual(FAILED);
-    expect(receipts.at(-1)).toMatchObject({ reason: "source-unanswered" });
+    for (
+      const found of [
+        { found: false },
+        { found: true, value: "1 Main St, 94110 San Francisco" },
+      ]
+    ) {
+      expect((await state(cut.url, OFFICE, { found })).output).toEqual(FAILED);
+      expect(receipts.at(-1)).toMatchObject({ reason: "source-unanswered" });
+    }
     // What the finder found is released all the same.
     await using full = answeringWith([card()], [...READ, UNREAD[0]]);
     const found = await state(full.url, OFFICE, {
@@ -787,6 +801,9 @@ describe("state_need", () => {
       const outcomes = [
         await state(hitless.url, OFFICE),
         await state(full.url, OFFICE, { found: { found: false } }),
+        await state(full.url, OFFICE, {
+          found: { found: true, value: "1 Main St, 94110 San Francisco" },
+        }),
       ];
 
       for (const { output } of outcomes) {
