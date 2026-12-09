@@ -1,0 +1,1624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Compiled Relational Runtime — Complete Architecture Explainer</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: #f8fafc;
+      --content: #f1f5f9;
+      --card: #ffffff;
+      --sidebar: #f1f5f9;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --placeholder: #94a3b8;
+      --code-foreground: #0f172a;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --secondary: #e2e8f0;
+      --secondary-foreground: #0f172a;
+      --accent: #2563eb;
+      --link: #2563eb;
+      --success: #15803d;
+      --warning: #b45309;
+      --error: #dc2626;
+      --chart-1: #0284c7;
+      --chart-2: #7c3aed;
+      --chart-3: #d97706;
+      --chart-4: #0d9488;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #0b0f19;
+        --content: #111827;
+        --card: #161f30;
+        --sidebar: #0f172a;
+        --border: #283548;
+        --card-border: #1e293b;
+        --foreground: #f1f5f9;
+        --muted-foreground: #94a3b8;
+        --placeholder: #64748b;
+        --code-foreground: #e2e8f0;
+        --primary: #60a5fa;
+        --primary-foreground: #0b0f19;
+        --secondary: #1e293b;
+        --secondary-foreground: #f1f5f9;
+        --accent: #60a5fa;
+        --link: #60a5fa;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+        --chart-1: #38bdf8;
+        --chart-2: #a78bfa;
+        --chart-3: #fbbf24;
+        --chart-4: #2dd4bf;
+      }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { background: var(--background); color: var(--foreground); margin: 0; padding: 0.75rem; -webkit-font-smoothing: antialiased; }
+    h1, h2, h3, p, figure, pre { margin: 0; }
+    .max-w-7xl { max-width: 80rem; } .max-w-4xl { max-width: 56rem; } .mx-auto { margin-inline: auto; }
+    .w-full { width: 100%; } .w-2\.5 { width: 0.625rem; } .h-2\.5 { height: 0.625rem; } .h-4 { height: 1rem; } .h-full { height: 100%; } .h-auto { height: auto; }
+    .min-w-0 { min-width: 0; } .min-w-\[680px\] { min-width: 680px; }
+    .block { display: block; } .inline-block { display: inline-block; } .hidden { display: none; }
+    .flex { display: flex; } .flex-wrap { flex-wrap: wrap; } .items-center { align-items: center; } .items-start { align-items: flex-start; } .justify-between { justify-content: space-between; }
+    .grid { display: grid; } .grid-cols-1 { grid-template-columns: minmax(0, 1fr); }
+    .gap-1\.5 { gap: 0.375rem; } .gap-2 { gap: 0.5rem; } .gap-2\.5 { gap: 0.625rem; } .gap-3 { gap: 0.75rem; } .gap-4 { gap: 1rem; } .gap-6 { gap: 1.5rem; }
+    .p-2\.5 { padding: 0.625rem; } .p-3 { padding: 0.75rem; } .p-3\.5 { padding: 0.875rem; } .p-4 { padding: 1rem; } .p-5 { padding: 1.25rem; }
+    .px-2 { padding-inline: 0.5rem; } .px-2\.5 { padding-inline: 0.625rem; } .px-3 { padding-inline: 0.75rem; }
+    .py-0\.5 { padding-block: 0.125rem; } .py-1\.5 { padding-block: 0.375rem; } .py-2 { padding-block: 0.5rem; }
+    .pt-1 { padding-top: 0.25rem; } .pb-1\.5 { padding-bottom: 0.375rem; } .mb-1 { margin-bottom: 0.25rem; } .mt-0\.5 { margin-top: 0.125rem; } .mt-1 { margin-top: 0.25rem; }
+    .space-y-0\.5 > * + * { margin-top: 0.125rem; } .space-y-1 > * + * { margin-top: 0.25rem; } .space-y-1\.5 > * + * { margin-top: 0.375rem; }
+    .space-y-2 > * + * { margin-top: 0.5rem; } .space-y-2\.5 > * + * { margin-top: 0.625rem; } .space-y-3 > * + * { margin-top: 0.75rem; }
+    .space-y-4 > * + * { margin-top: 1rem; } .space-y-5 > * + * { margin-top: 1.25rem; } .space-y-6 > * + * { margin-top: 1.5rem; } .space-y-8 > * + * { margin-top: 2rem; }
+    .text-xs { font-size: 0.75rem; line-height: 1.1rem; } .text-sm { font-size: 0.875rem; line-height: 1.3rem; } .text-lg { font-size: 1.125rem; line-height: 1.6rem; } .text-2xl { font-size: 1.5rem; line-height: 2rem; }
+    .font-medium { font-weight: 500; } .font-semibold { font-weight: 600; } .font-bold { font-weight: 700; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .leading-relaxed { line-height: 1.625; } .tracking-tight { letter-spacing: -0.02em; } .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rounded { border-radius: 0.25rem; } .rounded-md { border-radius: 0.375rem; } .rounded-full { border-radius: 9999px; }
+    .border { border: 1px solid var(--border); } .border-b { border-bottom: 1px solid var(--card-border); }
+    .border-r-2 { border-right-width: 2px; border-right-style: solid; } .border-dashed { border-style: dashed; }
+    .border-\[var\(--border\)\] { border-color: var(--border); } .border-\[var\(--card-border\)\] { border-color: var(--card-border); } .border-\[var\(--foreground\)\] { border-color: var(--foreground); }
+    .bg-\[var\(--background\)\] { background: var(--background); } .bg-\[var\(--card\)\] { background: var(--card); } .bg-\[var\(--content\)\] { background: var(--content); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); } .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); } .text-\[var\(--primary\)\] { color: var(--primary); }
+    .accent-\[var\(--primary\)\] { accent-color: var(--primary); }
+    .relative { position: relative; } .absolute { position: absolute; } .sticky { position: sticky; } .top-0 { top: 0; } .bottom-0 { bottom: 0; } .top-4 { top: 1rem; }
+    .overflow-hidden { overflow: hidden; } .overflow-x-auto { overflow-x: auto; }
+    @media (min-width: 640px) {
+      body { padding: 1.5rem; }
+      .sm\:p-6 { padding: 1.5rem; } .sm\:p-7 { padding: 1.75rem; }
+      .sm\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sm\:text-sm { font-size: 0.875rem; line-height: 1.35rem; } .sm\:text-base { font-size: 1rem; line-height: 1.5rem; }
+      .sm\:text-xl { font-size: 1.25rem; line-height: 1.75rem; } .sm\:text-3xl { font-size: 1.875rem; line-height: 2.25rem; }
+    }
+    @media (min-width: 768px) {
+      .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .md\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .md\:grid-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1024px) {
+      .lg\:block { display: block; } .lg\:hidden { display: none; }
+      .lg\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .lg\:grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .lg\:grid-cols-12 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+      .lg\:col-span-3 { grid-column: span 3 / span 3; } .lg\:col-span-9 { grid-column: span 9 / span 9; }
+    }
+    @media (min-width: 1280px) {
+      .xl\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+    .chapter-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 0.875rem;
+      scroll-margin-top: 1.25rem;
+    }
+    .sub-box {
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      border-radius: 0.625rem;
+    }
+    .code-box {
+      background: var(--sidebar);
+      border: 1px solid var(--card-border);
+      border-radius: 0.5rem;
+      color: var(--code-foreground);
+      overflow-x: auto;
+    }
+    .alt-box {
+      background: color-mix(in srgb, var(--primary) 7%, var(--content));
+      border: 1px solid color-mix(in srgb, var(--primary) 34%, var(--border));
+      border-radius: 0.625rem;
+    }
+    .why-win-box {
+      background: color-mix(in srgb, var(--success) 10%, var(--content));
+      border: 1px solid color-mix(in srgb, var(--success) 40%, var(--border));
+      border-radius: 0.5rem;
+    }
+    .warn-box {
+      background: color-mix(in srgb, var(--warning) 11%, var(--content));
+      border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border));
+      border-radius: 0.5rem;
+    }
+    .badge-p1 {
+      background: color-mix(in srgb, var(--chart-1) 16%, transparent);
+      border: 1px solid color-mix(in srgb, var(--chart-1) 46%, transparent);
+    }
+    .badge-p2 {
+      background: color-mix(in srgb, var(--chart-2) 16%, transparent);
+      border: 1px solid color-mix(in srgb, var(--chart-2) 46%, transparent);
+    }
+    .badge-p3 {
+      background: color-mix(in srgb, var(--chart-3) 16%, transparent);
+      border: 1px solid color-mix(in srgb, var(--chart-3) 46%, transparent);
+    }
+    .badge-p4 {
+      background: color-mix(in srgb, var(--chart-4) 16%, transparent);
+      border: 1px solid color-mix(in srgb, var(--chart-4) 46%, transparent);
+    }
+    .badge-win {
+      background: color-mix(in srgb, var(--success) 18%, transparent);
+      border: 1px solid color-mix(in srgb, var(--success) 52%, transparent);
+    }
+    .toc-link {
+      display: block;
+      padding: 0.4rem 0.65rem;
+      border-radius: 0.45rem;
+      color: var(--muted-foreground);
+      border-inline-start: 2px solid transparent;
+      text-decoration: none;
+      transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    .toc-link:hover {
+      color: var(--foreground);
+      background: var(--content);
+    }
+    .toc-link[aria-current="true"] {
+      color: var(--foreground);
+      font-weight: 600;
+      background: color-mix(in srgb, var(--primary) 12%, transparent);
+      border-inline-start-color: var(--primary);
+    }
+    .diagram-frame {
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      border-radius: 0.625rem;
+      overflow-x: auto;
+      padding: 0.875rem;
+    }
+    .pill-toggle {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted-foreground);
+      border-radius: 9999px;
+      padding: 0.3rem 0.75rem;
+      cursor: pointer;
+    }
+    .pill-toggle[aria-pressed="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .data-table th,
+    .data-table td {
+      padding: 0.55rem 0.65rem;
+      border-bottom: 1px solid var(--card-border);
+      text-align: left;
+      vertical-align: top;
+    }
+    .data-table thead th {
+      background: var(--sidebar);
+      font-weight: 600;
+    }
+    .dot-main { background: var(--error); }
+    .dot-p1 { background: var(--chart-1); }
+    .dot-p2 { background: var(--chart-2); }
+    .dot-p3 { background: var(--chart-3); }
+    .dot-p4 { background: var(--chart-4); }
+    .dot-win { background: var(--success); }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-3 sm:p-6">
+  <div class="max-w-7xl mx-auto space-y-6">
+    <!-- HERO HEADER -->
+    <header class="chapter-card p-5 sm:p-7 space-y-4">
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span class="px-2.5 py-0.5 rounded-full badge-win font-semibold">Unified Architecture Blueprint</span>
+        <span class="font-mono text-[var(--muted-foreground)]">docs/plans/compiled-relational-runtime.md</span>
+      </div>
+      <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">The Compiled Relational Runtime: Top-to-Bottom Architecture Explainer</h1>
+      <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed max-w-4xl">
+        Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. This explainer walks through every layer of the unified redesign—from TypeScript compilation and the zero-<code class="font-mono">unsafe</code> safe-Rust SSA VM down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, server-driven cold loads, and <code class="font-mono">&lt;TrustedSurface&gt;</code> verification—contrasting the four independent proposals at each seam and explaining why the chosen design wins.
+      </p>
+
+      <!-- Proposal Legend Strip -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1 text-xs">
+        <div class="sub-box p-2.5 space-y-0.5">
+          <div class="flex items-center gap-1.5 font-semibold"><span class="inline-block w-2.5 h-2.5 rounded-full dot-p1"></span>P1: First-Principles</div>
+          <div class="font-mono text-[var(--muted-foreground)] truncate">origin/runtime_redesign_first_principles</div>
+          <div class="text-[var(--muted-foreground)]">Binary layouts, <code class="font-mono">TrustGate</code> CNF, Witness-Cone UI, per-branch ratchets.</div>
+        </div>
+        <div class="sub-box p-2.5 space-y-0.5">
+          <div class="flex items-center gap-1.5 font-semibold"><span class="inline-block w-2.5 h-2.5 rounded-full dot-p2"></span>P2: Compiled-IFC</div>
+          <div class="font-mono text-[var(--muted-foreground)] truncate">origin/berni/compiled-ifc-runtime-proposal</div>
+          <div class="text-[var(--muted-foreground)]">Safe-Rust SSA VM, Single-WAL MMR + <code class="font-mono">LtHash</code>, DBSP commutativity, Lit bridge.</div>
+        </div>
+        <div class="sub-box p-2.5 space-y-0.5">
+          <div class="flex items-center gap-1.5 font-semibold"><span class="inline-block w-2.5 h-2.5 rounded-full dot-p3"></span>P3: Performance-First</div>
+          <div class="font-mono text-[var(--muted-foreground)] truncate">origin/claude/labs-runtime-perf-redesign-6ebb4c</div>
+          <div class="text-[var(--muted-foreground)]">221-pattern census, <code class="font-mono">pattern()</code> lowering, Legacy Nodes, <code class="font-mono">notice</code>s, timing math.</div>
+        </div>
+        <div class="sub-box p-2.5 space-y-0.5">
+          <div class="flex items-center gap-1.5 font-semibold"><span class="inline-block w-2.5 h-2.5 rounded-full dot-p4"></span>P4: Demand-Compiled</div>
+          <div class="font-mono text-[var(--muted-foreground)] truncate">codex/demand-compiled-runtime-plan</div>
+          <div class="text-[var(--muted-foreground)]">Virtualized <code class="font-mono">Cell</code>s, named universes, exact CFC §6.3/§8.12.10/§8.17, quorum recovery.</div>
+        </div>
+      </div>
+
+      <!-- Mobile Quick Jump -->
+      <div class="lg:hidden pt-1">
+        <label for="mobile-jump" class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Jump to architecture layer:</label>
+        <select id="mobile-jump" class="w-full px-3 py-2 rounded-md border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs">
+          <option value="#ch0">0. The 99% Runtime Tax &amp; ≥100× Performance Contract</option>
+          <option value="#ch1">1. Authoring Surface &amp; AOT Compiler Pipeline (PlanBundle)</option>
+          <option value="#ch2">2. Linear-Time Verifier &amp; Safe-Rust SSA Bytecode VM</option>
+          <option value="#ch3">3. Object Capabilities, Timing Contract &amp; Statements</option>
+          <option value="#ch4">4. Storage Engine: TupleStore, Single-WAL MMR &amp; LtHash</option>
+          <option value="#ch5">5. Split Interned CFC Engine &amp; Two-Stage TrustGate</option>
+          <option value="#ch6">6. Clearance-Sound IVM, 5 Pull States &amp; Federated Mesh</option>
+          <option value="#ch7">7. Server Cold-Load Modes (A/B/C), Lit UI &amp; cf-iframe</option>
+          <option value="#ch8">8. Rebaseable Optimism &amp; &lt;50 µs &lt;TrustedSurface&gt;</option>
+          <option value="#ch9">9. Split Monotone Planes, Undo vs. §8.12.10 &amp; Evolution</option>
+          <option value="#ch10">10. Interactive Simulator, Tradeoffs &amp; Phase 0 Gates</option>
+        </select>
+      </div>
+    </header>
+
+    <!-- TWO-COLUMN LAYOUT: STICKY TOC + FULL TOP-TO-BOTTOM MONOGRAPH -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <nav aria-label="Architecture chapters" class="hidden lg:block lg:col-span-3 sticky top-4 chapter-card p-3.5 space-y-1 text-xs">
+        <div class="px-2 pb-1.5 mb-1 border-b border-[var(--card-border)] font-semibold text-[var(--foreground)]">Architecture Layers</div>
+        <a class="toc-link" href="#ch0" aria-current="true">0. The 99% Tax &amp; Performance Contract</a>
+        <a class="toc-link" href="#ch1">1. Legal TS Surface &amp; AOT Compiler</a>
+        <a class="toc-link" href="#ch2">2. Plan Verifier &amp; Safe-Rust SSA VM</a>
+        <a class="toc-link" href="#ch3">3. Capabilities, Timing &amp; Statements</a>
+        <a class="toc-link" href="#ch4">4. Single-WAL MMR, 4-Tier Store &amp; LtHash</a>
+        <a class="toc-link" href="#ch5">5. Split Interned CFC &amp; TrustGate</a>
+        <a class="toc-link" href="#ch6">6. Demand IVM, Pulls &amp; Federated Mesh</a>
+        <a class="toc-link" href="#ch7">7. Server Cold Loads, Lit UI &amp; Iframes</a>
+        <a class="toc-link" href="#ch8">8. Rebaseable Optimism &amp; Trusted UI</a>
+        <a class="toc-link" href="#ch9">9. Timeline Planes, Undo/PITR &amp; Evolution</a>
+        <a class="toc-link" href="#ch10">10. Simulator, Tradeoffs &amp; Process Rules</a>
+      </nav>
+
+      <main class="lg:col-span-9 space-y-8 min-w-0">
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 0: THE 99% TAX & PERFORMANCE CONTRACT                    -->
+        <!-- ================================================================ -->
+        <section id="ch0" aria-labelledby="h-ch0" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 0 • PROBLEM DIAGNOSIS &amp; PHYSICAL BUDGETS</div>
+            <h2 id="h-ch0" class="text-lg sm:text-xl font-bold">Why Today's Runtime Spends 99% of Time Outside Pattern Code—and the ≥100× Contract</h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            Two years ago, Common Fabric made a pragmatic bet: language models could reliably generate ordinary JavaScript and JSX, so the runtime accepted arbitrary JS closures over untyped JSON envelopes (<code class="font-mono">{ value, cfc, internal }</code>). Measurements on an idle 18-core Apple M5 Max (<code class="font-mono">Deno 2.9.8</code>) and production profiles reveal that raw SQLite reads take <code class="font-mono">~5 µs/doc</code> and pattern logic itself consumes only <strong>0.07%–2.8% of CPU</strong>. The remaining <strong>97%–99.9%</strong> is structural tax caused by five interlocking mechanisms required whenever the runtime cannot see inside a pattern before running it:
+          </p>
+
+          <div class="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">1. Schema Walks</div>
+              <p class="text-[var(--muted-foreground)]">Every read, write diff, and watch walks recursive JSON Schemas (<code class="font-mono">83,133</code> nodes visited to read 2 scalars/row).</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">2. Forensic CFC</div>
+              <p class="text-[var(--muted-foreground)]">Proxies log every read path and <code class="font-mono">prepare.ts</code> (~14.9k LOC) reconstructs flow labels &amp; SHA-256 digests per commit.</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">3. Stored Derivations</div>
+              <p class="text-[var(--muted-foreground)]">Every <code class="font-mono">computed</code> and <code class="font-mono">[UI]</code> VDOM node commits to SQLite (<code class="font-mono">6,579</code> commits on one poll render; <code class="font-mono">1,608</code> burst conflicts).</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">4. Sub-Piece Lists</div>
+              <p class="text-[var(--muted-foreground)]">List <code class="font-mono">.map()</code> spawns an isolated sub-piece &amp; scheduler graph per row (<code class="font-mono">5,504</code> VDOM sinks for 30 chat messages).</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">5. SES &amp; JSON Churn</div>
+              <p class="text-[var(--muted-foreground)]">Cold load re-parses JS ASTs (<code class="font-mono">78 ms</code>), crosses SES proxies (<code class="font-mono">230–355 µs</code>), and runs <code class="font-mono">deepFreeze</code> + JSON patches.</p>
+            </div>
+          </div>
+
+          <!-- DIAGRAM 1: TOP-TO-BOTTOM SYSTEM STACK -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 340" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg1-title">
+                <title id="svg1-title">Top-to-bottom architecture diagram of the Compiled Relational Runtime</title>
+                <defs>
+                  <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)"/>
+                  </marker>
+                </defs>
+                <!-- Row 1: Authoring -> Compiler -> PlanBundle -> Verifier -->
+                <rect x="14" y="16" width="175" height="68" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="26" y="38" fill="var(--primary)" font-size="12" font-weight="700">1. Legal TypeScript + JSX</text>
+                <text x="26" y="55" fill="var(--foreground)" font-size="12">pattern / computed / handler</text>
+                <text x="26" y="71" fill="var(--muted-foreground)" font-size="12">+ Relation, Statement, Rule</text>
+
+                <line x1="189" y1="50" x2="215" y2="50" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <rect x="218" y="16" width="175" height="68" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="230" y="38" fill="var(--primary)" font-size="12" font-weight="700">Untrusted AOT Compiler</text>
+                <text x="230" y="55" fill="var(--foreground)" font-size="12">oxc_parser + warm tsgo</text>
+                <text x="230" y="71" fill="var(--muted-foreground)" font-size="12">&lt;15 ms • .fabi summaries</text>
+
+                <line x1="393" y1="50" x2="419" y2="50" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <rect x="422" y="16" width="185" height="68" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5"/>
+                <text x="434" y="38" fill="var(--primary)" font-size="12" font-weight="700">Content-Hashed PlanBundle</text>
+                <text x="434" y="55" fill="var(--foreground)" font-size="12">GraphIR + TypedSSA (2–15 KB)</text>
+                <text x="434" y="71" fill="var(--muted-foreground)" font-size="12">UiSurfaceManifest + LegacyNode</text>
+
+                <line x1="607" y1="50" x2="633" y2="50" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <rect x="636" y="16" width="170" height="68" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5"/>
+                <text x="648" y="38" fill="var(--success)" font-size="12" font-weight="700">2. Trusted Plan Verifier</text>
+                <text x="648" y="55" fill="var(--foreground)" font-size="12">~2k LOC Safe Rust (&lt;1 ms)</text>
+                <text x="648" y="71" fill="var(--muted-foreground)" font-size="12">Types, Ocap, Fuel, §8.9.1 Flow</text>
+
+                <!-- Arrow down into Server Actor -->
+                <line x1="721" y1="84" x2="721" y2="112" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <!-- Row 2: Server / Enclave Core Box -->
+                <rect x="14" y="115" width="792" height="106" rx="10" fill="var(--sidebar)" stroke="var(--border)"/>
+                <text x="28" y="136" fill="var(--foreground)" font-size="12" font-weight="700">Per-Space Safe-Rust Actor (Server / Attested Confidential Enclave — ~20k–25k LOC Core Security TCB)</text>
+
+                <rect x="28" y="146" width="182" height="62" rx="6" fill="var(--card)" stroke="var(--border)"/>
+                <text x="38" y="165" fill="var(--chart-2)" font-size="12" font-weight="700">Zero-Unsafe SSA VM (~3k)</text>
+                <text x="38" y="181" fill="var(--foreground)" font-size="12">Single sequencer • CapSlots</text>
+                <text x="38" y="197" fill="var(--muted-foreground)" font-size="12">Dual (pc_conf, pc_integ) regs</text>
+
+                <rect x="222" y="146" width="186" height="62" rx="6" fill="var(--card)" stroke="var(--border)"/>
+                <text x="232" y="165" fill="var(--chart-1)" font-size="12" font-weight="700">Split Interned CFC Adapter</text>
+                <text x="232" y="181" fill="var(--foreground)" font-size="12">ConfClassId + IntegRecord</text>
+                <text x="232" y="197" fill="var(--muted-foreground)" font-size="12">TrustGate -&gt; Spec Kernel</text>
+
+                <rect x="420" y="146" width="186" height="62" rx="6" fill="var(--card)" stroke="var(--border)"/>
+                <text x="430" y="165" fill="var(--chart-3)" font-size="12" font-weight="700">Tier-1 / Tier-2 Demand IVM</text>
+                <text x="430" y="181" fill="var(--foreground)" font-size="12">MVCC probes • EffectiveMask</text>
+                <text x="430" y="197" fill="var(--muted-foreground)" font-size="12">TZ/Expiry frontiers • Rules</text>
+
+                <rect x="618" y="146" width="174" height="62" rx="6" fill="var(--card)" stroke="var(--border)"/>
+                <text x="628" y="165" fill="var(--chart-4)" font-size="12" font-weight="700">TupleStore &amp; space.sec</text>
+                <text x="628" y="181" fill="var(--foreground)" font-size="12">SQLite WAL -&gt; MMR + LtHash</text>
+                <text x="628" y="197" fill="var(--muted-foreground)" font-size="12">4-Tier tuples • .uhot • 2f+1</text>
+
+                <!-- Arrows down to Federation & Client -->
+                <line x1="210" y1="221" x2="210" y2="252" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+                <line x1="560" y1="221" x2="560" y2="252" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <!-- Row 3: Federated Mesh + Browser Client -->
+                <rect x="14" y="255" width="350" height="72" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="26" y="276" fill="var(--primary)" font-size="12" font-weight="700">6. Co-Hosted &amp; Federated Server Mesh (mTLS/QUIC)</text>
+                <text x="26" y="293" fill="var(--foreground)" font-size="12">Co-hosted: 100 spaces in ≤5 ms across worker cores</text>
+                <text x="26" y="310" fill="var(--muted-foreground)" font-size="12">WAN: 0-RTT leased mirrors • 1-RTT shipped SubPlans</text>
+
+                <rect x="380" y="255" width="426" height="72" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5"/>
+                <text x="392" y="276" fill="var(--success)" font-size="12" font-weight="700">7–8. Cold-Load Stream + Browser Replica (1 Shared VM .wasm)</text>
+                <text x="392" y="293" fill="var(--foreground)" font-size="12">Auth DSD HTML / Slot Frames • Lit SlotBindingHandle • @virtualFor</text>
+                <text x="392" y="310" fill="var(--muted-foreground)" font-size="12">Confirmed ⊕ Rebase(pending_ring) • Top-Layer &lt;dialog&gt; Witness-Cone</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 0.1 — End-to-end data and execution path across compilation, safe-Rust per-space actors, federated QUIC mirrors, and hybrid browser rendering.</figcaption>
+          </figure>
+
+          <!-- Performance Contract Summary Tables -->
+          <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 text-xs">
+            <div class="sub-box p-3.5 space-y-2 overflow-x-auto">
+              <div class="font-semibold text-sm">Client End-to-End Contract (50 ms RTT, Enforced CFC, Durable WAL)</div>
+              <table class="data-table">
+                <thead>
+                  <tr><th>User Journey</th><th>Today (<code class="font-mono">main</code>)</th><th>Target (med / p95)</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Cold open: existing <code class="font-mono">Home</code> or Room (parked, empty cache)</td><td class="font-mono">4.3 s – 22.8 s</td><td class="font-mono font-semibold">250 / 500 ms</td></tr>
+                  <tr><td>First-time <code class="font-mono">Home</code> creation + usable onboarding</td><td class="font-mono">13.6 s – 16.7 s</td><td class="font-mono font-semibold">500 ms / 1.0 s</td></tr>
+                  <tr><td>Shared CRUD (author gesture → Viewer 2 committed DOM)</td><td class="font-mono">300 ms – 3+ s</td><td class="font-mono font-semibold">100 / 250 ms</td></tr>
+                  <tr><td>Local feedback / Durable confirm / 3-viewer settle</td><td class="font-mono">150 ms – 11.6 s</td><td class="font-mono font-semibold">1 frame / 100 / 150 ms</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="sub-box p-3.5 space-y-2 overflow-x-auto">
+              <div class="font-semibold text-sm">Server-Only, Pull &amp; Federated Contract (≥100× Over Today)</div>
+              <table class="data-table">
+                <thead>
+                  <tr><th>Server / Federation Regime</th><th>Today (<code class="font-mono">main</code>)</th><th>Target (med / p95)</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Single event compute / w/ <code class="font-mono">fdatasync</code> / 100-event burst</td><td class="font-mono">14–210 ms / 11.6–28.7 s</td><td class="font-mono font-semibold">0.2 / 1.5 / 25 ms</td></tr>
+                  <tr><td>Pulls: <code class="font-mono">Maintained</code> / <code class="font-mono">Parked</code> skip / <code class="font-mono">Parked</code> 50-Δ / <code class="font-mono">COLD</code> wake</td><td class="font-mono">8 ms – 22.8 s</td><td class="font-mono font-semibold">0.1 / 0.02 / 1.0 / 15 ms</td></tr>
+                  <tr><td>Co-hosted cross-space: 2-space join / 100-space fan-out</td><td class="font-mono">30–150 ms / 6.3 s</td><td class="font-mono font-semibold">0.3 ms / 5.0 ms</td></tr>
+                  <tr><td>Federated (50 ms WAN): leased read / push / 20-space pull</td><td class="font-mono">0.3–3 s / 2–15 s / 5–30 s</td><td class="font-mono font-semibold">0.5 / 30 / 55 ms</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 1: AUTHORING SURFACE & AOT COMPILER                      -->
+        <!-- ================================================================ -->
+        <section id="ch1" aria-labelledby="h-ch1" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 1 • AUTHORING &amp; COMPILATION</div>
+            <h2 id="h-ch1" class="text-lg sm:text-xl font-bold">Legal TypeScript + JSX Lowered Ahead of Time to a Static <code class="font-mono">PlanBundle</code></h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            Restricting what patterns may express does not win by speeding up pattern JavaScript—pattern JS is already under <code class="font-mono">3%</code> of run time. It wins by making <strong>every relation schema, dependency edge, view template, and CFC label derivation static data in a <code class="font-mono">PlanBundle</code></strong>. A census of <strong>221 real pattern files</strong> (<code class="font-mono">1,310</code> reactive callbacks, <code class="font-mono">697</code> handlers) showed that <code class="font-mono">97%</code> of reactive callbacks have no loop, reassignment, <code class="font-mono">try</code>, or write; zero files use classes, <code class="font-mono">async</code>/promises, or timers; <code class="font-mono">10–16%</code> use pure local mutation/loops (e.g., Scrabble board scoring); and only <code class="font-mono">3–5%</code> perform writes inside reactive <code class="font-mono">lift</code>s (such as <code class="font-mono">backlinks-index.tsx</code>).
+          </p>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+            <div class="space-y-1.5">
+              <div class="font-semibold">What the Agent / Author Writes (Legal TypeScript + JSX)</div>
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0" role="region" aria-label="Authoring TypeScript example"><code>import { computed, handler, pattern, Relation, Statement, UI } from "commonfabric";
+
+export default pattern&lt;Input, Output&gt;(({ orders, glazes, ratings }) =&gt; {
+  const open = computed(() =&gt;
+    orders.where(o =&gt; !o.pickedUp)
+          .withAspect("myRating", ratings, { accept: "currentUser" })
+  );
+  const byGlaze = computed(() =&gt; open.groupBy(o =&gt; o.glazeId).count());
+
+  const pickUp = handler&lt;{ order: WriteCap&lt;Order&gt; }&gt;(({ order }, ctx) =&gt; {
+    if (order.get().pickedUp) throw new Refusal("already picked up");
+    order.update({ pickedUp: true, pickedUpAt: ctx.eventTimeSec });
+  });
+
+  return {
+    [UI]: (
+      &lt;cf-vstack&gt;
+        {glazes.map(g =&gt; &lt;GlazeBadge glaze={g} total={byGlaze.get(g.id)} /&gt;)}
+        {open.map(o =&gt; &lt;cf-button onClick={pickUp({ order: o })}&gt;{o.title}&lt;/cf-button&gt;)}
+      &lt;/cf-vstack&gt;
+    ),
+    open, pickUp,
+  };
+});</code></pre>
+            </div>
+            <div class="space-y-1.5">
+              <div class="font-semibold">What <code class="font-mono">oxc_parser</code> + Warm <code class="font-mono">tsgo</code> Emits (&lt;15 ms → <code class="font-mono">PlanBundle</code>)</div>
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0" role="region" aria-label="Compiled PlanBundle outline"><code>PlanBundle blake3:9a4f… (8.4 KB binary, evaluated ONCE at compile time)
+├─ Schemas &amp; Caps:
+│   orders: Relation&lt;Order&gt; [read, write(pickedUp, pickedUpAt)]
+│   ratings: Statement&lt;Rating, skipPolicy="audited"&gt; [read]
+├─ GraphIR (Set-Oriented Dataflow — 0 sub-pieces per row!):
+│   op1 = Filter(orders, ssa_fn#1[reads: pickedUp])
+│   op2 = LeftJoinAspect(op1, ratings, accept=CurrentUser)   // Tier-2 fallback
+│   op3 = GroupCount(op1, key=glazeId, mode=FailDefault)     // Tier-1 stratified
+├─ TypedSSA Kernels &amp; Handlers:
+│   h_pickUp(cap_slot#0) [fuel=400, reads={Order.pickedUp},
+│                         writes={Order.pickedUp, Order.pickedUpAt}]
+├─ Static CFC Equations:
+│   op1.shape = Order.shape ⊔ Order.pickedUp.effective
+│   h_pickUp.writeFit = STATIC_PASS (verified before install!)
+└─ UiSurfaceManifest:
+    template#1 &lt;cf-vstack&gt; + keyed_list(glazes) + keyed_list(op2)</code></pre>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">Set-Oriented Sub-Plans</div>
+              <p class="text-[var(--muted-foreground)]">Mapping a sub-pattern over 10,000 topics emits <strong>one parameterized operator</strong> over the relation—not 10,000 closure graphs. Child state rows do not exist until a handler writes them.</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">Virtualized <code class="font-mono">Cell</code> Interfaces</div>
+              <p class="text-[var(--muted-foreground)]"><code class="font-mono">Cell</code> remains the external composition handle (stable identity + schema + authority), while internal reactive wires allocate zero documents or scheduler objects.</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">Per-Callback Legacy Nodes</div>
+              <p class="text-[var(--muted-foreground)]">Any unmigrated dynamic JS callback wraps in a <code class="font-mono">LegacyCompartmentNode</code> inside the plan (SES, conservative all-input join label) so 100% of patterns run on day one.</p>
+            </div>
+          </div>
+
+          <!-- DIAGRAM 1B: SUB-PIECE MULTIPLICATION VS SET-ORIENTED PLANBUNDLE -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 190" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg1b-title">
+                <title id="svg1b-title">Comparison of today's O(N) sub-piece-per-item instantiation versus compiled set-oriented sub-plan application</title>
+                <!-- Left: Today O(N) sub-pieces -->
+                <rect x="14" y="14" width="382" height="162" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.4"/>
+                <text x="26" y="36" fill="var(--error)" font-size="12" font-weight="700">Today: items.map(RowPattern) -&gt; O(N) Live Sub-Pieces</text>
+                <rect x="26" y="48" width="110" height="58" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="34" y="66" fill="var(--foreground)" font-size="12" font-weight="600">Sub-Piece #1</text>
+                <text x="34" y="82" fill="var(--muted-foreground)" font-size="12">Closures + Cells</text>
+                <text x="34" y="97" fill="var(--muted-foreground)" font-size="12">+ [UI] VDOM docs</text>
+
+                <rect x="146" y="48" width="110" height="58" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="154" y="66" fill="var(--foreground)" font-size="12" font-weight="600">Sub-Piece #2</text>
+                <text x="154" y="82" fill="var(--muted-foreground)" font-size="12">Closures + Cells</text>
+                <text x="154" y="97" fill="var(--muted-foreground)" font-size="12">+ [UI] VDOM docs</text>
+
+                <rect x="266" y="48" width="118" height="58" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="274" y="66" fill="var(--foreground)" font-size="12" font-weight="600">… Sub-Piece #N</text>
+                <text x="274" y="82" fill="var(--muted-foreground)" font-size="12">~2.1–26 MB/item</text>
+                <text x="274" y="97" fill="var(--muted-foreground)" font-size="12">5,504 sinks @ 30!</text>
+
+                <text x="26" y="130" fill="var(--muted-foreground)" font-size="12">Operator count &amp; scheduler graph grow linearly with data N;</text>
+                <text x="26" y="147" fill="var(--muted-foreground)" font-size="12">each row re-hashes schemas and commits derived documents.</text>
+
+                <!-- Right: Unified PlanBundle O(1) operators -->
+                <rect x="414" y="14" width="392" height="162" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5"/>
+                <text x="426" y="36" fill="var(--success)" font-size="12" font-weight="700">Unified PlanBundle: O(1) Operators, State Only in Rows</text>
+                <rect x="426" y="48" width="175" height="58" rx="5" fill="var(--content)" stroke="var(--primary)"/>
+                <text x="435" y="66" fill="var(--primary)" font-size="12" font-weight="700">1 ApplySubPlan Op</text>
+                <text x="435" y="82" fill="var(--foreground)" font-size="12">Fixed by source text,</text>
+                <text x="435" y="97" fill="var(--muted-foreground)" font-size="12">independent of N!</text>
+
+                <line x1="601" y1="77" x2="625" y2="77" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <rect x="628" y="48" width="166" height="58" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="637" y="66" fill="var(--foreground)" font-size="12" font-weight="700">Binary Relation Rows</text>
+                <text x="637" y="82" fill="var(--muted-foreground)" font-size="12">&lt;500 B/row • lazy child</text>
+                <text x="637" y="97" fill="var(--muted-foreground)" font-size="12">state • ~40 DOM rows</text>
+
+                <text x="426" y="130" fill="var(--foreground)" font-size="12">Instantiating a pattern inserts 1 row; 10,000 items share 1</text>
+                <text x="426" y="147" fill="var(--muted-foreground)" font-size="12">operator plan, 1 template, and 1 keyset @virtualFor window.</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 1.1 — Set-oriented sub-plan compilation decouples operator and subscription counts from collection size <code class="font-mono">N</code>.</figcaption>
+          </figure>
+
+          <!-- ALTERNATIVES CALLOUT -->
+          <div class="alt-box p-4 space-y-2.5 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why This Choice Wins</div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div class="sub-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-p2 font-semibold">P2 Alternative</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Originally explored a custom <code class="font-mono">Fabric-TS</code> DSL + Jif static IFC, then pivoted to strict TS builders (<code class="font-mono">aspect</code>/<code class="font-mono">view</code>/<code class="font-mono">action</code>) without per-node SES fallback—requiring upfront pattern rewrites.</p>
+              </div>
+              <div class="sub-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-p1 font-semibold">P1 Alternative</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Introduced CTS (<code class="font-mono">EntityQuery</code>, <code class="font-mono">StandingDutySpec</code>) with a piece-boundary <code class="font-mono">BridgeMembrane</code>, meaning one unlowerable helper forced the entire piece back onto the legacy engine.</p>
+              </div>
+              <div class="why-win-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-win font-semibold">Why P3 + P4 + P1/P2 Wins</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Keeping legal TS <code class="font-mono">pattern()</code> syntax (P3) + virtualized <code class="font-mono">Cell</code>s (P4) + typed <code class="font-mono">Relation</code>/<code class="font-mono">Statement</code>/<code class="font-mono">Rule</code> imports preserves LSP, <code class="font-mono">tsgo</code> (&lt;15 ms), and LLM fluency while per-node Legacy Nodes avoid a flag day.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 2: VERIFIER & SAFE-RUST SSA BYTECODE VM                  -->
+        <!-- ================================================================ -->
+        <section id="ch2" aria-labelledby="h-ch2" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 2 • EXECUTION SUBSTRATE &amp; ENCLAVE TCB</div>
+            <h2 id="h-ch2" class="text-lg sm:text-xl font-bold">Untrusted Compiler, ~2k-LOC Verifier &amp; ~3k-LOC Zero-<code class="font-mono">unsafe</code> Safe-Rust SSA VM</h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            The compiler is completely untrusted. Every <code class="font-mono">PlanBundle</code> passes through a <strong>~2k-LOC linear-time Plan Verifier</strong> (<code class="font-mono">&lt; 1 ms</code>) before installation, proving SSA register type safety, capability origins (no string/hash-to-reference coercion, no space enumeration), deterministic fuel bounds, handler read/write set covers, and CFC §8.9.1 flow derivations. Verified scalar kernels and transactions execute directly inside a <strong>~3k-LOC zero-<code class="font-mono">unsafe</code> safe-Rust SSA Bytecode VM</strong>—running natively inside server/enclave actors and compiling once into <strong>one shared, cached browser <code class="font-mono">.wasm</code></strong> that loads <code class="font-mono">2–15 KB</code> plans in <code class="font-mono">~100 ns</code>.
+          </p>
+
+          <!-- DIAGRAM 2: SSA VM ARCHITECTURE & TCB COMPARISON -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 265" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg2-title">
+                <title id="svg2-title">Internal register architecture of the safe-Rust SSA Bytecode VM alongside TCB line-of-code comparison</title>
+                <!-- Left: SSA VM internals -->
+                <rect x="12" y="14" width="490" height="236" rx="10" fill="var(--card)" stroke="var(--border)"/>
+                <text x="26" y="36" fill="var(--primary)" font-size="12" font-weight="700">Inside One Safe-Rust SSA Bytecode VM Turn (~100 ns instantiation, 0 GC)</text>
+
+                <rect x="26" y="48" width="220" height="86" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="36" y="67" fill="var(--foreground)" font-size="12" font-weight="700">Typed SSA Registers + Sidecars</text>
+                <text x="36" y="85" fill="var(--code-foreground)" font-size="12" font-family="monospace">r0: Val | (ConfClass#4, Integ#9)</text>
+                <text x="36" y="102" fill="var(--code-foreground)" font-size="12" font-family="monospace">r1: CapSlot(2) | linkConf=#12</text>
+                <text x="36" y="120" fill="var(--muted-foreground)" font-size="12">pc_push / pc_pop dual (conf, integ)</text>
+
+                <rect x="260" y="48" width="228" height="86" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="270" y="67" fill="var(--foreground)" font-size="12" font-weight="700">Kernel Ocap Table &amp; TxOverlay</text>
+                <text x="270" y="85" fill="var(--muted-foreground)" font-size="12">• Bytecode sees CapSlot idx, never</text>
+                <text x="270" y="101" fill="var(--muted-foreground)" font-size="12">  raw 128-bit EntityId bytes</text>
+                <text x="270" y="119" fill="var(--muted-foreground)" font-size="12">• In-turn read-your-own-writes</text>
+
+                <rect x="26" y="146" width="462" height="90" rx="6" fill="var(--sidebar)" stroke="var(--card-border)"/>
+                <text x="36" y="166" fill="var(--success)" font-size="12" font-weight="700">Pinned Deterministic Intrinsics &amp; TCB Services (execution_profile_cid)</text>
+                <text x="36" y="184" fill="var(--foreground)" font-size="12">• Dual UTF-8 (1-bit is_ascii) + UTF-16 offset ops • Linear RE2 regex • is_rgi_emoji</text>
+                <text x="36" y="202" fill="var(--foreground)" font-size="12">• Pinned TzdbSnapshot &amp; UnicodeData • Replay-stable child IDs • Event-seeded entropy</text>
+                <text x="36" y="220" fill="var(--muted-foreground)" font-size="12">• TCB llmDialog + schemaSanitizePromptInjection + 0-commit 60fps cleared WS tokens</text>
+
+                <!-- Right: TCB LOC Comparison -->
+                <rect x="518" y="14" width="290" height="236" rx="10" fill="var(--card)" stroke="var(--border)"/>
+                <text x="532" y="36" fill="var(--foreground)" font-size="12" font-weight="700">Enclave Execution TCB Size</text>
+
+                <text x="532" y="64" fill="var(--muted-foreground)" font-size="12">Today (Deno + V8 JIT + SES):</text>
+                <rect x="532" y="71" width="260" height="22" rx="4" fill="var(--error)"/>
+                <text x="540" y="86" fill="var(--primary-foreground)" font-size="12" font-weight="700">&gt; 2,000,000 LOC (Dynamic JIT)</text>
+
+                <text x="532" y="118" fill="var(--muted-foreground)" font-size="12">P1 (Wasmtime + Cranelift JIT):</text>
+                <rect x="532" y="125" width="165" height="22" rx="4" fill="var(--chart-1)"/>
+                <text x="540" y="140" fill="var(--primary-foreground)" font-size="12" font-weight="700">~400,000+ LOC</text>
+
+                <text x="532" y="172" fill="var(--foreground)" font-size="12" font-weight="600">Unified Safe-Rust Core TCB:</text>
+                <rect x="532" y="179" width="24" height="22" rx="4" fill="var(--success)"/>
+                <text x="564" y="194" fill="var(--success)" font-size="12" font-weight="700">~20k–25k LOC total</text>
+                <text x="532" y="215" fill="var(--muted-foreground)" font-size="12">(~2k Verifier + ~3k SSA VM +</text>
+                <text x="532" y="231" fill="var(--muted-foreground)" font-size="12">~12k CFC Kernel + ~4k Crypto)</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 2.1 — SSA register sidecars and capability slot isolation vs. enclave TCB footprint.</figcaption>
+          </figure>
+
+          <div class="alt-box p-4 space-y-2.5 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why Safe-Rust SSA Bytecode Wins</div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div class="sub-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-p1 font-semibold">P1: Per-Pattern ComputeWASM</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Compiles each pattern to linear-memory WebAssembly. Requires ~400k LOC of Wasmtime/Cranelift in the enclave (with historical JIT sandbox-escape CVEs), adds 30–150 ms cold compile time, forces 10–30 <code class="font-mono">.wasm</code> instances on <code class="font-mono">Home</code>, and fights opaque capability handles over raw linear bytes.</p>
+              </div>
+              <div class="sub-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-p3 font-semibold">P3: Closed JS on V8 First</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Lowers verified IR to compartment-free JS functions on Deno/V8 alongside a small reference interpreter, deferring native code to Phase 8. Fast to prototype, but subject to V8 GC tails and cross-engine string/float subtleties, and would require a second rewrite for Rust enclaves.</p>
+              </div>
+              <div class="why-win-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-win font-semibold">Why P2 + P4's Safe-Rust SSA VM Wins</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Once relational joins, binary scans, and CFC run natively in Rust, scalar pattern logic is &lt;3% of CPU. A ~3k-LOC zero-<code class="font-mono">unsafe</code> SSA VM gives bit-exact cross-platform determinism (canonical <code class="font-mono">f64</code> NaNs), native <code class="font-mono">CapSlot</code> + <code class="font-mono">u32</code> label registers, 1 shared browser <code class="font-mono">.wasm</code>, and zero throwaway rewrite from Phase 0 onward.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 3: CAPABILITIES, TIMING & MULTI-ISSUER STATEMENTS        -->
+        <!-- ================================================================ -->
+        <section id="ch3" aria-labelledby="h-ch3" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 3 • SECURITY AXIOMS, TIMING &amp; DATA MODEL</div>
+            <h2 id="h-ch3" class="text-lg sm:text-xl font-bold">Object Capabilities, Convergent Timing &amp; Multi-Issuer Statements in Named Universes</h2>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs leading-relaxed">
+            <div class="sub-box p-4 space-y-2">
+              <h3 class="text-sm font-semibold">Strict Capability Hierarchy &amp; External IDs</h3>
+              <p class="text-[var(--muted-foreground)]">
+                Capabilities narrow monotonically: <code class="font-mono">WriteCap&lt;T&gt; → ReadCap&lt;P&gt; → ComparableCap&lt;T&gt;</code> (plus invoke-only <code class="font-mono">StreamCap&lt;E, R&gt;</code>). Entity IDs derive at commit from a keyed function of a per-space secret, <code class="font-mono">eventId</code>, and ordinal (CFC §17.1). Selection predicates <code class="font-mono">S</code> attenuate emitted handles (<code class="font-mono">cap.linkConf ⊔= S</code>, closing the §10 Router Attack), and handle equality (<code class="font-mono">capEq</code>) joins both <code class="font-mono">linkConf</code>s. Natural keys (<code class="font-mono">top/42</code>) enter solely via hit/miss-normalized <code class="font-mono">DirectoryCap</code> lookups; external IDs use split-mint ingestion; client wire handles are validated against per-session delivery tables before any handler runs.
+              </p>
+            </div>
+            <div class="sub-box p-4 space-y-2">
+              <h3 class="text-sm font-semibold">Convergent Reactivity &amp; Timing Noninterference</h3>
+              <p class="text-[var(--muted-foreground)]">
+                Pure views have no clock, entropy, or I/O and release atomically at wave end (enforcing §9.4 Assumption 6). <code class="font-mono">eventTimeSec</code> freezes to a <code class="font-mono">1 s</code> grid across causal chains; once a handler branches on a secret, writes to lower-confidentiality targets are refused (closing fuel-exhaustion 1-bit channels). Ingress shapes per root authority domain (~1 Hz sustained, queue cap 256). Outbox requests leave on ticks <code class="font-mono">t</code> (<code class="font-mono">≤ log2(1 + W/t)</code> bits), and <strong>only sinks whose static plan mixes non-flowing labels</strong> pay a fixed delay <code class="font-mono">waveStart + W</code> (0 bits leaked; unmixed plans pay 0 delay!).
+              </p>
+            </div>
+          </div>
+
+          <h3 class="text-sm sm:text-base font-bold pt-1">Owned <code class="font-mono">Relation</code> Records vs. Stand-Off <code class="font-mono">Statement</code>s (<code class="font-mono">Aspect</code>s)</h3>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            Today, adding a card to <code class="font-mono">board.topics[]</code> or computing backlinks via a reactive <code class="font-mono">lift</code> that clears and pushes into <code class="font-mono">target.backlinks[]</code> requires write authority on the target, re-walks the whole array on every append, and causes multi-user OCC conflict storms. The unified model splits single-owner <strong><code class="font-mono">Relation&lt;T&gt;</code></strong> records from issuer-owned <strong><code class="font-mono">Statement&lt;R&gt;</code></strong> rows keyed by <code class="font-mono">(subjectCap, targetCap, issuerPrincipal, statementId)</code>.
+          </p>
+
+          <!-- DIAGRAM 4: STATEMENTS, NAMED UNIVERSES & .UHOT ROUTING -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 245" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg3-title">
+                <title id="svg3-title">Multi-issuer statements referencing Topic 42 across shared space storage, per-user confidential partitions, and cross-space notices without mutating Topic 42</title>
+                <!-- Center target entity -->
+                <rect x="305" y="20" width="210" height="68" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.8"/>
+                <text x="318" y="42" fill="var(--primary)" font-size="12" font-weight="700">Owned Record: Topic #42</text>
+                <text x="318" y="59" fill="var(--foreground)" font-size="12">0 target writes • 0 conflicts</text>
+                <text x="318" y="75" fill="var(--muted-foreground)" font-size="12">AuthoredBy(Creator) untouched</text>
+
+                <!-- Left: Shared Partition Statements -->
+                <rect x="16" y="122" width="250" height="106" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="28" y="143" fill="var(--chart-3)" font-size="12" font-weight="700">Shared Space Statement Universe</text>
+                <text x="28" y="161" fill="var(--foreground)" font-size="12">• Mentions(Topic_19 -&gt; #42) [Space]</text>
+                <text x="28" y="178" fill="var(--foreground)" font-size="12">• Mentions(PR_811 -&gt; #42) [TeamEng]</text>
+                <text x="28" y="196" fill="var(--muted-foreground)" font-size="12">Indexed in refin: O(degree) scan</text>
+                <text x="28" y="213" fill="var(--muted-foreground)" font-size="12">existence &lt;= sharedMaxConf</text>
+
+                <!-- Middle: Per-User Confidential Partition -->
+                <rect x="285" y="122" width="250" height="106" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.5"/>
+                <text x="297" y="143" fill="var(--chart-1)" font-size="12" font-weight="700">Alice's Per-User Partition (userSeq)</text>
+                <text x="297" y="161" fill="var(--foreground)" font-size="12">• Mentions(SecretNote -&gt; #42) [Alice]</text>
+                <text x="297" y="178" fill="var(--foreground)" font-size="12">• TastingAspect(#42, 5★) [Alice]</text>
+                <text x="297" y="196" fill="var(--muted-foreground)" font-size="12">Physically absent from shared table:</text>
+                <text x="297" y="213" fill="var(--success)" font-size="12">Blocks Mallory fail-mode DoS!</text>
+
+                <!-- Right: Cross-Space Notice -->
+                <rect x="554" y="122" width="250" height="106" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="566" y="143" fill="var(--chart-2)" font-size="12" font-weight="700">Foreign Space A -&gt; Policy Notice</text>
+                <text x="566" y="161" fill="var(--foreground)" font-size="12">• Announced public/team statement</text>
+                <text x="566" y="178" fill="var(--foreground)" font-size="12">• Sends notice(target, shape, grantRef)</text>
+                <text x="566" y="196" fill="var(--muted-foreground)" font-size="12">Admitted by Space B rate/ACL rule;</text>
+                <text x="566" y="213" fill="var(--muted-foreground)" font-size="12">private links stay unannounced</text>
+
+                <line x1="141" y1="122" x2="345" y2="88" stroke="var(--primary)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+                <line x1="410" y1="122" x2="410" y2="88" stroke="var(--chart-1)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+                <line x1="679" y1="122" x2="475" y2="88" stroke="var(--chart-2)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 3.1 — Stand-off statements reference <code class="font-mono">ComparableCap&lt;Topic&gt;</code> without mutating <code class="font-mono">Topic #42</code>, routing confidential claims to per-user partitions.</figcaption>
+          </figure>
+
+          <!-- Interactive CFC §8.17 Two-Viewer Truth-Table Explorer -->
+          <div class="sub-box p-4 space-y-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-semibold text-sm">Interactive CFC §8.17 Row-Set Query Explorer (1 Shared Edge + 1 Private Alice Edge)</div>
+              <div class="flex flex-wrap gap-1.5" role="group" aria-label="Select §8.17 query mode">
+                <button type="button" class="pill-toggle s817-btn" data-mode="fail" aria-pressed="true">1. Default: rowMode = "fail"</button>
+                <button type="button" class="pill-toggle s817-btn" data-mode="shared" aria-pressed="false">2. Shared Universe Only (§8.17.4)</button>
+                <button type="button" class="pill-toggle s817-btn" data-mode="skip" aria-pressed="false">3. Opt-In: rowMode = "cleared" (audited)</button>
+              </div>
+            </div>
+            <div id="s817-readout" class="grid grid-cols-1 md:grid-cols-3 gap-3"></div>
+          </div>
+
+          <div class="alt-box p-4 space-y-2 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why the 4-Way Statement Synthesis Wins</div>
+            <p class="text-[var(--muted-foreground)]">
+              <strong>P3</strong> contributed cross-space <code class="font-mono">notice</code>s and reader <code class="font-mono">accepted(by:)</code> rules, but an unpartitioned shared index would let any member write a <code class="font-mono">User(Mallory)</code> statement about a public record and break every <code class="font-mono">fail</code>-mode reader. <strong>P1</strong> solved that DoS/oracle by routing statements above <code class="font-mono">sharedPartitionMaxExistenceConf</code> into <code class="font-mono">.uhot</code> partitions and type-checking <code class="font-mono">skipPolicy</code> in TS. <strong>P4</strong> caught that possessing an entity handle must never grant an ambient global list of referrers—requiring explicit statement-collection handles (<strong>named universes</strong>)—while <strong>P2</strong> added composite <code class="font-mono">(src, dst, issuer)</code> keys and depth-1 <code class="font-mono">Trait</code> adapters. Combining all four closes every authority, privacy, and DoS gap.
+            </p>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 4: STORAGE ENGINE, MMR WAL, 4-TIER TUPLES & LTHASH       -->
+        <!-- ================================================================ -->
+        <section id="ch4" aria-labelledby="h-ch4" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 4 • DURABLE STORAGE &amp; CRYPTOGRAPHIC COMMITMENTS</div>
+            <h2 id="h-ch4" class="text-lg sm:text-xl font-bold">Two-Stage <code class="font-mono">TupleStore</code>: SQLite WAL First → Single-WAL BLAKE3 MMR + 4-Tier Slotted Tuples + <code class="font-mono">LtHash</code></h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            In <code class="font-mono">memory/v2</code>, <code class="font-mono">head</code> holds only a revision pointer (replaying up to 9 JSON Patches + full JSON Schema traversal on cache miss) while every commit writes full JSON twice (<code class="font-mono">commit.original</code> + <code class="font-mono">revision.data</code>) across four SQLite tables—and logs every derived <code class="font-mono">computed:</code> and <code class="font-mono">[UI]</code> value (<code class="font-mono">1.38M</code> of <code class="font-mono">2.22M</code> rows in one production space). Yet raw SQLite reads 256 docs in <code class="font-mono">1.3 ms</code>. We therefore isolate storage behind a narrow <strong><code class="font-mono">TupleStore</code> trait</strong>: Phase 0 runs on <strong>SQLite WAL <code class="font-mono">WITHOUT ROWID</code></strong> (<code class="font-mono">cur</code>, <code class="font-mono">hist</code>, <code class="font-mono">idx</code>, <code class="font-mono">refin</code>, <code class="font-mono">mat</code>, monotone tables) to prove algorithmic wins and support atomic cutover of legacy <code class="font-mono">SqliteDb</code> sidecar patterns, then upgrades to the native <strong>Single-WAL BLAKE3 MMR + 4-Tier Slotted Binary Store</strong>.
+          </p>
+
+          <!-- DIAGRAM 5: SINGLE-WAL MMR + 4-TIER TUPLE LAYOUT -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 275" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg4-title">
+                <title id="svg4-title">Single-WAL BLAKE3 MMR commit path feeding BLAKE3-LtHash, causal outboxes, and the batch-flushed 4-tier binary tuple layout</title>
+                <!-- Left: Single Atomic WAL -->
+                <rect x="14" y="16" width="355" height="242" rx="10" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5"/>
+                <text x="26" y="38" fill="var(--primary)" font-size="12" font-weight="700">Single Atomic BLAKE3 MMR WAL (1x fdatasync / batch)</text>
+
+                <rect x="26" y="50" width="331" height="58" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="36" y="68" fill="var(--foreground)" font-size="12" font-weight="700">128B Reapable Header + Canonical Delta Payload</text>
+                <text x="36" y="85" fill="var(--muted-foreground)" font-size="12">prevMmrRoot • readBasis • foreignWitnesses • secOps</text>
+                <text x="36" y="101" fill="var(--muted-foreground)" font-size="12">staged_outbox_intents (staging ONLY, never "sent"!)</text>
+
+                <rect x="26" y="116" width="331" height="58" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="36" y="134" fill="var(--success)" font-size="12" font-weight="700">O(|Δ|) Homomorphic BLAKE3-LtHash (~1 µs)</text>
+                <text x="36" y="151" fill="var(--muted-foreground)" font-size="12">2 KB accumulator over canonical (key, row, labelHash)</text>
+                <text x="36" y="167" fill="var(--muted-foreground)" font-size="12">+ Amortized 160-bit Arity-16 Radix Root checkpoints</text>
+
+                <rect x="26" y="182" width="331" height="64" rx="6" fill="var(--sidebar)" stroke="var(--card-border)"/>
+                <text x="36" y="200" fill="var(--chart-2)" font-size="12" font-weight="700">Segment Posting Index &amp; Governance Sub-Log</text>
+                <text x="36" y="217" fill="var(--muted-foreground)" font-size="12">• aspectId -&gt; [(seq, off, len)] for O(|Δ|) dormant wake</text>
+                <text x="36" y="233" fill="var(--muted-foreground)" font-size="12">• Never-truncated ACL / Policy / FieldUid sub-log</text>
+
+                <line x1="369" y1="135" x2="405" y2="135" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <!-- Right: Batch-Flushed 4-Tier Slotted Store -->
+                <rect x="408" y="16" width="398" height="242" rx="10" fill="var(--card)" stroke="var(--border)"/>
+                <text x="420" y="38" fill="var(--foreground)" font-size="12" font-weight="700">Batch-Flushed Materialized Store (50–100 ms, AEAD Pages)</text>
+
+                <rect x="420" y="50" width="374" height="54" rx="6" fill="var(--sidebar)" stroke="var(--card-border)"/>
+                <text x="430" y="68" fill="var(--code-foreground)" font-size="12" font-family="monospace" font-weight="700">16-Byte Cache-Aligned Per-Slot Directory (4/line)</text>
+                <text x="430" y="86" fill="var(--muted-foreground)" font-size="12" font-family="monospace">[labelRef:u32 | writeSeq:u48 | capSlice:u16 | valOrRef:u32]</text>
+
+                <rect x="420" y="114" width="182" height="62" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="430" y="133" fill="var(--chart-1)" font-size="12" font-weight="700">Tier 1: ≤ 128 B Inline</text>
+                <text x="430" y="150" fill="var(--muted-foreground)" font-size="12">Scalars &amp; short strings directly</text>
+                <text x="430" y="165" fill="var(--muted-foreground)" font-size="12">in primary tuple tail (&lt;200 ns)</text>
+
+                <rect x="612" y="114" width="182" height="62" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="622" y="133" fill="var(--chart-2)" font-size="12" font-weight="700">Tier 2: 128 B – 16 KB Arena</text>
+                <text x="622" y="150" fill="var(--muted-foreground)" font-size="12">Slotted page arena: editing</text>
+                <text x="622" y="165" fill="var(--muted-foreground)" font-size="12">status never copies 4 KB body</text>
+
+                <rect x="420" y="184" width="182" height="62" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="430" y="203" fill="var(--chart-3)" font-size="12" font-weight="700">Tier 3: &gt; 16 KB Memory-CAS</text>
+                <text x="430" y="220" fill="var(--muted-foreground)" font-size="12">RAM label check before VFS</text>
+                <text x="430" y="235" fill="var(--muted-foreground)" font-size="12">stat/open (0 OS cache oracle)</text>
+
+                <rect x="612" y="184" width="182" height="62" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="622" y="203" fill="var(--chart-4)" font-size="12" font-weight="700">Tier 4: CrdtText Sidecar</text>
+                <text x="622" y="220" fill="var(--muted-foreground)" font-size="12">Append op-log + stable anchors</text>
+                <text x="622" y="235" fill="var(--muted-foreground)" font-size="12">+ per-span §14.4.8 integrity</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 4.1 — Single-WAL MMR atomic durability paired with batch-flushed 4-tier binary tuples and AEAD enclave page encryption.</figcaption>
+          </figure>
+
+          <div class="alt-box p-4 space-y-2.5 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why This Storage Synthesis Wins</div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div class="sub-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-p1 font-semibold">P1: Multi-File Plaintext mmap CoW</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Contributed the 16-byte slot directory, 4-tier arena/CAS hierarchy, and 16-way natural-key radix checkpoints—but pinning CoW snapshots bloats disk under write storms, multi-store sync risks split-brain, and plaintext <code class="font-mono">mmap</code> leaks enclave memory to untrusted hosts.</p>
+              </div>
+              <div class="sub-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-p3 font-semibold">P3 / P4: SQLite WAL First</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Proved SQLite is not the first-order bottleneck today and highlighted atomic cutover for existing <code class="font-mono">SqliteDb</code> (<code class="font-mono">db.exec</code> + cell) patterns plus <code class="font-mono">2f+1</code> quorum fencing against backup-rollback attacks.</p>
+              </div>
+              <div class="why-win-box p-2.5">
+                <span class="px-2 py-0.5 rounded badge-win font-semibold">Why TupleStore (SQLite → MMR+Slotted) Wins</span>
+                <p class="mt-1 text-[var(--muted-foreground)]">Staging Phase 0 on SQLite isolates algorithmic gains in weeks, while production/enclaves get P2's Single-WAL MMR (<code class="font-mono">50–100×</code> less CoW write amplification via batch flush), <code class="font-mono">1 µs</code> <code class="font-mono">BLAKE3-LtHash</code>, AEAD pages, and P1's 4-tier tuple layout.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 5: SPLIT INTERNED CFC ENGINE & TWO-STAGE TRUSTGATE       -->
+        <!-- ================================================================ -->
+        <section id="ch5" aria-labelledby="h-ch5" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 5 • CONTEXTUAL FLOW CONTROL (LAYERS 1–3)</div>
+            <h2 id="h-ch5" class="text-lg sm:text-xl font-bold">Split <code class="font-mono">ConfClassId</code> / <code class="font-mono">IntegRecord</code>, Two-Stage <code class="font-mono">TrustGate</code> CNF &amp; Spec-Kernel Correspondence</h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            Making CFC <code class="font-mono">150×–1,000×</code> faster without dropping a single Layer 1–3 subtlety requires solving four interacting problems simultaneously: (1) per-row provenance timestamps and value digests must not explode the confidentiality intern table; (2) parameterized integrity atoms must not overflow fixed <code class="font-mono">u64</code> bitmasks; (3) location-scoped value-intrinsic exchange rules (§4.6.3, §5.3) depending on viewer-relative <code class="font-mono">Concept(C)</code> trust (§4.8.9) must not force per-viewer Tier-1 IVM duplication; and (4) every decision must stay 1:1 faithful to <code class="font-mono">commonfabric/specs</code> (<code class="font-mono">deno task check-cfc-correspondence</code>).
+          </p>
+
+          <!-- DIAGRAM 6: TWO-STAGE TRUSTGATE & SPLIT CFC PIPELINE -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 235" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg5-title">
+                <title id="svg5-title">Split ConfClassId and IntegRecord storage feeding Stage 1 observeSlot TrustGate CNF emission, shared Tier-1 IVM, and Stage 2 checkBoundary</title>
+                <!-- Box 1: Stored Row Header -->
+                <rect x="12" y="18" width="225" height="198" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="24" y="40" fill="var(--primary)" font-size="12" font-weight="700">§8.12.8 Row Header (No Union!)</text>
+                <text x="24" y="60" fill="var(--foreground)" font-size="12">• declaredClaim: ConfClassId</text>
+                <text x="24" y="77" fill="var(--foreground)" font-size="12">• derivedConf: ConfClassId</text>
+                <text x="24" y="94" fill="var(--foreground)" font-size="12">• frozenShape (+ iterate): ConfId</text>
+                <text x="24" y="111" fill="var(--foreground)" font-size="12">• linkCarriedOpt: ConfClassId</text>
+                <line x1="24" y1="123" x2="225" y2="123" stroke="var(--card-border)"/>
+                <text x="24" y="142" fill="var(--chart-2)" font-size="12" font-weight="700">Epoch-GC'd IntegRecord Slices</text>
+                <text x="24" y="159" fill="var(--muted-foreground)" font-size="12">hereditary: u32[] | nonHered: u32[]</text>
+                <text x="24" y="176" fill="var(--muted-foreground)" font-size="12">valueRef bound to lastSlotWriteSeq</text>
+                <text x="24" y="196" fill="var(--chart-1)" font-size="12">+ Side Map ExpiryTimerWheel</text>
+
+                <line x1="237" y1="115" x2="265" y2="115" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <!-- Box 2: Stage 1 observeSlot -->
+                <rect x="268" y="18" width="252" height="198" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.5"/>
+                <text x="280" y="40" fill="var(--chart-1)" font-size="12" font-weight="700">Stage 1: observeSlot (Source Read)</text>
+                <text x="280" y="60" fill="var(--foreground)" font-size="12">1. Select class (shape/val/iter/ptr)</text>
+                <text x="280" y="78" fill="var(--foreground)" font-size="12">2. Run value-intrinsic exchange on</text>
+                <text x="280" y="94" fill="var(--foreground)" font-size="12">   ONLY this slot's derivedInteg</text>
+                <text x="280" y="114" fill="var(--success)" font-size="12" font-weight="700">3. User Concept(C) Rule? (§4.8.9)</text>
+                <text x="280" y="131" fill="var(--muted-foreground)" font-size="12">   Append synthetic CNF disjunct:</text>
+                <text x="280" y="148" fill="var(--code-foreground)" font-size="12" font-family="monospace">   TrustGate(AtomI, C, policyId)</text>
+                <text x="280" y="170" fill="var(--muted-foreground)" font-size="12">4. Shared Tier-1 IVM joins ConfIds</text>
+                <text x="280" y="187" fill="var(--muted-foreground)" font-size="12">   ONCE across all space viewers!</text>
+
+                <line x1="520" y1="115" x2="548" y2="115" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                <!-- Box 3: Stage 2 checkBoundary -->
+                <rect x="551" y="18" width="256" height="198" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5"/>
+                <text x="563" y="40" fill="var(--success)" font-size="12" font-weight="700">Stage 2: checkBoundary (&lt;30 ns)</text>
+                <text x="563" y="60" fill="var(--foreground)" font-size="12">Key: (confId, boundaryProfileId,</text>
+                <text x="563" y="76" fill="var(--foreground)" font-size="12">viewerEpoch, policyEpoch, grantEp)</text>
+                <text x="563" y="96" fill="var(--muted-foreground)" font-size="12">• Resolves TrustGate vs viewer trust</text>
+                <text x="563" y="113" fill="var(--muted-foreground)" font-size="12">• Separates §8.10.5 routing/content</text>
+                <text x="563" y="130" fill="var(--muted-foreground)" font-size="12">• Returns validUntilSec (&amp; never</text>
+                <text x="563" y="146" fill="var(--muted-foreground)" font-size="12">  caches single-use / valueRef!)</text>
+                <rect x="563" y="160" width="232" height="44" rx="5" fill="var(--sidebar)" stroke="var(--card-border)"/>
+                <text x="573" y="178" fill="var(--primary)" font-size="12" font-weight="700">Cache Miss -&gt; Spec Kernel</text>
+                <text x="573" y="194" fill="var(--muted-foreground)" font-size="12">Calls spec-snapshot.json pure fns</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 5.1 — How <code class="font-mono">ConfClassId</code>, sorted-slice <code class="font-mono">IntegRecord</code>s, and <code class="font-mono">TrustGate</code> CNF memoize around the spec-pinned pure CFC Kernel.</figcaption>
+          </figure>
+
+          <div class="alt-box p-4 space-y-2 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why This 3-Way CFC Synthesis Wins</div>
+            <p class="text-[var(--muted-foreground)]">
+              <strong>P3</strong> interned whole labels into one <code class="font-mono">label</code> table, which explodes to <code class="font-mono">O(N)</code> when rows carry <code class="font-mono">fetchedAt</code> or <code class="font-mono">valueDigest</code> atoms. <strong>P1</strong> invented <code class="font-mono">TrustGate</code> CNF and <code class="font-mono">ExpiryTimerWheel</code> factoring, but used fixed bitsets for integrity that overflow 64 bits on parameterized atoms. <strong>P2</strong> solved both with split <code class="font-mono">ConfClassId</code> + sorted <code class="font-mono">u32</code> <code class="font-mono">IntegRecord</code> slices and no pre-exchange <code class="font-mono">Expires</code> absorption, while <strong>P4</strong> anchored cache-miss evaluation and pre-diff attempted writes (§8.10.2.1) directly to <code class="font-mono">spec-snapshot.json</code> pure Kernel functions.
+            </p>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 6: IVM, 5 PULL STATES & FEDERATED SERVER MESH            -->
+        <!-- ================================================================ -->
+        <section id="ch6" aria-labelledby="h-ch6" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 6 • INCREMENTAL VIEWS, DEMAND &amp; FEDERATION</div>
+            <h2 id="h-ch6" class="text-lg sm:text-xl font-bold">Clearance-Sound IVM, Five Server Pull States &amp; WAN-Federated Server Execution</h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            A value is logged <strong>if and only if it cannot be recomputed from earlier log entries</strong>. Everything else lives in disposable materializations (<code class="font-mono">mat</code>, for operators over <code class="font-mono">≥ 256</code> rows or <code class="font-mono">≥ 1 ms</code> fuel) or fuses inline (<code class="font-mono">0</code> bytes). Because viewer clearance does <strong>not</strong> commute with non-monotone operators—post-filtering a global <code class="font-mono">topK(50)</code> when ranks 1..40 are secret hands a public viewer 10 rows and leaks that 40 secret rows exist!—the engine splits shared <strong>Tier-1</strong> state from per-equivalence-class <strong>Tier-2</strong> resolution:
+          </p>
+
+          <div class="sub-box p-3.5 overflow-x-auto text-xs">
+            <table class="data-table">
+              <thead>
+                <tr><th>Operator</th><th>Commutes w/ Clearance?</th><th>Tier-1 Shared State (Once per Space)</th><th>Tier-2 Audience Class (<code class="font-mono">EffectiveMask(u, Op)</code>)</th></tr>
+              </thead>
+              <tbody>
+                <tr><td class="font-mono font-semibold">filter / map / project</td><td>Yes</td><td>Stateless fused SSA loop (<code class="font-mono">0 B</code>)</td><td>Per-row <code class="font-mono">checkBoundary</code> (<code class="font-mono">fail</code> or <code class="font-mono">skip</code>)</td></tr>
+                <tr><td class="font-mono font-semibold">FK / withAspect Join</td><td>Inner: Yes • <strong>Left: No</strong></td><td><strong>Stateless MVCC delta probes</strong> against pre/post-commit primary &amp; <code class="font-mono">refin</code> indexes (0 <code class="font-mono">4×–6×</code> DBSP RAM duplication!)</td><td>Left join matches cleared right rows; emits <code class="font-mono">(left, None)</code> when cleared set is empty</td></tr>
+                <tr><td class="font-mono font-semibold">aggregate / clearedAgg</td><td><strong>No</strong> (<code class="font-mono">f64</code> banned)</td><td><code class="font-mono">(groupKey, ConfClassId)</code> exact <code class="font-mono">i64/i128/Decimal</code> accumulators + <strong>contributor-label refcounts</strong> (spills <code class="font-mono">&gt;64</code> classes)</td><td><code class="font-mono">fail</code>: refuse if any non-empty bucket uncleared; <code class="font-mono">skip</code>: sum cleared buckets + §8.17.2 audit</td></tr>
+                <tr><td class="font-mono font-semibold">orderBy + keyset topK</td><td><strong>No</strong> (<code class="font-mono">OFFSET</code> banned)</td><td>Full sorted index with deterministic <code class="font-mono">(createdSeq, opIdx)</code> tie-breaker</td><td>Stateful <code class="font-mono">O(K)</code> keyset cursor per role mask + <code class="font-mono">O(K + m_u log N)</code> personal <code class="font-mono">.uhot</code> merge</td></tr>
+                <tr><td class="font-mono font-semibold">distinct / timeWindow</td><td>Distinct: <strong>No</strong> • Time: Yes</td><td>Indexed <code class="font-mono">(val, ConfClassId)</code> multiset / Tier-1 time-expiration wheel</td><td>Deduplicate within active <code class="font-mono">EffectiveMask</code> class</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- DIAGRAM 7: CO-HOSTED ACTORS & FEDERATED QUIC MESH -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 240" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg6-title">
+                <title id="svg6-title">Two-server federated execution showing 0-RTT leased projection mirrors, 0.5-RTT QUIC delta pushes, and 1.0-RTT parallel shipped SubPlanProjections</title>
+                <!-- Server 1 -->
+                <rect x="14" y="16" width="320" height="208" rx="10" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5"/>
+                <text x="26" y="38" fill="var(--primary)" font-size="12" font-weight="700">Server 1 (Space A + 100 Co-Hosted Actors)</text>
+
+                <rect x="26" y="50" width="296" height="72" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="36" y="69" fill="var(--success)" font-size="12" font-weight="700">Grant-Leased Projection Mirror of Space B</text>
+                <text x="36" y="86" fill="var(--foreground)" font-size="12">• Maintained join reads locally: ≤0.5 ms (0 RTT!)</text>
+                <text x="36" y="103" fill="var(--muted-foreground)" font-size="12">• Bounded validUntilSec + fails closed on lapse</text>
+
+                <rect x="26" y="132" width="296" height="78" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="36" y="151" fill="var(--chart-3)" font-size="12" font-weight="700">5 Demand States &amp; Autonomous Rules</text>
+                <text x="36" y="168" fill="var(--muted-foreground)" font-size="12">Parked frontier: (capSeqs, remote, policy, TZ, exp)</text>
+                <text x="36" y="185" fill="var(--muted-foreground)" font-size="12">Eviction-proof §8.9.2 trigger journal • maxHops=8</text>
+
+                <!-- WAN Link Arrows -->
+                <rect x="348" y="36" width="124" height="168" rx="8" fill="var(--sidebar)" stroke="var(--card-border)"/>
+                <text x="360" y="58" fill="var(--foreground)" font-size="12" font-weight="700">50 ms WAN Link</text>
+                <text x="357" y="75" fill="var(--muted-foreground)" font-size="12">Persistent QUIC</text>
+
+                <line x1="470" y1="98" x2="336" y2="98" stroke="var(--success)" stroke-width="1.8" marker-end="url(#arr)"/>
+                <text x="356" y="93" fill="var(--success)" font-size="12">0.5 RTT Z-set push</text>
+
+                <line x1="336" y1="142" x2="470" y2="142" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+                <text x="356" y="137" fill="var(--primary)" font-size="12">1 RTT SubPlan RPC</text>
+
+                <line x1="336" y1="184" x2="470" y2="184" stroke="var(--chart-1)" stroke-width="1.8" marker-end="url(#arr)"/>
+                <text x="356" y="179" fill="var(--chart-1)" font-size="12">1 RTT VerifyFresh</text>
+
+                <!-- Server 2 -->
+                <rect x="486" y="16" width="320" height="208" rx="10" fill="var(--card)" stroke="var(--border)"/>
+                <text x="498" y="38" fill="var(--chart-2)" font-size="12" font-weight="700">Server 2..K (Remote Federated Space B)</text>
+
+                <rect x="498" y="50" width="296" height="72" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="508" y="69" fill="var(--foreground)" font-size="12" font-weight="700">Grant-Checked Producer &amp; Instant Revoke</text>
+                <text x="508" y="86" fill="var(--muted-foreground)" font-size="12">• Applies §4.6.4.1 label metadata redaction</text>
+                <text x="508" y="103" fill="var(--muted-foreground)" font-size="12">• Pushes ACL/grant revocation immediately</text>
+
+                <rect x="498" y="132" width="296" height="78" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="508" y="151" fill="var(--foreground)" font-size="12" font-weight="700">Local Multi-Hop SubPlan Execution</text>
+                <text x="508" y="168" fill="var(--muted-foreground)" font-size="12">• Joins B.messages -&gt; B.reactions locally (0</text>
+                <text x="508" y="185" fill="var(--muted-foreground)" font-size="12">  WAN pointer-chasing!) or streams O(|Δ|) from</text>
+                <text x="508" y="201" fill="var(--muted-foreground)" font-size="12">  Parked frontierCursor in 1 parallel WAN RTT</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 6.1 — Federated cross-server execution avoids multi-RTT pointer-chasing via grant-leased mirrors and shipped <code class="font-mono">SubPlanProjection</code>s.</figcaption>
+          </figure>
+
+          <div class="alt-box p-4 space-y-2 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why This IVM + Federation Architecture Wins</div>
+            <p class="text-[var(--muted-foreground)]">
+              Pure textbook DBSP materializes full join arrangements in RAM (<code class="font-mono">4×–6×</code> memory overhead); <strong>P1</strong> replaced foreign-key/aspect arrangements with stateless MVCC index delta probes against pre/post-commit roots. <strong>P2</strong> added the exact non-commutativity split, <code class="font-mono">&gt;64</code>-bucket spill, <code class="font-mono">f64</code> sum ban, Magic-Sets key push-down (<code class="font-mono">0.2×</code> promotion), and <code class="font-mono">viewer_tz_bucket</code> midnight-rollover frontiers. <strong>P4</strong> added contributor-label multiplicity refcounts (so retracting the last secret row lowers the aggregate's label!), atomic <code class="font-mono">pin-snapshot + cursor</code> handoff, and eviction-proof §8.9.2 trigger journals. Extending static plans to ship <code class="font-mono">SubPlanProjection</code>s and leased mirrors over QUIC unlocks <code class="font-mono">100×–600×</code> speedups across federated servers.
+            </p>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 7: SERVER COLD-LOAD MODES, LIT UI & CF-IFRAME            -->
+        <!-- ================================================================ -->
+        <section id="ch7" aria-labelledby="h-ch7" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 7 • INITIAL LOAD, RENDERING &amp; SANDBOXED GUESTS</div>
+            <h2 id="h-ch7" class="text-lg sm:text-xl font-bold">Server-Driven Cold-Load Modes (<code class="font-mono">250 ms</code> at <code class="font-mono">50 ms</code> RTT), Hybrid Lit <code class="font-mono">cf-*</code> Bridge &amp; Sealed <code class="font-mono">&lt;cf-iframe&gt;</code></h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            At <code class="font-mono">50 ms</code> client-to-server RTT, opening an existing <code class="font-mono">Home</code> or <code class="font-mono">FabriChatRoom</code> from a <strong>parked space</strong> with <strong>no cached client data</strong> in <strong>250 ms median / 500 ms p95</strong> is impossible if the client must discover linked spaces hop-by-hop (<code class="font-mono">4 × 50 ms = 200 ms</code> of wire delay alone) or download and boot a <code class="font-mono">.wasm</code> engine plus ~120 Lit web components before painting pixel one. Because <code class="font-mono">PlanBundle</code> exposes every route's sub-plans, <code class="font-mono">wish</code> bindings, and <code class="font-mono">UiSurfaceManifest</code> templates to the server statically, the runtime supports <strong>three server-driven initial-load modes</strong> (with Modes B and C benchmarked head-to-head in Phase 0 Slice C):
+          </p>
+
+          <!-- DIAGRAM 8: 50ms RTT COLD-LOAD WATERFALL TIMELINE -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 230" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg7-title">
+                <title id="svg7-title">Timeline comparison at 50 ms RTT between today's multi-RTT cold load and Mode A, Mode B, and Mode C streaming Declarative Shadow DOM</title>
+                <!-- Time grid -->
+                <text x="190" y="20" fill="var(--muted-foreground)" font-size="12" font-family="monospace">0 ms</text>
+                <text x="310" y="20" fill="var(--muted-foreground)" font-size="12" font-family="monospace">100 ms</text>
+                <text x="460" y="20" fill="var(--success)" font-size="12" font-family="monospace" font-weight="700">250 ms Target</text>
+                <text x="640" y="20" fill="var(--muted-foreground)" font-size="12" font-family="monospace">500 ms p95</text>
+                <line x1="485" y1="26" x2="485" y2="215" stroke="var(--success)" stroke-width="1.5" stroke-dasharray="4 3"/>
+
+                <!-- Row 1: Current main -->
+                <text x="14" y="54" fill="var(--foreground)" font-size="12" font-weight="700">Today (main):</text>
+                <rect x="190" y="38" width="610" height="24" rx="4" fill="var(--error)"/>
+                <text x="200" y="54" fill="var(--primary-foreground)" font-size="12">Multi-RTT link discovery + 68-piece pre-sync + 5,504 VDOM sinks + 190 commits (4.3 s – 16.7 s)</text>
+
+                <!-- Row 2: Mode A -->
+                <text x="14" y="98" fill="var(--foreground)" font-size="12" font-weight="700">Mode A (1-RTT Tuples):</text>
+                <rect x="190" y="82" width="60" height="24" rx="4" fill="var(--chart-3)"/>
+                <text x="196" y="98" fill="var(--primary-foreground)" font-size="12">HTTP</text>
+                <rect x="252" y="82" width="95" height="24" rx="4" fill="var(--chart-4)"/>
+                <text x="258" y="98" fill="var(--primary-foreground)" font-size="12">.wasm+Lit boot</text>
+                <rect x="349" y="82" width="88" height="24" rx="4" fill="var(--chart-1)"/>
+                <text x="355" y="98" fill="var(--primary-foreground)" font-size="12">1-RTT Closure</text>
+                <text x="445" y="98" fill="var(--muted-foreground)" font-size="12">~200 ms (waits on client boot)</text>
+
+                <!-- Row 3: Mode B -->
+                <text x="14" y="142" fill="var(--foreground)" font-size="12" font-weight="700">Mode B (Bound Slots):</text>
+                <rect x="190" y="126" width="60" height="24" rx="4" fill="var(--chart-3)"/>
+                <text x="196" y="142" fill="var(--primary-foreground)" font-size="12">HTTP</text>
+                <rect x="252" y="126" width="86" height="24" rx="4" fill="var(--chart-2)"/>
+                <text x="258" y="142" fill="var(--primary-foreground)" font-size="12">Server Slots</text>
+                <rect x="340" y="126" width="48" height="24" rx="4" fill="var(--success)"/>
+                <text x="345" y="142" fill="var(--primary-foreground)" font-size="12">Stamp</text>
+                <text x="396" y="142" fill="var(--foreground)" font-size="12">~140 ms (&lt;15 KB shim; .wasm loads async)</text>
+
+                <!-- Row 4: Mode C -->
+                <text x="14" y="186" fill="var(--foreground)" font-size="12" font-weight="700">Mode C (Stream DSD):</text>
+                <rect x="190" y="170" width="38" height="24" rx="4" fill="var(--chart-3)"/>
+                <text x="195" y="186" fill="var(--primary-foreground)" font-size="12">25ms</text>
+                <rect x="230" y="170" width="82" height="24" rx="4" fill="var(--success)"/>
+                <text x="236" y="186" fill="var(--primary-foreground)" font-size="12">Wake + DSD</text>
+                <rect x="314" y="170" width="46" height="24" rx="4" fill="var(--primary)"/>
+                <text x="319" y="186" fill="var(--primary-foreground)" font-size="12">Ready</text>
+                <text x="368" y="186" fill="var(--success)" font-size="12" font-weight="700">~115 ms! (CSS overlapped; 0 re-render adoption)</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 7.1 — Cold-open critical path at 50 ms RTT: Mode C flushes <code class="font-mono">&lt;head&gt;</code>/CSS at <code class="font-mono">t ≈ 25 ms</code> in parallel with parked DB wake, streaming §18.4-cleared HTML + Declarative Shadow DOM + inline watermarks.</figcaption>
+          </figure>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">Hybrid Lit <code class="font-mono">cf-*</code> Bridge</div>
+              <p class="text-[var(--muted-foreground)]">Plain HTML uses <code class="font-mono">importNode</code> + typed-array slot commands; the ~120 stateful Lit components (<code class="font-mono">cf-input</code>, CodeMirror 6 <code class="font-mono">cf-code-editor</code>) bind in-process to <code class="font-mono">SlotBindingHandle&lt;T&gt;</code> on the shared <code class="font-mono">.wasm</code> VM with <code class="font-mono">@virtualFor</code> keyset windows.</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">Two-Lane Flush &amp; §18.4 Gate</div>
+              <p class="text-[var(--muted-foreground)]">Local gestures flush on the synchronous microtask lane (preserving <code class="font-mono">focus()</code>, <code class="font-mono">showModal()</code>, IME carets); remote deltas coalesce on <code class="font-mono">rAF</code>. <code class="font-mono">O(1)</code> client render cache separates <code class="font-mono">display</code>, <code class="font-mono">remote_load</code>, and <code class="font-mono">text_integrity</code>.</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">Network-Sealed <code class="font-mono">&lt;cf-iframe&gt;</code></div>
+              <p class="text-[var(--muted-foreground)]"><code class="font-mono">sandbox="allow-scripts"</code> alone allows exfiltration; guests enforce <code class="font-mono">connect-src 'none'</code> CSP + neutered WebRTC, and a monotone <code class="font-mono">iframePcLabel</code> gates every event, SQLite write, and <code class="font-mono">ephemeralRoom</code> presence frame.</p>
+            </div>
+          </div>
+
+          <div class="alt-box p-4 space-y-2 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why Server Cold-Load Modes + Hybrid Lit Win</div>
+            <p class="text-[var(--muted-foreground)]">
+              <strong>P3</strong> rejected server HTML rendering and <strong>P2</strong> restricted SSR to anonymous public views—both assuming a warm cached client <code class="font-mono">.wasm</code>. On a true cold load with empty browser storage at <code class="font-mono">50 ms</code> RTT, shifting transitive query resolution and bound-slot / authenticated DSD rendering onto the serving node removes an entire round trip and decouples first interactive paint from <code class="font-mono">.wasm</code> boot, while <strong>P2's</strong> <code class="font-mono">SlotBindingHandle&lt;T&gt;</code> avoids rewriting <code class="font-mono">@commonfabric/ui</code>.
+            </p>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 8: REBASEABLE OPTIMISM & <TRUSTEDSURFACE>                -->
+        <!-- ================================================================ -->
+        <section id="ch8" aria-labelledby="h-ch8" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 8 • OPTIMISTIC FEEDBACK &amp; ATTESTED GESTURES</div>
+            <h2 id="h-ch8" class="text-lg sm:text-xl font-bold">Rebaseable Client Optimism (<code class="font-mono">1 Frame</code>) &amp; Plan-Bound <code class="font-mono">&lt;TrustedSurface&gt;</code> (<code class="font-mono">&lt; 50 µs</code>)</h2>
+          </div>
+
+          <!-- DIAGRAM 9: OPTIMISM + TRUSTED SURFACE SEQUENCE -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 225" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg8-title">
+                <title id="svg8-title">Comparison of rebaseable client optimistic overlay and top-layer dialog TrustedSurface verification at server head</title>
+                <!-- Left: Rebaseable Optimism -->
+                <rect x="14" y="14" width="382" height="196" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="26" y="36" fill="var(--chart-2)" font-size="12" font-weight="700">Ordinary Action: Confirmed ⊕ Rebase(pending_ring)</text>
+                <text x="26" y="56" fill="var(--foreground)" font-size="12">1. Never feed -Δ(I) into DBSP Z-sets (causes negative</text>
+                <text x="26" y="72" fill="var(--foreground)" font-size="12">   multiplicities when foreign edits interleave!)</text>
+                <text x="26" y="92" fill="var(--foreground)" font-size="12">2. View-local predictor flushes in &lt;4 ms microtask;</text>
+                <text x="26" y="108" fill="var(--foreground)" font-size="12">   server acks explicitly by intentId (not seq alone).</text>
+                <rect x="26" y="122" width="358" height="74" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="36" y="141" fill="var(--primary)" font-size="12" font-weight="700">In-Flight Dependent Command Guard (P4)</text>
+                <text x="36" y="158" fill="var(--muted-foreground)" font-size="12">If command B observed unconfirmed prediction A,</text>
+                <text x="36" y="174" fill="var(--muted-foreground)" font-size="12">B names predecessor intentId(A); server buffers B</text>
+                <text x="36" y="190" fill="var(--muted-foreground)" font-size="12">and cancels B if A refuses or changes labels.</text>
+
+                <!-- Right: TrustedSurface -->
+                <rect x="412" y="14" width="394" height="196" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5"/>
+                <text x="424" y="36" fill="var(--success)" font-size="12" font-weight="700">&lt;TrustedSurface&gt;: Live Witness-Cone Check (&lt;50 µs)</text>
+                <text x="424" y="56" fill="var(--foreground)" font-size="12">1. Renders ONLY ConfirmedViewState + empty UserInput&lt;T&gt;</text>
+                <text x="424" y="73" fill="var(--foreground)" font-size="12">2. Host top-layer &lt;dialog&gt;.showModal() (closed Shadow</text>
+                <text x="424" y="89" fill="var(--foreground)" font-size="12">   DOM, BiDi strip, 300ms dwell; WebAuthn = presence)</text>
+                <rect x="424" y="103" width="370" height="93" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="434" y="122" fill="var(--primary)" font-size="12" font-weight="700">Server Verification at head (0 Undo-Wrap Cliff!)</text>
+                <text x="434" y="139" fill="var(--muted-foreground)" font-size="12">• Checks lastChangeSeq &lt;= renderSeq on disclosed,</text>
+                <text x="434" y="155" fill="var(--muted-foreground)" font-size="12">  bound-arg, authorship &amp; picker slots + VerifyFresh</text>
+                <text x="434" y="171" fill="var(--muted-foreground)" font-size="12">• Server recomputes DisclosurePayload &amp; bound args</text>
+                <text x="434" y="187" fill="var(--muted-foreground)" font-size="12">• Atomically claims §§6.2–6.5 single-use gesture key</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 8.1 — Two distinct action paths: <code class="font-mono">1-frame</code> rebaseable optimism for ordinary edits vs. confirmed-only <code class="font-mono">&lt;50 µs</code> Witness-Cone verification for trusted disclosures.</figcaption>
+          </figure>
+
+          <div class="alt-box p-4 space-y-2 text-xs">
+            <div class="font-bold text-sm">Alternatives From the Proposals &amp; Why Live Witness-Cone + Clean CFC §6.3 Update Wins</div>
+            <p class="text-[var(--muted-foreground)]">
+              <strong>P3</strong> recomputed disclosure queries from <code class="font-mono">hist</code> at <code class="font-mono">renderSeq</code>, while P1's first draft used a small commit-count undo ring—which wraps in seconds if 500,000 unrelated chat messages arrive while a person reads a disclosure for 10 minutes! <strong>P4</strong> materialized a full <code class="font-mono">RenderRef</code> review tree into a separate review space on every review to satisfy literal §6.3.1 wording. Updating CFC §6.3/§18.4 to recognize <strong>P1/P2's <code class="font-mono">lastChangeSeq &lt;= renderSeq</code> check at <code class="font-mono">head</code></strong> + server-computed <code class="font-mono">DisclosurePayload</code> + <strong>P4's §§6.2–6.5 single-use gesture keys</strong> achieves <code class="font-mono">&lt; 50 µs</code> verification with zero extra review writes and zero busy-space timeout cliff.
+            </p>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 9: TIMELINE PLANES, UNDO VS RESTORE & SCHEMA EVOLUTION   -->
+        <!-- ================================================================ -->
+        <section id="ch9" aria-labelledby="h-ch9" class="chapter-card p-5 sm:p-7 space-y-5">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 9 • TIMELINE SEMANTICS, EVOLUTION &amp; COEXISTENCE</div>
+            <h2 id="h-ch9" class="text-lg sm:text-xl font-bold">Split Monotone Security Planes, User Undo vs. §8.12.10 Space Restore &amp; Live Evolution</h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            Cross-comparing the four proposals uncovered two subtle timeline bugs: first, placing <code class="font-mono">DeclaredPolicyRatchet</code> inside a single branch-global monotone table causes a <code class="font-mono">setsrc</code> upgrade rehearsal on a branch to permanently tighten live <code class="font-mono">main</code>; second, Multiplayer User Undo and Owner Space Recovery (PITR) obey <em>opposite</em> authorship rules under CFC §8.12.10!
+          </p>
+
+          <!-- DIAGRAM 10: SPLIT MONOTONE PLANES ACROSS BRANCHES, UNDO & PITR -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 220" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg9-title">
+                <title id="svg9-title">Separation between Branch-Global space.sec and Per-Branch Policy Ratchets across rehearsal branches, user undo, and owner PITR</title>
+                <!-- Top bar: Branch-Global space.sec -->
+                <rect x="14" y="14" width="792" height="62" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.5"/>
+                <text x="26" y="35" fill="var(--error)" font-size="12" font-weight="700">Plane 1: Branch-Global Security Ledger (space.sec — Never Forked, Never Reverted)</text>
+                <text x="26" y="54" fill="var(--foreground)" font-size="12">ACLs • Grant Revocations • Domain-Gated LinearNullifierSet • Post-Send Egress (seq' &gt; seq) • (effective, revoked) intervals</text>
+
+                <!-- Three columns below -->
+                <rect x="14" y="92" width="254" height="114" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5"/>
+                <text x="26" y="113" fill="var(--primary)" font-size="12" font-weight="700">Rehearsal Branch (Delta Overlay)</text>
+                <text x="26" y="131" fill="var(--foreground)" font-size="12">Forks Plane 2 O(1) (0 CoW pin):</text>
+                <text x="26" y="148" fill="var(--muted-foreground)" font-size="12">• Per-Branch DeclaredPolicyRatchet</text>
+                <text x="26" y="164" fill="var(--muted-foreground)" font-size="12">• Per-Branch WriteAuthBindings</text>
+                <text x="26" y="182" fill="var(--success)" font-size="12">Rehearsal never mutates live main!</text>
+
+                <rect x="283" y="92" width="254" height="114" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="295" y="113" fill="var(--chart-2)" font-size="12" font-weight="700">Multiplayer User Undo (Actor Op)</text>
+                <text x="295" y="131" fill="var(--foreground)" font-size="12">Forward CAS compensating write:</text>
+                <text x="295" y="148" fill="var(--muted-foreground)" font-size="12">• Server-only pre-images (0 leak)</text>
+                <text x="295" y="164" fill="var(--muted-foreground)" font-size="12">• Strips foreign AuthoredBy/value-</text>
+                <text x="295" y="180" fill="var(--muted-foreground)" font-size="12">  bound stamps (0 Bob-&gt;Alice forgery)</text>
+
+                <rect x="552" y="92" width="254" height="114" rx="8" fill="var(--card)" stroke="var(--border)"/>
+                <text x="564" y="113" fill="var(--chart-4)" font-size="12" font-weight="700">Owner PITR Restore (CFC §8.12.10)</text>
+                <text x="564" y="131" fill="var(--foreground)" font-size="12">Quorum-fenced RecoveryCommit:</text>
+                <text x="564" y="148" fill="var(--muted-foreground)" font-size="12">• Keeps Plane 1 standing records</text>
+                <text x="564" y="164" fill="var(--muted-foreground)" font-size="12">• Preserves original writer evidence</text>
+                <text x="564" y="180" fill="var(--muted-foreground)" font-size="12">• Refuses if row fails raised floor</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 9.1 — How splitting branch-global <code class="font-mono">space.sec</code> from per-branch policy ratchets reconciles <code class="font-mono">setsrc</code> rehearsals, multiplayer undo, and §8.12.10 space recovery.</figcaption>
+          </figure>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold">Lineage <code class="font-mono">fieldUid</code> Descriptors</div>
+              <p class="text-[var(--muted-foreground)]">Additive and renamed columns cost 0 data rewrites via <code class="font-mono">~2 ns</code> offset tables; defaults stamp <code class="font-mono">EMPTY_INTEG</code> (§8.15.4). Raising a <code class="font-mono">requiredIntegrity</code> floor never trusts old rows without verification (closing floor-laundering).</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold"><code class="font-mono">pieceCodeEpoch</code> &amp; Micro-Batches</div>
+              <p class="text-[var(--muted-foreground)]">Every handler/rule checks <code class="font-mono">pieceCodeEpoch</code> so old waves abort cleanly on upgrade. Transforming migrations run in <code class="font-mono">≤ 1 ms</code> <code class="font-mono">MigrateBatchCommit</code> steps so <code class="font-mono">LtHash</code> stays deterministic without <code class="font-mono">p95</code> stalls.</p>
+            </div>
+            <div class="sub-box p-3 space-y-1">
+              <div class="font-semibold"><code class="font-mono">BridgeMembrane</code> &amp; <code class="font-mono">SqliteDb</code> Cutover</div>
+              <p class="text-[var(--muted-foreground)]">Capabilities enter legacy <code class="font-mono">v2</code> only as kernel-<code class="font-mono">WeakMap</code> <code class="font-mono">BridgeCell</code> proxies (forged <code class="font-mono">$link</code> JSON carries 0 authority). <code class="font-mono">db.exec</code> + cell sidecars cut over as atomic groups; spaces migrate offline on verified clones.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 10: SIMULATOR, TRADEOFFS & PHASE 0 / PROCESS RULES       -->
+        <!-- ================================================================ -->
+        <section id="ch10" aria-labelledby="h-ch10" class="chapter-card p-5 sm:p-7 space-y-6">
+          <div class="space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 10 • INTERACTIVE SIMULATOR, TRADEOFFS &amp; EXECUTION DISCIPLINE</div>
+            <h2 id="h-ch10" class="text-lg sm:text-xl font-bold">Explore Latency &amp; Scaling Live, Review Tradeoffs &amp; Lock In the 8 Process Gates</h2>
+          </div>
+
+          <!-- INTERACTIVE LATENCY SIMULATOR -->
+          <div class="sub-box p-4 space-y-4 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-semibold text-sm">Interactive Log-Scale Latency &amp; History-Invariance Simulator</div>
+              <div class="flex flex-wrap gap-1.5" role="group" aria-label="Simulator category">
+                <button type="button" class="pill-toggle sim-cat-btn" data-simcat="client" aria-pressed="true">Client Journeys</button>
+                <button type="button" class="pill-toggle sim-cat-btn" data-simcat="server" aria-pressed="false">Server &amp; 5 Pull States</button>
+                <button type="button" class="pill-toggle sim-cat-btn" data-simcat="federated" aria-pressed="false">100-Space &amp; Federated WAN</button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <label class="space-y-1 block min-w-0">
+                <span class="font-medium">Workload</span>
+                <select id="sim-workload" class="w-full px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] text-xs"></select>
+              </label>
+              <label class="space-y-1 block min-w-0">
+                <span class="flex justify-between"><span class="font-medium">Unrelated History (<code class="font-mono">N</code>)</span><span id="sim-n-readout" class="font-mono font-semibold">1,000 rows</span></span>
+                <input id="sim-n-slider" type="range" min="0" max="2" step="1" value="1" class="w-full accent-[var(--primary)]">
+                <span class="flex justify-between text-[var(--muted-foreground)] font-mono"><span>100</span><span>1,000</span><span>10,000</span></span>
+              </label>
+              <label class="space-y-1 block min-w-0">
+                <span class="flex justify-between"><span class="font-medium">Client / WAN RTT</span><span id="sim-rtt-readout" class="font-mono font-semibold">50 ms</span></span>
+                <input id="sim-rtt-slider" type="range" min="0" max="120" step="10" value="50" class="w-full accent-[var(--primary)]">
+                <span class="flex justify-between text-[var(--muted-foreground)] font-mono"><span>0 ms</span><span>50 ms</span><span>120 ms</span></span>
+              </label>
+              <label class="space-y-1 block min-w-0">
+                <span class="font-medium">Cold-Load Server Mode</span>
+                <select id="sim-coldmode" class="w-full px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] text-xs">
+                  <option value="C">Mode C: Stream Auth HTML + DSD</option>
+                  <option value="B">Mode B: Server-Bound Slot Frames</option>
+                  <option value="A">Mode A: 1-RTT Tuples (.wasm boot)</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="sim-banner" class="p-3 rounded border border-[var(--card-border)] bg-[var(--card)] flex flex-wrap items-center justify-between gap-2"></div>
+            <div id="sim-bars" class="space-y-2.5"></div>
+            <div id="sim-stages" class="grid grid-cols-1 md:grid-cols-3 gap-2.5"></div>
+          </div>
+
+          <!-- DELIBERATE TRADEOFFS & RISKS -->
+          <div class="space-y-2.5">
+            <h3 class="text-sm sm:text-base font-bold">Deliberate Tradeoffs &amp; Residual Risks</h3>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div class="warn-box p-3.5 space-y-1">
+                <div class="font-semibold">1. Mode C Server DSD Parity vs. Mode B Slot Stamping</div>
+                <p class="text-[var(--muted-foreground)]"><strong>Tradeoff:</strong> Streaming authenticated HTML + Declarative Shadow DOM gives the fastest cold paint, but requires server/client DOM parity across ~120 Lit <code class="font-mono">cf-*</code> components. <strong>Mitigation:</strong> Phase 0 Slice C benchmarks Mode B (&lt;15 KB slot stamper, zero server Lit parity burden) directly against Mode C at 50 ms RTT.</p>
+              </div>
+              <div class="warn-box p-3.5 space-y-1">
+                <div class="font-semibold">2. Two Engines During Coexistence</div>
+                <p class="text-[var(--muted-foreground)]"><strong>Tradeoff:</strong> Avoiding a flag day means running <code class="font-mono">v2</code> and compiled spaces side-by-side during migration. <strong>Mitigation:</strong> Phase 0's 221-pattern census bounds Legacy Compartment Nodes (&lt;10%), and rewriting the ~5 reactive-writer system patterns retires hot cross-engine seams early.</p>
+              </div>
+              <div class="warn-box p-3.5 space-y-1">
+                <div class="font-semibold">3. Single Sequencer &amp; 1–2 ms Turn Fuel</div>
+                <p class="text-[var(--muted-foreground)]"><strong>Tradeoff:</strong> One sequencer per space eliminates OCC conflict storms (<code class="font-mono">1,608 → 0</code>) and makes <code class="font-mono">allocateSeq</code> &lt;50 ns, but forbids long handler loops. <strong>Mitigation:</strong> Heavy work moves to incremental views/outboxes; confidential user writes shard to <code class="font-mono">userSeq</code> partitions; static write sets allow future intra-space sharding.</p>
+              </div>
+              <div class="warn-box p-3.5 space-y-1">
+                <div class="font-semibold">4. Row-Unique Clearances &amp; WAN Lease Partitions</div>
+                <p class="text-[var(--muted-foreground)]"><strong>Tradeoff:</strong> If every row has a unique personal label, audited <code class="font-mono">skip</code> aggregates spill to <code class="font-mono">O(connected viewers)</code>; during WAN partitions past <code class="font-mono">validUntilSec</code>, federated leases fail closed. <strong>Mitigation:</strong> <code class="font-mono">EffectiveMask</code> bounds spill to active viewer classes, and views render <code class="font-mono">RemoteState::Unavailable</code> gracefully.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- 8 LOW-LATENCY PROCESS RULES & PHASE 0 GATE -->
+          <div class="space-y-2.5">
+            <h3 class="text-sm sm:text-base font-bold">The 8 Mechanical Engineering Rules &amp; Phase 0 Go / No-Go Gate (2–3 Weeks)</h3>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+              <div class="sub-box p-3"><div class="font-semibold">1. Real Physics Posture</div><p class="text-[var(--muted-foreground)] mt-0.5">50 ms client &amp; WAN RTT, <code class="font-mono">enforce-strict</code> CFC, real <code class="font-mono">fdatasync</code>, parked empty-cache cold loads.</p></div>
+              <div class="sub-box p-3"><div class="font-semibold">2. Zero-Waterfall RTT Caps</div><p class="text-[var(--muted-foreground)] mt-0.5">CI fails if <code class="font-mono">clientRoundTripCount</code> (&gt;1) or <code class="font-mono">interServerRoundTripCount</code> (0 / 0.5 / ≤1) grows.</p></div>
+              <div class="sub-box p-3"><div class="font-semibold">3. N=100 vs 10k Counters</div><p class="text-[var(--muted-foreground)] mt-0.5">Assert <code class="font-mono">rows_visited(10,000) == rows_visited(100)</code> so accidental <code class="font-mono">O(N)</code> scans fail immediately.</p></div>
+              <div class="sub-box p-3"><div class="font-semibold">4. 1 WAL Write, 0 Derived</div><p class="text-[var(--muted-foreground)] mt-0.5">Assert <code class="font-mono">wal_records_per_event == 1</code>; zero <code class="font-mono">mat</code> or <code class="font-mono">session</code> writes on commit path.</p></div>
+              <div class="sub-box p-3"><div class="font-semibold">5. Static Cost Diagnostics</div><p class="text-[var(--muted-foreground)] mt-0.5">Unindexed scans &amp; Legacy Nodes emit explicit <code class="font-mono">PlanBundle</code> diagnostics; 0 silent fallbacks.</p></div>
+              <div class="sub-box p-3"><div class="font-semibold">6. Actor &amp; 2-Lane Isolation</div><p class="text-[var(--muted-foreground)] mt-0.5">Per-space Rust actors, ≤1–2 ms turn fuel, ≤1 ms migration slices, microtask vs <code class="font-mono">rAF</code> UI lanes.</p></div>
+              <div class="sub-box p-3"><div class="font-semibold">7. Cold-Open Byte Caps</div><p class="text-[var(--muted-foreground)] mt-0.5">CI budgets on bootstrap JS/HTML, shared <code class="font-mono">.wasm</code>, and ≤64 KB first-screen wire bytes.</p></div>
+              <div class="sub-box p-3"><div class="font-semibold">8. Non-Ratcheting A/B</div><p class="text-[var(--muted-foreground)] mt-0.5">≥5 interleaved A/B pairs; never raise latency ceilings to get green CI—push to compile time or revert.</p></div>
+            </div>
+            <div class="why-win-box p-3.5 text-xs leading-relaxed">
+              <strong>Phase 0 Gate (Reusable Safe-Rust Core + Shared Browser <code class="font-mono">.wasm</code> on SQLite <code class="font-mono">WITHOUT ROWID</code> WAL):</strong> Proves 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + confidential backlinks vs. current <code class="font-mono">main</code>'s indexed board), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 2-server 50 ms WAN federated join/pull/push/revocation), and the <strong>221-pattern lowering census (≥90% direct lowering)</strong> before Phases 1–4 proceed.
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <script>
+    // --- Mobile Jump Navigation ---
+    const mobileJump = document.getElementById("mobile-jump");
+    mobileJump.addEventListener("change", () => {
+      const target = document.querySelector(mobileJump.value);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    // --- Desktop Scroll-Spy TOC ---
+    const tocLinks = Array.from(document.querySelectorAll(".toc-link"));
+    const chapters = tocLinks.map(a => document.querySelector(a.getAttribute("href"))).filter(Boolean);
+    const spy = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          const id = `#${entry.target.id}`;
+          tocLinks.forEach(a => a.setAttribute("aria-current", String(a.getAttribute("href") === id)));
+        }
+      });
+    }, { rootMargin: "-15% 0px -70% 0px", threshold: 0 });
+    chapters.forEach(ch => spy.observe(ch));
+
+    // --- Interactive CFC §8.17 Truth-Table Explorer ---
+    const S817_MODES = {
+      fail: [
+        { title: "Alice (Cleared for Shared & Alice)", val: "Receives count = 2", sub: "Sees both Topic_19 (Space) and SecretNote (User(Alice))." },
+        { title: "Bob (Cleared for Shared Space Only)", val: "Refusal (Withheld)", sub: "Never silently returns 1! Prevents hiding a secret veto on closed sets." },
+        { title: "Output Label & Audit", val: "Space(Board) ⊔ User(Alice)", sub: "CNF join + hereditary integrity meet; 0 existence release needed." }
+      ],
+      shared: [
+        { title: "Alice (Querying Shared Board Universe)", val: "Receives count = 1", sub: "Query explicitly binds only the shared board collection (§8.17.4)." },
+        { title: "Bob (Querying Shared Board Universe)", val: "Receives count = 1", sub: "Alice's .uhot partition is outside the queried universe (0 refusal, 0 leak)." },
+        { title: "Output Label & Audit", val: "Space(Board)", sub: "Clean shared badge label without touching private partitions." }
+      ],
+      skip: [
+        { title: "Alice (Cleared for Both Strata)", val: "Receives count = 2", sub: "Carries Space(Board) ⊔ User(Alice) across her cleared strata." },
+        { title: "Bob (Cleared for Shared Stratum)", val: "Receives count = 1", sub: "Private stratum skipped only because Aspect declares skipPolicy: 'audited'." },
+        { title: "Output Label & Audit", val: "Per-Viewer Cleared Join + Audit", sub: "Statically blocked by TS if skipPolicy is 'forbidden'; logs §8.17.2 skip audit." }
+      ]
+    };
+
+    function renderS817(mode) {
+      document.getElementById("s817-readout").innerHTML = S817_MODES[mode].map(c => `
+        <div class="p-3 rounded border border-[var(--card-border)] bg-[var(--card)] space-y-1">
+          <div class="text-[var(--muted-foreground)] font-medium">${c.title}</div>
+          <div class="font-mono font-bold text-sm">${c.val}</div>
+          <p class="text-[var(--muted-foreground)]">${c.sub}</p>
+        </div>
+      `).join("");
+    }
+    const s817Btns = Array.from(document.querySelectorAll(".s817-btn"));
+    s817Btns.forEach(btn => {
+      btn.addEventListener("click", () => {
+        s817Btns.forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+        renderS817(btn.dataset.mode);
+      });
+    });
+    renderS817("fail");
+
+    // --- Interactive Latency & Scaling Simulator ---
+    const WORKLOADS = {
+      client: [
+        {
+          id: "cold_open",
+          name: "Cold Open: Existing Home or Room (parked space, empty client cache)",
+          targetMed: 250, targetP95: 500, usesCold: true,
+          calc(N, rtt, mode) {
+            const main = Math.round(4300 + 4.5 * rtt + (N / 100 - 1) * 950);
+            const unified = mode === "C" ? Math.round(rtt + 66) : mode === "B" ? Math.round(1.5 * rtt + 66) : Math.round(2 * rtt + 100);
+            return {
+              main, p1: Math.round(2 * rtt + 107), p2: Math.round(2 * rtt + 96), p3: Math.round(2 * rtt + 123), p4: Math.round(2 * rtt + 115), unified,
+              stages: [
+                { k: "Wire & Waterfall RTTs", v: mode === "C" ? `${rtt} ms (1 HTTP stream; CSS overlapped w/ DB wake)` : `${Math.round((mode === "B" ? 1.5 : 2) * rtt)} ms (1-RTT server transitive closure)` },
+                { k: "Server Parked Wake + CFC", v: "18–28 ms (reads RoleOnlyPrincipal mat + personal .uhot overlay)" },
+                { k: "Client Paint + Composer", v: mode === "C" ? "38 ms (Auth DSD HTML + <5 KB shim; zero-flash adoption)" : mode === "B" ? "42 ms (<15 KB slot stamper)" : "78 ms (waits on .wasm + Lit)" }
+              ]
+            };
+          }
+        },
+        {
+          id: "shared_crud",
+          name: "Ordinary Shared CRUD (Author gesture -> Viewer 2 committed DOM)",
+          targetMed: 100, targetP95: 250, usesCold: false,
+          calc(N, rtt) {
+            const main = Math.round(rtt + 45 + N * 0.42);
+            const base = rtt + 14;
+            return {
+              main, p1: +(base + 2.2).toFixed(1), p2: +(base + 2.0).toFixed(1), p3: +(base + 4.5).toFixed(1), p4: +(base + 4.0).toFixed(1), unified: +(base + 1.6).toFixed(1),
+              stages: [
+                { k: "Author Local Echo (0 RTT)", v: "3.5 ms (<1 frame microtask via Confirmed ⊕ Rebase(pending_ring))" },
+                { k: "Wire + Durable Server Step", v: `${rtt} ms wire (25 up + 25 down @ 50 ms) + 1.5 ms server (SSA + CFC + 1x fdatasync + IVM)` },
+                { k: "Viewer 2 Slot Patch", v: "14.1 ms (binary ViewRowPatch + rAF; flat at N = 10,000)" }
+              ]
+            };
+          }
+        },
+        {
+          id: "home_create",
+          name: "First-Time Home Creation (multi-space genesis + usable onboarding)",
+          targetMed: 500, targetP95: 1000, usesCold: false,
+          calc(N, rtt) {
+            return {
+              main: Math.round(16700 + 8 * rtt), p1: Math.round(2 * rtt + 95), p2: Math.round(2 * rtt + 85), p3: Math.round(2 * rtt + 120), p4: Math.round(2 * rtt + 115), unified: Math.round(1.5 * rtt + 65),
+              stages: [
+                { k: "Pipelined SpaceSpawn", v: `${Math.round(1.5 * rtt)} ms wire (1 server-orchestrated Home + Profile + Catalog batch)` },
+                { k: "Durable Multi-Space WAL", v: "22 ms (group-committed genesis descriptors + ACLs)" },
+                { k: "Interactive Onboarding", v: "43 ms (pre-bound template + session capability handles)" }
+              ]
+            };
+          }
+        }
+      ],
+      server: [
+        {
+          id: "srv_event",
+          name: "Intra-Space Event: Handler + CFC + IVM + Durable WAL (1x fdatasync)",
+          targetMed: 1.5, targetP95: 4.0, usesCold: false,
+          calc(N) {
+            return {
+              main: +(24 + N * 0.38).toFixed(1), p1: 1.2, p2: 1.1, p3: 2.4, p4: 2.1, unified: 1.1,
+              stages: [
+                { k: "Compute + CFC + IVM Only", v: "0.18 ms (target ≤0.2 / 0.8 ms; 0 derived docs)" },
+                { k: "Durable WAL Append", v: "0.92 ms (wal_records_per_event == 1)" },
+                { k: "100-Event Burst Settle", v: "22 ms total via group commit (vs. 11.6–28.7 s on main)" }
+              ]
+            };
+          }
+        },
+        {
+          id: "srv_parked",
+          name: "Parked View Pull: Catch Up 50 Relevant Deltas Across N Unrelated Commits",
+          targetMed: 1.0, targetP95: 3.0, usesCold: false,
+          calc(N) {
+            return {
+              main: +(95 + N * 0.25).toFixed(1), p1: 1.4, p2: 0.7, p3: 1.9, p4: 1.6, unified: 0.7,
+              stages: [
+                { k: "Unchanged Frontier Hit", v: "0.015 ms (target ≤0.02 ms; checks TZ, expiry & policy in O(1))" },
+                { k: "Aspect Posting Seek", v: "0.25 ms (reads only the 50 relevant deltas; ignores N=10,000 unrelated commits)" },
+                { k: "Batch DBSP Catch-Up", v: "0.45 ms (coalesced stratum update)" }
+              ]
+            };
+          }
+        },
+        {
+          id: "srv_wake",
+          name: "Wake COLD Parked Space From Disk (0 warm RAM / 0 open FDs)",
+          targetMed: 15, targetP95: 40, usesCold: false,
+          calc(N) {
+            return {
+              main: Math.round(5200 + N * 1.65), p1: 9, p2: 12, p3: 22, p4: 19, unified: 11,
+              stages: [
+                { k: "Open Store + PlanBundle", v: "3.5 ms (0 JS re-parse, 0 SES compartments, 0 68-piece pre-sync)" },
+                { k: "Load Narrow-Waist mat", v: "4.5 ms (AEAD page cache + ConfClassId dictionary)" },
+                { k: "Tail Replay & Return", v: "3.0 ms (>450x faster than main's 5–22.8 s wake)" }
+              ]
+            };
+          }
+        }
+      ],
+      federated: [
+        {
+          id: "cohosted_100",
+          name: "Co-Hosted Multi-Space: Parallel Summary + CFC Label Pull Across 100 Spaces",
+          targetMed: 5.0, targetP95: 15.0, usesCold: false,
+          calc(N) {
+            return {
+              main: Math.round(6300 + N * 0.8), p1: 4.0, p2: 3.8, p3: 14.0, p4: 11.0, unified: 3.8,
+              stages: [
+                { k: "Per-Space Rust Actors", v: "Parallel across CPU cores (eliminates Weaver's single-worker 5–76 s stalls)" },
+                { k: "Zero-Copy Slice Read", v: "<40 µs/space (~1,600x faster than 6.3 s median)" },
+                { k: "100 COLD Spaces on SSD", v: "32 ms median / ≤100 ms p95" }
+              ]
+            };
+          }
+        },
+        {
+          id: "fed_leased",
+          name: "Federated WAN: Maintained Join Read Over Active Grant Lease (0 WAN RTT)",
+          targetMed: 0.5, targetP95: 1.5, usesCold: false,
+          calc(N, rtt) {
+            return {
+              main: Math.round(320 + 3 * rtt + N * 0.15), p1: 0.45, p2: 0.4, p3: 1.1, p4: 0.9, unified: 0.4,
+              stages: [
+                { k: "WAN RTTs on Read", v: "0 WAN RTTs (reads local grant-leased projection mirror)" },
+                { k: "Remote Write -> Local Push", v: `${Math.round(0.5 * rtt + 3.2)} ms (0.5 WAN RTT persistent QUIC push, target ≤30 / 65 ms @ 50 ms)` },
+                { k: "Revocation & Partition", v: "Instant QUIC push revocation; fails closed if validUntilSec lapses" }
+              ]
+            };
+          }
+        },
+        {
+          id: "fed_pull",
+          name: "Federated WAN: Cold / Parked Multi-Hop Pull Across 20 Remote Spaces",
+          targetMed: 55, targetP95: 90, usesCold: false,
+          calc(N, rtt) {
+            return {
+              main: Math.round(3500 + 18 * rtt + N * 0.45), p1: rtt + 8, p2: rtt + 4, p3: rtt + 12, p4: rtt + 9, unified: rtt + 4,
+              stages: [
+                { k: "1.0 Parallel WAN RTT", v: `${rtt} ms wire (ships SubPlanProjection + frontierCursor in parallel; 0 pointer-chasing)` },
+                { k: "Remote Multi-Hop Join", v: "4 ms warm remote (16 ms if remote spaces wake COLD -> ≤70 / 130 ms)" },
+                { k: "Round-Trip Gate", v: "interServerRoundTripCount <= 1" }
+              ]
+            };
+          }
+        }
+      ]
+    };
+
+    let simCat = "client";
+    const N_STEPS = [100, 1000, 10000];
+    const simWorkload = document.getElementById("sim-workload");
+    const simNSlider = document.getElementById("sim-n-slider");
+    const simRttSlider = document.getElementById("sim-rtt-slider");
+    const simCold = document.getElementById("sim-coldmode");
+
+    function fmtMs(v) {
+      if (v >= 1000) return `${(v / 1000).toFixed(2)} s`;
+      if (v < 1) return `${v.toFixed(2)} ms`;
+      return `${v % 1 === 0 ? v : v.toFixed(1)} ms`;
+    }
+    function logWidth(ms, maxMs) {
+      const lo = Math.log10(0.05);
+      const hi = Math.log10(Math.max(maxMs, 100));
+      return Math.min(100, Math.max(3, ((Math.log10(Math.max(ms, 0.05)) - lo) / (hi - lo)) * 100));
+    }
+
+    function loadSimCat(cat) {
+      simCat = cat;
+      simWorkload.innerHTML = WORKLOADS[cat].map(w => `<option value="${w.id}">${w.name}</option>`).join("");
+      renderSim();
+    }
+
+    function renderSim() {
+      const list = WORKLOADS[simCat];
+      const w = list.find(x => x.id === simWorkload.value) || list[0];
+      const N = N_STEPS[Number(simNSlider.value)] || 1000;
+      const rtt = Number(simRttSlider.value);
+      const mode = simCold.value;
+
+      document.getElementById("sim-n-readout").textContent = `${N.toLocaleString()} rows`;
+      document.getElementById("sim-rtt-readout").textContent = `${rtt} ms`;
+      simCold.disabled = !w.usesCold;
+      simCold.parentElement.style.opacity = w.usesCold ? "1" : "0.45";
+
+      const res = w.calc(N, rtt, mode);
+      const maxVal = Math.max(res.main, w.targetP95 * 2, 100);
+      const ratio = Math.round(res.main / Math.max(0.01, res.unified));
+      const tPct = logWidth(w.targetMed, maxVal);
+
+      document.getElementById("sim-banner").innerHTML = `
+        <div><strong>${w.name}</strong> <span class="text-[var(--muted-foreground)]">• 50 ms RTT contract: <code class="font-mono">${fmtMs(w.targetMed)} med / ${fmtMs(w.targetP95)} p95</code></span></div>
+        <span class="px-2.5 py-0.5 rounded-full badge-win font-mono font-semibold">Unified: ${fmtMs(res.unified)} (${ratio.toLocaleString()}× faster than main)</span>
+      `;
+
+      const bars = [
+        { name: "Current main", val: res.main, cls: "dot-main" },
+        { name: "P1: First-Principles", val: res.p1, cls: "dot-p1" },
+        { name: "P2: Compiled-IFC", val: res.p2, cls: "dot-p2" },
+        { name: "P3: Performance-First", val: res.p3, cls: "dot-p3" },
+        { name: "P4: Demand-Compiled", val: res.p4, cls: "dot-p4" },
+        { name: "Unified Plan", val: res.unified, cls: "dot-win" }
+      ];
+      document.getElementById("sim-bars").innerHTML = bars.map(b => `
+        <div class="space-y-0.5">
+          <div class="flex justify-between"><span>${b.name}</span><span class="font-mono font-semibold">${fmtMs(b.val)}</span></div>
+          <div class="relative h-4 rounded bg-[var(--card)] border border-[var(--card-border)] overflow-hidden">
+            <div class="h-full ${b.cls}" style="width:${logWidth(b.val, maxVal)}%"></div>
+            <div class="absolute top-0 bottom-0 border-r-2 border-dashed border-[var(--foreground)]" style="left:${tPct}%" aria-hidden="true"></div>
+          </div>
+        </div>
+      `).join("");
+
+      document.getElementById("sim-stages").innerHTML = res.stages.map(s => `
+        <div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--card)] space-y-0.5">
+          <div class="font-semibold">${s.k}</div>
+          <p class="text-[var(--muted-foreground)]">${s.v}</p>
+        </div>
+      `).join("");
+    }
+
+    const simCatBtns = Array.from(document.querySelectorAll(".sim-cat-btn"));
+    simCatBtns.forEach(btn => {
+      btn.addEventListener("click", () => {
+        simCatBtns.forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+        loadSimCat(btn.dataset.simcat);
+      });
+    });
+    simWorkload.addEventListener("change", renderSim);
+    simNSlider.addEventListener("input", renderSim);
+    simRttSlider.addEventListener("input", renderSim);
+    simCold.addEventListener("change", renderSim);
+    loadSimCat("client");
+  </script>
+</body>
+</html>

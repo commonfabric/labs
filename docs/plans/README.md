@@ -10,6 +10,23 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Compiled relational runtime](compiled-relational-runtime.md) designs an
+  ahead-of-time compiled, relational runtime architecture targeting roughly a
+  100× reduction in runtime overhead across both client journeys (`250 / 500 ms`
+  parked cold open, `500 ms / 1 s` first-time `Home` creation, `100 / 250 ms`
+  two-viewer CRUD, `1 frame / 50 ms` local feedback, `100 / 200 ms` durable
+  confirm, `150 / 300 ms` three-viewer convergence at `50 ms` RTT) and
+  server-only, demand/pull, co-hosted cross-space (`≤ 5 / 15 ms` across `100`
+  spaces), and `50 ms` WAN federated cross-server workloads (`≤ 0.5 ms` leased
+  mirror reads, `≤ 30 / 65 ms` remote delta push, `≤ 55 / 90 ms` `1`-RTT shipped
+  sub-plan pulls): legal TypeScript and JSX compiled to `PlanBundle`s (`GraphIR`
+  + `TypedSSA`) executed by a zero-`unsafe` safe-Rust SSA VM, owned `Relation`s
+  plus multi-issuer `Statement`s in named universes, split interned CFC classes
+  backed by the spec-correspondent Kernel, clearance-sound demand-driven IVM,
+  server-driven cold-load modes (including streaming authenticated HTML +
+  Declarative Shadow DOM), plan-bound `<TrustedSurface>` verification at `head`,
+  low-latency engineering process rules, and a Phase 0 vertical validation gate
+  ([visual architecture explainer](compiled-relational-runtime-explainer.html)).
 - [CFC spec correspondence process](cfc-spec-correspondence-process.md)
   gives agents the procedure for changing Contextual Flow Control here: read
   the specification first, classify the change as host arrangement, conforming
