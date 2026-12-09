@@ -169,12 +169,15 @@ export async function followTopics(
             JSON.stringify(topic) !== JSON.stringify(seen.get(address))
           )
         ) {
+          // Another command may have recorded one of them since it was read
+          // here, and that record stands, to be compared with next time.
           await recordSeen(
             board.seen,
             board.board,
             [...followed.values()],
             topics,
-            true,
+            (address, was) =>
+              JSON.stringify(was) === JSON.stringify(seen.get(address)),
           );
         }
         if (shown.length > 0) {
@@ -310,9 +313,9 @@ async function readSeen(
 /**
  * Records `topics`, among the board's Topics `all`, in the seen file at
  * `path`, for the board `board`, reading the file afresh under its lock, so
- * that following them prints every change made after they were read: in
- * place of what the file holds of each when `replace` is set, as when they
- * were shown whole, and otherwise only where it holds nothing of it.
+ * that following them prints every change made after they were read: each
+ * where `replaces`, given its address and what the file holds of it, says
+ * so.
  *
  * @throws Error when the file is not one this wrote for the same board.
  */
@@ -321,13 +324,13 @@ export async function recordSeen(
   board: string,
   topics: readonly Topic[],
   all: readonly Topic[],
-  replace: boolean,
+  replaces: (address: string, was: Topic | undefined) => boolean,
 ): Promise<void> {
   using _lock = await holdSeen(path);
   const seen = await loadSeen(path, board);
   const fresh = topics.flatMap((topic): [string, Topic][] => {
     const was = seen.get(topic.address);
-    return replace || was === undefined
+    return replaces(topic.address, was)
       ? [[topic.address, recorded(topic, all, was)]]
       : [];
   });
@@ -435,7 +438,9 @@ function recorded(
 function isSeenFile(value: unknown): value is SeenFile {
   return isObjectNotArray(value) && typeof value.board === "string" &&
     isObjectNotArray(value.topics) &&
-    Object.values(value.topics).every(isTopic);
+    Object.entries(value.topics).every(([address, topic]) =>
+      isTopic(topic) && topic.address === address
+    );
 }
 
 /** Whether `value` is a Topic as {@link recorded} records one. */

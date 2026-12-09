@@ -279,7 +279,7 @@ describe("follow", () => {
         body: "Glaze ratios.",
       });
       const first = await follow(["1"], {}, async () => {
-        await recordSeen(seen, BOARD, [glaze], [], false);
+        await recordSeen(seen, BOARD, [glaze], [], (_, was) => !was);
         await board.write({
           "of:fid1:input-2": {
             value: { title: "Glaze", body: "Glaze ratios.", comments: [] },
@@ -290,7 +290,7 @@ describe("follow", () => {
           BOARD,
           [{ ...glaze, title: "Glaze" }],
           [],
-          false,
+          (_, was) => !was,
         );
         await addComment("Bo", "First.");
       });
@@ -455,6 +455,23 @@ describe("follow", () => {
       await Deno.writeTextFile(
         seen,
         JSON.stringify({ board: BOARD, topics: { "1": { number: "1" } } }),
+      );
+      await expect(follow(["1"])).rejects.toThrow(
+        "is not a file `follow` wrote",
+      );
+
+      // A file whose record is not under its Topic's address.
+      await Deno.remove(seen);
+      await follow(["1"], {}, () => addComment("Bo", "First."));
+      const written = JSON.parse(await Deno.readTextFile(seen));
+      await Deno.writeTextFile(
+        seen,
+        JSON.stringify({
+          ...written,
+          topics: {
+            "of:fid1:elsewhere": written.topics["of:fid1:topic-alias-1"],
+          },
+        }),
       );
       await expect(follow(["1"])).rejects.toThrow(
         "is not a file `follow` wrote",

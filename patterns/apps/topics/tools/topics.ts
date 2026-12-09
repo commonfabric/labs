@@ -888,7 +888,13 @@ async function writeTopic(
   const target = findTopic(read, reference);
   if (options.seen !== undefined) {
     const [shown] = redact([target], await displayFit(deps, board));
-    await recordSeen(options.seen, board.board, [shown], read.topics, false);
+    await recordSeen(
+      options.seen,
+      board.board,
+      [shown],
+      read.topics,
+      (_, was) => was === undefined,
+    );
   }
   await invoke(
     deps,
@@ -1052,7 +1058,14 @@ export async function showAction(
     );
   }
   if (options.seen !== undefined) {
-    await recordSeen(options.seen, board.board, present, read.topics, true);
+    // Shown whole, so read whole, whatever the file held.
+    await recordSeen(
+      options.seen,
+      board.board,
+      present,
+      read.topics,
+      () => true,
+    );
   }
   const missing = references.filter((_, index) => found[index] === undefined);
   if (missing.length > 0) {
@@ -1134,7 +1147,13 @@ export async function newAction(
       );
       if (options.seen !== undefined) {
         const filed = { ...created, comments: [], links: [], mentions: [] };
-        await recordSeen(options.seen, board.board, [filed], [], false);
+        await recordSeen(
+          options.seen,
+          board.board,
+          [filed],
+          [],
+          (_, was) => was === undefined,
+        );
       }
     },
   );
