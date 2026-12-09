@@ -1,13 +1,13 @@
 import { Identity } from "@commonfabric/identity";
 import { signFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
 
-import type { createTestApp } from "@/lib/create-app.ts";
+import type { createRouter } from "@/lib/create-app.ts";
 
 const signer = await Identity.fromPassphrase("toolshed first-party request");
 
 /** Sends `app` a request for `path` carrying a first-party proof by `by`. */
 export async function firstPartyRequest(
-  app: ReturnType<typeof createTestApp>,
+  app: Pick<ReturnType<typeof createRouter>, "request">,
   path: string,
   init: {
     method?: string;

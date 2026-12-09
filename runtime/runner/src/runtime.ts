@@ -37,6 +37,7 @@ import {
 } from "@commonfabric/async/async-local-store";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { isDeno } from "@commonfabric/platform/env";
+import type { LLMRequestSigner } from "@commonfabric/llm";
 import { getLogger } from "@commonfabric/logger";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 
@@ -213,6 +214,7 @@ import {
   stampSpeculationRunContext,
 } from "./speculation/overlay-destination.ts";
 import { flattenBuilderArtifacts } from "./storage-preflight.ts";
+import { signFirstPartyHttpRequest } from "./toolshed-http-auth.ts";
 import {
   type CfcInstrumentationHooks,
   ExtendedStorageTransaction,
@@ -5741,6 +5743,24 @@ export class Runtime {
   llmEndpointFor(space: MemorySpace): URL | undefined {
     const host = this.mappedHostFor(space) ?? this.#patternApiUrl;
     return host === undefined ? undefined : new URL("/api/ai/llm", host);
+  }
+
+  /**
+   * How a pattern in `space` makes a model call: to the endpoint
+   * {@link llmEndpointFor} names, signed with this runtime's key, for
+   * the toolshed's model routes to verify.
+   */
+  llmCallOptionsFor(
+    space: MemorySpace,
+  ): { endpoint?: URL; sign: LLMRequestSigner } {
+    return {
+      endpoint: this.llmEndpointFor(space),
+      sign: (request) =>
+        signFirstPartyHttpRequest({
+          ...request,
+          signer: this.storageManager.as,
+        }),
+    };
   }
 
   /**

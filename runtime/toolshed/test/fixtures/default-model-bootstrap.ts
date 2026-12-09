@@ -4,6 +4,7 @@
  */
 
 import { expect } from "@std/expect";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 
 /** Gateway model IDs and the model each successful generation must reach. */
 interface CatalogFixture {
@@ -95,7 +96,7 @@ for (const object of [true, false]) {
       }
       : {}),
   };
-  const response = await router.request(path, {
+  const response = await firstPartyRequest(router, path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...payload, model: "default" }),
@@ -113,7 +114,7 @@ for (const object of [true, false]) {
       },
   );
 
-  const unknown = await router.request(path, {
+  const unknown = await firstPartyRequest(router, path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...payload, model: "gateway:missing-model" }),
