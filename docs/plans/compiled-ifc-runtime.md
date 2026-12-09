@@ -310,18 +310,18 @@ Instead, **membership and citations are independent statement aspects**:
 
 ```text
 aspect InBoard {
-  key board_id: EntityId;
-  key topic_id: EntityId;
+  key board: EntityHandle;
+  key topic: EntityHandle;
   added_by: Principal;
   added_at: Timestamp;
-  index by_topic(topic_id);
+  index by_topic(topic);
 }
 
 aspect Cites {
-  key src_id: EntityId;
-  key dst_id: EntityId;
+  key src: EntityHandle;
+  key dst: EntityHandle;
   excerpt?: string;
-  index by_dst(dst_id);
+  index by_dst(dst);
 }
 ```
 
@@ -337,9 +337,9 @@ aspect Cites {
   `A` (`Confidential(Alice)`) cites public topic `B`, `Cites(A, B)` carries
   `shape_label = Alice`. Tier-2 clearance shows the backlink to Alice and
   withholds both the row and its count contribution from Bob.
-- **Cross-space membership:** `topic_id` or `dst_id` can be a 24-byte
-  cross-space `Ref`, letting personal statements in a Home Space reference
-  entities in a social space cleanly.
+- **Cross-space membership:** `topic` or `dst` can be a 24-byte cross-space
+  `Ref`, letting personal statements in a Home Space reference entities in a
+  social space cleanly.
 
 #### 2. Annotations (writing separately, reading combined)
 
@@ -347,21 +347,29 @@ A connector writes a high-integrity `Email` aspect (`ConnectorObserved`), an AI
 triage agent writes `TriageAnnotation` (`Caveat(prompt-influence)`), and a
 household member writes `NoteAnnotation` (`Space(Household)`).
 
-- **Writing separately:** Each annotation lives in its own Aspect table keyed
-  by `(target: EntityId)` (1:1) or `(target: EntityId, annot_id: AnnotationId)`
-  (1:N), optionally in a different space. The AI agent never needs write
-  authority on `Email`, and `Email`'s integrity is never contaminated at
-  storage time by `prompt-influence`.
-- **Reading combined ergonomically:** `Fabric-TS` provides first-class aspect
-  composition (`with`) that compiles to incremental DBSP `LeftJoin`s:
+- **Writing separately:** Each annotation lives in its own Aspect collection
+  keyed by `(target: EntityHandle)` (1:1) or
+  `(target: EntityHandle, annot_id: AnnotationId)` (1:N), optionally in a
+  different space. The AI agent never needs write authority on `Email`, and
+  `Email`'s integrity is never contaminated at storage time by
+  `prompt-influence`.
+- **Reading combined ergonomically (over explicit scoped capabilities):**
+  `Fabric-TS` provides first-class aspect composition (`with`) over explicitly
+  passed collection capabilities (`TableCap`, `AspectCap`, `EdgeCap`), compiling
+  to incremental DBSP `LeftJoin`s without ambient global table access:
 
 ```text
-view InboxItem = from e: Email
-  with triage?: TriageAnnotation
-  with notes: NoteAnnotation[]
-  with backlinks: Cites.by_dst
+view InboxItem(
+  emails: TableCap<Email>,
+  triage_cap: AspectCap<TriageAnnotation>,
+  notes_cap: AspectCap<NoteAnnotation>,
+  cites_cap: EdgeCap<Cites>,
+) = from e in emails
+  with triage?: triage_cap[e.handle]
+  with notes: notes_cap[e.handle]
+  with backlinks: cites_cap.by_dst[e.handle]
   select {
-    id: e.id,
+    handle: e.handle,
     subject: e.subject,          // retains Email's LabelId (ConnectorObserved)
     priority: triage?.priority,  // retains Triage's LabelId (prompt-influence)
     notes,                       // each note retains its own LabelId & clearance
@@ -375,10 +383,12 @@ view InboxItem = from e: Email
 - **Open-ended discovery ("show all annotations on entity E"):** Aspects can
   declare conformance to a shared **Trait Aspect** (e.g.,
   `aspect SnoozeAnnotation implements EntityBadge { label: string, color: string }`).
-  A compact per-space `(entity_id -> SmallVec<AspectId>)` index lets a view
-  query `from b: any EntityBadge where b.target == e.id`, incrementally unioning
-  any pattern's annotations implementing that trait under Tier-2 viewer
-  clearance.
+  A space or shell hands a pattern an explicit scoped
+  `badges: TraitViewCap<EntityBadge>` capability backed by a compact
+  `(entity_handle -> SmallVec<AspectId>)` index, letting a view query
+  `from b in badges[e.handle]` to incrementally union any pattern's annotations
+  implementing that trait under Tier-2 viewer clearance — without ambient
+  global scans.
 
 ### Interned (hash-consed) Layer-1 and Layer-2 CFC engine
 
@@ -470,6 +480,70 @@ flowchart LR
    themselves reactive tables feeding Tier 2. Revoking a role or grant emits a
    single delta that bumps `principal_epoch` and retracts only the affected
    label buckets from live subscriptions.
+
+### When derived values are stored (four-tier persistence criteria)
+
+Today's runtime persists nearly every intermediate `computed`/`lift`/`.map()`
+node as durable SQLite documents, multiplying disk, RAM, sync traffic, and
+write contention across long pipelines. Under DBSP + ECS + MMR logs, derived
+values follow a strict **four-tier persistence model**:
+
+1. **Tier 0 — Stateless fused streaming (0 bytes stored, 0 bytes retained):**
+   Linear per-row operators (`filter`, `map`, column projection, `union`,
+   Adapter Views, Tier-2 per-principal clearance filters, and UI slot
+   projections) satisfy `L(ΔA) = Δ(L(A))` and hold zero state. Adjacent linear
+   stages fuse into a single Wasm loop with no intermediate storage or buffers.
+2. **Tier 1 — Ephemeral operator state & narrow-waist checkpoints (working
+   memory / discardable CoW cache, NEVER in the MMR log):**
+   - *Minimal stateful DBSP indexes:* Join inputs pruned to only the downstream
+     columns (reusing existing base-table indexes directly when aligned),
+     16-byte `(count, sum)` accumulators per `(group_key, LabelId)` for
+     invertible aggregates, and compact ordered key indexes for non-invertible
+     aggregates (`min`/`max`/`top-k`) so deletes stay `O(log N)`.
+   - *Narrow-waist fan-in checkpoints:* When a multi-source pipeline reduces
+     many rows to a compact summary read by multiple downstream views (e.g.,
+     100,000 raw rows → 50 summary rows), cache only the narrow waist in a
+     discardable CoW checkpoint file tagged `(pipeline_ir_cid, input_seq_vector)`
+     — never the wide intermediate fan-out.
+3. **Tier 2 — Durable derived state (committed to Aspect tables & verifiable
+   MMR log) ONLY when one of five semantic criteria holds:**
+   - *Non-deterministic or external-effect outputs (`llm`, `fetch`, `agent`,
+     external `clock`):* Non-reproducible, costly, and minting new external
+     provenance (`Origin`, `Caveat(prompt-influence)`). Commit the effect's
+     output once; keep deterministic formatting stages below it in Tier 0/1.
+   - *Cross-space or external verifiable commitments:* Outputs exported with a
+     `SignedReceipt` or crossing an egress sink so third parties can verify
+     provenance without replaying private upstream history.
+   - *Point-in-time semantic snapshots (freeze-on-write):* Values explicitly
+     locked by an action (e.g., invoice totals, signed user approvals, or
+     point-in-time CFC endorsements/declassifications under CFC §8.9.4) that
+     must not change retroactively when upstream sources mutate.
+   - *Stable entity identity minting:* Pipelines that mint new addressable
+     `EntityHandle`s (e.g., connector ingestion or entity resolution) so other
+     patterns can attach annotations and `Ref`s to a durable anchor.
+   - *Explicitly memoized heavy irreversible reductions* whose recomputation
+     exceeds cold-start budgets (e.g., OCR, embeddings) while remaining compact
+     — using an ephemeral disk checkpoint unless one of the four semantic
+     criteria above also requires MMR-log commitment.
+4. **Tier 3 — Idle space eviction (0 RAM when parked):**
+   When a space goes idle, Tier-1 narrow-waist DBSP checkpoints flush to a
+   discardable CoW cache file and RAM drops to zero. On wake, remapping the CoW
+   base store and narrow-waist checkpoints plus replaying only the binary deltas
+   from `checkpoint_seq..head_seq` restores live state in ~5–20 ms.
+
+**Worked multi-source pipeline example (Household Command Center — 5 sources,
+67,500 base rows):**
+- *Base sources* (50k emails, 5k calendar events, 2k texts, 10k transactions,
+  500 PDFs): **Tier 2** durable base Aspects.
+- *Stage 1* (30-day filter + normalize + Adapter Views → 1,200 rows): **Tier 0**
+  fused stateless stream (0 bytes stored).
+- *Stage 2* (cross-source join + group by topic → 40 label-bucketed
+  accumulators): **Tier 1** ephemeral DBSP cache (~80 KB pruned join index +
+  ~2 KB accumulators; never in MMR log).
+- *Stage 3* (LLM collision detection & action plan → 6 items): **Tier 2**
+  durable Aspect + MMR log (non-deterministic + `prompt-influence`).
+- *Stage 4* (rank + per-parent Alice/Bob clearance) & *Stage 5* (DOM slots):
+  **Tier 0** / client-only (0 bytes stored).
 
 ---
 
@@ -683,6 +757,103 @@ substrate decision:
    unencumbered, while personal annotations, private reading lists, user-scoped
    trust closures (`Concept(uri)`), and local UI preferences live in a user's
    own space/scope and join at view time.
+
+### Object-capability (ocap) handles and external lookup boundaries
+
+Fast binary ECS tables must **not** reintroduce ambient global authority or
+forgeable primary keys:
+
+- **Scoped collection capabilities, never ambient tables.** Untrusted pattern
+  code cannot run a global `from e: Email`. Every Aspect collection or index is
+  an explicit capability (`TableCap<T>`, `AspectCap<A>`, `EdgeCap<E>`,
+  `TraitViewCap<Tr>`) passed as an input, minted locally, or obtained via an
+  explicit scoped directory capability. The linear-time IR verifier enforces
+  that every read, join, or write names a reachable capability.
+- **Opaque, unforgeable `EntityHandle` / `Ref`.** Inside `Fabric-TS` and IR,
+  handles have no constructor from integers, strings, or bytes and expose no
+  raw bit representation or address ordering — only equality, hand-off, and
+  dereference. On disk and on the wire, handles carry unguessable 128-bit
+  capability IDs (CFC Spec §17).
+- **Explicit external-key lookup boundaries.** Natural external identifiers
+  (email `Message-ID`s, URLs, human-typed `top/42`, webhook IDs) are never
+  conflated with handles. Resolving one requires holding an explicit
+  `LookupCap<ExternalKey, Handle<T>>` (e.g., a connector index or board naming
+  index) that checks existence confidentiality (`shape_label` + viewer
+  clearance) with strict **miss-indistinguishability** (absent and unauthorized
+  both return identical `None`) and propagates `key_label` into the returned
+  `Ref`'s `link_label`.
+
+### Convergent reactivity and timing side-channel resistance
+
+Building on [TIMING_SIDE_CHANNELS.md](../specs/sandboxing/TIMING_SIDE_CHANNELS.md),
+compiled DBSP + deterministic Wasm formalizes timing-channel resistance as four
+structural invariants:
+
+1. **Zero internal oscillators.** Pure `view` operators and Wasm code have zero
+   access to wall clocks, `performance.now()`, timers, threads,
+   `SharedArrayBuffer`, or `Promise` racing; instruction fuel is hidden from
+   guest code and fails closed on exhaustion.
+2. **Confluence eliminates arrival-order and compute-duration channels.**
+   Because DBSP Z-sets form an Abelian group (`Δ₁ + Δ₂ = Δ₂ + Δ₁`), converged
+   reactive state is invariant to arrival order and upstream execution speed.
+   Modeling `fetch` and `llm` as **reactive post-commit outbox nodes** (never
+   imperative `await fetch()`) prevents patterns from bracketing secret-dependent
+   loops with external round trips to synthesize a fine clock (Channel 7) or
+   encoding secrets into request dispatch timing. The trusted runtime owns both
+   clock edges: outbound requests dispatch on quantized, canonically ordered
+   outbox windows, and streaming completions (`partial`) enter the reactive
+   graph on a coarsened grid (≤1 Hz).
+3. **Unpredictable user events with sustained-cadence shaping.** User-triggered
+   actions carry no sub-second clock and pass through per-pattern token-bucket
+   shaping (realtime for bursts, floored to ~1 Hz sustained) so held keys cannot
+   serve as a reference oscillator.
+4. **Multi-step external workflows without reopening raw `fetch()`.** Sequential
+   non-idempotent workflows such as OAuth 401 refresh + retry
+   ([handler-callable-egress.md](handler-callable-egress.md)) are modeled as
+   declarative workflow state machines emitting idempotent outbox requests and
+   advancing on reactive completion deltas — keeping dispatch timing under
+   runtime-owned quantized windows.
+
+---
+
+## Rollback, undo, and branching
+
+Because the store combines a **Copy-on-Write (CoW) B-tree**, an **append-only
+BLAKE3 MMR log**, and **signed-weight DBSP Z-sets**, rollback, undo, and
+branching split cleanly into four operations — without ever rewriting verifiable
+history or violating CFC monotonicity:
+
+1. **Branching and forking (`O(1)` time, `O(0)` copied bytes).** Every
+   committed `seq` in the CoW B-tree is an immutable root page pointer. Forking
+   at `seq = S` records `(branch_id, parent, fork_seq: S, root_page: RootPageId(S),
+   mmr_root: MmrRoot(S))` in ~10 µs. Branch writes allocate CoW leaves and
+   append to a branch-local MMR segment, inheriting all CFC labels and ACLs at
+   `S` while quarantining external outbox egress by default. Merging back never
+   swaps raw pages: it replays the branch's intent log (or verified delta)
+   against parent `head`, re-checking current ACLs, write authority, and CFC
+   monotonicity at merge time.
+2. **Transaction abort and client optimistic rollback.** A server-side abort
+   (CFC denial, fuel limit, CAS mismatch) drops the uncommitted CoW write
+   transaction and delta buffer with zero disk I/O. On the client, rolling back
+   a rejected speculative intent `I` feeds its negated Z-set delta `-Δ(I)` into
+   the local DBSP views — exact `O(|Δ|)` undo without recomputing views.
+3. **User-facing logical undo / redo (multiplayer-safe).** Never truncates the
+   MMR log or clobbers concurrent collaborators. `Undo(target_seq)` computes
+   the selective inverse delta `-Δ(target_seq)` (checking against intervening
+   overwrites, or applying CRDT inverse ops for `CrdtText`) and appends a **new
+   forward commit** at `seq + 1`. `declared_label` ratchets never loosen on
+   undo, and any already-flushed external egress stays permanently recorded in
+   the create-only egress ledger.
+4. **Space-level point-in-time restore (`RestoreCheckpoint(to_seq=S)`).** To
+   recover from a buggy migration or write storm without rewriting verifiable
+   history, the runtime computes the compensating delta
+   `Δ_restore = State(S) - State(head)` from the CoW snapshot at `S` with
+   fail-closed CFC clamping: `declared_label` ratchets and **ACL / grant
+   revocations** applied since `S` are preserved by default (restoring old data
+   never silently re-admits a revoked participant or loosens a tightened label
+   without an explicit declassification grant), and permanent egress records
+   stay intact. `Δ_restore` commits forward as `seq = head + 1` and converges
+   DBSP views and connected clients in milliseconds.
 
 ---
 
