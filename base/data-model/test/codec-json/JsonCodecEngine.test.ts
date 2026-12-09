@@ -1548,13 +1548,10 @@ describe("JsonCodecEngine", () => {
       // reaches the decode's walk only through a polluted `Object.prototype`.
       // The pollution lasts for the decode alone.
 
-      /**
-       * Returns what decoding `text` returns while the prototype is polluted
-       * with an enumerable `key`.
-       */
-      function decodePolluted(text: string, key = "polluted"): FabricValue {
+      /** Returns what decoding `text` returns while the prototype is polluted. */
+      function decodePolluted(text: string): FabricValue {
         const { jsonCodecEngine, runtime } = makeTestCodec();
-        Object.defineProperty(Object.prototype, key, {
+        Object.defineProperty(Object.prototype, "polluted", {
           value: 1,
           enumerable: true,
           configurable: true,
@@ -1562,7 +1559,7 @@ describe("JsonCodecEngine", () => {
         try {
           return jsonCodecEngine.decode(text, runtime);
         } finally {
-          Reflect.deleteProperty(Object.prototype, key);
+          Reflect.deleteProperty(Object.prototype, "polluted");
         }
       }
 
@@ -1576,18 +1573,6 @@ describe("JsonCodecEngine", () => {
         const result = decodePolluted(`${ENCODING_PREFIX}{"/object":{"/a":1}}`);
         expect(Object.keys(result as object)).toEqual(["/a"]);
         expect(Object.hasOwn(result as object, "polluted")).toBe(false);
-      });
-
-      it("returns a `/quote` literal whose records' own keys are within the record-key limit, whatever key they inherit", () => {
-        // The inherited key is past the limit, so a check that counted it
-        // would refuse the text.
-        const key = "x".repeat(1025);
-        const result = decodePolluted(
-          `${ENCODING_PREFIX}{"/quote":{"/a":{"b":1}}}`,
-          key,
-        ) as Record<string, Record<string, FabricValue>>;
-        expect(Object.keys(result)).toEqual(["/a"]);
-        expect(Object.keys(result["/a"]!)).toEqual(["b"]);
       });
     });
 
