@@ -1286,9 +1286,10 @@ holds the measurements and the conditions for revisiting.
   document). Such a persist adds labels and removes none, so where it would
   leave more than 16 labels that no row names, and more than the labels in
   use, it writes the envelope whole, which holds the labels in use alone.
-  With the flag off, a stored version 3 is left as it is
-  while its labels are unchanged, and is written in the version
-  `cfcContentAddressedLabels` selects when they change.
+  With the flag off, a stored version 3 is left as it is by a write that
+  derives the same schema and labels and does not add
+  `stampPlacement: "committed"` to it, and is otherwise written in the
+  version `cfcContentAddressedLabels` selects.
 - **Current default and planned end state.** Off. On by default once every
   deployed reader reads version 3, and then the spelling the persist path
   writes wherever it writes version 2 today.
@@ -1697,24 +1698,27 @@ the per-epic implementation notes).
   exceeds the inline limit, so every envelope carrying the same label
   shares one document per space
   (`docs/specs/content-addressed-cfc-labels.md`). Off stores version 1,
-  every label inline. Reading resolves either version to the same
-  metadata, space-first with content verification and the realm's label
-  registry supplying what the space does not hold, and fails closed on a
-  reference nothing backs; the storage commit boundary refuses a commit
-  whose envelope references a label document it neither includes nor the
-  space stores. With the flag on, a stored version-1 envelope is rewritten
-  in version 2 on its next persist even when its labels are unchanged,
-  which is how a store migrates without a data migration; with it off, a
-  stored version 2 is left as it is. A stored version-3 envelope
+  every label inline. Reading resolves a stored envelope of version 1, 2
+  or 3 to the same metadata, space-first with content verification and the
+  realm's label registry supplying what the space does not hold, and fails
+  closed on a reference nothing backs; the storage commit boundary refuses
+  a commit whose envelope references a label document it neither includes
+  nor the space stores. With the flag on, a stored version-1 envelope is
+  rewritten in version 2 on its next persist even when its labels are
+  unchanged, which is how a store migrates without a data migration; with
+  it off, a stored version 2 is left as it is. A stored version-3 envelope
   (`docs/specs/cfc-stored-envelope.md`, "The tree form") is left as it is
-  under either setting by a write that derives the same labels, and is
-  written in the version this flag selects when they change.
+  under either setting. A stored envelope is left as it is only by a write
+  that derives the same schema and labels and does not add
+  `stampPlacement: "committed"` to it: a write that changes either, or adds
+  that member, writes the envelope in the version this flag and
+  [`cfcLabelTableEnvelopes`](#cfclabeltableenvelopes) select.
 - **Current default and planned end state.** `true` by default
   (`RUNTIME_CFC_DIAL_DEFAULTS` in `runtime/runner/src/cfc/posture-report.ts`;
   no preset pins it). A transaction no runtime configured keeps the version-1
   floor. Version-1 envelopes remain readable indefinitely.
-- **Status on 2026-11-23.** Implemented, on by default. Every reader in the
-  tree interprets version 2: the runner's metadata reader, the memory
+- **Status on 2026-12-09.** Implemented, on by default. Every reader in the
+  tree interprets versions 2 and 3: the runner's metadata reader, the memory
   engine's commit and anchor readers, cf-harness's space-label reader, and
   `cf inspect`. A reader built before 2026-09-15 fails closed on a version-2
   envelope and has no setting that changes that, so while one shares a
