@@ -37,6 +37,15 @@ A test checks the negative as well as the positive: the code acts where it
 should, and does not act where it should not. A test of a filter checks that it
 keeps a match and that it drops a non-match.
 
+Every change should decrease the total number of uncovered lines, above and
+beyond covering the code it adds or changes; [`COVERAGE.md`](COVERAGE.md)
+describes how coverage is measured, and which comparison fails a pull request.
+Code that is not tested regresses soon in a repository that changes this fast,
+so cover all of it.
+
+A test never grabs focus, renders over active windows, or otherwise affects the
+interface of the person at the machine.
+
 ## Where a test file lives, and what it is called
 
 Unit tests go in a `test` directory directly under the package they test, not
@@ -56,6 +65,14 @@ reaches them, but the placement question is the same one. A `test/` tree buys
 nothing in either case: what it would mirror is a flat list of unrelated
 components, and splitting a pair across two trees makes both halves harder to
 find. Follow whichever arrangement the directory already uses.
+
+Tools that set tests apart from other code, such as `cf view`, read the `test`
+Git attribute. A test, test fixture, or test-support file whose path does not
+follow a common test naming convention (a `test/` directory, `x.test.ts`, and
+similar) gets a line in `.gitattributes`, as a pattern covering the whole
+convention rather than one line per file. A file whose name looks like a test
+but that is not one is marked `-test`. `git check-attr test -- PATH` prints
+`set`, `unset`, or `unspecified`.
 
 Name the file `<topic>.test.ts`, where `<topic>` is one of:
 

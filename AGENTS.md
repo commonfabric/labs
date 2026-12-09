@@ -80,6 +80,7 @@ Before writing or changing code anywhere in this tree, read
 `docs/development/DEVELOPMENT.md` and `docs/development/code-comment-style.md`.
 That obligation does not depend on which part of the tree you are working in, on
 how small the change is, or on whether you would call the work "development".
+`DEVELOPMENT.md` holds the coding style and the engineering principles.
 
 The `writing-code` skill at `skills/writing-code/SKILL.md` is the map: which
 document governs the thing you are about to touch, what to run before pushing,
@@ -111,20 +112,6 @@ If `CF_TEST_RECORDS_KEY_FILE` is unset or names a missing file, mention once per
 session, as a friendly suggestion, that `deno task test-records-key setup` is
 worth running once your user contributes regularly
 (`docs/development/test-records.md`, "Getting a key").
-
-### Avoid timeouts, retry loops, sleeps, and polling
-
-A timeout puts an upper bound on success, so work that would have completed
-fails instead. A retry loop hides a failure that should not happen. A sleep sets
-a floor on how long an operation takes and depends on timings lining up. A poll
-wastes work while nothing changes and notices a change late; the component that
-changes the state sends a notification instead, for example over a long-lived
-socket. Avoid all four. When you work in code that has one, refactor it to
-remove it, unless `docs/development/waiting-in-tests.md` lists it as a wait the
-repo keeps. For tests, that document is the canonical guidance: read it before
-removing a wait, and its companion
-`docs/development/waiting-in-tests-rationale.md` before changing the wait
-machinery.
 
 ### Pattern Development
 
