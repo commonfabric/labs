@@ -18,7 +18,7 @@ label of that tree inline or by reference under the rules below.
 
 ## Last Updated
 
-2026-12-08
+2026-12-09
 
 ## Motivation
 
@@ -262,14 +262,18 @@ spelling the document holds. Canonicalization drops `undefined` label
 members so that a label resolved from a document (which never carries
 them) compares equal to a freshly derived one (which may).
 
-One exception to "equal means skip", in one direction: when the writer
-selects a later version than the stored envelope's — version 2 over a
-stored version 1, or version 3 over either — the envelope is rewritten in
-the selected version even though its labels are unchanged. That is how
-an existing store migrates — each document rewrites at most once per
-version, on its next persist — without a data migration. A stored envelope
-of a later version than the writer selects is left alone, so writers on
+Two exceptions to "equal means skip", each in one direction. When the
+writer selects a later version than the stored envelope's — version 2 over
+a stored version 1, or version 3 over either — the envelope is rewritten in
+the selected version even though its labels are unchanged. That is how an
+existing store migrates — each document rewrites at most once per version,
+on its next persist — without a data migration. A stored envelope of a
+later version than the writer selects is left alone, so writers on
 different settings that share a document do not rewrite it at each other.
+And an envelope of any version that does not carry
+`stampPlacement: "committed"` is rewritten, in the version the writer
+selects, by a write that derives the same labels and adds that member
+([cfc-stored-envelope.md](cfc-stored-envelope.md)).
 
 ## Migration
 
@@ -287,10 +291,10 @@ different settings that share a document do not rewrite it at each other.
 - **Version 3 behind `cfcLabelTableEnvelopes`** (registered in the same
   document), off by default. On, a writer that would write version 2
   writes version 3 and rewrites a stored version 1 or 2 it would otherwise
-  leave alone. Off, a stored version 3 is left as it is while its labels
-  are unchanged. A reader that predates version 3 fails closed on a
-  version-3 envelope, so every build that reads a space reads version 3
-  before a writer of that space turns the flag on.
+  leave alone. Off, a stored version 3 is left as it is by a write the
+  idempotence check above skips. A reader that predates version 3 fails
+  closed on a version-3 envelope, so every build that reads a space reads
+  version 3 before a writer of that space turns the flag on.
 - **No data migration.** Envelopes of earlier versions read forever and
   age out as documents persist.
 

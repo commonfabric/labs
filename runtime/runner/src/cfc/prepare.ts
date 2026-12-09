@@ -16643,7 +16643,8 @@ export const writeStoredCfcEnvelope = (
   // enforces); the staging dedupes per transaction and elides documents the
   // space's server already holds.
   // The stored label map holds the payload entries and the document-rooted
-  // ones in one list; readers decode them apart again.
+  // ones together, in one list or as the rows of one tree; readers decode
+  // them apart again.
   const storedEntries = [
     ...metadata.labelMap.entries,
     ...(metadata.labelMap.documentEntries ?? []),

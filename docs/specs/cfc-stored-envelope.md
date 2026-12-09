@@ -302,8 +302,9 @@ a persist never changes which label a stored name stands for.
 
 With the flag off, which is the default, the persist path writes versions 1
 and 2. It leaves a stored version-3 envelope as it is when a write derives
-the same labels, and writes the version `cfcContentAddressedLabels` selects
-when they change.
+the same schema and labels and does not add `stampPlacement: "committed"`
+to it. A write that changes either, or adds that member, writes the version
+`cfcContentAddressedLabels` selects.
 
 The store's labeling of the anchors an edit moves rewrites an envelope in
 the version it holds, so a version-3 envelope it adds a label to stays a

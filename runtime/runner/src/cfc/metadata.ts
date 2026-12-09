@@ -314,11 +314,12 @@ export const readStoredTreeLabels = (
 const decodedLabelMaps = new WeakMap<object, CfcMetadata["labelMap"]>();
 
 /**
- * Decodes a stored label map's one list into the payload entries and the
- * document-rooted label-metadata templates (spec §4.6.4), so that no lookup
- * over `entries` can match a template. A list holding no template is kept
- * as it stands. The stored list is the only source of either: a decoded map
- * carries no other member of the stored one.
+ * Decodes the entries of a stored label map, which are the one list of
+ * versions 1 and 2 or the rows of a version-3 tree, into the payload entries
+ * and the document-rooted label-metadata templates (spec §4.6.4), so that no
+ * lookup over `entries` can match a template. A list holding no template is
+ * kept as it stands. The stored entries are the only source of either: a
+ * decoded map carries no other member of the stored one.
  */
 const decodeLabelMap = (
   entries: LabelMapEntry[],
