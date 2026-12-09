@@ -374,7 +374,26 @@ body {
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
+  gap: 0.32rem;
+}
+.chat-msg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem;
+}
+@media (hover: hover) and (pointer: fine) {
+  .chat-msg-actions {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 110ms ease;
+  }
+  .chat-msg:hover .chat-msg-actions,
+  .chat-msg:focus-within .chat-msg-actions,
+  .chat-msg-actions.picker-open {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 .chat-quote {
   border-left: 3px solid #93c5fd;
@@ -384,11 +403,16 @@ body {
   color: var(--muted);
   border-radius: 0 6px 6px 0;
 }
+.react-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.12rem;
+}
 .react-chip {
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  padding: 0.15rem 0.45rem;
+  padding: 0.14rem 0.46rem;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface-2);
@@ -400,6 +424,73 @@ body {
   border-color: #3b82f6;
   color: #1d4ed8;
   font-weight: 700;
+}
+.react-unreact-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0.08rem 0.24rem;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  line-height: 1;
+}
+.react-unreact-btn:hover {
+  background: var(--error-bg);
+  color: var(--error);
+}
+.react-picker-popover {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.38rem 0.5rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 0.15rem;
+}
+.react-quick-btn {
+  border: 1px solid transparent;
+  background: var(--surface);
+  border-radius: 6px;
+  padding: 0.18rem 0.38rem;
+  font-size: 0.95rem;
+  cursor: pointer;
+  line-height: 1.2;
+}
+.react-quick-btn:hover {
+  border-color: var(--border);
+  background: #eff6ff;
+}
+.chat-thread-link {
+  border: none;
+  background: transparent;
+  color: #2563eb;
+  padding: 0;
+  font-size: 0.79rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  width: fit-content;
+}
+.chat-thread-link:hover {
+  text-decoration: underline;
+}
+.demo-bench-drawer {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 0.42rem 0.7rem;
+  margin-bottom: 0.6rem;
+  font-family: var(--sans);
+  font-size: 0.8rem;
+}
+.demo-bench-drawer > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
+  user-select: none;
 }
 .mention-link {
   background: #eaf6ef;
@@ -515,6 +606,23 @@ body {
   border-color: #a4531f;
   font-family: var(--sans);
 }
+.topics-snippet {
+  margin-top: 0.22rem;
+  font-size: 0.86rem;
+  color: #5c574c;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topics-new-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.55rem;
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #e4dfd1;
+}
 .topic-comment-row {
   border-left: 2px solid #e4dfd1;
   padding-left: 0.75rem;
@@ -588,41 +696,79 @@ body {
 }
 .poll-vote-group {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   align-items: center;
 }
 .poll-vote-btn {
-  min-height: 38px;
-  padding: 0.38rem 0.72rem;
-  border-radius: 999px;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 8px;
   border: 1px solid #cbd5e1;
   background: #ffffff;
   color: #1f2937;
   cursor: pointer;
-  font-size: 0.81rem;
-  font-weight: 600;
+  font-size: 1.05rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   touch-action: manipulation;
   user-select: none;
-  transition: transform 80ms ease, background-color 100ms ease;
+  transition: transform 80ms ease, background-color 100ms ease, opacity 100ms ease;
 }
 .poll-vote-btn:active {
-  transform: scale(0.97);
+  transform: scale(0.96);
+}
+.poll-vote-btn.dimmed {
+  opacity: 0.4;
 }
 .poll-vote-btn.active-green {
-  background: #2f8a64;
-  color: #ffffff;
-  border-color: #2f8a64;
+  background: #dcfce7;
+  border: 2px solid #22c55e;
 }
 .poll-vote-btn.active-yellow {
-  background: #d4a82f;
-  color: #ffffff;
-  border-color: #b27722;
+  background: #fef9c3;
+  border: 2px solid #eab308;
 }
 .poll-vote-btn.active-red {
-  background: #a33b35;
-  color: #ffffff;
-  border-color: #a33b35;
+  background: #fee2e2;
+  border: 2px solid #ef4444;
+}
+.poll-remove-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #6b7280;
+  text-decoration: underline;
+  font-size: 12px;
+  cursor: pointer;
+}
+.poll-remove-link:hover {
+  color: #dc2626;
+}
+.poll-went-pill {
+  border: 1px solid #b7e0c8;
+  background: #eaf6ef;
+  color: #2f6f4e;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.poll-remove-confirm {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 12.5px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .poll-swatch {
   display: inline-flex;
@@ -735,6 +881,9 @@ const state = {
   chatFilter: "saved",
   replyToMessageId: "",
   replyToPreview: "",
+  threadReplyToId: "",
+  threadReplyToPreview: "",
+  reactionPickerMsgId: "",
   activeThreadRootId: "",
   editingMessageId: "",
   editingTopicTitle: false,
@@ -742,6 +891,7 @@ const state = {
   editingCommentId: "",
   selectedProfileViewer: "alice",
   editingOwnProfile: false,
+  confirmRemoveOptionId: "",
   confirmResetVotes: false,
   confirmClearHistory: false,
   inFlightMutations: 0,
@@ -940,16 +1090,20 @@ async function castPollVote(btn) {
   const voteType = btn.getAttribute("data-cast-color");
   if (!optionId || !voteType) return;
 
-  // Apply immediate optimistic active class feedback on the tapped vote group.
+  // Apply immediate optimistic active + sibling-dimmed feedback on the vote row.
   const group = btn.closest(".poll-vote-group");
   if (group) {
     const activeCls = "active-" + voteType;
     const wasActive = btn.classList.contains(activeCls);
-    for (const sib of group.querySelectorAll(".poll-vote-btn")) {
-      sib.classList.remove("active-green", "active-yellow", "active-red");
+    const siblings = group.querySelectorAll(".poll-vote-btn");
+    for (const sib of siblings) {
+      sib.classList.remove("active-green", "active-yellow", "active-red", "dimmed");
     }
     if (!wasActive) {
       btn.classList.add(activeCls);
+      for (const sib of siblings) {
+        if (sib !== btn) sib.classList.add("dimmed");
+      }
     }
   }
 
@@ -1010,9 +1164,13 @@ function renderTopBar(data) {
       state.selectedProfileViewer = state.viewer;
       state.replyToMessageId = "";
       state.replyToPreview = "";
+      state.threadReplyToId = "";
+      state.threadReplyToPreview = "";
+      state.reactionPickerMsgId = "";
       state.activeThreadRootId = "";
       state.editingMessageId = "";
       state.editingOwnProfile = false;
+      state.confirmRemoveOptionId = "";
       refreshState();
     });
   }
@@ -1126,10 +1284,12 @@ function renderFabriChat(data) {
         : r.kind === "direct"
         ? '<span class="pill pill-info">1:1 DM</span>'
         : '<span class="pill">Group</span>';
-      return '<button type="button" class="chat-room-btn ' + active + '" data-room-id="' + esc(r.id) + '">' +
+      return '<button type="button" class="chat-room-btn ' + active + '" data-room-id="' + esc(r.id) +
+        '" title="#' + esc(r.slug) + " · " + esc(r.id) + '">' +
         '<div class="row" style="justify-content:space-between; width:100%">' +
         "<strong>" + esc(r.title) + "</strong>" + tag + "</div>" +
-        '<div class="muted mono" style="font-size:0.72rem">#' + esc(r.slug) + " · " + esc(shortEntityBadge(r.id)) + " · " + r.messageCount + " msgs</div>" +
+        '<div class="muted" style="font-size:0.75rem">' + r.messageCount +
+        (r.messageCount === 1 ? " message" : " messages") + "</div>" +
         "</button>";
     }).join("");
     for (const btn of roomsEl.querySelectorAll("[data-room-id]")) {
@@ -1138,6 +1298,9 @@ function renderFabriChat(data) {
         state.activeThreadRootId = "";
         state.replyToMessageId = "";
         state.replyToPreview = "";
+        state.threadReplyToId = "";
+        state.threadReplyToPreview = "";
+        state.reactionPickerMsgId = "";
         refreshState();
       });
     }
@@ -1206,6 +1369,7 @@ function renderFabriChat(data) {
     const r = msg.record;
     const rights = msg.messageRights || { canEdit: false, canDelete: false, canObliterate: false };
     const isDeleted = typeof r.body !== "string";
+    const pickerOpen = !isDeleted && fc.canSend && state.reactionPickerMsgId === r.id;
     const quoteHtml = msg.quotedMessage
       ? '<div class="chat-quote">Replying to <strong>' +
         esc(msg.quotedMessage.authorName) + "</strong>: " +
@@ -1214,7 +1378,9 @@ function renderFabriChat(data) {
     const bodyHtml = isDeleted
       ? '<div class="muted" style="font-style:italic">' + esc(msg.displayBody) + "</div>"
       : "<div>" + highlightTopicMentions(msg.displayBody) +
-        (r.editedAtNsec ? ' <span class="muted" style="font-size:0.75rem">(edited)</span>' : "") +
+        (r.editedAtNsec && !isDeleted
+          ? ' <span class="muted" style="font-size:0.75rem">(edited)</span>'
+          : "") +
         "</div>";
 
     const editFormHtml = state.editingMessageId === r.id && rights.canEdit
@@ -1225,31 +1391,64 @@ function renderFabriChat(data) {
         "</div>"
       : "";
 
-    const activeTallies = msg.reactions || [];
-    const tallyMap = new Map(activeTallies.map((t) => [t.emoji, t]));
-    const reactionsHtml = fc.quickReactions.map((emoji) => {
-      const t = tallyMap.get(emoji);
-      const count = t ? t.count : 0;
-      const mine = t && t.mine ? "mine" : "";
-      const namesTip = t && t.reactors.length > 0
-        ? t.reactors.map((x) => x.name + (x.sameNameMark || "")).join(", ")
-        : isDeleted
-        ? "Reactions disabled on deleted message"
-        : "React with " + emoji;
-      return '<button type="button" class="react-chip ' + mine + '" title="' + esc(namesTip) +
-        '" data-react-msg="' + esc(r.id) + '" data-react-emoji="' + esc(emoji) + '"' +
-        (fc.canSend && !isDeleted ? "" : " disabled") + ">" + emoji +
-        (count > 0 ? " <span>" + count + "</span>" : "") + "</button>";
-    }).join("");
+    const activeTallies = (msg.reactions || []).filter((t) => t && t.count > 0);
+    const reactionsRowHtml = activeTallies.length > 0
+      ? '<div class="row" style="margin-top:0.15rem; gap:0.35rem">' +
+        activeTallies.map((t) => {
+          const mine = t.mine ? "mine" : "";
+          const namesTip = t.reactors && t.reactors.length > 0
+            ? t.reactors.map((x) => x.name + (x.sameNameMark || "")).join(", ")
+            : t.emoji;
+          const unreactBtn = t.mine && fc.canSend && !isDeleted
+            ? '<button type="button" class="react-unreact-btn" title="Remove my reaction" data-unreact-msg="' +
+              esc(r.id) + '" data-unreact-emoji="' + esc(t.emoji) + '">✕</button>'
+            : "";
+          return '<span class="react-chip-wrap">' +
+            '<button type="button" class="react-chip ' + mine + '" title="' + esc(namesTip) +
+            '" data-react-msg="' + esc(r.id) + '" data-react-emoji="' + esc(t.emoji) + '"' +
+            (fc.canSend && !isDeleted ? "" : " disabled") + ">" + esc(t.emoji) +
+            " <span>" + t.count + "</span></button>" + unreactBtn + "</span>";
+        }).join("") +
+        "</div>"
+      : "";
+
+    const pickerHtml = pickerOpen
+      ? '<div class="react-picker-popover">' +
+        fc.quickReactions.map((emoji) =>
+          '<button type="button" class="react-quick-btn" title="React with ' + esc(emoji) +
+          '" data-react-msg="' + esc(r.id) + '" data-react-emoji="' + esc(emoji) + '">' +
+          esc(emoji) + "</button>"
+        ).join("") +
+        '<input id="custom-react-input-' + esc(r.id) +
+        '" type="text" placeholder="Any emoji" maxlength="16" style="width:94px; padding:0.2rem 0.45rem; font-size:0.8rem" />' +
+        '<button type="button" class="btn btn-sm btn-secondary" data-custom-react-msg="' +
+        esc(r.id) + '">React</button>' +
+        "</div>"
+      : "";
 
     const repliesCount = msg.place ? msg.place.replies : 0;
-    const threadBtn = !inThread
-      ? '<button type="button" class="btn btn-sm btn-ghost" data-open-thread="' + esc(r.id) + '">' +
-        (repliesCount > 0 ? "🧵 Thread (" + repliesCount + ")" : "Thread") + "</button>"
+    const inAThread = Boolean(r.replyTo && r.replyTo.thread);
+    const threadLinkHtml = !inThread && repliesCount > 0
+      ? '<button type="button" class="chat-thread-link" data-open-thread="' + esc(r.id) + '">' +
+        (repliesCount === 1 ? "1 reply" : repliesCount + " replies") + "</button>"
+      : !inThread && inAThread
+      ? '<button type="button" class="chat-thread-link" data-open-thread="' +
+        esc(r.replyTo.thread) + '">In a thread</button>'
       : "";
-    const replyBtn = !inThread && fc.canSend
+
+    const reactToggleBtn = !isDeleted && fc.canSend
+      ? '<button type="button" class="btn btn-sm btn-ghost" title="' +
+        (pickerOpen ? "Close reactions" : "Add reaction") +
+        '" data-toggle-react-picker="' + esc(r.id) + '">' +
+        (pickerOpen ? "✕" : "☺+") + "</button>"
+      : "";
+    const replyBtn = !isDeleted && fc.canSend
       ? '<button type="button" class="btn btn-sm btn-ghost" data-reply-msg="' + esc(r.id) +
+        '" data-reply-in-thread="' + (inThread ? "1" : "0") +
         '" data-reply-preview="' + esc(msg.authorName + ": " + msg.displayBody.slice(0, 60)) + '">Reply</button>'
+      : "";
+    const threadBtn = !isDeleted && !inThread && !inAThread
+      ? '<button type="button" class="btn btn-sm btn-ghost" data-open-thread="' + esc(r.id) + '">Thread</button>'
       : "";
     const editBtn = rights.canEdit
       ? '<button type="button" class="btn btn-sm btn-ghost" data-start-edit="' + esc(r.id) + '">Edit</button>'
@@ -1258,7 +1457,7 @@ function renderFabriChat(data) {
       ? '<button type="button" class="btn btn-sm btn-ghost" data-delete-msg="' + esc(r.id) + '">Delete</button>'
       : "";
     const oblitBtn = rights.canObliterate
-      ? '<button type="button" class="btn btn-sm btn-ghost" style="color:#dc2626" data-oblit-msg="' + esc(r.id) + '">Obliterate</button>'
+      ? '<button type="button" class="btn btn-sm btn-ghost" style="color:#dc2626" data-oblit-msg="' + esc(r.id) + '">Remove entirely</button>'
       : "";
 
     return '<div class="chat-msg">' +
@@ -1267,15 +1466,17 @@ function renderFabriChat(data) {
       "<span>" + esc(msg.authorAvatar || "🙂") + "</span>" +
       "<strong>" + esc(msg.authorName) + "</strong>" +
       (msg.authorSameNameMark ? '<span class="mono muted" style="font-size:0.76rem">' + esc(msg.authorSameNameMark) + "</span>" : "") +
-      '<span class="muted mono" style="font-size:0.73rem">' + fmtNsec(r.sentAtNsec) + "</span>" +
-      '<span class="pill mono" style="font-size:0.68rem" title="' + esc(r.id) + '">' + esc(shortEntityBadge(r.id)) + "</span>" +
+      '<span class="muted mono" style="font-size:0.73rem" title="' + esc(r.id) + '">' + fmtNsec(r.sentAtNsec) + "</span>" +
       "</div>" +
-      '<div class="row">' + replyBtn + threadBtn + editBtn + delBtn + oblitBtn + "</div>" +
+      '<div class="chat-msg-actions' + (pickerOpen ? " picker-open" : "") + '">' +
+      reactToggleBtn + replyBtn + threadBtn + editBtn + delBtn + oblitBtn + "</div>" +
       "</div>" +
       quoteHtml +
       bodyHtml +
       editFormHtml +
-      '<div class="row" style="margin-top:0.15rem">' + reactionsHtml + "</div>" +
+      pickerHtml +
+      reactionsRowHtml +
+      threadLinkHtml +
       "</div>";
   };
 
@@ -1295,39 +1496,50 @@ function renderFabriChat(data) {
     const threadReplies = (rv.threads && rv.threads[state.activeThreadRootId]) || [];
     const threadTitle = (rv.threadTitles && rv.threadTitles[state.activeThreadRootId]) ||
       (rootMsg ? rootMsg.displayBody.slice(0, 50) : "Thread");
+    const threadReplyBarHtml = state.threadReplyToId
+      ? '<div class="row" style="padding:0.3rem 0.55rem; background:#eff6ff; border-radius:6px; justify-content:space-between">' +
+        '<span style="font-size:0.8rem">Replying to: <strong>' + esc(state.threadReplyToPreview) + "</strong></span>" +
+        '<button id="btn-cancel-thread-reply" type="button" class="btn btn-sm btn-ghost">Cancel</button></div>'
+      : "";
     threadDrawerHtml =
       '<div id="fabrichat-thread" class="thread-drawer">' +
       '<div class="row" style="justify-content:space-between">' +
-      "<strong>🧵 " + esc(threadTitle) + "</strong>" +
+      "<strong>" + esc(threadTitle) + "</strong>" +
       '<button id="btn-close-thread" type="button" class="btn btn-sm btn-secondary">Close</button>' +
       "</div>" +
       '<div class="row">' +
       '<input id="thread-title-input" type="text" value="' + esc(threadTitle) + '" placeholder="Thread title" style="flex:1" />' +
       '<button id="btn-thread-rename" type="button" class="btn btn-sm btn-secondary">Rename</button>' +
       "</div>" +
-      (rootMsg ? '<div style="opacity:0.9">' + renderMessageRow(rootMsg, true) + "</div>" : "") +
+      (rootMsg ? '<div style="opacity:0.95">' + renderMessageRow(rootMsg, true) + "</div>" : "") +
       threadReplies.map((m) => renderMessageRow(m, true)).join("") +
+      threadReplyBarHtml +
       '<label class="row" style="font-size:0.82rem">' +
       '<input id="thread-also-main" type="checkbox" /> Also send to the conversation' +
       "</label>" +
       '<div class="row">' +
-      '<input id="thread-reply-input" type="text" placeholder="Reply in thread..." style="flex:1" ' + (fc.canSend ? "" : "disabled") + " />" +
-      '<button id="btn-thread-send" type="button" class="btn btn-sm btn-primary" ' + (fc.canSend ? "" : "disabled") + ">Reply</button>" +
+      '<input id="thread-reply-input" type="text" placeholder="Message" style="flex:1" ' + (fc.canSend ? "" : "disabled") + " />" +
+      '<button id="btn-thread-send" type="button" class="btn btn-sm btn-primary" ' + (fc.canSend ? "" : "disabled") + ">Send</button>" +
       "</div></div>";
   }
+
+  const roomViewerBadge = data.viewerProfile
+    ? '<span class="viewer-pill-badge"><span>' +
+      esc((data.viewerFace && data.viewerFace.avatar) || data.viewerProfile.avatar) +
+      "</span><strong>" + esc(data.viewerProfile.name) + "</strong></span>"
+    : "";
 
   mainEl.innerHTML =
     '<div class="card">' +
     '<div class="row" style="justify-content:space-between; margin-bottom:0.5rem">' +
     '<div class="row">' +
-    '<h2 style="margin:0; font-size:1.08rem">' + esc(room.title) + "</h2>" +
-    '<span class="pill mono">#' + esc(room.slug) + "</span>" +
-    '<span class="pill mono" style="font-size:0.7rem" title="' + esc(room.id) + '">' + esc(shortEntityBadge(room.id)) + "</span>" +
+    '<h3 style="margin:0; font-size:1.08rem" title="#' + esc(room.slug) + " · " + esc(room.id) + '">' + esc(room.title) + "</h3>" +
     (rv.accessLevel === "READ" ? '<span class="pill pill-warn">SpaceAccess: READ</span>' : "") +
     (room.requiresTeamEng ? '<span class="pill pill-warn">TeamEng</span>' : "") +
     "</div>" +
     '<div class="row">' +
-    '<input id="room-rename-input" type="text" value="' + esc(room.title) + '" style="width:165px" aria-label="Room title" />' +
+    roomViewerBadge +
+    '<input id="room-rename-input" type="text" value="' + esc(room.title) + '" placeholder="New title" style="width:155px" aria-label="Room title" />' +
     '<button id="btn-room-rename" type="button" class="btn btn-sm btn-secondary" ' + (fc.canSend ? "" : "disabled") + ">Rename</button>" +
     '<button id="btn-room-archive" type="button" class="btn btn-sm btn-secondary">' + (isArchived ? "Restore" : "Archive") + "</button>" +
     "</div></div>" +
@@ -1338,7 +1550,7 @@ function renderFabriChat(data) {
     "</div>" +
     replyBarHtml +
     '<div class="row" style="margin-top:0.5rem">' +
-    '<input id="chat-send-input" type="text" placeholder="Message #' + esc(room.slug) + ' (mention @top/7...)" style="flex:1; min-width:190px" ' +
+    '<input id="chat-send-input" type="text" placeholder="Message" style="flex:1; min-width:190px" ' +
     (fc.canSend ? "" : "disabled") + " />" +
     '<button id="btn-chat-send" type="button" class="btn btn-primary" ' + (fc.canSend ? "" : "disabled") + ">Send</button>" +
     "</div>" +
@@ -1394,24 +1606,70 @@ function renderFabriChat(data) {
     });
   }
 
+  for (const btn of mainEl.querySelectorAll("[data-toggle-react-picker]")) {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.toggleReactPicker;
+      state.reactionPickerMsgId = state.reactionPickerMsgId === targetId
+        ? ""
+        : targetId;
+      renderFabriChat(state.serverState);
+      if (state.reactionPickerMsgId) {
+        const customInput = byId("custom-react-input-" + state.reactionPickerMsgId);
+        if (customInput) customInput.focus();
+      }
+    });
+  }
   for (const btn of mainEl.querySelectorAll("[data-react-msg]")) {
-    btn.addEventListener("click", () =>
+    btn.addEventListener("click", () => {
+      state.reactionPickerMsgId = "";
       apiPost("/api/chat/react", {
         messageId: btn.dataset.reactMsg,
         emoji: btn.dataset.reactEmoji,
+      });
+    });
+  }
+  for (const btn of mainEl.querySelectorAll("[data-unreact-msg]")) {
+    btn.addEventListener("click", () =>
+      apiPost("/api/chat/react", {
+        messageId: btn.dataset.unreactMsg,
+        emoji: btn.dataset.unreactEmoji,
       })
     );
   }
+  for (const btn of mainEl.querySelectorAll("[data-custom-react-msg]")) {
+    const submitCustom = () => {
+      const msgId = btn.dataset.customReactMsg;
+      const inputEl = byId("custom-react-input-" + msgId);
+      const emoji = inputEl ? inputEl.value.trim() : "";
+      if (!emoji) return;
+      state.reactionPickerMsgId = "";
+      apiPost("/api/chat/react", { messageId: msgId, emoji });
+    };
+    btn.addEventListener("click", submitCustom);
+    const inputEl = byId("custom-react-input-" + btn.dataset.customReactMsg);
+    if (inputEl) {
+      inputEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") submitCustom();
+      });
+    }
+  }
   for (const btn of mainEl.querySelectorAll("[data-reply-msg]")) {
     btn.addEventListener("click", () => {
-      state.replyToMessageId = btn.dataset.replyMsg;
-      state.replyToPreview = btn.dataset.replyPreview;
+      if (btn.dataset.replyInThread === "1") {
+        state.threadReplyToId = btn.dataset.replyMsg;
+        state.threadReplyToPreview = btn.dataset.replyPreview;
+      } else {
+        state.replyToMessageId = btn.dataset.replyMsg;
+        state.replyToPreview = btn.dataset.replyPreview;
+      }
       renderFabriChat(state.serverState);
     });
   }
   for (const btn of mainEl.querySelectorAll("[data-open-thread]")) {
     btn.addEventListener("click", () => {
       state.activeThreadRootId = btn.dataset.openThread;
+      state.threadReplyToId = "";
+      state.threadReplyToPreview = "";
       renderFabriChat(state.serverState);
     });
   }
@@ -1450,8 +1708,18 @@ function renderFabriChat(data) {
   if (closeThreadBtn) {
     closeThreadBtn.addEventListener("click", () => {
       state.activeThreadRootId = "";
+      state.threadReplyToId = "";
+      state.threadReplyToPreview = "";
       renderFabriChat(state.serverState);
     });
+    const cancelThreadReplyBtn = byId("btn-cancel-thread-reply");
+    if (cancelThreadReplyBtn) {
+      cancelThreadReplyBtn.addEventListener("click", () => {
+        state.threadReplyToId = "";
+        state.threadReplyToPreview = "";
+        renderFabriChat(state.serverState);
+      });
+    }
     byId("btn-thread-rename").addEventListener("click", () => {
       const title = byId("thread-title-input").value.trim();
       if (title) {
@@ -1461,15 +1729,23 @@ function renderFabriChat(data) {
         });
       }
     });
-    byId("btn-thread-send").addEventListener("click", () => {
+    const sendThreadReply = () => {
       const text = byId("thread-reply-input").value.trim();
       if (!text) return;
       const alsoToMain = byId("thread-also-main").checked;
+      const replyToMessageId = state.threadReplyToId || undefined;
+      state.threadReplyToId = "";
+      state.threadReplyToPreview = "";
       apiPost("/api/chat/send", {
         body: text,
         threadRootId: state.activeThreadRootId,
+        replyToMessageId,
         alsoToMain,
       });
+    };
+    byId("btn-thread-send").addEventListener("click", sendThreadReply);
+    byId("thread-reply-input").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") sendThreadReply();
     });
   }
 }
@@ -1516,11 +1792,11 @@ function renderTopics(data) {
       ? '<span class="pill pill-warn">TeamEng</span>'
       : "";
     const entityId = item.entityId || item.id;
-    const badgeHtml = item.shortName
-      ? '<span class="topics-badge">top/' + esc(item.shortName) + "</span>" +
-        '<span class="pill mono" style="font-size:0.7rem" title="' + esc(entityId) + '">' + esc(shortEntityBadge(entityId)) + "</span>"
-      : '<span class="topics-badge mono" title="' + esc(entityId) + '">' + esc(shortEntityBadge(entityId)) + "</span>";
-    const snippet = item.body.replace(/\\s+/g, " ").trim().slice(0, 110);
+    const badgeLabel = item.shortName || shortEntityBadge(entityId);
+    const badgeHtml = '<span class="topics-badge" title="' + esc(entityId) + '">' +
+      esc(badgeLabel) + "</span>";
+    const snippet = item.body.replace(/\\s+/g, " ").trim().slice(0, 140);
+    const commentCount = item.comments.filter((c) => !c.removedAt).length;
     return '<div class="topics-card topics-card-clickable ' + active + '" data-open-topic="' + esc(item.id) + '" style="margin-bottom:0.55rem">' +
       '<div class="row" style="justify-content:space-between; align-items:flex-start">' +
       '<div class="row" style="flex:1; min-width:0">' +
@@ -1529,19 +1805,18 @@ function renderTopics(data) {
       "</div>" +
       '<button type="button" class="btn btn-sm topics-btn-primary topics-open-btn" data-open-topic="' + esc(item.id) + '">Open</button>' +
       "</div>" +
-      (snippet ? '<div class="muted" style="margin-top:0.25rem; font-size:0.86rem">' + esc(snippet) + "</div>" : "") +
-      '<div class="muted" style="margin-top:0.25rem; font-size:0.78rem">Created by ' +
-      esc(item.author.avatar ? item.author.avatar + " " : "") +
-      esc(item.author.name) + " · " + fmtIso(item.lastActivityAt) +
-      " · " + item.comments.filter((c) => !c.removedAt).length + " comments</div>" +
-      "</div>";
+      (snippet ? '<div class="topics-snippet">' + esc(snippet) + "</div>" : "") +
+      '<div class="muted" style="margin-top:0.25rem; font-size:0.78rem">' +
+      (commentCount === 1 ? "1 comment" : commentCount + " comments") +
+      " · by " + esc(item.author.name) + " · " + fmtIso(item.lastActivityAt) +
+      "</div></div>";
   }).join("");
 
   // Detail navigation bar (back button + quick topic switcher pills)
   const detailNavEl = byId("topics-detail-nav");
   if (detailNavEl) {
     const topicPillsHtml = t.topics.map((item) => {
-      const pillLabel = item.shortName ? "top/" + item.shortName : shortEntityBadge(item.entityId || item.id);
+      const pillLabel = item.shortName || shortEntityBadge(item.entityId || item.id);
       return '<button type="button" class="topics-nav-pill ' +
         (item.id === selectedId ? "active" : "") +
         '" data-open-topic="' + esc(item.id) + '">' + esc(pillLabel) + "</button>";
@@ -1566,10 +1841,8 @@ function renderTopics(data) {
   }
 
   const topicEntityId = topic.entityId || topic.id;
-  const detailBadgesHtml = topic.shortName
-    ? '<span class="topics-badge">top/' + esc(topic.shortName) + "</span>" +
-      '<span class="pill mono" style="font-size:0.74rem" title="' + esc(topicEntityId) + '">' + esc(shortEntityBadge(topicEntityId)) + "</span>"
-    : '<span class="topics-badge mono" title="' + esc(topicEntityId) + '">' + esc(shortEntityBadge(topicEntityId)) + "</span>";
+  const detailBadgeHtml = '<span class="topics-badge" title="' + esc(topicEntityId) + '">' +
+    esc(topic.shortName || shortEntityBadge(topicEntityId)) + "</span>";
   const titleHeaderHtml = state.editingTopicTitle
     ? '<div class="row">' +
       '<input id="topic-title-draft" type="text" value="' + esc(topic.title) + '" style="flex:1; font-size:1.05rem; font-weight:600" />' +
@@ -1578,10 +1851,10 @@ function renderTopics(data) {
       "</div>"
     : '<div class="row" style="justify-content:space-between">' +
       '<div class="row">' +
-      detailBadgesHtml +
+      detailBadgeHtml +
       '<h2 style="margin:0; font-size:1.18rem">' + esc(topic.title) + "</h2>" +
       "</div>" +
-      '<button id="btn-topic-edit-title" type="button" class="btn btn-sm btn-secondary">Rename</button>' +
+      '<button id="btn-topic-edit-title" type="button" class="btn btn-sm btn-ghost">Rename</button>' +
       "</div>";
 
   const bodySectionHtml = state.editingTopicBody
@@ -1593,7 +1866,7 @@ function renderTopics(data) {
       "</div>"
     : (topic.body
       ? '<div style="white-space:pre-wrap; font-size:0.94rem">' + highlightTopicMentions(topic.body) + "</div>"
-      : '<div class="muted">No body yet — fold durable conclusions here.</div>');
+      : '<div class="muted">No body yet. The body is this topic\'s living document — durable conclusions get folded up here while the thread below holds the deliberation.</div>');
 
   const bodyAttrHtml = topic.bodyUpdatedBy
     ? '<div class="muted" style="font-size:0.78rem; margin-top:0.35rem">Last updated by ' +
@@ -1632,7 +1905,7 @@ function renderTopics(data) {
         "<span>" + esc(c.author.avatar || "🙂") + "</span>" +
         "<strong>" + esc(c.author.name) + "</strong>" +
         '<span class="muted" style="font-size:0.76rem">' + fmtIso(c.createdAt) + "</span>" +
-        (c.editedAt ? '<span class="muted" style="font-size:0.74rem">(edited)</span>' : "") +
+        (c.editedAt ? '<span class="muted" style="font-size:0.74rem">edited</span>' : "") +
         "</div>" +
         '<div class="row">' +
         '<button type="button" class="btn btn-sm btn-ghost" data-edit-comment="' + esc(c.id) + '">Edit</button>' +
@@ -1681,28 +1954,59 @@ function renderTopics(data) {
     esc(a.viewerPrincipal) + "</td><td class='mono'>" + a.skippedStrataCount + "</td></tr>"
   ).join("");
 
+  const viewerRef = t.referencedBy || { status: "ok", items: [] };
+  const viewerBacklinksHtml = viewerRef.status === "refused"
+    ? '<div class="pill pill-err">' + esc(viewerRef.reason || "Backlinks refused fail-closed (§8.17)") + "</div>"
+    : (viewerRef.items || []).length === 0
+    ? '<div class="muted" style="font-size:0.86rem">Nothing references this topic yet.</div>'
+    : (viewerRef.items || []).map((it) => {
+      const refBadge = String(it.sourceTopicId || "").replace(/^top\//, "");
+      return '<div class="topics-card-clickable" data-open-topic="' + esc(it.sourceTopicId) +
+        '" style="background:#fdfcf8; border:1px solid #e4dfd1; border-radius:6px; padding:0.45rem 0.65rem; margin-bottom:0.35rem">' +
+        '<div class="row">' +
+        '<span class="topics-badge">' + esc(refBadge) + "</span>" +
+        "<strong>" + esc(it.sourceTitle) + "</strong></div>" +
+        (it.excerpt ? '<div class="muted" style="font-size:0.8rem; margin-top:0.15rem">' + esc(it.excerpt) + "</div>" : "") +
+        "</div>";
+    }).join("");
+
+  const mentionableById = new Map(t.mentionable.map((m) => [m.id, m]));
   const mentionableOpts = t.mentionable
     .filter((m) => m.id !== topic.id)
     .map((m) => '<option value="' + esc(m.id) + '">' + esc(m.id + " · " + m.title) + "</option>")
     .join("");
   const activeMentionsHtml = topic.activeMentions.length === 0
-    ? '<span class="muted" style="font-size:0.82rem">No outbound mentions yet.</span>'
-    : topic.activeMentions.map((mId) =>
-      '<span class="row" style="background:#ffffff; border:1px solid #e4dfd1; border-radius:999px; padding:0.15rem 0.45rem">' +
-      '<button type="button" class="mention-link" data-jump-topic="' + esc(mId) + '">@' + esc(mId) + "</button>" +
-      '<button type="button" class="btn btn-sm btn-ghost" data-unmention="' + esc(mId) + '">✕</button></span>'
-    ).join("");
+    ? '<div class="muted" style="font-size:0.84rem">No outbound references yet.</div>'
+    : topic.activeMentions.map((mId) => {
+      const targetMeta = mentionableById.get(mId);
+      const badgeText = String(mId).replace(/^top\//, "");
+      return '<div class="row" style="justify-content:space-between; padding:0.25rem 0">' +
+        '<div class="row">' +
+        '<span class="topics-badge">' + esc(badgeText) + "</span>" +
+        '<button type="button" class="mention-link" data-jump-topic="' + esc(mId) + '">' +
+        esc(targetMeta ? targetMeta.title : mId) + "</button></div>" +
+        '<button type="button" class="btn btn-sm btn-ghost" data-unmention="' + esc(mId) + '">Remove</button></div>';
+    }).join("");
+
+  const detailActingAs = hasProfile
+    ? '<span class="row" style="font-size:0.8rem"><span class="muted">Acting as</span> ' +
+      '<span class="viewer-pill-badge">' +
+      esc((data.viewerFace && data.viewerFace.avatar) || data.viewerProfile.avatar) +
+      " <strong>" + esc(data.viewerProfile.name) + "</strong></span></span>"
+    : "";
 
   detailEl.innerHTML =
     '<div class="topics-card" style="display:flex; flex-direction:column; gap:0.85rem">' +
     "<div>" + titleHeaderHtml +
-    '<div class="muted" style="font-size:0.8rem; margin-top:0.25rem">started by ' +
-    esc(topic.author.name) + " · " + fmtIso(topic.createdAt) + "</div></div>" +
+    '<div class="row" style="justify-content:space-between; margin-top:0.3rem">' +
+    '<span class="muted" style="font-size:0.8rem">started by ' +
+    esc(topic.author.name) + " · " + fmtIso(topic.createdAt) + "</span>" +
+    detailActingAs + "</div></div>" +
 
     '<div style="background:#ffffff; border:1px solid #e4dfd1; border-radius:8px; padding:0.75rem">' +
     '<div class="row" style="justify-content:space-between; margin-bottom:0.4rem">' +
     "<strong>Body</strong>" +
-    (state.editingTopicBody ? "" : '<button id="btn-topic-edit-body" type="button" class="btn btn-sm btn-secondary">Edit</button>') +
+    (state.editingTopicBody ? "" : '<button id="btn-topic-edit-body" type="button" class="btn btn-sm btn-ghost">Edit</button>') +
     "</div>" + bodySectionHtml + bodyAttrHtml + "</div>" +
 
     '<div style="background:#ffffff; border:1px solid #e4dfd1; border-radius:8px; padding:0.75rem">' +
@@ -1719,14 +2023,21 @@ function renderTopics(data) {
     "<strong>Thread</strong>" +
     '<span class="muted" style="font-size:0.8rem">' + activeComments.length + " comments</span></div>" +
     commentsHtml +
-    '<div class="row" style="margin-top:0.55rem; align-items:flex-end">' +
-    '<textarea id="topic-comment-draft" rows="2" placeholder="Add to the thread…" style="flex:1"></textarea>' +
+    '<div style="margin-top:0.55rem">' +
+    '<label style="display:block; font-size:0.78rem; font-weight:600; margin-bottom:0.2rem; font-family:var(--sans)">Comment</label>' +
+    '<div class="row" style="align-items:flex-end">' +
+    '<textarea id="topic-comment-draft" rows="3" placeholder="Add to the thread…" style="flex:1"></textarea>' +
     '<button id="btn-topic-add-comment" type="button" class="btn btn-sm topics-btn-primary">Send</button>' +
-    "</div></div>" +
+    "</div></div></div>" +
 
     '<div style="background:#ffffff; border:1px solid #e4dfd1; border-radius:8px; padding:0.75rem">' +
+    '<strong style="display:block; margin-bottom:0.4rem">Referenced by</strong>' +
+    viewerBacklinksHtml +
+    '<details style="margin-top:0.6rem; font-family:var(--sans)">' +
+    '<summary class="muted" style="cursor:pointer; font-size:0.78rem; font-weight:600">CFC §8.17 3-Viewer Clearance Inspector</summary>' +
+    '<div style="margin-top:0.5rem">' +
     '<div class="row" style="justify-content:space-between; margin-bottom:0.45rem">' +
-    "<strong>Referenced by (CFC §8.17 Inspector)</strong>" +
+    '<span class="muted" style="font-size:0.78rem">Compare backlink evaluation across clearances:</span>' +
     '<div class="row">' + modeBtns + "</div></div>" +
     '<div class="grid-3">' +
     renderViewerRefCol(s817.alice) +
@@ -1736,11 +2047,11 @@ function renderTopics(data) {
     '<div style="margin-top:0.55rem; overflow-x:auto"><strong>§8.17.2 SkipAuditRecord Log</strong>' +
     "<table><thead><tr><th>queryId</th><th>viewer</th><th>skipped</th></tr></thead><tbody>" +
     (auditRowsHtml || '<tr><td colspan="3" class="muted">Switch to "cleared audited" on top/7 to record §8.17.2 SkipAuditRecords.</td></tr>') +
-    "</tbody></table></div></div>" +
+    "</tbody></table></div></div></details></div>" +
 
     '<div style="background:#ffffff; border:1px solid #e4dfd1; border-radius:8px; padding:0.75rem">' +
     '<strong style="display:block; margin-bottom:0.35rem">References</strong>' +
-    '<div class="row" style="margin-bottom:0.45rem">' + activeMentionsHtml + "</div>" +
+    '<div style="margin-bottom:0.45rem">' + activeMentionsHtml + "</div>" +
     '<div class="row">' +
     '<select id="topic-mention-select" style="flex:1">' + mentionableOpts + "</select>" +
     '<button id="btn-topic-mention" type="button" class="btn btn-sm btn-secondary">Mention</button>' +
@@ -1953,24 +2264,46 @@ function renderLunchPoll(data) {
         ).join("") + "</span>";
     }).filter(Boolean).join(" ");
 
+    const hasVoted = Boolean(t.viewerVote);
+    const voteCls = (color) =>
+      t.viewerVote === color
+        ? "active-" + color
+        : (hasVoted ? "dimmed" : "");
+
     const voteButtons =
       '<div class="poll-vote-group">' +
-      '<button type="button" class="poll-vote-btn ' + (t.viewerVote === "green" ? "active-green" : "") +
-      '" aria-pressed="' + (t.viewerVote === "green" ? "true" : "false") +
-      '" data-cast-opt="' + esc(opt.id) + '" data-cast-color="green">🟢 Love it (' + t.greens + ")</button>" +
-      '<button type="button" class="poll-vote-btn ' + (t.viewerVote === "yellow" ? "active-yellow" : "") +
-      '" aria-pressed="' + (t.viewerVote === "yellow" ? "true" : "false") +
-      '" data-cast-opt="' + esc(opt.id) + '" data-cast-color="yellow">🟡 OK (' + t.yellows + ")</button>" +
-      '<button type="button" class="poll-vote-btn ' + (t.viewerVote === "red" ? "active-red" : "") +
-      '" aria-pressed="' + (t.viewerVote === "red" ? "true" : "false") +
-      '" data-cast-opt="' + esc(opt.id) + '" data-cast-color="red">🔴 Veto (' + t.reds + ")</button>" +
+      '<button type="button" class="poll-vote-btn ' + voteCls("green") +
+      '" aria-label="Love it" title="Love it (' + t.greens + ')" aria-pressed="' +
+      (t.viewerVote === "green" ? "true" : "false") +
+      '" data-cast-opt="' + esc(opt.id) + '" data-cast-color="green">🟢</button>' +
+      '<button type="button" class="poll-vote-btn ' + voteCls("yellow") +
+      '" aria-label="Okay with it" title="Okay with it (' + t.yellows + ')" aria-pressed="' +
+      (t.viewerVote === "yellow" ? "true" : "false") +
+      '" data-cast-opt="' + esc(opt.id) + '" data-cast-color="yellow">🟡</button>' +
+      '<button type="button" class="poll-vote-btn ' + voteCls("red") +
+      '" aria-label="Can&#39;t accept" title="Can&#39;t accept (' + t.reds + ')" aria-pressed="' +
+      (t.viewerVote === "red" ? "true" : "false") +
+      '" data-cast-opt="' + esc(opt.id) + '" data-cast-color="red">🔴</button>' +
       "</div>";
 
-    const hostBtns = lp.isAdmin
-      ? '<div class="row" style="margin-top:4px">' +
-        '<button type="button" class="btn btn-sm" style="background:#eaf6ef; border-color:#b7e0c8; color:#2f6f4e" data-went-opt="' +
-        esc(opt.id) + '">✓ we went here</button>' +
-        '<button type="button" class="btn btn-sm btn-ghost" data-remove-opt="' + esc(opt.id) + '">✕</button></div>'
+    const addedByMeta =
+      '<div class="row" style="margin-top:3px; gap:6px; font-size:12px; color:#5d6f63">' +
+      "<span>added by " + esc(opt.addedByName || "Host") + "</span>" +
+      (lp.isAdmin
+        ? '<span>·</span><button type="button" class="poll-remove-link" data-ask-remove-opt="' +
+          esc(opt.id) + '">remove</button>' +
+          '<button type="button" class="poll-went-pill" data-went-opt="' +
+          esc(opt.id) + '">✓ we went here</button>'
+        : "") +
+      "</div>";
+
+    const confirmRemoveHtml = lp.isAdmin && state.confirmRemoveOptionId === opt.id
+      ? '<div class="poll-remove-confirm">' +
+        '<span>Remove "' + esc(opt.title) + '" and discard its votes?</span>' +
+        '<button type="button" class="btn btn-sm btn-danger" data-confirm-remove-opt="' +
+        esc(opt.id) + '">Yes, remove</button>' +
+        '<button type="button" class="btn btn-sm btn-ghost" data-cancel-remove-opt="1">Cancel</button>' +
+        "</div>"
       : "";
 
     return '<div id="poll-card-' + esc(opt.id) + '" class="poll-option-card">' +
@@ -1979,18 +2312,19 @@ function renderLunchPoll(data) {
       '<div style="flex:1; min-width:155px">' +
       '<div style="font-weight:700; font-size:14.5px">' + esc(opt.title) + "</div>" +
       (votersByColor ? '<div class="row" style="margin-top:4px">' + votersByColor + "</div>" : "") +
-      hostBtns +
+      addedByMeta +
+      confirmRemoveHtml +
       "</div>" +
       voteButtons +
       "</div>";
   }).join("");
 
-  // Ranked summary scoreboard
+  // "All options" summary card
   const summaryEl = byId("poll-all-summary");
   summaryEl.innerHTML =
     '<div style="margin-top:12px; padding:10px 14px; background:#f9fafb; border:1px solid #e5e7eb; border-radius:8px">' +
-    '<div style="font-size:11px; font-weight:700; letter-spacing:0.05em; text-transform:uppercase; color:#6b7280; margin-bottom:8px">Ranked scoreboard (tap to focus card)</div>' +
-    b.options.map((t, idx) => {
+    '<div style="font-size:11px; font-weight:700; letter-spacing:0.05em; text-transform:uppercase; color:#6b7280; margin-bottom:8px">All options</div>' +
+    b.options.map((t) => {
       const swatchesHtml = t.voters.map((v) => {
         const ring = v.profileDid === data.viewerDid
           ? "box-shadow:0 0 0 2px #fff, 0 0 0 3px #111827;"
@@ -2001,7 +2335,7 @@ function renderLunchPoll(data) {
       }).join("");
       return '<div class="row" data-scroll-opt="' + esc(t.option.id) +
         '" style="cursor:pointer; justify-content:space-between; padding:5px 8px; background:#fff; border:1px solid #e5e7eb; border-radius:6px; margin-bottom:4px">' +
-        '<span style="font-size:13px; font-weight:500">#' + (idx + 1) + " " + esc(t.option.title) + "</span>" +
+        '<span style="font-size:13px; font-weight:500">' + esc(t.option.title) + "</span>" +
         '<div class="row">' + swatchesHtml + "</div></div>";
     }).join("") +
     "</div>";
@@ -2016,10 +2350,27 @@ function renderLunchPoll(data) {
       });
     });
   }
-  for (const btn of optionsEl.querySelectorAll("[data-remove-opt]")) {
-    btn.addEventListener("click", () =>
-      apiPost("/api/poll/option/remove", { optionId: btn.dataset.removeOpt })
-    );
+  for (const btn of optionsEl.querySelectorAll("[data-ask-remove-opt]")) {
+    btn.addEventListener("click", () => {
+      const targetOptId = btn.dataset.askRemoveOpt;
+      state.confirmRemoveOptionId = state.confirmRemoveOptionId === targetOptId
+        ? ""
+        : targetOptId;
+      renderLunchPoll(state.serverState);
+    });
+  }
+  for (const btn of optionsEl.querySelectorAll("[data-confirm-remove-opt]")) {
+    btn.addEventListener("click", () => {
+      const optId = btn.dataset.confirmRemoveOpt;
+      state.confirmRemoveOptionId = "";
+      apiPost("/api/poll/option/remove", { optionId: optId });
+    });
+  }
+  for (const btn of optionsEl.querySelectorAll("[data-cancel-remove-opt]")) {
+    btn.addEventListener("click", () => {
+      state.confirmRemoveOptionId = "";
+      renderLunchPoll(state.serverState);
+    });
   }
 
   // Recently eaten
@@ -2174,26 +2525,35 @@ function renderProfiles(data) {
       '<div class="row">' +
       '<a href="' + esc(l.url) + '" target="_blank" rel="noopener noreferrer">' + esc(l.label) + "</a>" +
       '<span class="muted mono" style="font-size:0.75rem">' + esc(l.url) + "</span>" +
-      (isSelf ? '<button type="button" class="btn btn-sm btn-ghost" data-rm-prof-link="' + esc(l.id) + '">Remove</button>' : "") +
+      (isSelf && state.editingOwnProfile
+        ? '<button type="button" class="btn btn-sm btn-ghost" data-rm-prof-link="' + esc(l.id) + '">Remove</button>'
+        : "") +
       "</div>"
     ).join("");
 
+    const editToggleBtn = isSelf
+      ? '<button id="profile-edit-toggle" type="button" class="btn btn-sm btn-ghost">' +
+        (state.editingOwnProfile ? "Done" : "Edit profile") + "</button>"
+      : "";
+
     const ownerActions = isSelf
-      ? '<div style="margin-top:0.75rem; padding-top:0.75rem; border-top:1px solid var(--border-soft)">' +
-        '<strong>Edit Profile (&lt;TrustedSurface&gt; ProfileHome)</strong>' +
-        '<div class="row" style="margin-top:0.45rem">' +
-        '<input id="prof-edit-name" type="text" value="' + esc(targetProfile.name) + '" placeholder="Name" style="flex:1" />' +
-        '<input id="prof-edit-avatar" type="text" value="' + esc(targetProfile.avatar) + '" style="width:72px; text-align:center" />' +
-        "</div>" +
-        '<textarea id="prof-edit-bio" rows="2" style="width:100%; margin-top:0.4rem">' + esc(targetProfile.bio) + "</textarea>" +
-        '<div class="row" style="margin-top:0.4rem">' +
-        '<button id="btn-prof-save" type="button" class="btn btn-sm btn-primary">Save Profile (Attested)</button>' +
-        "</div>" +
-        '<div class="row" style="margin-top:0.6rem">' +
-        '<input id="prof-link-label" type="text" placeholder="Label (e.g. GitHub)" />' +
-        '<input id="prof-link-url" type="text" placeholder="https://…" style="flex:1" />' +
-        '<button id="btn-prof-add-link" type="button" class="btn btn-sm btn-secondary">Add External Link</button>' +
-        "</div></div>"
+      ? (state.editingOwnProfile
+        ? '<div style="margin-top:0.75rem; padding-top:0.75rem; border-top:1px solid var(--border-soft)">' +
+          '<strong>Edit Profile (&lt;TrustedSurface&gt; ProfileHome)</strong>' +
+          '<div class="row" style="margin-top:0.45rem">' +
+          '<input id="prof-edit-name" type="text" value="' + esc(targetProfile.name) + '" placeholder="Name" style="flex:1" />' +
+          '<input id="prof-edit-avatar" type="text" value="' + esc(targetProfile.avatar) + '" style="width:72px; text-align:center" />' +
+          "</div>" +
+          '<textarea id="prof-edit-bio" rows="2" style="width:100%; margin-top:0.4rem">' + esc(targetProfile.bio) + "</textarea>" +
+          '<div class="row" style="margin-top:0.4rem">' +
+          '<button id="btn-prof-save" type="button" class="btn btn-sm btn-primary">Save Profile (Attested)</button>' +
+          "</div>" +
+          '<div class="row" style="margin-top:0.6rem">' +
+          '<input id="prof-link-label" type="text" placeholder="Label (e.g. GitHub)" />' +
+          '<input id="prof-link-url" type="text" placeholder="https://…" style="flex:1" />' +
+          '<button id="btn-prof-add-link" type="button" class="btn btn-sm btn-secondary">Add External Link</button>' +
+          "</div></div>"
+        : "")
       : '<div style="margin-top:0.75rem; padding-top:0.75rem; border-top:1px solid var(--border-soft)">' +
         '<div class="row">' +
         '<button id="btn-prof-spoof" type="button" class="btn btn-sm btn-danger">Test Non-Owner Spoof Write</button>' +
@@ -2206,10 +2566,13 @@ function renderProfiles(data) {
       '<div style="font-size:2.4rem; width:64px; height:64px; display:flex; align-items:center; justify-content:center; border-radius:999px; background:var(--surface-2); border:1px solid var(--border)">' +
       esc(faceAvatar) + "</div>" +
       '<div style="flex:1; min-width:0">' +
+      '<div class="row" style="justify-content:space-between">' +
       '<div class="row">' +
       '<h2 style="margin:0">' + esc(targetProfile.name) + "</h2>" +
       (writerOk ? '<span class="pill pill-ok">profileFace verified</span>' : '<span class="pill pill-err">tampered face hidden</span>') +
       (targetProfile.hasTeamEngClearance ? '<span class="pill pill-warn">TeamEng</span>' : "") +
+      "</div>" +
+      editToggleBtn +
       "</div>" +
       '<div class="muted mono" style="font-size:0.76rem; margin-top:0.15rem">' + esc(targetProfile.principalDid) + "</div>" +
       '<p style="margin:0.4rem 0">' + esc(targetProfile.bio || "No bio yet.") + "</p>" +
@@ -2218,6 +2581,14 @@ function renderProfiles(data) {
       "</div></div>" +
       ownerActions +
       "</div>";
+
+    const editToggleEl = byId("profile-edit-toggle");
+    if (editToggleEl) {
+      editToggleEl.addEventListener("click", () => {
+        state.editingOwnProfile = !state.editingOwnProfile;
+        renderProfiles(state.serverState);
+      });
+    }
 
     for (const btn of cardEl.querySelectorAll("[data-rm-prof-link]")) {
       btn.addEventListener("click", () =>
@@ -2606,16 +2977,21 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
       // Topics: submitting or adding a new topic opens its detail document.
-      byId("btn-topic-submit").addEventListener("click", async () => {
+      const submitNewTopic = async () => {
         const title = byId("topic-new-title").value.trim();
-        const bodyText = byId("topic-new-body").value;
+        const bodyEl = byId("topic-new-body");
+        const bodyText = bodyEl ? bodyEl.value : "";
         if (!title) return;
         byId("topic-new-title").value = "";
-        byId("topic-new-body").value = "";
+        if (bodyEl) bodyEl.value = "";
         const res = await apiPost("/api/topics/submit", { title, body: bodyText });
         if (res && res.topic && res.topic.id) {
           openTopicDetail(res.topic.id);
         }
+      };
+      byId("btn-topic-submit").addEventListener("click", submitNewTopic);
+      byId("topic-new-title").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") submitNewTopic();
       });
       byId("btn-topic-cli-add").addEventListener("click", async () => {
         const title = byId("topic-cli-title").value.trim();
@@ -2822,37 +3198,43 @@ export function renderDemoHtml(): string {
       </section>
 
       <section id="panel-topics" class="tabpanel" role="tabpanel" aria-labelledby="tab-topics" hidden>
-        <div class="topics-screen">
-          <div class="row" style="justify-content:space-between; margin-bottom:0.75rem">
-            <div>
-              <h2 style="margin:0; font-size:1.35rem">Topics</h2>
-              <div id="topics-count-sub" class="muted" style="font-size:0.85rem"></div>
-            </div>
-            <div id="topics-acting-as" class="row"></div>
+        <details class="demo-bench-drawer">
+          <summary>⚙️ Demo Snapshot, Scale Seed &amp; CLI Tools</summary>
+          <div style="margin-top:0.5rem; display:flex; flex-direction:column; gap:0.45rem">
             <div class="row">
               <button id="btn-topics-load-real" type="button" class="btn btn-sm topics-btn-primary">📥 Load Real Topics Board</button>
               <button id="btn-topics-seed" type="button" class="btn btn-sm btn-warning">+2,500 Seed</button>
               <button id="btn-topics-survey" type="button" class="btn btn-sm btn-secondary">217-Topic CLI Survey</button>
             </div>
+            <div id="topics-bench-banner" class="mono muted" style="font-size:0.76rem"></div>
+            <details>
+              <summary class="muted" style="cursor:pointer; font-size:0.78rem">CLI addTopic({ title, body, agentName })</summary>
+              <div style="margin-top:0.4rem; display:flex; flex-direction:column; gap:0.35rem">
+                <input id="topic-cli-agent" type="text" value="copilot-agent" placeholder="agentName" />
+                <input id="topic-cli-title" type="text" placeholder="Topic title" />
+                <textarea id="topic-cli-body" rows="2" placeholder="Topic body"></textarea>
+                <button id="btn-topic-cli-add" type="button" class="btn btn-sm topics-btn-accent">Add via CLI</button>
+              </div>
+            </details>
           </div>
-          <div id="topics-bench-banner" class="mono muted" style="font-size:0.78rem; margin-bottom:0.55rem"></div>
+        </details>
+        <div class="topics-screen">
           <div id="topics-inline-setup" style="margin-bottom:0.75rem"></div>
           <div id="topics-board-view" class="topics-board-view">
+            <div class="row" style="justify-content:space-between; margin-bottom:0.75rem">
+              <div>
+                <h2 style="margin:0; font-size:1.35rem">Topics</h2>
+                <div id="topics-count-sub" class="muted" style="font-size:0.85rem"></div>
+              </div>
+              <div id="topics-acting-as" class="row"></div>
+            </div>
             <div id="topics-board-list"></div>
-            <div class="topics-card" style="margin-top:0.65rem">
-              <strong style="display:block; margin-bottom:0.35rem">New topic</strong>
-              <input id="topic-new-title" type="text" placeholder="What deserves shared attention?" style="width:100%; margin-bottom:0.35rem" />
-              <textarea id="topic-new-body" rows="2" placeholder="Optional living body Markdown (@top/7...)" style="width:100%; margin-bottom:0.4rem"></textarea>
-              <button id="btn-topic-submit" type="button" class="btn btn-sm topics-btn-primary">Start</button>
-              <details style="margin-top:0.6rem">
-                <summary class="muted" style="cursor:pointer; font-size:0.8rem">CLI addTopic({ title, body, agentName })</summary>
-                <div style="margin-top:0.45rem; display:flex; flex-direction:column; gap:0.35rem">
-                  <input id="topic-cli-agent" type="text" value="copilot-agent" placeholder="agentName" />
-                  <input id="topic-cli-title" type="text" placeholder="Topic title" />
-                  <textarea id="topic-cli-body" rows="2" placeholder="Topic body"></textarea>
-                  <button id="btn-topic-cli-add" type="button" class="btn btn-sm topics-btn-accent">Add via CLI</button>
-                </div>
-              </details>
+            <div class="topics-new-footer">
+              <div style="flex:1; min-width:200px">
+                <label for="topic-new-title" style="display:block; font-size:0.78rem; font-weight:600; margin-bottom:0.2rem; font-family:var(--sans)">New topic</label>
+                <input id="topic-new-title" type="text" placeholder="What deserves shared attention?" style="width:100%" />
+              </div>
+              <button id="btn-topic-submit" type="button" class="btn topics-btn-primary">Start</button>
             </div>
           </div>
           <div id="topics-detail-view" class="topics-detail-view" hidden>
@@ -2863,13 +3245,10 @@ export function renderDemoHtml(): string {
       </section>
 
       <section id="panel-poll" class="tabpanel" role="tabpanel" aria-labelledby="tab-poll" hidden>
-        <div class="poll-screen">
-          <div class="row" style="justify-content:space-between; margin-bottom:0.75rem">
-            <div>
-              <h2 style="margin:0; font-size:1.45rem; font-weight:700">Where should we eat?</h2>
-              <div id="poll-day-meta" class="mono muted" style="font-size:0.76rem"></div>
-            </div>
-            <div class="row">
+        <details class="demo-bench-drawer" style="max-width:820px; margin-inline:auto">
+          <summary>⚙️ Demo #now/300 Timezone &amp; 10×10 Keyed Burst</summary>
+          <div style="margin-top:0.45rem; display:flex; flex-direction:column; gap:0.4rem">
+            <div class="row" style="justify-content:space-between">
               <label class="row" style="font-size:0.8rem">
                 <span class="muted">Timezone (#now/300):</span>
                 <select id="poll-tz-select" aria-label="Viewer Timezone">
@@ -2880,8 +3259,12 @@ export function renderDemoHtml(): string {
               </label>
               <button id="btn-poll-burst" type="button" class="btn btn-sm btn-warning">10×10 (100-Vote) Keyed Burst</button>
             </div>
+            <div id="poll-day-meta" class="mono muted" style="font-size:0.75rem"></div>
+            <div id="poll-op-banner" class="mono muted" style="font-size:0.76rem"></div>
           </div>
-          <div id="poll-op-banner" class="mono muted" style="font-size:0.78rem; margin-bottom:0.55rem"></div>
+        </details>
+        <div class="poll-screen">
+          <h2 style="margin:0 0 0.75rem; font-size:1.45rem; font-weight:700">Where should we eat?</h2>
           <div id="poll-winner-banner"></div>
           <div id="poll-unjoined-card"></div>
           <div id="poll-options-list"></div>

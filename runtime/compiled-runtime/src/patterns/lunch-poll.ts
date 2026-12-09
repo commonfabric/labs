@@ -148,6 +148,7 @@ export interface PollOption {
   readonly id: string;
   readonly title: string;
   readonly order: number;
+  readonly addedByName: string;
 }
 
 /** Joined participant stored on the roster via their profile DID cell ref. */
@@ -635,6 +636,13 @@ const OPTION_SCHEMA: RelationSchema = {
     { slotId: 0, fieldUid: 200, name: "id", kind: "utf8", nullable: false },
     { slotId: 1, fieldUid: 201, name: "title", kind: "utf8", nullable: false },
     { slotId: 2, fieldUid: 202, name: "order", kind: "i64", nullable: false },
+    {
+      slotId: 3,
+      fieldUid: 203,
+      name: "addedByName",
+      kind: "utf8",
+      nullable: false,
+    },
   ],
   skipPolicy: "forbidden",
   sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
@@ -1131,8 +1139,20 @@ export class CompiledLunchPollWorkspace {
     );
     const id = `opt-${this.#optionSeq++}`;
     const order = maxOrder + 1;
-    this.#writeOptionTuple(id, clean, order, input.viewerPrincipal);
-    return { id, title: clean, order };
+    const userTuple = this.#store.getTuple(USER_REL_ID, input.viewerPrincipal);
+    const addedByName =
+      this.#profiles?.profileFace(input.viewerPrincipal)?.name ??
+        (userTuple ? slotStr(userTuple, 2) : "") ??
+        "Host";
+    const resolvedAddedBy = addedByName || "Host";
+    this.#writeOptionTuple(
+      id,
+      clean,
+      order,
+      resolvedAddedBy,
+      input.viewerPrincipal,
+    );
+    return { id, title: clean, order, addedByName: resolvedAddedBy };
   }
 
   /**
@@ -1509,6 +1529,7 @@ export class CompiledLunchPollWorkspace {
       id: slotStr(o, 0),
       title: slotStr(o, 1),
       order: slotNum(o, 2),
+      addedByName: slotStr(o, 3) || "Host",
     }));
 
     const activeVotes = this.#activeVotesForDay(nowMs, timeZone, todayDate);
@@ -2041,13 +2062,14 @@ export class CompiledLunchPollWorkspace {
     id: string,
     title: string,
     order: number,
+    addedByName: string,
     actorDid: string,
   ): void {
     const integId = this.#internCallerInteg(actorDid);
     const fullTuple = buildPollTuple({
       relationId: OPTION_REL_ID,
       primaryKey: id,
-      values: [id, title, BigInt(order)],
+      values: [id, title, BigInt(order), addedByName],
       seq: this.#store.headSeq() + 1,
       integId,
       header: createRowLabelHeader({
@@ -2149,6 +2171,12 @@ export class CompiledLunchPollWorkspace {
 
   #seedInitialPoll(): void {
     this.#setMeta("hostDid", ALICE_DID, ALICE_DID);
+    const aliceName = this.#profiles?.profileFace(ALICE_DID)?.name ??
+      "Alice Chen";
+    const bobName = this.#profiles?.profileFace(BOB_DID)?.name ?? "Bob Rivera";
+    const charlieName = this.#profiles?.profileFace(CHARLIE_DID)?.name ??
+      "Charlie Kim";
+
     const spots = [
       "Mensho Tokyo Ramen",
       "La Taqueria",
@@ -2157,14 +2185,8 @@ export class CompiledLunchPollWorkspace {
     ];
     for (let i = 0; i < spots.length; i++) {
       const id = `opt-${this.#optionSeq++}`;
-      this.#writeOptionTuple(id, spots[i], i, ALICE_DID);
+      this.#writeOptionTuple(id, spots[i], i, aliceName, ALICE_DID);
     }
-
-    const aliceName = this.#profiles?.profileFace(ALICE_DID)?.name ??
-      "Alice Chen";
-    const bobName = this.#profiles?.profileFace(BOB_DID)?.name ?? "Bob Rivera";
-    const charlieName = this.#profiles?.profileFace(CHARLIE_DID)?.name ??
-      "Charlie Kim";
 
     this.#writeUserTuple(
       ALICE_DID,
