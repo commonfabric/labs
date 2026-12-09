@@ -715,8 +715,8 @@ directory whose rule does is invalid. A toolshed that predates the field reads
 past it and admits that toolshed to its delegating class, so every toolshed
 of the deployment runs a version that reads the field before its directory
 lists one. A toolshed configured with `MEMORY_DELEGATING_DIDS` is behind no
-memory router: it refuses to start with `MEMORY_ROUTER_CONFIG_FILE` too. The list is read from the current snapshot on each
-decision; an unreadable or invalid snapshot lists no toolshed, and each
+memory router: it refuses to start with `MEMORY_ROUTER_CONFIG_FILE` too. The
+list is read from the current snapshot on each decision; an unreadable or invalid snapshot lists no toolshed, and each
 toolshed then admits its own identity alone. A router's identity is never of
 the delegating class: a directory that lists a router's DID as a toolshed is
 invalid. A crossing can reach a user's space while the user's client is still
