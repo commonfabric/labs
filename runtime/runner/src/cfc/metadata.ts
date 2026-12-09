@@ -311,7 +311,8 @@ export const readStoredTreeEnvelope = (
 // it. Only the label map is memoized: the envelope around it is rebuilt
 // per call from the stored envelope at hand, so a rewrite that shares the
 // `labelMap` subtree by reference cannot serve a stale `schemaHash`. A
-// version-1 map is memoized only once frozen, since nothing else fixes it.
+// version-1 map, and a version-3 tree, is memoized only once frozen, since
+// nothing else fixes what it holds.
 const decodedLabelMaps = new WeakMap<object, CfcMetadata["labelMap"]>();
 
 /**
@@ -339,10 +340,12 @@ const decodeLabelMap = (
  */
 export type CfcLabelDocumentReader = (id: URI) => unknown;
 
-// The entries a version-3 tree stands for, by the identity of the stored
-// `labelMap`, so a reader that asks where policy applies on every write does
-// not read the tree's rows again each time. Only a frozen tree is kept,
-// since nothing else fixes what it holds.
+/**
+ * The entries a version-3 tree stands for, by the identity of the stored
+ * `labelMap`, so a reader that asks where policy applies on every write
+ * does not read the tree's rows again each time. Only a frozen tree is
+ * kept, since nothing else fixes what it holds.
+ */
 const storedTreeEntries = new WeakMap<
   object,
   readonly StoredLabelMapEntry[]
@@ -441,7 +444,7 @@ const resolveStoredLabel = (
  * label through `read`, throwing {@link UnresolvableCfcLabelDocumentError}
  * for a reference nothing can back — fail closed, never a partially
  * resolved envelope. A version-3 envelope resolves each label of its tree
- * the same way, once for every row that names it, and its rows are read as
+ * the same way, once however many rows name it, and its rows are read as
  * the entries they stand for, so the entries that share a label share the
  * resolved label and those that share a path share its array. The decoded
  * label map is memoized by the stored `labelMap`'s identity, so a document
@@ -474,17 +477,22 @@ export const resolveStoredCfcMetadata = (
       );
       decodedLabelMaps.set(stored.labelMap, labelMap);
     } else {
-      const labels: Record<string, IFCLabel> = {};
-      for (const [name, label] of Object.entries(stored.labelMap.labels)) {
-        labels[name] = resolveStoredLabel({ label }, read);
-      }
+      // Built from pairs, so each name is a member of its own whatever
+      // string it is.
+      const labels: Record<string, IFCLabel> = Object.fromEntries(
+        Object.entries(stored.labelMap.labels).map((
+          [name, label],
+        ) => [name, resolveStoredLabel({ label }, read)]),
+      );
       labelMap = decodeLabelMap(
         labelTreeEntries<Pick<LabelMapEntry, "origin" | "observes">, IFCLabel>(
           stored.labelMap,
           labels,
         ),
       );
-      decodedLabelMaps.set(stored.labelMap, labelMap);
+      if (isDeepFrozen(stored.labelMap)) {
+        decodedLabelMaps.set(stored.labelMap, labelMap);
+      }
     }
   }
   return {

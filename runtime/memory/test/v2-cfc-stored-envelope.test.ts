@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import type { FabricValue } from "@commonfabric/api";
 import { hashStringOf, taggedHashStringOf } from "@commonfabric/data-model";
 import { decodeMemoryBoundary } from "@commonfabric/memory/v2";
 import { labelTreeOf } from "@commonfabric/memory/v2/cfc-label-tree";
@@ -11,12 +12,14 @@ import {
   isReadableStoredCfcEnvelope,
   isWellFormedLabelMetadataTemplateEntry,
   LABEL_METADATA_TEMPLATE_ORIGIN,
+  MAX_TREE_LABEL_DEPTH,
   parseCfcLabelReference,
   reboundCfcLabelName,
   storedCfcEnvelopeDefect,
   storedCfcEnvelopeEntries,
   storedCfcLabelHash,
   storedCfcLabelTreeDefect,
+  treeLabelNestsTooDeep,
 } from "@commonfabric/memory/v2/cfc-stored-envelope";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -65,6 +68,16 @@ const EMPTY = EMPTY_HASH.slice(0, 8);
 const twin = { confidentiality: ["collision-9045197"] };
 const otherTwin = { confidentiality: ["collision-31026853"] };
 const TWINS = "eGl5O3rb";
+
+/**
+ * A label whose one clause stands inside `arrays` arrays, each holding the
+ * next, so the clause is `arrays + 1` levels beneath the label.
+ */
+const labelNesting = (arrays: number): { confidentiality: FabricValue } => {
+  let held: FabricValue = "clause";
+  for (let level = 0; level < arrays; level++) held = [held];
+  return { confidentiality: held };
+};
 
 /** A version-3 envelope whose label map is a tree of the given members. */
 const treeEnvelope = (
@@ -491,7 +504,7 @@ describe("cfc-stored-envelope", () => {
         }
       });
 
-      it("returns `tree-node` for a member of a node that is neither a child node nor a row a number spells", () => {
+      it("returns `tree-node` for a member of a node that is neither a child node nor a row a number denotes", () => {
         for (
           const rows of [
             { body: { k9: SECRET } },
@@ -541,6 +554,24 @@ describe("cfc-stored-envelope", () => {
             )),
           ).toBe("entry-label");
         }
+      });
+
+      it("returns `entry-label` for an inline label holding a value more levels beneath it than `MAX_TREE_LABEL_DEPTH`, under the name of its hash", () => {
+        const deepest = labelNesting(MAX_TREE_LABEL_DEPTH - 1);
+        const tooDeep = labelNesting(MAX_TREE_LABEL_DEPTH);
+        const named = (label: FabricValue) =>
+          treeEnvelope({ [hashStringOf(label).slice(0, 8)]: label }, {});
+
+        expect(storedCfcEnvelopeDefect(named(deepest))).toBeUndefined();
+        expect(storedCfcEnvelopeDefect(named(tooDeep))).toBe("entry-label");
+      });
+
+      it("returns `entry-label` for an inline label nested deeper than a call for each level could hash", () => {
+        expect(
+          storedCfcEnvelopeDefect(
+            treeEnvelope({ deepdeep: labelNesting(100_000) }, {}),
+          ),
+        ).toBe("entry-label");
       });
 
       it("returns `label-name` for a label under a name that is not a start of its content hash", () => {
@@ -720,6 +751,30 @@ describe("cfc-stored-envelope", () => {
       expect(
         storedCfcLabelTreeDefect(treeEnvelope({ [HELD]: secret }, {}).labelMap),
       ).toBe("label-name");
+    });
+  });
+
+  describe("treeLabelNestsTooDeep()", () => {
+    it("returns `false` for a label holding a value `MAX_TREE_LABEL_DEPTH` levels beneath it", () => {
+      expect(treeLabelNestsTooDeep(labelNesting(MAX_TREE_LABEL_DEPTH - 1)))
+        .toBe(false);
+      expect(treeLabelNestsTooDeep(secret)).toBe(false);
+      expect(treeLabelNestsTooDeep({})).toBe(false);
+    });
+
+    it("returns `true` for a label holding a value one level deeper than `MAX_TREE_LABEL_DEPTH`, in an array or in a record", () => {
+      let records: FabricValue = "atom";
+      for (let level = 0; level < MAX_TREE_LABEL_DEPTH; level++) {
+        records = { of: records };
+      }
+
+      expect(treeLabelNestsTooDeep(labelNesting(MAX_TREE_LABEL_DEPTH)))
+        .toBe(true);
+      expect(treeLabelNestsTooDeep({ integrity: records })).toBe(true);
+    });
+
+    it("returns `true` for a label nested deeper than a call for each level could walk", () => {
+      expect(treeLabelNestsTooDeep(labelNesting(100_000))).toBe(true);
     });
   });
 

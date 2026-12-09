@@ -335,7 +335,8 @@ and 3. What it leaves behind:
   (`asWitnessEvidence`, §15.4). The member sits beside the ones the
   envelope's version defines
   and is no version of its own, which is the second deviation from the first
-  draft's "bump to version 3": a version this build's predecessors do not
+  draft, which gave the envelope a new version: a version this build's
+  predecessors do not
   know makes every labeled document unreadable to them, where a member they
   do not read leaves the document readable and is dropped by a writer that
   rewrites the envelope without knowing it, which is the conservative
@@ -464,7 +465,7 @@ What it carries that this plan reuses, lifted by hand:
 - the prose of its `docs/specs/cfc-references.md` as the seed of the live
   document that describes a link slot's label after stage 1.
 
-What it carries that this plan does not take: the version-3 envelope with a
+What it carries that this plan does not take: an envelope version of its own with a
 per-slot `referenceAcquisition` marker and the readiness classification built
 on it; refusing legacy references in a precise mode; the Home published
 contract change and its migration protocol; worker acquisition tokens and the
