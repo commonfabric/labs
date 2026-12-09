@@ -1695,7 +1695,10 @@ the per-epic implementation notes).
   space stores. With the flag on, a stored version-1 envelope is rewritten
   in version 2 on its next persist even when its labels are unchanged,
   which is how a store migrates without a data migration; with it off, a
-  stored version 2 is left as it is.
+  stored version 2 is left as it is. A stored version-3 envelope
+  (`docs/specs/cfc-stored-envelope.md`, "The tree form") is left as it is
+  under either setting by a write that derives the same labels, and is
+  written in the version this flag selects when they change.
 - **Current default and planned end state.** `true` by default
   (`RUNTIME_CFC_DIAL_DEFAULTS` in `runtime/runner/src/cfc/posture-report.ts`;
   no preset pins it). A transaction no runtime configured keeps the version-1

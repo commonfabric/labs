@@ -205,12 +205,12 @@ follows the entries' paths.
   of its list, and none is moved or removed. An entry holding an origin or
   a class neither list holds, or a member beside the two, has for its kind
   the JSON of its members other than `path` and `label`, with the keys in
-  order and no space. So an entry no number spells is stored all the same,
+  order and no space. So an entry no number denotes is stored all the same,
   where those members hold strings, numbers, booleans or `null`.
 
-No member of the form names a position in a list. One row, one label, or
-one node with everything beneath it is added, replaced or removed by the
-name of that member alone.
+No member of the form names a position in a list. A row, or a node with
+everything beneath it, is added, replaced or removed by the name of that
+member alone, and a label is added or removed by its name.
 
 ### The name of a label
 
@@ -253,30 +253,35 @@ order of its own. Its entries are read in the order the persist path
 writes a list in: the entries of every origin but `label-metadata`, then
 those of that origin, each group by path as a JSON Pointer, then origin,
 then observation class. Entries of one path and kind keep the order of
-their row's list.
+their row's list. Entries of one path that agree in origin and class and
+differ in another member come in the order of their rows' names: the one
+a number denotes first, then the others by the JSON that names them.
 
 The codec is
 [cfc-label-tree.ts](../../runtime/memory/v2/cfc-label-tree.ts):
 `labelTreeEntries` reads a tree as entries, and `labelTreeOf` writes the
-tree of a list of entries, which reads back as that list in the order
-above. The runner resolves each label of a tree once, for every row that
-names it, so the entries that share a label share the resolved label, and
-the entries of one node share one path array.
+tree of a list of entries, which reads back as those entries in the order
+above. The runner resolves each label of a tree once, however many rows
+name it, so the entries that share a label share the resolved label, and
+the entries of one node share one path array. Both walk a tree without a
+call for each level, so how deep a tree is does not decide whether it is
+read.
 
 A tree is read whole or not at all. Each of these makes the envelope
 unreadable, as one entry no label can be produced from does in the list
 form:
 
 - a label map that is not a record of map version 2 holding `labels` and
-  `rows`, each a record;
+  `rows`, each a record, and no other member;
 - a member of a node that is neither a child node nor a row: a name that
   starts with `.` holding anything but a record, a `k` name whose number
-  the two lists do not spell, or a JSON name that is not the JSON this
-  form writes for an entry no number spells;
+  denotes no origin and class of the two lists, or a JSON name that is not
+  the JSON this form writes for an entry no number denotes;
 - a row that holds neither the name of a label the tree holds nor a list
-  of two or more such names;
-- a label that is neither a label nor a reference, whether or not a row
-  names it;
+  of two or more such names, one at every index;
+- a label that is neither a label nor a reference, or an inline label
+  that holds more than 64 levels of arrays and records within itself,
+  whether or not a row names it;
 - a label held under a name that is not a start of its content hash, as
   [The name of a label](#the-name-of-a-label) says;
 - a row that stands for a template-origin entry not keyed and classed as a
@@ -386,17 +391,29 @@ such a release names is admitted. Any write to an id under the record scheme
 other than that one creation is refused, so a record is never forged, altered
 or removed by a commit.
 
+The refusal of a dropped declared path is the interim rule of
+[specs#89](https://github.com/commonfabric/specs/pull/89), which this
+runtime implements ahead of the ruling. The rule that pull request proposes
+also refuses a lowering that keeps a declared entry at the path, and a
+change to a still-existing path's existence entry. Those are left to the
+runtime here until its own declared-monotonicity gate
+([`cfcDeclaredMonotonicity`](../development/EXPERIMENTAL_OPTIONS.md#cfcdeclaredmonotonicity))
+runs at `enforce`. The derived and link-carried components are the
+runtime's to get right under either rule, since judging them means
+re-deriving them.
+
 The store holds a version-3 envelope to two more checks, because a row of
 its tree holds the name of its label and nothing else of it.
 
-It refuses a commit that leaves a document whose version-3 label map no
-reader can produce labels from: one that is no tree, one with a node
-member that is neither a child node nor a row, one with a row naming a
-label the tree does not hold, one with a label that is neither a label nor
-a reference, or one with a label under a name that is not a start of its
-content hash. The store does not keep a map no reader could read. The
-check reads the document a `set` writes and the document a patch that can
-reach `cfc` produces (`requireInlineLabelMetadata` in
+It refuses a commit that leaves a document whose version-3 label map
+breaks a rule of [Reading a tree](#reading-a-tree) other than the last:
+one that is no tree, one with a node member that is neither a child node
+nor a row, one with a row naming a label the tree does not hold, one with
+a label that is neither a label nor a reference or that nests too deep, or
+one with a label under a name that is not a start of its content hash. The
+rule for template-origin entries is the readers' alone, for a tree as for
+a list. The check reads the document a `set` writes and the document a
+patch that can reach `cfc` produces (`requireInlineLabelMetadata` in
 [engine.ts](../../runtime/memory/v2/engine.ts)). A document already stored
 with such a map stays writable by a write that leaves the map exactly as
 stored, the exception the store makes for a numeric label or path in the
@@ -413,17 +430,6 @@ holds. Two labels whose hashes share the start that names one of them are
 the case this check exists for: the second writer's tree is well formed by
 every other rule, and without the check the rows the first writer stored
 would stand for the second writer's label.
-
-This is the interim rule of
-[specs#89](https://github.com/commonfabric/specs/pull/89), which this
-runtime implements ahead of the ruling. The rule that pull request proposes
-also refuses a lowering that keeps a declared entry at the path, and a
-change to a still-existing path's existence entry. Those are left to the
-runtime here until its own declared-monotonicity gate
-([`cfcDeclaredMonotonicity`](../development/EXPERIMENTAL_OPTIONS.md#cfcdeclaredmonotonicity))
-runs at `enforce`. The derived and link-carried components are the
-runtime's to get right under either rule, since judging them means
-re-deriving them.
 
 ## Recovery
 
@@ -452,7 +458,7 @@ are memoized by the identity of the stored label map, never failures.
 - [v2-cfc-label-tree.test.ts](../../runtime/memory/test/v2-cfc-label-tree.test.ts)
   — the tree codec: a list of entries and the tree written from it read
   back the same, across empty maps, labels held by reference, deep and
-  shared paths, and entries no kind number spells; the name a label gets,
+  shared paths, and entries no kind number denotes; the name a label gets,
   and the longer one it gets where another label holds the shorter; each
   defect of a tree.
 - [v2-cfc-stored-envelope.test.ts](../../runtime/memory/test/v2-cfc-stored-envelope.test.ts)

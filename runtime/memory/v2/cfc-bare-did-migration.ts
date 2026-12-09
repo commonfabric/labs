@@ -72,6 +72,7 @@ import {
   type StoredCfcLabelReference,
   storedCfcLabelTreeDefect,
   type StoredInlineCfcLabel,
+  treeLabelNestsTooDeep,
 } from "./cfc-stored-envelope.ts";
 import { resolveStoredLabel } from "./cfc-stored-label-map.ts";
 import * as Engine from "./engine.ts";
@@ -178,7 +179,8 @@ type StoredLabel = StoredInlineCfcLabel | StoredCfcLabelReference;
  * has other content. So its tree is written again from its entries: a
  * respelled label gets the name of what it now holds, and a label that
  * needs no respelling keeps the name it has. A version-3 envelope whose
- * tree no reader can produce labels from is left as it is. `resolveLabel`
+ * tree no reader can produce labels from is left as it is, and so is one
+ * with a label that, respelled, nests deeper than a tree holds one inline. `resolveLabel`
  * returns the content of the label document a `cid:` reference names.
  */
 export const respellBareDidEnvelope = (
@@ -191,14 +193,23 @@ export const respellBareDidEnvelope = (
     if (storedCfcLabelTreeDefect(labelMap) !== undefined) return undefined;
     const tree = labelMap as StoredCfcLabelTree<StoredLabel>;
     let changed = false;
-    const respelled: Record<string, StoredLabel> = {};
+    // Kept as pairs, so each name is a member of its own in the record
+    // built from them, whatever string it is.
+    const labels: [string, StoredLabel][] = [];
     for (const [name, label] of Object.entries(tree.labels)) {
       const next = respellBareDidLabel(resolveStoredLabel(label, resolveLabel));
-      if (next !== undefined) changed = true;
+      if (next === undefined) {
+        labels.push([name, label]);
+        continue;
+      }
+      // A tree holding this label inline would be one no reader reads.
+      if (treeLabelNestsTooDeep(next)) return undefined;
+      changed = true;
       // A respelled label is the label it was read from with other clauses.
-      respelled[name] = next as StoredInlineCfcLabel | undefined ?? label;
+      labels.push([name, next as StoredInlineCfcLabel]);
     }
     if (!changed) return undefined;
+    const respelled: Record<string, StoredLabel> = Object.fromEntries(labels);
     return {
       ...cfc,
       labelMap: {

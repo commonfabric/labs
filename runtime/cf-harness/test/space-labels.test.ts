@@ -252,7 +252,7 @@ const documents: Record<string, unknown> = {
       schemaHash: SCHEMA_HASH,
       labelMap: labelTreeOf(
         [
-          // A numbered row spells an origin and a class the format lists:
+          // A numbered row denotes an origin and a class the format lists:
           // `declared` alone, and `derived` observing `value`.
           stored(["secret"], { $ref: LABEL_DOCUMENT }, "declared"),
           stored(
@@ -261,7 +261,7 @@ const documents: Record<string, unknown> = {
             "derived",
             "value",
           ),
-          // A row named by a record spells the ones it does not list.
+          // A row named by a record holds the ones it does not list.
           stored(["note"], { $ref: LABEL_DOCUMENT }, "derived", "members"),
         ],
         (label) => storedCfcLabelHash(label)!,
