@@ -50,12 +50,12 @@ and leans on everything shared.
    `REPORTING_REPOSITORIES`, and add it to the `repositories` of the
    janitor workflow's GitHub App token, which a test holds to that list.
    The repository's name after the organization must be its area name in
-   infra. The janitor's search fails
-   for every key holder when its token cannot read one of the
-   repositories it names, and then disables nobody, so a private
-   repository needs that token. Land this after the infra apply: until
-   then the broker cannot grant anything on the new area's folders, so
-   every mint fails.
+   infra. The janitor searches each repository on its own, and a search of
+   a repository its token cannot read fails, which leaves alone every key
+   holder with no activity elsewhere. A private repository
+   therefore needs that token. Land this after the infra apply: until then
+   the broker cannot grant anything on the new area's folders, so every
+   mint fails.
 3. **A canonical `repo` constant.** The context line carries the canonical
    repository name as a constant owned by the adopting repository's
    tooling — never derived from git remotes, which clones and forks get

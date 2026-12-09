@@ -97,25 +97,51 @@ async function listServiceAccounts(clients: Clients): Promise<unknown[]> {
 }
 
 /**
- * Whether a person has pull-request activity in the lease window. Returns
- * undefined when the answer cannot be read, which the caller treats as
- * "leave the account alone".
+ * Whether a person has pull-request activity in the lease window in any
+ * reporting repository. Returns undefined when the answer cannot be read,
+ * which the caller treats as "leave the account alone".
+ *
+ * Each repository is searched on its own. A search that names several
+ * repositories leaves out any the token cannot see and still succeeds, so
+ * it would judge someone active only there inactive; a search that names
+ * only that repository fails instead, and the answer is then unknown.
  */
 export async function hasRecentActivity(
   clients: Clients,
   username: string,
   since: string,
 ): Promise<boolean | undefined> {
-  // Every reporting repository counts. The GitHub token must be able to
-  // read each of them: a search naming a repository the token cannot see
-  // fails, and the holder is then left alone rather than judged inactive.
-  const repos = REPORTING_REPOSITORIES.map((repo) => `repo:${repo}`).join(
-    " ",
-  );
-  const query = `${repos} type:pr author:${username} updated:>=${since}`;
+  let unknown = false;
+  for (const repository of REPORTING_REPOSITORIES) {
+    const count = await recentPullRequests(
+      clients,
+      repository,
+      username,
+      since,
+    );
+    if (count === undefined) unknown = true;
+    else if (count > 0) return true;
+  }
+  return unknown ? undefined : false;
+}
+
+/**
+ * How many of a person's pull requests in one repository were updated in
+ * the lease window, or undefined when the answer cannot be read.
+ */
+async function recentPullRequests(
+  clients: Clients,
+  repository: string,
+  username: string,
+  since: string,
+): Promise<number | undefined> {
+  const query =
+    `repo:${repository} type:pr author:${username} updated:>=${since}`;
   const url = new URL("https://api.github.com/search/issues");
   url.searchParams.set("q", query);
   url.searchParams.set("per_page", "1");
+  const failed =
+    `janitor: activity lookup for ${username} in ${repository} failed`;
   try {
     const res = await clients.fetchImpl(url, {
       headers: {
@@ -126,9 +152,7 @@ export async function hasRecentActivity(
       },
     });
     if (!res.ok) {
-      console.warn(
-        `janitor: activity lookup for ${username} failed: HTTP ${res.status}`,
-      );
+      console.warn(`${failed}: HTTP ${res.status}`);
       return undefined;
     }
     const result = await res.json() as {
@@ -141,9 +165,9 @@ export async function hasRecentActivity(
     if (result.incomplete_results === true && result.total_count === 0) {
       return undefined;
     }
-    return result.total_count > 0;
+    return result.total_count;
   } catch (error) {
-    console.warn(`janitor: activity lookup for ${username} failed: ${error}`);
+    console.warn(`${failed}: ${error}`);
     return undefined;
   }
 }

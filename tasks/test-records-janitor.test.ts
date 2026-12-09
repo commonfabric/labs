@@ -198,11 +198,52 @@ describe("test-records-janitor", () => {
       }
       expect(active).toBeUndefined();
       expect(warned).toEqual([
-        "janitor: activity lookup for octocat failed: TypeError: network down",
+        "janitor: activity lookup for octocat in commonfabric/labs failed: " +
+        "TypeError: network down",
+        "janitor: activity lookup for octocat in commonfabric/cfs failed: " +
+        "TypeError: network down",
       ]);
     });
 
-    it("searches the lease repositories with the GitHub token it holds", async () => {
+    // GitHub as seen by a token that cannot read cfs: a search naming only
+    // cfs fails with 422, and one naming labs as well leaves cfs out.
+    const cfsHidden = (labs: unknown): typeof fetch =>
+      ((input: URL | RequestInfo) => {
+        const query = new URL(String(input)).searchParams.get("q")!;
+        return Promise.resolve(
+          query.includes("repo:commonfabric/labs ")
+            ? new Response(JSON.stringify(labs), { status: 200 })
+            : new Response('{"message":"Validation Failed"}', { status: 422 }),
+        );
+      }) as typeof fetch;
+
+    it("returns unknown when a repository cannot be searched and the rest show nothing", async () => {
+      const warn = console.warn;
+      console.warn = () => {};
+      try {
+        expect(
+          await hasRecentActivity(
+            { gcpToken: "t", fetchImpl: cfsHidden({ total_count: 0 }) },
+            "o",
+            "2026-07-19",
+          ),
+        ).toBeUndefined();
+      } finally {
+        console.warn = warn;
+      }
+    });
+
+    it("returns true when another repository shows activity", async () => {
+      expect(
+        await hasRecentActivity(
+          { gcpToken: "t", fetchImpl: cfsHidden({ total_count: 3 }) },
+          "o",
+          "2026-07-19",
+        ),
+      ).toBe(true);
+    });
+
+    it("searches each reporting repository on its own with the GitHub token it holds", async () => {
       const requests: Request[] = [];
       await hasRecentActivity(
         {
@@ -211,20 +252,22 @@ describe("test-records-janitor", () => {
           fetchImpl: (input, init) => {
             requests.push(new Request(input, init));
             return Promise.resolve(
-              new Response(JSON.stringify({ total_count: 1 })),
+              new Response(JSON.stringify({ total_count: 0 })),
             );
           },
         },
         "octocat",
         "2026-07-19",
       );
-      expect(requests.length).toBe(1);
-      expect(requests[0]!.headers.get("authorization")).toBe(
-        "Bearer gh-probe",
-      );
-      expect(new URL(requests[0]!.url).searchParams.get("q")).toBe(
-        "repo:commonfabric/labs repo:commonfabric/cfs type:pr " +
-          "author:octocat updated:>=2026-07-19",
+      expect(
+        requests.map((request) => request.headers.get("authorization")),
+      ).toEqual(["Bearer gh-probe", "Bearer gh-probe"]);
+      expect(
+        requests.map((request) => new URL(request.url).searchParams.get("q")),
+      ).toEqual(
+        REPORTING_REPOSITORIES.map((repository) =>
+          `repo:${repository} type:pr author:octocat updated:>=2026-07-19`
+        ),
       );
     });
   });
@@ -353,8 +396,9 @@ describe("test-records-janitor", () => {
 
   describe("its workflow", () => {
     it("searches with a read-only token for exactly the reporting repositories", async () => {
-      // A repository the token cannot read makes every search fail, and
-      // the janitor then disables nobody, so the token must name each one.
+      // A search of a repository the token cannot read fails, and the
+      // janitor then cannot judge anyone inactive, so the token must name
+      // each one.
 
       const step = z.object({
         id: z.string().optional(),
