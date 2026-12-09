@@ -146,6 +146,12 @@ const DID_TO_KEY: Readonly<Record<string, ViewerKey>> = {
 export interface DemoAppOptions {
   /** Optional directory for SQLite stores; uses a fresh temp dir if omitted. */
   readonly tempDir?: string;
+
+  /**
+   * Whether to preload the untracked local Topics board snapshot from disk on
+   * startup when available (`false` by default).
+   */
+  readonly preloadLocalTopicsSnapshot?: boolean;
 }
 
 /** Options accepted by {@link startDemoServer}. */
@@ -624,6 +630,12 @@ export class CompiledRuntimeDemoApp {
       profiles,
       dbPath: topicsDb,
     });
+    if (options.preloadLocalTopicsSnapshot === true) {
+      const loaded = await loadTopicsBoardSnapshot();
+      if (loaded.source === "file") {
+        topics.importSnapshot(loaded.snapshot, { replaceExisting: true });
+      }
+    }
     const poll = await CompiledLunchPollWorkspace.create({
       profiles,
       dbPath: pollDb,
@@ -3005,5 +3017,5 @@ export async function startDemoServer(
 }
 
 if (import.meta.main) {
-  await startDemoServer();
+  await startDemoServer({ preloadLocalTopicsSnapshot: true });
 }

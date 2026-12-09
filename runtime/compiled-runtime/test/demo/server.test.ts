@@ -166,6 +166,12 @@ describe("CompiledRuntimeDemoApp", () => {
       expect(homeHtml).toContain("Faithful Patterns + Real Topics Snapshot");
       expect(homeHtml).toContain('location.protocol === "https:"');
 
+      const scriptBlocks = [
+        ...homeHtml.matchAll(/<script>([\s\S]*?)<\/script>/g),
+      ];
+      expect(scriptBlocks.length).toBe(1);
+      expect(() => new Function(scriptBlocks[0]![1]!)).not.toThrow();
+
       const explainerRes = await app.handleRequest(
         new Request("http://127.0.0.1:8788/explainer"),
       );

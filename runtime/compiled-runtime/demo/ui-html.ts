@@ -49,7 +49,10 @@ function serializePresetsJson(): string {
     unsafeSkip: UNSAFE_SKIP_PRESET,
     reactiveWrite: REACTIVE_WRITE_PRESET,
   };
-  return JSON.stringify(presets).replaceAll("<", "\\u003c");
+  return JSON.stringify(presets)
+    .replaceAll("<", "\\u003c")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
 }
 
 const DEMO_HTML_CSS = `
@@ -873,7 +876,7 @@ const DEMO_CLIENT_SCRIPT = `
 const state = {
   viewer: "alice",
   roomId: "",
-  topicId: "top/1",
+  topicId: "",
   topicsView: "board",
   tz: "UTC",
   s817Mode: "fail",
@@ -1866,7 +1869,7 @@ function renderTopics(data) {
       "</div>"
     : (topic.body
       ? '<div style="white-space:pre-wrap; font-size:0.94rem">' + highlightTopicMentions(topic.body) + "</div>"
-      : '<div class="muted">No body yet. The body is this topic\'s living document — durable conclusions get folded up here while the thread below holds the deliberation.</div>');
+      : '<div class="muted">No body yet. The body is this topic&#39;s living document — durable conclusions get folded up here while the thread below holds the deliberation.</div>');
 
   const bodyAttrHtml = topic.bodyUpdatedBy
     ? '<div class="muted" style="font-size:0.78rem; margin-top:0.35rem">Last updated by ' +
@@ -1960,7 +1963,7 @@ function renderTopics(data) {
     : (viewerRef.items || []).length === 0
     ? '<div class="muted" style="font-size:0.86rem">Nothing references this topic yet.</div>'
     : (viewerRef.items || []).map((it) => {
-      const refBadge = String(it.sourceTopicId || "").replace(/^top\//, "");
+      const refBadge = String(it.sourceTopicId || "").replace(/^top\\//, "");
       return '<div class="topics-card-clickable" data-open-topic="' + esc(it.sourceTopicId) +
         '" style="background:#fdfcf8; border:1px solid #e4dfd1; border-radius:6px; padding:0.45rem 0.65rem; margin-bottom:0.35rem">' +
         '<div class="row">' +
@@ -1979,7 +1982,7 @@ function renderTopics(data) {
     ? '<div class="muted" style="font-size:0.84rem">No outbound references yet.</div>'
     : topic.activeMentions.map((mId) => {
       const targetMeta = mentionableById.get(mId);
-      const badgeText = String(mId).replace(/^top\//, "");
+      const badgeText = String(mId).replace(/^top\\//, "");
       return '<div class="row" style="justify-content:space-between; padding:0.25rem 0">' +
         '<div class="row">' +
         '<span class="topics-badge">' + esc(badgeText) + "</span>" +
