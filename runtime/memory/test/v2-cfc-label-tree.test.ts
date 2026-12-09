@@ -57,8 +57,13 @@ const tree = (labels: unknown, rows: unknown): unknown => ({
 });
 
 /** A tree holding `secret` under its name, with the given rows. */
-const treeWith = (rows: StoredLabelTreeNode): StoredCfcLabelTree<FabricValue> =>
-  ({ version: 2, labels: { [SECRET]: secret }, rows });
+const treeWith = (
+  rows: StoredLabelTreeNode,
+): StoredCfcLabelTree<FabricValue> => ({
+  version: 2,
+  labels: { [SECRET]: secret },
+  rows,
+});
 
 /**
  * A label of the collision tests, which is told from another by `key`
@@ -756,7 +761,9 @@ describe("cfc-label-tree", () => {
         expect(labelTreeDefect(tree({ [SECRET]: secret }, { ".a": child })))
           .toBe("tree-node");
         expect(
-          labelTreeDefect(tree({ [SECRET]: secret }, { ".a": { ".b": child } })),
+          labelTreeDefect(
+            tree({ [SECRET]: secret }, { ".a": { ".b": child } }),
+          ),
         ).toBe("tree-node");
       }
     });
@@ -793,7 +800,9 @@ describe("cfc-label-tree", () => {
           '["origin"]',
         ]
       ) {
-        expect(labelTreeDefect(tree({ [SECRET]: secret }, { [member]: SECRET })))
+        expect(
+          labelTreeDefect(tree({ [SECRET]: secret }, { [member]: SECRET })),
+        )
           .toBe("tree-node");
       }
     });
@@ -814,7 +823,9 @@ describe("cfc-label-tree", () => {
           ["constructor", SECRET],
         ]
       ) {
-        expect(labelTreeDefect(tree({ [SECRET]: secret }, { ".a": { k9: row } })))
+        expect(
+          labelTreeDefect(tree({ [SECRET]: secret }, { ".a": { k9: row } })),
+        )
           .toBe("tree-row");
       }
     });
@@ -899,8 +910,10 @@ describe("cfc-label-tree", () => {
 
     it("returns the name of a label with no key", () => {
       expect(
-        misnamedLabelIn({ [SHARED_8]: first, [SHARED_16]: second }, (label) =>
-          label === second ? undefined : label.key),
+        misnamedLabelIn(
+          { [SHARED_8]: first, [SHARED_16]: second },
+          (label) => label === second ? undefined : label.key,
+        ),
       ).toBe(SHARED_16);
     });
   });
