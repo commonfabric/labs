@@ -206,7 +206,8 @@ follows the entries' paths.
   a class neither list holds, or a member beside the two, has for its kind
   the JSON of its members other than `path` and `label`, with the keys in
   order and no space. So an entry no number denotes is stored all the same,
-  where those members hold strings, numbers, booleans or `null`.
+  where those members hold strings, finite numbers other than negative
+  zero, booleans or `null`, each of which JSON reads back as written.
 
 No member of the form names a position in a list. A row, or a node with
 everything beneath it, is added, replaced or removed by the name of that

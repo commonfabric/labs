@@ -407,6 +407,7 @@ describe("cfc-label-tree", () => {
           ["summary"],
           Number.NaN,
           Number.POSITIVE_INFINITY,
+          -0,
         ]
       ) {
         expect(() => treeOf([{ path: [], label: secret, refinement }]))
@@ -815,6 +816,20 @@ describe("cfc-label-tree", () => {
           { note: undefined },
         ]
       ) expect(labelTreeDefect({ ...whole, ...extra })).toBe("label-map");
+    });
+
+    it("returns `tree-node` for a node held at two places, beneath itself or beside itself", () => {
+      const cyclic: Record<string, unknown> = { k9: SECRET };
+      cyclic[".a"] = cyclic;
+      const shared = { k9: SECRET };
+
+      expect(labelTreeDefect(tree({ [SECRET]: secret }, cyclic)))
+        .toBe("tree-node");
+      expect(
+        labelTreeDefect(
+          tree({ [SECRET]: secret }, { ".a": shared, ".b": shared }),
+        ),
+      ).toBe("tree-node");
     });
 
     it("returns `tree-node` for a child node that is not a plain object", () => {
