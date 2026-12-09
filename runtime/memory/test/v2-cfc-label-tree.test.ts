@@ -11,6 +11,7 @@ import {
   labelTreeDefect,
   labelTreeEntries,
   type LabelTreeEntry,
+  labelTreeNodePath,
   labelTreeOf,
   labelTreeRowMember,
   labelTreeRowsWhere,
@@ -916,6 +917,21 @@ describe("cfc-label-tree", () => {
           (label) => label === second ? undefined : label.key,
         ),
       ).toBe(SHARED_16);
+    });
+  });
+
+  describe("labelTreeNodePath()", () => {
+    it("returns the members that lead to the node holding a path's rows", () => {
+      const built = treeOf([{ path: ["a", "", "0"], label: secret }]);
+
+      const path = labelTreeNodePath(["a", "", "0"]);
+
+      expect(path).toEqual([".a", ".", ".0"]);
+      expect(built.rows).toEqual({ ".a": { ".": { ".0": { k0: SECRET } } } });
+    });
+
+    it("returns no member for the root path", () => {
+      expect(labelTreeNodePath([])).toEqual([]);
     });
   });
 

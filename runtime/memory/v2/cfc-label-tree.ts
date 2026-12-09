@@ -734,6 +734,13 @@ export type LabelTreeWrites<Label = unknown> = {
 };
 
 /**
+ * The path, beneath `rows`, of the node that holds the entries of `path`: a
+ * member per segment, each named as a child member is.
+ */
+export const labelTreeNodePath = (path: readonly string[]): string[] =>
+  path.map((segment) => `.${segment}`);
+
+/**
  * The member writes that take the tree `from` to the rows of the tree `to`,
  * for a writer that changes a stored tree in place where {@link labelTreeOf}
  * alone would have it store the whole of `to`.

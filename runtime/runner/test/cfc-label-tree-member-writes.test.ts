@@ -48,10 +48,20 @@ const SHARED_SCHEMA = {
     a: { type: "string" },
     b: { type: "string" },
     c: { type: "string" },
+    d: {
+      type: "object",
+      properties: { x: { type: "string" }, y: { type: "string" } },
+    },
   },
 } as unknown as JSONSchema;
 
-type Shared = { a: string; b: string; c: string };
+type Shared = {
+  a: string;
+  b: string;
+  c: string;
+  d: { x: string; y: string };
+};
+type Member = "a" | "b" | "c";
 type Session = { storage: EmulatedStorageManager; runtime: Runtime };
 
 describe("CFC label tree member writes", () => {
@@ -130,7 +140,7 @@ describe("CFC label tree member writes", () => {
    */
   const copyNoteTo = (
     session: Session,
-    member: keyof Shared,
+    member: Member,
   ): IExtendedStorageTransaction => {
     const tx = session.runtime.edit();
     const shared = session.runtime.getCell<Shared>(
@@ -152,7 +162,7 @@ describe("CFC label tree member writes", () => {
    */
   const writeUnreadLiteralTo = (
     session: Session,
-    member: keyof Shared,
+    member: Member,
     text: string,
   ): IExtendedStorageTransaction => {
     const tx = session.runtime.edit();
@@ -162,10 +172,32 @@ describe("CFC label tree member writes", () => {
     return tx;
   };
 
+  /**
+   * A transaction of `session` that writes what it reads of the note to the
+   * path `path` of the shared document without reading what that path
+   * holds: to both members of `d` where `path` is `["d"]`, and to `d.x`
+   * otherwise.
+   */
+  const writeNoteUnreadTo = (
+    session: Session,
+    path: readonly ["d"] | readonly ["d", "x"],
+  ): IExtendedStorageTransaction => {
+    const tx = session.runtime.edit();
+    const { text } = session.runtime
+      .getCell<{ text: string }>(space, "note", NOTE_SCHEMA, tx).get();
+    const shared = session.runtime
+      .getCell(space, "shared", SHARED_SCHEMA, tx).getAsNormalizedFullLink();
+    tx.writeValueOrThrow(
+      { ...shared, path: [...path] },
+      path.length === 1 ? { x: `${text} whole`, y: `${text} whole` } : text,
+    );
+    return tx;
+  };
+
   /** A transaction of `session` that writes a literal to `member`. */
   const writeLiteralTo = (
     session: Session,
-    member: keyof Shared,
+    member: Member,
   ): IExtendedStorageTransaction => {
     const tx = session.runtime.edit();
     (session.runtime.getCell(space, "shared", SHARED_SCHEMA, tx) as Cell<
@@ -181,7 +213,7 @@ describe("CFC label tree member writes", () => {
    */
   const seed = async (
     session: Session,
-    members: readonly (keyof Shared)[] = ["c"],
+    members: readonly Member[] = ["c"],
   ): Promise<void> => {
     const tx = session.runtime.edit();
     session.runtime.getCell(space, "note", NOTE_SCHEMA, tx).set({ text: "s" });
@@ -189,6 +221,7 @@ describe("CFC label tree member writes", () => {
       a: "one",
       b: "one",
       c: "one",
+      d: { x: "one", y: "one" },
     });
     expect(await commit(session, tx)).toBeUndefined();
     for (const member of members) {
@@ -303,7 +336,12 @@ describe("CFC label tree member writes", () => {
       expect(await commit(second, secondTx)).toBeUndefined();
 
       const { value, entries } = await stored();
-      expect(value).toEqual({ a: "s for a", b: "s for b", c: "s for c" });
+      expect(value).toEqual({
+        a: "s for a",
+        b: "s for b",
+        c: "s for c",
+        d: { x: "one", y: "one" },
+      });
       expect(derivedRows(entries)).toEqual([
         "a shape",
         "a value",
@@ -329,7 +367,12 @@ describe("CFC label tree member writes", () => {
 
       expect(refusal?.name).toBe("ConflictError");
       const { value, entries } = await stored();
-      expect(value).toEqual({ a: "x", b: "s for b", c: "one" });
+      expect(value).toEqual({
+        a: "x",
+        b: "s for b",
+        c: "one",
+        d: { x: "one", y: "one" },
+      });
       expect(derivedRows(entries)).toEqual(["a shape", "b shape", "b value"]);
     });
 
@@ -344,8 +387,43 @@ describe("CFC label tree member writes", () => {
       expect(await commit(second, secondTx)).toBeUndefined();
 
       const { value, entries } = await stored();
-      expect(value).toEqual({ a: "x", b: "y", c: "one" });
+      expect(value).toEqual({
+        a: "x",
+        b: "y",
+        c: "one",
+        d: { x: "one", y: "one" },
+      });
       expect(derivedRows(entries)).toEqual(["a shape", "b shape"]);
+    });
+
+    it("refuses the second commit as a conflict where it replaces a member whole and the first labeled a path beneath that member", async () => {
+      // The second commit writes no row the first wrote, and read no value.
+      // What makes it stale is its read of the node of the member it
+      // replaced, beneath which the first added rows.
+
+      const first = connect();
+      const second = connect();
+      await seed(first);
+
+      const firstTx = writeNoteUnreadTo(first, ["d", "x"]);
+      const secondTx = writeNoteUnreadTo(second, ["d"]);
+      expect(await commit(first, firstTx)).toBeUndefined();
+      const refusal = await commit(second, secondTx);
+
+      const { value, entries } = await stored();
+      expect(refusal?.name).toBe("ConflictError");
+      expect(value).toEqual({
+        a: "one",
+        b: "one",
+        c: "s for c",
+        d: { x: "s", y: "one" },
+      });
+      expect(derivedRows(entries)).toEqual([
+        "c shape",
+        "c value",
+        "d/x shape",
+        "d/x value",
+      ]);
     });
 
     it("refuses a commit that labels a member as a conflict where the other session replaced the envelope whole first", async () => {

@@ -49,7 +49,10 @@ import {
   toDocumentPath,
   type ValuePath,
 } from "@commonfabric/memory/v2";
-import { labelTreeWrites } from "@commonfabric/memory/v2/cfc-label-tree";
+import {
+  labelTreeNodePath,
+  labelTreeWrites,
+} from "@commonfabric/memory/v2/cfc-label-tree";
 import {
   type CfcConfClause,
   clauseAlternatives,
@@ -16682,11 +16685,11 @@ export const writeStoredCfcEnvelope = (
       ...stampPlacement,
     };
     // A stored tree is changed in place, by the members that differ. A
-    // transaction that has written this envelope already writes it whole:
-    // the envelope read above need not hold that write (a verifier read is
-    // served from the durable document in some transactions), so what
-    // differs from it is not what differs from the envelope the transaction
-    // leaves.
+    // transaction that has written this envelope already, or the whole
+    // document, writes it whole: the envelope read above need not hold that
+    // write (a verifier read is served from the durable document in some
+    // transactions), so what differs from it is not what differs from the
+    // envelope the transaction leaves.
     if (stored !== undefined && !writesStoredEnvelope(tx, target)) {
       writeStoredTreeMembers(tx, target, stored, storedEnvelope);
       return;
@@ -16716,7 +16719,8 @@ export const writeStoredCfcEnvelope = (
 
 /**
  * Helper for {@link writeStoredCfcEnvelope}, which says whether `tx` holds a
- * write at or beneath the `["cfc"]` member of `target`.
+ * write of `target`'s whole document, or one at or beneath its `["cfc"]`
+ * member.
  */
 const writesStoredEnvelope = (
   tx: IExtendedStorageTransaction,
@@ -16728,9 +16732,8 @@ const writesStoredEnvelope = (
 ): boolean => {
   for (const write of writeDetailsOf(tx, target)) {
     if (
-      write.address.id === target.id &&
-      normalizeCellScope(write.address.scope) === target.scope &&
-      write.address.path[0] === "cfc"
+      sameDocument(write.address, target) &&
+      (write.address.path.length === 0 || write.address.path[0] === "cfc")
     ) {
       return true;
     }
@@ -16747,12 +16750,17 @@ const writesStoredEnvelope = (
  * row the two envelopes share is left as the store holds it, whatever
  * another writer has made of it since.
  *
- * Before it writes a row or removes a node it reads that member with
- * {@link labelMemberWriteRead}. The commit carries those reads, so the store
- * refuses it where another writer changed one of those members, or anything
- * above or beneath one, first, and the persist runs again on the tree that
- * writer left. A label is added without a read: two writers that add one
- * label add the same content under the same name.
+ * Before it writes anything it reads, with {@link labelMemberWriteRead},
+ * each row it writes or removes, each node it removes, and the node of each
+ * value path `tx` wrote in the document. The commit carries those reads, so
+ * the store refuses it where another writer first changed one of those
+ * members, or anything above or beneath one, and the persist runs again on
+ * the tree that writer left. The node of a written value path is read
+ * because the rows at and beneath it describe the value the transaction
+ * replaced: one that another writer added there, and that `stored` does not
+ * hold, would otherwise stay beside a value it was not derived for. A label
+ * is added without a read: two writers that add one label add the same
+ * content under the same name.
  */
 const writeStoredTreeMembers = (
   tx: IExtendedStorageTransaction,
@@ -16771,9 +16779,35 @@ const writeStoredTreeMembers = (
     type: "application/json" as const,
     path: ["cfc", ...path],
   });
-  const read = (...path: string[]): void => {
-    tx.readOrThrow(at("labelMap", ...path), { meta: labelMemberWriteRead });
-  };
+  const writes = labelTreeWrites(stored.labelMap, next.labelMap);
+
+  // The members to read, each as its path beneath `rows`. A read of a member
+  // covers everything beneath it, so a path beneath another is left out.
+  const reads = [
+    ...writes.nodes,
+    ...writes.rows.map(({ path }) => path),
+  ];
+  for (const write of writeDetailsOf(tx, target)) {
+    if (
+      sameDocument(write.address, target) &&
+      write.address.path[0] === "value"
+    ) {
+      reads.push(labelTreeNodePath(write.address.path.slice(1).map(String)));
+    }
+  }
+  const read = new Set<string>();
+  for (const path of reads.sort((a, b) => a.length - b.length)) {
+    let covered = false;
+    for (let length = 0; length <= path.length && !covered; length++) {
+      covered = read.has(JSON.stringify(path.slice(0, length)));
+    }
+    if (covered) continue;
+    read.add(JSON.stringify(path));
+    tx.readOrThrow(at("labelMap", "rows", ...path), {
+      meta: labelMemberWriteRead,
+    });
+  }
+
   if (stored.schemaHash !== next.schemaHash) {
     tx.writeOrThrow(at("schemaHash"), next.schemaHash);
   }
@@ -16784,18 +16818,15 @@ const writeStoredTreeMembers = (
       tx.writeOrThrow(at("stampPlacement"), next.stampPlacement);
     }
   }
-  const writes = labelTreeWrites(stored.labelMap, next.labelMap);
   for (const [name, label] of Object.entries(writes.labels)) {
     tx.writeOrThrow(at("labelMap", "labels", name), label as FabricValue);
   }
   for (const path of writes.nodes) {
-    read("rows", ...path);
     tx.writeOrThrow(at("labelMap", "rows", ...path), undefined, {
       delete: true,
     });
   }
   for (const { path, row } of writes.rows) {
-    read("rows", ...path);
     if (row === undefined) {
       tx.writeOrThrow(at("labelMap", "rows", ...path), undefined, {
         delete: true,
