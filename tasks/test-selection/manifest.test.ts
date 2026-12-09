@@ -174,5 +174,17 @@ describe("manifest", () => {
         manifest.entries,
       );
     });
+
+    it("returns the manifest object it was given under a resolver holding no aliases", () => {
+      const manifest = sampleManifest({
+        entries: [
+          sampleEntry({ k: "unit", s: "memory", n: "space > writes" }),
+        ],
+      });
+      expect(manifestUnderAliases(manifest, new AliasResolver([]))).toBe(
+        manifest,
+      );
+      expect(manifestUnderAliases(manifest, moved)).not.toBe(manifest);
+    });
   });
 });
