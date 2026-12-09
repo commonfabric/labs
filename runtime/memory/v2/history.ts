@@ -11,8 +11,7 @@ import { aclDocId } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import {
   isRespelled,
-  respellBareDidEnvelope,
-  UnrewritableDocumentError,
+  respellBareDidEnvelopeWhereAble,
 } from "./cfc-bare-did-migration.ts";
 import * as Engine from "./engine.ts";
 import {
@@ -347,21 +346,16 @@ export const restoreBranch = (
       // retired. An envelope the respelling cannot rewrite is written back
       // as recorded, which is what the migration leaves of one as well.
       if (wanted !== null && respells) {
-        let respelled: Record<string, unknown> | undefined;
-        try {
-          respelled = respellBareDidEnvelope(
-            (wanted as { cfc?: unknown }).cfc,
-            (ref) =>
-              Engine.readState(engine, {
-                id: ref,
-                branch: source,
-                seq: sourceSeq,
-              })
-                ?.document?.value,
-          );
-        } catch (error) {
-          if (!(error instanceof UnrewritableDocumentError)) throw error;
-        }
+        const respelled = respellBareDidEnvelopeWhereAble(
+          (wanted as { cfc?: unknown }).cfc,
+          (ref) =>
+            Engine.readState(engine, {
+              id: ref,
+              branch: source,
+              seq: sourceSeq,
+            })
+              ?.document?.value,
+        );
         if (respelled !== undefined) {
           wanted = { ...wanted, cfc: respelled } as typeof wanted;
         }
