@@ -208,6 +208,17 @@ describe("runner resume cross-space pre-sync", () => {
     expect(settles.keys.some((key) => key.endsWith(`/${leafId}`))).toBe(true);
   });
 
+  it("awaits the far document when the provider only looks up loads by key", async () => {
+    const { link, leafId } = await authoredParent();
+    serving.storageManager.pendingLoadAddresses = undefined;
+    serving.storageManager.pendingLoadCount = undefined;
+    using _unreported = stub(servingManager, "followsCrossings", () => false);
+    using settles = recordSettles();
+
+    expect(await resume(link)).toBe("n:Ada");
+    expect(settles.keys.some((key) => key.endsWith(`/${leafId}`))).toBe(true);
+  });
+
   it("reads no inputs of a passthrough node, which copies them whole", async () => {
     const farTx = author.edit();
     const leaf = author.getCell<{ name?: string }>(

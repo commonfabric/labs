@@ -12509,7 +12509,10 @@ export class Runner {
   ): Promise<void> {
     if (!this.#runtime.servingPosture) return;
     const manager = this.#runtime.storageManager;
-    if (!manager.loadsSettled || !manager.pendingLoadAddresses) return;
+    if (
+      !manager.loadsSettled ||
+      (!manager.pendingLoadGeneration && !manager.pendingLoadAddresses)
+    ) return;
     const awaited = new Set<string>();
     const readIdentity = identity ?? this.#runtime.scopeKeyIdentity;
     type PlanRead = {
@@ -12575,7 +12578,7 @@ export class Runner {
         }
         logger.time(readStart, "start", "resumeCrossSpaceRead");
         const pending = manager.pendingLoadGeneration === undefined
-          ? manager.pendingLoadAddresses()
+          ? manager.pendingLoadAddresses?.()
           : undefined;
         if ((pending?.length ?? manager.pendingLoadCount?.()) === 0) continue;
         const readKeys = new Set<string>();
@@ -12592,7 +12595,7 @@ export class Runner {
         // once per document, independently of other pieces' pending loads.
         const planKeys = pending === undefined
           ? [...readKeys].filter((key) =>
-            manager.pendingLoadGeneration!(key) !== undefined
+            manager.pendingLoadGeneration?.(key) !== undefined
           )
           : pending.map((address) =>
             entityKey(address, this.#runtime.scopeKeyIdentity)
