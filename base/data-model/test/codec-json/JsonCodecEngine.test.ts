@@ -1034,6 +1034,52 @@ describe("JsonCodecEngine", () => {
       });
     });
 
+    describe("a symbol's key at and past the format's limit", () => {
+      // The format allows a key of 1,024 code points. These keys hold
+      // characters outside the Basic Multilingual Plane and a lone surrogate,
+      // so that each is longer than that in UTF-16 code units.
+
+      const atLimit = "\u{1F600}".repeat(1022) + "\ud800k";
+      const pastLimit = `${atLimit}k`;
+
+      /** Returns `key` as the state of a `Symbol@1` text. */
+      function textOf(key: string): string {
+        return JsonCodecEngine.wrapEncodedValueForTesting(
+          JSON.stringify({ "/Symbol@1": key }),
+          true, // Possibly undecodable, which is what is tested.
+        );
+      }
+
+      it("round-trips a symbol whose key is 1,024 code points", () => {
+        expect(roundTrip(Symbol.for(atLimit))).toBe(Symbol.for(atLimit));
+      });
+
+      it("throws encoding a symbol whose key is 1,025 code points", () => {
+        const { jsonCodecEngine } = makeTestCodec();
+        expect(() => jsonCodecEngine.encode([Symbol.for(pastLimit)])).toThrow(
+          "no applicable codec",
+        );
+      });
+
+      it("throws a `ProblematicStateError` decoding a state of 1,025 code points when not lenient", () => {
+        const { jsonCodecEngine, runtime } = makeTestCodec();
+        expect(() => jsonCodecEngine.decode(textOf(pastLimit), runtime))
+          .toThrow(ProblematicStateError);
+      });
+
+      it("returns a `ProblematicValue` decoding a state of 1,025 code points when lenient", () => {
+        const result = newDefaultJsonCodecEngine({ lenient: true }).decode(
+          textOf(pastLimit),
+          new TestLiveEnvironment(),
+        );
+        expect(result).toBeInstanceOf(ProblematicValue);
+        expect((result as unknown as ProblematicValue).wireTypeTag).toBe(
+          "Symbol@1",
+        );
+        expect((result as unknown as ProblematicValue).state).toBe(pastLimit);
+      });
+    });
+
     it("loudly fails to encode an unencodable value (unique / uninterned `Symbol`)", () => {
       // `SymbolCodec.canEncode()` returns false for unique symbols (no
       // registry key), so no codec claims them. A default-configured

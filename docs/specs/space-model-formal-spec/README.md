@@ -48,7 +48,8 @@ system, schemas.
   reservation rule, the canonical text an encoder writes (key order, numbers,
   strings, and whitespace), and the floors on the size guarantees an
   implementation states: array and string length, record members, byte
-  sequences, symbol keys, and depth.
+  sequences, symbol keys, depth, and bigint size, the floor for symbol keys
+  being also the format's limit on one.
 - [4-realm-encoding.md](./4-realm-encoding.md) -- The realm-crossing wire
   format, for the self-dealing boundary internal to a runtime --
   `structuredClone()` and `postMessage()`, and a durable structured-clone

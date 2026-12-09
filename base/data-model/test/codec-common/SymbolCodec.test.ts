@@ -42,6 +42,14 @@ describe("SymbolCodec", () => {
   const expectedTag = CODEC_TYPE_TAGS.Symbol;
   const env = NULL_LIVE_ENVIRONMENT;
 
+  // A codec whose format allows a key of four code points, and keys on either
+  // side of that. Each of the two closest holds characters outside the Basic
+  // Multilingual Plane and a lone surrogate, so that its length in code units
+  // is past the limit whether or not its length in code points is.
+  const limited = new SymbolCodec<JsonCodecValue>((key) => key, 4);
+  const keysWithin = ["", "abcd", "\u{1F600}\u{1F600}\ud800k"];
+  const keysPast = ["abcde", "\u{1F600}\u{1F600}\ud800kk", "x".repeat(9)];
+
   describe("instance members", () => {
     describe("recognizedTypeTag", () => {
       it("is the `Symbol` wire type tag", () => {
@@ -57,6 +65,24 @@ describe("SymbolCodec", () => {
         expect(codec.canEncode(Symbol("nope"))).toBe(false);
         // Registry-interned symbols are claimed.
         expect(codec.canEncode(Symbol.for("yes"))).toBe(true);
+      });
+
+      it("returns `true` for a symbol whose key is within the limit, counted in code points", () => {
+        for (const key of keysWithin) {
+          expect({ key, claimed: limited.canEncode(Symbol.for(key)) })
+            .toEqual({ key, claimed: true });
+        }
+      });
+
+      it("returns `false` for a symbol whose key is past the limit", () => {
+        for (const key of keysPast) {
+          expect({ key, claimed: limited.canEncode(Symbol.for(key)) })
+            .toEqual({ key, claimed: false });
+        }
+      });
+
+      it("returns `true` for a key of any length given no limit", () => {
+        expect(codec.canEncode(Symbol.for("x".repeat(2 ** 16)))).toBe(true);
       });
     });
 
@@ -77,6 +103,24 @@ describe("SymbolCodec", () => {
 
       it("returns `false` for state that is not a string", () => {
         expect(codec.canDecode(42)).toBe(false);
+      });
+
+      it("returns `true` for a state within the limit, counted in code points", () => {
+        for (const key of keysWithin) {
+          expect({ key, accepted: limited.canDecode(key) })
+            .toEqual({ key, accepted: true });
+        }
+      });
+
+      it("returns `false` for a state past the limit", () => {
+        for (const key of keysPast) {
+          expect({ key, accepted: limited.canDecode(key) })
+            .toEqual({ key, accepted: false });
+        }
+      });
+
+      it("returns `true` for a string of any length given no limit", () => {
+        expect(codec.canDecode("x".repeat(2 ** 16))).toBe(true);
       });
     });
 

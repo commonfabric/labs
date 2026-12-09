@@ -2,7 +2,11 @@ import { BigIntCodec } from "./BigIntCodec.ts";
 import { SpecialNumberCodec } from "./SpecialNumberCodec.ts";
 import { CodecRegistry, SymbolCodec } from "@/codec-common";
 import { UndefinedCodec } from "./UndefinedCodec.ts";
-import { JSON_FORMAT, type JsonCodecValue } from "./interface.ts";
+import {
+  JSON_FORMAT,
+  type JsonCodecValue,
+  SYMBOL_KEY_LIMIT,
+} from "./interface.ts";
 
 /**
  * Creates a registry holding this format's determination about JavaScript's
@@ -20,7 +24,8 @@ import { JSON_FORMAT, type JsonCodecValue } from "./interface.ts";
  * * The four types JSON cannot carry (`bigint`, special `number`, interned
  *   `symbol`, `undefined`) get a tagged encoding. None has an owned class to
  *   host a `[CODEC]`, so each is registered by `typeof` through
- *   `registerPrimitive()`, for O(1) encode dispatch.
+ *   `registerPrimitive()`, for O(1) encode dispatch. A symbol's key is held to
+ *   this format's limit on its length.
  *
  * Another wire format makes different choices here, which is what separates
  * this from the class rosters it gets combined with: those stay the same
@@ -37,7 +42,7 @@ export function createBaseJsonRegistry(): CodecRegistry<JsonCodecValue> {
   registry.registerPrimitive("number", new SpecialNumberCodec());
   registry.registerPrimitive(
     "symbol",
-    new SymbolCodec<JsonCodecValue>((key) => key),
+    new SymbolCodec<JsonCodecValue>((key) => key, SYMBOL_KEY_LIMIT),
   );
   registry.registerPrimitive("undefined", new UndefinedCodec());
 
