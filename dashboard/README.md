@@ -1466,7 +1466,9 @@ selection manifest yet` on the two selection tiles, whose page says no manifest
 has been published, and `no main run has measured coverage yet` on the coverage
 debt tile. Each refresh of an empty area costs one listing of the manifests,
 and one listing of the records for each of today and yesterday once the first
-collection has listed the coverage window. An empty area asks GitHub nothing.
+collection has listed the coverage window. Reading an empty area asks GitHub
+nothing; the running badge of a repository with a selection publisher still
+reads that workflow's runs.
 The store must let anyone list and read the area, as it does labs'. Until it
 does, a listing is refused with HTTP 401, and the tiles are gray with `auth
 failed`, the page answers 503, and the server logs the refusal at each refresh.

@@ -16,7 +16,6 @@ import {
   datePartition,
   isLaneMeasurement,
   listObjects,
-  loadAliasResolver,
   readObject,
   testIdentityKey,
 } from "@commonfabric/test-support/records";
@@ -248,23 +247,19 @@ export class TestRecordsHistoryStore {
   /**
    * Fetches whatever the window needs: every missing closed day, and
    * today, whose partition is still being written. One pass, no retries;
-   * a day that fails to fetch stays absent until the next refresh. With
-   * no resolver given, the repository's alias file is loaded, so renamed
-   * tests keep continuous series by default.
+   * a day that fails to fetch stays absent until the next refresh.
+   * Identities resolve through `aliases`, which holds the dataset's own
+   * renames, so a renamed test keeps one continuous series.
    */
   async refresh(
     now: number,
     options: {
       fetchImpl?: typeof fetch;
       windowDays?: number;
-      aliases?: AliasResolver;
-    } = {},
+      aliases: AliasResolver;
+    },
   ): Promise<void> {
     const windowDays = options.windowDays ?? TEST_RECORDS_HISTORY_DAYS;
-    const collectOptions = {
-      ...options,
-      aliases: options.aliases ?? await loadAliasResolver(),
-    };
     for (let back = windowDays - 1; back >= 0; back--) {
       const day = datePartition(
         new Date(now - back * 24 * 60 * 60 * 1000).toISOString(),
@@ -275,7 +270,7 @@ export class TestRecordsHistoryStore {
       try {
         this.#days.set(
           day,
-          await collectDay(this.#dataset, day, collectOptions),
+          await collectDay(this.#dataset, day, options),
         );
       } catch (error) {
         console.warn(`test records history: ${day} failed: ${error}`);

@@ -311,6 +311,7 @@ test("the store refreshes missing days, persists, and reloads", async () => {
     await store.refresh(now, {
       fetchImpl: storeFetch([PASS, FAIL]),
       windowDays: 2,
+      aliases: new AliasResolver([]),
     });
     assertEquals(store.days(), ["2026/08/16", "2026/08/17"]);
 
@@ -624,6 +625,7 @@ describe("test-records-history", () => {
             await store.refresh(Date.parse("2026-08-17T12:00:00Z"), {
               fetchImpl: storeFetch([PASS]),
               windowDays: 1,
+              aliases: new AliasResolver([]),
             });
 
             const names = [...Deno.readDirSync(directory)].map((entry) =>
