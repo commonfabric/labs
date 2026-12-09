@@ -271,13 +271,13 @@
     <!-- HERO HEADER -->
     <header class="chapter-card p-5 sm:p-7 space-y-4">
       <div class="flex flex-wrap items-center gap-2 text-xs">
-        <span class="px-2.5 py-0.5 rounded-full badge-win font-semibold">Unified Architecture Blueprint • Verified Reference Engine</span>
-        <span class="px-2.5 py-0.5 rounded-full badge-measured font-mono font-semibold">@commonfabric/compiled-runtime • 26 suites / 223 steps + 9 Rust unit tests</span>
+        <span class="px-2.5 py-0.5 rounded-full badge-win font-semibold">Unified Architecture Blueprint • Verified Pure-TSX WASM Engine</span>
+        <span class="px-2.5 py-0.5 rounded-full badge-measured font-mono font-semibold">@commonfabric/compiled-runtime • 31 suites / 294 steps + 12 Rust unit tests</span>
         <span class="font-mono text-[var(--muted-foreground)]">docs/plans/compiled-relational-runtime.md</span>
       </div>
       <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">The Compiled Relational Runtime: Top-to-Bottom Architecture Explainer</h1>
       <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed max-w-4xl">
-        Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. Backed by the working, verified <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> implementation (<code class="font-mono">26</code> Deno test suites / <code class="font-mono">223</code> steps + <code class="font-mono">9</code> Rust unit tests) measured on Apple M5 Max under <code class="font-mono">enforce-strict</code> CFC, real WAL <code class="font-mono">fdatasync</code>, and <code class="font-mono">50 ms</code> client and WAN RTTs, this explainer walks every layer—from TypeScript compilation and the zero-<code class="font-mono">unsafe</code> safe-Rust SSA VM down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, server-driven cold loads, and <code class="font-mono">&lt;TrustedSurface&gt;</code> verification.
+        Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. Backed by the working, verified <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> implementation (<code class="font-mono">31</code> Deno test suites / <code class="font-mono">294</code> steps + <code class="font-mono">12</code> Rust unit tests, compiling all <code class="font-mono">6</code> pure untrusted <code class="font-mono">.tsx</code> app modules into <code class="font-mono">55</code> <code class="font-mono">.wasm</code>-verified <code class="font-mono">TypedSsaFunction</code>s and <code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s executed 100% through a pattern-agnostic <code class="font-mono">PlanBundleRuntime</code>) measured on Apple M5 Max under <code class="font-mono">enforce-strict</code> CFC, real WAL <code class="font-mono">fdatasync</code>, and <code class="font-mono">50 ms</code> client and WAN RTTs, this explainer walks every layer—from pure <code class="font-mono">.tsx</code> compilation and the zero-<code class="font-mono">unsafe</code> safe-Rust SSA VM down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, server-driven cold loads, and <code class="font-mono">&lt;TrustedSurface&gt;</code> verification.
       </p>
 
       <!-- Proposal Legend Strip -->
@@ -319,7 +319,7 @@
           <option value="#ch8">8. Rebaseable Optimism &amp; &lt;50 µs &lt;TrustedSurface&gt;</option>
           <option value="#ch9">9. Split Monotone Planes, Undo vs. §8.12.10 &amp; Evolution</option>
           <option value="#ch10">10. Interactive Simulator, Tradeoffs &amp; Phase 0 Gates</option>
-          <option value="#ch11">11. 4-Arm Factor Attribution &amp; 13 Clean-Slate Lessons</option>
+          <option value="#ch11">11. 4-Arm Factor Attribution &amp; 14 Clean-Slate Lessons</option>
         </select>
       </div>
     </header>
@@ -339,7 +339,7 @@
         <a class="toc-link" href="#ch8">8. Rebaseable Optimism &amp; Trusted UI</a>
         <a class="toc-link" href="#ch9">9. Timeline Planes, Undo/PITR &amp; Evolution</a>
         <a class="toc-link" href="#ch10">10. Simulator, Tradeoffs &amp; Process Rules</a>
-        <a class="toc-link" href="#ch11">11. 4-Arm Attribution &amp; 13 Lessons</a>
+        <a class="toc-link" href="#ch11">11. 4-Arm Attribution &amp; 14 Lessons</a>
       </nav>
 
       <main class="lg:col-span-9 space-y-8 min-w-0">
@@ -551,7 +551,7 @@
                   <td>Safe-Rust <code class="font-mono">.wasm</code> Core &amp; SSA VM (<code class="font-mono">WasmCoreEngine</code>)</td>
                   <td class="font-mono">~450 KB JS eval + &gt;2M LOC V8/SES + 230–355 µs crossings</td>
                   <td class="font-mono">&lt;128 KiB .wasm • O(1) arena</td>
-                  <td class="text-[var(--success)] font-mono font-bold">126.19 KiB (129,216 B) .wasm • 1.125 MiB (18 × 64 KiB pages) arena (0 B growth across 10,000 calls) • 9.38 KiB V8 wrapper</td>
+                  <td class="text-[var(--success)] font-mono font-bold">126.32 KiB (129,347 B) .wasm • 1.06 MiB steady linear memory (0 B growth across 10,000 calls) • 9.38 KiB V8 wrapper</td>
                 </tr>
                 <tr>
                   <td>Single-Space Lifecycle (<code class="font-mono">N=100 → 10,000</code>, <code class="font-mono">K=50</code>)</td>
@@ -592,6 +592,46 @@
               </tbody>
             </table>
           </div>
+
+          <!-- 4. Pure .tsx -> PlanBundleRuntime + .wasm + SQLite WAL End-to-End App Benchmarks -->
+          <div class="sub-box p-3.5 space-y-2 overflow-x-auto text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-semibold text-sm">4. Pure <code class="font-mono">.tsx</code> Apps → <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> + SQLite WAL (<code class="font-mono">runFaithfulPatternsBenchmark()</code>, Zero Host Pattern JS)</div>
+              <span class="px-2 py-0.5 rounded-full badge-measured font-mono font-semibold">6 Pure .tsx Modules → 55 .wasm Functions • 0 Legacy Nodes • 4,222-Topic Board</span>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr><th>Pure <code class="font-mono">.tsx</code> App Workload</th><th>Measured Median / p95</th><th>History Scaling &amp; Isolation Notes</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>AOT Compile + Safe-Rust <code class="font-mono">.wasm</code> <code class="font-mono">PlanVerifier</code> (all 6 <code class="font-mono">.tsx</code> modules)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">14.29 ms compile • 682.2 µs verify</td>
+                  <td class="font-mono">133.7 KB pure .tsx → 55 TypedSsaFunctions, 38 GraphIr ops, 41 relations/statements, 0 LegacyCompartmentNodes</td>
+                </tr>
+                <tr>
+                  <td><code class="font-mono">Topics</code> (<code class="font-mono">4,222</code> topics, <code class="font-mono">13,161</code> comments): <code class="font-mono">K=50</code> board &amp; <code class="font-mono">513</code>-comment detail</td>
+                  <td class="text-[var(--success)] font-mono font-bold">0.206 / 0.318 ms board • 3.25 / 7.38 µs detail</td>
+                  <td class="font-mono">+5,000 archived (9,222 topics) ratio: 0.963× board &amp; 0.960× detail • 2.77 s full WAL import (655 µs/topic)</td>
+                </tr>
+                <tr>
+                  <td><code class="font-mono">Topics</code> hub backlinks (<code class="font-mono">37</code> inbound refs, §8.17) &amp; live <code class="font-mono">.wasm</code> mutations</td>
+                  <td class="text-[var(--success)] font-mono font-bold">590 µs (fail) / 602.8 µs (cleared) • 2.24 / 2.49 ms tx</td>
+                  <td class="font-mono">Magic-Sets terminal left_aspect_join • .wasm submitTopic (2.24 ms) &amp; addComment (2.49 ms) w/ Counters + mintCap + WAL</td>
+                </tr>
+                <tr>
+                  <td><code class="font-mono">Cozy Lunch Poll</code> <code class="font-mono">10×10 = 100</code> <code class="font-mono">.wasm</code> <code class="font-mono">castVote</code> + <code class="font-mono">#now/300</code> rollover (<code class="font-mono">10k</code> votes)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">24.22 ms burst (242.2 µs/vote) • 470.9 µs rollover</td>
+                  <td class="font-mono">479× faster than 11.6 s on main • 0 WAL writes on TZ midnight rollover (10k / 100 ratio = 0.974×)</td>
+                </tr>
+                <tr>
+                  <td><code class="font-mono">FabriChat</code> (<code class="font-mono">K=50</code> @ <code class="font-mono">N=10,000</code> msgs) &amp; <code class="font-mono">ProfileHome</code> <code class="font-mono">&lt;TrustedSurface&gt;</code></td>
+                  <td class="text-[var(--success)] font-mono font-bold">0.350 / 0.919 ms open • 0.488 / 0.483 ms tx • 8.42 µs verify</td>
+                  <td class="font-mono">10k / 100 open ratio = 0.986× • .wasm sendMessage (0.488 ms) &amp; reactMessage (0.483 ms) w/ isSingleEmoji + SpaceAccess</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -601,148 +641,277 @@
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 1 • AUTHORING &amp; COMPILATION</span>
-              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Census: 289 modules • 2,114 callbacks • 95.79% direct+SSA (98.91% w/ Date.now/Math.random lowering)</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">6 Pure .tsx Apps: 14.29 ms Compile → 55 .wasm Fns (0 Legacy) • 289-Module Census: 95.79% → 98.91% Direct+SSA</span>
             </div>
-            <h2 id="h-ch1" class="text-lg sm:text-xl font-bold">Legal TypeScript + JSX Lowered Ahead of Time to a Static <code class="font-mono">PlanBundle</code></h2>
+            <h2 id="h-ch1" class="text-lg sm:text-xl font-bold">Pure Untrusted TypeScript + JSX Lowered Ahead of Time to a Verified <code class="font-mono">PlanBundle</code></h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            Restricting what patterns may express does not win by speeding up pattern JavaScript—pattern JS is already under <code class="font-mono">3%</code> of run time. It wins by making <strong>every relation schema, dependency edge, view template, and CFC label derivation static data in a <code class="font-mono">PlanBundle</code></strong>. An automated AST lowering census (<code class="font-mono">runPatternCorpusCensus</code>) across <strong>289 non-test pattern modules</strong> (<code class="font-mono">2,114</code> callbacks/bodies: <code class="font-mono">1,367</code> reactive, <code class="font-mono">677</code> handlers, <code class="font-mono">70</code> pattern bodies) confirms <strong><code class="font-mono">95.79%</code> (<code class="font-mono">2,025 / 2,114</code>)</strong> lower directly without a <code class="font-mono">LegacyCompartmentNode</code> (<code class="font-mono">1,951</code> <code class="font-mono">GraphIR</code> + <code class="font-mono">74</code> fuel-metered <code class="font-mono">TypedSSA</code>), rising to <strong><code class="font-mono">98.91%</code> (<code class="font-mono">2,091 / 2,114</code>)</strong> when handler <code class="font-mono">Date.now()</code> (<code class="font-mono">60</code> sites) and <code class="font-mono">Math.random()</code> (<code class="font-mono">6</code> sites) auto-lower to <code class="font-mono">event.timeSec * 1000</code> and <code class="font-mono">seeded_rand_u64</code>. Only <code class="font-mono">23</code> sites (<code class="font-mono">1.09%</code>) perform reactive writes, and <strong>zero</strong> modules use <code class="font-mono">eval</code>, <code class="font-mono">Proxy</code>, <code class="font-mono">async</code>, or timers.
+            Every pattern is an <strong>untrusted, legal TypeScript + JSX module</strong> (<code class="font-mono">deno check</code> passes directly against <code class="font-mono">src/stdlib/pattern-dsl.ts</code>, which throws unconditionally if ever invoked in host JS) lowered ahead of time into a content-hashed <strong><code class="font-mono">PlanBundle</code></strong>—making every relation schema, incremental view pipeline, <code class="font-mono">&lt;TrustedSurface&gt;</code> binding, declarative CFC floor, and <code class="font-mono">.wasm</code> <code class="font-mono">TypedSsaFunction</code> static data. Across all six faithful Common Fabric modules (<code class="font-mono">profile-home.tsx</code>, <code class="font-mono">topics.tsx</code>, <code class="font-mono">topic-detail.tsx</code>, <code class="font-mono">lunch-poll.tsx</code>, <code class="font-mono">fabrichat-manager.tsx</code>, <code class="font-mono">fabrichat-room.tsx</code> — <code class="font-mono">133.7 KB</code> source), <code class="font-mono">compilePatternSource()</code> compiles in <strong><code class="font-mono">14.29 ms</code> median</strong> into <code class="font-mono">55</code> <code class="font-mono">.wasm</code>-verified SSA functions, <code class="font-mono">38</code> <code class="font-mono">GraphIr</code> operators, <code class="font-mono">41</code> relations/statements, and <strong><code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s</strong>. Across the wider repository, an automated AST census (<code class="font-mono">runPatternCorpusCensus</code>) over <strong>289 non-test pattern modules</strong> (<code class="font-mono">2,114</code> callbacks/bodies) confirms <strong><code class="font-mono">95.79%</code> (<code class="font-mono">2,025 / 2,114</code>)</strong> lower directly, rising to <strong><code class="font-mono">98.91%</code> (<code class="font-mono">2,091 / 2,114</code>)</strong> with deterministic handler <code class="font-mono">Date.now()</code> / <code class="font-mono">Math.random()</code> lowering.
           </p>
 
           <div class="sub-box p-3.5 space-y-2.5 text-xs" data-code-group="ch1">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="font-semibold">Authentic Common Fabric Patterns &amp; Compiler Lowering (<code class="font-mono">src/compiler/lower.ts</code>)</div>
+              <div class="font-semibold">Pure Untrusted <code class="font-mono">.tsx</code> Patterns &amp; Compiler Output (<code class="font-mono">runtime/compiled-runtime/patterns/*.tsx</code> → <code class="font-mono">lower.ts</code>)</div>
               <div class="code-tabs" role="tablist" aria-label="Chapter 1 compiler code tabs">
-                <button type="button" class="code-tab-btn" role="tab" aria-selected="true" data-tab="ch1-a">A. Topics + Topic (patterns/apps/topics)</button>
-                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch1-b">B. Cozy Lunch Poll (patterns/apps/lunch-poll)</button>
-                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch1-c">C. Emitted PlanBundle JSON</button>
-                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch1-d">D. Compile-Time Diagnostics</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="true" data-tab="ch1-a">A. Topics (patterns/topics.tsx)</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch1-b">B. Cozy Lunch Poll (patterns/lunch-poll.tsx)</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch1-c">C. FabriChatRoom (patterns/fabrichat-room.tsx)</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch1-d">D. Emitted PlanBundle JSON</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch1-e">E. Zero-Host DSL &amp; Static Guards</button>
               </div>
             </div>
             <div class="code-tab-panel" data-panel="ch1-a">
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From patterns/apps/topics/main.tsx &amp; patterns/apps/topics/topic.tsx
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/topics.tsx (pure untrusted TSX; 0 host execution!)
 import {
-  action, computed, Default, handler, lift, NAME, pattern,
-  Stream, UI, wish, Writable,
-} from "commonfabric";
-import { createNamed, SEQUENCE_NAMING } from "../../product/collection-naming/naming.ts";
-import Topic, { TOPIC_STATE_VERSION, TOPICS_SCREEN_STYLE, TOPICS_THEME } from "./topic.tsx";
+  assert, capHandleId, defineHandler, defineRelation, defineStatement,
+  defineView, i64ToUtf8, mintCap, NAME, pattern, regexExtractAll,
+  scan, strSplitAt, strSplitCount, strTrim, UI, wish,
+} from "../src/stdlib/pattern-dsl.ts";
 
-export default pattern&lt;TopicsInput, TopicsOutput&gt;(({ topics, names }) =&gt; {
-  const pivot = crossrefTable({ sources: topics });           // "Referenced by" backlink universe
-  const profileWish = wish&lt;{ name: string }&gt;({ query: "#profile" });
+// Opaque of:fid1:... entity identity separated from userland "top/N" TopicNames + Counters:
+export const Topics = defineRelation("topics", {
+  relationId: 10, primaryKey: "entityId", confidentiality: "team-eng",
+  stampAuthoredByCaller: true,
+  columns: {
+    entityId: "utf8", numericId: "i64", title: "utf8", body: "utf8",
+    authorName: "utf8", authorDid: "utf8", confidentiality: "utf8",
+    shortName: { kind: "utf8", nullable: true }, topicCap: "cap_read",
+    lastActivitySeq: "i64", archived: "bool",
+  },
+});
+export const TopicCrossrefs = defineStatement("crossrefs", {
+  relationId: 13, primaryKey: "stmtId", skipPolicy: "audited",
+  confidentiality: "team-eng", announcedAcrossSpaces: true, stampAuthoredByCaller: true,
+  columns: { stmtId: "utf8", subjectCap: "cap_read", targetCap: "cap_read", payload: "utf8", issuerDid: "utf8" },
+  statementKeyColumns: { subject: "subjectCap", target: "targetCap", issuer: "issuerDid", id: "stmtId", payload: "payload" },
+});
+export const TopicNames = defineRelation("names", {
+  relationId: 14, primaryKey: "shortName", columns: { shortName: "utf8", memberCap: "cap_read" },
+});
+export const Counters = defineRelation("counters", {
+  relationId: 15, primaryKey: "counterKey", columns: { counterKey: "utf8", seqValue: "i64" },
+});
 
-  const addTopic = action&lt;AddTopicEvent, AddTopicResult&gt;(
-    ({ title, body, agentName }) =&gt; {
-      const { name, member: piece } = createNamed(names, (allocated) =&gt;
-        Topic({
-          topicStateVersion: TOPIC_STATE_VERSION,
-          title: title.trim(), body: body ?? "",
-          shortName: allocated, // Sequence name: "top/1" .. "top/N"
-          mentionable, boardCrossrefs: pivot,
-        })
-      );
-      topics.push(piece);
-      return { topic: piece, name };
-    },
-  );
+export const submitTopic = defineHandler("submitTopic", {
+  params: [
+    { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+    { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+    { name: "title", kind: "utf8" }, { name: "body", kind: "utf8" },
+    { name: "authorName", kind: "utf8" }, { name: "confidentiality", kind: "utf8" },
+    { name: "lastActivitySeq", kind: "i64" },
+  ],
+  returnType: "utf8", maxFuel: 45_000,
+  trustedSurface: { surfaceId: "TopicsBoard", actionId: "AddTopic" },
+}, ({ callerDid, spaceDid, title, body, authorName, confidentiality, lastActivitySeq }) =&gt; {
+  const cleanTitle = strTrim(title);
+  assert(cleanTitle.length &gt; 0, "EMPTY_TOPIC_TITLE", "Topic title cannot be empty");
 
+  // Userland transactional counter — top/N is an ordinary relation key, NOT a runtime primitive!
+  let nextSeq = 1;
+  if (Counters.has("names_counter")) nextSeq = Counters.get("names_counter").seqValue + 1;
+  Counters.set("names_counter", { counterKey: "names_counter", seqValue: nextSeq });
+
+  const shortName = i64ToUtf8(nextSeq);
+  const topicCap = mintCap(spaceDid, "topic", "read"); // Mints opaque of:fid1:... capability
+  const entityId = capHandleId(topicCap);
+  TopicNames.set(shortName, { shortName, memberCap: topicCap });
+  Topics.set(entityId, {
+    entityId, numericId: nextSeq, title: cleanTitle, body, authorName,
+    authorDid: callerDid, confidentiality, shortName, topicCap, lastActivitySeq, archived: false,
+  });
+
+  // Extract @top/N prose mentions via linear-time Thompson NFA inside Safe-Rust .wasm:
+  const matchesNl = regexExtractAll(body, "^@?top/[0-9]+|[^A-Za-z0-9_/]@?top/[0-9]+");
+  const count = strSplitCount(matchesNl, "\n");
+  for (let i = 0; i &lt; count; i++) { /* resolve TopicNames -&gt; emit stand-off TopicCrossrefs */ }
+  return "top/" + shortName;
+});
+
+export const activeTopicsWindow = defineView(
+  "activeTopicsWindow",
+  scan(Topics).filter((row) =&gt; !row.archived).topK("lastActivitySeq", "desc", 50),
+);
+
+export default pattern(() =&gt; {
+  const profileWish = wish({ query: "#profile" });
   return {
-    [NAME]: `Topics (${topicCount})`,
-    naming: SEQUENCE_NAMING,
-    crossrefs: pivot,
+    [NAME]: "Topics",
     [UI]: (
-      &lt;cf-theme theme={TOPICS_THEME}&gt;
-        &lt;cf-screen style={TOPICS_SCREEN_STYLE}&gt;
-          &lt;cf-profile-badge $profile={profileWish.result} size="sm" noNavigate /&gt;
-          {cards.map((card) =&gt; (
-            &lt;cf-card&gt;
-              &lt;cf-badge size="sm" color="primary"&gt;{card.badge}&lt;/cf-badge&gt;
-              &lt;cf-cell-link $cell={card.topic} label="Open" static /&gt;
-            &lt;/cf-card&gt;
-          ))}
+      &lt;cf-theme&gt;
+        &lt;cf-screen data-ui-pattern="TopicsBoard" data-ui-action="AddTopic"&gt;
+          &lt;cf-profile-badge $profile={profileWish.result} /&gt;
+          &lt;cf-button onClick={submitTopic()}&gt;New Topic&lt;/cf-button&gt;
+          &lt;section data-view={activeTopicsWindow ? "activeTopicsWindow" : ""} /&gt;
         &lt;/cf-screen&gt;
       &lt;/cf-theme&gt;
     ),
-    topics, addTopic,
+    activeTopicsWindow,
   };
 });</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-b" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From patterns/apps/lunch-poll/main.tsx ("Where should we eat?")
-export type VoteColor = "green" | "yellow" | "red"; // Winner: fewest reds, then most greens
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/lunch-poll.tsx ("Where should we eat?")
+import {
+  assert, defineHandler, defineRelation, defineView, isNull,
+  NAME, pattern, scan, strTrim, UI, wish,
+} from "../src/stdlib/pattern-dsl.ts";
 
-export const voteKeyFor = (voter: LunchProfileCell | undefined, optionId: string): string | undefined =&gt; {
-  const ref = voter ? getEntityId(voter) : undefined;
-  return ref === undefined ? undefined : JSON.stringify([entityRefToString(ref), optionId]);
-};
+export const Users = defineRelation("users", {
+  relationId: 21, primaryKey: "profileDid",
+  stampAuthoredByCaller: true, stampRepresentsCaller: true,
+  columns: {
+    profileDid: { kind: "utf8", fieldUid: 210 }, id: { kind: "utf8", fieldUid: 211 },
+    name: { kind: "utf8", fieldUid: 212 }, color: { kind: "utf8", fieldUid: 213 },
+    joinOrder: { kind: "i64", fieldUid: 214 },
+  },
+});
+export const Votes = defineRelation("votes", {
+  relationId: 22, primaryKey: "voteKey", stampAuthoredByCaller: true,
+  columns: {
+    voteKey: { kind: "utf8", fieldUid: 220 }, profileDid: { kind: "utf8", fieldUid: 221 },
+    optionId: { kind: "utf8", fieldUid: 222 }, voteType: { kind: "utf8", fieldUid: 223 },
+    castAt: { kind: "i64", fieldUid: 224 },
+  },
+});
+export const PollMeta = defineRelation("pollMeta", {
+  relationId: 24, primaryKey: "key",
+  columns: { key: { kind: "utf8", fieldUid: 240 }, value: { kind: "utf8", fieldUid: 241 } },
+});
 
-// Viewer identity is #profile Cell compared with equals(); today = #now/300 local-TZ bucket
-const castVote = handler&lt;CastVoteEvent, {
-  votes: VotesCell; users: UsersCell; myProfile: LunchProfileCell | undefined; nowTick: number | null;
-}&gt;(({ optionId, voteType }, { votes, users, myProfile, nowTick }) =&gt; {
-  const voter = myProfile?.resolveAsCell();
-  if (!voter || voter.get() === undefined) return;
-  if (!(users.get() ?? []).some((u) =&gt; equals(u.profile, voter))) return;
-  if (typeof nowTick !== "number") return;
+// Host-only verb enforced declaratively via adminMetaCheck + IsAdmin integrity floor:
+export const addOption = defineHandler("addOption", {
+  adminMetaCheck: { relation: PollMeta, metaKey: "hostDid", slot: "value" },
+  requiredIntegFloor: ["IsAdmin"],
+  params: [
+    { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+    { name: "optionId", kind: "utf8" }, { name: "title", kind: "utf8" },
+    { name: "order", kind: "i64" }, { name: "addedByName", kind: "utf8" },
+  ],
+  returnType: "utf8",
+}, ({ callerDid, optionId, title, order, addedByName }) =&gt; {
+  assert(Users.has(callerDid), "NOT_JOINED", "Principal has not joined the poll");
+  Options.set(optionId, { id: optionId, title: strTrim(title), order, addedByName });
+  return optionId;
+});
 
-  const key = voteKeyFor(voter, optionId); // Single-key read &amp; write — 0 whole-list rewrites!
-  if (key === undefined) return;
-  const myVote = votes.elementById(key);
-  const existing = myVote.get();
-  const sameColorToday = existing !== undefined &amp;&amp; existing.voteType === voteType &amp;&amp;
-    typeof existing.castAt === "number" &amp;&amp; dayKeyOf(existing.castAt) === dayKeyOf(nowTick);
-  if (sameColorToday) { votes.removeByValue(myVote); clearVoteEntity(votes, key); return; }
-
-  myVote.set({ voter, optionId, voteType, castAt: nowTick });
-  if (existing === undefined) votes.addUnique(myVote);
+// Keyed single-tuple vote cast, recast &amp; same-color toggle clear in .wasm (rowsVisited === 1 @ 10k!):
+export const castVote = defineHandler("castVote", {
+  params: [
+    { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+    { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
+    { name: "claimedVoterDid", kind: "utf8" }, { name: "voteKey", kind: "utf8" },
+    { name: "optionId", kind: "utf8" }, { name: "voteType", kind: "utf8" },
+    { name: "prevVoteType", kind: "utf8", optional: true },
+  ],
+  returnType: "utf8",
+}, ({ callerDid, nowMs, claimedVoterDid, voteKey, optionId, voteType, prevVoteType }) =&gt; {
+  const canonicalVoteKey = '["' + callerDid + '","' + optionId + '"]';
+  assert(claimedVoterDid === callerDid &amp;&amp; voteKey === canonicalVoteKey,
+    "CFC_AUTHORSHIP_VIOLATION", "Principal cannot forge a vote keyed for another voter");
+  assert(voteType === "green" || voteType === "yellow" || voteType === "red",
+    "INVALID_VOTE_COLOR", "Vote color must be green, yellow, or red");
+  if (!isNull(prevVoteType) &amp;&amp; prevVoteType === voteType) {
+    Votes.delete(voteKey);
+    return "cleared";
+  }
+  Votes.set(voteKey, { voteKey, profileDid: callerDid, optionId, voteType, castAt: nowMs });
+  return isNull(prevVoteType) ? "cast" : "recast";
 });</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-c" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// Emitted by compilePatternSource({ file: "patterns/apps/topics/main.tsx", sourceText })
-{
-  "planHash": "blake3:4e7b...",
-  "companionEdges": ["#profile", "#now/300"],
-  "relations": [
-    {
-      "relationId": 1, "name": "topics", "tableKind": "relation", "skipPolicy": "forbidden",
-      "columns": [
-        { "slotId": 0, "fieldUid": "topics.topicId#0", "kind": "utf8" },
-        { "slotId": 1, "fieldUid": "topics.shortName#1", "kind": "utf8" },
-        { "slotId": 2, "fieldUid": "topics.title#2", "kind": "utf8" },
-        { "slotId": 3, "fieldUid": "topics.lastActivityAt#3", "kind": "i64" },
-        { "slotId": 5, "fieldUid": "topics.mentions#5", "kind": "utf8" }
-      ]
-    },
-    { "relationId": 2, "name": "crossrefs", "tableKind": "statement", "skipPolicy": "audited" }
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/fabrichat-room.tsx (all 8 TrustedSurfaces + SpaceAccess)
+export const UserCatalog = defineRelation("userCatalog", {
+  relationId: 23, primaryKey: "catalogKey", confidentiality: "owner-private",
+  ownerColumn: "principalDid", recipientColumn: "principalDid", stampAuthoredByCaller: true,
+  columns: { catalogKey: "utf8", principalDid: "utf8", roomId: "utf8", roomCap: "cap_read", state: "utf8", lastTitle: "utf8" },
+});
+export const Reactions = defineStatement("reactions", {
+  relationId: 26, primaryKey: "reactionId", skipPolicy: "audited", stampAuthoredByCaller: true,
+  columns: {
+    reactionId: "utf8", subjectCap: "cap_read", targetCap: "cap_read",
+    roomSpaceDid: "utf8", emoji: "utf8", authorProfileId: "utf8", sentAtNsec: "i64",
+    payload: "utf8", issuerDid: "utf8",
+  },
+  statementKeyColumns: { subject: "subjectCap", target: "targetCap", issuer: "issuerDid", id: "reactionId", payload: "payload" },
+});
+
+export const editMessage = defineHandler("editMessage", {
+  params: [
+    { name: "roomId", kind: "utf8" }, { name: "messageId", kind: "utf8" },
+    { name: "newBody", kind: "utf8" }, { name: "editedAtNsec", kind: "i64" },
   ],
-  "operators": [
-    { "operatorId": "op_1", "kind": "scan", "relationId": 1 },
-    { "operatorId": "op_2", "kind": "left_aspect_join", "inputOpId": "op_1", "aspectRelationId": 2, "rowMode": "cleared" },
-    { "operatorId": "op_3", "kind": "top_k", "inputOpId": "op_2", "orderBySlot": 3, "direction": "desc", "limit": 50 }
-  ],
-  "uiSurfaceManifest": { "rootTag": "cf-theme", "keyedLists": ["cards"], "profileBadges": ["profileWish.result"] },
-  "functions": [{ "name": "addTopic", "role": "handler", "declaredWriteRelations": [1], "fuelBudget": 8000 }]
-}</code></pre>
+  returnType: "utf8",
+  trustedSurface: { surfaceId: "ChatEditSurface", actionId: "ChatEdit" },
+  spaceAccessCheck: { memberRelation: RoomMembers, roomIdParam: "roomId", accessSlot: "accessLevel", minLevel: "WRITE" },
+  authoredByTupleChecks: [{ relation: Messages, keyParam: "messageId" }],
+}, ({ roomId, messageId, newBody, editedAtNsec }) =&gt; {
+  const msg = Messages.get(messageId);
+  assert(capHandleId(msg.roomCap) === roomId &amp;&amp; !isNull(msg.body), "MSG_INVALID", "Cannot edit message.");
+  Messages.set(messageId, { ...msg, body: strTrim(newBody), editedAtNsec });
+  return messageId;
+});
+
+export const roomMessagesWindow = defineView(
+  "roomMessagesWindow", scan(Messages).topK("sentAtNsec", "desc", 50),
+);
+export const messageReactions = defineView(
+  "messageReactions",
+  scan(ReactionTargets).withAspect(Reactions, {
+    leftCapColumn: "msgCap", cardinality: "many", acceptScope: "anySpaceMember", rowMode: "cleared",
+  }),
+  { keyLookupColumn: "msgId" },
+);</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-d" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// Exact static guards in runtime/compiled-runtime/src/compiler/lower.ts
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// Emitted by compilePatternSource({ patternName: "Topics", sourceText }) -&gt; PlanBundleRuntime
+{
+  "planHash": "blake3:9c4a...",
+  "legacyNodes": [], // strictWasmIsolation: true rejects any bundle with legacyNodes.length &gt; 0!
+  "relations": [
+    { "relationId": 10, "name": "topics", "tableKind": "relation", "skipPolicy": "forbidden", "stampAuthoredByCaller": true },
+    { "relationId": 13, "name": "crossrefs", "tableKind": "statement", "skipPolicy": "audited", "announcedAcrossSpaces": true },
+    { "relationId": 14, "name": "names", "tableKind": "relation" },
+    { "relationId": 15, "name": "counters", "tableKind": "relation" }
+  ],
+  "views": [
+    { "viewName": "activeTopicsWindow", "rootOperatorId": "op_3" },
+    { "viewName": "topicBacklinks", "rootOperatorId": "op_5", "keyLookupColumn": "entityId" }
+  ],
+  "operators": [
+    { "operatorId": "op_1", "kind": "scan", "relationId": 10 },
+    { "operatorId": "op_2", "kind": "filter", "inputOpId": "op_1", "predicateFn": "view_filter_1" },
+    { "operatorId": "op_3", "kind": "top_k", "inputOpId": "op_2", "orderBySlot": 12, "direction": "desc", "limit": 50 },
+    { "operatorId": "op_5", "kind": "left_aspect_join", "inputOpId": "op_4", "aspectRelationId": 13, "rowMode": "fail" }
+  ],
+  "handlers": [{
+    "handlerName": "submitTopic", "functionName": "submitTopic",
+    "trustedSurface": { "surfaceId": "TopicsBoard", "actionId": "AddTopic" },
+    "declaredWriteRelations": [10, 13, 14, 15, 16], "maxFuel": 45000
+  }],
+  "functions": [/* 55 .wasm-verified TypedSsaFunctions across all 6 pure .tsx modules */]
+}</code></pre>
+            </div>
+            <div class="code-tab-panel" data-panel="ch1-e" hidden>
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Zero-host-execution guard in runtime/compiled-runtime/src/stdlib/pattern-dsl.ts:
+// Provides full `deno check` TypeScript/JSX typing while refusing any direct host JS execution!
+function failHostDslExecution(symbol: string): never {
+  throw new Error(
+    `Untrusted pattern DSL \`${symbol}\` must be AOT-compiled to a verified .wasm PlanBundle ` +
+      `via compilePatternSource() and executed inside PlanBundleRuntime (never run in host JS).`,
+  );
+}
+
+// 2. Compile-time CFC §8.17 &amp; reactive-write guards in src/compiler/lower.ts:
 if (schema &amp;&amp; schema.skipPolicy === "forbidden") {
   addDiagnostic({
-    code: "UNSAFE_SKIP_POLICY",
-    severity: "error",
-    file: options.file,
-    line: lineOf(node),
+    code: "UNSAFE_SKIP_POLICY", severity: "error", file: options.file, line: lineOf(node),
     message: `Query requests \`rowMode: "cleared"\` on \`${schema.name}\` whose \`skipPolicy\` is \`"forbidden"\` (CFC §8.17).`,
   });
 }
 if (verdict.classification === "reactive-write-refactor") {
   addDiagnostic({
-    code: "REACTIVE_WRITE_FORBIDDEN",
-    severity: "error",
-    file: options.file,
-    line: lineOf(node),
+    code: "REACTIVE_WRITE_FORBIDDEN", severity: "error", file: options.file, line: lineOf(node),
     message: `Pattern body performs reactive write (${verdict.reason ?? "reactive-write"}).`,
   });
 }</code></pre>
@@ -839,67 +1008,65 @@ if (verdict.classification === "reactive-write-refactor") {
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 2 • EXECUTION SUBSTRATE &amp; ENCLAVE TCB</span>
-              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Measured: 4,690 LOC safe Rust → 126.19 KiB .wasm • 0.64 ms load • 1.125 MiB arena (0 B growth / 10k calls) • 9.38 KiB wrapper</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Measured: 126.32 KiB .wasm (0 unsafe) • 55 Fns Verified in 682.2 µs • 1.06 MiB Arena (0 B growth) • PlanBundleRuntime (strictWasmIsolation)</span>
             </div>
-            <h2 id="h-ch2" class="text-lg sm:text-xl font-bold">Untrusted Compiler, Linear-Time Verifier &amp; Zero-<code class="font-mono">unsafe</code> Safe-Rust SSA VM</h2>
+            <h2 id="h-ch2" class="text-lg sm:text-xl font-bold">Pattern-Agnostic <code class="font-mono">PlanBundleRuntime</code>, Linear-Time Verifier &amp; Zero-<code class="font-mono">unsafe</code> Safe-Rust SSA VM</h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            The compiler is completely untrusted. Every <code class="font-mono">PlanBundle</code> passes through a <strong>linear-time Plan Verifier</strong> (<code class="font-mono">&lt; 1 ms</code>) before installation, proving SSA register type safety, capability origins (no string/hash-to-reference coercion, no space enumeration), deterministic fuel bounds, handler read/write set covers, and CFC §8.9.1 flow derivations. Verified scalar kernels and transactions execute directly inside a <strong>zero-<code class="font-mono">unsafe</code> safe-Rust SSA Bytecode VM</strong> (<code class="font-mono">#![forbid(unsafe_code)]</code> across all core modules)—running natively inside server/enclave actors and compiling once into <strong>one shared, cached browser <code class="font-mono">.wasm</code> (<code class="font-mono">129,216 B = 126.19 KiB</code>, <code class="font-mono">0.64 ms</code> cold instantiation / <code class="font-mono">0.06 ms</code> warm clone, <code class="font-mono">5.58 µs</code> kernel call, <code class="font-mono">10.7 ns</code> <code class="font-mono">FieldUid</code> projection lookup)</strong> with a steady <strong><code class="font-mono">1.125 MiB</code> (<code class="font-mono">1,179,648 B</code> = <code class="font-mono">18</code> WASM <code class="font-mono">64 KiB</code> pages) linear arena (<code class="font-mono">0 B</code> growth across <code class="font-mono">10,000</code> consecutive verified handler executions)</strong> and <strong><code class="font-mono">9.38 KiB</code> (<code class="font-mono">9,600 B</code>) V8 host wrapper heap</strong>.
+            Both pattern authors and the AOT compiler are completely untrusted, and <strong>zero pattern business logic runs in host TypeScript</strong>. Every <code class="font-mono">PlanBundle</code> loads into a pattern-agnostic <strong><code class="font-mono">PlanBundleRuntime</code></strong> (<code class="font-mono">strictWasmIsolation: true</code>, zero imports from <code class="font-mono">patterns/</code>), which rejects any <code class="font-mono">LegacyCompartmentNode</code> and runs the <strong>Safe-Rust <code class="font-mono">.wasm</code> Plan Verifier</strong> (<code class="font-mono">682.2 µs</code> total across all <code class="font-mono">55</code> functions in the 6 apps), proving SSA register type safety, capability origins, fuel bounds, declared write sets, and CFC §8.9.1 flow derivations. Verified handlers and view <code class="font-mono">filter</code>/<code class="font-mono">map_project</code> kernels execute 100% inside the <strong>zero-<code class="font-mono">unsafe</code> safe-Rust SSA Bytecode VM</strong> (<code class="font-mono">#![forbid(unsafe_code)]</code>, <strong><code class="font-mono">129,347 B = 126.32 KiB</code></strong> <code class="font-mono">.wasm</code>, <code class="font-mono">1.06 MiB</code> steady arena with <code class="font-mono">0 B</code> growth)—suspending cleanly via <code class="font-mono">StepError::NeedsTuple</code> on <code class="font-mono">read_tuple</code>/<code class="font-mono">tuple_exists</code> so the host resolves only <code class="font-mono">O(1)</code> point keys rather than loading whole tables into WASM RAM.
           </p>
 
           <div class="sub-box p-3.5 space-y-2.5 text-xs" data-code-group="ch2">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="font-semibold">Real SSA Bytecode &amp; Safe-Rust VM / Verifier (<code class="font-mono">rust/vm.rs</code> &amp; <code class="font-mono">rust/verifier.rs</code>)</div>
+              <div class="font-semibold">Real Emitted <code class="font-mono">TypedSSA</code> &amp; Safe-Rust <code class="font-mono">NeedsTuple</code> VM (<code class="font-mono">rust/vm.rs</code> &amp; <code class="font-mono">plan-bundle-runtime.ts</code>)</div>
               <div class="code-tabs" role="tablist" aria-label="Chapter 2 Rust VM tabs">
-                <button type="button" class="code-tab-btn" role="tab" aria-selected="true" data-tab="ch2-a">A. TypedSSA Instruction Stream</button>
-                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch2-b">B. Safe-Rust Noninterference &amp; Verifier</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="true" data-tab="ch2-a">A. Emitted TypedSSA (submitTopic &amp; castVote)</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch2-b">B. Safe-Rust NeedsTuple &amp; Noninterference</button>
               </div>
             </div>
             <div class="code-tab-panel" data-panel="ch2-a">
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Topics addTopic(ev) — SEQUENCE_NAMING "top/1..top/N" + @top/n mention extraction
-r0 = load_arg(0, expectedType: "utf8")         // ev.title / topicId (conf_id, integ_id sidecar)
-r1 = load_arg(1, expectedType: "utf8")         // ev.body
-r2 = allocate_seq("top/")                      // Rolled back if turn later faults!
-r3 = regex_extract(r1, "@top/[0-9]+")          // Linear-time Thompson NFA (O(|pattern|+|text|))
-pc_push(r4_secret_cond)                        // Pushes (pc_conf ⊔ r4.conf, pc_integ ⊓ r4.integ)
-  write_tuple(rel: 1, key: r0, slots: [
-    { slotId: 0, reg: r0 }, { slotId: 1, reg: r2 },
-    { slotId: 2, reg: r1 }, { slotId: 5, reg: r3 },
-  ], targetMaxConfId: 0)                        // Refuses ConfidentialControlFlowLeak if pc &gt; targetMax!
-pc_pop()
-ret(r3)
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Topics submitTopic() lowered from patterns/topics.tsx — relational Counters + mint_cap + TopicNames
+r0  = load_arg(2, expectedType: "utf8")                // title (with conf_id, integ_id sidecar)
+r1  = str_trim(r0)
+assert_true(r2_non_empty, "EMPTY_TOPIC_TITLE", "Topic title cannot be empty")
+r4  = tuple_exists(rel: 15 /* Counters */, key: "names_counter")  // O(1) NeedsTuple point probe
+r6  = read_tuple(rel: 15, key: "names_counter")                   // Reads seqValue if present
+write_tuple(rel: 15, key: "names_counter", slots: [{ slotId: 1, reg: r8_next_seq }], targetMaxConfId: 0)
+r9  = i64_to_utf8(r8_next_seq)                         // shortName = "42" ("top/42" shorthand)
+r10 = mint_cap(r_space_did, tag: "topic", right: "read") // Opaque of:fid1:... capability handle!
+r11 = cap_handle_id(r10)                               // entityId = "of:fid1:..."
+write_tuple(rel: 14 /* TopicNames */, key: r9, slots: [{ slotId: 0, reg: r9 }, { slotId: 1, reg: r10 }])
+write_tuple(rel: 10 /* Topics */, key: r11, slots: [/* entityId, numericId, title, topicCap, ... */])
+r20 = regex_extract_all(r_body, "^@?top/[0-9]+|[^A-Za-z0-9_/]@?top/[0-9]+") // Linear Thompson NFA
 
-// 2. Cozy Lunch Poll castVote(ev) — votes.elementById(voteKeyFor(voter, optionId)).set(...)
-r0 = load_arg(0, expectedType: "utf8")         // key = JSON.stringify([entityRefToString(voter), optionId])
-r1 = load_arg(1, expectedType: "utf8")         // voteType ("green" | "yellow" | "red")
-r2 = load_arg(2, expectedType: "i64")          // castAt (#now/300 quantized tick)
-write_tuple(rel: "votes", key: r0, slots: [    // rowsVisited === 1 at both N = 100 and N = 10,000!
-  { slotId: 1, reg: r1 }, { slotId: 2, reg: r2 },
-], targetMaxConfId: 0)
-ret(r0)</code></pre>
+// 2. Cozy Lunch Poll castVote() lowered from patterns/lunch-poll.tsx — O(1) keyed toggle/upsert
+assert_true(r_key_ok, "CFC_AUTHORSHIP_VIOLATION", "Principal cannot forge a vote keyed for another voter")
+assert_true(r_color_ok, "INVALID_VOTE_COLOR", "Vote color must be green, yellow, or red")
+// On same-color recast: delete_tuple(rel: 22, key: r_vote_key); else:
+write_tuple(rel: 22 /* Votes */, key: r_vote_key, slots: [/* voteKey, callerDid, optId, color, nowMs */])
+ret(r_status) // rowsVisited === 1 at both N = 100 and N = 10,000!</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch2-b" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/rust/vm.rs (#![forbid(unsafe_code)])
-fn exec_write_tuple(
-    &amp;mut self, relation_id: u32, key_reg: u32, slot_values: &amp;[SlotWrite],
-    target_max_conf_id: u32, pc_conf: u32, pc_integ_opt: Option&lt;u32&gt;,
-) -&gt; Result&lt;(), VmFault&gt; {
-    let kr = get_reg(&amp;self.regs, key_reg)?;
-    let (existence_conf, _) = self.apply_pc(pc_conf, pc_integ_opt, kr.conf_id, kr.integ_id);
-    if !self.input.lattice.can_flow_conf(existence_conf, target_max_conf_id) {
-        return Err(VmFault::new("ConfidentialControlFlowLeak",
-            "write_tuple confidentiality cannot flow to targetMaxConfId"));
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Zero-unsafe O(1) on-demand point read suspension in runtime/compiled-runtime/rust/vm.rs:
+None =&gt; match self.input.base_tuples.get_by_ref(relation_id, pk) {
+    Some(t) =&gt; clone_tuple(t),
+    None =&gt; {
+        if self.input.on_demand_reads &amp;&amp; !self.input.is_known_missing(relation_id, pk) {
+            self.pending_needs_tuple = Some((relation_id, owned_str(pk)));
+            return Err(StepError::NeedsTuple); // Host resolves 1 primary key &amp; resumes turn!
+        }
+        return Err(StepError::Fault(StaticFault("TupleNotFound", "tuple not found")));
     }
-    // Writes enter TxOverlay; on FuelExhausted / fault, overlay &amp; seq_counters drop atomically.
-    self.overlay.insert((relation_id, pk.to_string()), OverlayEntry::Written(tuple));
-    Ok(())
 }
 
-// From runtime/compiled-runtime/rust/verifier.rs (#![forbid(unsafe_code)])
-if ty.is_cap() || existing.is_cap() {
-    return Err(VerifyError::new("CapabilityForgery", "register redefined with conflicting type"));
-}</code></pre>
+// 2. Program-counter CFC noninterference &amp; atomic TxOverlay rollback in rust/vm.rs:
+let (existence_conf, _) = self.apply_pc(pc_conf, pc_integ_opt, kr.conf_id, kr.integ_id);
+if !self.input.lattice.can_flow_conf(existence_conf, target_max_conf_id) {
+    return Err(StaticFault("ConfidentialControlFlowLeak",
+        "write_tuple confidentiality cannot flow to targetMaxConfId"));
+}
+self.overlay.insert((relation_id, pk_owned), OverlayEntry::Written(tuple));</code></pre>
             </div>
           </div>
 
@@ -1064,30 +1231,51 @@ if ty.is_cap() || existing.is_cap() {
 
           <div class="sub-box p-3.5 space-y-2.5 text-xs" data-code-group="ch3">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="font-semibold">Authentic Stand-Off Statements (<code class="font-mono">Topics</code> Backlinks &amp; <code class="font-mono">FabriChat</code> Reactions) + <code class="font-mono">userSeq</code> Routing</div>
+              <div class="font-semibold">Pure <code class="font-mono">.tsx</code> Stand-Off Statements (<code class="font-mono">patterns/topics.tsx</code> &amp; <code class="font-mono">patterns/fabrichat-room.tsx</code>) + <code class="font-mono">userSeq</code> Routing</div>
               <div class="code-tabs" role="tablist" aria-label="Chapter 3 statements code tabs">
-                <button type="button" class="code-tab-btn" role="tab" aria-selected="true" data-tab="ch3-a">A. Topics crossrefTable &amp; FabriChat reactionTallies</button>
+                <button type="button" class="code-tab-btn" role="tab" aria-selected="true" data-tab="ch3-a">A. Pure .tsx TopicBacklinks &amp; FabriChat Reactions</button>
                 <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch3-b">B. skipPolicy + StatementUniverseManager userSeq</button>
               </div>
             </div>
             <div class="code-tab-panel" data-panel="ch3-a">
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Topics "Referenced by" backlinks (patterns/apps/topics/main.tsx &amp; topic.tsx):
-// Instead of mutating target.backlinks[], crossrefTable derives inbound @top/7 links per topic identity.
-const pivot = crossrefTable({ sources: topics });
-// In topic.tsx UI: &lt;cf-heading level={5}&gt;Referenced by&lt;/cf-heading&gt; reads pivot rows by identity!
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Topics "Referenced by" backlinks (runtime/compiled-runtime/patterns/topics.tsx):
+// Magic-Sets key pushdown evaluates terminal left_aspect_join in 590 µs across 4,222 topics!
+export const topicBacklinks = defineView(
+  "topicBacklinks",
+  scan(TopicTargets).withAspect(TopicCrossrefs, {
+    leftCapColumn: "topicCap",
+    cardinality: "many",
+    acceptScope: "anySpaceMember",
+    rowMode: "fail", // Overridden to "cleared" only because TopicCrossrefs has skipPolicy: "audited"
+  }),
+  { keyLookupColumn: "entityId" },
+);
 
-// 2. FabriChatMessageRow emoji reactions (patterns/system/fabrichat/message-row.tsx &amp; room-records.tsx):
-// Each user owns only their (message, emoji, reactorProfile) statement — 0 contention on message!
-export const FABRICHAT_QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"] as const;
-export const reactionTallies = (list: Cell&lt;ReactionsValue&gt; | undefined, viewer: ProfileCell | undefined, cardIdPrefix: string) =&gt; {
-  const reactions = list === undefined ? [] : readableReactions(list);
-  const owner = viewer === undefined ? undefined : profileOwnerOf(viewer);
-  return reactionTalliesOf(reactions.map(({ record }) =&gt; record), undefined).map((tally, index) =&gt; {
-    const own = owner === undefined ? undefined
-      : reactions.find(({ cell, record }) =&gt; record.emoji === tally.emoji &amp;&amp; principalOf(cell, "authored-by") === owner);
-    return { ...tally, mine: own !== undefined, cardId: `${cardIdPrefix}-${index}`, ...(own ? { own: own.cell } : {}) };
+// 2. FabriChat single-emoji stand-off reactions (runtime/compiled-runtime/patterns/fabrichat-room.tsx):
+// Each member writes/deletes only their own statement row — 0 contention on Messages!
+export const reactMessage = defineHandler("reactMessage", {
+  params: [
+    { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+    { name: "roomId", kind: "utf8" }, { name: "targetCap", kind: "cap_read" },
+    { name: "emoji", kind: "utf8" }, { name: "authorProfileId", kind: "utf8" },
+    { name: "sentAtNsec", kind: "i64" },
+  ],
+  returnType: "utf8",
+  trustedSurface: { surfaceId: "ChatReactSurface", actionId: "ChatReact" },
+  spaceAccessCheck: { memberRelation: RoomMembers, roomIdParam: "roomId", accessSlot: "accessLevel", minLevel: "WRITE" },
+}, ({ callerDid, roomId, targetCap, emoji, authorProfileId, sentAtNsec }) =&gt; {
+  assert(isSingleEmoji(emoji), "INVALID_EMOJI", "A reaction is a single emoji."); // Checked in Rust .wasm!
+  const room = Rooms.get(roomId);
+  assert(capTargetSpace(targetCap) === room.roomSpaceDid, "CROSS_SPACE_REACTION", "Wrong chat.");
+  const reactionCap = mintCap(room.roomSpaceDid, "reaction", "read");
+  const reactionId = capHandleId(reactionCap);
+  ReactionTargets.set(capHandleId(targetCap), { msgId: capHandleId(targetCap), msgCap: targetCap });
+  Reactions.set(reactionId, {
+    reactionId, subjectCap: reactionCap, targetCap, roomSpaceDid: room.roomSpaceDid,
+    emoji, authorProfileId, sentAtNsec, payload: reactionId + "||CF||" + emoji, issuerDid: callerDid,
   });
-};</code></pre>
+  return reactionId;
+});</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch3-b" hidden>
               <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// Compile-time §8.17 skipPolicy ("audited" for crossref backlinks / reactions vs "forbidden" for approval gates)
@@ -1323,31 +1511,35 @@ const exchangeResult = evaluateExchangeRules(
 );</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch5-c" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From patterns/system/profile-home/profile-home.tsx &amp; patterns/system/profile-face/profile-face.ts
-type OwnerProtectedProfileWrite&lt;T, Binding&gt; = RepresentsCurrentUser&lt;
-  Cfc&lt;WriteAuthorizedBy&lt;T, Binding&gt;, { ownerPrincipal: CurrentPrincipal }&gt;
-&gt;;
-export type ProfileHomeOutput = {
-  name: OwnerProtectedProfileWrite&lt;string, typeof setName&gt;;
-  avatar: OwnerProtectedProfileWrite&lt;string, typeof setAvatar&gt;;
-  picture?: OwnerProtectedProfileWrite&lt;FabricBytes, typeof setPicture&gt;;
-  bio: Default&lt;OwnerProtectedProfileWrite&lt;string, typeof setBio&gt;, ""&gt;;
-  inbox?: OwnerProtectedProfileWrite&lt;ProfileInbox, typeof setInbox&gt;;
-};
-
-// Every pattern (Topics, LunchPoll, FabriChat) reads faces via profileFace():
-export const profileFace = (profile: Cell&lt;ProfileFaceFields&gt; | undefined): ProfileFace =&gt; {
-  const owner = profile === undefined ? undefined : profileOwnerOf(profile);
-  if (profile === undefined || owner === undefined) return {};
-  const picture = profile.key("picture");
-  const bytes = picture.get();
-  if (bytes !== undefined &amp;&amp; bytes.length &gt; 0 &amp;&amp; writtenPrincipalOf(picture) === owner) {
-    return { picture: bytes };
-  }
-  const avatar = profile.key("avatar");
-  const text = (avatar.get() ?? "").trim();
-  return text !== "" &amp;&amp; writtenPrincipalOf(avatar) === owner ? { avatar: text } : {};
-};</code></pre>
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/profile-home.tsx &amp; src/runtime/plan-bundle-runtime.ts
+export const Profiles = defineRelation("profiles", {
+  relationId: 1, primaryKey: "profileId",
+  ownerColumn: "principalDid",          // Enforces OwnerProtectedProfileWrite + per-slot profileFace
+  stampAuthoredByCaller: true,          // Stamps authored-by(callerDid) on each written slot
+  stampRepresentsCaller: true,          // Stamps represents-principal(callerDid) on row header
+  columns: {
+    profileId: { kind: "utf8", fieldUid: 1 }, principalDid: { kind: "utf8", fieldUid: 2 },
+    name: { kind: "utf8", fieldUid: 3 },      avatar: { kind: "utf8", fieldUid: 4 },
+    picture: { kind: "bytes", nullable: true, fieldUid: 5 },
+    bio: { kind: "utf8", fieldUid: 6 },       hasTeamEngClearance: { kind: "bool", fieldUid: 7 },
+  },
+});
+export const VerifiedIdentities = defineRelation("verifiedIdentities", {
+  relationId: 3, primaryKey: "id", stampAuthoredByCaller: true,
+  columns: {
+    id: { kind: "utf8", fieldUid: 20 }, ownerDid: { kind: "utf8", fieldUid: 21 },
+    type: { kind: "utf8", fieldUid: 22 },
+    value: { kind: "utf8", fieldUid: 23, requiredIntegFloor: ["cfc-loom-verified-external-identity"] },
+  },
+});
+export const Inbox = defineRelation("inbox", {
+  relationId: 4, primaryKey: "id",
+  confidentiality: "owner-private", sharedPartitionMaxExistenceConfId: 0,
+  recipientColumn: "toPrincipalDid",    // Routes ShareInbox offers into recipient's isolated .uhot partition!
+  columns: { id: { kind: "utf8", fieldUid: 30 }, title: { kind: "utf8", fieldUid: 32 }, toPrincipalDid: { kind: "utf8", fieldUid: 35 } },
+});
+// On queryView({ verifyOwnerSlotIntegrity: true }), PlanBundleRuntime inspects per-slot IntegRecordIds
+// on ownerPrincipalSlot tables and redacts any avatar/picture slot lacking authored-by(rowOwnerDid).</code></pre>
             </div>
           </div>
 
@@ -1743,15 +1935,20 @@ if (pred.status !== "committed" || pred.alteredExpectedLabels === true) {
 }</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch8-b" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Authentic Trusted Surfaces (profile-home.tsx &amp; fabrichat/room.tsx):
-&lt;cf-screen data-ui-pattern={TRUSTED_PROFILE_HOME_SURFACE} data-ui-event-integrity={TRUSTED_PROFILE_HOME_SURFACE}&gt;
-  &lt;cf-profile-badge id="profile-badge" variant="hero" $profile={self} size="xl" noNavigate /&gt;
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Pure .tsx Trusted Surfaces (patterns/profile-home.tsx &amp; patterns/fabrichat-room.tsx):
+&lt;cf-screen data-ui-pattern={TRUSTED_PROFILE_HOME_SURFACE} data-ui-action={TRUSTED_PROFILE_EDIT_ACTION}&gt;
+  &lt;cf-button data-ui-action={TRUSTED_PROFILE_EDIT_ACTION}&gt;Save Profile&lt;/cf-button&gt;
 &lt;/cf-screen&gt;
-&lt;div data-ui-pattern={CHAT_SEND_SURFACE} data-ui-event-integrity={CHAT_SEND_SURFACE}&gt;
-  &lt;cf-submit-input data-ui-action={CHAT_SEND_ACTION} $draft={composer.key("draft")} onClick={composeSend} /&gt;
-&lt;/div&gt;
+&lt;cf-screen
+  data-ui-pattern={CHAT_SEND_SURFACE}
+  data-ui-event-integrity={CHAT_SEND_SURFACE}
+  data-ui-action={CHAT_SEND_ACTION}
+&gt;
+  &lt;cf-profile-badge $profile={profileWish.result} /&gt;
+  &lt;cf-button onClick={sendMessage()}&gt;Send&lt;/cf-button&gt;
+&lt;/cf-screen&gt;
 
-// 2. Server verification at head in trusted-surface.ts (29.04 µs on 10k SQLite / 8.0 µs across 500k commits):
+// 2. Server verification at head in trusted-surface.ts (8.42 µs on ProfileHome / 29.04 µs on 10k SQLite):
 for (const target of attestation.disclosedTargets) {
   const tuple = this.#readCachedTuple(store, tupleCache, target.relationId, target.primaryKey, target.userPartitionDid);
   const slotMeta = findSlotMeta(tuple, target.slotId);
@@ -1974,7 +2171,7 @@ for (const doc of input.snapshot) {
               <div class="sub-box p-3"><div class="font-semibold">8. Non-Ratcheting A/B</div><p class="text-[var(--muted-foreground)] mt-0.5">≥5 interleaved A/B pairs; never raise latency ceilings to get green CI—push to compile time or revert.</p></div>
             </div>
             <div class="why-win-box p-3.5 text-xs leading-relaxed">
-              <strong>Phase 0 Gate — PASSED (<code class="font-mono">@commonfabric/compiled-runtime</code>, <code class="font-mono">26</code> test suites / <code class="font-mono">223</code> steps + <code class="font-mono">9</code> Rust unit tests):</strong> Verified 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover + crash drill), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + confidential backlinks vs. <code class="font-mono">main</code>'s indexed board), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 4-server 50 ms WAN federated join/pull/push/revocation), and the <strong>289-file AST lowering census (<code class="font-mono">95.79%</code> direct+SSA, <code class="font-mono">98.91%</code> with handler <code class="font-mono">Date.now()</code>/<code class="font-mono">Math.random()</code> lowering)</strong>.
+              <strong>Phase 0 Gate — PASSED (<code class="font-mono">@commonfabric/compiled-runtime</code>, <code class="font-mono">31</code> test suites / <code class="font-mono">294</code> steps + <code class="font-mono">12</code> Rust unit tests):</strong> Verified 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover + crash drill), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + <code class="font-mono">4,222</code>-topic board + <code class="font-mono">+5,000</code> archived invariance + §8.17 backlinks), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 4-server 50 ms WAN federated join/pull/push/revocation), all <strong>6 pure untrusted <code class="font-mono">.tsx</code> app modules executing 100% inside <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> (<code class="font-mono">55</code> verified SSA functions, <code class="font-mono">0</code> legacy nodes)</strong>, and the <strong>289-file AST lowering census (<code class="font-mono">95.79%</code> direct+SSA, <code class="font-mono">98.91%</code> with handler <code class="font-mono">Date.now()</code>/<code class="font-mono">Math.random()</code> lowering)</strong>.
             </div>
           </div>
         </section>
@@ -1988,11 +2185,11 @@ for (const doc of input.snapshot) {
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 11 • EMPIRICAL ATTRIBUTION &amp; CLEAN-SLATE LESSONS</span>
               <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Apple M5 Max • 7 Interleaved Rounds • N = 100 &amp; N = 10,000</span>
             </div>
-            <h2 id="h-ch11" class="text-lg sm:text-xl font-bold">4-Arm Factor Attribution &amp; 13 Clean-Slate Implementation Lessons</h2>
+            <h2 id="h-ch11" class="text-lg sm:text-xl font-bold">4-Arm Factor Attribution &amp; 14 Clean-Slate Implementation Lessons</h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            Running <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> end-to-end across Slices A–D isolated both <em>where</em> the speedup comes from (via interleaved 4-arm factor attribution at <code class="font-mono">N = 100</code> and <code class="font-mono">N = 10,000</code>) and <strong>13 concrete implementation lessons</strong> that a clean-slate production build should adopt from day one.
+            Running <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> end-to-end across Slices A–D and all six pure <code class="font-mono">.tsx</code> applications isolated both <em>where</em> the speedup comes from (via interleaved 4-arm factor attribution at <code class="font-mono">N = 100</code> and <code class="font-mono">N = 10,000</code>) and <strong>14 concrete implementation lessons</strong> that a clean-slate production build should adopt from day one.
           </p>
 
           <div class="sub-box p-3.5 space-y-2 overflow-x-auto text-xs">
@@ -2031,7 +2228,7 @@ for (const doc of input.snapshot) {
           </div>
 
           <div class="space-y-2.5">
-            <h3 class="text-sm sm:text-base font-bold">13 Clean-Slate Implementation Lessons (From Section 9 &amp; Heap Profiling)</h3>
+            <h3 class="text-sm sm:text-base font-bold">14 Clean-Slate Implementation Lessons (From Slices A–D, Heap Profiling &amp; Pure-TSX WASM Isolation)</h3>
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">1. Stop Reactive-Write AST at JSX Events</div>
@@ -2051,11 +2248,11 @@ for (const doc of input.snapshot) {
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">5. SortedMap &amp; Static Faults (&lt;128 KiB .wasm)</div>
-                <p class="text-[var(--muted-foreground)]"><code class="font-mono">HashMap</code>/<code class="font-mono">BTreeMap</code>, <code class="font-mono">format!()</code>, and unconditional <code class="font-mono">#[derive(Debug)]</code> bloat <code class="font-mono">.wasm</code> past <code class="font-mono">190 KiB</code>. <code class="font-mono">SortedMap&lt;K, V&gt;</code>, <code class="font-mono">&amp;'static str</code> faults, and <code class="font-mono">#[cfg_attr(test, derive(Debug))]</code> hold the full <code class="font-mono">.wasm</code> at <code class="font-mono">126.19 KiB</code>.</p>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">HashMap</code>/<code class="font-mono">BTreeMap</code>, <code class="font-mono">format!()</code>, and unconditional <code class="font-mono">#[derive(Debug)]</code> bloat <code class="font-mono">.wasm</code> past <code class="font-mono">190 KiB</code>. <code class="font-mono">SortedMap&lt;K, V&gt;</code>, <code class="font-mono">&amp;'static str</code>/<code class="font-mono">Cow&lt;'static, str&gt;</code> faults, and <code class="font-mono">#[cfg_attr(test, derive(Debug))]</code> hold the full <code class="font-mono">.wasm</code> at <code class="font-mono">126.32 KiB</code>.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
-                <div class="font-semibold">6. Roll Back allocate_seq on Turn Fault</div>
-                <p class="text-[var(--muted-foreground)]">Differential testing against <code class="font-mono">ReferenceInterpreter</code> caught that <code class="font-mono">allocate_seq</code> counters incremented mid-turn must roll back alongside <code class="font-mono">TxOverlay</code> writes if a later op hits <code class="font-mono">FuelExhausted</code> or <code class="font-mono">ConfidentialControlFlowLeak</code>.</p>
+                <div class="font-semibold">6. Userland Counters + Opaque of:fid1:... Caps</div>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">top/N</code> is user-facing shorthand, not a runtime primitive: topics and messages key on opaque <code class="font-mono">mint_cap</code> <code class="font-mono">of:fid1:...</code> handles while userland <code class="font-mono">Counters</code> + <code class="font-mono">TopicNames</code> allocate <code class="font-mono">top/N</code> inside <code class="font-mono">TxOverlay</code> (rolling back atomically on any turn fault).</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">7. Stage-2 valueRefDischarges Re-Enable</div>
@@ -2084,6 +2281,10 @@ for (const doc of input.snapshot) {
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">13. Evict to O(K) on parkCold()</div>
                 <p class="text-[var(--muted-foreground)]"><code class="font-mono">SpaceActor.parkCold()</code> must call <code class="font-mono">DemandIvmEngine.evictToCold()</code> right after saving the <code class="font-mono">max(4K, 256)</code> <code class="font-mono">mat</code> checkpoint so <code class="font-mono">COLD</code> spaces drop to <code class="font-mono">9.66 KiB/space</code> and wake into <code class="font-mono">533.8 KiB</code> <code class="font-mono">O(K)</code> heap rather than <code class="font-mono">13.19 MiB</code> unpruned <code class="font-mono">scan</code> maps.</p>
+              </div>
+              <div class="sub-box p-3 space-y-1">
+                <div class="font-semibold">14. Pure .tsx Isolation, NeedsTuple &amp; Magic-Sets</div>
+                <p class="text-[var(--muted-foreground)]">Untrusted <code class="font-mono">.tsx</code> patterns must import a zero-host-execution DSL (<code class="font-mono">pattern-dsl.ts</code>) and run 100% through a pattern-agnostic <code class="font-mono">PlanBundleRuntime</code> (<code class="font-mono">strictWasmIsolation: true</code>), using <code class="font-mono">StepError::NeedsTuple</code> for <code class="font-mono">O(1)</code> <code class="font-mono">.wasm</code> point reads and Magic-Sets key pushdown across terminal <code class="font-mono">left_aspect_join</code> views (checking shared <code class="font-mono">cur</code> then <code class="font-mono">user_cur</code>, cutting <code class="font-mono">4,222</code>-topic backlinks from <code class="font-mono">110 ms → 590 µs</code>).</p>
               </div>
             </div>
           </div>

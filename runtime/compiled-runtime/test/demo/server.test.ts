@@ -179,6 +179,14 @@ describe("CompiledRuntimeDemoApp", () => {
       expect(explainerRes.headers.get("content-type")).toContain("text/html");
       const explainerHtml = await explainerRes.text();
       expect(explainerHtml).toContain("Compiled Relational Runtime");
+      expect(explainerHtml).toContain("../src/stdlib/pattern-dsl.ts");
+      expect(explainerHtml).toContain("PlanBundleRuntime");
+      expect(explainerHtml).toContain("NeedsTuple");
+      const explainerScripts = [
+        ...explainerHtml.matchAll(/<script>([\s\S]*?)<\/script>/g),
+      ];
+      expect(explainerScripts.length).toBe(1);
+      expect(() => new Function(explainerScripts[0]![1]!)).not.toThrow();
     });
 
     it("returns initial state across Alice, Bob, Charlie, and unprofiled Visitor plus memory telemetry", async () => {
