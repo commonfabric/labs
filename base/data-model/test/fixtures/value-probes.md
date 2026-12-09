@@ -7,10 +7,10 @@ what decoding the text returns as a list of probes, each a path into the value
 paired with what a reader finds there. Values are written only as `fvj1:` text.
 The one escape is for a string holding a lone surrogate, which a JSON reader may
 not keep, where it stands outside a text, as a key in a path or a symbol's
-description or key in a patch: `{"utf16": [...]}` writes it as its UTF-16 code
-units. An entry of either fixture may also state what a reader must support to
-read it at all, as [Requirements](#requirements) describes.
-[`fvj1-conformance.md`](fvj1-conformance.md) and
+description or key, or a record's key, in a patch: `{"utf16": [...]}` writes it
+as its UTF-16 code units. An entry of either fixture may also state what a
+reader must support to read it at all, as [Requirements](#requirements)
+describes. [`fvj1-conformance.md`](fvj1-conformance.md) and
 [`hash-conformance.md`](hash-conformance.md) describe the fixtures themselves,
 and `src/conformance-fixtures.ts`, in `base/data-model`, writes and reads this
 notation.
@@ -56,6 +56,11 @@ what the text cannot:
     longer than section 3 of
     [`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
     allows a `Symbol@1` key to be, which no text carries. A key within that
+    limit is written in the text instead, and is not a patch.
+  - `{"recordWithKey": key}`: a record of one member, `null`, under that key, a
+    string longer than section 4 of
+    [`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+    allows a record's key to be, which no text carries. A record within that
     limit is written in the text instead, and is not a patch.
 
   Follow every path before making any patch, so that no path runs into what a
@@ -154,8 +159,9 @@ The one exception is a path where a patch puts a value. The patch is what states
 that part of the value, so there is no probe at its path or under it, and the
 reader counts the index, key or field it names as present. The arrays, records
 and instances on the way to it keep their special forms. A symbol of no registry
-key, a symbol whose key is past the format's limit, and a cycle, whether it
-passes through instances or not, are stated that way, and have no probe.
+key, a symbol whose key is past the format's limit, a record whose key is past
+it, and a cycle, whether it passes through instances or not, are stated that
+way, and have no probe.
 
 A path has one probe. A node's probe comes before the probes of what it holds:
 an array's elements and runs of holes in index order, a record's keys in UTF-8
@@ -179,11 +185,15 @@ skips the entry, whether or not it would in fact handle the value:
 - `propertyCount`: the member count of the largest record, any object in the
   JSON body counting.
 - `stringLength`: the length of the longest string, in code points, a lone
-  surrogate counting as one.
+  surrogate counting as one. A record's key is not counted here, having a
+  measure of its own.
 - `bytesLength`: the length of the longest byte sequence, in bytes.
 - `symbolKeyLength`: the length of the longest registered symbol's key, in code
   points. Section 12 makes the floor for this measure also the format's limit,
   so no entry requires it: a key past the limit is malformed rather than large.
+- `recordKeyLength`: the length of the longest record key, any object in the
+  JSON body counting, in code points. As for a symbol's key, the floor is also
+  the format's limit, so no entry requires it.
 - `depth`: the value's depth, counted as section 12 counts it.
 - `bigintBytes`: the size of the largest bigint, a `BigInt@1` value or the
   bigint of a temporal quantity, in bytes of its minimal two's-complement
