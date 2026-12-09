@@ -4191,6 +4191,18 @@ applies them in this order:
    read and `source-unread` where none was, which includes a search that sends
    no `source_status`. The tool reads each `source_status` row by its status and
    notes alone:
+   - **Left out by the person, and so not asked:** a row with status `ok` or
+     `note:` that carries the note `operator_disabled` (the person switched the
+     source off) or `no_db_path` or `no_catalog` (the person never connected it,
+     so it has no store), and no note outside those and the notes of a source
+     that was read. Such a source does not prevent `none`. The `none` answer and
+     its receipt name each in `leftOut`, as `{ source, reason }` with `reason`
+     `switched-off` or `not-connected`, in the order of the source ids, so that
+     the main agent can say what was not searched. A row whose id is not a
+     connector's id in form is not read. A store that is connected and did not
+     open (`source_store_error`, or a row that raised) is not read, and neither
+     is `no_instance_state_dir`, with which a source says the search could not
+     see the instance's stores.
    - **Not asked:** `skipped:filtered_out`, `skipped:not_searchable`,
      `skipped:scaffold` and `skipped:not_indexed`, and the retrieval index's own
      row (`loom.retrieval-index`) where it carries the note
@@ -4205,15 +4217,14 @@ applies them in this order:
      `filter_axis:observed`.
    - **Not read:** every other row. That covers a source that raised, ran out of
      time, had no store or no provider, or warned that it could not answer; one
-     that says it was not read, such as `note:operator_disabled`,
-     `note:sync_state_unreadable` and `note:no_catalog`; one that was read in
-     part, which is a row with `truncated: true`, `warning:index_lagging`,
-     `warning:malformed_hits`, `filter_axis:none` and the notes
-     `body_searched_through`, `recent-window`, `coverage`,
-     `events_dropped_unparseable`, `never folded` and `person_scope`; a row
-     whose `notes` is no list of strings; and a status or note the tool does not
-     know, so one CFS adds later leaves `failed` where `none` may be due and
-     never `none` where a source was not read.
+     that says it was not read, such as `note:sync_state_unreadable` and
+     `note:source_store_error`; one that was read in part, which is a row with
+     `truncated: true`, `warning:index_lagging`, `warning:malformed_hits`,
+     `filter_axis:none` and the notes `body_searched_through`, `recent-window`,
+     `coverage`, `events_dropped_unparseable`, `never folded` and
+     `person_scope`; a row whose `notes` is no list of strings; and a status or
+     note the tool does not know, so one CFS adds later leaves `failed` where
+     `none` may be due and never `none` where a source was not read.
 
    A search whose outputs say `truncated: true` has not shown all it read, so
    nothing found in it is `failed` (`source-unanswered`) too. The tool sees only
@@ -4224,9 +4235,13 @@ applies them in this order:
    worst status of its collections, so a row with hits and a failing status
    holds a collection that was not read: its hits may support a release, and
    they do not support `none`. The owner ruled on 2026-12-08 for the "stricter
-   reading" of nothing found; which rows count as read is this implementation's
-   reading of that ruling. CFS, the command host, searches only the person's own
-   connector sources for a browsing run
+   reading" of nothing found, and on 2026-12-09 that a switched-off or
+   never-connected source is "Not asked". Which rows count as read, and which
+   notes say a source was never connected, is this implementation's reading of
+   those rulings; naming the sources left out is the coordinating session's
+   addition. At least one source must have been read: a search whose sources
+   were all left out is `failed` (`source-unread`). CFS, the command host,
+   searches only the person's own connector sources for a browsing run
    (`docs/specs/agent-browsing-sessions.md`). The tool checks each hit's label
    all the same: where one is someone else's too, its clauses stay on the error,
    and the main agent that reads it can then send nothing to a site.

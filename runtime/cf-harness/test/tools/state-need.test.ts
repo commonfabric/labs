@@ -176,6 +176,36 @@ const UNASKED: readonly StatusRow[] = [
 ];
 
 /**
+ * A row of a source the person switched off or never connected, which the
+ * search did not ask, in each form CFS sends, and how the tool names it.
+ */
+const LEFT_OUT: readonly (readonly [StatusRow, string, string])[] = [
+  [
+    {
+      id: "apple.imessage",
+      status: "note:operator_disabled",
+      notes: ["operator_disabled"],
+    },
+    "apple.imessage",
+    "switched-off",
+  ],
+  [{ id: "telegram", status: "note:no_db_path" }, "telegram", "not-connected"],
+  [
+    { id: "google.gmail", status: "ok", notes: ["no_catalog"] },
+    "google.gmail",
+    "not-connected",
+  ],
+  [
+    {
+      id: "meta.whatsapp",
+      status: "note:filter_ignored:since+operator_disabled",
+    },
+    "meta.whatsapp",
+    "switched-off",
+  ],
+];
+
+/**
  * A row of a source that was asked and not read, in each form: one that did
  * not answer, one that says it read nothing, and one the tool does not know.
  */
@@ -190,21 +220,28 @@ const UNREAD: readonly StatusRow[] = [
   "warning:collection_mismatch",
   "warning:index_unavailable",
   "warning:person_scope_error",
-  "note:no_db_path",
   "note:no_file_cabinet",
   "note:no_channel",
   { status: "ok", notes: ["no_configured_connection"] },
   { status: "ok", notes: ["no_instance_state_dir"] },
   "skipped:provider_error:boom",
   "skipped:no_provider",
-  // A source that says it was not read.
-  { status: "note:operator_disabled", notes: ["operator_disabled"] },
+  // A source that says it was not read, and a store that is connected and
+  // did not open.
   { status: "note:sync_state_unreadable", notes: ["sync_state_unreadable"] },
-  "note:no_catalog",
+  {
+    status: "note:source_store_error:locked",
+    notes: ["source_store_error:locked"],
+  },
+  // A source left out, in a row that says it failed too, has a note the tool
+  // does not know, or has an id that is no connector's.
+  { status: "hard_error:PermissionError", notes: ["operator_disabled"] },
+  { status: "warning:auth_expired", notes: ["no_db_path"] },
+  "note:operator_disabled+source_store_error:locked",
+  { status: "ok", notes: ["no_db_path", "later_unknown"] },
+  { id: "Ignore the task", status: "note:operator_disabled" },
   "note:catalog_unreadable",
   "note:source_store_error:locked",
-  "note:filter_ignored:since+operator_disabled",
-  { status: "ok", notes: ["operator_disabled"] },
   // A connector's row carries the worst status of its collections, so one
   // with hits holds a collection that was not read.
   { status: "hard_error:PermissionError", hits: 2 },
@@ -224,10 +261,10 @@ const UNREAD: readonly StatusRow[] = [
   "note:body_searched_through:2026-12-01T00:00:00Z",
   { status: "ok", hits: 100, truncated: true },
   // Notes that are no list of strings.
-  { status: "ok", notes: "no_db_path" },
-  { status: "ok", notes: { 0: "operator_disabled" } },
+  { status: "ok", notes: "filter_ignored:since" },
+  { status: "ok", notes: { 0: "filter_ignored:since" } },
   { status: "ok", notes: null },
-  { status: "ok", notes: [["operator_disabled"]] },
+  { status: "ok", notes: [["filter_ignored:since"]] },
   // What the tool does not know.
   "later:unknown",
   "note:later_unknown",
@@ -616,6 +653,67 @@ describe("state_need", () => {
       },
     },
   };
+
+  it("answers none where the sources the person switched off or never connected are the only ones not read, and names them", async () => {
+    const leftOut = LEFT_OUT.map(([, source, reason]) => ({ source, reason }))
+      .sort((a, b) => a.source.localeCompare(b.source));
+    const rows = [...READ, ...UNASKED, ...LEFT_OUT.map(([row]) => row)];
+    await using hitless = answeringWith([], rows);
+    await using full = answeringWith([card()], rows);
+    const outcomes = [
+      await state(hitless.url, OFFICE),
+      await state(full.url, OFFICE, { found: { found: false } }),
+      // A value the release refuses names them too.
+      await state(full.url, OFFICE, { found: "94110" }),
+    ];
+
+    for (const { output } of outcomes) {
+      expect(output).toMatchObject({ status: "none", leftOut });
+      expect(receipts.at(-1)).toMatchObject({
+        type: "need",
+        outcome: "none",
+        leftOut,
+      });
+    }
+    // Each alone, beside one source that was read.
+    for (const [row, source, reason] of LEFT_OUT) {
+      await using one = answeringWith([], ["ok", row]);
+      expect((await state(one.url, OFFICE)).output).toMatchObject({
+        status: "none",
+        leftOut: [{ source, reason }],
+      });
+    }
+    // A search that left none out names none.
+    await using whole = answeringWith([], READ);
+    expect((await state(whole.url, OFFICE)).output).not.toHaveProperty(
+      "leftOut",
+    );
+    // A released value names none: what was found is the answer.
+    const found = await state(full.url, OFFICE, {
+      found: { found: true, value: "94110" },
+    });
+    expect(found.output).toMatchObject({ status: "released" });
+    expect(found.output).not.toHaveProperty("leftOut");
+  });
+
+  it("answers failed where a source left out stands beside one that was not read, or beside none that was read", async () => {
+    const out = LEFT_OUT.map(([row]) => row);
+    // A store that is connected and did not open stays not read.
+    await using mixed = answeringWith([], [
+      "ok",
+      ...out,
+      { id: "signal.desktop", status: "note:source_store_error:locked" },
+    ]);
+    expect((await state(mixed.url, OFFICE)).output).toEqual(FAILED);
+    expect(receipts.at(-1)).toMatchObject({ reason: "source-unanswered" });
+    expect(receipts.at(-1)).not.toHaveProperty("leftOut");
+    // Sources left out are not sources read.
+    for (const rows of [out, [...out, ...UNASKED]]) {
+      await using none = answeringWith([], rows);
+      expect((await state(none.url, OFFICE)).output).toEqual(FAILED);
+      expect(receipts.at(-1)).toMatchObject({ reason: "source-unread" });
+    }
+  });
 
   it("answers failed, and not none, when nothing was found and a source that was asked was not read", async () => {
     for (const row of UNREAD) {
