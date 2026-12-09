@@ -29,7 +29,7 @@ export interface ExerciseDeps {
   apiUrl: string;
   fetch: typeof fetch;
 
-  /** Signs each model request, as the toolshed's model routes require. */
+  /** Signs each model request, for the toolshed's model routes to verify. */
   signer: FirstPartyHttpSigner;
   log: (line: string) => void;
   logError: (line: string) => void;

@@ -5747,8 +5747,8 @@ export class Runtime {
 
   /**
    * How a pattern in `space` makes a model call: to the endpoint
-   * {@link llmEndpointFor} names, signed with this runtime's key, as the
-   * toolshed's model routes require.
+   * {@link llmEndpointFor} names, signed with this runtime's key, for
+   * the toolshed's model routes to verify.
    */
   llmCallOptionsFor(
     space: MemorySpace,

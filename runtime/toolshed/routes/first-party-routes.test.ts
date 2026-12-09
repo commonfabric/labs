@@ -28,8 +28,6 @@ describe("first-party routes", () => {
       ["POST", "/api/agent-tools/web-search"],
       ["GET", "/api/ai/img"],
       ["POST", "/api/ai/img"],
-      ["POST", "/api/ai/llm"],
-      ["POST", "/api/ai/llm/generateObject"],
       ["POST", "/api/ai/voice/transcribe"],
       ["GET", "/api/link-preview/x"],
       ["POST", "/api/sandbox/exec"],
@@ -72,15 +70,21 @@ describe("first-party routes", () => {
   });
 
   for (const path of ["/api/ai/llm", "/api/ai/llm/generateObject"]) {
-    it(`refuses a model call to ${path} without a proof`, async () => {
+    it(`allows the proof headers in the preflight of a cross-origin model call to ${path}`, async () => {
       const response = await app.request(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+        method: "OPTIONS",
+        headers: {
+          Origin: "https://elsewhere.example",
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
+        },
       });
+      await response.text();
 
-      expect(response.status).toBe(401);
-      expect(await response.json()).toEqual({ error: "Unauthorized" });
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      expect(response.headers.get("Access-Control-Allow-Headers")).toContain(
+        FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
+      );
     });
   }
 

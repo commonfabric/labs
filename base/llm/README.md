@@ -38,7 +38,7 @@ sets all of this out in full, including the two places the division leaks.
   `LLMResponse`, `LLMGenerateObjectRequest`, tool calls and tool results, and
   the native model tools a request may ask a model to run for itself.
 - [`src/client.ts`](src/client.ts) — `LLMClient`, which posts to the toolshed
-  and reassembles a streamed answer. The toolshed refuses a model call without a
+  and reassembles a streamed answer. The toolshed's model routes take a
   first-party proof, so a caller passes a signer with each call; this package
   cannot make the proof itself, because the code that does is in the runner
   (`docs/specs/toolshed-access-control.md`). It also carries the mock mode that

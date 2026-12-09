@@ -15,7 +15,7 @@ type PartialCallback = (text: string) => void;
 /**
  * Returns the headers a request to the LLM service is sent with, given the
  * headers it would otherwise carry: those headers and a proof of which key
- * sent the request, which the service's model routes require.
+ * sent the request, which the service's model routes verify.
  */
 export type LLMRequestSigner = (request: {
   url: URL;
