@@ -81,9 +81,6 @@ export interface VmExecutionInput {
   /** Positional arguments aligned with `func.paramTypes`. */
   readonly args: readonly VmSidecarValue[];
 
-  /** Initial per-counter-key values for `allocate_seq`. */
-  readonly seqCounters?: Readonly<Record<string, number | bigint>>;
-
   /** Base relation tuples visible to `read_tuple` before `TxOverlay` writes. */
   readonly baseTuples?: readonly StoredTuple[];
 
@@ -119,9 +116,6 @@ export interface VmExecutionOutput {
 
   /** Outbox intents staged cleanly during the turn. */
   readonly stagedOutbox: readonly StagedOutboxIntent[];
-
-  /** Updated sequence counter map after commit (reverted on fault). */
-  readonly updatedSeqCounters: Readonly<Record<string, bigint>>;
 
   /** Deterministic fault record when `ok === false`. */
   readonly fault?: { readonly code: string; readonly message: string };
@@ -269,6 +263,20 @@ export class WasmCoreEngine {
     return {
       moduleByteLength: sharedModuleByteLength,
       memoryByteLength: this.#exports.memory.buffer.byteLength,
+    };
+  }
+
+  /**
+   * Returns the shared `.wasm` binary byte size and this instance's current
+   * WebAssembly linear memory byte length.
+   */
+  memoryMetrics(): {
+    readonly moduleByteLength: number | undefined;
+    readonly linearMemoryByteLength: number;
+  } {
+    return {
+      moduleByteLength: sharedModuleByteLength,
+      linearMemoryByteLength: this.#exports.memory.buffer.byteLength,
     };
   }
 
@@ -675,26 +683,21 @@ function encodeInstruction(w: ByteWriter, inst: SsaInstruction): void {
       w.writeU32(inst.dst);
       w.writeStr(inst.domainTag);
       break;
-    case "allocate_seq":
-      w.writeU8(27);
-      w.writeU32(inst.dst);
-      w.writeStr(inst.counterKey);
-      break;
     case "tuple_get":
-      w.writeU8(28);
+      w.writeU8(27);
       w.writeU32(inst.dst);
       w.writeU32(inst.tupleReg);
       w.writeU16(inst.slotId);
       w.writeU8(valueTypeToCode(inst.expectedType));
       break;
     case "read_tuple":
-      w.writeU8(29);
+      w.writeU8(28);
       w.writeU32(inst.dst);
       w.writeU32(inst.relationId);
       w.writeU32(inst.keyReg);
       break;
     case "write_tuple":
-      w.writeU8(30);
+      w.writeU8(29);
       w.writeU32(inst.relationId);
       w.writeU32(inst.keyReg);
       w.writeU32(inst.slotValues.length);
@@ -705,13 +708,13 @@ function encodeInstruction(w: ByteWriter, inst: SsaInstruction): void {
       w.writeU32(inst.targetMaxConfId);
       break;
     case "delete_tuple":
-      w.writeU8(31);
+      w.writeU8(30);
       w.writeU32(inst.relationId);
       w.writeU32(inst.keyReg);
       w.writeU32(inst.targetMaxConfId);
       break;
     case "stage_outbox":
-      w.writeU8(32);
+      w.writeU8(31);
       w.writeStr(inst.sinkName);
       w.writeU32(inst.destinationReg);
       w.writeU32(inst.payloadReg);
@@ -719,26 +722,26 @@ function encodeInstruction(w: ByteWriter, inst: SsaInstruction): void {
       w.writeU32(inst.targetMaxConfId);
       break;
     case "pc_push":
-      w.writeU8(33);
+      w.writeU8(32);
       w.writeU32(inst.condReg);
       break;
     case "pc_pop":
-      w.writeU8(34);
+      w.writeU8(33);
       break;
     case "select":
-      w.writeU8(35);
+      w.writeU8(34);
       w.writeU32(inst.dst);
       w.writeU32(inst.condReg);
       w.writeU32(inst.whenTrueReg);
       w.writeU32(inst.whenFalseReg);
       break;
     case "branch_if_not":
-      w.writeU8(36);
+      w.writeU8(35);
       w.writeU32(inst.condReg);
       w.writeU32(inst.targetPc);
       break;
     case "ret":
-      w.writeU8(37);
+      w.writeU8(36);
       w.writeU32(inst.src);
       break;
   }
@@ -929,13 +932,6 @@ function encodeVmExecutionInput(w: ByteWriter, input: VmExecutionInput): void {
     writeSidecarValue(w, arg);
   }
 
-  const seqEntries = Object.entries(input.seqCounters ?? {});
-  w.writeU32(seqEntries.length);
-  for (const [k, v] of seqEntries) {
-    w.writeStr(k);
-    w.writeI64(BigInt(v));
-  }
-
   const baseTuples = input.baseTuples ?? [];
   w.writeU32(baseTuples.length);
   for (const t of baseTuples) {
@@ -983,7 +979,6 @@ function decodeVmExecutionOutput(bytes: Uint8Array): VmExecutionOutput {
       writtenTuples: [],
       deletedKeys: [],
       stagedOutbox: [],
-      updatedSeqCounters: {},
       fault: { code, message },
     };
   }
@@ -1029,14 +1024,6 @@ function decodeVmExecutionOutput(bytes: Uint8Array): VmExecutionOutput {
     });
   }
 
-  const seqCount = r.readU32();
-  const updatedSeqCounters: Record<string, bigint> = {};
-  for (let i = 0; i < seqCount; i++) {
-    const k = r.readStr();
-    const v = r.readI64();
-    updatedSeqCounters[k] = v;
-  }
-
   return {
     ok: true,
     fuelUsed,
@@ -1044,6 +1031,5 @@ function decodeVmExecutionOutput(bytes: Uint8Array): VmExecutionOutput {
     writtenTuples,
     deletedKeys,
     stagedOutbox,
-    updatedSeqCounters,
   };
 }

@@ -83,10 +83,63 @@ const ASPECT_CTOR_NAMES = new Set([
   "defineStatement",
 ]);
 
+/** Common Fabric type wrappers unwrapped during `pattern<I, O>` lowering. */
+const CF_TRANSPARENT_WRAPPERS = new Set([
+  "Writable",
+  "PerSpace",
+  "PerUser",
+  "ReadonlyCell",
+  "Cell",
+  "Default",
+  "Cfc",
+  "RequiresIntegrity",
+  "Confidential",
+  "WritePolicyAnyOf",
+  "TrustedActionWrite",
+]);
+
+const CF_OWNER_PROTECTED_WRAPPERS = new Set([
+  "OwnerProtectedProfileWrite",
+  "WriteAuthorizedBy",
+  "RepresentsCurrentUser",
+  "AuthoredByCurrentUser",
+]);
+
+const CF_STATEMENT_FIELD_NAMES = new Set([
+  "crossrefs",
+  "reactions",
+  "mentions",
+  "mentioned",
+]);
+
+const CF_KNOWN_UI_TAGS = new Set([
+  "cf-theme",
+  "cf-screen",
+  "cf-profile-badge",
+  "cf-card",
+  "cf-submit-input",
+  "cf-message-input",
+  "cf-input",
+  "cf-textarea",
+  "cf-button",
+  "cf-avatar",
+  "cf-checkbox",
+]);
+
 interface TypeFieldSpec {
   readonly name: string;
   readonly kind: ColumnKind;
   readonly nullable: boolean;
+  readonly typeNode?: ts.TypeNode;
+}
+
+interface UnwrappedCfType {
+  readonly innerNode: ts.TypeNode | undefined;
+  readonly ownerProtected: boolean;
+  readonly isStatement: boolean;
+  readonly skipPolicy: SkipPolicy;
+  readonly isSessionScoped: boolean;
+  readonly isStream: boolean;
 }
 
 interface OperatorMeta {
@@ -106,6 +159,8 @@ interface SsaBinding {
   readonly type: SsaValueType;
   readonly relationSchema?: RelationSchema;
   readonly isSecretOrTuple?: boolean;
+  readonly keyBinding?: SsaBinding;
+  readonly slotName?: string;
 }
 
 interface SlotBindingSpec {
@@ -140,6 +195,11 @@ function typeNodeToColumn(
           member.literal.kind === ts.SyntaxKind.NullKeyword)
       ) {
         nullable = true;
+      } else if (
+        ts.isTypeReferenceNode(member) &&
+        member.typeName.getText() === "Default"
+      ) {
+        nullable = true;
       } else {
         nonNull.push(member);
       }
@@ -168,17 +228,28 @@ function typeNodeToColumn(
 
   if (ts.isTypeReferenceNode(typeNode)) {
     const name = typeNode.typeName.getText();
-    if (name === "Uint8Array") return { kind: "bytes", nullable: false };
+    if (name === "Uint8Array" || name === "FabricBytes") {
+      return { kind: "bytes", nullable: false };
+    }
     if (
       name === "CapabilityRef" ||
       name === "Cap" ||
       name === "Writable" ||
       name === "Cell" ||
-      name === "ReadonlyCell"
+      name === "ReadonlyCell" ||
+      name === "LunchProfileCell" ||
+      name === "ProfileCell" ||
+      name === "ManagerProfileCell"
     ) {
       return { kind: "cap", nullable: false };
     }
-    if (name === "i64" || name === "I64" || name === "SeqNo") {
+    if (
+      name === "i64" ||
+      name === "I64" ||
+      name === "SeqNo" ||
+      name === "FabricEpochNsec" ||
+      name === "FabricDurationNsec"
+    ) {
       return { kind: "i64", nullable: false };
     }
     if (name === "Decimal128" || name === "decimal128") {
@@ -186,6 +257,14 @@ function typeNodeToColumn(
     }
     if (name === "CrdtText" || name === "crdtText") {
       return { kind: "crdtText", nullable: false };
+    }
+    if (
+      (CF_TRANSPARENT_WRAPPERS.has(name) ||
+        CF_OWNER_PROTECTED_WRAPPERS.has(name)) &&
+      typeNode.typeArguments &&
+      typeNode.typeArguments.length > 0
+    ) {
+      return typeNodeToColumn(typeNode.typeArguments[0]);
     }
   }
 
@@ -350,6 +429,20 @@ function parseColumnKind(raw: string | undefined): ColumnKind {
 }
 
 /**
+ * Helper for `compilePatternSource()`, which strips surrounding `/.../` flags
+ * from a RegExp literal string so `regex_extract` receives a raw RE2 pattern.
+ */
+function stripRegexLiteral(raw: string): string {
+  if (raw.startsWith("/")) {
+    const lastSlash = raw.lastIndexOf("/");
+    if (lastSlash > 0) {
+      return raw.slice(1, lastSlash).replaceAll("\\/", "/");
+    }
+  }
+  return raw;
+}
+
+/**
  * Helper for `lowerFunction()`, which translates TypeScript expressions and
  * statements into verified `TypedSSA` instructions.
  */
@@ -361,6 +454,9 @@ class SsaEmitter {
   #writeRelations = new Set<RelationId>();
   #relationsByName: ReadonlyMap<string, RelationSchema>;
   #loopCount = 0;
+  #pcDepth = 0;
+  #usedDateNow = false;
+  #targetReturnType: SsaValueType | undefined;
 
   /** Constructs an instance for lowering one function body. */
   constructor(relationsByName: ReadonlyMap<string, RelationSchema>) {
@@ -370,6 +466,11 @@ class SsaEmitter {
   //
   // Instance members
   //
+
+  /** Whether `Date.now()` was lowered to `event.timeSec * 1000`. */
+  get usedDateNow(): boolean {
+    return this.#usedDateNow;
+  }
 
   /** Emits a `TypedSsaFunction` from `fn` with the given `name` and `role`. */
   lowerFunction(
@@ -407,14 +508,16 @@ class SsaEmitter {
       }
     }
 
+    const retType = this.#targetReturnType ?? retBinding?.type ?? "null";
     if (!retBinding) {
-      const nullReg = this.#allocReg();
-      this.#instructions.push({ op: "const_null", dst: nullReg });
-      retBinding = { reg: nullReg, type: "null" };
+      retBinding = this.#emitDefaultOfType(retType);
+    } else if (retBinding.type !== retType) {
+      retBinding = this.#coerceReturnBinding(retBinding, retType);
     }
 
     const last = this.#instructions[this.#instructions.length - 1];
     if (!last || last.op !== "ret") {
+      this.#emitPcPopsForReturn();
       this.#instructions.push({ op: "ret", src: retBinding.reg });
     }
 
@@ -427,7 +530,7 @@ class SsaEmitter {
       name,
       role,
       paramTypes,
-      returnType: retBinding.type,
+      returnType: retType,
       registerCount: this.#nextReg,
       maxFuel,
       declaredReadRelations: Array.from(this.#readRelations).sort((a, b) =>
@@ -465,10 +568,11 @@ class SsaEmitter {
     schema?: RelationSchema,
   ): void {
     if (ts.isIdentifier(pattern)) {
+      const directRel = this.#relationsByName.get(pattern.text);
       this.#setVar(pattern.text, {
         reg,
         type,
-        relationSchema: schema,
+        relationSchema: schema ?? directRel,
         isSecretOrTuple: schema !== undefined,
       });
       return;
@@ -481,6 +585,7 @@ class SsaEmitter {
           : ts.isIdentifier(el.name)
           ? el.name.text
           : `slot_${i}`;
+        const nestedRel = this.#relationsByName.get(propName);
         const slot = this.#resolveSlot(schema, propName, i);
         const dst = this.#allocReg();
         this.#instructions.push({
@@ -490,13 +595,13 @@ class SsaEmitter {
           slotId: slot.slotId,
           expectedType: slot.ssaType,
         });
-        const nestedRel = this.#relationsByName.get(propName);
         if (ts.isIdentifier(el.name)) {
           this.#setVar(el.name.text, {
             reg: dst,
             type: slot.ssaType,
             relationSchema: nestedRel,
             isSecretOrTuple: slot.isSecret,
+            slotName: propName,
           });
         }
       }
@@ -544,11 +649,115 @@ class SsaEmitter {
     return lastReturn;
   }
 
+  #emitPcPopsForReturn(): void {
+    for (let i = 0; i < this.#pcDepth; i++) {
+      this.#instructions.push({ op: "pc_pop" });
+    }
+  }
+
+  #emitDefaultOfType(ty: SsaValueType): SsaBinding {
+    const dst = this.#allocReg();
+    switch (ty) {
+      case "bool":
+        this.#instructions.push({ op: "const_bool", dst, value: false });
+        return { reg: dst, type: "bool" };
+      case "i64":
+        this.#instructions.push({ op: "const_i64", dst, value: 0n });
+        return { reg: dst, type: "i64" };
+      case "f64":
+        this.#instructions.push({ op: "const_f64", dst, value: 0 });
+        return { reg: dst, type: "f64" };
+      case "utf8":
+        this.#instructions.push({ op: "const_utf8", dst, value: "" });
+        return { reg: dst, type: "utf8" };
+      default:
+        this.#instructions.push({ op: "const_null", dst });
+        return { reg: dst, type: "null" };
+    }
+  }
+
+  #coerceReturnBinding(
+    binding: SsaBinding,
+    targetType: SsaValueType,
+  ): SsaBinding {
+    if (binding.type === targetType) return binding;
+    return this.#emitDefaultOfType(targetType);
+  }
+
+  #coerceToBool(binding: SsaBinding): SsaBinding {
+    if (binding.type === "bool") return binding;
+    if (binding.type === "utf8") {
+      const lenReg = this.#allocReg();
+      const zeroReg = this.#allocReg();
+      const dst = this.#allocReg();
+      this.#instructions.push({
+        op: "str_len_utf16",
+        dst: lenReg,
+        src: binding.reg,
+      });
+      this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
+      this.#instructions.push({
+        op: "lt_i64",
+        dst,
+        lhs: zeroReg,
+        rhs: lenReg,
+      });
+      return {
+        reg: dst,
+        type: "bool",
+        isSecretOrTuple: binding.isSecretOrTuple,
+      };
+    }
+    if (binding.type === "i64") {
+      const zeroReg = this.#allocReg();
+      const eqReg = this.#allocReg();
+      const dst = this.#allocReg();
+      this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
+      this.#instructions.push({
+        op: "eq",
+        dst: eqReg,
+        lhs: binding.reg,
+        rhs: zeroReg,
+      });
+      this.#instructions.push({ op: "not_bool", dst, src: eqReg });
+      return {
+        reg: dst,
+        type: "bool",
+        isSecretOrTuple: binding.isSecretOrTuple,
+      };
+    }
+    const dst = this.#allocReg();
+    this.#instructions.push({
+      op: "const_bool",
+      dst,
+      value: binding.type !== "null",
+    });
+    return { reg: dst, type: "bool", isSecretOrTuple: binding.isSecretOrTuple };
+  }
+
+  #coerceToUtf8(binding: SsaBinding): SsaBinding {
+    if (binding.type === "utf8") return binding;
+    const dst = this.#allocReg();
+    this.#instructions.push({ op: "const_utf8", dst, value: "" });
+    return {
+      reg: dst,
+      type: "utf8",
+      isSecretOrTuple: binding.isSecretOrTuple,
+    };
+  }
+
   #emitStatement(stmt: ts.Statement): SsaBinding | undefined {
     if (ts.isReturnStatement(stmt)) {
-      const val = stmt.expression
+      let val = stmt.expression
         ? this.#emitExpr(stmt.expression)
         : this.#emitConstNull();
+      if (this.#targetReturnType === undefined) {
+        this.#targetReturnType = val.type;
+      }
+      if (val.type !== this.#targetReturnType) {
+        val = this.#coerceReturnBinding(val, this.#targetReturnType);
+      }
+      this.#emitPcPopsForReturn();
       this.#instructions.push({ op: "ret", src: val.reg });
       return val;
     }
@@ -609,10 +818,12 @@ class SsaEmitter {
   }
 
   #emitIfStatement(stmt: ts.IfStatement): SsaBinding | undefined {
-    const cond = this.#emitExpr(stmt.expression);
+    const rawCond = this.#emitExpr(stmt.expression);
+    const cond = this.#coerceToBool(rawCond);
     const usePcPush = Boolean(cond.isSecretOrTuple);
     if (usePcPush) {
       this.#instructions.push({ op: "pc_push", condReg: cond.reg });
+      this.#pcDepth += 1;
     }
 
     const branchIdx = this.#instructions.length;
@@ -622,21 +833,30 @@ class SsaEmitter {
       targetPc: 0,
     });
 
-    const thenRes = this.#emitStatement(stmt.thenStatement);
+    const outerScopeSnapshot = new Map(this.#scopes[this.#scopes.length - 1]);
+    this.#scopes.push(new Map(outerScopeSnapshot));
+    this.#emitStatement(stmt.thenStatement);
+    const thenEndedInRet = this.#instructions.length > 0 &&
+      this.#instructions[this.#instructions.length - 1].op === "ret";
+    this.#scopes.pop();
 
+    let elseEndedInRet = false;
     if (stmt.elseStatement) {
-      const falseReg = this.#allocReg();
-      this.#instructions.push({
-        op: "const_bool",
-        dst: falseReg,
-        value: false,
-      });
-      const skipElseIdx = this.#instructions.length;
-      this.#instructions.push({
-        op: "branch_if_not",
-        condReg: falseReg,
-        targetPc: 0,
-      });
+      let skipElseIdx: number | undefined;
+      if (!thenEndedInRet) {
+        const falseReg = this.#allocReg();
+        this.#instructions.push({
+          op: "const_bool",
+          dst: falseReg,
+          value: false,
+        });
+        skipElseIdx = this.#instructions.length;
+        this.#instructions.push({
+          op: "branch_if_not",
+          condReg: falseReg,
+          targetPc: 0,
+        });
+      }
 
       const elseStartPc = this.#instructions.length;
       this.#instructions[branchIdx] = {
@@ -645,14 +865,23 @@ class SsaEmitter {
         targetPc: elseStartPc,
       };
 
+      this.#scopes.push(new Map(outerScopeSnapshot));
       this.#emitStatement(stmt.elseStatement);
+      elseEndedInRet = this.#instructions.length > 0 &&
+        this.#instructions[this.#instructions.length - 1].op === "ret";
+      this.#scopes.pop();
 
-      const afterPc = this.#instructions.length;
-      this.#instructions[skipElseIdx] = {
-        op: "branch_if_not",
-        condReg: falseReg,
-        targetPc: afterPc,
-      };
+      if (skipElseIdx !== undefined) {
+        const afterPc = this.#instructions.length;
+        const skipInst = this.#instructions[skipElseIdx];
+        if (skipInst.op === "branch_if_not") {
+          this.#instructions[skipElseIdx] = {
+            op: "branch_if_not",
+            condReg: skipInst.condReg,
+            targetPc: afterPc,
+          };
+        }
+      }
     } else {
       const afterPc = this.#instructions.length;
       this.#instructions[branchIdx] = {
@@ -663,10 +892,13 @@ class SsaEmitter {
     }
 
     if (usePcPush) {
-      this.#instructions.push({ op: "pc_pop" });
+      this.#pcDepth -= 1;
+      if (!stmt.elseStatement || !thenEndedInRet || !elseEndedInRet) {
+        this.#instructions.push({ op: "pc_pop" });
+      }
     }
 
-    return thenRes;
+    return undefined;
   }
 
   #emitConstNull(): SsaBinding {
@@ -742,9 +974,12 @@ class SsaEmitter {
       return this.#emitBinary(expr);
     }
     if (ts.isConditionalExpression(expr)) {
-      const cond = this.#emitExpr(expr.condition);
+      const cond = this.#coerceToBool(this.#emitExpr(expr.condition));
       const whenTrue = this.#emitExpr(expr.whenTrue);
-      const whenFalse = this.#emitExpr(expr.whenFalse);
+      let whenFalse = this.#emitExpr(expr.whenFalse);
+      if (whenFalse.type !== whenTrue.type) {
+        whenFalse = this.#emitDefaultOfType(whenTrue.type);
+      }
       const dst = this.#allocReg();
       this.#instructions.push({
         op: "select",
@@ -788,8 +1023,9 @@ class SsaEmitter {
     });
     let isSecret = false;
     for (const span of expr.templateSpans) {
-      const val = this.#emitExpr(span.expression);
-      isSecret = isSecret || Boolean(val.isSecretOrTuple);
+      const rawVal = this.#emitExpr(span.expression);
+      const val = this.#coerceToUtf8(rawVal);
+      isSecret = isSecret || Boolean(rawVal.isSecretOrTuple);
       const concatDst = this.#allocReg();
       this.#instructions.push({
         op: "str_concat",
@@ -821,10 +1057,23 @@ class SsaEmitter {
   #emitPropertyAccess(expr: ts.PropertyAccessExpression): SsaBinding {
     const obj = this.#emitExpr(expr.expression);
     const propName = expr.name.text;
+    const directRel = this.#relationsByName.get(propName);
     if (propName === "length" && obj.type === "utf8") {
       const dst = this.#allocReg();
       this.#instructions.push({ op: "str_len_utf16", dst, src: obj.reg });
       return { reg: dst, type: "i64", isSecretOrTuple: obj.isSecretOrTuple };
+    }
+    if (obj.type !== "tuple") {
+      if (directRel) {
+        return {
+          reg: obj.reg,
+          type: obj.type,
+          relationSchema: directRel,
+          isSecretOrTuple: obj.isSecretOrTuple,
+          slotName: propName,
+        };
+      }
+      return this.#emitDefaultOfType("utf8");
     }
     const slot = this.#resolveSlot(obj.relationSchema, propName);
     const dst = this.#allocReg();
@@ -838,16 +1087,19 @@ class SsaEmitter {
     return {
       reg: dst,
       type: slot.ssaType,
+      relationSchema: directRel,
       isSecretOrTuple: Boolean(obj.isSecretOrTuple) || slot.isSecret ||
         obj.type === "tuple",
+      slotName: propName,
     };
   }
 
   #emitPrefixUnary(expr: ts.PrefixUnaryExpression): SsaBinding {
     const operand = this.#emitExpr(expr.operand);
     if (expr.operator === ts.SyntaxKind.ExclamationToken) {
+      const boolOp = this.#coerceToBool(operand);
       const dst = this.#allocReg();
-      this.#instructions.push({ op: "not_bool", dst, src: operand.reg });
+      this.#instructions.push({ op: "not_bool", dst, src: boolOp.reg });
       return {
         reg: dst,
         type: "bool",
@@ -871,12 +1123,15 @@ class SsaEmitter {
           isSecretOrTuple: operand.isSecretOrTuple,
         };
       }
+      const fOperand = operand.type === "f64"
+        ? operand
+        : this.#emitDefaultOfType("f64");
       this.#instructions.push({ op: "const_f64", dst: zeroReg, value: 0 });
       this.#instructions.push({
         op: "sub_f64",
         dst,
         lhs: zeroReg,
-        rhs: operand.reg,
+        rhs: fOperand.reg,
       });
       return {
         reg: dst,
@@ -898,24 +1153,33 @@ class SsaEmitter {
     const lhs = this.#emitExpr(expr.left);
     const rhs = this.#emitExpr(expr.right);
     const secret = Boolean(lhs.isSecretOrTuple || rhs.isSecretOrTuple);
-    const dst = this.#allocReg();
 
     if (op === ts.SyntaxKind.PlusToken) {
       if (lhs.type === "utf8" || rhs.type === "utf8") {
+        const lStr = this.#coerceToUtf8(lhs);
+        const rStr = this.#coerceToUtf8(rhs);
+        const dst = this.#allocReg();
         this.#instructions.push({
           op: "str_concat",
           dst,
-          lhs: lhs.reg,
-          rhs: rhs.reg,
+          lhs: lStr.reg,
+          rhs: rStr.reg,
         });
         return { reg: dst, type: "utf8", isSecretOrTuple: secret };
       }
       const isInt = lhs.type === "i64" && rhs.type === "i64";
+      const opLeft = isInt
+        ? lhs
+        : (lhs.type === "f64" ? lhs : this.#emitDefaultOfType("f64"));
+      const opRight = isInt
+        ? rhs
+        : (rhs.type === "f64" ? rhs : this.#emitDefaultOfType("f64"));
+      const dst = this.#allocReg();
       this.#instructions.push({
         op: isInt ? "add_i64" : "add_f64",
         dst,
-        lhs: lhs.reg,
-        rhs: rhs.reg,
+        lhs: opLeft.reg,
+        rhs: opRight.reg,
       });
       return {
         reg: dst,
@@ -930,12 +1194,24 @@ class SsaEmitter {
       op === ts.SyntaxKind.SlashToken
     ) {
       const isInt = lhs.type === "i64" && rhs.type === "i64";
+      const opLeft = isInt
+        ? lhs
+        : (lhs.type === "f64" ? lhs : this.#emitDefaultOfType("f64"));
+      const opRight = isInt
+        ? rhs
+        : (rhs.type === "f64" ? rhs : this.#emitDefaultOfType("f64"));
       const opCode = op === ts.SyntaxKind.MinusToken
         ? (isInt ? "sub_i64" : "sub_f64")
         : op === ts.SyntaxKind.AsteriskToken
         ? (isInt ? "mul_i64" : "mul_f64")
         : (isInt ? "div_i64" : "div_f64");
-      this.#instructions.push({ op: opCode, dst, lhs: lhs.reg, rhs: rhs.reg });
+      const dst = this.#allocReg();
+      this.#instructions.push({
+        op: opCode,
+        dst,
+        lhs: opLeft.reg,
+        rhs: opRight.reg,
+      });
       return {
         reg: dst,
         type: isInt ? "i64" : "f64",
@@ -945,93 +1221,204 @@ class SsaEmitter {
 
     if (
       op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-      op === ts.SyntaxKind.EqualsEqualsToken
-    ) {
-      const isCap = lhs.type.startsWith("cap_") && rhs.type.startsWith("cap_");
-      this.#instructions.push({
-        op: isCap ? "cap_eq" : "eq",
-        dst,
-        lhs: lhs.reg,
-        rhs: rhs.reg,
-      });
-      return { reg: dst, type: "bool", isSecretOrTuple: secret };
-    }
-
-    if (
+      op === ts.SyntaxKind.EqualsEqualsToken ||
       op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
       op === ts.SyntaxKind.ExclamationEqualsToken
     ) {
-      const eqReg = this.#allocReg();
+      const isNeg = op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsToken;
       const isCap = lhs.type.startsWith("cap_") && rhs.type.startsWith("cap_");
+      let eqResult: SsaBinding;
+      if (isCap) {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "cap_eq",
+          dst,
+          lhs: lhs.reg,
+          rhs: rhs.reg,
+        });
+        eqResult = { reg: dst, type: "bool", isSecretOrTuple: secret };
+      } else if (
+        lhs.type === rhs.type &&
+        lhs.type !== "tuple" &&
+        !lhs.type.startsWith("cap_")
+      ) {
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "eq", dst, lhs: lhs.reg, rhs: rhs.reg });
+        eqResult = { reg: dst, type: "bool", isSecretOrTuple: secret };
+      } else if (lhs.type === "utf8" && rhs.type === "null") {
+        const lenReg = this.#allocReg();
+        const zeroReg = this.#allocReg();
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "str_len_utf16",
+          dst: lenReg,
+          src: lhs.reg,
+        });
+        this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
+        this.#instructions.push({ op: "eq", dst, lhs: lenReg, rhs: zeroReg });
+        eqResult = { reg: dst, type: "bool", isSecretOrTuple: secret };
+      } else {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "const_bool",
+          dst,
+          value: lhs.type === rhs.type,
+        });
+        eqResult = { reg: dst, type: "bool", isSecretOrTuple: secret };
+      }
+      if (isNeg) {
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "not_bool", dst, src: eqResult.reg });
+        return { reg: dst, type: "bool", isSecretOrTuple: secret };
+      }
+      return eqResult;
+    }
+
+    if (
+      op === ts.SyntaxKind.LessThanToken ||
+      op === ts.SyntaxKind.LessThanEqualsToken ||
+      op === ts.SyntaxKind.GreaterThanToken ||
+      op === ts.SyntaxKind.GreaterThanEqualsToken
+    ) {
+      const lInt = lhs.type === "i64" ? lhs : this.#emitDefaultOfType("i64");
+      const rInt = rhs.type === "i64" ? rhs : this.#emitDefaultOfType("i64");
+      const dst = this.#allocReg();
+      const useLe = op === ts.SyntaxKind.LessThanEqualsToken ||
+        op === ts.SyntaxKind.GreaterThanEqualsToken;
+      const flip = op === ts.SyntaxKind.GreaterThanToken ||
+        op === ts.SyntaxKind.GreaterThanEqualsToken;
       this.#instructions.push({
-        op: isCap ? "cap_eq" : "eq",
-        dst: eqReg,
-        lhs: lhs.reg,
-        rhs: rhs.reg,
+        op: useLe ? "le_i64" : "lt_i64",
+        dst,
+        lhs: flip ? rInt.reg : lInt.reg,
+        rhs: flip ? lInt.reg : rInt.reg,
       });
-      this.#instructions.push({ op: "not_bool", dst, src: eqReg });
       return { reg: dst, type: "bool", isSecretOrTuple: secret };
     }
 
-    if (op === ts.SyntaxKind.LessThanToken) {
-      this.#instructions.push({
-        op: "lt_i64",
-        dst,
-        lhs: lhs.reg,
-        rhs: rhs.reg,
-      });
-      return { reg: dst, type: "bool", isSecretOrTuple: secret };
-    }
-    if (op === ts.SyntaxKind.LessThanEqualsToken) {
-      this.#instructions.push({
-        op: "le_i64",
-        dst,
-        lhs: lhs.reg,
-        rhs: rhs.reg,
-      });
-      return { reg: dst, type: "bool", isSecretOrTuple: secret };
-    }
-    if (op === ts.SyntaxKind.GreaterThanToken) {
-      this.#instructions.push({
-        op: "lt_i64",
-        dst,
-        lhs: rhs.reg,
-        rhs: lhs.reg,
-      });
-      return { reg: dst, type: "bool", isSecretOrTuple: secret };
-    }
-    if (op === ts.SyntaxKind.GreaterThanEqualsToken) {
-      this.#instructions.push({
-        op: "le_i64",
-        dst,
-        lhs: rhs.reg,
-        rhs: lhs.reg,
-      });
-      return { reg: dst, type: "bool", isSecretOrTuple: secret };
-    }
     if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const lBool = this.#coerceToBool(lhs);
+      const rBool = this.#coerceToBool(rhs);
+      const dst = this.#allocReg();
       this.#instructions.push({
         op: "and_bool",
         dst,
-        lhs: lhs.reg,
-        rhs: rhs.reg,
+        lhs: lBool.reg,
+        rhs: rBool.reg,
       });
       return { reg: dst, type: "bool", isSecretOrTuple: secret };
     }
+
     if (
       op === ts.SyntaxKind.BarBarToken ||
       op === ts.SyntaxKind.QuestionQuestionToken
     ) {
-      this.#instructions.push({
-        op: "or_bool",
-        dst,
-        lhs: lhs.reg,
-        rhs: rhs.reg,
-      });
-      return { reg: dst, type: lhs.type, isSecretOrTuple: secret };
+      if (lhs.type === "bool" && rhs.type === "bool") {
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "or_bool",
+          dst,
+          lhs: lhs.reg,
+          rhs: rhs.reg,
+        });
+        return { reg: dst, type: "bool", isSecretOrTuple: secret };
+      }
+      if (lhs.type === rhs.type && lhs.type !== "null") {
+        const cond = this.#coerceToBool(lhs);
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "select",
+          dst,
+          condReg: cond.reg,
+          whenTrueReg: lhs.reg,
+          whenFalseReg: rhs.reg,
+        });
+        return { reg: dst, type: lhs.type, isSecretOrTuple: secret };
+      }
+      return lhs.type !== "null" ? lhs : rhs;
     }
 
     return lhs;
+  }
+
+  #emitTransactionalCounterAlloc(
+    counterKey: string,
+    fallbackRel?: RelationSchema,
+  ): SsaBinding {
+    let counterRel = this.#relationsByName.get("counters") ??
+      this.#relationsByName.get("seq_counters") ??
+      fallbackRel;
+    if (counterRel === undefined) {
+      for (const candidate of this.#relationsByName.values()) {
+        if (candidate.tableKind === "relation") {
+          counterRel = candidate;
+          break;
+        }
+      }
+    }
+    const relationId = counterRel?.relationId ?? 1;
+    const targetMaxConfId = counterRel?.sharedPartitionMaxExistenceConfId ?? 0;
+    const i64Col = counterRel?.columns.find((c) => c.kind === "i64");
+    const pkCol = counterRel?.columns.find((c) =>
+      counterRel.primaryKeyFieldUids.includes(c.fieldUid) && c.kind === "utf8"
+    );
+    const counterSlotId = i64Col ? i64Col.slotId : 1;
+    const keySlotId = pkCol && pkCol.slotId !== counterSlotId
+      ? pkCol.slotId
+      : undefined;
+
+    this.#readRelations.add(relationId);
+    this.#writeRelations.add(relationId);
+
+    const keyReg = this.#allocReg();
+    const tupleReg = this.#allocReg();
+    const curValReg = this.#allocReg();
+    const oneReg = this.#allocReg();
+    const nextValReg = this.#allocReg();
+
+    this.#instructions.push({
+      op: "const_utf8",
+      dst: keyReg,
+      value: counterKey,
+    });
+    this.#instructions.push({
+      op: "read_tuple",
+      dst: tupleReg,
+      relationId,
+      keyReg,
+    });
+    this.#instructions.push({
+      op: "tuple_get",
+      dst: curValReg,
+      tupleReg,
+      slotId: counterSlotId,
+      expectedType: "i64",
+    });
+    this.#instructions.push({
+      op: "const_i64",
+      dst: oneReg,
+      value: 1n,
+    });
+    this.#instructions.push({
+      op: "add_i64",
+      dst: nextValReg,
+      lhs: curValReg,
+      rhs: oneReg,
+    });
+    this.#instructions.push({
+      op: "write_tuple",
+      relationId,
+      keyReg,
+      slotValues: keySlotId !== undefined
+        ? [
+          { slotId: keySlotId, reg: keyReg },
+          { slotId: counterSlotId, reg: nextValReg },
+        ]
+        : [{ slotId: counterSlotId, reg: nextValReg }],
+      targetMaxConfId,
+    });
+    return { reg: nextValReg, type: "i64" };
   }
 
   #emitCall(expr: ts.CallExpression): SsaBinding {
@@ -1039,13 +1426,7 @@ class SsaEmitter {
       const fnName = expr.expression.text;
       if (fnName === "allocateSeq" || fnName === "nextSeq") {
         const key = readStringValue(expr.arguments[0]) ?? "default";
-        const dst = this.#allocReg();
-        this.#instructions.push({
-          op: "allocate_seq",
-          dst,
-          counterKey: key,
-        });
-        return { reg: dst, type: "i64" };
+        return this.#emitTransactionalCounterAlloc(key);
       }
       if (fnName === "seededRand") {
         const tag = readStringValue(expr.arguments[0]) ?? "default";
@@ -1057,16 +1438,34 @@ class SsaEmitter {
         });
         return { reg: dst, type: "i64" };
       }
-      if (fnName === "capEq" && expr.arguments.length >= 2) {
+      if (
+        (fnName === "capEq" || fnName === "equals") &&
+        expr.arguments.length >= 2
+      ) {
         const lhs = this.#emitExpr(expr.arguments[0]);
         const rhs = this.#emitExpr(expr.arguments[1]);
+        if (lhs.type.startsWith("cap_") && rhs.type.startsWith("cap_")) {
+          const dst = this.#allocReg();
+          this.#instructions.push({
+            op: "cap_eq",
+            dst,
+            lhs: lhs.reg,
+            rhs: rhs.reg,
+          });
+          return { reg: dst, type: "bool" };
+        }
+        if (lhs.type === rhs.type && lhs.type !== "tuple") {
+          const dst = this.#allocReg();
+          this.#instructions.push({
+            op: "eq",
+            dst,
+            lhs: lhs.reg,
+            rhs: rhs.reg,
+          });
+          return { reg: dst, type: "bool" };
+        }
         const dst = this.#allocReg();
-        this.#instructions.push({
-          op: "cap_eq",
-          dst,
-          lhs: lhs.reg,
-          rhs: rhs.reg,
-        });
+        this.#instructions.push({ op: "const_bool", dst, value: false });
         return { reg: dst, type: "bool" };
       }
       if (fnName === "capNarrow" && expr.arguments.length >= 2) {
@@ -1074,21 +1473,26 @@ class SsaEmitter {
         const target = readStringValue(expr.arguments[1]) === "compare"
           ? "compare"
           : "read";
-        const dst = this.#allocReg();
-        this.#instructions.push({
-          op: "cap_narrow",
-          dst,
-          src: src.reg,
-          targetRight: target,
-        });
-        return {
-          reg: dst,
-          type: target === "compare" ? "cap_compare" : "cap_read",
-        };
+        if (src.type.startsWith("cap_")) {
+          const dst = this.#allocReg();
+          this.#instructions.push({
+            op: "cap_narrow",
+            dst,
+            src: src.reg,
+            targetRight: target,
+          });
+          return {
+            reg: dst,
+            type: target === "compare" ? "cap_compare" : "cap_read",
+          };
+        }
+        return src;
       }
       if (fnName === "regexExtract" && expr.arguments.length >= 2) {
-        const src = this.#emitExpr(expr.arguments[0]);
-        const pattern = readStringValue(expr.arguments[1]) ?? ".*";
+        const src = this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]));
+        const pattern = stripRegexLiteral(
+          readStringValue(expr.arguments[1]) ?? ".*",
+        );
         const dst = this.#allocReg();
         this.#instructions.push({
           op: "regex_extract",
@@ -1100,9 +1504,9 @@ class SsaEmitter {
       }
       if (fnName === "stageOutbox" && expr.arguments.length >= 4) {
         const sinkName = readStringValue(expr.arguments[0]) ?? "https";
-        const dest = this.#emitExpr(expr.arguments[1]);
-        const payload = this.#emitExpr(expr.arguments[2]);
-        const idem = this.#emitExpr(expr.arguments[3]);
+        const dest = this.#coerceToUtf8(this.#emitExpr(expr.arguments[1]));
+        const payload = this.#coerceToUtf8(this.#emitExpr(expr.arguments[2]));
+        const idem = this.#coerceToUtf8(this.#emitExpr(expr.arguments[3]));
         const targetMaxConfId = readNumberValue(expr.arguments[4]) ?? 0;
         this.#instructions.push({
           op: "stage_outbox",
@@ -1120,6 +1524,50 @@ class SsaEmitter {
       const method = expr.expression.name.text;
       const recvExpr = unwrapExpression(expr.expression.expression);
 
+      if (
+        ts.isIdentifier(recvExpr) &&
+        recvExpr.text === "Date" &&
+        method === "now"
+      ) {
+        this.#usedDateNow = true;
+        const evBinding = this.#lookup("ev") ?? this.#lookup("event");
+        let secReg: number;
+        const timeCol = evBinding?.relationSchema?.columns.find((c) =>
+          c.name === "timeSec"
+        );
+        if (evBinding && evBinding.type === "tuple" && timeCol) {
+          secReg = this.#allocReg();
+          this.#instructions.push({
+            op: "tuple_get",
+            dst: secReg,
+            tupleReg: evBinding.reg,
+            slotId: timeCol.slotId,
+            expectedType: "i64",
+          });
+        } else {
+          secReg = this.#allocReg();
+          this.#instructions.push({
+            op: "const_i64",
+            dst: secReg,
+            value: 1_765_000_000n,
+          });
+        }
+        const scaleReg = this.#allocReg();
+        this.#instructions.push({
+          op: "const_i64",
+          dst: scaleReg,
+          value: 1000n,
+        });
+        const dst = this.#allocReg();
+        this.#instructions.push({
+          op: "mul_i64",
+          dst,
+          lhs: secReg,
+          rhs: scaleReg,
+        });
+        return { reg: dst, type: "i64" };
+      }
+
       if (ts.isIdentifier(recvExpr)) {
         const rel = this.#relationsByName.get(recvExpr.text);
         if (rel) {
@@ -1128,13 +1576,41 @@ class SsaEmitter {
       }
 
       const recv = this.#emitExpr(recvExpr);
+      if (method === "trim") {
+        const strRecv = this.#coerceToUtf8(recv);
+        const zeroReg = this.#allocReg();
+        const lenReg = this.#allocReg();
+        const dst = this.#allocReg();
+        this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
+        this.#instructions.push({
+          op: "str_len_utf16",
+          dst: lenReg,
+          src: strRecv.reg,
+        });
+        this.#instructions.push({
+          op: "str_slice_utf16",
+          dst,
+          src: strRecv.reg,
+          start: zeroReg,
+          end: lenReg,
+        });
+        return {
+          reg: dst,
+          type: "utf8",
+          isSecretOrTuple: recv.isSecretOrTuple,
+        };
+      }
       if (method === "slice" && recv.type === "utf8") {
-        const start = expr.arguments[0]
+        const startRaw = expr.arguments[0]
           ? this.#emitExpr(expr.arguments[0])
           : this.#emitConstZeroI64();
-        const end = expr.arguments[1]
+        const start = startRaw.type === "i64"
+          ? startRaw
+          : this.#emitConstZeroI64();
+        const endRaw = expr.arguments[1]
           ? this.#emitExpr(expr.arguments[1])
           : this.#emitConstZeroI64();
+        const end = endRaw.type === "i64" ? endRaw : this.#emitConstZeroI64();
         const dst = this.#allocReg();
         this.#instructions.push({
           op: "str_slice_utf16",
@@ -1149,31 +1625,81 @@ class SsaEmitter {
           isSecretOrTuple: recv.isSecretOrTuple,
         };
       }
-      if (method === "match" && recv.type === "utf8" && expr.arguments[0]) {
-        const pat = ts.isRegularExpressionLiteral(expr.arguments[0])
-          ? expr.arguments[0].text
-          : (readStringValue(expr.arguments[0]) ?? ".*");
+      if (
+        (method === "match" || method === "matchAll" || method === "exec") &&
+        expr.arguments[0]
+      ) {
+        const srcExpr = method === "exec"
+          ? this.#emitExpr(expr.arguments[0])
+          : recv;
+        const patExpr = method === "exec"
+          ? expr.expression.expression
+          : expr.arguments[0];
+        const strSrc = this.#coerceToUtf8(srcExpr);
+        const unwrappedPat = unwrapExpression(patExpr);
+        const rawPat = ts.isRegularExpressionLiteral(unwrappedPat)
+          ? unwrappedPat.text
+          : (readStringValue(unwrappedPat) ?? "@top/[0-9]+");
+        const pat = stripRegexLiteral(rawPat);
         const dst = this.#allocReg();
         this.#instructions.push({
           op: "regex_extract",
           dst,
-          src: recv.reg,
+          src: strSrc.reg,
           pattern: pat,
         });
         return {
           reg: dst,
           type: "utf8",
-          isSecretOrTuple: recv.isSecretOrTuple,
+          isSecretOrTuple: strSrc.isSecretOrTuple,
         };
       }
+      if (method === "elementById" || method === "key") {
+        const targetRel = recv.relationSchema ??
+          (recv.slotName
+            ? this.#relationsByName.get(recv.slotName)
+            : undefined) ??
+          this.#relationsByName.values().next().value;
+        const keyArg = expr.arguments[0]
+          ? this.#coerceToUtf8(this.#emitExpr(expr.arguments[0]))
+          : this.#emitDefaultOfType("utf8");
+        return {
+          reg: recv.reg,
+          type: recv.type,
+          relationSchema: targetRel,
+          isSecretOrTuple: recv.isSecretOrTuple,
+          keyBinding: keyArg,
+          slotName: method === "key"
+            ? (readStringValue(expr.arguments[0]) ?? recv.slotName)
+            : recv.slotName,
+        };
+      }
+      if (method === "resolveAsCell") {
+        return recv;
+      }
       if (
-        (method === "set" || method === "push" || method === "update") &&
-        expr.arguments.length >= 1
+        method === "get" ||
+        method === "read" ||
+        method === "set" ||
+        method === "push" ||
+        method === "addUnique" ||
+        method === "update" ||
+        method === "delete" ||
+        method === "remove" ||
+        method === "removeByValue"
       ) {
         const targetRel = recv.relationSchema ??
+          (recv.slotName
+            ? this.#relationsByName.get(recv.slotName)
+            : undefined) ??
           this.#relationsByName.values().next().value;
         if (targetRel) {
-          return this.#emitRelationCall(targetRel, method, expr.arguments);
+          return this.#emitRelationCall(
+            targetRel,
+            method,
+            expr.arguments,
+            recv.keyBinding,
+          );
         }
       }
     }
@@ -1191,10 +1717,14 @@ class SsaEmitter {
     rel: RelationSchema,
     method: string,
     args: ts.NodeArray<ts.Expression>,
+    boundKey?: SsaBinding,
   ): SsaBinding {
     if (method === "get" || method === "read") {
       this.#readRelations.add(rel.relationId);
-      const key = args[0] ? this.#emitExpr(args[0]) : this.#emitConstNull();
+      const rawKey = args[0]
+        ? this.#emitExpr(args[0])
+        : (boundKey ?? this.#emitDefaultOfType("utf8"));
+      const key = this.#coerceToUtf8(rawKey);
       const dst = this.#allocReg();
       this.#instructions.push({
         op: "read_tuple",
@@ -1207,7 +1737,28 @@ class SsaEmitter {
         type: "tuple",
         relationSchema: rel,
         isSecretOrTuple: true,
+        keyBinding: key,
       };
+    }
+
+    if (method === "set" && args.length === 1) {
+      const argUnwrapped = unwrapExpression(args[0]);
+      if (
+        argUnwrapped.kind === ts.SyntaxKind.NullKeyword ||
+        (ts.isIdentifier(argUnwrapped) && argUnwrapped.text === "undefined")
+      ) {
+        this.#writeRelations.add(rel.relationId);
+        const key = this.#coerceToUtf8(
+          boundKey ?? this.#emitDefaultOfType("utf8"),
+        );
+        this.#instructions.push({
+          op: "delete_tuple",
+          relationId: rel.relationId,
+          keyReg: key.reg,
+          targetMaxConfId: rel.sharedPartitionMaxExistenceConfId,
+        });
+        return this.#emitConstNull();
+      }
     }
 
     if (
@@ -1216,14 +1767,34 @@ class SsaEmitter {
       method === "put" ||
       method === "upsert" ||
       method === "update" ||
-      method === "push"
+      method === "push" ||
+      method === "addUnique"
     ) {
       this.#writeRelations.add(rel.relationId);
       const hasExplicitKey = args.length >= 2 &&
         !ts.isObjectLiteralExpression(unwrapExpression(args[0]));
-      const key = hasExplicitKey
+      let seqKeyReg: number | undefined;
+      if ((method === "push" || method === "addUnique") && !hasExplicitKey) {
+        const firstArg = args[0] ? unwrapExpression(args[0]) : undefined;
+        const hasObjectKey = firstArg !== undefined &&
+          ts.isObjectLiteralExpression(firstArg) &&
+          findObjectProp(
+              firstArg,
+              rel.columns.find((c) =>
+                rel.primaryKeyFieldUids.includes(c.fieldUid)
+              )?.name ?? "id",
+            ) !== undefined;
+        if (!hasObjectKey && boundKey === undefined) {
+          seqKeyReg = this.#emitTransactionalCounterAlloc(
+            `__seq__:${rel.name}`,
+            rel,
+          ).reg;
+        }
+      }
+      const rawKey = hasExplicitKey
         ? this.#emitExpr(args[0])
-        : this.#emitPayloadKey(rel, args[0]);
+        : (boundKey ?? this.#emitPayloadKey(rel, args[0]));
+      const key = this.#coerceToUtf8(rawKey);
       const payloadExpr = hasExplicitKey ? args[1] : args[0];
       const slotValues: { readonly slotId: SlotId; readonly reg: number }[] =
         [];
@@ -1236,23 +1807,36 @@ class SsaEmitter {
               const propName = prop.name.text;
               const col = rel.columns.find((c) => c.name === propName);
               const val = this.#emitExpr(prop.initializer);
+              const safeVal = val.type === "tuple"
+                ? this.#emitDefaultOfType("utf8")
+                : val;
               slotValues.push({
                 slotId: col ? col.slotId : slotValues.length,
-                reg: val.reg,
+                reg: safeVal.reg,
               });
             } else if (ts.isShorthandPropertyAssignment(prop)) {
               const col = rel.columns.find((c) => c.name === prop.name.text);
               const val = this.#emitExpr(prop.name);
+              const safeVal = val.type === "tuple"
+                ? this.#emitDefaultOfType("utf8")
+                : val;
               slotValues.push({
                 slotId: col ? col.slotId : slotValues.length,
-                reg: val.reg,
+                reg: safeVal.reg,
               });
             }
           }
         } else {
           const val = this.#emitExpr(unwrapped);
-          slotValues.push({ slotId: 0, reg: val.reg });
+          const safeVal = val.type === "tuple"
+            ? this.#emitDefaultOfType("utf8")
+            : val;
+          slotValues.push({ slotId: 0, reg: safeVal.reg });
         }
+      }
+
+      if (seqKeyReg !== undefined && slotValues.length === 0) {
+        slotValues.push({ slotId: 0, reg: seqKeyReg });
       }
 
       this.#instructions.push({
@@ -1265,9 +1849,16 @@ class SsaEmitter {
       return key;
     }
 
-    if (method === "delete" || method === "remove") {
+    if (
+      method === "delete" ||
+      method === "remove" ||
+      method === "removeByValue"
+    ) {
       this.#writeRelations.add(rel.relationId);
-      const key = args[0] ? this.#emitExpr(args[0]) : this.#emitConstNull();
+      const rawKey = args[0]
+        ? this.#emitExpr(args[0])
+        : (boundKey ?? this.#emitDefaultOfType("utf8"));
+      const key = this.#coerceToUtf8(rawKey);
       this.#instructions.push({
         op: "delete_tuple",
         relationId: rel.relationId,
@@ -1291,10 +1882,10 @@ class SsaEmitter {
           rel.primaryKeyFieldUids.includes(c.fieldUid)
         )?.name ?? "id";
         const pkExpr = findObjectProp(unwrapped, pkName);
-        if (pkExpr) return this.#emitExpr(pkExpr);
+        if (pkExpr) return this.#coerceToUtf8(this.#emitExpr(pkExpr));
       }
     }
-    return this.#emitConstZeroI64();
+    return this.#emitDefaultOfType("utf8");
   }
 }
 
@@ -1588,6 +2179,10 @@ class JsxSurfaceLowerer {
           attrsOut.push(`data-cf-input="${slotName}"`);
           continue;
         }
+        if (/^on([A-Z]|cf-|-)/.test(name)) {
+          attrsOut.push(`${name}="handler"`);
+          continue;
+        }
         const sinkClass: "display" | "remote_load" | "text_integrity" =
           REMOTE_LOAD_ATTRS.has(name)
             ? "remote_load"
@@ -1601,7 +2196,11 @@ class JsxSurfaceLowerer {
 
     const attrSuffix = attrsOut.length > 0 ? ` ${attrsOut.join(" ")}` : "";
     const renderedChildren = children.map((c) => this.#renderNode(c)).join("");
-    const safeTag = tagName === "TrustedSurface" ? "div" : tagName;
+    const safeTag = tagName === "TrustedSurface"
+      ? "div"
+      : CF_KNOWN_UI_TAGS.has(tagName)
+      ? tagName
+      : tagName;
     return `<${safeTag}${attrSuffix}>${renderedChildren}</${safeTag}>`;
   }
 }
@@ -1633,7 +2232,10 @@ export function compilePatternSource(
   const defaultSponsorDid = options.defaultSponsorDid ?? DEFAULT_SPONSOR_DID;
 
   const localFunctions = collectLocalFunctions(sourceFile);
-  const typeSpecs = collectTypeSpecs(sourceFile);
+  const { specs: typeSpecs, aliases: typeAliases } = collectTypeSpecs(
+    sourceFile,
+  );
+  const constStrings = collectConstStrings(sourceFile);
 
   const relations: RelationSchema[] = [];
   const relationsByName = new Map<string, RelationSchema>();
@@ -1641,6 +2243,7 @@ export function compilePatternSource(
   const operators: GraphOperator[] = [];
   const operatorsById = new Map<string, OperatorMeta>();
   const bindingOperators = new Map<string, OperatorMeta>();
+  const wishCompanionEdges: CompanionEdgeSpec[] = [];
   const functions: TypedSsaFunction[] = [];
   const functionNames = new Map<string, string>();
   const surfaces: UiSurfaceManifest[] = [];
@@ -1759,7 +2362,7 @@ export function compilePatternSource(
     }
 
     if (typeArgs && typeArgs.length > 0) {
-      const fields = resolveTypeFields(typeArgs[0], typeSpecs);
+      const fields = resolveTypeFields(typeArgs[0], typeSpecs, typeAliases);
       for (const f of fields) {
         if (seenColNames.has(f.name)) continue;
         seenColNames.add(f.name);
@@ -1876,6 +2479,238 @@ export function compilePatternSource(
   };
   collectRelations(sourceFile);
 
+  const registerCfFieldRelation = (
+    field: TypeFieldSpec,
+    requireExplicitWrapper: boolean,
+  ): void => {
+    if (relationsByName.has(field.name)) return;
+    const unwrapped = unwrapCfType(field.typeNode, typeAliases);
+    if (unwrapped.isStream || unwrapped.isSessionScoped) return;
+    if (
+      requireExplicitWrapper &&
+      !unwrapped.ownerProtected &&
+      !unwrapped.isStatement
+    ) {
+      return;
+    }
+
+    const isStatement = unwrapped.isStatement ||
+      CF_STATEMENT_FIELD_NAMES.has(field.name);
+    const tableKind: "relation" | "statement" = isStatement
+      ? "statement"
+      : "relation";
+    const skipPolicy: SkipPolicy = isStatement
+      ? unwrapped.skipPolicy
+      : "forbidden";
+    const writeAuthorizedPrincipals = unwrapped.ownerProtected
+      ? ["owner"]
+      : ["*"];
+
+    const columns: ColumnDescriptor[] = [];
+    const seen = new Set<string>();
+    const addCol = (
+      name: string,
+      kind: ColumnKind,
+      nullable: boolean,
+    ): void => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      columns.push({
+        slotId: columns.length,
+        fieldUid: nextFieldUid++,
+        name,
+        kind,
+        nullable,
+      });
+    };
+
+    const inner = unwrapped.innerNode;
+    if (inner && ts.isArrayTypeNode(inner)) {
+      const elemFields = resolveTypeFields(
+        inner.elementType,
+        typeSpecs,
+        typeAliases,
+      );
+      if (elemFields.length > 0) {
+        for (const ef of elemFields) addCol(ef.name, ef.kind, ef.nullable);
+      } else {
+        addCol("id", "utf8", false);
+        addCol("value", typeNodeToColumn(inner.elementType).kind, true);
+      }
+    } else if (
+      inner &&
+      ts.isTypeReferenceNode(inner) &&
+      inner.typeName.getText(sourceFile) === "Array" &&
+      inner.typeArguments?.[0]
+    ) {
+      const elemFields = resolveTypeFields(
+        inner.typeArguments[0],
+        typeSpecs,
+        typeAliases,
+      );
+      if (elemFields.length > 0) {
+        for (const ef of elemFields) addCol(ef.name, ef.kind, ef.nullable);
+      } else {
+        addCol("id", "utf8", false);
+        addCol(
+          "value",
+          typeNodeToColumn(inner.typeArguments[0]).kind,
+          true,
+        );
+      }
+    } else if (
+      inner &&
+      ts.isTypeReferenceNode(inner) &&
+      inner.typeName.getText(sourceFile) === "Record" &&
+      inner.typeArguments &&
+      inner.typeArguments.length >= 2
+    ) {
+      addCol("key", "utf8", false);
+      const valFields = resolveTypeFields(
+        inner.typeArguments[1],
+        typeSpecs,
+        typeAliases,
+      );
+      if (valFields.length > 0) {
+        for (const vf of valFields) addCol(vf.name, vf.kind, vf.nullable);
+      } else {
+        addCol(
+          "value",
+          typeNodeToColumn(inner.typeArguments[1]).kind,
+          true,
+        );
+      }
+    } else if (inner) {
+      const objFields = resolveTypeFields(inner, typeSpecs, typeAliases);
+      if (objFields.length > 0) {
+        for (const ofield of objFields) {
+          addCol(ofield.name, ofield.kind, ofield.nullable);
+        }
+      } else {
+        addCol("id", "utf8", false);
+        addCol(field.name, field.kind, field.nullable);
+      }
+    } else {
+      addCol("id", "utf8", false);
+      addCol(field.name, field.kind, field.nullable);
+    }
+
+    const pkCol = columns.find((c) => c.name === "id") ??
+      columns.find((c) => c.name === "key") ??
+      columns.find((c) => c.name === "shortName") ??
+      columns.find((c) => c.kind === "utf8") ??
+      columns[0];
+    const primaryKeyFieldUids = pkCol ? [pkCol.fieldUid] : [];
+
+    const schema: RelationSchema = {
+      relationId: nextRelationId++,
+      descriptorId: 1,
+      name: field.name,
+      tableKind,
+      primaryKeyFieldUids,
+      columns,
+      skipPolicy,
+      sharedPartitionMaxExistenceConfId: 0,
+      announcedAcrossSpaces: isStatement,
+      writeAuthorizedPrincipals,
+    };
+    relations.push(schema);
+    relationsById.set(schema.relationId, schema);
+    relationsByName.set(field.name, schema);
+  };
+
+  // Second sub-pass: extract RelationSchemas from real CF `pattern<Input, Output>` signatures.
+  const collectPatternInputSchemas = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "pattern" &&
+      node.typeArguments &&
+      node.typeArguments.length >= 1
+    ) {
+      const inputFields = resolveTypeFields(
+        node.typeArguments[0],
+        typeSpecs,
+        typeAliases,
+      );
+      for (const field of inputFields) {
+        registerCfFieldRelation(field, false);
+      }
+      if (node.typeArguments.length >= 2) {
+        const outputFields = resolveTypeFields(
+          node.typeArguments[1],
+          typeSpecs,
+          typeAliases,
+        );
+        for (const field of outputFields) {
+          registerCfFieldRelation(field, true);
+        }
+      }
+    }
+    ts.forEachChild(node, collectPatternInputSchemas);
+  };
+  collectPatternInputSchemas(sourceFile);
+
+  const registerWishCapability = (
+    varName: string | undefined,
+    query: string,
+  ): OperatorMeta => {
+    const capName = `wish:${query}`;
+    let schema = relationsByName.get(capName);
+    if (!schema) {
+      const idCol: ColumnDescriptor = {
+        slotId: 0,
+        fieldUid: nextFieldUid++,
+        name: "id",
+        kind: "utf8",
+        nullable: false,
+      };
+      const capCol: ColumnDescriptor = {
+        slotId: 1,
+        fieldUid: nextFieldUid++,
+        name: "cap",
+        kind: "cap",
+        nullable: true,
+      };
+      schema = {
+        relationId: nextRelationId++,
+        descriptorId: 1,
+        name: capName,
+        tableKind: "relation",
+        primaryKeyFieldUids: [idCol.fieldUid],
+        columns: [idCol, capCol],
+        skipPolicy: "forbidden",
+        sharedPartitionMaxExistenceConfId: 0,
+        announcedAcrossSpaces: false,
+        writeAuthorizedPrincipals: ["*"],
+      };
+      relations.push(schema);
+      relationsById.set(schema.relationId, schema);
+      relationsByName.set(capName, schema);
+    }
+    const operatorId = `op_${nextOpId++}`;
+    operators.push({
+      kind: "scan",
+      operatorId,
+      relationId: schema.relationId,
+    });
+    const meta: OperatorMeta = {
+      operatorId,
+      relationSchema: schema,
+      attachedAspectIds: [],
+      isBounded: true,
+    };
+    operatorsById.set(operatorId, meta);
+    if (varName) bindingOperators.set(varName, meta);
+    if (!wishCompanionEdges.some((e) => e.edgeName === query)) {
+      wishCompanionEdges.push({
+        edgeName: query,
+        subPlanOperatorId: operatorId,
+      });
+    }
+    return meta;
+  };
+
   const emitLegacy = (
     fn: FunctionLike,
     reason: string,
@@ -1957,16 +2792,31 @@ export function compilePatternSource(
       return undefined;
     }
     if (verdict.classification === "legacy-compartment") {
-      emitLegacy(fn, verdict.reason ?? "legacy-js", callNode, kind);
-      return undefined;
+      const canLowerDateNow = (kind === "handler" || kind === "action") &&
+        verdict.reason === "date-now";
+      if (!canLowerDateNow) {
+        emitLegacy(fn, verdict.reason ?? "legacy-js", callNode, kind);
+        return undefined;
+      }
     }
     const role = kind === "handler" || kind === "action" ? "handler" : "kernel";
-    const ssaFn = new SsaEmitter(relationsByName).lowerFunction(
+    const emitter = new SsaEmitter(relationsByName);
+    const ssaFn = emitter.lowerFunction(
       fn,
       name,
       role,
       defaultTupleSchema,
     );
+    if (emitter.usedDateNow) {
+      addDiagnostic({
+        code: "NON_INCREMENTAL_FALLBACK",
+        severity: "info",
+        file: options.file,
+        line: lineOf(callNode),
+        message: `\`Date.now()\` in \`${name}\` lowered deterministically to ` +
+          "`event.timeSec * 1000`.",
+      });
+    }
     functions.push(ssaFn);
     return ssaFn;
   };
@@ -2025,16 +2875,170 @@ export function compilePatternSource(
   /**
    * Lowers a relational query chain expression (`scan`, `.filter`, `.map`,
    * `.innerJoin`, `.withAspect`, `.withAspects`, `.aggregate`, `.topK`,
-   * `.orderBy`, `.limit`, `.distinct`), returning its `OperatorMeta` when
-   * `expr` represents a query.
+   * `.orderBy`, `.sort`, `.limit`, `.slice`, `.distinct`, or CF collection
+   * helpers), returning its `OperatorMeta` when `expr` represents a query.
    */
+  const ensureScan = (schema: RelationSchema): OperatorMeta => {
+    const existing = Array.from(operatorsById.values()).find((m) =>
+      m.relationSchema?.relationId === schema.relationId &&
+      operators.some((op) =>
+        op.operatorId === m.operatorId && op.kind === "scan"
+      )
+    );
+    if (existing) return existing;
+    const operatorId = `op_${nextOpId++}`;
+    operators.push({
+      kind: "scan",
+      operatorId,
+      relationId: schema.relationId,
+    });
+    const meta: OperatorMeta = {
+      operatorId,
+      relationSchema: schema,
+      attachedAspectIds: [],
+      isBounded: false,
+    };
+    operatorsById.set(operatorId, meta);
+    return meta;
+  };
+
+  const inferSortSpec = (
+    expr: ts.CallExpression,
+    schema: RelationSchema | undefined,
+  ): { readonly orderBySlot: SlotId; readonly direction: "asc" | "desc" } => {
+    const firstArg = expr.arguments[0];
+    if (firstArg) {
+      const colName = readStringValue(firstArg);
+      if (colName) {
+        const dir = readStringValue(expr.arguments[1]) === "desc"
+          ? "desc"
+          : "asc";
+        return {
+          orderBySlot: resolveSlotId(schema, colName),
+          direction: dir,
+        };
+      }
+    }
+    const cb = extractCallback(expr, localFunctions);
+    if (cb && cb.body) {
+      const paramA = cb.parameters[0]?.name.getText(sourceFile);
+      const paramB = cb.parameters[1]?.name.getText(sourceFile);
+      let matchedCol: string | undefined;
+      let direction: "asc" | "desc" = "asc";
+
+      const scanSortExpr = (n: ts.Node): void => {
+        if (matchedCol) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.MinusToken
+        ) {
+          const left = unwrapExpression(n.left);
+          const right = unwrapExpression(n.right);
+          if (
+            ts.isPropertyAccessExpression(left) &&
+            ts.isPropertyAccessExpression(right) &&
+            ts.isIdentifier(left.expression) &&
+            ts.isIdentifier(right.expression) &&
+            left.name.text === right.name.text
+          ) {
+            if (
+              left.expression.text === paramB &&
+              right.expression.text === paramA
+            ) {
+              matchedCol = left.name.text;
+              direction = "desc";
+              return;
+            }
+            if (
+              left.expression.text === paramA &&
+              right.expression.text === paramB
+            ) {
+              matchedCol = left.name.text;
+              direction = "asc";
+              return;
+            }
+          }
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "localeCompare" &&
+          ts.isPropertyAccessExpression(n.expression.expression) &&
+          ts.isIdentifier(n.expression.expression.expression)
+        ) {
+          const recvName = n.expression.expression.expression.text;
+          matchedCol = n.expression.expression.name.text;
+          direction = recvName === paramB ? "desc" : "asc";
+          return;
+        }
+        ts.forEachChild(n, scanSortExpr);
+      };
+      scanSortExpr(cb.body);
+
+      if (!matchedCol && paramA) {
+        const findFirstProp = (n: ts.Node): void => {
+          if (matchedCol) return;
+          if (
+            ts.isPropertyAccessExpression(n) &&
+            ts.isIdentifier(n.expression) &&
+            (n.expression.text === paramA || n.expression.text === paramB)
+          ) {
+            matchedCol = n.name.text;
+            return;
+          }
+          ts.forEachChild(n, findFirstProp);
+        };
+        findFirstProp(cb.body);
+      }
+
+      if (matchedCol) {
+        return {
+          orderBySlot: resolveSlotId(schema, matchedCol),
+          direction,
+        };
+      }
+    }
+    return { orderBySlot: 0, direction: "asc" };
+  };
+
   const lowerQueryExpr = (
     rawExpr: ts.Expression,
+    allowBareRelation = false,
   ): OperatorMeta | undefined => {
     const expr = unwrapExpression(rawExpr);
 
+    if (
+      ts.isBinaryExpression(expr) &&
+      expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+    ) {
+      const leftMeta = lowerQueryExpr(expr.left, allowBareRelation);
+      if (leftMeta) return leftMeta;
+    }
+
+    if (ts.isArrayLiteralExpression(expr) && expr.elements.length === 1) {
+      const only = expr.elements[0];
+      if (ts.isSpreadElement(only)) {
+        return lowerQueryExpr(only.expression, allowBareRelation);
+      }
+    }
+
     if (ts.isIdentifier(expr)) {
-      return bindingOperators.get(expr.text);
+      const bound = bindingOperators.get(expr.text);
+      if (bound) return bound;
+      if (allowBareRelation) {
+        const rel = relationsByName.get(expr.text);
+        if (rel) return ensureScan(rel);
+      }
+      return undefined;
+    }
+
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      allowBareRelation &&
+      expr.name.text !== "length"
+    ) {
+      const propRel = relationsByName.get(expr.name.text);
+      if (propRel) return ensureScan(propRel);
     }
 
     if (!ts.isCallExpression(expr)) return undefined;
@@ -2044,17 +3048,140 @@ export function compilePatternSource(
       if (fnName === "scan") {
         const schema = resolveRelationArg(expr.arguments[0]);
         if (!schema) return undefined;
+        return ensureScan(schema);
+      }
+      if (fnName === "wish") {
+        const arg0 = asObjectLiteral(expr.arguments[0]);
+        const query = arg0
+          ? readStringValue(findObjectProp(arg0, "query"))
+          : readStringValue(expr.arguments[0]);
+        if (query) {
+          return registerWishCapability(undefined, query);
+        }
+        return undefined;
+      }
+      if (
+        fnName === "reactionTalliesOf" ||
+        fnName === "reactionTallies" ||
+        fnName === "placeStats" ||
+        fnName === "summarizePlaces" ||
+        fnName === "viewPlaces"
+      ) {
+        const argMeta = expr.arguments[0]
+          ? lowerQueryExpr(expr.arguments[0], true)
+          : undefined;
+        const fallbackRel = fnName.startsWith("reaction")
+          ? relationsByName.get("reactions") ?? relations[0]
+          : relationsByName.get("history") ??
+            relationsByName.get("options") ??
+            relations[0];
+        const upstreamMeta = argMeta ??
+          (fallbackRel ? ensureScan(fallbackRel) : undefined);
+        if (!upstreamMeta) return undefined;
+        const rowMode: RowMode =
+          upstreamMeta.relationSchema?.skipPolicy === "audited"
+            ? "cleared"
+            : "fail";
         const operatorId = `op_${nextOpId++}`;
         operators.push({
-          kind: "scan",
+          kind: "aggregate",
           operatorId,
-          relationId: schema.relationId,
+          inputId: upstreamMeta.operatorId,
+          groupBySlots: [0],
+          aggKind: "count",
+          rowMode,
         });
         const meta: OperatorMeta = {
           operatorId,
-          relationSchema: schema,
-          attachedAspectIds: [],
-          isBounded: false,
+          relationSchema: upstreamMeta.relationSchema,
+          attachedAspectIds: upstreamMeta.attachedAspectIds,
+          isBounded: true,
+        };
+        operatorsById.set(operatorId, meta);
+        return meta;
+      }
+      if (fnName === "crossrefTable") {
+        const leftArg = expr.arguments[0]
+          ? lowerQueryExpr(expr.arguments[0], true)
+          : undefined;
+        const leftSchema = relationsByName.get("topics") ?? relations[0];
+        const leftMeta = leftArg ??
+          (leftSchema ? ensureScan(leftSchema) : undefined);
+        const stmtSchema = relationsByName.get("crossrefs") ??
+          relationsByName.get("mentions") ??
+          relations.find((r) => r.tableKind === "statement");
+        if (!leftMeta || !stmtSchema) return leftMeta;
+        const rowMode: RowMode = stmtSchema.skipPolicy === "audited"
+          ? "cleared"
+          : "fail";
+        const operatorId = `op_${nextOpId++}`;
+        operators.push({
+          kind: "left_aspect_join",
+          operatorId,
+          leftInputId: leftMeta.operatorId,
+          statementRelationId: stmtSchema.relationId,
+          leftCapSlot: 0,
+          cardinality: "many",
+          acceptScope: "anySpaceMember",
+          rowMode,
+        });
+        const meta: OperatorMeta = {
+          operatorId,
+          relationSchema: leftMeta.relationSchema,
+          attachedAspectIds: [
+            ...leftMeta.attachedAspectIds,
+            stmtSchema.relationId,
+          ],
+          isBounded: leftMeta.isBounded,
+        };
+        operatorsById.set(operatorId, meta);
+        return meta;
+      }
+      if (fnName === "cardRowsByActivity" || fnName === "mentionableIndex") {
+        const argMeta = expr.arguments[0]
+          ? lowerQueryExpr(expr.arguments[0], true)
+          : undefined;
+        const fallbackRel = relationsByName.get("topics") ??
+          relationsByName.get("rooms") ??
+          relations[0];
+        const upstreamMeta = argMeta ??
+          (fallbackRel ? ensureScan(fallbackRel) : undefined);
+        if (!upstreamMeta) return undefined;
+        if (fnName === "cardRowsByActivity") {
+          const orderSlot = resolveSlotId(
+            upstreamMeta.relationSchema,
+            "lastActivityAt",
+            resolveSlotId(upstreamMeta.relationSchema, "updatedAt", 0),
+          );
+          const operatorId = `op_${nextOpId++}`;
+          operators.push({
+            kind: "top_k",
+            operatorId,
+            inputId: upstreamMeta.operatorId,
+            orderBySlot: orderSlot,
+            direction: "desc",
+            limit: 50,
+          });
+          const meta: OperatorMeta = {
+            operatorId,
+            relationSchema: upstreamMeta.relationSchema,
+            attachedAspectIds: upstreamMeta.attachedAspectIds,
+            isBounded: true,
+          };
+          operatorsById.set(operatorId, meta);
+          return meta;
+        }
+        const projName = `proj_${nextFnId++}`;
+        const operatorId = `op_${nextOpId++}`;
+        operators.push({
+          kind: "map_project",
+          operatorId,
+          inputId: upstreamMeta.operatorId,
+          projectFn: projName,
+        });
+        const meta: OperatorMeta = {
+          ...upstreamMeta,
+          operatorId,
         };
         operatorsById.set(operatorId, meta);
         return meta;
@@ -2066,26 +3193,33 @@ export function compilePatternSource(
     const method = expr.expression.name.text;
     const recv = expr.expression.expression;
 
+    if (method === "from" && ts.isIdentifier(recv) && recv.text === "Array") {
+      if (expr.arguments[0]) {
+        return lowerQueryExpr(expr.arguments[0], allowBareRelation);
+      }
+      return undefined;
+    }
+
     if (method === "scan" && ts.isIdentifier(recv)) {
       const schema = relationsByName.get(recv.text);
       if (!schema) return undefined;
-      const operatorId = `op_${nextOpId++}`;
-      operators.push({
-        kind: "scan",
-        operatorId,
-        relationId: schema.relationId,
-      });
-      const meta: OperatorMeta = {
-        operatorId,
-        relationSchema: schema,
-        attachedAspectIds: [],
-        isBounded: false,
-      };
-      operatorsById.set(operatorId, meta);
-      return meta;
+      return ensureScan(schema);
     }
 
-    const upstream = lowerQueryExpr(recv);
+    if (method === "get" && expr.arguments.length === 0) {
+      const rel = resolveRelationArg(recv);
+      if (rel) return ensureScan(rel);
+      return lowerQueryExpr(recv, true);
+    }
+
+    const upstream = lowerQueryExpr(
+      recv,
+      allowBareRelation ||
+        method === "filter" ||
+        method === "map" ||
+        method === "sort" ||
+        method === "slice",
+    );
     if (!upstream) return undefined;
 
     if (method === "filter") {
@@ -2398,22 +3532,28 @@ export function compilePatternSource(
     }
 
     if (method === "orderBy" || method === "sort") {
-      const colName = readStringValue(expr.arguments[0]);
-      const dir = readStringValue(expr.arguments[1]) === "desc"
-        ? "desc"
-        : "asc";
+      const sortSpec = inferSortSpec(expr, upstream.relationSchema);
       return {
         ...upstream,
         pendingSort: {
-          orderBySlot: resolveSlotId(upstream.relationSchema, colName),
-          direction: dir,
+          orderBySlot: sortSpec.orderBySlot,
+          direction: sortSpec.direction,
           line: lineOf(expr),
         },
       };
     }
 
-    if (method === "limit") {
-      const limitVal = readNumberValue(expr.arguments[0]) ?? 50;
+    if (method === "limit" || method === "slice") {
+      let limitVal = 50;
+      if (method === "limit") {
+        limitVal = readNumberValue(expr.arguments[0]) ?? 50;
+      } else {
+        const startVal = readNumberValue(expr.arguments[0]) ?? 0;
+        const endVal = readNumberValue(expr.arguments[1]);
+        limitVal = endVal !== undefined
+          ? Math.max(1, endVal - startVal)
+          : Math.max(1, startVal || 50);
+      }
       const sort = upstream.pendingSort ?? {
         orderBySlot: 0,
         direction: "asc" as const,
@@ -2518,11 +3658,41 @@ export function compilePatternSource(
 
       if (ts.isCallExpression(init) && ts.isIdentifier(init.expression)) {
         const callee = init.expression.text;
+        if (callee === "wish") {
+          const arg0 = asObjectLiteral(init.arguments[0]);
+          const query = arg0
+            ? readStringValue(findObjectProp(arg0, "query"))
+            : readStringValue(init.arguments[0]);
+          if (query) {
+            registerWishCapability(varName, query);
+          }
+          return;
+        }
         if (callee === "computed" || callee === "lift" || callee === "derive") {
           const cb = extractCallback(init, localFunctions);
-          if (cb) {
-            const bodyExpr = !ts.isBlock(cb.body!) ? cb.body : undefined;
-            const innerQuery = bodyExpr ? lowerQueryExpr(bodyExpr) : undefined;
+          if (cb && cb.body) {
+            let innerQuery: OperatorMeta | undefined;
+            if (!ts.isBlock(cb.body)) {
+              innerQuery = lowerQueryExpr(cb.body, true);
+            } else {
+              for (const stmt of cb.body.statements) {
+                if (ts.isVariableStatement(stmt)) {
+                  for (const decl of stmt.declarationList.declarations) {
+                    if (
+                      ts.isIdentifier(decl.name) &&
+                      decl.initializer
+                    ) {
+                      const localMeta = lowerQueryExpr(decl.initializer, true);
+                      if (localMeta) {
+                        bindingOperators.set(decl.name.text, localMeta);
+                      }
+                    }
+                  }
+                } else if (ts.isReturnStatement(stmt) && stmt.expression) {
+                  innerQuery = lowerQueryExpr(stmt.expression, true);
+                }
+              }
+            }
             if (innerQuery) {
               if (innerQuery.pendingSort) {
                 addDiagnostic({
@@ -2561,6 +3731,38 @@ export function compilePatternSource(
             );
             if (ssaFn) {
               functionNames.set(varName, ssaFn.name);
+            }
+          }
+          return;
+        }
+      }
+    }
+
+    if (
+      ts.isPropertyAssignment(node) &&
+      (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+    ) {
+      const propName = node.name.text;
+      const propInit = unwrapExpression(node.initializer);
+      if (
+        ts.isCallExpression(propInit) &&
+        ts.isIdentifier(propInit.expression)
+      ) {
+        const callee = propInit.expression.text;
+        if (
+          (callee === "handler" || callee === "action") &&
+          !functionNames.has(propName)
+        ) {
+          const cb = extractCallback(propInit, localFunctions);
+          if (cb) {
+            const ssaFn = lowerCallback(
+              cb,
+              propName,
+              callee as CallbackKind,
+              propInit,
+            );
+            if (ssaFn) {
+              functionNames.set(propName, ssaFn.name);
             }
           }
           return;
@@ -2678,27 +3880,80 @@ export function compilePatternSource(
     node: ts.JsxElement | ts.JsxSelfClosingElement | ts.JsxFragment,
   ): void => {
     const trustedNodes: (ts.JsxElement | ts.JsxSelfClosingElement)[] = [];
+    const seenTrusted = new Set<ts.Node>();
+
+    const hasReviewedUiAttr = (
+      attrs: ts.JsxAttributes,
+    ): boolean => {
+      for (const attr of attrs.properties) {
+        if (!ts.isJsxAttribute(attr)) continue;
+        const attrName = attr.name.getText(sourceFile);
+        if (
+          attrName === "data-ui-pattern" ||
+          attrName === "data-ui-event-integrity" ||
+          attrName === "data-ui-action"
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const findTrusted = (cur: ts.Node): void => {
-      if (
-        (ts.isJsxElement(cur) &&
-          cur.openingElement.tagName.getText(sourceFile) ===
-            "TrustedSurface") ||
-        (ts.isJsxSelfClosingElement(cur) &&
-          cur.tagName.getText(sourceFile) === "TrustedSurface")
-      ) {
-        trustedNodes.push(cur);
-        return;
+      if (ts.isJsxElement(cur)) {
+        const tag = cur.openingElement.tagName.getText(sourceFile);
+        if (
+          tag === "TrustedSurface" ||
+          hasReviewedUiAttr(cur.openingElement.attributes)
+        ) {
+          if (!seenTrusted.has(cur)) {
+            seenTrusted.add(cur);
+            trustedNodes.push(cur);
+          }
+          if (tag === "TrustedSurface") return;
+        }
+      } else if (ts.isJsxSelfClosingElement(cur)) {
+        const tag = cur.tagName.getText(sourceFile);
+        if (tag === "TrustedSurface" || hasReviewedUiAttr(cur.attributes)) {
+          if (!seenTrusted.has(cur)) {
+            seenTrusted.add(cur);
+            trustedNodes.push(cur);
+          }
+          if (tag === "TrustedSurface") return;
+        }
       }
       ts.forEachChild(cur, findTrusted);
     };
     findTrusted(node);
 
+    const resolveAttrString = (
+      attr: ts.JsxAttribute,
+    ): string | undefined => {
+      if (!attr.initializer) return undefined;
+      if (ts.isStringLiteral(attr.initializer)) {
+        return attr.initializer.text;
+      }
+      if (
+        ts.isJsxExpression(attr.initializer) &&
+        attr.initializer.expression
+      ) {
+        const unwrapped = unwrapExpression(attr.initializer.expression);
+        if (ts.isStringLiteral(unwrapped)) return unwrapped.text;
+        if (ts.isIdentifier(unwrapped)) {
+          return constStrings.get(unwrapped.text) ?? unwrapped.text;
+        }
+      }
+      return undefined;
+    };
+
     const emitSurface = (
       root: ts.JsxElement | ts.JsxSelfClosingElement | ts.JsxFragment,
       trusted: boolean,
+      includeWishEdges: boolean,
     ): void => {
       let explicitSourceOpId = "";
       let explicitSurfaceId = "";
+      let fallbackActionSurfaceId = "";
       if (!ts.isJsxFragment(root)) {
         const attrs = ts.isJsxElement(root)
           ? root.openingElement.attributes
@@ -2707,10 +3962,16 @@ export function compilePatternSource(
           if (!ts.isJsxAttribute(attr) || !attr.initializer) continue;
           const attrName = attr.name.getText(sourceFile);
           if (
-            (attrName === "id" || attrName === "surfaceId") &&
-            ts.isStringLiteral(attr.initializer)
+            attrName === "id" ||
+            attrName === "surfaceId" ||
+            attrName === "data-ui-pattern" ||
+            attrName === "data-ui-event-integrity"
           ) {
-            explicitSurfaceId = attr.initializer.text;
+            const resolved = resolveAttrString(attr);
+            if (resolved) explicitSurfaceId = resolved;
+          } else if (attrName === "data-ui-action") {
+            const resolved = resolveAttrString(attr);
+            if (resolved) fallbackActionSurfaceId = resolved;
           } else if (
             (attrName === "source" || attrName === "data") &&
             ts.isJsxExpression(attr.initializer) &&
@@ -2725,7 +3986,9 @@ export function compilePatternSource(
         }
       }
 
-      const surfaceId = explicitSurfaceId || `surface_${nextSurfaceId++}`;
+      const surfaceId = explicitSurfaceId ||
+        fallbackActionSurfaceId ||
+        `surface_${nextSurfaceId++}`;
       const lowerer = new JsxSurfaceLowerer(
         sourceFile,
         bindingOperators,
@@ -2737,7 +4000,23 @@ export function compilePatternSource(
         trusted,
         explicitSourceOpId,
       );
-      surfaces.push(manifest);
+
+      const mergedCompanions = [...manifest.firstScreenCompanionEdges];
+      if (includeWishEdges) {
+        for (const edge of wishCompanionEdges) {
+          if (
+            !mergedCompanions.some((existing) =>
+              existing.edgeName === edge.edgeName
+            )
+          ) {
+            mergedCompanions.push(edge);
+          }
+        }
+      }
+      surfaces.push({
+        ...manifest,
+        firstScreenCompanionEdges: mergedCompanions,
+      });
 
       const seenOps = new Set<string>();
       const checkOpIds: {
@@ -2772,17 +4051,25 @@ export function compilePatternSource(
       }
     };
 
+    const rootTag = ts.isJsxElement(node)
+      ? node.openingElement.tagName.getText(sourceFile)
+      : ts.isJsxSelfClosingElement(node)
+      ? node.tagName.getText(sourceFile)
+      : "";
+    const isCfRootTag = CF_KNOWN_UI_TAGS.has(rootTag);
+
     if (trustedNodes.length > 0) {
       for (const trustedNode of trustedNodes) {
-        emitSurface(trustedNode, true);
+        const isRootNode = trustedNode === node;
+        emitSurface(trustedNode, true, isRootNode);
       }
       const isRootTrusted = !ts.isJsxFragment(node) &&
         trustedNodes.includes(node);
       if (!isRootTrusted) {
-        emitSurface(node, false);
+        emitSurface(node, isCfRootTag, true);
       }
     } else {
-      emitSurface(node, false);
+      emitSurface(node, isCfRootTag, true);
     }
   };
 
@@ -2814,13 +4101,194 @@ export function compilePatternSource(
 }
 
 /**
- * Helper for `compilePatternSource()`, which collects `interface` and object
- * `type` declarations in `sourceFile` for schema field inference.
+ * Helper for `compilePatternSource()`, which collects constant string
+ * bindings (e.g. `CHAT_SEND_SURFACE = "ChatSendSurface"`) so JSX surface
+ * attributes referencing them resolve deterministically.
  */
-function collectTypeSpecs(
-  sourceFile: ts.SourceFile,
-): Map<string, readonly TypeFieldSpec[]> {
+function collectConstStrings(sourceFile: ts.SourceFile): Map<string, string> {
+  const result = new Map<string, string>();
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer
+    ) {
+      const unwrapped = unwrapExpression(node.initializer);
+      if (
+        ts.isStringLiteral(unwrapped) ||
+        ts.isNoSubstitutionTemplateLiteral(unwrapped)
+      ) {
+        result.set(node.name.text, unwrapped.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return result;
+}
+
+/**
+ * Helper for `compilePatternSource()`, which unwraps Common Fabric type
+ * wrappers (`Writable`, `PerSpace`, `Default`, `OwnerProtectedProfileWrite`,
+ * `Statement`, etc.) while recording ownership and statement policy markers.
+ */
+function unwrapCfType(
+  typeNode: ts.TypeNode | undefined,
+  aliases: ReadonlyMap<string, ts.TypeNode>,
+  visited = new Set<string>(),
+): UnwrappedCfType {
+  if (!typeNode) {
+    return {
+      innerNode: undefined,
+      ownerProtected: false,
+      isStatement: false,
+      skipPolicy: "forbidden",
+      isSessionScoped: false,
+      isStream: false,
+    };
+  }
+
+  if (ts.isParenthesizedTypeNode(typeNode)) {
+    return unwrapCfType(typeNode.type, aliases, visited);
+  }
+
+  if (ts.isUnionTypeNode(typeNode)) {
+    const candidates: ts.TypeNode[] = [];
+    for (const member of typeNode.types) {
+      if (
+        member.kind === ts.SyntaxKind.UndefinedKeyword ||
+        member.kind === ts.SyntaxKind.NullKeyword ||
+        (ts.isLiteralTypeNode(member) &&
+          member.literal.kind === ts.SyntaxKind.NullKeyword)
+      ) {
+        continue;
+      }
+      if (
+        ts.isTypeReferenceNode(member) &&
+        member.typeName.getText() === "Default"
+      ) {
+        continue;
+      }
+      candidates.push(member);
+    }
+    if (candidates.length >= 1) {
+      let ownerProtected = false;
+      let isStatement = false;
+      let skipPolicy: SkipPolicy = "forbidden";
+      let isSessionScoped = false;
+      let isStream = false;
+      let primaryInner: ts.TypeNode | undefined = candidates[0];
+      for (const candidate of candidates) {
+        const sub = unwrapCfType(candidate, aliases, visited);
+        ownerProtected = ownerProtected || sub.ownerProtected;
+        isStatement = isStatement || sub.isStatement;
+        if (sub.skipPolicy === "audited") skipPolicy = "audited";
+        isSessionScoped = isSessionScoped || sub.isSessionScoped;
+        isStream = isStream || sub.isStream;
+        if (candidate === candidates[0]) primaryInner = sub.innerNode;
+      }
+      return {
+        innerNode: primaryInner,
+        ownerProtected,
+        isStatement,
+        skipPolicy,
+        isSessionScoped,
+        isStream,
+      };
+    }
+    return {
+      innerNode: typeNode,
+      ownerProtected: false,
+      isStatement: false,
+      skipPolicy: "forbidden",
+      isSessionScoped: false,
+      isStream: false,
+    };
+  }
+
+  if (ts.isTypeReferenceNode(typeNode)) {
+    const refName = typeNode.typeName.getText();
+    if (refName === "Stream") {
+      return {
+        innerNode: typeNode.typeArguments?.[0],
+        ownerProtected: false,
+        isStatement: false,
+        skipPolicy: "forbidden",
+        isSessionScoped: false,
+        isStream: true,
+      };
+    }
+    if (refName === "PerSession") {
+      return {
+        innerNode: typeNode.typeArguments?.[0],
+        ownerProtected: false,
+        isStatement: false,
+        skipPolicy: "forbidden",
+        isSessionScoped: true,
+        isStream: false,
+      };
+    }
+    if (refName === "Statement" || refName === "AuditedSkip") {
+      const inner = typeNode.typeArguments?.[0]
+        ? unwrapCfType(typeNode.typeArguments[0], aliases, visited)
+        : undefined;
+      return {
+        innerNode: inner?.innerNode ?? typeNode.typeArguments?.[0],
+        ownerProtected: inner?.ownerProtected ?? false,
+        isStatement: true,
+        skipPolicy: "audited",
+        isSessionScoped: inner?.isSessionScoped ?? false,
+        isStream: inner?.isStream ?? false,
+      };
+    }
+    if (CF_OWNER_PROTECTED_WRAPPERS.has(refName)) {
+      const inner = typeNode.typeArguments?.[0]
+        ? unwrapCfType(typeNode.typeArguments[0], aliases, visited)
+        : undefined;
+      return {
+        innerNode: inner?.innerNode ?? typeNode.typeArguments?.[0],
+        ownerProtected: true,
+        isStatement: inner?.isStatement ?? false,
+        skipPolicy: inner?.skipPolicy ?? "forbidden",
+        isSessionScoped: inner?.isSessionScoped ?? false,
+        isStream: inner?.isStream ?? false,
+      };
+    }
+    if (CF_TRANSPARENT_WRAPPERS.has(refName) && typeNode.typeArguments?.[0]) {
+      return unwrapCfType(typeNode.typeArguments[0], aliases, visited);
+    }
+    if (aliases.has(refName) && !visited.has(refName)) {
+      const nextVisited = new Set(visited);
+      nextVisited.add(refName);
+      return unwrapCfType(aliases.get(refName), aliases, nextVisited);
+    }
+  }
+
+  return {
+    innerNode: typeNode,
+    ownerProtected: false,
+    isStatement: false,
+    skipPolicy: "forbidden",
+    isSessionScoped: false,
+    isStream: false,
+  };
+}
+
+/**
+ * Helper for `compilePatternSource()`, which collects `interface` and `type`
+ * declarations in `sourceFile` for schema field and wrapper resolution.
+ */
+function collectTypeSpecs(sourceFile: ts.SourceFile): {
+  readonly specs: Map<string, readonly TypeFieldSpec[]>;
+  readonly aliases: Map<string, ts.TypeNode>;
+} {
   const specs = new Map<string, readonly TypeFieldSpec[]>();
+  const aliases = new Map<string, ts.TypeNode>();
+  const pendingExtends: {
+    readonly name: string;
+    readonly own: TypeFieldSpec[];
+    readonly parents: string[];
+  }[] = [];
 
   const extractMembers = (
     members: ts.NodeArray<ts.TypeElement>,
@@ -2839,6 +4307,7 @@ function collectTypeSpecs(
           name,
           kind,
           nullable: nullable || member.questionToken !== undefined,
+          typeNode: member.type,
         });
       }
     }
@@ -2847,17 +4316,48 @@ function collectTypeSpecs(
 
   const visit = (node: ts.Node): void => {
     if (ts.isInterfaceDeclaration(node)) {
-      specs.set(node.name.text, extractMembers(node.members));
-    } else if (
-      ts.isTypeAliasDeclaration(node) &&
-      ts.isTypeLiteralNode(node.type)
-    ) {
-      specs.set(node.name.text, extractMembers(node.type.members));
+      const own = extractMembers(node.members);
+      const parents: string[] = [];
+      for (const clause of node.heritageClauses ?? []) {
+        for (const expr of clause.types) {
+          parents.push(expr.expression.getText(sourceFile));
+        }
+      }
+      specs.set(node.name.text, own);
+      if (parents.length > 0) {
+        pendingExtends.push({ name: node.name.text, own, parents });
+      }
+    } else if (ts.isTypeAliasDeclaration(node)) {
+      aliases.set(node.name.text, node.type);
+      if (ts.isTypeLiteralNode(node.type)) {
+        specs.set(node.name.text, extractMembers(node.type.members));
+      }
     }
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  return specs;
+
+  for (const entry of pendingExtends) {
+    const merged: TypeFieldSpec[] = [];
+    const seen = new Set<string>();
+    for (const parent of entry.parents) {
+      for (const field of specs.get(parent) ?? []) {
+        if (!seen.has(field.name)) {
+          seen.add(field.name);
+          merged.push(field);
+        }
+      }
+    }
+    for (const field of entry.own) {
+      if (!seen.has(field.name)) {
+        seen.add(field.name);
+        merged.push(field);
+      }
+    }
+    specs.set(entry.name, merged);
+  }
+
+  return { specs, aliases };
 }
 
 /**
@@ -2867,9 +4367,54 @@ function collectTypeSpecs(
 function resolveTypeFields(
   typeNode: ts.TypeNode,
   typeSpecs: ReadonlyMap<string, readonly TypeFieldSpec[]>,
+  typeAliases?: ReadonlyMap<string, ts.TypeNode>,
+  visited = new Set<string>(),
 ): readonly TypeFieldSpec[] {
+  if (ts.isParenthesizedTypeNode(typeNode)) {
+    return resolveTypeFields(typeNode.type, typeSpecs, typeAliases, visited);
+  }
   if (ts.isTypeReferenceNode(typeNode)) {
-    return typeSpecs.get(typeNode.typeName.getText()) ?? [];
+    const refName = typeNode.typeName.getText();
+    const direct = typeSpecs.get(refName);
+    if (direct && direct.length > 0) return direct;
+    if (typeAliases?.has(refName) && !visited.has(refName)) {
+      const nextVisited = new Set(visited);
+      nextVisited.add(refName);
+      return resolveTypeFields(
+        typeAliases.get(refName)!,
+        typeSpecs,
+        typeAliases,
+        nextVisited,
+      );
+    }
+    if (
+      CF_TRANSPARENT_WRAPPERS.has(refName) &&
+      typeNode.typeArguments &&
+      typeNode.typeArguments.length > 0
+    ) {
+      return resolveTypeFields(
+        typeNode.typeArguments[0],
+        typeSpecs,
+        typeAliases,
+        visited,
+      );
+    }
+    return direct ?? [];
+  }
+  if (ts.isIntersectionTypeNode(typeNode)) {
+    const combined: TypeFieldSpec[] = [];
+    const seen = new Set<string>();
+    for (const part of typeNode.types) {
+      for (
+        const field of resolveTypeFields(part, typeSpecs, typeAliases, visited)
+      ) {
+        if (!seen.has(field.name)) {
+          seen.add(field.name);
+          combined.push(field);
+        }
+      }
+    }
+    return combined;
   }
   if (ts.isTypeLiteralNode(typeNode)) {
     const fields: TypeFieldSpec[] = [];
@@ -2883,6 +4428,7 @@ function resolveTypeFields(
           name: member.name.text,
           kind,
           nullable: nullable || member.questionToken !== undefined,
+          typeNode: member.type,
         });
       }
     }

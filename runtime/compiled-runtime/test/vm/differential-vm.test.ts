@@ -26,7 +26,6 @@ function assertOutputsBitExact(
   expect(wasmOut.fuelUsed).toBe(refOut.fuelUsed);
   expect(wasmOut.deletedKeys).toEqual(refOut.deletedKeys);
   expect(wasmOut.stagedOutbox).toEqual(refOut.stagedOutbox);
-  expect(wasmOut.updatedSeqCounters).toEqual(refOut.updatedSeqCounters);
 
   if (!wasmOut.ok || !refOut.ok) {
     expect(wasmOut.fault?.code).toBe(refOut.fault?.code);
@@ -416,8 +415,8 @@ describe("differential-vm", () => {
     });
   });
 
-  describe("TxOverlay, fuel exhaustion, allocate_seq, and seeded_rand_u64", () => {
-    it("reads its own overlay writes in-turn and discards overlay cleanly on abort", async () => {
+  describe("TxOverlay, transactional counter tuples, fuel exhaustion, and seeded_rand_u64", () => {
+    it("reads its own overlay writes and counter increments in-turn and discards overlay cleanly on abort", async () => {
       const seedTupleBase: Omit<StoredTuple, "encodedBytes"> = {
         relationId: 1,
         descriptorId: 1,
@@ -440,21 +439,42 @@ describe("differential-vm", () => {
         ...seedTupleBase,
         encodedBytes: encodeBinaryTuple(seedTupleBase),
       };
+      const counterTupleBase: Omit<StoredTuple, "encodedBytes"> = {
+        relationId: 2,
+        descriptorId: 1,
+        primaryKey: "orderSeq",
+        createdSeq: 1,
+        opIdx: 1,
+        updatedSeq: 1,
+        header: {
+          declaredConfId: 0,
+          declaredIntegId: 1,
+          derivedConfId: 0,
+          derivedIntegId: 1,
+          shapeConfId: 0,
+          linkCarriedConfId: 0,
+        },
+        slots: [{ slotId: 0, confId: 0, integId: 1, lastSlotWriteSeq: 1 }],
+        values: [41n],
+      };
+      const counterTuple: StoredTuple = {
+        ...counterTupleBase,
+        encodedBytes: encodeBinaryTuple(counterTupleBase),
+      };
 
       const { wasmOut: ryow } = await runDifferential({
         eventId: "ev-ryow",
         commitSeq: 10,
-        baseTuples: [baseTuple],
-        seqCounters: { orderSeq: 41n },
+        baseTuples: [baseTuple, counterTuple],
         func: {
           name: "ryow_and_outbox",
           role: "handler",
           paramTypes: [],
           returnType: "i64",
-          registerCount: 10,
+          registerCount: 14,
           maxFuel: 100,
-          declaredReadRelations: [1],
-          declaredWriteRelations: [1],
+          declaredReadRelations: [1, 2],
+          declaredWriteRelations: [1, 2],
           instructions: [
             { op: "const_utf8", dst: 0, value: "acc-1" },
             { op: "read_tuple", dst: 1, relationId: 1, keyReg: 0 },
@@ -465,7 +485,24 @@ describe("differential-vm", () => {
               slotId: 0,
               expectedType: "i64",
             },
-            { op: "allocate_seq", dst: 3, counterKey: "orderSeq" },
+            { op: "const_utf8", dst: 10, value: "orderSeq" },
+            { op: "read_tuple", dst: 11, relationId: 2, keyReg: 10 },
+            {
+              op: "tuple_get",
+              dst: 12,
+              tupleReg: 11,
+              slotId: 0,
+              expectedType: "i64",
+            },
+            { op: "const_i64", dst: 13, value: 1n },
+            { op: "add_i64", dst: 3, lhs: 12, rhs: 13 },
+            {
+              op: "write_tuple",
+              relationId: 2,
+              keyReg: 10,
+              slotValues: [{ slotId: 0, reg: 3 }],
+              targetMaxConfId: 0,
+            },
             { op: "add_i64", dst: 4, lhs: 2, rhs: 3 },
             {
               op: "write_tuple",
@@ -500,28 +537,45 @@ describe("differential-vm", () => {
       });
       expect(ryow.ok).toBe(true);
       expect(ryow.returnValue?.value).toBe(52n);
-      expect(ryow.updatedSeqCounters.orderSeq).toBe(42n);
+      expect(ryow.writtenTuples.length).toBe(2);
+      expect(ryow.writtenTuples[1].values[0]).toBe(42n);
       expect(ryow.stagedOutbox.length).toBe(1);
 
-      // Verify abort after an overlay write discards the write and counter increment.
+      // Verify abort after an overlay write discards both tuple and counter writes.
       const { wasmOut: aborted } = await runDifferential({
         eventId: "ev-abort",
         commitSeq: 11,
-        baseTuples: [baseTuple],
-        seqCounters: { orderSeq: 41n },
+        baseTuples: [baseTuple, counterTuple],
         func: {
           name: "write_then_fault",
           role: "handler",
           paramTypes: ["bool"],
           returnType: "i64",
-          registerCount: 5,
+          registerCount: 7,
           maxFuel: 100,
-          declaredReadRelations: [],
-          declaredWriteRelations: [1],
+          declaredReadRelations: [2],
+          declaredWriteRelations: [1, 2],
           instructions: [
             { op: "load_arg", dst: 0, argIndex: 0, expectedType: "bool" },
             { op: "const_utf8", dst: 1, value: "acc-1" },
-            { op: "allocate_seq", dst: 2, counterKey: "orderSeq" },
+            { op: "const_utf8", dst: 3, value: "orderSeq" },
+            { op: "read_tuple", dst: 4, relationId: 2, keyReg: 3 },
+            {
+              op: "tuple_get",
+              dst: 5,
+              tupleReg: 4,
+              slotId: 0,
+              expectedType: "i64",
+            },
+            { op: "const_i64", dst: 6, value: 1n },
+            { op: "add_i64", dst: 2, lhs: 5, rhs: 6 },
+            {
+              op: "write_tuple",
+              relationId: 2,
+              keyReg: 3,
+              slotValues: [{ slotId: 0, reg: 2 }],
+              targetMaxConfId: 0,
+            },
             {
               op: "write_tuple",
               relationId: 1,
@@ -546,7 +600,6 @@ describe("differential-vm", () => {
       expect(aborted.fault?.code).toBe("ConfidentialControlFlowLeak");
       expect(aborted.writtenTuples).toEqual([]);
       expect(aborted.deletedKeys).toEqual([]);
-      expect(aborted.updatedSeqCounters).toEqual({});
     });
 
     it("quarantines fuel-exhausted loops identically and preserves seeded_rand_u64 retry idempotence", async () => {

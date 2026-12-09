@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 
 import { compilePatternSource } from "../../src/compiler/mod.ts";
+import { WasmCoreEngine } from "../../src/vm/mod.ts";
 
 describe("lower", () => {
   describe("compilePatternSource()", () => {
@@ -107,8 +108,9 @@ describe("lower", () => {
       expect(handlerFn?.declaredWriteRelations).toEqual([1]);
 
       const ops = handlerFn?.instructions.map((ins) => ins.op) ?? [];
-      expect(ops).toContain("allocate_seq");
       expect(ops).toContain("read_tuple");
+      expect(ops).toContain("tuple_get");
+      expect(ops).toContain("add_i64");
       expect(ops).toContain("write_tuple");
       expect(ops).toContain("pc_push");
       expect(ops).toContain("pc_pop");
@@ -248,6 +250,159 @@ describe("lower", () => {
       );
       expect(legacyDiags.length).toBe(1);
       expect(legacyDiags[0].severity).toBe("cost-opt-in");
+    });
+
+    it("compiles real Common Fabric pattern<Input, Output> schemas, wish edges, handlers, and reviewed cf-* surfaces into WASM-verified bundles", async () => {
+      const wasmEngine = await WasmCoreEngine.create();
+      const cfSource = `
+        import {
+          action,
+          computed,
+          Default,
+          handler,
+          NAME,
+          OwnerProtectedProfileWrite,
+          pattern,
+          PerSession,
+          UI,
+          wish,
+          Writable,
+        } from "commonfabric";
+
+        export const REVIEWED_SURFACE = "ReviewedPanelSurface";
+        export const REVIEWED_ACTION = "ReviewedSave";
+
+        export interface PollItem {
+          id: string;
+          title: string;
+          updatedAt: number;
+        }
+
+        export interface CrossrefItem {
+          id: string;
+          sourceId: string;
+          targetId: string;
+        }
+
+        export interface DemoPatternInput {
+          bio: OwnerProtectedProfileWrite<Writable<string | Default<string, "">>>;
+          items: Writable<PollItem[] | Default<PollItem[], []>>;
+          crossrefs: Statement<CrossrefItem[] | Default<CrossrefItem[], []>>;
+          draftTitle: PerSession<string | Default<string, "">>;
+        }
+
+        export interface DemoPatternOutput {
+          items: PollItem[];
+          topItems: PollItem[];
+        }
+
+        const saveBio = handler<{ bio: string }, { bio: Writable<string> }>(
+          (event, state) => {
+            state.bio.set(event.bio.trim());
+          },
+        );
+
+        const addItem = action<{ id: string; title: string }, void>((event) => {
+          const ts = Date.now();
+          items.push({
+            id: event.id,
+            title: event.title.trim(),
+            updatedAt: ts,
+          });
+        });
+
+        export default pattern<DemoPatternInput, DemoPatternOutput>(({
+          bio,
+          items,
+          crossrefs,
+          draftTitle,
+        }) => {
+          const profileWish = wish({ query: "#profile" });
+          const topItems = computed(() =>
+            items
+              .get()
+              .filter((row) => row.title.length > 0)
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+              .slice(0, 20)
+          );
+
+          return {
+            [NAME]: "DemoPattern",
+            [UI]: (
+              <cf-theme>
+                <cf-screen
+                  data-ui-pattern={REVIEWED_SURFACE}
+                  data-ui-action={REVIEWED_ACTION}
+                >
+                  <cf-profile-badge $profile={profileWish.result} />
+                  <cf-input $value={draftTitle} />
+                  <cf-textarea $value={bio} />
+                  <cf-button onClick={saveBio({ bio })}>Save</cf-button>
+                  <cf-button onClick={addItem({ id: "i1", title: draftTitle })}>
+                    Add
+                  </cf-button>
+                  <div>
+                    {topItems.map((row) => (
+                      <cf-card>
+                        <span>{row.title}</span>
+                      </cf-card>
+                    ))}
+                  </div>
+                </cf-screen>
+              </cf-theme>
+            ),
+            items,
+            topItems,
+          };
+        });
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/examples/cf-demo.tsx",
+        sourceText: cfSource,
+      });
+
+      expect(bundle.diagnostics.filter((d) => d.severity === "error")).toEqual(
+        [],
+      );
+
+      const bioRel = bundle.relations.find((r) => r.name === "bio");
+      expect(bioRel?.tableKind).toBe("relation");
+      expect(bioRel?.writeAuthorizedPrincipals).toEqual(["owner"]);
+
+      const crossrefsRel = bundle.relations.find((r) => r.name === "crossrefs");
+      expect(crossrefsRel?.tableKind).toBe("statement");
+      expect(crossrefsRel?.skipPolicy).toBe("audited");
+
+      expect(bundle.relations.some((r) => r.name === "draftTitle")).toBe(false);
+
+      const opKinds = bundle.operators.map((op) => op.kind);
+      expect(opKinds).toContain("scan");
+      expect(opKinds).toContain("filter");
+      expect(opKinds).toContain("top_k");
+
+      const infoDateNow = bundle.diagnostics.filter(
+        (d) => d.code === "NON_INCREMENTAL_FALLBACK" && d.severity === "info",
+      );
+      expect(infoDateNow.length).toBeGreaterThanOrEqual(1);
+
+      expect(bundle.functions.length).toBeGreaterThanOrEqual(2);
+      for (const fn of bundle.functions) {
+        const verdict = wasmEngine.verifyFunction(fn);
+        expect(verdict).toEqual({ ok: true });
+      }
+
+      const reviewedSurface = bundle.surfaces.find(
+        (s) => s.surfaceId === "ReviewedPanelSurface",
+      );
+      expect(reviewedSurface).toBeDefined();
+      expect(reviewedSurface?.trusted).toBe(true);
+      expect(reviewedSurface?.userInputSlots).toContain("draftTitle");
+      expect(
+        bundle.surfaces.some((s) =>
+          s.firstScreenCompanionEdges.some((e) => e.edgeName === "#profile")
+        ),
+      ).toBe(true);
     });
   });
 });

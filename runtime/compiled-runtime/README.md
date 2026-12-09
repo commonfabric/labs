@@ -39,4 +39,23 @@ Compiled, relational execution substrate for Common Fabric patterns, combining:
   (`src/federation/`, `src/slices/`)**: Per-space actor sharding, `50 ms` WAN
   lease-backed federated projection mirrors (`0`-RTT read, `0.5`-RTT delta
   push), `1.0`-RTT `SubPlanProjection` query shipping, `1.0`-RTT parallel
-  `VerifyReceiptFresh` fences, `BridgeMembrane`, and validation Slices A–D.
+  `VerifyReceiptFresh` fences, `BridgeMembrane`, validation Slices A–D, and
+  GC-stabilized V8 heap / `.wasm` arena / SQLite disk profiling
+  (`runHeapProfileSlice`).
+- **Faithful Common Fabric Patterns & Compiled Workspaces (`src/patterns/`)**:
+  Authentic `pattern<Input, Output>(...)` TypeScript/JSX pattern modules and
+  compiled workspaces for `ProfileHome` (`profileFace()` writer-principal
+  integrity + isolated `userSeq` `ShareInbox` + live `wish("#profile")`),
+  `Topics` + `Topic` (`SEQUENCE_NAMING` `top/1..N`, living-document Markdown
+  body, links, threaded comments, and CFC §8.17 `crossrefs`), `Cozy Lunch Poll`
+  (3-color `green`/`yellow`/`red` keyed `voteKeyFor` votes, `#profile`
+  `equals()` identity, winner = fewest reds then most greens, `Recently eaten`,
+  and `Lunch stats`), and `FabriChatManager` + `FabriChatRoom` (group rooms,
+  `TeamEng` rooms, 1:1 DMs, `ShareInbox` room invites, threads, quote-replies, 6
+  quick reactions, edit/delete/owner-obliterate, and `sameNameMarks`).
+- **Interactive End-to-End Playground (`demo/`)**: Local HTTP + WebSocket server
+  (`deno task demo` inside `runtime/compiled-runtime/`, listening on
+  `http://127.0.0.1:8788` by default) serving faithful interactive `FabriChat`,
+  `Topics`, `Cozy Lunch Poll`, and `ProfileHome` workspaces alongside the live
+  TypeScript/JSX -> `PlanBundle` + `.wasm` verifier playground and Cold-Load,
+  Federation, and Heap benchmarks.

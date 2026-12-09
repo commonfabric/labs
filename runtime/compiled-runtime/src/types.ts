@@ -377,11 +377,6 @@ export type SsaInstruction =
     readonly domainTag: string;
   }
   | {
-    readonly op: "allocate_seq";
-    readonly dst: number;
-    readonly counterKey: string;
-  }
-  | {
     readonly op: "tuple_get";
     readonly dst: number;
     readonly tupleReg: number;
@@ -741,6 +736,12 @@ export interface TupleStore {
   probeByTargetCap(
     relationId: RelationId,
     targetHandleId: string,
+    counters?: WorkCounters,
+  ): readonly StoredTuple[];
+  /** Scans only the isolated `user_cur` partition for `ownerDid`. */
+  scanUserPartition?(
+    relationId: RelationId,
+    ownerDid: string,
     counters?: WorkCounters,
   ): readonly StoredTuple[];
   /** Reads only deltas for `relationId` strictly after `sinceSeq` (`O(|Δ|)`). */

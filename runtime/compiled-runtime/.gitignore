@@ -1,0 +1,5 @@
+# Local snapshots and scratch SQLite databases (never commit private board dumps)
+topics-board-snapshot*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

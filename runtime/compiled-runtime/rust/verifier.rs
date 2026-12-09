@@ -86,8 +86,7 @@ fn inst_spec(inst: &SsaInstruction) -> InstSpec {
             InstSpec::new(Some((*dst, SsaValueType::Bool)), &[])
         }
         SsaInstruction::ConstI64 { dst, .. }
-        | SsaInstruction::SeededRandU64 { dst, .. }
-        | SsaInstruction::AllocateSeq { dst, .. } => {
+        | SsaInstruction::SeededRandU64 { dst, .. } => {
             InstSpec::new(Some((*dst, SsaValueType::I64)), &[])
         }
         SsaInstruction::ConstF64 { dst, .. } => {
@@ -240,7 +239,7 @@ fn check_mutation_role(
     if role == FunctionRole::Kernel {
         return Err(VerifyError::new(
             "KernelMutationForbidden",
-            "kernel cannot execute mutation or seq instructions",
+            "kernel cannot execute mutation instructions",
         ));
     }
     if let Some(id) = rel_id {
@@ -301,7 +300,7 @@ fn verify_pass1(
                     ));
                 }
             }
-            SsaInstruction::AllocateSeq { .. } | SsaInstruction::StageOutbox { .. } => {
+            SsaInstruction::StageOutbox { .. } => {
                 check_mutation_role(func.role, &func.declared_write_relations, None)?;
             }
             SsaInstruction::ReadTuple { relation_id, .. } => {

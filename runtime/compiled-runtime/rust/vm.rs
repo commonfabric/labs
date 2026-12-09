@@ -179,7 +179,6 @@ pub struct VmExecutionInput {
     pub event_id: String,
     pub commit_seq: u64,
     pub args: Vec<SidecarValue>,
-    pub seq_counters: SortedMap<String, i64>,
     pub base_tuples: SortedMap<(u32, String), StoredTuple>,
     pub lattice: LatticeTable,
 }
@@ -193,7 +192,6 @@ pub struct VmExecutionOutput {
     pub written_tuples: Vec<StoredTuple>,
     pub deleted_keys: Vec<(u32, String)>,
     pub staged_outbox: Vec<StagedOutbox>,
-    pub updated_seq_counters: SortedMap<String, i64>,
     pub fault: Option<VmFault>,
 }
 
@@ -210,7 +208,6 @@ struct VmState<'a> {
     pc_stack: Vec<(u32, u32)>,
     overlay: SortedMap<(u32, String), OverlayEntry>,
     staged_outbox: Vec<StagedOutbox>,
-    seq_counters: SortedMap<String, i64>,
     rand_counter: u64,
     op_idx_counter: u32,
 }
@@ -882,24 +879,6 @@ impl<'a> VmState<'a> {
                 self.set_scalar(*dst, pc_conf, pc_integ_opt, 0, 0, ScalarValue::I64(val));
                 Ok(Some(pc + 1))
             }
-            SsaInstruction::AllocateSeq { dst, counter_key } => {
-                let next_val = self
-                    .seq_counters
-                    .get(counter_key)
-                    .copied()
-                    .unwrap_or(0)
-                    .wrapping_add(1);
-                self.seq_counters.insert(counter_key.clone(), next_val);
-                self.set_scalar(
-                    *dst,
-                    pc_conf,
-                    pc_integ_opt,
-                    0,
-                    0,
-                    ScalarValue::I64(next_val),
-                );
-                Ok(Some(pc + 1))
-            }
             SsaInstruction::TupleGet {
                 dst,
                 tuple_reg,
@@ -1023,7 +1002,7 @@ impl<'a> VmState<'a> {
 }
 
 #[inline(never)]
-fn make_fault_output(input: &VmExecutionInput, fault: VmFault, fuel_used: u32) -> VmExecutionOutput {
+fn make_fault_output(fault: VmFault, fuel_used: u32) -> VmExecutionOutput {
     VmExecutionOutput {
         ok: false,
         fuel_used,
@@ -1031,7 +1010,6 @@ fn make_fault_output(input: &VmExecutionInput, fault: VmFault, fuel_used: u32) -
         written_tuples: vec![],
         deleted_keys: vec![],
         staged_outbox: vec![],
-        updated_seq_counters: input.seq_counters.clone(),
         fault: Some(fault),
     }
 }
@@ -1039,11 +1017,11 @@ fn make_fault_output(input: &VmExecutionInput, fault: VmFault, fuel_used: u32) -
 #[inline(never)]
 pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
     if let Err(verr) = verify_ssa_function(&input.func) {
-        return make_fault_output(input, VmFault::new("VerificationError", verr.message), 0);
+        return make_fault_output(VmFault::new("VerificationError", verr.message), 0);
     }
 
     if input.args.len() != input.func.param_types.len() {
-        return make_fault_output(input, VmFault::new("TypeMismatch", "argument count mismatch"), 0);
+        return make_fault_output(VmFault::new("TypeMismatch", "argument count mismatch"), 0);
     }
 
     let mut state = VmState {
@@ -1052,7 +1030,6 @@ pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
         pc_stack: Vec::new(),
         overlay: SortedMap::new(),
         staged_outbox: Vec::new(),
-        seq_counters: input.seq_counters.clone(),
         rand_counter: 0,
         op_idx_counter: 0,
     };
@@ -1064,7 +1041,6 @@ pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
     loop {
         if fuel_remaining == 0 {
             return make_fault_output(
-                input,
                 VmFault::new("FuelExhausted", "instruction fuel exhausted"),
                 fuel_used,
             );
@@ -1073,19 +1049,18 @@ pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
         fuel_used += 1;
 
         match state.step(pc) {
-            Err(f) => return make_fault_output(input, f, fuel_used),
+            Err(f) => return make_fault_output(f, fuel_used),
             Ok(Some(next_pc)) => pc = next_pc,
             Ok(None) => {
                 let SsaInstruction::Ret { src } = &input.func.instructions[pc] else {
                     return make_fault_output(
-                        input,
                         VmFault::new("InvalidState", "expected ret"),
                         fuel_used,
                     );
                 };
                 let ret_val = match get_reg(&state.regs, *src) {
                     Ok(v) => v.clone(),
-                    Err(f) => return make_fault_output(input, f, fuel_used),
+                    Err(f) => return make_fault_output(f, fuel_used),
                 };
                 let mut written_tuples = Vec::new();
                 let mut deleted_keys = Vec::new();
@@ -1102,7 +1077,6 @@ pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
                     written_tuples,
                     deleted_keys,
                     staged_outbox: state.staged_outbox,
-                    updated_seq_counters: state.seq_counters,
                     fault: None,
                 };
             }
@@ -1242,14 +1216,6 @@ pub fn decode_vm_execution_input(bytes: &[u8]) -> Result<VmExecutionInput, Codec
         args.push(read_sidecar_value(&mut r)?);
     }
 
-    let seq_count = r.read_u32()? as usize;
-    let mut seq_counters = SortedMap::new();
-    for _ in 0..seq_count {
-        let key = r.read_str()?;
-        let val = r.read_i64()?;
-        seq_counters.insert(key, val);
-    }
-
     let tuple_count = r.read_u32()? as usize;
     let mut base_tuples = SortedMap::new();
     for _ in 0..tuple_count {
@@ -1288,7 +1254,6 @@ pub fn decode_vm_execution_input(bytes: &[u8]) -> Result<VmExecutionInput, Codec
         event_id,
         commit_seq,
         args,
-        seq_counters,
         base_tuples,
         lattice,
     })
@@ -1329,12 +1294,6 @@ pub fn encode_vm_execution_output(out: &VmExecutionOutput) -> Result<Vec<u8>, Co
             w.write_str(&ob.idempotency_key);
             w.write_u32(ob.payload_conf_id);
             w.write_u32(ob.payload_integ_id);
-        }
-
-        w.write_u32(out.updated_seq_counters.entries.len() as u32);
-        for (k, v) in out.updated_seq_counters.iter() {
-            w.write_str(k);
-            w.write_i64(*v);
         }
     } else {
         let fault = out
@@ -1481,7 +1440,6 @@ mod tests {
                 integ_id: 1,
                 value: RuntimeVal::Scalar(ScalarValue::Bool(true)),
             }],
-            seq_counters: SortedMap::new(),
             base_tuples: SortedMap::new(),
             lattice: LatticeTable::default(),
         });
@@ -1517,7 +1475,6 @@ mod tests {
             event_id: "ev-nan".to_string(),
             commit_seq: 1,
             args: vec![],
-            seq_counters: SortedMap::new(),
             base_tuples: SortedMap::new(),
             lattice: LatticeTable::default(),
         });

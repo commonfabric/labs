@@ -79,7 +79,7 @@ function makeWriteHandler(
   targetRelationId: RelationId,
   targetMaxConfId: ConfClassId,
 ): TypedSsaFunction {
-  // Never reads the trigger row: writes a constant string using allocate_seq.
+  // Never reads the trigger row: writes a constant string and returns 1n.
   return {
     name,
     role: "handler",
@@ -99,7 +99,7 @@ function makeWriteHandler(
         slotValues: [{ slotId: 0, reg: 1 }],
         targetMaxConfId,
       },
-      { op: "allocate_seq", dst: 2, counterKey: "seq" },
+      { op: "const_i64", dst: 2, value: 1n },
       { op: "ret", src: 2 },
     ],
   };
@@ -270,7 +270,7 @@ describe("rules", () => {
 
       const aliceConf = cfc.confInterner.intern([cfcAtom.user(ALICE)]);
       const targetSchema = makeSchema(10, "out", aliceConf);
-      // Handler uses 5 instructions per firing (load_arg, const_utf8, write_tuple, allocate_seq, ret).
+      // Handler uses 5 instructions per firing (load_arg, const_utf8, write_tuple, const_i64, ret).
       const handler = makeWriteHandler("h", 10, aliceConf);
 
       engine.registerRule(

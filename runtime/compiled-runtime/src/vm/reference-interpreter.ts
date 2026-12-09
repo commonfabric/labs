@@ -169,12 +169,12 @@ export function verifySsaFunctionReference(
           message: "cap_narrow targetRight must be compare or read",
         };
       }
-    } else if (inst.op === "allocate_seq" || inst.op === "stage_outbox") {
+    } else if (inst.op === "stage_outbox") {
       if (func.role === "kernel") {
         return {
           ok: false,
           code: "KernelMutationForbidden",
-          message: "kernel cannot execute mutation or seq instructions",
+          message: "kernel cannot execute mutation instructions",
         };
       }
     } else if (inst.op === "read_tuple") {
@@ -190,7 +190,7 @@ export function verifySsaFunctionReference(
         return {
           ok: false,
           code: "KernelMutationForbidden",
-          message: "kernel cannot execute mutation or seq instructions",
+          message: "kernel cannot execute mutation instructions",
         };
       }
       if (!writeRels.has(inst.relationId)) {
@@ -211,7 +211,7 @@ export function verifySsaFunctionReference(
         return {
           ok: false,
           code: "KernelMutationForbidden",
-          message: "kernel cannot execute mutation or seq instructions",
+          message: "kernel cannot execute mutation instructions",
         };
       }
       if (!writeRels.has(inst.relationId)) {
@@ -486,10 +486,6 @@ export function executeSsaFunctionReference(
   }
 
   const stagedOutbox: StagedOutboxIntent[] = [];
-  const seqCounters: Record<string, bigint> = {};
-  for (const [k, v] of Object.entries(input.seqCounters ?? {})) {
-    seqCounters[k] = BigInt.asIntN(64, BigInt(v));
-  }
 
   const commitSeq = input.commitSeq ?? 1;
   let randCounter = 0n;
@@ -803,18 +799,6 @@ export function executeSsaFunctionReference(
           pc += 1;
           break;
         }
-        case "allocate_seq": {
-          const prev = seqCounters[inst.counterKey] ?? 0n;
-          const next = BigInt.asIntN(64, prev + 1n);
-          seqCounters[inst.counterKey] = next;
-          regs[inst.dst] = {
-            confId: applyPcConf(PUBLIC_CONF),
-            integId: applyPcInteg(EMPTY_INTEG),
-            value: next,
-          };
-          pc += 1;
-          break;
-        }
         case "tuple_get": {
           const tr = requireReg(regs, inst.tupleReg);
           const tuple = asTuple(tr.value);
@@ -1122,11 +1106,6 @@ export function executeSsaFunctionReference(
               });
             }
           }
-          const sortedSeqs: Record<string, bigint> = {};
-          const seqKeys = Object.keys(seqCounters).sort(compareUtf8Bytes);
-          for (const k of seqKeys) {
-            sortedSeqs[k] = seqCounters[k];
-          }
           return {
             ok: true,
             fuelUsed,
@@ -1134,7 +1113,6 @@ export function executeSsaFunctionReference(
             writtenTuples,
             deletedKeys,
             stagedOutbox,
-            updatedSeqCounters: sortedSeqs,
           };
         }
       }
@@ -1253,7 +1231,6 @@ function makeFaultOutput(
     writtenTuples: [],
     deletedKeys: [],
     stagedOutbox: [],
-    updatedSeqCounters: {},
     fault: { code, message },
   };
 }
@@ -1335,7 +1312,6 @@ function getInstSpec(inst: SsaInstruction): InstSpec {
       return { dst: [inst.dst, "bool"], srcs: [] };
     case "const_i64":
     case "seeded_rand_u64":
-    case "allocate_seq":
       return { dst: [inst.dst, "i64"], srcs: [] };
     case "const_f64":
       return { dst: [inst.dst, "f64"], srcs: [] };

@@ -48,3 +48,32 @@ export {
   type SubPlanPullSummary,
   type WeaverFanOutComparison,
 } from "./federation-slice.ts";
+
+export {
+  type CfcInterningHeapMetrics,
+  type HeapProfileSliceOptions,
+  type HeapProfileSliceReport,
+  type LunchPollBurstHeapMetrics,
+  type MultiSpacePoolHeapMetrics,
+  type PerSpaceScaleHeapMetrics,
+  type ProcessMemorySnapshot,
+  type PullRegimesHeapMetrics,
+  runHeapProfileSlice,
+  type WasmEngineHeapMetrics,
+} from "./heap-profile-slice.ts";
+
+export {
+  buildSyntheticTopicsBoardSnapshot,
+  type FaithfulCompilerBenchmarkSection,
+  type FaithfulFabriChatAndProfileSection,
+  type FaithfulLatencyMs,
+  type FaithfulLatencyUs,
+  type FaithfulLunchPollBenchmarkSection,
+  type FaithfulMemoryAndDiskSection,
+  type FaithfulModuleCompileMetrics,
+  type FaithfulPatternsBenchmarkOptions,
+  type FaithfulPatternsBenchmarkReport,
+  type FaithfulTopicsBenchmarkSection,
+  loadTopicsBoardSnapshot,
+  runFaithfulPatternsBenchmark,
+} from "./faithful-patterns-bench.ts";

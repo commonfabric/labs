@@ -72,6 +72,7 @@ interface PreparedStatements {
   readonly selectUserSeq: Statement;
   readonly upsertUserSeq: Statement;
   readonly selectUserCur: Statement;
+  readonly selectUserCurByRelation: Statement;
   readonly upsertUserCur: Statement;
   readonly deleteUserCur: Statement;
   readonly insertHist: Statement;
@@ -459,6 +460,24 @@ export class SqliteTupleStore implements TupleStore {
     const rows = this.#stmts!.probeRefin.values<[Uint8Array]>(
       relationId,
       targetHandleId,
+    );
+    if (counters !== undefined) {
+      counters.indexSeeks += 1;
+      counters.rowsVisited += rows.length;
+    }
+    return rows.map((r) => decodeBinaryTuple(r[0]));
+  }
+
+  /** @inheritDoc */
+  scanUserPartition(
+    relationId: RelationId,
+    ownerDid: string,
+    counters?: WorkCounters,
+  ): readonly StoredTuple[] {
+    this.#assertActive();
+    const rows = this.#stmts!.selectUserCurByRelation.values<[Uint8Array]>(
+      ownerDid,
+      relationId,
     );
     if (counters !== undefined) {
       counters.indexSeeks += 1;
@@ -883,6 +902,9 @@ export class SqliteTupleStore implements TupleStore {
       ),
       selectUserCur: db.prepare(
         "SELECT encoded_bytes FROM user_cur WHERE owner_did = ? AND relation_id = ? AND primary_key = ?",
+      ),
+      selectUserCurByRelation: db.prepare(
+        "SELECT encoded_bytes FROM user_cur WHERE owner_did = ? AND relation_id = ? ORDER BY primary_key ASC",
       ),
       upsertUserCur: db.prepare(
         "INSERT OR REPLACE INTO user_cur (owner_did, relation_id, primary_key, encoded_bytes, created_seq, updated_seq, op_idx) VALUES (?, ?, ?, ?, ?, ?, ?)",

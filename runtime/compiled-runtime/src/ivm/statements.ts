@@ -1895,6 +1895,284 @@ export class StatementUniverseManager {
   }
 
   /**
+   * Commits a batch of multi-issuer stand-off `Statement<R>` claims inside one
+   * atomic `commitGroup()` transaction, preserving CFC §8.2.4 existence labels
+   * and DoS-safe partition routing.
+   */
+  commitStatementBatch(
+    inputs: readonly StatementCommitInput[],
+    counters?: WorkCounters,
+  ): readonly StatementCommitResult[] {
+    if (inputs.length === 0) {
+      return [];
+    }
+    const confInterner = this.#cfcEngine.confInterner;
+    const integTable = this.#cfcEngine.integTable;
+
+    type PreparedEntry =
+      | { readonly permitted: false; readonly reason: string }
+      | {
+        readonly permitted: true;
+        readonly input: StatementCommitInput;
+        readonly schema: RelationSchema;
+        readonly universe: CapabilityUniverse;
+        readonly primaryKey: string;
+        readonly existenceConfId: ConfClassId;
+        readonly partition:
+          | { readonly kind: "space" }
+          | { readonly kind: "user"; readonly ownerDid: string };
+        readonly tuple: StoredTuple;
+        readonly waveIndex: number;
+      };
+
+    const waves: CommitWaveInput[] = [];
+    const entries: PreparedEntry[] = [];
+    let currentSpaceDeltas: ZSetDelta[] = [];
+    let currentSpaceWaveIdx = -1;
+    let simulatedSpaceSeq = this.#store.headSeq();
+    const simulatedUserSeqs = new Map<string, number>();
+
+    const flushSpaceWave = (actorDid: string, timeSec: number): number => {
+      if (currentSpaceDeltas.length === 0 || currentSpaceDeltas.length >= 512) {
+        simulatedSpaceSeq += 1;
+        currentSpaceDeltas = [];
+        currentSpaceWaveIdx = waves.length;
+        waves.push({
+          eventId: `stmt-batch:${this.#opCounter++}`,
+          actorDid,
+          timeSec,
+          partition: { kind: "space" },
+          deltas: currentSpaceDeltas,
+          stagedOutboxIntents: [],
+        });
+      }
+      return simulatedSpaceSeq;
+    };
+
+    for (const input of inputs) {
+      const universe = this.#requireUniverse(input.universeId);
+      const schema = this.#requireRelationInUniverse(
+        input.universeId,
+        input.relationId,
+      );
+      if (schema.tableKind !== "statement") {
+        throw new Error(
+          `Relation ${input.relationId} is not a statement table`,
+        );
+      }
+      if (
+        input.actorContext.viewerPrincipal === undefined ||
+        input.actorContext.viewerPrincipal !== input.issuerDid
+      ) {
+        entries.push({
+          permitted: false,
+          reason: `actor ${
+            input.actorContext.viewerPrincipal ?? "anonymous"
+          } cannot commit statement on behalf of ${input.issuerDid}`,
+        });
+        continue;
+      }
+      if (
+        universe.authorizedIssuers !== undefined &&
+        !universe.authorizedIssuers.includes(input.issuerDid)
+      ) {
+        entries.push({
+          permitted: false,
+          reason:
+            `issuer ${input.issuerDid} is not authorized in universe ${input.universeId}`,
+        });
+        continue;
+      }
+
+      const pcConfId = input.pcConfId ?? PUBLIC_CONF_ID;
+      const pcIntegId = input.pcIntegId ?? EMPTY_INTEG_ID;
+      const linkCarriedConfId = confInterner.joinConf(
+        input.subject.linkConfId,
+        input.target.linkConfId,
+        counters,
+      );
+      const existenceConfId = confInterner.joinConf(
+        pcConfId,
+        linkCarriedConfId,
+        counters,
+      );
+      const payloadConfId = confInterner.joinConf(
+        existenceConfId,
+        input.payloadConfId ?? PUBLIC_CONF_ID,
+        counters,
+      );
+      const payloadIntegId = pcIntegId === EMPTY_INTEG_ID
+        ? (input.payloadIntegId ?? EMPTY_INTEG_ID)
+        : integTable.meetBranchPc(
+          input.payloadIntegId ?? EMPTY_INTEG_ID,
+          pcIntegId,
+        );
+      const flowsToShared = confInterner.canFlowStructural(
+        existenceConfId,
+        schema.sharedPartitionMaxExistenceConfId,
+        input.actorContext.nowSec,
+        counters,
+      );
+      const partition:
+        | { readonly kind: "space" }
+        | { readonly kind: "user"; readonly ownerDid: string } = flowsToShared
+          ? { kind: "space" }
+          : { kind: "user", ownerDid: input.issuerDid };
+
+      let targetSeq: number;
+      let waveIndex: number;
+      if (partition.kind === "space") {
+        targetSeq = flushSpaceWave(input.issuerDid, input.actorContext.nowSec);
+        waveIndex = currentSpaceWaveIdx;
+      } else {
+        const prevUserSeq = simulatedUserSeqs.get(input.issuerDid) ??
+          this.#store.userHeadSeq(input.issuerDid);
+        targetSeq = prevUserSeq + 1;
+        simulatedUserSeqs.set(input.issuerDid, targetSeq);
+        waveIndex = waves.length;
+        waves.push({
+          eventId: `stmt-user-batch:${this.#opCounter++}`,
+          actorDid: input.issuerDid,
+          timeSec: input.actorContext.nowSec,
+          partition,
+          deltas: [],
+          stagedOutboxIntents: [],
+        });
+      }
+
+      const primaryKey = statementPrimaryKey(
+        input.subject.handleId,
+        input.target.handleId,
+        input.issuerDid,
+        input.statementId,
+      );
+      const opIdx = this.#opCounter++;
+      const values: ScalarValue[] = [
+        input.subject,
+        input.target,
+        input.payload,
+        input.statementId,
+        input.issuerDid,
+      ];
+      const slots: TupleSlotMeta[] = [
+        {
+          slotId: 0,
+          confId: confInterner.joinConf(
+            pcConfId,
+            input.subject.linkConfId,
+            counters,
+          ),
+          integId: input.subject.linkIntegId,
+          lastSlotWriteSeq: targetSeq,
+        },
+        {
+          slotId: 1,
+          confId: confInterner.joinConf(
+            pcConfId,
+            input.target.linkConfId,
+            counters,
+          ),
+          integId: input.target.linkIntegId,
+          lastSlotWriteSeq: targetSeq,
+        },
+        {
+          slotId: 2,
+          confId: payloadConfId,
+          integId: payloadIntegId,
+          lastSlotWriteSeq: targetSeq,
+          ...(input.payloadExpiryEpochSec !== undefined
+            ? { expiryEpochSec: input.payloadExpiryEpochSec }
+            : {}),
+        },
+        {
+          slotId: 3,
+          confId: existenceConfId,
+          integId: EMPTY_INTEG_ID,
+          lastSlotWriteSeq: targetSeq,
+        },
+        {
+          slotId: 4,
+          confId: existenceConfId,
+          integId: EMPTY_INTEG_ID,
+          lastSlotWriteSeq: targetSeq,
+        },
+      ];
+      const header = createRowLabelHeader({
+        declaredConfId: PUBLIC_CONF_ID,
+        declaredIntegId: EMPTY_INTEG_ID,
+        derivedConfId: payloadConfId,
+        derivedIntegId: payloadIntegId,
+        shapeConfId: existenceConfId,
+        linkCarriedConfId,
+      });
+      const logicalTuple: Omit<StoredTuple, "encodedBytes"> = {
+        relationId: input.relationId,
+        descriptorId: schema.descriptorId,
+        primaryKey,
+        createdSeq: targetSeq,
+        opIdx,
+        updatedSeq: targetSeq,
+        header,
+        slots,
+        values,
+        issuerDid: input.issuerDid,
+        writerPlanHash: input.writerPlanHash,
+      };
+      const storedTuple: StoredTuple = {
+        ...logicalTuple,
+        encodedBytes: encodeBinaryTuple(logicalTuple),
+      };
+      const delta: ZSetDelta = {
+        relationId: input.relationId,
+        tuple: storedTuple,
+        weight: 1,
+      };
+      if (partition.kind === "space") {
+        currentSpaceDeltas.push(delta);
+      } else {
+        const userWave = waves[waveIndex];
+        waves[waveIndex] = {
+          ...userWave,
+          deltas: [delta],
+        };
+      }
+
+      entries.push({
+        permitted: true,
+        input,
+        schema,
+        universe,
+        primaryKey,
+        existenceConfId,
+        partition,
+        tuple: storedTuple,
+        waveIndex,
+      });
+    }
+
+    const waveResults = waves.length > 0
+      ? this.#store.commitGroup(waves, counters)
+      : [];
+
+    return entries.map((entry): StatementCommitResult => {
+      if (!entry.permitted) {
+        return entry;
+      }
+      const committedSeq = waveResults[entry.waveIndex]?.committedSeq ??
+        this.#store.headSeq();
+      return {
+        permitted: true,
+        primaryKey: entry.primaryKey,
+        committedSeq,
+        existenceConfId: entry.existenceConfId,
+        partition: entry.partition,
+        tuple: entry.tuple,
+        rateLimited: false,
+      };
+    });
+  }
+
+  /**
    * Retracts a single issuer's statement keyed by
    * `(subjectHandleId, targetHandleId, issuerDid, statementId)` without
    * affecting any other issuer's claim on the same target.
@@ -2155,30 +2433,43 @@ export class StatementUniverseManager {
     counters: WorkCounters | undefined,
   ): StoredTuple[] {
     if (targetHandleId !== undefined) {
-      const shared = this.#store.probeByTargetCap(
-        relationId,
-        targetHandleId,
-        counters,
-      );
-      if (includeUserPartitionDid === undefined) {
+      const shared = this.#store
+        .probeByTargetCap(
+          relationId,
+          targetHandleId,
+          counters,
+        )
+        .filter((t) =>
+          isCapabilityRef(t.values[1]) &&
+          t.values[1].handleId === targetHandleId
+        );
+      if (
+        includeUserPartitionDid === undefined ||
+        this.#store.userHeadSeq(includeUserPartitionDid) === 0
+      ) {
         return [...shared];
       }
-      const userMatches = this.#store instanceof InMemoryTupleStore
+      const userCandidates = this.#store instanceof InMemoryTupleStore
         ? this.#store.probeUserPartitionByTargetCap(
           relationId,
           targetHandleId,
           includeUserPartitionDid,
           counters,
         )
-        : this.#store
-          .scanRelation(relationId, {
-            includeUserPartitionDid,
-            counters,
-          })
-          .filter((t) =>
-            isCapabilityRef(t.values[1]) &&
-            t.values[1].handleId === targetHandleId
-          );
+        : this.#store.scanUserPartition !== undefined
+        ? this.#store.scanUserPartition(
+          relationId,
+          includeUserPartitionDid,
+          counters,
+        )
+        : this.#store.scanRelation(relationId, {
+          includeUserPartitionDid,
+          counters,
+        });
+      const userMatches = userCandidates.filter((t) =>
+        isCapabilityRef(t.values[1]) &&
+        t.values[1].handleId === targetHandleId
+      );
       const byKey = new Map<string, StoredTuple>();
       for (const t of shared) byKey.set(t.primaryKey, t);
       for (const t of userMatches) byKey.set(t.primaryKey, t);

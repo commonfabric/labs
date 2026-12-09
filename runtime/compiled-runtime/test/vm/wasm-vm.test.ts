@@ -1,8 +1,17 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import type { TypedSsaFunction } from "../../src/types.ts";
+import { EMPTY_INTEG_ID, PUBLIC_CONF_ID } from "../../src/cfc/mod.ts";
 import {
+  capRefEquals,
+  isOpaqueEntityId,
+  makeEntityCapRef,
+  mintEntityId,
+  normalizeEntityId,
+} from "../../src/patterns/mod.ts";
+import type { StoredTuple, TypedSsaFunction } from "../../src/types.ts";
+import {
+  encodeBinaryTuple,
   getCompiledRuntimeWasmPath,
   verifySsaFunctionReference,
   WasmCoreEngine,
@@ -146,7 +155,7 @@ describe("wasm-vm", () => {
       }
     });
 
-    it("rejects mutations and allocate_seq inside kernel functions", async () => {
+    it("rejects write_tuple, delete_tuple, and stage_outbox inside kernel functions", async () => {
       const engine = await WasmCoreEngine.create();
       const kernelCases: readonly TypedSsaFunction[] = [
         makeBaseFunction({
@@ -194,13 +203,6 @@ describe("wasm-vm", () => {
             },
             { op: "const_i64", dst: 3, value: 1n },
             { op: "ret", src: 3 },
-          ],
-        }),
-        makeBaseFunction({
-          role: "kernel",
-          instructions: [
-            { op: "allocate_seq", dst: 0, counterKey: "items" },
-            { op: "ret", src: 0 },
           ],
         }),
       ];
@@ -302,6 +304,117 @@ describe("wasm-vm", () => {
       h1.removeElement(c);
       using empty = engine.ltHashCreate();
       expect(h1.digestHex()).toBe(empty.digestHex());
+    });
+
+    it("mints deterministic of:fid1:<43-char base64url> IDs and executes transactional counter tuples", async () => {
+      const engine = await WasmCoreEngine.create();
+      const id1 = mintEntityId(engine, "did:key:space:test", "msg", 1);
+      const id1Repeat = mintEntityId(engine, "did:key:space:test", "msg", 1);
+      const id2 = mintEntityId(engine, "did:key:space:test", "msg", 2);
+
+      expect(id1).toBe(id1Repeat);
+      expect(id1).not.toBe(id2);
+      expect(id1).toMatch(/^of:fid1:[A-Za-z0-9_-]{43}$/);
+      expect(isOpaqueEntityId(id1)).toBe(true);
+      expect(normalizeEntityId(`/${id1}`)).toBe(id1);
+
+      const capA = makeEntityCapRef({
+        spaceDid: "did:key:space:test",
+        entityId: `/${id1}`,
+      });
+      const capB = makeEntityCapRef({
+        spaceDid: "did:key:space:test",
+        entityId: id1,
+      });
+      const capOtherSpace = makeEntityCapRef({
+        spaceDid: "did:key:space:other",
+        entityId: id1,
+      });
+      expect(capRefEquals(capA, capB)).toBe(true);
+      expect(capRefEquals(capA, capOtherSpace)).toBe(false);
+
+      // Transactional userland counter increment in WASM SSA.
+      const counterFn: TypedSsaFunction = {
+        name: "next_names_counter",
+        role: "handler",
+        paramTypes: [],
+        returnType: "i64",
+        registerCount: 5,
+        maxFuel: 64,
+        declaredReadRelations: [15],
+        declaredWriteRelations: [15],
+        instructions: [
+          { op: "const_utf8", dst: 0, value: "names_counter" },
+          { op: "read_tuple", dst: 1, relationId: 15, keyReg: 0 },
+          {
+            op: "tuple_get",
+            dst: 2,
+            tupleReg: 1,
+            slotId: 1,
+            expectedType: "i64",
+          },
+          { op: "const_i64", dst: 3, value: 1n },
+          { op: "add_i64", dst: 4, lhs: 2, rhs: 3 },
+          {
+            op: "write_tuple",
+            relationId: 15,
+            keyReg: 0,
+            slotValues: [
+              { slotId: 0, reg: 0 },
+              { slotId: 1, reg: 4 },
+            ],
+            targetMaxConfId: PUBLIC_CONF_ID,
+          },
+          { op: "ret", src: 4 },
+        ],
+      };
+      expect(engine.verifyFunction(counterFn)).toEqual({ ok: true });
+
+      const seedTupleLogical: Omit<StoredTuple, "encodedBytes"> = {
+        relationId: 15,
+        descriptorId: 1,
+        primaryKey: "names_counter",
+        createdSeq: 1,
+        opIdx: 0,
+        updatedSeq: 1,
+        header: {
+          declaredConfId: PUBLIC_CONF_ID,
+          declaredIntegId: EMPTY_INTEG_ID,
+          derivedConfId: PUBLIC_CONF_ID,
+          derivedIntegId: EMPTY_INTEG_ID,
+          shapeConfId: PUBLIC_CONF_ID,
+          linkCarriedConfId: PUBLIC_CONF_ID,
+        },
+        slots: [
+          {
+            slotId: 0,
+            confId: PUBLIC_CONF_ID,
+            integId: EMPTY_INTEG_ID,
+            lastSlotWriteSeq: 1,
+          },
+          {
+            slotId: 1,
+            confId: PUBLIC_CONF_ID,
+            integId: EMPTY_INTEG_ID,
+            lastSlotWriteSeq: 1,
+          },
+        ],
+        values: ["names_counter", 41n],
+      };
+      const out = engine.executeFunction({
+        func: counterFn,
+        eventId: "ev-counter-1",
+        commitSeq: 2,
+        args: [],
+        baseTuples: [{
+          ...seedTupleLogical,
+          encodedBytes: encodeBinaryTuple(seedTupleLogical),
+        }],
+      });
+      expect(out.ok).toBe(true);
+      expect(out.returnValue?.value).toBe(42n);
+      expect(out.writtenTuples.length).toBe(1);
+      expect(out.writtenTuples[0]?.values[1]).toBe(42n);
     });
   });
 });

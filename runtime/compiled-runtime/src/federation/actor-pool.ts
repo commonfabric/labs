@@ -443,8 +443,10 @@ export class SpaceActor {
     return true;
   }
 
-  /** Parks this actor's store in zero-FD `COLD` state. */
+  /** Parks this actor's IVM views and backing store in zero-FD `COLD` state. */
   parkCold(): void {
+    this.#ivmEngine.evictToCold();
+    this.#cfcEngine.clearCaches();
     this.#store.parkCold();
   }
 

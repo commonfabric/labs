@@ -1,7 +1,7 @@
 /**
  * End-to-end Topics validation slice (`runTopicsSlice`) covering `100 -> 1,000
- * -> 10,000` topic boards, `WasmCoreEngine` `allocate_seq("top/")` + RE2
- * `@top/[0-9]+` mention extraction, CFC §8.17 Alice vs. Bob backlink truth
+ * -> 10,000` topic boards, `WasmCoreEngine` transactional counter allocation +
+ * RE2 `@top/[0-9]+` mention extraction, CFC §8.17 Alice vs. Bob backlink truth
  * table, all 5 server demand/pull regimes, live indexed SQL + JSON-schema
  * control, `2,000`-row 2-hop relational join, and label/hub/lease-expiry stress.
  */
@@ -259,6 +259,16 @@ export interface TopicsSliceOptions {
 }
 
 const TOPICS_PATTERN_SOURCE = `
+  interface TopicCounter {
+    counterKey: string;
+    seqValue: bigint;
+  }
+
+  const Counters = defineRelation<TopicCounter>("counters", {
+    primaryKey: "counterKey",
+    writeAuthorizedPrincipals: ["*"],
+  });
+
   interface Topic {
     topicId: string;
     title: string;
@@ -707,8 +717,46 @@ function validateJsonSchemaTopicRow(value: unknown): boolean {
   return validateJsonSchemaNode(value, TOPIC_JSON_SCHEMA);
 }
 
+function makeCounterTuple(
+  relationId: number,
+  counterKey: string,
+  seqValue: bigint,
+  seq: SeqNo,
+  schema?: RelationSchema,
+): StoredTuple {
+  const logical: Omit<StoredTuple, "encodedBytes"> = {
+    relationId,
+    descriptorId: 1,
+    primaryKey: counterKey,
+    createdSeq: seq,
+    opIdx: 0,
+    updatedSeq: seq,
+    header: createRowLabelHeader(),
+    slots: [
+      {
+        slotId: 0,
+        confId: PUBLIC_CONF_ID,
+        integId: EMPTY_INTEG_ID,
+        lastSlotWriteSeq: seq,
+      },
+      {
+        slotId: 1,
+        confId: PUBLIC_CONF_ID,
+        integId: EMPTY_INTEG_ID,
+        lastSlotWriteSeq: seq,
+      },
+    ],
+    values: [counterKey, seqValue],
+  };
+  return {
+    ...logical,
+    encodedBytes: encodeBinaryTuple(logical, schema?.columns),
+  };
+}
+
 function measureTopicScale(
   dbDir: string,
+  countersSchema: RelationSchema,
   topicsSchema: RelationSchema,
   createTopicFn: TypedSsaFunction,
   wasm: WasmCoreEngine,
@@ -720,6 +768,7 @@ function measureTopicScale(
     spaceDid: `${SPACE_TOPICS}:${topicCount}`,
     dbPath,
   });
+  store.registerSchema(countersSchema);
   store.registerSchema(topicsSchema);
 
   const cfc = new SplitCfcEngine();
@@ -762,6 +811,19 @@ function measureTopicScale(
     });
   }
 
+  let currentCounterTuple = makeCounterTuple(
+    countersSchema.relationId,
+    "top/",
+    BigInt(topicCount),
+    1,
+    countersSchema,
+  );
+  seedDeltas.push({
+    relationId: countersSchema.relationId,
+    tuple: currentCounterTuple,
+    weight: 1,
+  });
+
   store.commitWave({
     eventId: `seed-topics-${topicCount}`,
     actorDid: ALICE_DID,
@@ -787,7 +849,6 @@ function measureTopicScale(
 
   const computeSamples: number[] = [];
   const durableSamples: number[] = [];
-  let seqCounters: Record<string, number | bigint> = { "top/": topicCount };
   let sampleExtractedMention = "";
   let rowsVisitedOnWindowPull = 0;
   let walRecordsPerEvent = 0;
@@ -813,28 +874,33 @@ function measureTopicScale(
         integId: EMPTY_INTEG_ID,
         value: warmArg,
       }],
-      seqCounters,
+      baseTuples: [currentCounterTuple],
     });
-    if (warmVm.ok && warmVm.writtenTuples.length === 1) {
-      const wRaw = warmVm.writtenTuples[0];
-      const wTuple: StoredTuple = {
-        ...wRaw,
-        encodedBytes: encodeBinaryTuple(wRaw, topicsSchema.columns),
-      };
-      seqCounters = warmVm.updatedSeqCounters as Record<
-        string,
-        number | bigint
-      >;
+    if (warmVm.ok && warmVm.writtenTuples.length >= 1) {
+      const deltas: ZSetDelta[] = [];
+      for (const wRaw of warmVm.writtenTuples) {
+        const schema = wRaw.relationId === countersSchema.relationId
+          ? countersSchema
+          : topicsSchema;
+        const wTuple: StoredTuple = {
+          ...wRaw,
+          encodedBytes: encodeBinaryTuple(wRaw, schema.columns),
+        };
+        if (wRaw.relationId === countersSchema.relationId) {
+          currentCounterTuple = wTuple;
+        }
+        deltas.push({
+          relationId: wRaw.relationId,
+          tuple: wTuple,
+          weight: 1,
+        });
+      }
       ivm.commitWave({
         eventId: `warm-${topicCount}`,
         actorDid: ALICE_DID,
         timeSec: aliceActor.nowSec,
         partition: { kind: "space" },
-        deltas: [{
-          relationId: topicsSchema.relationId,
-          tuple: wTuple,
-          weight: 1,
-        }],
+        deltas,
         stagedOutboxIntents: [],
       });
     }
@@ -855,7 +921,7 @@ function measureTopicScale(
         store.headSeq() + 1,
       );
 
-      // Measure compute-only (WASM allocate_seq + regex_extract + CFC + K=50 window).
+      // Measure compute-only (WASM counter tuple increment + regex_extract + CFC + K=50 window).
       const tComp0 = performance.now();
       const vmOut = wasm.executeFunction({
         func: createTopicFn,
@@ -866,14 +932,16 @@ function measureTopicScale(
           integId: EMPTY_INTEG_ID,
           value: argTuple,
         }],
-        seqCounters,
+        baseTuples: [currentCounterTuple],
       });
-      if (!vmOut.ok || vmOut.writtenTuples.length !== 1) {
+      const writtenRaw = vmOut.writtenTuples.find((t) =>
+        t.relationId === topicsSchema.relationId
+      );
+      if (!vmOut.ok || writtenRaw === undefined) {
         throw new Error(
           `createTopic VM execution failed: ${vmOut.fault?.code ?? "unknown"}`,
         );
       }
-      const writtenRaw = vmOut.writtenTuples[0];
       const writtenTuple: StoredTuple = {
         ...writtenRaw,
         encodedBytes: encodeBinaryTuple(writtenRaw, topicsSchema.columns),
@@ -919,31 +987,36 @@ function measureTopicScale(
           integId: EMPTY_INTEG_ID,
           value: argTuple,
         }],
-        seqCounters,
+        baseTuples: [currentCounterTuple],
       });
-      if (!vmDurOut.ok || vmDurOut.writtenTuples.length !== 1) {
+      if (!vmDurOut.ok || vmDurOut.writtenTuples.length === 0) {
         throw new Error("createTopic durable VM failed");
       }
-      seqCounters = vmDurOut.updatedSeqCounters as Record<
-        string,
-        number | bigint
-      >;
-      const durRaw = vmDurOut.writtenTuples[0];
-      const durTuple: StoredTuple = {
-        ...durRaw,
-        encodedBytes: encodeBinaryTuple(durRaw, topicsSchema.columns),
-      };
+      const durDeltas: ZSetDelta[] = [];
+      for (const durRaw of vmDurOut.writtenTuples) {
+        const schema = durRaw.relationId === countersSchema.relationId
+          ? countersSchema
+          : topicsSchema;
+        const durTuple: StoredTuple = {
+          ...durRaw,
+          encodedBytes: encodeBinaryTuple(durRaw, schema.columns),
+        };
+        if (durRaw.relationId === countersSchema.relationId) {
+          currentCounterTuple = durTuple;
+        }
+        durDeltas.push({
+          relationId: durRaw.relationId,
+          tuple: durTuple,
+          weight: 1,
+        });
+      }
       ivm.commitWave(
         {
           eventId: `dur-${topicCount}-${i}`,
           actorDid: ALICE_DID,
           timeSec: aliceActor.nowSec,
           partition: { kind: "space" },
-          deltas: [{
-            relationId: topicsSchema.relationId,
-            tuple: durTuple,
-            weight: 1,
-          }],
+          deltas: durDeltas,
           stagedOutboxIntents: [],
         },
         counters,
@@ -2483,6 +2556,7 @@ export async function runTopicsSlice(
       );
     }
 
+    const countersSchema = bundle.relations.find((r) => r.name === "counters");
     const topicsSchema = bundle.relations.find((r) => r.name === "topics");
     const mentionsSchema = bundle.relations.find((r) => r.name === "mentions");
     const createTopicFn = bundle.functions.find((f) =>
@@ -2491,7 +2565,13 @@ export async function runTopicsSlice(
     const archiveRuleFn = bundle.functions.find((f) =>
       f.name === "archiveExpiredRule"
     );
-    if (!topicsSchema || !mentionsSchema || !createTopicFn || !archiveRuleFn) {
+    if (
+      !countersSchema ||
+      !topicsSchema ||
+      !mentionsSchema ||
+      !createTopicFn ||
+      !archiveRuleFn
+    ) {
       throw new Error("Compiled Topics bundle missing schemas or handlers");
     }
 
@@ -2504,6 +2584,7 @@ export async function runTopicsSlice(
 
     const scale100 = measureTopicScale(
       tempRoot,
+      countersSchema,
       topicsSchema,
       createTopicFn,
       wasm,
@@ -2512,6 +2593,7 @@ export async function runTopicsSlice(
     );
     const scale1000 = measureTopicScale(
       tempRoot,
+      countersSchema,
       topicsSchema,
       createTopicFn,
       wasm,
@@ -2520,6 +2602,7 @@ export async function runTopicsSlice(
     );
     const scale10000 = measureTopicScale(
       tempRoot,
+      countersSchema,
       topicsSchema,
       createTopicFn,
       wasm,

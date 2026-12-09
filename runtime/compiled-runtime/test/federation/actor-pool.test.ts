@@ -139,7 +139,7 @@ function makeRuleHandler(
         ],
         targetMaxConfId,
       },
-      { op: "allocate_seq", dst: 2, counterKey: "cascade" },
+      { op: "const_i64", dst: 2, value: 1n },
       { op: "ret", src: 2 },
     ],
   };

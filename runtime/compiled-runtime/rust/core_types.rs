@@ -285,7 +285,6 @@ pub enum SsaInstruction {
     CapEq { dst: u32, lhs: u32, rhs: u32 },
     CapNarrow { dst: u32, src: u32, target_right: CapRight },
     SeededRandU64 { dst: u32, domain_tag: String },
-    AllocateSeq { dst: u32, counter_key: String },
     TupleGet { dst: u32, tuple_reg: u32, slot_id: u16, expected_type: SsaValueType },
     ReadTuple { dst: u32, relation_id: u32, key_reg: u32 },
     WriteTuple {
@@ -983,11 +982,7 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
                 dst: r.read_u32()?,
                 domain_tag: r.read_str()?,
             },
-            27 => SsaInstruction::AllocateSeq {
-                dst: r.read_u32()?,
-                counter_key: r.read_str()?,
-            },
-            28 => {
+            27 => {
                 let (dst, tuple_reg) = read_2u32(r)?;
                 SsaInstruction::TupleGet {
                     dst,
@@ -996,7 +991,7 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
                     expected_type: SsaValueType::from_u8(r.read_u8()?)?,
                 }
             }
-            29 => {
+            28 => {
                 let (dst, relation_id, key_reg) = read_3u32(r)?;
                 SsaInstruction::ReadTuple {
                     dst,
@@ -1004,7 +999,7 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
                     key_reg,
                 }
             }
-            30 => {
+            29 => {
                 let (relation_id, key_reg) = read_2u32(r)?;
                 let sv_count = r.read_u32()? as usize;
                 let mut slot_values = Vec::with_capacity(sv_count.min(4096));
@@ -1022,7 +1017,7 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
                     target_max_conf_id,
                 }
             }
-            31 => {
+            30 => {
                 let (relation_id, key_reg, target_max_conf_id) = read_3u32(r)?;
                 SsaInstruction::DeleteTuple {
                     relation_id,
@@ -1030,7 +1025,7 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
                     target_max_conf_id,
                 }
             }
-            32 => {
+            31 => {
                 let sink_name = r.read_str()?;
                 let (destination_reg, payload_reg, idempotency_key_reg) = read_3u32(r)?;
                 SsaInstruction::StageOutbox {
@@ -1041,11 +1036,11 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
                     target_max_conf_id: r.read_u32()?,
                 }
             }
-            33 => SsaInstruction::PcPush {
+            32 => SsaInstruction::PcPush {
                 cond_reg: r.read_u32()?,
             },
-            34 => SsaInstruction::PcPop,
-            35 => {
+            33 => SsaInstruction::PcPop,
+            34 => {
                 let (dst, cond_reg) = read_2u32(r)?;
                 let (when_true_reg, when_false_reg) = read_2u32(r)?;
                 SsaInstruction::Select {
@@ -1055,14 +1050,14 @@ pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, C
                     when_false_reg,
                 }
             }
-            36 => {
+            35 => {
                 let (cond_reg, target_pc) = read_2u32(r)?;
                 SsaInstruction::BranchIfNot {
                     cond_reg,
                     target_pc,
                 }
             }
-            37 => SsaInstruction::Ret { src: r.read_u32()? },
+            36 => SsaInstruction::Ret { src: r.read_u32()? },
             _ => return Err(CodecError("unknown SSA instruction opcode")),
         };
         instructions.push(inst);

@@ -758,6 +758,26 @@ export class DemandIvmEngine {
   }
 
   /**
+   * Flushes optional disposable `mat` checkpoints and releases all in-memory
+   * materialized operator state so a space entering `"COLD"` disk park retains
+   * zero materialized tuples in V8 heap.
+   */
+  evictToCold(options?: { readonly saveCheckpoints?: boolean }): void {
+    const shouldSave = options?.saveCheckpoints ?? !this.#store.isParkedCold();
+    for (const [viewId, view] of this.#views) {
+      if (shouldSave && view.mat !== undefined && !this.#store.isParkedCold()) {
+        this.saveCheckpoint(viewId);
+      }
+      view.leaseRefCount = 0;
+      view.mat = undefined;
+      view.demandState = "Cold";
+      view.magicSetsPromoted = false;
+    }
+    this.#parkedLru.length = 0;
+    this.#magicActiveKeys.clear();
+  }
+
+  /**
    * Commits one wave through `store` and incrementally updates ONLY
    * `"Maintained"` views in `O(|Δ_in| + |Δ_out|)` (zero work on `"Parked"` or
    * `"Cold"` views), notifying active gap-free subscribers.
