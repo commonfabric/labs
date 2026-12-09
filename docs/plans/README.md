@@ -333,13 +333,16 @@ a record: archive it to `docs/history/plans/` following the procedure in
 - [Compiled IFC-Relational Runtime Proposal](compiled-ifc-runtime.md) proposes
   a clean-sheet, performance-first runtime and compiler architecture targeting
   Contextual Flow Control, multiplayer, and verifiable execution: a strict
-  typed-IFC surface language (`Fabric-TS`) compiled to linear-time verifiable
-  IR and WebAssembly, an ECS/columnar binary store with interned integer CFC
-  labels supporting membership-statement backlinks and separate annotations,
-  DBSP incremental views with two-tier label-bucketed clearance, compiled
-  client-side UI with ephemeral SSR caching and on-demand server
-  `<TrustedSurface>` reachability verification, binary delta sync, and a
-  BLAKE3 verifiable log inside a ~25k–30k LOC Rust enclave TCB.
+  TypeScript subset (`oxc_parser` + `tsgo`) compiled to linear-time verifiable
+  Typed SSA IR executed in a zero-`unsafe` safe-Rust bytecode VM (with static
+  capability checks + IR-instrumented dynamic `u32` dual-PC CFC tracking), a
+  single-WAL BLAKE3 MMR + recoverable binary ECS store with split
+  `ConfClassId`/`IntegRecord` labels supporting membership-statement backlinks
+  and separate annotations, demand-driven DBSP views with §8.17-compliant
+  Tier-1/Tier-2 clearance, a hybrid client DOM bridge with `@virtualFor`,
+  top-layer trusted consent, and CAS server `<TrustedSurface>` verification,
+  rebaseable view-local optimism, and a verifiable MMR + BLAKE3-LtHash log
+  with anti-rollback enclave attestation and `memory-router` coexistence.
 
 ## Concepts not planned for deployment
 
