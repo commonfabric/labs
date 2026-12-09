@@ -331,6 +331,11 @@ test("fromPEM() returns the body of the first block, ignoring text around it, an
 
   expect(fromPEM(new TextEncoder().encode(`Key:\n${pem}\n${other}\n`)))
     .toEqual(pkcs8);
+  expect(() =>
+    fromPEM(
+      new TextEncoder().encode(`${other.replace("AQID", "AQ-D")}\n${pem}`),
+    )
+  ).toThrow("The PEM body is not padded base64.");
   expect(() => fromPEM(new TextEncoder().encode(body))).toThrow(
     "The input holds no PEM private key.",
   );

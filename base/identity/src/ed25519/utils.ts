@@ -83,7 +83,9 @@ export function toPEM(input: Uint8Array): Uint8Array {
 }
 
 /** The first private key block in a text, capturing its body. */
-const PEM_BLOCK = new RegExp(`${BEGIN_PRIVATE_KEY}([^-]*)${END_PRIVATE_KEY}`);
+const PEM_BLOCK = new RegExp(
+  `${BEGIN_PRIVATE_KEY}([\\s\\S]*?)${END_PRIVATE_KEY}`,
+);
 
 /** Padded base64: groups of four characters, the last ending in `=` or `==`. */
 const PADDED_BASE64 =
