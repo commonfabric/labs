@@ -723,8 +723,11 @@ export const labelTreeOf = <Members, Label>(
  *   member is removed.
  * - `nodes`: the nodes to remove with everything beneath them, each at the
  *   path of its member beneath `rows`.
- * - `rowCount`: the number of rows the tree holds afterwards, for a writer
- *   that writes `rows` whole where that is the smaller write.
+ * - `size`: roughly how many characters of JSON the patch operations that
+ *   write `rows` and `nodes` take (`members`), and how many the rows of the
+ *   tree take afterwards (`whole`), for a writer that writes `rows` whole
+ *   where that is the smaller write. Both count a character of a name as
+ *   one, whatever JSON writes it as.
  */
 export type LabelTreeWrites<Label = unknown> = {
   readonly labels: { readonly [name: string]: Label };
@@ -733,7 +736,28 @@ export type LabelTreeWrites<Label = unknown> = {
     readonly row?: StoredLabelTreeRow;
   }[];
   readonly nodes: readonly (readonly string[])[];
-  readonly rowCount: number;
+  readonly size: { readonly members: number; readonly whole: number };
+};
+
+/**
+ * The characters of a patch operation that adds or replaces a member
+ * beneath the rows of an envelope's label map, beside the member's path
+ * beneath `rows` and its value: `{"op":"add","path":"/cfc/labelMap/rows`,
+ * `","value":`, `}`, and the comma after it.
+ */
+const WRITE_OPERATION_SIZE = 50;
+
+/** As {@link WRITE_OPERATION_SIZE}, of an operation that removes a member. */
+const REMOVE_OPERATION_SIZE = 44;
+
+/** Helper for {@link labelTreeWrites}: the characters of the JSON of `row`. */
+const rowSize = (row: StoredLabelTreeRow): number => {
+  if (typeof row === "string") return row.length + 2;
+  // The brackets, and each name in its quotes with a comma before all but
+  // the first. A row's list holds two names or more.
+  let size = 1;
+  for (const name of row) size += name.length + 3;
+  return size;
 };
 
 /**
@@ -769,9 +793,13 @@ export const labelTreeWrites = <Label>(
 ): LabelTreeWrites<Label> => {
   const rows: { path: readonly string[]; row?: StoredLabelTreeRow }[] = [];
   const nodes: (readonly string[])[] = [];
-  let rowCount = 0;
-  // The path, beneath `rows`, of the node being compared.
+  // The braces of `rows`, and then of each node as the walk enters it.
+  let whole = 2;
+  let members = 0;
+  // The path, beneath `rows`, of the node being compared, and the
+  // characters of that path as a pointer.
   const path: string[] = [];
+  let pathSize = 0;
   // A stack of the nodes being compared, each a node of `to` with the node
   // `from` holds at its path and the members still to compare, so trees of
   // any depth are compared without a call for each level.
@@ -799,19 +827,25 @@ export const labelTreeWrites = <Label>(
         } else {
           rows.push({ path: [...path, member] });
         }
+        members += REMOVE_OPERATION_SIZE + pathSize + member.length + 1;
       }
-      // The root has no member name, and popping an empty list does nothing.
+      // The root has no member name, and nothing is popped for it.
       walked.pop();
-      path.pop();
+      const left = path.pop();
+      if (left !== undefined) pathSize -= left.length + 1;
       continue;
     }
     const member = frame.members[frame.next++];
+    // The name in its quotes, the colon, and the comma after the member.
+    whole += member.length + 4;
     const held = before !== undefined && Object.hasOwn(before, member)
       ? before[member]
       : undefined;
     if (member.charCodeAt(0) === CHILD) {
       const child = after[member] as StoredLabelTreeNode;
       path.push(member);
+      pathSize += member.length + 1;
+      whole += 2;
       walked.push({
         before: held as StoredLabelTreeNode | undefined,
         after: child,
@@ -821,11 +855,13 @@ export const labelTreeWrites = <Label>(
       continue;
     }
     const row = after[member] as StoredLabelTreeRow;
-    rowCount++;
+    const size = rowSize(row);
+    whole += size;
     if (held !== undefined && isSameRow(held as StoredLabelTreeRow, row)) {
       continue;
     }
     rows.push({ path: [...path, member], row });
+    members += WRITE_OPERATION_SIZE + pathSize + member.length + 1 + size;
   }
   return {
     // A name is a member whatever it spells: built from pairs, the record
@@ -837,7 +873,7 @@ export const labelTreeWrites = <Label>(
     ),
     rows,
     nodes,
-    rowCount,
+    size: { members, whole },
   };
 };
 

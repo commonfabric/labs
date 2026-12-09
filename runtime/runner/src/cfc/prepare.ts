@@ -16742,6 +16742,16 @@ const writesStoredEnvelope = (
 };
 
 /**
+ * How many characters the member writes of a persist have to take before
+ * it writes the rows of a label map whole instead. Writing `rows` whole
+ * conflicts with every other writer of a row of the document, so a persist
+ * does it only for a write of this size or more, where the whole of `rows`
+ * is the smaller of the two: a small tree is always changed by member,
+ * though its rows written whole would be a few hundred characters fewer.
+ */
+const ROWS_WHOLE_FLOOR = 4096;
+
+/**
  * Helper for {@link writeStoredCfcEnvelope}, which takes the version-3
  * envelope `stored` that `target` holds to `next` by writing the members
  * that differ: `schemaHash` and `stampPlacement` where they changed, and of
@@ -16750,8 +16760,9 @@ const writesStoredEnvelope = (
  * row the two envelopes share is left as the store holds it, whatever
  * another writer has made of it since.
  *
- * Where the rows and nodes to write come to more than half the rows `next`
- * holds, it writes `rows` whole, which is then the smaller write.
+ * Where writing the rows and nodes that differ would take more than
+ * {@link ROWS_WHOLE_FLOOR} characters and more than the whole of `rows`
+ * does, it writes `rows` whole.
  *
  * Before it writes anything it reads, with {@link labelMemberWriteRead},
  * each row it writes or removes, each node it removes, and the node of each
@@ -16784,8 +16795,8 @@ const writeStoredTreeMembers = (
     path: ["cfc", ...path],
   });
   const writes = labelTreeWrites(stored.labelMap, next.labelMap);
-  const rowsWhole =
-    2 * (writes.rows.length + writes.nodes.length) > writes.rowCount;
+  const rowsWhole = writes.size.members > ROWS_WHOLE_FLOOR &&
+    writes.size.members > writes.size.whole;
 
   // The members to read, each as its path beneath `rows`. A read of a member
   // covers everything beneath it, so a path beneath another is left out.

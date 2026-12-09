@@ -327,11 +327,15 @@ one new node write different members. Every row the two envelopes share is
 left as the store holds it, so two writers that label different paths of
 one document at once both keep their rows.
 
-Where the rows and nodes to write come to more than half of the rows the
-derived tree holds, the persist writes `labelMap/rows` whole instead, as
-one member: each row written by itself carries its whole path, so past
-that share the whole of `rows` is the smaller write. Labels are still
-added by name.
+A row written by itself carries its whole path, so a persist that changes
+many rows can write more than the rows of the tree take together. Where
+the operations that write the rows and nodes that differ would take more
+than 4,096 characters, and more than the whole of the derived rows, the
+persist writes `labelMap/rows` whole instead, as one member
+(`ROWS_WHOLE_FLOOR` in
+[prepare.ts](../../runtime/runner/src/cfc/prepare.ts)). Below that size a
+tree is always changed by member, because a write of `rows` whole conflicts
+with every other writer of a row. Labels are added by name either way.
 
 A member write adds a label and never removes one. A label no row names
 any longer stays in the tree, where a reader reads past it, until the

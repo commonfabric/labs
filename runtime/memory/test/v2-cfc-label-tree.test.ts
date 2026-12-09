@@ -961,6 +961,11 @@ describe("cfc-label-tree", () => {
       };
     };
 
+    /** What `writes` change, without the sizes they are estimated at. */
+    const changesOf = (
+      { labels, rows, nodes }: ReturnType<typeof labelTreeWrites<FabricValue>>,
+    ) => ({ labels, rows, nodes });
+
     /** The tree of `entries` with the labels of `from` held. */
     const treeAfter = (
       from: StoredCfcLabelTree<FabricValue>,
@@ -976,11 +981,10 @@ describe("cfc-label-tree", () => {
     it("returns no write for a tree of the same rows", () => {
       const from = treeOf(base);
 
-      expect(labelTreeWrites(from, treeAfter(from, base))).toEqual({
+      expect(changesOf(labelTreeWrites(from, treeAfter(from, base)))).toEqual({
         labels: {},
         rows: [],
         nodes: [],
-        rowCount: 3,
       });
     });
 
@@ -991,11 +995,10 @@ describe("cfc-label-tree", () => {
         { path: ["a", "c"], origin: "declared", label: secret },
       ]);
 
-      expect(labelTreeWrites(from, to)).toEqual({
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
         labels: {},
         rows: [{ path: [".a", ".c", "k8"], row: SECRET }],
         nodes: [],
-        rowCount: 4,
       });
     });
 
@@ -1022,11 +1025,10 @@ describe("cfc-label-tree", () => {
         base[2],
       ]);
 
-      expect(labelTreeWrites(from, to)).toEqual({
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
         labels: {},
         rows: [{ path: [".a", ".c", "k24"], row: OPEN }],
         nodes: [],
-        rowCount: 3,
       });
     });
 
@@ -1037,11 +1039,10 @@ describe("cfc-label-tree", () => {
         { path: ["d"], origin: "declared", label: held },
       ]);
 
-      expect(labelTreeWrites(from, to)).toEqual({
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
         labels: { [HELD]: held },
         rows: [{ path: [".d", "k8"], row: HELD }],
         nodes: [],
-        rowCount: 4,
       });
     });
 
@@ -1052,11 +1053,10 @@ describe("cfc-label-tree", () => {
       ]);
       const to = treeAfter(from, base);
 
-      expect(labelTreeWrites(from, to)).toEqual({
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
         labels: {},
         rows: [{ path: [".d", "k8"] }],
         nodes: [],
-        rowCount: 3,
       });
     });
 
@@ -1068,11 +1068,10 @@ describe("cfc-label-tree", () => {
       ]);
       const to = treeAfter(from, base);
 
-      expect(labelTreeWrites(from, to)).toEqual({
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
         labels: {},
         rows: [],
         nodes: [[".e"]],
-        rowCount: 3,
       });
     });
 
@@ -1082,11 +1081,10 @@ describe("cfc-label-tree", () => {
 
       const writes = labelTreeWrites(from, to);
 
-      expect(writes).toEqual({
+      expect(changesOf(writes)).toEqual({
         labels: {},
         rows: [],
         nodes: [[".d"]],
-        rowCount: 2,
       });
       expect(Object.keys(written(from, writes).labels)).toEqual([
         SECRET,
@@ -1101,11 +1099,10 @@ describe("cfc-label-tree", () => {
         { path: ["d"], origin: "derived", label: secret },
       ]);
 
-      expect(labelTreeWrites(from, to)).toEqual({
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
         labels: {},
         rows: [{ path: [".d", "k24"], row: [OPEN, SECRET] }],
         nodes: [],
-        rowCount: 3,
       });
     });
 
@@ -1116,16 +1113,52 @@ describe("cfc-label-tree", () => {
       expect(labelTreeWrites(from, to).nodes).toEqual([[".a", ".b"]]);
     });
 
-    it("returns as `rowCount` the number of rows of the tree it was computed for, a row of several names as one", () => {
+    it("returns as `size.whole` the characters of the JSON of the rows it was computed for, and one more for each node that holds a member", () => {
       const from = treeOf(base);
       const to = treeAfter(from, [
         { path: [], origin: "derived", label: secret },
         { path: [], origin: "derived", label: open },
-        { path: ["a"], origin: "declared", label: secret },
+        { path: ["a", "b"], origin: "declared", label: secret },
       ]);
 
-      expect(labelTreeWrites(from, to).rowCount).toBe(2);
-      expect(labelTreeWrites(from, treeOf([])).rowCount).toBe(0);
+      // The root, `a` and `a.b` each hold a member.
+      expect(labelTreeWrites(from, to).size.whole).toBe(
+        JSON.stringify(to.rows).length + 3,
+      );
+      expect(labelTreeWrites(from, treeOf([])).size.whole).toBe(2);
+    });
+
+    it("returns as `size.members` the characters of the patch operations that add its rows and remove its rows and nodes, each with a comma after it", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        base[0],
+        { path: ["a", "b"], origin: "derived", label: [secret, open][1] },
+        { path: ["a", "b"], origin: "derived", label: secret },
+        { path: ["e", "f"], origin: "derived", observes: "value", label: open },
+      ]);
+      const pointer = (path: readonly string[]) =>
+        `/cfc/labelMap/rows/${path.join("/")}`;
+
+      const writes = labelTreeWrites(from, to);
+      const operations = [
+        ...writes.nodes.map((path) => ({ op: "remove", path: pointer(path) })),
+        ...writes.rows.map(({ path, row }) =>
+          row === undefined
+            ? { op: "remove", path: pointer(path) }
+            : { op: "add", path: pointer(path), value: row }
+        ),
+      ];
+
+      // The JSON of the list has two brackets, and no comma after its last
+      // operation.
+      expect(writes.rows.length + writes.nodes.length).toBe(4);
+      expect(writes.size.members).toBe(JSON.stringify(operations).length - 1);
+    });
+
+    it("returns a `size.members` of 0 for a tree of the same rows", () => {
+      const from = treeOf(base);
+
+      expect(labelTreeWrites(from, treeAfter(from, base)).size.members).toBe(0);
     });
 
     it("returns the row that differs between trees nested deeper than a call for each level could compare", () => {
@@ -1145,7 +1178,6 @@ describe("cfc-label-tree", () => {
       expect(writes.rows[0].path.at(-1)).toBe("k24");
       expect(writes.rows[0].row).toBe(SECRET);
       expect(writes.nodes).toEqual([]);
-      expect(writes.rowCount).toBe(2);
     });
 
     it("leaves a tree that reads as the entries of the tree it was computed for", () => {
