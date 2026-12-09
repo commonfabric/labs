@@ -208,6 +208,15 @@ export class MemoryRouterPolicy {
     requireRouted(sheds.every((did) => !this.config.routers.has(did)));
     const here = sheds.indexOf(identity.did());
     const unlisted = parseUnlistedPlacement(directory.unlisted, sheds.length);
+    // A space the `unlisted` rule places is created where it lands, and a
+    // toolshed listed `delegating: false` holds only the spaces placed on it
+    // by name, so the rule may not land on one.
+    requireRouted(
+      unlisted === undefined ||
+        [...unlisted.lastCharacter.values()].every((index) =>
+          delegating.has(sheds[index])
+        ),
+    );
     const topology = unlisted === undefined
       ? ""
       : `${here}|${unlisted.epoch}:${

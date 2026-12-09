@@ -3,6 +3,7 @@ import { stub } from "@std/testing/mock";
 import { fromFileUrl } from "@std/path";
 
 import { Identity } from "@commonfabric/identity";
+import { BASE58_ALPHABET } from "@commonfabric/memory/v2/routed-directory";
 import { RoutedMemoryHost } from "@commonfabric/memory/v2/routed-host";
 import { Server } from "@commonfabric/memory/v2/server";
 import {
@@ -226,6 +227,28 @@ describe("MemoryRouterPolicy", () => {
 
         list([identity.did(), peer]);
         expect(policy.listsToolshed(peer)).toBe(true);
+      });
+
+      it("throws when the directory's `unlisted` rule places spaces on a toolshed listed `delegating: false`", () => {
+        const on = (index: number) =>
+          Object.fromEntries([...BASE58_ALPHABET].map((c) => [c, index]));
+        const write = (delegating: boolean) =>
+          Deno.writeTextFileSync(
+            directory,
+            JSON.stringify({
+              version: 1,
+              deployment: "test",
+              toolsheds: [{ did: identity.did() }, { did: peer, delegating }],
+              spaces: {},
+              unlisted: { epoch: 1, last_character: on(1) },
+            }),
+          );
+
+        write(true);
+        expect(configured().listsToolshed(peer)).toBe(true);
+
+        write(false);
+        expect(() => configured()).toThrow();
       });
 
       it("returns `false` for every DID while the directory lists a `delegating` that is not a boolean", () => {
