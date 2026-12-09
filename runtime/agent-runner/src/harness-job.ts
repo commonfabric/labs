@@ -600,7 +600,6 @@ export const canContinueRecordedRun = async (
  *
  * @throws Error when the run's artifacts are there but cannot be read.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const canContinueBrowsingRun = async (
   runRoot: string,
   task: BrowsingTask,

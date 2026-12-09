@@ -38,6 +38,7 @@ import {
   RELEASE_DECIDED,
 } from "../../src/browsing/declassifiers.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
+import { browserSessionsTool } from "../../src/tools/browser-sessions.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import { startCommandHost } from "../support/command-host.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "../browsing/fake-browser-host.ts";
@@ -1217,6 +1218,39 @@ describe("browsing tools", () => {
 
       expect(elsewhere).toMatchObject({ status: "error", code: "not_allowed" });
       expect(host.actionsOn(shop)).not.toContain("handoff");
+    });
+
+    it("offers no hand-off for signing in, which the person does through sign-in from owner, and refuses one", async () => {
+      const engine = engineFor(main());
+      engine.setBrowsingAgentRunner(passing);
+      const shop = await open("locked-down", `${SHOP}/`);
+      const handOff = (reason: string) =>
+        engine.invokeBuiltinTool("browser_sessions", {
+          action: "hand-off",
+          session: shop,
+          reason,
+          purpose: "see my orders",
+        });
+      const forSignIn = (await handOff("sign-in")).output;
+      const signInActions = host.actionsOn(shop);
+      const forChoice = (await handOff("choice")).output;
+
+      expect(browserSessionsTool.descriptor.inputSchema).toMatchObject({
+        properties: {
+          reason: { enum: ["one-time-code", "challenge", "choice"] },
+        },
+      });
+      expect(forSignIn).toMatchObject({
+        status: "error",
+        code: "invalid_input",
+        message: "hand-off requires a reason: one-time-code, challenge, choice",
+      });
+      expect(signInActions).toEqual(["session-open"]);
+      expect(forChoice).toMatchObject({ status: "ok" });
+      expect(host.operationsOn(shop).at(-1)).toEqual({
+        action: "handoff",
+        reason: "choice",
+      });
     });
 
     describe("while the person is asked to act in a session", () => {

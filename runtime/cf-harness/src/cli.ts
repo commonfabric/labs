@@ -3884,6 +3884,25 @@ export const runCfHarnessCli = async (
         "a run is given browser sessions only with the person's consent to its prompt",
       );
     }
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+    // In a run that browses, no model reads a payment card number the person
+    // wrote: the prompt, which the person consented to, holds a reference to
+    // each instead, and the earlier prompts its instructions quote, which no
+    // consent of the run covers, words that say what each was.
+    const words = browsing === undefined ? parsed : {
+      ...parsed,
+      ...(parsed.prompt !== undefined
+        ? { prompt: browsing.sessions.referenceCards(parsed.prompt, true) }
+        : {}),
+      ...(parsed.systemPrompt !== undefined
+        ? {
+          systemPrompt: browsing.sessions.referenceCards(
+            parsed.systemPrompt,
+            false,
+          ),
+        }
+        : {}),
+    };
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
       patternPreview:
@@ -4106,7 +4125,7 @@ export const runCfHarnessCli = async (
             : {}),
           // What the run was asked to do, in the operator's words. A pattern
           // the run publishes carries it as the request it answers.
-          ...(parsed.prompt !== undefined ? { taskText: parsed.prompt } : {}),
+          ...(words.prompt !== undefined ? { taskText: words.prompt } : {}),
           ...(engineStructuredResult !== undefined
             ? {
               structuredResult: {
@@ -4132,7 +4151,7 @@ export const runCfHarnessCli = async (
         : await prepareHarnessContinuation({
           runState: artifacts.runState,
           transcript: artifacts.transcript,
-          prompt: parsed.prompt!,
+          prompt: words.prompt!,
           imageAttachments: parsed.imageAttachments,
           inputCells: parsed.inputCells,
           artifactRoot: parsed.artifactRoot,
@@ -4185,8 +4204,8 @@ export const runCfHarnessCli = async (
         effectiveStructuredResult = continuation.structuredResult;
         const recordedInputs = artifacts.runState.systemPromptInputs!;
         const promptConfig: HarnessSystemPromptConfig = {
-          ...parsed,
-          systemPrompt: parsed.systemPrompt ?? recordedInputs.systemPrompt,
+          ...words,
+          systemPrompt: words.systemPrompt ?? recordedInputs.systemPrompt,
           fabricMountPath: parsed.fabricMount !== undefined
             ? DEFAULT_RUNSC_FABRIC_MOUNT_PATH
             : undefined,
@@ -4332,7 +4351,7 @@ export const runCfHarnessCli = async (
           : {}),
         // What the run was asked to do, in the operator's words. A pattern
         // the run publishes carries it as the request it answers.
-        ...(parsed.prompt !== undefined ? { taskText: parsed.prompt } : {}),
+        ...(words.prompt !== undefined ? { taskText: words.prompt } : {}),
         ...(effectiveStructuredResult !== undefined
           ? { structuredResult: effectiveStructuredResult }
           : {}),
@@ -4375,13 +4394,13 @@ export const runCfHarnessCli = async (
       });
       // The classification decides how much orientation the run starts
       // with; a run whose loop cannot classify starts with all of it.
-      const classification = await loop.classifyTask?.(parsed.prompt!);
+      const classification = await loop.classifyTask?.(words.prompt!);
       const shape = classifiedShape(
         classification,
         parsed.depth ?? DEFAULT_HARNESS_RUN_DEPTH,
       );
       const promptConfig = {
-        ...parsed,
+        ...words,
         structuredResult: effectiveStructuredResult,
         fabricMountPath: parsed.fabricMount !== undefined
           ? DEFAULT_RUNSC_FABRIC_MOUNT_PATH
@@ -4392,8 +4411,8 @@ export const runCfHarnessCli = async (
       const systemPromptInputs = systemPromptInputsOf(promptConfig);
       result = await loop.runPrompt({
         systemPromptInputs,
-        prompt: parsed.prompt!,
-        openingResearchTask: parsed.prompt!,
+        prompt: words.prompt!,
+        openingResearchTask: words.prompt!,
         imageAttachments: await Promise.all(
           parsed.imageAttachments.map((attachment) =>
             snapshotHarnessImageAttachment(

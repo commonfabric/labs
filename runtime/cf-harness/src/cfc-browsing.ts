@@ -101,7 +101,6 @@ export const webAccountDataAtom = (
  * person's principal to a site, and no declassifier has a rule for a value
  * read in a session.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const webAccountDataConfidentiality = (
   person: string,
   site: string,
@@ -143,7 +142,6 @@ export const browsingPromptConfidentiality = (
  * reports none, and `sessionLabel`, the label of a locked-down session, which
  * is empty for a read-only one.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingResultConfidentiality = (
   sites: readonly string[],
   sessionLabel: readonly CfcConfClause[],
@@ -196,7 +194,6 @@ export const browsingHoldsPersonsState = (
  * that state the task go to any site, and an address back to its own, whatever
  * the audience.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingReleasableToSite = (
   confidentiality: CfcObservedConfidentiality,
   site: string,
@@ -222,7 +219,6 @@ export const browsingReleasableToSite = (
  * reference whose holder learns its site, is not inert. Typing lowers no
  * confidentiality, and the influence caveat always stays.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingInertLabel = (
   read: CfcObservedConfidentiality,
 ): IFCLabel => ({
@@ -264,7 +260,6 @@ export const browsingHoldsMaterialRisk = (
  * reference sends the reference's address to its own site, `opened`, which
  * may receive it.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingReleasableToResearch = (
   confidentiality: CfcObservedConfidentiality,
   task: BrowsingTask,
@@ -325,7 +320,6 @@ export const browsingCeilingOf = (
  * needs an alternative that is `task` itself, or its person's account data or
  * a value released to them at a site of the ceiling's.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingCeilingAdmits = (
   confidentiality: CfcObservedConfidentiality,
   ceiling: BrowsingCeiling,

@@ -301,7 +301,6 @@ export const missingSources = (
  * name a want, not a delivery the person asked for now, so they call for
  * nothing.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const calledFor = (release: Release): string | undefined =>
   release.consents.find((consent) =>
     !consent.reference.startsWith("want:") &&
@@ -397,7 +396,6 @@ const labelOf = (
  * caveats on it, whichever its label lacks. The hit's own integrity describes
  * the whole hit, not what is released of it, so none is carried.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const releasedConfidentiality = (
   hit: DeclassifierHit,
   person: string,

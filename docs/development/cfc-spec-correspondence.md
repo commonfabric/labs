@@ -653,32 +653,19 @@ authorization does not establish specification conformance or amend this
 procedure. The conformance statement's §2 records the gap.
 
 The labels and release rules of agent browsing in separate sessions
-(`runtime/cf-harness/src/cfc-browsing.ts` and
-`runtime/cf-harness/src/browsing/`) implement
-[specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
-its ruling, as its head `2e61a4da` has it. Their deciding sites carry the
-`SPEC-PENDING` marker. One part admits more than that head: an input that enters
-a value into a field of a form with a card field is judged by checkers where the
-head has code refuse it. The conformance statement's §12 records it as an open
-problem. What labels a result, a session, a browsing scope or the person's words
-adds clauses, and what a site may receive is refused unless a rule names it, so
-each is fail-closed at the strict default. The agents' observing the person's
-account data and released values, and the main agent's acting, admit more at the
-strict default, with no default-off dial, so they do not satisfy step 4 above.
-They run only for a job whose browser host declares that it keeps sessions,
-whose command host names the person, and which the runner added reading that
-consent, and only when the person consented to its words, by an intent the
-runner minted over them or a standing grant with exactly those words, and those
-words plainly ask for the web and for nothing of the person's own. That
-condition keeps a browser host or command host that predates sessions working as
-before, and is not a dial. Ian Hickson directed landing it this way, recorded
-here as a nonconforming semantic gap pending specs#113, on 2026-12-01, in these
-words as given to the agent session coordinating the work: "you may assume
-specs#113 is going to be approved eventually; work under that assumption. do not
-put anything behind experimental flags." That direction does not supply a
-ruling: the deciding sites keep their `SPEC-PENDING` markers, and the
-conformance statement's §12 records the gap until specs#113 merges and a
-reconciled pin addresses it.
+(`runtime/cf-harness/src/cfc-browsing.ts`, `runtime/cf-harness/src/browsing/`,
+and the agent runner's `runtime/agent-runner/src/local-jobs/`) implement
+§13.13.19 as [specs#113](https://github.com/commonfabric/specs/pull/113) merged
+it, at `ce9ff248`. The sites where the code departs from it carry the
+`SPEC-PENDING` marker naming specs#113, and the conformance statement's §12 and
+the design document list each departure. One of them admits more than
+§13.13.19: an input that enters a value into a field of a form with a card field
+is judged by checkers where step 3 of §13.13.19.9 has code refuse it. That
+follows a direction given on 2026-12-04 to the agent session that recorded it,
+in these words: "we're going to keep hand-off as an option that agents can use,
+but never rely on it. for example, we will support the agent filling in payment
+instrument details if they have them, and not require a hand-off for that." It
+stands until the specification follows.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in
