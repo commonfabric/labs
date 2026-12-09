@@ -9,7 +9,11 @@ import {
   Runtime,
 } from "@commonfabric/runner";
 import type { RuntimeProgram } from "@commonfabric/runner";
-import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  EmulatedStorageManager,
+  newLoopbackServer,
+  StorageManager,
+} from "@commonfabric/runner/storage/cache.deno";
 import { createSession, Identity } from "@commonfabric/identity";
 import { firstHandshakeFailedError } from "@commonfabric/memory/v2/client";
 import {
@@ -161,6 +165,90 @@ describe("PiecesController.ensureDefaultPattern", () => {
 
     expect(failure).toBeInstanceOf(DocumentLoadError);
     expect((failure as DocumentLoadError).cause).toBe(held);
+  });
+
+  it("rejects `getDefaultPattern()` with a refusal of the space first reported while it confirms there is no root", async () => {
+    const refusal = Object.assign(new Error("Principal lacks READ"), {
+      name: "AuthorizationError",
+    });
+    let refused = false;
+    using _loadsSettled = stub(
+      storageManager,
+      "loadsSettled",
+      () => {
+        refused = true;
+        return Promise.reject(refusal);
+      },
+    );
+    using _accessError = stub(
+      storageManager,
+      "spaceAccessError",
+      () => refused ? refusal : undefined,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(refusal);
+  });
+
+  it("returns the root from `getDefaultPattern()` when the loads that found none failed and the load that confirms it succeeds", async () => {
+    const server = newLoopbackServer({ subscriptionRefreshDelayMs: 0 });
+    const writerStorage = EmulatedStorageManager.connectTo(server, {
+      as: signer,
+    });
+    const writerRuntime = new Runtime({
+      apiUrl: new URL("http://localhost:9999"),
+      storageManager: writerStorage,
+    });
+    const space = await writerRuntime.createSpace();
+    const writer = new PiecesController(
+      createSession({ identity: signer, spaceDid: space }),
+      writerRuntime,
+    );
+    await writer.synced();
+    const linked = writerRuntime.getCell(space, "held root");
+    await writerRuntime.editWithRetry((tx) => {
+      linked.withTx(tx).setRawUntyped({ [NAME]: "Held root" });
+    });
+    await writer.linkDefaultPattern(linked);
+    await writerRuntime.storageManager.synced();
+
+    const readerStorage = EmulatedStorageManager.connectTo(server, {
+      as: signer,
+    });
+    const readerRuntime = new Runtime({
+      apiUrl: new URL("http://localhost:9999"),
+      storageManager: readerStorage,
+    });
+    const reader = new PiecesController(
+      createSession({ identity: signer, spaceDid: space }),
+      readerRuntime,
+      { deferSpaceCellSync: true },
+    );
+    // A load that fails resolves without the document, as these do: the two
+    // the lookup makes before it confirms what it found.
+    const load = readerStorage.syncCell.bind(readerStorage);
+    let failing = 2;
+    using _syncCell = stub(
+      readerStorage,
+      "syncCell",
+      ((cell, options) =>
+        failing-- > 0
+          ? Promise.resolve(cell)
+          : load(cell, options)) as typeof load,
+    );
+
+    const root = await reader.getDefaultPattern(false);
+
+    expect(root?.getAsNormalizedFullLink().id).toBe(
+      linked.getAsNormalizedFullLink().id,
+    );
+    await readerRuntime.dispose();
+    await writerRuntime.dispose();
+    await server.close();
   });
 
   it("rejects `getPieceRegistry()` with the server's refusal of the space itself", async () => {

@@ -205,6 +205,15 @@ export interface CreatePieceOptions {
 }
 
 /**
+ * Returns whether `slot`, the cell a space cell's `defaultPattern` slot reads
+ * as, links no root: it holds neither contents nor a pattern identity.
+ */
+function rootSlotIsEmpty(slot: Cell<unknown>): boolean {
+  return slot.getRaw() === undefined &&
+    getPatternIdentityRef(slot) === undefined;
+}
+
+/**
  * The space-level surface for pieces: the registry, the pieces themselves, and
  * the space's default root pattern. One instance serves one space.
  */
@@ -648,23 +657,16 @@ export class PiecesController<T = unknown> {
     open: boolean | PieceOpen = true,
   ): Promise<Cell<NameSchema> | undefined> {
     const { reconcile, start } = normalizePieceOpen(open);
-    const cell = await timePiecePhase(
-      "getDefaultPattern.spaceCell.sync",
-      () => this.#spaceCell.key("defaultPattern").sync(),
-    );
-    // The slot reads as a cell whether or not anything is linked there; an
-    // empty one holds neither contents nor a pattern identity.
-    const defaultPattern = cell.get();
-    await timePiecePhase(
-      "getDefaultPattern.defaultPattern.sync",
-      () => defaultPattern.sync(),
-    );
-    if (
-      defaultPattern.getRaw() === undefined &&
-      getPatternIdentityRef(defaultPattern) === undefined
-    ) {
-      await this.#confirmNoRoot(defaultPattern);
-      return undefined;
+    let defaultPattern = await this.#readRootSlot();
+    if (rootSlotIsEmpty(defaultPattern)) {
+      // The replica holding no root is not the space having none: the reads
+      // above resolve the same way when they fail. So the documents are
+      // loaded in a way that reports a failure, and the slot is read again,
+      // since a load that failed above can succeed here.
+      await this.#confirmLoaded(this.#spaceCell);
+      defaultPattern = await this.#readRootSlot();
+      await this.#confirmLoaded(defaultPattern);
+      if (rootSlotIsEmpty(defaultPattern)) return undefined;
     }
     const openRoot = () =>
       timePiecePhase(
@@ -2103,19 +2105,41 @@ export class PiecesController<T = unknown> {
   }
 
   /**
-   * Helper for `getDefaultPattern()`, which confirms that a space whose
-   * replica holds no default pattern has none, where `defaultPattern` is the
-   * cell its slot reads as.
-   *
-   * @throws The space's failure when the space could not be read, as an
-   * `Error` the storage manager reported, and a `DocumentLoadError` when the
-   * load of the space cell or of the document the slot names failed.
+   * Helper for `getDefaultPattern()`, which syncs the space cell's
+   * `defaultPattern` slot and the document it names, and returns the cell the
+   * slot reads as. The slot reads as a cell whether or not anything is linked
+   * there, and both syncs resolve whether or not their loads succeeded.
    */
-  async #confirmNoRoot(defaultPattern: Cell<unknown>): Promise<void> {
+  async #readRootSlot() {
+    const slot = await timePiecePhase(
+      "getDefaultPattern.spaceCell.sync",
+      () => this.#spaceCell.key("defaultPattern").sync(),
+    );
+    const defaultPattern = slot.get();
+    await timePiecePhase(
+      "getDefaultPattern.defaultPattern.sync",
+      () => defaultPattern.sync(),
+    );
+    return defaultPattern;
+  }
+
+  /**
+   * Helper for `getDefaultPattern()`, which loads the document `cell` names
+   * and settles once it is confirmed present or absent.
+   *
+   * @throws The space's failure, as the storage manager reports it, when the
+   * space could not be read, whether that was known before the load or
+   * reported during it. Otherwise a `DocumentLoadError` when the load of this
+   * one document failed.
+   */
+  async #confirmLoaded(cell: Cell<unknown>): Promise<void> {
     const unread = this.#unreadSpaceFailure();
     if (unread !== undefined) throw unread;
-    await loadDocument(this.runtime, this.#spaceCell);
-    await loadDocument(this.runtime, defaultPattern);
+    try {
+      await loadDocument(this.runtime, cell);
+    } catch (error) {
+      throw this.#unreadSpaceFailure() ?? error;
+    }
   }
 
   /**
