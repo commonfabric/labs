@@ -4647,14 +4647,9 @@ Some operations (especially \`invoke()\` with patterns) create "Pages" - running
     messages: visibleMessages.messages,
   };
 
-  const endpoint = runtime.llmEndpointFor(space);
+  const callOptions = runtime.llmCallOptionsFor(space);
   const doWork = () =>
-    client.sendRequest(
-      llmParams,
-      undefined,
-      abortSignal,
-      endpoint ? { endpoint } : undefined,
-    );
+    client.sendRequest(llmParams, undefined, abortSignal, callOptions);
 
   const resultPromise = queueName
     ? runtime.getOrCreateQueue(queueName).enqueue(doWork)

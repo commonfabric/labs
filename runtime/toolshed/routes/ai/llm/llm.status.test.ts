@@ -13,6 +13,7 @@ import {
   refusingFetch,
 } from "@/test/fixtures/llm-models.ts";
 import { test } from "@commonfabric/test-support/test";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 
 if (env.ENV !== "test") {
   throw new Error("ENV must be 'test'");
@@ -105,7 +106,7 @@ async function post(
   requestBody: unknown,
   contentType = "application/json",
 ): Promise<{ status: number; error: string }> {
-  const response = await app.request(path, {
+  const response = await firstPartyRequest(app, path, {
     method: "POST",
     headers: { "Content-Type": contentType },
     body: typeof requestBody === "string"
@@ -212,7 +213,7 @@ test("a request that leaves `cache` out reaches the provider", async () => {
 //
 
 test("a body that is not JSON is the caller's mistake", async () => {
-  const response = await app.request("/api/ai/llm", {
+  const response = await firstPartyRequest(app, "/api/ai/llm", {
     method: "POST",
     headers: { "Content-Type": "text/plain" },
     body: "hello",
@@ -227,7 +228,7 @@ test("a body that does not match the schema is reported as unprocessable", async
 });
 
 test("a system-role message names the field it belongs in", async () => {
-  const response = await app.request("/api/ai/llm", {
+  const response = await firstPartyRequest(app, "/api/ai/llm", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -258,7 +259,7 @@ test("a schema that cannot compile is the caller's mistake", async () => {
 });
 
 test("a model generateObject does not carry is the caller's mistake", async () => {
-  const response = await app.request("/api/ai/llm/generateObject", {
+  const response = await firstPartyRequest(app, "/api/ai/llm/generateObject", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
