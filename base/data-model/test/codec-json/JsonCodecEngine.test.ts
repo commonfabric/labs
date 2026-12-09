@@ -1601,6 +1601,8 @@ describe("JsonCodecEngine", () => {
             new FabricError({
               type: "Error",
               message: "m",
+              stack: undefined,
+              cause: undefined,
               extras: { [key]: 1 },
             }),
         ],
@@ -1666,8 +1668,8 @@ describe("JsonCodecEngine", () => {
                 tag: escape,
                 error: expect.stringContaining("past the limit of 1024"),
               });
-            expect(typeof report.state).toBe("string");
             expect(() => engine.encode(decoded)).not.toThrow();
+            expect(typeof report.state).toBe("string");
           }
         });
       }

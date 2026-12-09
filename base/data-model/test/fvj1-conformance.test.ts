@@ -458,6 +458,38 @@ describe("fvj1-conformance", () => {
       ]);
     });
 
+    it("returns entries refusing a record key past the limit, both its text and its encoding, and requiring nothing", () => {
+      // The key's floor is also its limit, so a longer key is malformed for
+      // every reader rather than large for some.
+      const key = "x".repeat(
+        SIZE_FLOORS_FOR_TESTING_ONLY.recordKeyLength + 1,
+      );
+      const entries = JSON.parse(
+        fvj1ConformanceFixtureTextForTestingOnly([
+          { name: "text", section: "s", text: `fvj1:{"${key}":1}` },
+          { name: "made", section: "s", make: () => ({ [key]: null }) },
+        ]),
+      ).cases;
+
+      expect(entries).toEqual([
+        {
+          name: "text",
+          section: "s",
+          text: `fvj1:{"${key}":1}`,
+          refused: "malformed",
+          problematicAt: [],
+        },
+        {
+          name: "made",
+          section: "s",
+          text: "fvj1:null",
+          patches: [{ at: [], put: { recordWithKey: key } }],
+          probes: [],
+          reencode: { refused: "unencodable" },
+        },
+      ]);
+    });
+
     it("throws given a text the spec is said to decode that this package refuses", () => {
       expect(() =>
         fvj1ConformanceFixtureTextForTestingOnly([
