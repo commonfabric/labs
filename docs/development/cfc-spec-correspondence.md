@@ -612,8 +612,9 @@ inherits the authority of a module an earlier update recorded no edge to, and
 for history older than the piece's record the evidence is the space's source
 documents, which another piece's source update can write. It also changes what
 the member stores, adding `successionRules` and `successionMoves`. So it does
-not satisfy step 4 above, and the 2026-11-14 authorization does not cover it.
-The conformance statement's §11 records it and its residuals.
+not satisfy step 4 above. @seefeldb authorized landing it ahead of the ruling,
+without a flag and with its evidence from before the piece's record, on
+2026-12-09. The conformance statement's §11 records it and its residuals.
 
 The repair of compile-cache records that carry a flow stamp
 (`repairCompileCacheStamps()` in `compilation-cache/cell-cache.ts`) implements
