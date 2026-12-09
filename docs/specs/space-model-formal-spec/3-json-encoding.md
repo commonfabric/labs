@@ -823,8 +823,8 @@ quantity carries.
 
 The floor is set so that an implementation hosted on any major JavaScript engine
 can meet it. JavaScriptCore and SpiderMonkey hold a bigint of at most 2^20 bits,
-and V8 one of at most 2^30 bits. The floor is half the smaller of those, which
-leaves such an implementation room.
+and V8 one of fewer than 2^30 bits (at most 2^30 - 64). The floor is half the
+smallest of those, which leaves such an implementation room.
 
 **What the floors do not bind.** Apart from the limit on a symbol's key, the
 floors bind only the guarantees an implementation states. A caller reading

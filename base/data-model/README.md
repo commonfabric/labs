@@ -82,8 +82,8 @@ each says where its bound comes from.
   3,000 levels. The figure sits well below that because a caller may already
   have used part of the stack by the time it hands this package a value.
 - **Bigints:** 2^26 (67,108,864) bytes (2^29 bits). The bound is the host's: V8
-  holds no bigint of 2^30 bits. A bigint of 2^26 bytes encodes, decodes, hashes
-  and compares in about a second each.
+  holds a bigint of fewer than 2^30 bits (at most 2^30 - 64). A bigint of 2^26
+  bytes encodes, decodes, hashes and compares in about a second each.
 
 ## Conformance fixtures
 
