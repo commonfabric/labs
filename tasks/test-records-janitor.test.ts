@@ -1,5 +1,7 @@
 import { expect } from "@std/expect";
 import { dirname, fromFileUrl, join } from "@std/path";
+import { parse } from "@std/yaml";
+import { z } from "zod";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 
 import {
@@ -9,6 +11,7 @@ import {
   leaseAction,
   runJanitor,
 } from "./test-records-janitor.ts";
+import { REPORTING_REPOSITORIES } from "./test-records-config.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
@@ -220,7 +223,8 @@ describe("test-records-janitor", () => {
         "Bearer gh-probe",
       );
       expect(new URL(requests[0]!.url).searchParams.get("q")).toBe(
-        "repo:commonfabric/labs type:pr author:octocat updated:>=2026-07-19",
+        "repo:commonfabric/labs repo:commonfabric/cfs type:pr " +
+          "author:octocat updated:>=2026-07-19",
       );
     });
   });
@@ -344,6 +348,52 @@ describe("test-records-janitor", () => {
       expect(success).toBe(false);
       expect(stderr).toContain("iam.googleapis.com");
       expect(stderr).not.toContain("TEST_RECORDS_GCP_TOKEN is not set");
+    });
+  });
+
+  describe("its workflow", () => {
+    it("searches with a read-only token for exactly the reporting repositories", async () => {
+      // A repository the token cannot read makes every search fail, and
+      // the janitor then disables nobody, so the token must name each one.
+
+      const step = z.object({
+        id: z.string().optional(),
+        uses: z.string().optional(),
+        with: z.record(z.string(), z.unknown()).optional(),
+        env: z.record(z.string(), z.string()).optional(),
+      });
+      const workflow = z.object({
+        jobs: z.object({ janitor: z.object({ steps: z.array(step) }) }),
+      }).parse(parse(
+        await Deno.readTextFile(
+          join(REPO_ROOT, ".github/workflows/test-records-janitor.yml"),
+        ),
+      ));
+      const steps = workflow.jobs.janitor.steps;
+      const token = steps.filter((step) =>
+        step.uses?.startsWith("actions/create-github-app-token@")
+      );
+      expect(token).toHaveLength(1);
+      expect(
+        REPORTING_REPOSITORIES.every((repo) =>
+          repo.startsWith("commonfabric/")
+        ),
+      ).toBe(true);
+      expect(token[0]!.with).toEqual({
+        "app-id": "${{ vars.RAPIDS_APP_ID }}",
+        "private-key": "${{ secrets.RAPIDS_APP_PRIVATE_KEY }}",
+        owner: "commonfabric",
+        repositories: REPORTING_REPOSITORIES.map((repo) => repo.split("/")[1])
+          .join(","),
+        "permission-pull-requests": "read",
+      });
+      const lease = steps.filter((step) =>
+        step.env?.TEST_RECORDS_GCP_TOKEN !== undefined
+      );
+      expect(lease).toHaveLength(1);
+      expect(lease[0]!.env?.GH_TOKEN).toBe(
+        `\${{ steps.${token[0]!.id}.outputs.token }}`,
+      );
     });
   });
 });

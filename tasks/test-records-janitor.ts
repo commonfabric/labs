@@ -4,7 +4,7 @@
  * The activity lease. A key's validity window cannot be extended, so the
  * one-month lifetime is enforced here instead of by key expiry: daily, with
  * the broker's federated identity, this reads each key holder's recent
- * pull-request activity from the public GitHub API, disables the service
+ * pull-request activity from GitHub's search API, disables the service
  * accounts of people with none in the past month, and re-enables accounts
  * whose people are active again. A disabled account's key file goes inert,
  * not destroyed; the next pull request revives it with nothing to
@@ -16,11 +16,11 @@
  */
 
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
-import { GCP_PROJECT, REPO } from "./test-records-config.ts";
+import {
+  KEY_HOLDER_PROJECT,
+  REPORTING_REPOSITORIES,
+} from "./test-records-config.ts";
 import { usernameOfDisplayName } from "./test-records-mint.ts";
-
-/** Repositories whose pull-request activity keeps a lease alive. */
-export const LEASE_REPOSITORIES = [REPO];
 
 /** Days of inactivity after which an account is disabled. */
 export const LEASE_DAYS = 30;
@@ -75,7 +75,9 @@ async function listServiceAccounts(clients: Clients): Promise<unknown[]> {
   const accounts: unknown[] = [];
   let pageToken: string | undefined;
   do {
-    const url = new URL(`${IAM}/projects/${GCP_PROJECT}/serviceAccounts`);
+    const url = new URL(
+      `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts`,
+    );
     url.searchParams.set("pageSize", "100");
     if (pageToken !== undefined) url.searchParams.set("pageToken", pageToken);
     const res = await clients.fetchImpl(url, {
@@ -104,7 +106,12 @@ export async function hasRecentActivity(
   username: string,
   since: string,
 ): Promise<boolean | undefined> {
-  const repos = LEASE_REPOSITORIES.map((repo) => `repo:${repo}`).join(" ");
+  // Every reporting repository counts. The GitHub token must be able to
+  // read each of them: a search naming a repository the token cannot see
+  // fails, and the holder is then left alone rather than judged inactive.
+  const repos = REPORTING_REPOSITORIES.map((repo) => `repo:${repo}`).join(
+    " ",
+  );
   const query = `${repos} type:pr author:${username} updated:>=${since}`;
   const url = new URL("https://api.github.com/search/issues");
   url.searchParams.set("q", query);
@@ -148,7 +155,7 @@ async function setAccountEnabled(
 ): Promise<void> {
   const verb = enabled ? "enable" : "disable";
   const res = await clients.fetchImpl(
-    `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}:${verb}`,
+    `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}:${verb}`,
     {
       method: "POST",
       headers: {
