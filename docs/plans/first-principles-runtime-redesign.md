@@ -22,59 +22,70 @@ clean path to **verifiable execution logs and hardware/software attestation**.
 
 ## The short version
 
-1. **Compile patterns ahead of time into visible algebra plus linear-memory
-   WASM.** Keep a strict, total, cast-free TypeScript and JSX authoring profile
-   (**Fabric TypeScript**) because coding agents excel at statically typed
-   TypeScript with fast compiler diagnostics, and lower every pattern ahead of
-   time into a content-addressed **`ArtifactBundle`** containing two substrates:
+1. **Compile Common Fabric TypeScript (CTS) ahead of time into visible algebra
+   plus pooled linear-memory WASM.** Keep a strict, total, cast-free TypeScript
+   and JSX authoring dialect (**CTS**) checked by a warm native type-checker
+   frontend and lowered ahead of time into a content-addressed
+   **`ArtifactBundle`** containing two substrates:
    - **`GraphIR`**: a typed relational and dataflow operator graph (projections,
-     equi-joins, anti-joins, incremental aggregates, top-$K$ windows, reactive
-     sink requests, static CFC label equations, `writeAuthorizedBy` manifests,
-     and UI surface descriptors) that the scheduler and storage engine inspect,
-     fuse, and share across viewers.
-   - **`ComputeWASM`**: deterministic, fuel-bounded, zero-ambient-import
-     WebAssembly pure kernels for scalar/record transforms and finite state
-     handlers, eliminating SES compartment crossings (`355 µs` $\to$ `< 40 ns`)
-     and load-time JS AST re-verification (`55.4 ms` $\to$ `< 0.5 ms`).
+     equi-joins, anti-joins, `BoundedFixpoint` reachability, label-stratified
+     aggregates, `topK` windows, `EndorsedCallGate` boundaries, reactive query
+     and command outbox sinks, static CFC label equations, `writeAuthorizedBy`
+     manifests, and `UiSurfaceManifest` descriptors) that the storage engine
+     and scheduler optimize, fuse, and share across viewers.
+   - **`ComputeWASM`**: deterministic, fuel-bounded WebAssembly Core 2.0
+     kernels operating over a per-call bump-allocated arena (`O(1)` reset +
+     high-water-mark zeroing, zero GC) with an in-WASM transactional write-back
+     overlay and a pure, deterministic host intrinsic table (`fabric_pure_v1`
+     for UTF-16/UTF-8 strings, linear-time RE2 regexes, WHATWG URLs, JSON, and
+     pinned-tzdb `Temporal`). Pooled by `ArtifactHash` per worker thread, this
+     eliminates SES compartment crossings (`355 µs` $\to$ `< 40 ns`) and
+     load-time JS AST re-verification (`55.4 ms` $\to$ `< 0.5 ms`).
 2. **Separate owned entities from stand-off assertions.** Replace monolithic
    mutable JSON arrays with two orthogonal storage primitives: single-owner
-   typed **Entities** and multi-issuer **Assertions** (typed directed claims and
-   stand-off **Aspects**) addressed via identity-only `ComparableCap<T>`
-   capabilities. Backlinks, membership sets, and third-party annotations require
-   zero write authority on the target entity, never conflict with target edits,
-   never contaminate target integrity or confidentiality, and honor CFC row-set
-   rules (§8.17) for existence-confidential links.
+   typed **Entities** and multi-issuer **Assertions** (typed directed claims
+   and stand-off **Aspects**) targeting identity-only `ComparableCap<T>`
+   handles. Reference-acquisition and selection confidentiality propagate into
+   assertion existence labels; relation schemas declare explicit CFC §8.17
+   `skipPolicy` (`"forbidden"` vs. `"audited"`) and route confidential
+   assertions to per-principal `.uhot`/`.uvlog` partitions so backlinks,
+   membership sets, and third-party annotations require zero target write
+   authority, never poison public counts or `fail`-mode reads, and preserve
+   column-exact provenance.
 3. **Split the verifiable commit log from a binary tuple MVCC store with
-   interned `u32` CFC labels.** Store the attested hash-chained history in
-   append-only sequential log segments (`space.vlog`) with incremental state
-   radix commitments, while serving current and recent MVCC snapshot reads from
-   fixed-layout binary tuples in copy-on-write B+Trees (`space.hot`). Intern
-   every distinct CFC atom, CNF confidentiality set, propagation-classed
-   integrity set, and three-component store `LabelTriple` (`declared`,
-   `derived`, `link-carried`, §8.12.8) to a 32-bit `LabelTripleId`, turning
-   per-commit schema/flow walks into $O(1)$ integer table lookups and bitset
-   operations.
-4. **Persist only irreplaceable facts; maintain derivations incrementally on
-   demand.** Never write deterministic derived values or UI trees into the
-   commit log. Persist only authored state, external effectful sink settlements,
-   and cross-boundary declassification/attestation receipts (**Tier 0**).
-   Maintain shared `PerSpace` and `PerUser` pipelines incrementally in a
-   disposable differential view cache (**Tier 1**), and keep `PerSession` state
-   and fine-grained compiled UI template bindings strictly client-local
-   (**Tier 2**). Drive work via reference-counted **Demand Leases** plus
-   explicit **`StandingDuty`** declarations whose trigger confidentiality bounds
-   both downstream effects and per-principal partition/quota accounting.
-5. **Verify trusted UI gestures against MVCC snapshots and isolate monotonic
-   security state from branching.** Compile `<UiAction>`, `<UiDisclosure>`, and
-   `<cf-cfc-authorship>` into static **`UiSurfaceManifest`** descriptors so the
-   server independently verifies reachability, rendered-text integrity, and
-   bound capability arguments at `renderSeq` while checking fresh ACLs, grant
-   revocations, and single-use `IntentOnce` nullifiers at `commitSeq`. Isolate
-   monotone `declared` store policies, authority revocations, linear nullifiers,
-   and permanent egress records in a branch-invariant **Global Security Ledger
-   (`space.sec`)** so optimistic rollbacks, compensating multiplayer undo,
-   copy-on-write rehearsal branches, and forward point-in-time recovery commits
-   never violate CFC monotonicity or linearity.
+   two-stage interned CFC labels.** Record history in reapable hash-chained
+   commit headers (`space.vlog`) with checkpoint-amortized 160-bit natural-key
+   arity-16 PATRICIA radix commitments over canonical 256-bit
+   `LabelTripleDigest`s. Serve live reads from cache-aligned 16-byte slot
+   directories in copy-on-write B+Trees (`space.hot`) backed by a `128 B`
+   inline / `16 KB` slotted page arena / memory-first timing-normalized CAS /
+   chunked Fugue text B-tree hierarchy. Intern structural `SlotLabelRecord`s
+   to `u32` IDs (factoring `Expires(t)` timestamps and value-version witnesses
+   out of the interner) and evaluate location-scoped value-intrinsic exchange
+   rules via `TrustGate` CNF atoms + `boundaryProfileId` flow caches returning
+   `validUntilSec` deadlines.
+4. **Persist only irreplaceable facts; run label-stratified differential IVM on
+   the server and view-Z-set sync to clients.** Never write deterministic
+   derivations or UI trees to `space.vlog`. Persist only authored state,
+   settled external sink receipts, and cross-boundary declassification or
+   attestation certificates (**Tier 0**). Maintain shared `PerSpace` pipelines
+   on the server via `(groupKey, existenceConfId)` stratified aggregates and
+   `EffectiveMask(u, Op)` clearance equivalence classes (**Tier 1**), streaming
+   `ViewRowInsert`/`Patch`/`Retract` Z-set deltas (plus zero-commit cleared
+   WebSocket token streams for live 60 fps LLM output) to browser replicas that
+   own `PerSession` state and compiled DOM slot bindings (**Tier 2**).
+5. **Verify trusted UI gestures via live witness-cone watermarks and separate
+   branch-global revocations from per-branch policy ratchets.** Verify
+   `SignedGestureAttestation`s in `< 5 µs` by checking
+   `lastChangeSeq <= renderSeq` across the surface's live **Point-Witness Read
+   Cone** (plus lock-free foreign-space `VerifyReceiptFresh` checks and
+   top-layer `<dialog>` / geometry-stationary Trusted Chrome). Keep
+   `AuthorityEpochLedger`, domain-gated `LinearNullifierSet`, and post-send
+   `PermanentEgressJournal` branch-global in `space.sec` (journaled in `space.vlog` with
+   `(effectiveFromSecSeq, revokedAtSecSeq)` intervals for *then*-vs-*now* audit
+   replay), while keeping `DeclaredPolicyRatchet` and `WriteAuthBindings` in
+   per-branch CoW B+Trees so `setsrc` rehearsal branches never mutate live
+   `main`.
 
 ---
 
@@ -94,7 +105,7 @@ establish five structural taxes that dominate execution:
 | `ses-boundary` & `esm-verifier` (`451 KB` module) | `355 µs`/callback; `55.4 ms` body verify | SES realm/proxy boundary on every reactive invocation; Acorn JS AST re-parse on module load |
 | `value-identity-shapes` & `codec-json` (`128` notes / `100` links) | `1.8 ms` `hashOf`; `838 µs` `deepFreeze`; `12.3 ms` link decode | Whole-tree JS object graph walks whenever a transaction allocates fresh object identities |
 | `LunchPoll` 25-vote burst across 5 viewers | `18,124–60,713` selector evals; `46,917` schema walks | Re-evaluating `PerSpace` queries per session (`75%` duplicate) across up to `44` reader JSON Schemas |
-| `note.test.tsx` cold compile + setup + first assertion | `8.1 s` setup (`5.7 s` compile); `303` linear `wish` reads | Multi-pass TS AST transform + JS emit + unindexed linear space scan per `wish` lookup |
+| `note.test.tsx` cold compile + setup + first assertion | `8.1 s` setup (`5.7 s` compile); `303` linear `wish` reads | Multi-pass TS AST transform + `dom.d.ts` type-check + unindexed linear space scan per `wish` lookup |
 | Estuary `Topics` write storm (production record) | `21 GB` SQLite, `2.29M` commits, `1.38M` `computed:` revisions | Writing derived and `PerSession` values as durable `commit.original` + `revision.data` JSON blobs |
 
 ### Why incremental tuning cannot remove `100x–1,000x`
@@ -102,35 +113,32 @@ establish five structural taxes that dominate execution:
 These numbers share one root cause: **the runtime cannot see inside pattern
 computations or data layouts.** Because a pattern compiles to opaque JavaScript
 closures operating over untyped JSON envelopes (`{ value, cfc, internal }`),
-the runtime must:
-
-1. Re-interpret recursive JSON Schemas (`anyOf` branches, `$ref` cycles, link
-   precedence) at runtime on every read, diff, and watch evaluation;
-2. Materialize, freeze, hash, CFC-envelope, and persist intermediate closures'
-   outputs and JSX virtual-DOM nodes as durable database documents because it
-   cannot distinguish base state from pure views or fuse adjacent operators;
-3. Execute user code inside heavy SES compartments and re-parse JavaScript ASTs
-   to block ambient authority; and
-4. Re-walk dynamic read traces on every transaction commit to derive CFC labels.
+the runtime must re-interpret recursive JSON Schemas (`anyOf` branches, `$ref`
+cycles, link precedence) on every read, diff, and watch refresh; persist
+intermediate `computed` and `[UI]` outputs as durable documents; isolate user
+code inside heavy SES compartments; and re-walk dynamic read logs on every
+commit to compute CFC envelopes.
 
 Removing two to three orders of magnitude of latency and memory requires making
 **schemas static binary layouts**, **queries and label propagation static
-algebra**, **custom logic linear-memory WASM**, and **derivations ephemeral
-incremental views**.
+algebra**, **custom logic pooled linear-memory WASM**, and **derivations
+ephemeral label-stratified incremental views**.
 
 ```mermaid
 flowchart TD
-  FTS["Fabric TypeScript (.tsx)"] --> AOT["AOT Compiler & CFC Static Solver"]
-  AOT --> GIR["GraphIR (Relational/Dataflow Algebra + Static CFC Equations + UiSurfaceManifest)"]
-  AOT --> WASM["ComputeWASM (Deterministic Fuel-Bounded Pure Kernels)"]
-  GIR --> IVM["Demand-Driven Differential IVM Engine (Tier 1 Cache)"]
+  CTS["CTS Source (.tsx)"] --> TC["Warm Native Type & Schema Checker (tsgo + .fabi Summaries)"]
+  TC --> BACK["Rust GraphIR & ComputeWASM Backend + Static CFC Solver"]
+  BACK --> GIR["GraphIR (Relational/DBSP Algebra + EndorsedCallGates + UiSurfaceManifest)"]
+  BACK --> WASM["ComputeWASM Pool (Bump Arena + TxOverlayBuffer + fabric_pure_v1 Intrinsics)"]
+  GIR --> IVM["Server Tier-1 Stratified IVM (EffectiveMask Equivalence Classes + ExpiryTimerWheel)"]
   WASM --> IVM
-  IVM <--> HOT["HotTupleStore (space.hot CoW B+Trees + Secondary Indexes)"]
-  HOT <--> LBL["LabelInterner (u32 CNF Conf + Classed Integrity + LabelTriple)"]
-  HOT --> VLOG["Verifiable Commit Log (space.vlog Hash Chain + State Radix Root)"]
-  HOT <--> SEC["Global Security Ledger (space.sec Monotone Policy + Revocations + Nullifiers)"]
-  IVM --> CLIENT["Client Replica (Local WASM + PerSession Store + Compiled UI Slot Templates)"]
-  CLIENT --> CHROME["Trusted Host Chrome (SignedGestureAttestation -> MVCC Render-Basis Verifier)"]
+  IVM <--> HOT["HotTupleStore (space.hot CoW B+Trees + Slotted Arena + Per-Branch Policy Ratchet)"]
+  IVM <--> UHOT["Per-User Partitions (users/<hmac>.uhot + .uvlog Isolated Confidential Stores)"]
+  HOT <--> LBL["LabelInterner (Two-Stage Location-Exact Exchange + Factored Expiry)"]
+  HOT --> VLOG["Verifiable Log (space.vlog Header Chain + Amortized 160-bit Arity-16 Radix Root)"]
+  HOT <--> SEC["Global Security Ledger (space.sec Then/Now ACLs + Nullifiers + Post-Send Egress)"]
+  IVM --> CLIENT["Client Worker (View-Z-Set Replica + PerSession Store + Ephemeral LLM Token Sideband)"]
+  CLIENT --> CHROME["Trusted Host Chrome (SignedGestureAttestation -> Live Witness-Cone Verifier)"]
   CHROME --> HOT
 ```
 
@@ -138,125 +146,163 @@ flowchart TD
 
 ## 1. Authoring language and execution boundary
 
-### 1.1 Why agent-only authoring favors a strict compiled profile
+### 1.1 Compiler pipeline, `GraphIR`, and pooled `ComputeWASM` ABI
 
-Two years ago, language models frequently hallucinated syntax in custom DSLs and
-needed permissive JavaScript idioms with runtime reflection. Frontier coding
-agents invert that constraint: they already have deep pretraining fluency in
-TypeScript and JSX, and when given a fast, deterministic compiler with
-structured error diagnostics, they converge reliably in one or two edit-check
-iterations. What harms agent velocity—and runtime speed—is **implicit runtime
-magic** (subtle JS closure capture rules, dynamic schema fallbacks, untyped
-casts, and reactive feedback loops discovered only under load).
+Coding agents have deep fluency in TypeScript and JSX and converge rapidly when
+given fast, deterministic compiler errors; what hurts both agent reliability
+and runtime performance is implicit runtime reflection and dynamic JS semantics.
+Patterns are authored in **CTS (Common Fabric TypeScript)**—a strict, total,
+cast-free profile of TypeScript and JSX—and compiled ahead of time into a
+signed, content-addressed **`ArtifactBundle`** via a two-stage native pipeline:
 
-The authoring language is **Fabric TypeScript**: a strict, total, cast-free
-subset of TypeScript and JSX using familiar module syntax, compiled ahead of
-time (in `< 30 ms` via a Rust/SWC-based frontend) into a signed,
-content-addressed **`ArtifactBundle`**:
-
-1. **`GraphIR` (Declarative Relational & Reactive Topology):** All schema
-   layouts, entity/assertion queries (`filter`, `project`, `join`, `withAspect`,
-   `groupBy`, `aggregate`, `topK`), reactive dependencies, `StandingDuty`
-   triggers, external reactive sinks (`fetchData`, `llmTurn`, `compilePattern`),
-   verb exports, static CFC label transfer functions, `writeAuthorizedBy` slot
-   tables, and `UiSurfaceManifest` templates. Because `GraphIR` is first-class
-   algebra rather than opaque JS callbacks, the engine performs **column
-   projection pushdown, index selection, operator fusion, multi-viewer query
-   sharing, and compile-time CFC flow verification**.
-2. **`ComputeWASM` (Deterministic Linear-Memory Pure Kernels):** Non-relational
-   scalar and structural logic—string parsing, Markdown tokenization, domain
-   formatting, custom reducers, and finite handler state-transition bodies—is
-   lowered directly to **WebAssembly Core 2.0** modules running in isolated
-   linear memory with:
-   - **Zero ambient WASI or host imports** (only pure typed tuple-buffer ABI
-     entry points: `(input_ptr, input_len) -> (output_ptr, output_len)` for
-     pure kernels, and `(state_view_ptr, event_ptr, ctx_ptr) -> op_batch_ptr`
-     for handlers);
-   - **Canonical deterministic execution** (canonical NaN bit patterns,
-     fixed-seed hashing, deterministic UTF-8 string collation matching
-     `@commonfabric/text/utf8`, and explicit compiler-instrumented fuel counters
-     trapping cleanly on budget exhaustion); and
-   - **Native AOT/JIT execution speed** (`~20–40 ns` per host-to-WASM call
-     via pre-instantiated linear-memory arenas, replacing the `355 µs` SES
-     compartment boundary—an `~10,000x` reduction in boundary overhead).
+1. **Stage A — Warm Native Type & Schema Frontend (`8–15 ms` incremental):**
+   Because schema layouts, structural demand projections (`TopicDemand extends
+   TopicSummary`), generic CFC policy wrappers (`Confidential<T, ...>`,
+   `RequiresIntegrity<...>`), and symbolic `FactoryCap` calls are strictly
+   type-directed, a syntax-only stripper (such as SWC) is insufficient. A
+   persistent warm native type-checker daemon (`tsgo` worker) pre-binds a
+   minimal `fabric-stdlib.d.ts` (`< 1,500` lines—dropping `28,000+` lines of
+   unused `dom.d.ts`) alongside content-hashed `.fabi` per-module interface
+   summaries, emitting a fully resolved `TypedAST`.
+2. **Stage B — Rust `GraphIR` & `ComputeWASM` Backend (`5–10 ms`):**
+   Lowers `TypedAST` directly into two execution substrates:
+   - **`GraphIR` (Declarative Relational & Reactive Topology):** Expresses
+     binary tuple layouts, relational operators (`filter`, `project`,
+     `equiJoin`, `antiJoin`, `withAspect`, `BoundedFixpoint` transitive closure
+     with `maxDepth`, `groupBy`, `aggregate`, `topK`), `EndorsedCallGate`
+     module boundaries, `DynamicInstantiate` factory supervisors,
+     `StandingDuty` triggers, `QueryOutbox` and `CommandOutbox` sinks, static
+     CFC label equations, `writeAuthorizedBy` manifests, `[FS]` FUSE lenses,
+     and `UiSurfaceManifest` descriptors.
+   - **`ComputeWASM` (Deterministic Arena-Allocated WebAssembly Core 2.0):**
+     Lowers non-relational scalar/record expressions and handler bodies into
+     stateless WASM modules with **zero mutable WASM globals** and **zero
+     ambient or effectful imports**, linking only two deterministic interfaces:
+     1. **`fabric_pure_v1` Host Intrinsics (fuel-metered, pure, pinned):**
+        - *Dual-indexed UTF-8 strings (`str_*`):* Stored tuples hold canonical
+          UTF-8 with a 1-bit `is_ascii` slice flag (`O(1)` byte = UTF-16
+          code-unit fast path for `> 95%` of strings). Non-ASCII intrinsics
+          (`str_len_utf16`, `str_slice_utf16`, `str_index_of_utf16`,
+          `str_nfc_cmp`) preserve exact JS UTF-16 code-unit offsets end-to-end
+          across collaborative text verbs (`shared-note`) without V8 copies.
+        - *Linear-time NFA/DFA regexes (`regex_*`):* Rust `regex`/RE2-class
+          engine charging $O(|\text{pattern}| + |\text{text}|)$ fuel, making
+          catastrophic backtracking (`ReDoS`) impossible for both regex
+          literals and dynamic `RegExp` rules (`self-improving-classifier`).
+        - *Pinned-epoch standards (`temporal_*`, `url_parse_whatwg`,
+          `did_validate`, `json_canonical_*`, `cap_eq`, `cap_same_space`):*
+          Evaluate against content-addressed `TzdbSnapshotHash` and
+          `UnicodeDataHash` tables pinned in the space's `PolicyManifest`,
+          guaranteeing bit-exact replay across decades while keeping
+          `ArtifactBundle` binaries `< 50 KB`.
+     2. **Per-Call Bump Arena + `TxOverlayBuffer` + Worker-Global Pooling:**
+        - Collection `.map`/`.filter`/`.reduce` on `EntityQuery` sets lower to
+          `GraphIR`; operations on tuple-local arrays (`Offer[]`, `Panel[]`)
+          allocate into a linear-memory **Bump Arena** (`8 MB` ceiling).
+        - Authoritative handlers execute on the server against an in-WASM
+          transactional write-back overlay (`tx_get_slot`, `tx_set_slot`,
+          `tx_map_upsert`, `tx_spawn_entity`), preserving
+          **read-your-own-writes** inside loops (`private-inbox` `retainOnce`,
+          `notebook`), alias equality, and mutation-site `try / catch`
+          validation.
+        - **Worker-global `ArtifactHash` instance pool:** Because standard WASM
+          guard pages reserve `4 GB` virtual memory per instance, instances are
+          never allocated per space or per piece. Each worker thread pools
+          stateless instances by `ArtifactHash` (`16 MB` static ceiling via
+          pooling allocator) and runs `arena_ptr = arena_base` plus
+          `memset(0, highWaterMarkPtr)` (`< 15 ns` for `4 KB` scratch) after
+          every call—eliminating GC and preventing cross-principal scratch
+          memory leaks across `5,000+` spaces on one host.
 
 ### 1.2 Exact boundary: what is excluded vs. what remains expressible
 
-The compiler rejects dynamic JavaScript features that defeat static memory
-layout, determinism, ocap isolation, or algebraic query optimization, returning
-machine-readable fix hints to the authoring agent:
-
-| Excluded construct | Why excluded | Expressible replacement in Fabric TypeScript |
+| Excluded construct | Why excluded | Expressible replacement in CTS |
 | --- | --- | --- |
-| `eval`, `new Function`, dynamic `import()`, runtime monkey-patching, `Proxy` | Defeats AOT verification and static `ArtifactHash` code identity | `compilePattern` reactive sink producing a verified `ArtifactCap`, mounted via `instantiate` |
-| Arbitrary class instances, prototype chains, mutable module globals/singletons | Breaks instance isolation, deterministic replay, and binary tuple layout | Algebraic data types (discriminated unions + records) and scoped `state()` slots |
-| `any`, `as unknown as T`, dynamic property keys on fixed records, runtime JSON Schema construction | Forces runtime schema interpretation (`traverse.ts`) and hides CFC field paths | Static generic schemas, `KeyedMap<K, V>` collections, and structural reader projections |
-| Imperative `async` / `await`, Promises, `setTimeout`, `Date.now()`, `Math.random()` | Opens timing side channels (`TIMING_SIDE_CHANNELS.md`) and breaks replay determinism | Declarative reactive sinks (`fetchData`, `llmTurn`), quantized `#now/N` cadence wishes, and handler `ctx.eventTime` / `ctx.eventKey` |
-| Unbounded loops or general recursion in pure kernels | Risks non-termination in shared serving waves | Relational collection operators + fuel-bounded structural iteration (`MAX_KERNEL_FUEL`) |
-| Capturing reactive `Cell` handles inside untyped heap closures | Hides dependency edges from `GraphIR` and leaks subscriptions | Explicit `GraphIR` combinators and serializable `FactoryCap<In, Out>` bindings |
-| Direct DOM / `window` access in pattern modules | Breaks server/worker execution and trusted UI isolation | Compiled JSX `cf-*` templates, or isolated `cf-iframe` browser guest bundles |
+| `eval`, `new Function`, dynamic `import()`, prototype mutation, `Proxy` | Defeats AOT verification and static `ArtifactHash` code identity | `compilePattern` reactive sink producing a verified `ArtifactCap`, mounted via `DynamicInstantiate` |
+| Arbitrary class instances, mutable module globals/singletons | Breaks stateless WASM pooling, deterministic replay, and tuple layout | Discriminated unions, plain records, and named `state()` slots |
+| `any`, unchecked `as unknown as T`, dynamic unindexed record keys | Forces runtime JSON Schema walks (`traverse.ts`) and hides CFC paths | Static generic schemas, `KeyedMap<K, V>`, `@openUnion` fallbacks, and `decodeJson<T>() -> Result<T, DecodeError>` |
+| Imperative `async`/`await`, Promises, `setTimeout`, `Date.now()`, `Math.random()` | Opens timing channels (`TIMING_SIDE_CHANNELS.md`) and breaks replay | `QueryOutbox` (`fetchData`), `CommandOutbox` (`enqueueCommand`), quantized `` `#now/N` `` wishes, and `ctx.eventTimeSec` / `ctx.eventKey` |
+| Unbounded loops, general WASM recursion, backtracking regex lookaround/backrefs | Risks non-termination or `ReDoS` fuel exhaustion on shared workers | `GraphIR` operators + `BoundedFixpoint(maxDepth)` + fuel-bounded iteration + linear-time RE2 `regex_*` intrinsics |
+| Capturing live reactive `Cell` handles inside opaque heap closures | Hides dependency edges from `GraphIR` and leaks subscriptions | `GraphIR` combinators and serializable `FactoryCap<In, Out>` values with typed `params` capability tables |
+| Direct DOM / `window` access in pattern modules | Breaks server authority and trusted UI chrome isolation | Compiled JSX `cf-*` templates (`[UI]`, `[TILE_UI]`), `[FS]` projections, or network-sealed `cf-iframe` bundles |
 
 ### 1.3 Validation against real `patterns/` workloads
 
-Checking this boundary against representative non-trivial patterns in
-`patterns/` confirms full expressibility without workarounds:
-
-1. **Dynamic composition (`Note`, `Topics`, `Suggestion`):**
-   - *Sub-pattern embedding and dynamic lists:* In `Topics` (`main.tsx` +
-     `topic.tsx`), instantiating a `Topic` per board entry compiles to a
-     **parameterized `GraphIR` template** backed by a `Topic` entity table—not
-     $N$ JavaScript closure graphs in memory. Adding a topic inserts one binary
-     tuple (`< 500 B`) rather than allocating `26 MB` of reactive JS closures
-     and persisted derived documents.
-   - *Capability discovery (`wish`):* `wish({ query: "#mentionable" })` in
-     `Note` compiles to an $O(\log N)$ lookup against `idx_wish_catalog` keyed
-     by `(interfaceSchemaId, tagHash)`, replacing the `303`-document linear scan
-     observed in `note.test.tsx`.
-   - *Runtime agent-generated code (`compileAndRun`):* In `Suggestion`, an LLM
-     proposes new pattern source. The pattern emits a `compilePattern({ files })`
-     reactive sink request; the out-of-process compiler service type-checks,
-     solves CFC equations, compiles `GraphIR` + `ComputeWASM`, pins the
-     resulting `ArtifactBundle` in CAS, and returns a typed `ArtifactCap` that
-     `instantiate` mounts in `< 1 ms`.
-2. **Multi-user collaborative workflows (`FabriChatRoom`, `Topics`, `Note`):**
-   - `FabriChatRoom` combines `PerSpace` messages, reactions, and channel links,
-     `PerUser` unread watermarks, and `PerSession` transient UI state
-     (`editingMessageId`, reaction picker open state, scroll selection). All
-     three scopes, mergeable keyed reactions, `NamespaceAllocateSeq` for
-     `Topics` `createNamed` (`top/42`), and collaborative text operations
-     (`CollabTextOp` for `Note` rich-text editing) are native `GraphIR` and
-     storage primitives.
-3. **LLM and agent tool loops (`cfc-agent-prompt-injection-demo`,
-   `Suggestion`):**
-   - Multi-turn agent loops (`agent()` and `llmDialog`) compile to a **reactive
-     turn state machine** over an append-only `AgentTranscript` entity table.
-   - Tool definitions (`defineItemTools`, `readWriteTools`, custom pattern
-     verbs) compile to JSON-Schema tool manifests paired with typed handler
-     dispatch targets.
-   - Capability handles passed into the model context are serialized as
-     turn-scoped opaque slot tokens (`{ "@cap": 7 }`) backed by the turn's
-     server-side `CapabilityTable`—never raw entity UIDs that a prompt-injected
-     model could guess or forge. When the model emits a tool call, the runtime
-     resolves `{ "@cap": 7 }` from that turn's table, joins the current
-     transcript's accumulated `pc` confidentiality and integrity into the tool
-     handler's execution context, and enforces the target cell's or sink's
-     `requiredIntegrity` / exchange rules before committing tool writes or
-     continuing to turn $t + 1$.
-4. **Bespoke client UIs (`iframe-signal-atlas`, `iframe-verb-list`,
-   `iframe-cursor-canvas`):**
-   - Arbitrary client libraries (React, D3, Phaser, Babylon.js, Canvas/WebGL)
-     never run inside the pattern compute substrate. They ship as static client
-     bundle blobs inside `<cf-iframe src={guestBundleBlob}>` running in an
-     opaque `sandbox="allow-scripts"` null-origin browser iframe.
-   - The host shell bridges the iframe over a typed, CFC-enforced `MessagePort`
-     protocol supporting exactly four capabilities declared on `<cf-iframe>`:
-     1. Path-scoped tuple subscriptions and mergeable writes (`iframe-verb-list`);
-     2. Read/write projections into a client-side SQLite-WASM replica synced
-        from typed entity tables (`iframe-signal-atlas`);
-     3. Typed verb stream invocations (`sendEvent(streamSlot, payload)`); and
-     4. Ephemeral peer-to-peer / WebSocket presence channels (`ephemeralRoom`)
-        that broadcast transient cursor/viewport frames directly among active
-        viewers with **zero durable commits** (`iframe-cursor-canvas`).
+1. **Dynamic composition, recursive hierarchies, and `wish` (`Note`,
+   `Notebook`, `Topics`, `KnowledgeGraph`, `Suggestion`):**
+   - *Parameterized sub-patterns:* Mounting `Topic` per board item compiles to
+     one parameterized `GraphIR` template over the `Topic` entity table
+     (`< 500 B` per tuple vs. `26 MB` of closures and `computed:` docs today).
+   - *Recursive hierarchies:* Nested `Notebook` parent chains, cycle checks on
+     move, forwarding-link resolution (`topics/tools/sync.ts`), and $k$-hop
+     neighborhoods (`knowledge-graph`) lower to
+     `BoundedFixpoint(base, step, maxDepth)`, propagating path labels via edge
+     joins and taking the CNF disjunction (lattice meet) across cleared
+     witnessing paths.
+   - *Uncoordinated `wish` discovery:* Consumers demand local structural shapes
+     (`MentionablePiece`, not a central `interfaceSchemaId`). `idx_wish_catalog`
+     indexes `(tagHash, pieceUid) -> (writerLayoutId, existenceConfId)`,
+     scanning the compact `tagHash` range under `rowMode: "cleared"` and
+     testing cached `isStructurallyProjectable(writerLayoutId, readerDemandId)`
+     in $O(1)$ per candidate for both `.result` and `.candidates`.
+   - *First-class factories & `compilePattern`:* Dynamic `FactoryCap<In, Out>`
+     slots run under a generation-fenced `DynamicInstantiate` supervisor node
+     that cancels superseded outbox work on factory switch while keeping curried
+     capabilities in a hidden `params` tuple.
+2. **Multi-user workflows, bidirectional connectors, and fault isolation
+   (`FabriChatRoom`, `PrivateInbox`, `WeeklyCalendar`, `SharedNote`, `Loom`):**
+   - Covers `PerSpace`/`PerUser`/`PerSession` scopes, `CollabTextOp` UTF-16
+     edits, `[FS]` FUSE markdown lenses, `cap_same_space(a, b)` cross-space
+     guards (`loom`), and `ClientEffect::Navigate`.
+   - *Bidirectional OAuth connectors (`CommandOutbox`):* Handlers synchronously
+     enqueue linear `OutboxCommand` mutations (`POST /messages/send`, `PATCH`
+     with ETag, `oauthCredentialCap`, and `onSettle: HandlerCap<CommandResult>`)
+     without awaiting inside WASM. Post-commit, the host OAuth vault injects
+     and refreshes tokens transparently, guards execution with `IntentAttempt`
+     nullifiers, and delivers `CommandResult` as a new quantized ingress wave.
+   - *Per-tuple fault quarantine:* A pure `ComputeWASM` trap (`FuelExhausted`)
+     inside a `GraphIR` row operator resets the arena in $O(1)$, substitutes
+     the row's fallback/omission policy without killing board-wide pivots
+     (`Topics` poison-pill lesson), and records a `RowFaultDiagnostic` stamped
+     with the faulting row's `LabelTripleId`. Cross-space `ReadCap<P>` reads
+     expose `RemoteState<P>` (`"ready" | "pending" | "unavailable"`), unifying
+     `not-found`, `timeout`, and `cfc-denied` into `"unavailable"`.
+3. **LLM streaming, tool loops, and external `agent()` runners (`Chatbot`,
+   `DeepResearch`, `cfc-agent-prompt-injection-demo`, `Suggestion`):**
+   - *60 fps live token streaming with zero commit amplification:* Pattern
+     compute (`GraphIR` + `ComputeWASM`) never observes partial tokens (seeing
+     only `{ status: "pending" }`, leaking zero 30–80 Hz timing clock). While
+     the model streams, the server's `Outbox` worker buffers UTF-8 deltas in
+     RAM, stamps `streamLabelId = join(exchangedRequestConf, LlmOutputInteg)`,
+     and multicasts `EphemeralTokenDeltaFrame` over WebSocket directly to
+     subscribed `<cf-chat>` / `<cf-message-beads>` clients cleared for
+     `streamLabelId`—writing **zero** `space.vlog` commits during streaming and
+     **one** Tier 0 settlement commit when the turn completes.
+   - *Opaque capability slots & `PROMPT_INFLUENCE` caveats:* Handles in prompts
+     serialize as turn-local `{ "@cap": slotIdx }`. When selected by the model
+     as a tool argument, the resolved capability drops value-bound user-gesture
+     integrity, attaches `Caveat("prompt-influence", transcriptSource)` to
+     reference construction (CFC §6.4.2.1, §8.10.5.1), and bounds tool
+     `ReadCap` dereferences by the loop's fixed `observationCeiling` (§8.17.3).
+   - *External `agent()` runner leases:* `agent()` outbox rows transition
+     `Queued -> Claimed(runnerPrincipal, leaseExpiry) -> Settled`; handle reads
+     via `read_value` verify `canFlow(slotConf, runObservationCeiling)` and
+     ratchet the run's observed taint before returning bytes, while
+     `report_progress` updates a Tier 1 ephemeral milestone slot.
+4. **Network-sealed `<cf-iframe>` bespoke UIs (`iframe-signal-atlas`,
+   `iframe-verb-list`, `iframe-cursor-canvas`):**
+   - Because HTML5 `sandbox="allow-scripts"` alone still permits outbound
+     `fetch`/`WebSocket`/`<img>`/WebRTC exfiltration, every `<cf-iframe>` loads
+     under a mandatory network-sealing CSP (`default-src 'none'; script-src
+     'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:;
+     font-src data: blob:; media-src data: blob:; connect-src 'none'`) with
+     `RTCPeerConnection` and DNS-prefetch neutered prior to guest execution.
+   - The host shell maintains a monotone per-iframe taint watermark
+     `iframePcLabelId` (joining every tuple, SQLite-WASM projection row, and
+     message ever delivered to that iframe) and gates **every** outbound
+     `MessagePort` write, verb `sendEvent`, **and `ephemeralRoom` presence
+     frame** against `canFlow(iframePcLabelId, targetAudienceCeiling)`—blocking
+     cross-viewer covert exfiltration through cursor/presence broadcasts.
 
 ---
 
@@ -264,363 +310,366 @@ Checking this boundary against representative non-trivial patterns in
 
 ### 2.1 Four axioms for CFC + uncoordinated emergent composition
 
-Combining Contextual Flow Control with the requirement that independently
-authored patterns compose emergently—without shared knowledge, central schema
-coordination, or mutual trust—yields four architectural axioms:
-
-1. **Zero ambient authority in code (`Code != Principal`).** A compiled
-   `ArtifactBundle` holds zero authority over spaces, entities, principals,
-   clocks, or networks. Its `ArtifactHash` establishes only
-   `VerifiedCodeIdentity(artifactHash, exportSymbol)` (CFC §3.5), which data
-   owners may reference in `writeAuthorizedBy` (§8.15) or integrity-guarded
-   exchange policies. Two patterns authored independently compose safely because
-   authority enters exclusively through capability arguments passed at binding
-   time.
-2. **Column-exact least-privilege projection.** In an emergent ecosystem, an
-   entity such as a `Person` or `Topic` accumulates fields of varying
-   sensitivity (`displayName` is public; `privateEmail` or `draftNotes` is
-   restricted). Because `GraphIR` compiles every consumer against a structural
-   demand projection (`SELECT displayName, avatarBlob`), unused sibling fields
-   are never read, never transferred to the client, and never joined into the
-   consumer's `pc` taint.
-3. **Conjunctive taint with location-scoped guarded release.** Confidentiality
-   is represented in conjunctive normal form (`CNF`: a conjunction of
-   disjunctive `Clause`s, CFC §3.2) and integrity as a conjunction of
-   propagation-classed atoms (`value-bound`, `hereditary`, `provenance`, CFC
-   §3.3). Value-intrinsic exchange rules evaluate per consumed source location
-   before joining across inputs (CFC §4.6.3, §5.3), guaranteeing that combining
-   an endorsed public template with an untrusted secret note never allows the
-   template's endorsement to release the note's secrecy.
-4. **Composition via capabilities, verb streams, and stand-off assertions—never
-   foreign array mutation.** Patterns interact only by projecting readable
-   fields, sending typed events to authorized `StreamCap<E>` verb ports, or
-   publishing stand-off `Assertion`s in their own authority domain.
+1. **Zero ambient authority in code (`Code != Principal`).** An
+   `ArtifactBundle` holds zero ambient authority; its `ArtifactHash`
+   establishes only `VerifiedCodeIdentity(artifactHash, exportSymbol)` (CFC
+   §3.5) for `writeAuthorizedBy` (§8.15) and `EndorsedCallGate` exchange rules
+   (whose callee-owned argument schemas enforce `requiredIntegrity` and
+   `maxConfidentiality` coherently across all overlapping reads before any
+   `GraphIR` operator fusion, CFC §8.7.2, §8.10.3).
+2. **Column-exact least-privilege projection.** Consumers compile against
+   structural demand projections (`SELECT displayName, avatarBlob`), so unread
+   restricted sibling fields on the same entity never enter `pc` or cross the
+   network.
+3. **Conjunctive taint with two-stage location-scoped guarded release.**
+   Confidentiality is CNF (`Clause[]`, CFC §3.2) and integrity is a
+   propagation-classed conjunction (`value-bound`, `hereditary`, `provenance`,
+   CFC §3.3). Value-intrinsic exchange rules evaluate at each consumed source
+   slot using only that slot's `derivedValueInteg` *before* joining across
+   inputs (CFC §4.6.3, §5.3), emitting deferred `TrustGate` CNF alternatives
+   when a rule depends on an acting viewer's personal concept trust closure
+   (§2.2, §4.8.9, Safety Invariant 11).
+4. **Composition via attenuated capabilities, typed verb streams, and stand-off
+   assertions—never foreign array mutation.**
 
 ### 2.2 Strict object-capability discipline and external ID boundaries
 
-Every internal reference in Fabric TypeScript is an unforgeable capability value
-stored in a protected **Capability Slot Table** managed by the runtime kernel—it
-is never a string or integer that pattern code can synthesize, slice, or parse:
+Capabilities are unforgeable kernel-table handles; pattern WASM never sees raw
+`entityUid` bytes and cannot coerce strings into capabilities:
 
 ```ts
-// Phantom brands enforcing kernel-backed capability hierarchy.
+// Shown at module scope.
+
+// Phantom brands enforcing the kernel-backed capability hierarchy.
 declare const COMPARE_RIGHT: unique symbol;
 declare const READ_RIGHT: unique symbol;
 declare const WRITE_RIGHT: unique symbol;
 declare const SEND_RIGHT: unique symbol;
 
-/** Identity-only handle: permits equality joins and stand-off assertions only. */
+/**
+ * Identity-only handle permitting equality joins and stand-off assertions.
+ */
 export interface ComparableCap<T> {
   readonly [COMPARE_RIGHT]: T;
 }
 
-/** Read handle attenuated to structural projection P and link-carried label. */
+/**
+ * Read handle attenuated to projection `P` and link-carried label.
+ */
 export interface ReadCap<P> extends ComparableCap<P> {
   readonly [READ_RIGHT]: P;
 }
 
-/** Write handle gated by field writeAuthorizedBy and store policy. */
+/**
+ * Write handle gated by field `writeAuthorizedBy` and store policy.
+ */
 export interface WriteCap<T> extends ReadCap<T> {
   readonly [WRITE_RIGHT]: T;
 }
 
-/** Invoke-only verb stream capability. */
-export interface StreamCap<Event> {
-  readonly [SEND_RIGHT]: (event: Event) => void;
+/**
+ * Invoke-only verb stream capability returning receipt `Result`.
+ */
+export interface StreamCap<Event, Result = void> {
+  readonly [SEND_RIGHT]: (event: Event) => Result;
 }
 ```
 
-At the binary tuple layer, a capability slot holds an index into the owning
-tuple's kernel-validated **Capability Descriptor Array**:
-`{ spaceDidId, entityUid, rightsMask, projSchemaId, linkConfId }`. Raw strings
-in pattern memory cannot be cast or deserialized into a capability slot. Deterministic content-derived entity addresses (`TrustedDerivedId`, CFC
-§2.4) are minted exclusively by a privileged kernel primitive
-`deriveEntityCap(namespaceCap, canonicalKey)` which stamps
-`DerivedByTrustedHash` runtime integrity and joins the `canonicalKey`'s
-confidentiality into the resulting handle's `linkConfId` and entity `shape`
-label.
+To close reference-selection laundering (the CFC §10 Router Attack and §8.2.4 /
+§8.17.6 rule 1):
+- Every `GraphIR` selection (`filter`, `join`, `topK`, `BoundedFixpoint`) with
+  predicate/ordering confidentiality `S` dynamically attenuates every
+  capability column in emitted rows:
+  `cap.linkConfId := joinConf(cap.linkConfId, S)`.
+- Capabilities passed into `ComputeWASM` occupy distinct per-reference slot
+  indices (never deduplicated by `entityUid` across differing `linkConfId`s);
+  calling `cap_eq(a, b)` or `cap_same_space(a, b)` joins both handles'
+  `linkConfId` into the kernel output's `derivedValueConf`.
+- Content-derived addresses (`TrustedDerivedId`, CFC §2.4) are minted solely by
+  `deriveEntityCap(namespaceCap, canonicalKey)`, stamping `DerivedByTrustedHash`
+  integrity and joining `canonicalKey` confidentiality into `linkConfId` and
+  initial `derivedShapeConf`.
 
-Where human-meaningful or external identifiers cross into the fabric, they pass
-through three explicit boundary types:
+External or human-meaningful identifiers cross three explicit boundaries:
 
-1. **Scoped natural keys (`NamespaceCap<Key, Target>`):** Human-facing names
-   such as `top/42` in `Topics` or `#general` in `FabriChat` are entries in an
-   explicit `Namespace` entity, never global ambient lookup keys. Resolving
-   `"top/42"` requires holding a `ReadCap` on that specific `Namespace`
-   instance; the lookup joins the namespace row's confidentiality and integrity
-   into the returned `link-carried` label, and unprivileged code without the
-   `NamespaceCap` cannot probe or enumerate names.
-2. **External data locators (`ExternalLocator` + split-mint ingestion):** URLs,
-   Gmail message IDs, calendar UIDs, and Git commit SHAs are plain value structs
-   (`{ system: "gmail", externalId: string }`) carrying zero fabric authority. A
-   connector instance maintains its own private keyed index
-   `(externalId) -> WriteCap<SyncedEmail>` inside its space partition. Inbound
-   payloads enter through the **split-mint provenance seam**: the trusted ingest
-   adapter strips any `{ "@cap": ... }` or link-shaped JSON keys as inert text
-   and stamps `IngestedFrom(channelId, verifiedOrigin)` integrity plus the
-   channel's declared confidentiality ceiling.
-3. **Webhooks and unauthenticated external senders (`IngestChannel`):** External
-   services without a Fabric DID post to `https://<host>/ingest/<bearerToken>`,
-   where `<bearerToken>` encodes an unguessable 256-bit capability secret mapped
-   to one `IngestChannel` row in the target space. The edge router validates the
-   token against active (non-revoked) channels, enforces payload size and
-   token-bucket rate limits, and appends an immutable entry directly to that
-   channel's bound `Journal` entity—granting zero read feedback and zero ambient
-   graph reachability.
+1. **Scoped natural keys (`NamespaceCap<Key, Target>`):** Names like `top/42`
+   live inside an explicit `Namespace` entity; lookup requires a `ReadCap` on
+   that `Namespace` and joins the mapping row's labels into `linkConfId`.
+2. **External data locators (`ExternalLocator` + split-mint ingestion):** Plain
+   data structs (`{ system: "gmail", externalId }`) carry zero fabric
+   authority. Connectors map them inside private keyed indexes, while the
+   split-mint ingest adapter neutralizes link-shaped JSON keys as inert text
+   and stamps `IngestedFrom(channelId, origin)` provenance.
+3. **Bearer webhooks (`IngestChannel`):** External callers post to revocable
+   256-bit bearer-capability URLs that append immutable records to one bound
+   `Journal` entity with zero read feedback or graph traversal.
 
-### 2.3 Formalizing timing side-channel resistance via convergent reactivity
+### 2.3 Timing side-channel resistance via convergent reactivity
 
-Following `docs/specs/sandboxing/TIMING_SIDE_CHANNELS.md`, the architecture
-eliminates internal sub-second clocks and external network phase oracles by
-enforcing **Deterministic Batch-Quiescent Convergent Reactivity**:
+Following `docs/specs/sandboxing/TIMING_SIDE_CHANNELS.md`:
 
-1. **Clockless, fuel-deterministic inner execution:** Neither `GraphIR`
-   operators nor `ComputeWASM` kernels have access to wall-clock timers,
-   `performance.now()`, `SharedArrayBuffer`, concurrent worker threads, or OS
-   sockets. Within a turn, operator evaluation order is a deterministic function
-   of the static `GraphIR` topological sort, so no internal race condition can
-   convert execution latency into stored data bits.
-2. **Coarse causal `eventTime` propagation:** At external ingress (user gesture,
-   webhook arrival, scheduled cadence tick, or outbox response arrival), the
-   host assigns `eventTimeSec = floor(wallClockUnixSeconds)` (`1 s` resolution).
-   Every downstream handler, `StandingDuty`, and reactive derivation awakened in
-   the resulting causal wave inherits that exact frozen `eventTimeSec`. Chained
-   handlers cannot measure how long an upstream derivation took by comparing
-   timestamps across waves.
-3. **Per-source token-bucket ingress shaping:** High-rate external triggers
-   (`$value` keystrokes, pointer streams, inbound webhook bursts) pass through a
-   per-source token bucket (`BURST_CAPACITY = 8`, `REFILL_RATE = 1 token/s`):
-   - Discrete verb events queue FIFO without drop, draining once per second
-     after burst exhaustion;
-   - Continuous value bindings (`$value`) coalesce to last-value-wins while
-     queued, bounding sustained timing modulation from interactive sources to a
-     `1 Hz` grid.
-4. **Why egress (`fetch`, `llm`, `compilePattern`) is strictly reactive outbox
-   state rather than imperative `await`:** If pattern code could write
-   `const a = await fetch(u1); if (secret) heavyWork(); const b = await fetch(u2);`,
-   an external adversary controlling `u1` and `u2` would observe $\Delta t$
-   between the two HTTP arrivals as a high-precision wall-clock oracle over
-   `secret` (`TIMING_SIDE_CHANNELS.md` Channel 7). Instead:
-   - External requests are **declarative reactive sink projections** materialized
-     into the space's `Outbox` table **only after** the synchronous wave reaches
-     quiescence and commits, and **only if** the request's joined input label
-     (`pc ⊔ argLabels`) satisfies the sink's CFC confidentiality ceiling and
-     exchange policy;
-   - All outbox intents produced in the same wave release together at the next
-     quantized dispatch tick, erasing intra-wave ordering and compute-duration
-     signals; and
-   - When the external response arrives, the host injects it as a new quantized
-     ingress transaction (`eventTimeSec = floor(arrivalSec)`), re-converging the
-     reactive graph deterministically.
-5. **Sealing the `pending` 1-bit readiness channel (CFC §8.17.6 rule 2):**
-   Observing that an `llmTurn` or `fetchData` node flipped from `idle` to
-   `pending` reveals that its upstream inputs changed. Therefore, the kernel
-   stamps every sink output's `{ status, pending, error }` metadata slots with
-   the **exact confidentiality join of the sink request's inputs**
-   (`requestLabelId`). A public view cannot read or render the `pending` spinner
-   of a secret-triggered sink unless an explicit release rule permits it.
+1. **Clockless, fuel-deterministic inner execution:** `GraphIR` and
+   `ComputeWASM` have zero wall-clock, `SharedArrayBuffer`, or thread-race
+   imports and evaluate in deterministic topological order.
+2. **Coarse causal `eventTimeSec`:** Ingress waves freeze
+   `eventTimeSec = floor(wallClockUnixSeconds)` (`1 s` grid) across the entire
+   downstream causal wave chain.
+3. **Per-piece-instance shaping & bounded ingress queues:**
+   - Authenticated intra-space edits from a principal (`CollabTextOp` batches,
+     poll vote bursts) commit directly at high throughput (`100+ ops/s`)
+     because clockless inner execution exposes no sub-second observer inside
+     WASM.
+   - Cross-principal / untrusted reactive wakes and external `IngestChannel`
+     deliveries are shaped **per target `(spaceDid, rootPieceUid, inputClass)`**
+     —never per individual stream or event type, preventing multi-stream
+     oscillator amplification (`TIMING_SIDE_CHANNELS.md` W3)—with bounded
+     queues (`MAX_EVENT_BACKLOG_PER_STREAM = 256` and same-origin last-wins
+     collapse, closing block-and-count elapsed-time oracles, W4).
+4. **Post-quiescence reactive `Outbox` egress:** Both `QueryOutbox` and
+   `CommandOutbox` stage intents only after wave quiescence and CFC boundary
+   clearance, releasing external network requests on quantized dispatch ticks
+   so external servers cannot measure intra-turn secret branch durations
+   (Channel 7).
+5. **Exchanged `pending` and sanitized `error` labels (CFC §5.2.1, §5.4.2,
+   §8.17.6):** Sink `pending` and `status` slots receive the
+   **sink-gate-exchanged** request confidentiality (stripping path-valid
+   authority-only secrets such as `Policy.Gateway(Alice)` OAuth headers at
+   `allowedPaths` so Alice's UI can render her loading spinner, while retaining
+   all data and selection taint `S`), and `error` slots pass through §5.4.2
+   structured error sanitization.
 
 ---
 
 ## 3. Data model and uncoordinated composition
 
-### 3.1 Entities + Stand-Off Assertions
+### 3.1 Entities, Stand-Off Assertions, and Partition Placement
 
-In `memory/v2`, all relationships are encoded by embedding link arrays inside
-mutable JSON documents (`topic.references`, `target.backlinks`,
-`board.topics`). That forces an author either to mutate a shared parent array
-(demanding write authority on the target, serializing concurrent writers onto
-one array revision, and mixing every writer's CFC taint onto the array) or to
-perform closed-world $O(N^2)$ scans (`Topics` `crossrefTable`).
-
-The redesigned data model separates **Entities** from **Assertions**:
-
-- **`Entity<S>` (Single-Owner Structured Record):** Created by one pattern
-  instance, stored as a fixed-layout binary tuple keyed by `entityUid: u128`,
-  with per-field `writeAuthorizedBy` code-identity sets and per-field
-  `LabelTripleId`s.
-- **`Assertion<R>` (Multi-Issuer Directed Relation / Stand-Off Claim):** A
-  first-class tuple stored in the **issuer's** authority partition, referencing
-  one or more `ComparableCap` targets without mutating them:
+- **`Entity<S>`:** Single-owner typed binary tuple keyed by `entityUid: u128`,
+  with per-slot `WriteAuthId` and `SlotLabelRecord`.
+- **`Assertion<R>`:** Multi-issuer directed relation / stand-off claim stored
+  in the **issuer's** write authority domain, referencing `ComparableCap`
+  targets without mutating them:
 
 ```text
 AssertionTuple {
-  assertionUid:       u128,          // deterministic or random capability ID
-  relationSchemaId:   u32,           // e.g. Mentions, MemberOf, ReviewAspect
-  subjectCap:         ComparableCap, // source entity or collection handle
-  targetCap:          ComparableCap, // target entity handle (no write right needed!)
-  issuerPrincipalId:  u32,           // authenticated principal or space authority
-  issuerArtifactId:   u32,           // VerifiedCodeIdentity of emitting module
-  existenceLabelId:   u32,           // CFC LabelTriple governing row existence!
-  payloadTupleBytes:  InlineOrSlice, // typed relation/annotation fields
-  payloadLabelIds:    u32[K],        // per-column CFC LabelTriples on payload
+  assertionUid:          u128,
+  relationSchemaId:      u32,           // declares skipPolicy & maxSharedConf
+  subjectCap:            ComparableCap, // preserves issuer's subject linkConfId
+  targetCap:             ComparableCap, // preserves issuer's target linkConfId
+  issuerPrincipalId:     u32,
+  issuerArtifactId:      u32,
+  existenceLabelRecord:  u32,           // >= pc join subject.refConf join target.refConf
+  payloadTupleBytes:     InlineOrArena,
+  payloadLabelRecords:   u32[K],
 }
 ```
 
-Only the authorized issuer (`writeAuthorizedBy` on the assertion's owning
-pattern instance) can update or retract its own `AssertionTuple`.
+**Mandatory CFC Non-Laundering & Placement Rules:**
+1. *Reference-taint inclusion (CFC §8.2.4):* Committing an `AssertionTuple`
+   enforces `existenceDerivedConf` equal to
+   `pc ⊔ subjectCap.effectiveRefConf ⊔ targetCap.effectiveRefConf`.
+   An assertion cannot publish a `Public` edge to a target handle learned
+   through a `Secret` selection or link.
+2. *Relation-governed `skipPolicy` & confidential partition routing (CFC
+   §8.17.2, Safety Invariant 14):* Every `RelationSchema` / `AspectDef`
+   declares `skipPolicy: "forbidden" | "audited"` and
+   `sharedPartitionMaxExistenceConf` (defaulting to `Space(currentSpace)`):
+   - Assertions whose `existenceEffectiveConf` flows to
+     `sharedPartitionMaxExistenceConf` live in `space.hot`;
+   - Confidential assertions (`User(Alice)`) that do **not** flow to
+     `sharedPartitionMaxExistenceConf` are physically routed to the issuer's
+     isolated `PerUser` store (`users/<hmac>.uhot` + `.uvlog`). This prevents
+     any unprivileged member from attaching a `User(Mallory)` assertion to a
+     public entity to DoS `rowMode: "fail"` readers or create a 1-bit refusal
+     oracle!
 
 ### 3.2 Validation 1: Backlinks and general membership-statement sets
 
 Consider three uncoordinated actors referencing `Topic_42`:
-- A public `Topic_19` whose body mentions `Topic_42`;
-- An external GitHub PR connector asserting `LinkedPullRequest(PR_811 -> Topic_42)`;
-- Alice's private `Note_Secret` (confidentiality: `User(Alice)`) mentioning
-  `Topic_42` and adding `Topic_42` to Alice's private `"Promotion Packet"` set.
-
-#### Write path (zero target contention, zero target write authority)
-Each actor holds only a `ComparableCap<Topic>` (obtainable from any
-`ReadCap<Topic>` by attenuation) and commits an `AssertionTuple` in its own
-write partition:
-- `Topic_19` emits
-  `Mentions(Topic_19 -> Topic_42, existence = Public)`;
-- The GitHub connector emits
+- Public `Topic_19` mentioning `Topic_42` (`existence = SpaceMembers`);
+- An engineering PR connector asserting
   `Mentions(PR_811 -> Topic_42, existence = TeamEng)`;
-- Alice's private note emits
+- Alice's private `Note_Secret` asserting
   `Mentions(Note_Secret -> Topic_42, existence = User(Alice))` and
   `MemberOf(PromotionSet -> Topic_42, existence = User(Alice))`.
 
-`Topic_42` itself undergoes **zero writes**, **zero revision increments**,
-**zero conflict checks**, and **zero taint changes**.
-
-#### Index and CFC row-set read path (§8.17 `fail` vs. `cleared`)
-The storage engine maintains two native covering B+Tree indexes over assertions:
-- **Reverse index (backlinks / inbound memberships):**
-  `idx_assert_rev(targetUid, relationSchemaId, existenceConfId, assertionUid)`
-- **Forward index (set members / outbound links):**
-  `idx_assert_fwd(subjectUid, relationSchemaId, existenceConfId, assertionUid)`
-
-Because independent principals may attach secret assertions to a public target,
-every relational set scan over multi-issuer assertions must declare an explicit
-CFC row-set mode (§8.17):
-
-1. **`rowMode: "fail"` (strict closed-set read, default for authoritative
-   accounting):** Every matching row in the index must satisfy
-   `canFlow(row.existenceConfId, readerCeiling)`. If any matching row is
-   uncleared, the query refuses with `CfcRowExistenceDenied` rather than
-   returning a partial total.
-2. **`rowMode: "cleared"` (policy-declared reader-cleared open-world view,
-   implementing §8.17 `skip` for multi-issuer relation discovery):** The index
-   scan filters entries directly by `canFlow(existenceConfId, viewerClearanceId)`:
-   - When **Bob** (cleared for `Public` and `TeamEng`, not `User(Alice)`) views
-     `Topic_42`, the reverse index scan visits only `(Public)` and `(TeamEng)`
-     sub-ranges. Bob sees `Topic_19` and `PR_811`. Alice's private link is
-     stored under `User(Alice)` (and if cross-space, inside Alice's own home
-     space index!), so Bob observes **zero existence leak, zero count delta, and
-     zero `spaceSeq` perturbation**.
-   - When **Alice** views `Topic_42`, her composite view clearance includes
-     `User(Alice)` (plus her local home-space replica join). She sees
-     `Topic_19`, `PR_811`, and `Note_Secret` merged seamlessly. Crucially, the
-     returned row for `Note_Secret` carries `rowLabel = User(Alice)`: if Alice's
-     UI renders it, that UI slot is marked `User(Alice)`, and any attempt by a
-     pattern to write `backlinks.length` back into a `Public` field on
-     `Topic_42` is statically rejected by the compiler unless the query
-     explicitly constrained the scan to `whereExistenceAtMost(Public)`!
+1. **Zero target contention or authority:** Each issuer holds only
+   `ComparableCap<Topic>` and writes in its own authority domain (`space.hot`
+   for `Topic_19` and `PR_811`; Alice's `.uhot` partition for `Note_Secret`).
+   `Topic_42` incurs zero writes, zero conflicts, and zero taint changes.
+2. **Degree-proportional indexing (`O(k)` scan, not `O(|ConfIds|)`):**
+   `idx_assert_rev` maps `(targetUid, relationSchemaId, assertionUid)` to
+   `existenceConfId` (and `idx_assert_fwd` keys
+   `(subjectUid, relationSchemaId, assertionUid)`). Looking up `Topic_42`'s
+   backlinks scans only `Topic_42`'s actual shared edges ($k$ rows) plus the
+   viewer's own `.uhot` overlay index!
+3. **Normative CFC §8.17 `fail` vs. `cleared` (`skip`) semantics:**
+   - Authoritative closed-set relations (e.g., `ApprovalGate`) set
+     `skipPolicy: "forbidden"` and restrict `writeAuthorizedBy` / issuer roles:
+     callers must use `rowMode: "fail"`, guaranteeing **no secret veto can ever
+     be silently skipped**.
+   - Open discovery relations (`Mentions`, `MemberOf`) declare
+     `skipPolicy: "audited"`. Under `rowMode: "cleared"`, each index entry
+     filters in $O(1)$ via the flow cache (recording runtime-private §8.17.2
+     skip audit counters when shared `TeamEng` rows are withheld from a
+     `Public`-only viewer):
+     - **Bob** (`Public`-only) sees `Topic_19`; `PR_811` is cleanly skipped;
+       Alice's `.uhot` assertion is physically absent from `space.hot` (`0`
+       existence leak, `0` `spaceSeq` gap).
+     - **Alice** merges `space.hot` + her `.uhot` overlay and sees `Topic_19`,
+       `PR_811`, and `Note_Secret` (carrying `rowExistenceConf = User(Alice)`).
+     - **Count/aggregate floor (§8.17.1):** Counting a viewer-cleared scan
+       carries confidentiality `>= viewerClearance` (because even a `0` delta
+       from Alice's private partition reflects `User(Alice)` state), whereas
+       public badges explicitly query `whereExistenceAtMost(SpaceMembers)` over
+       `space.hot`, carrying `SpaceMembers` label cleanly.
 
 ### 3.3 Validation 2: Annotations without write authority or taint contamination
 
-Stand-off **Aspects** model third-party or personal annotations—margin notes,
-moderation flags, security review sign-offs, personal priority pins, or
-untrusted LLM-generated summaries—attached to an existing entity without
-touching the entity itself.
+Stand-off **Aspects** attach personal or third-party facets to any entity
+without mutating the entity or risking veto-hiding:
 
 ```ts
+// Shown at module scope.
+
 declare const COMPARE_RIGHT: unique symbol;
 
-/** Identity-only capability handle permitting stand-off targeting and joins. */
+/**
+ * Identity-only capability handle permitting stand-off targeting and joins.
+ */
 export interface ComparableCap<T> {
   readonly [COMPARE_RIGHT]: T;
 }
 
-/** Stand-off aspect schema attached to any entity via ComparableCap. */
-export interface AspectDef<Target, Payload, Cardinality extends "one" | "many"> {
+/**
+ * Stand-off aspect definition governing cardinality and CFC §8.17 skip policy.
+ */
+export interface AspectDef<
+  Target,
+  Payload,
+  Cardinality extends "one" | "many",
+  Skip extends "forbidden" | "audited" = "forbidden",
+> {
+  /** Stable relation identifier in the space schema registry. */
   readonly aspectName: string;
+
+  /** Whether a reader expects one issuer-scoped row or a multi-issuer set. */
   readonly cardinality: Cardinality;
-  readonly marker?: { readonly target: Target; readonly payload: Payload };
+
+  /** Relation-governed CFC §8.17 row-skip policy. */
+  readonly skipPolicy: Skip;
+
+  /** Phantom type witness binding target and payload schemas. */
+  readonly witness?: { readonly target: Target; readonly payload: Payload };
 }
 
-/** Provenance-preserving wrapper returned for each joined aspect field. */
+/**
+ * Provenance-carrying envelope for a joined stand-off aspect payload.
+ */
 export interface Provenanced<T> {
+  /** Aspect payload fields, each retaining its own column label record. */
   readonly value: T;
+
+  /** Authenticated principal DID of the aspect issuer. */
   readonly authorDid: string;
+
+  /** Content hash of the verified pattern artifact that emitted the aspect. */
   readonly verifiedArtifactHash: string;
 }
 
-/** Declarative query builder supporting zero-contamination aspect left-joins. */
+/**
+ * Declarative query builder supporting provenance-exact aspect left-joins.
+ */
 export interface EntityQuery<Row> {
-  withAspect<K extends string, Target, Payload>(
+  /** Left-joins at most one stand-off aspect scoped to a specific issuer. */
+  withAspect<
+    K extends string,
+    Target,
+    Payload,
+    Skip extends "forbidden" | "audited",
+  >(
     alias: K,
-    aspect: AspectDef<Target, Payload, "one">,
+    aspect: AspectDef<Target, Payload, "one", Skip>,
     filter: { readonly issuer: "currentUser" | string },
   ): EntityQuery<Row & { readonly [P in K]: Provenanced<Payload> | undefined }>;
 
-  withAspects<K extends string, Target, Payload>(
+  /**
+   * Left-joins all matching multi-issuer aspects under a permitted row mode.
+   */
+  withAspects<
+    K extends string,
+    Target,
+    Payload,
+    Skip extends "forbidden" | "audited",
+  >(
     alias: K,
-    aspect: AspectDef<Target, Payload, "many">,
-    options: { readonly rowMode: "fail" | "cleared" },
-  ): EntityQuery<Row & { readonly [P in K]: ReadonlyArray<Provenanced<Payload>> }>;
+    aspect: AspectDef<Target, Payload, "many", Skip>,
+    options: {
+      readonly rowMode: Skip extends "audited" ? "fail" | "cleared" : "fail";
+    },
+  ): EntityQuery<
+    Row & { readonly [P in K]: ReadonlyArray<Provenanced<Payload>> }
+  >;
 }
 
-// Concrete usage: combining a public Topic with a personal margin note
-// and multi-issuer security reviews without touching Topic's storage or taint.
-interface TopicRow {
-  readonly cap: ComparableCap<TopicRow>;
-  readonly title: string;
-  readonly summary: string;
+// Invented example: annotating a bakery donut recipe with a personal tasting
+// note (audited skip) and authoritative kitchen allergen checks (fail-only).
+interface DonutRecipe {
+  readonly cap: ComparableCap<DonutRecipe>;
+  readonly flavorName: string;
+  readonly glazeTempCelsius: number;
 }
 
-declare const PersonalMarginNote: AspectDef<
-  TopicRow,
-  { readonly privateComment: string; readonly priority: number },
-  "one"
+declare const BakerTastingNote: AspectDef<
+  DonutRecipe,
+  { readonly privateTastingNote: string; readonly rating: number },
+  "one",
+  "audited"
 >;
 
-declare const SecuritySignOff: AspectDef<
-  TopicRow,
-  { readonly verdict: "approved" | "changes-requested"; readonly rationale: string },
-  "many"
+declare const AllergenInspection: AspectDef<
+  DonutRecipe,
+  { readonly passed: boolean; readonly inspectorNote: string },
+  "many",
+  "forbidden"
 >;
 
-export function buildAnnotatedTopicsQuery(
-  topics: EntityQuery<TopicRow>,
+/**
+ * Combines base recipes with personal notes and mandatory allergen sign-offs.
+ */
+export function buildAnnotatedRecipes(
+  recipes: EntityQuery<DonutRecipe>,
 ): EntityQuery<
-  TopicRow & {
-    readonly myMargin:
-      | Provenanced<{ readonly privateComment: string; readonly priority: number }>
-      | undefined;
-    readonly signOffs: ReadonlyArray<
-      Provenanced<{
-        readonly verdict: "approved" | "changes-requested";
-        readonly rationale: string;
+  DonutRecipe & {
+    readonly tasting:
+      | Provenanced<{
+        readonly privateTastingNote: string;
+        readonly rating: number;
       }>
+      | undefined;
+    readonly inspections: ReadonlyArray<
+      Provenanced<{ readonly passed: boolean; readonly inspectorNote: string }>
     >;
   }
 > {
-  return topics
-    .withAspect("myMargin", PersonalMarginNote, { issuer: "currentUser" })
-    .withAspects("signOffs", SecuritySignOff, { rowMode: "cleared" });
+  return recipes
+    .withAspect("tasting", BakerTastingNote, { issuer: "currentUser" })
+    .withAspects("inspections", AllergenInspection, { rowMode: "fail" });
 }
 ```
 
-Why this resolves both security and ergonomics cleanly:
-
-1. **No target write authority required:** Emitting a `PersonalMarginNote` or
-   `SecuritySignOff` writes an `AssertionTuple` authorized by the annotator's
-   pattern and principal; `TopicRow`'s `writeAuthorizedBy` is never consulted
-   or widened.
-2. **Column-exact provenance and zero taint contamination:** In the joined
-   projection tuple, each column keeps its own `LabelTripleId`:
-   - `row.title` retains `Public` confidentiality and `AuthoredBy(TopicAuthor)`
-     integrity;
-   - `row.myMargin.value.privateComment` carries `Confidential(CurrentUser)` and
-     `AuthoredBy(CurrentUser)`;
-   - An untrusted LLM triage bot writing a `TriageSummary` aspect stamps
-     `DerivedFromUntrustedLLM` on `row.triage.value` while leaving `row.title`
-     and `row.signOffs` completely untainted. A downstream deployment gate can
-     require `AuthoredBy(SecurityReviewer)` on `row.signOffs` without caring
-     whether low-integrity bots also annotated the same topic.
-3. **$O(1)$ incremental join cost:** `withAspect` compiles in `GraphIR` to an
-   indexed hash/merge left-join over `idx_assert_rev(targetUid, aspectId)`.
+**Exact Join Label Propagation (Zero Target Contamination, Zero Match Leak):**
+- Base columns (`row.flavorName`) keep `DonutRecipe`'s untouched labels and
+  `AuthoredBy(RecipeCreator)` integrity—even if 1,000 untrusted LLM bots attach
+  low-integrity summary aspects to the same recipe.
+- Note how TypeScript statically rejects `{ rowMode: "cleared" }` on
+  `AllergenInspection` because its `Skip` parameter is `"forbidden"`, making
+  secret-veto hiding a compile-time type error!
+- Joined aspect presence (`row.tasting !== undefined`) carries match taint
+  `J_match = left.rowConf ⊔ left.cap.refConf ⊔ assertion.existenceConf`,
+  and joined payload column `k` carries
+  `J_match ⊔ assertion.payloadEffectiveConf[k]`, preventing selection-taint
+  laundering across the join.
 
 ---
 
@@ -630,237 +679,274 @@ Why this resolves both security and ergonomics cleanly:
 
 | Dimension | `memory/v2` today | First-principles storage engine (`v3`) |
 | --- | --- | --- |
-| **Physical layout** | Single SQLite file per space storing full JSON twice (`commit.original` + `revision.data`) | Split **`space.vlog`** (append-only verifiable segment log), **`space.hot`** (mmap CoW B+Tree fixed binary tuples), and **`space.sec`** (branch-invariant security ledger) |
-| **Head read cost** | Join `head` $\to$ `revision`, scan `selectLatestBase`, load `snapshot`, replay up to 10 JSON patches, JSON-parse, `traverseSchema` (`10–53 µs`) | Direct mmap slice read of fixed binary tuple slots (`< 200 ns`, zero JSON parse, zero patch replay, zero schema walk) |
+| **Physical layout** | Single SQLite file per space storing full JSON twice (`commit.original` + `revision.data`) | **`space.vlog`** (reapable header chain + segmented ops + journaled `SecOp`s), **`space.hot`** (mmap CoW B+Trees + slotted arena), **`space.sec`** (`mmap` security ledger), and lazy **`users/<hmac>.uhot`/`.uvlog`** |
+| **Head read cost** | Join `head` $\to$ `revision`, `selectLatestBase`, `snapshot`, replay patches, JSON-parse, `traverseSchema` (`10–53 µs`) | Direct mmap read of 16-byte cache-aligned binary slot directories (`< 200 ns`, zero JSON parse, zero schema walk) |
 | **Derived & UI values** | Stored in `commit` and `revision` (`1.38M` of `2.22M` rows on September `Topics`) | **Zero** derived or UI rows in `space.vlog` or `space.hot`; optional disposable `space.ivm` checkpoint |
-| **CFC label storage** | Nested JSON `cfc` path-map trees inside every document, re-parsed and diffed per commit | Interned 4-byte `LabelTripleId (u32)` per tuple slot backed by in-memory bitset/table `LabelInterner` |
-| **Scopes (`space`/`user`/`session`)** | All three persisted in one SQLite table keyed by `scope_key`, sharing one commit lock and watch loop | `session` is **100% client-local**; `user` lives in isolated per-principal B+Tree partitions (`userSeq`); `space` uses `spaceSeq` |
-| **Conflict granularity** | JSON path prefix overlap + special `op_*` tables; namespace maps (`Topics` `names`) conflict globally | `(entityUid, slotId)` and `(mapUid, itemKey)` MVCC watermarks + native algebraic ops including atomic `NamespaceAllocateSeq` |
-| **Watch fan-out** | Re-evaluates root selectors and JSON Schemas per session on server main thread | Evaluates `PerSpace` slot deltas **once per commit batch**, filtering outbound binary frames per session via `O(1)` `u32` clearance table lookup |
+| **CFC label engine** | Nested JSON `cfc` path-map trees re-walked per commit | Structural `u32` `SlotLabelId` (expiry & value-version witnesses factored out) + two-stage `TrustGate` CNF + `boundaryProfileId` `validUntilSec` flow cache |
+| **Scopes (`space`/`user`/`session`)** | All three in one SQLite table sharing one commit lock and watch loop | `session` is **100% client-local**; `user` has physical `.uhot`/`.uvlog` isolation (`userSeq`); `space` uses `spaceSeq` |
+| **Conflict & allocators** | JSON path prefix overlap; `Topics` `names` map conflicts globally | `u48` per-slot MVCC watermarks + refcounted `CounterDelta` + synchronous `< 2 µs` commit-thread `Namespace.allocateSeq` |
+| **Client sync** | Server main thread re-walks JSON Schemas per viewer session | Server runs authoritative handlers + stratified Tier 1 IVM once, streaming `ViewRowInsert`/`Patch`/`Retract` Z-set deltas with session-local `WireLabelId: u16`s |
 
-### 4.2 On-disk representation: hot binary tuples vs. verifiable history
+### 4.2 On-disk representation: hot tuples, arenas, and amortized radix roots
 
-Each space directory holds three coordinated files (plus out-of-line CAS blobs):
-
-1. **`space.vlog` (Verifiable Append-Only Commit Log):**
-   - Immutable, sequentially written `64 MB` segment files containing dense
-     binary `CommitFrame` records (`seq`, `prevLogHash`, `stateRadixRoot`,
-     `secLedgerRoot`, `principalId`, `sessionId`, `localSeq`, `eventTimeSec`,
-     `artifactId`, `policyDigestId`, `readBasis`, `ops[]`, and `Ed25519Sig`).
-   - Every commit updates an incremental 256-bit sparse radix tree over
-     `(entityUid, slotId) -> H(rawSlotBytes || labelTripleId)`, embedding
-     `stateRadixRoot` in the signed frame so light clients and external auditors
-     can verify inclusion proofs and deterministic execution transitions without
-     duplicating JSON documents.
-   - Sealed historical segments compress with trained Zstd dictionaries (`~6–10x`
-     smaller than `commit.original` JSON) and archive directly to cold object
-     storage while keeping a compact `(sessionId, localSeq) -> (seq, resultHash)`
-     deduplication Cuckoo/B-tree index hot for idempotent client retries.
-2. **`space.hot` (Materialized Binary Tuple MVCC Engine):**
-   - Copy-on-write page-aligned B+Trees (`4 KB` pages, dual superblock atomic
-     root swap, zero WAL-checkpoint stalls for readers).
-   - Every `SchemaLayout` assigns each field a static byte offset:
+1. **`space.vlog` (Reapable Header Chain + Amortized Natural-Key Radix Trie):**
+   - Segments grow sparsely from `64 KB` up to `64 MB` roll-over (avoiding
+     disk preallocation blowup across thousands of cold spaces).
+   - **Header/payload separation for `reap.ts` and compaction:** Each commit
+     chains a fixed `128 B` `CommitHeader`
+     (`seq`, `prevHeaderHash = BLAKE3(prevHeader)`, `opsMerkleRoot`, `secSeq`,
+     `eventTimeSec`, `checkpointRadixRoot?`), signed once per **group-commit
+     batch footer** (`Ed25519Sig`). Archiving or reaping old `ops[]` payload
+     segments on space deletion leaves the header hash chain verifiable, and a
+     `< 2 KB`/session sliding ack window replaces unbounded
+     `(sessionId, localSeq)` tables.
+   - **Checkpoint-amortized 160-bit Arity-16 PATRICIA state commitment:**
+     Hashing a 256-bit binary tree per slot on every commit would burn `25M+`
+     hashes/s. Instead, state commitments key on unhashed
+     `(entityUid_128 || slotId_32)` (keeping all fields of an entity under one
+     shared 32-nibble prefix inside `4 KB` 16-way pages, `3–4` levels deep,
+     `~5` BLAKE3 hashes per touched entity) over
+     `BLAKE3(rawSlotBytes || canonicalLabelTripleDigest_256)`—never local `u32`
+     IDs! `stateRadixRoot` updates over a dirty-slot bitmap once per
+     `space.hot` superblock checkpoint (`100 ms` / `16 MB` epoch, or on
+     explicit proof export), sustaining `> 25,000 tx/s` per active space.
+2. **`space.hot` (16-Byte Cache-Aligned Slots + Four-Tier Payload Hierarchy):**
+   - Copy-on-write `4 KB` B+Tree pages with dual-superblock atomic root swap:
 
 ```text
 BinaryEntityTuple Header (32 bytes):
   [0..16]   entityUid: u128
   [16..20]  schemaLayoutId: u32
-  [20..24]  capTableOffset: u32
+  [20..24]  slotCount: u16, flags: u16
   [24..32]  headWriteSeq: u64
 
-Per-Slot Directory Entry (12 bytes * F fields):
-  [0..4]    labelTripleId: u32      // declared + derived(value/shape) + link-carried
-  [4..8]    lastSlotWriteSeq: u32   // relative delta or epoch seq for slot-exact MVCC
-  [8..12]   valueWordOrSlice: u32   // inline scalar/bool/offset into tuple tail arena
+Per-Slot Directory Entry (16 bytes * F fields, 4 slots per 64 B cache line):
+  [0..4]    slotLabelId: u32          // structural declared + derived + link + writeAuth
+  [4..10]   lastSlotWriteSeq: u48     // 2.8e14 commits: zero wraparound, zero sibling rewrite!
+  [10..12]  capSliceDesc: u16         // per-slot owned slice in tuple cap array (O(1) cap GC)
+  [12..16]  valueOrRef: u32           // inline scalar/<=128 B tail offset, arena handle, or CAS/Fugue ID
 ```
 
-   - **Recent MVCC window in RAM/undo pages:** When a slot updates at `seq`, the
-     previous `(slotId, oldWriteSeq, oldLabelTripleId, oldValueBytes)` is pushed
-     into a bounded circular **MVCC Undo Arena** retained for the active
-     snapshot horizon (e.g., last `5 minutes` or `4,096` commits). Point-in-time
-     reads at `renderSeq` (for trusted UI verification or in-flight waves)
-     reconstruct exact slot state at `renderSeq` in nanoseconds without scanning
-     `space.vlog`.
+   - **Four-tier value placement (eliminating `1,600x` CoW page write
+     amplification):**
+     - `<= 128 B`: Inline in `BinaryEntityTuple` tail;
+     - `128 B .. 16 KB`: Out-of-line **Slotted Variable-Length Page Arena**
+       (`(pageId: u32, slotIdx: u16)`), so editing `title` or `status` never
+       copies a `3.5 KB` `body` and editing `body` never splits primary B+Tree
+       leaves;
+     - `> 16 KB` & static blobs: **Memory-First Timing-Normalized CAS** (§4.5);
+     - Collaborative text (`CollabTextOp`): Dedicated chunked **Fugue B+Tree**
+       + materialized UTF-8 cache keyed by `textDocUid` ($O(\log L)$ causal
+       piece-tree integration without bloating entity tuples).
+3. **Multi-tenant `ACTIVE` / `COLD` lifecycle & physical `PerUser` isolation:**
+   - Only `ACTIVE` spaces (`<= 256` per `toolshed` worker budget) hold open
+     `mmap` regions, `LabelInterner` caches, or undo rings; `COLD` spaces hold
+     **zero FDs, zero VMAs, and zero RAM**, waking via `open`+`mmap` in
+     `< 150 µs`.
+   - Each user's `PerUser` state in a space allocates `users/<hmac>.uhot` +
+     `.uvlog` **lazily on first `PerUser` write** (readers create zero files),
+     with its own superblock, `LabelInterner`, and background worker pool—giving
+     true allocator, crash-recovery, and commit-latency isolation from
+     `space.hot`.
 
-### 4.3 Interned CFC labels and $O(1)$ policy checking
+### 4.3 Two-stage location-exact `LabelInterner` and factored `Expires(t)`
 
-Across an entire populated space, millions of tuple slots share at most a few
-thousand distinct combinations of CFC labels and write-authority policies. The
-storage engine persists an append-only **`LabelInterner`** table mapped directly
-into memory:
+To achieve `< 30 ns` checks while honoring **every** normative CFC subtlety
+(location-scoped value-intrinsic exchange §4.6.3/§5.3, boundary context
+§8.10.5, non-union of within-slot integrity §8.12.8, user-scoped concept trust
+closures §4.8.9, and `Expires(t)` cascades §8.12.6):
 
-1. **`AtomTable`**: Interns canonical CFC atoms (`User("did:...")`,
-   `Role("editors")`, `AuthoredBy("did:...")`, `VerifiedCode(hash, sym)`,
-   `Expires(epochSec)`) to `AtomId: u32`. Time-bounded `Expires(t)` atoms index
-   their expiry threshold in a side array so validity checks compare
-   `minExpirySec > commitTimeSec` in one integer compare.
-2. **`ConfTable`**: Interns minimal-antichain CNF confidentiality sets
-   (`ClauseId[]`, sorted and absorption-reduced) to `ConfId: u32`, with a
-   64-bit bloom/roaring summary mask for fast rejection.
-3. **`IntegTable`**: Interns conjunctive integrity sets split into the three
-   normative CFC propagation bitsets (`valueBound`, `hereditary`, `provenance`)
-   to `IntegId: u32`. Identity/copy transitions (`passThrough`, `exactCopyOf`)
-   preserve all three bitsets; non-copy derivations automatically mask out
-   `valueBound` in one bitwise `&`!
-4. **`WriteAuthTable`**: Interns `writeAuthorizedBy` sets of
-   `(artifactHash, symbol)` pairs plus `requiredIntegrity` write floors (§8.15,
-   §8.12.4.1) to `WriteAuthId: u32`.
-5. **`LabelTripleTable`** (implementing all three §8.12.8 store components):
-   maps `(declaredConf, declaredInteg, derivedValueConf, derivedValueInteg,
-   derivedShapeConf, linkCarriedConf, writeAuth)` to `LabelTripleId: u32`.
+1. **Factored temporal & instance-bound witnesses (preventing `LabelInterner`
+   explosion):**
+   - `Expires(epochSec)` timestamps are factored **out** of `ConfTable` and
+     `SlotLabelId` into a compact `(entityUid, slotId) -> minExpirySec: u64`
+     side map + active **`ExpiryTimerWheel`** min-heap (`joinExpiry = min(a, b)`
+     in 1 cycle; sliding TTLs mint **zero** new `SlotLabelId`s!).
+   - Instance-bound integrity atoms (`GPSMeasurement(scope={valueDigest})`,
+     `CaveatScreened(stage="value", valueRef)`, CFC §4.5.1, §10.1) intern only
+     their schematic template `(GPSMeasurement, deviceId, boundToCurrentValue)`
+     in `AtomTable`, binding validity dynamically to
+     `(entityUid, slotId, lastSlotWriteSeq)` so any value overwrite or non-copy
+     transform invalidates the witness in $O(1)$ without minting per-value
+     `AtomId`s.
+2. **Four normative integrity mask transitions (never one naive `&` mask):**
+   `IntegTable` stores three disjoint bitsets
+   `(hereditary, valueBound, provenance)`:
+   - `passThrough` and `exactCopyOf`: preserve
+     `hereditary | valueBound | provenance`;
+   - Verified `GraphIR` `project`: keeps `hereditary | scopeProject(valueBound)`
+     and zeroes `provenance` (CFC §3.1.6.1, §8.3);
+   - Value-changing `transform` / `combine`: intersects `hereditary` only
+     (zeroing `valueBound | provenance`);
+   - `pcIntegrity` control-branch meet: plain intersection across all three
+     classes (CFC §3.4).
+3. **Component-separated `SlotLabelRecord` & Two-Stage `TrustGate` Exchange:**
+   - `SlotLabelTable` stores `declared.{shape,value,iterate}`,
+     `derived.{shape,value,iterate}`, `linkCarried.{conf,endorsements}`, and
+     `writeAuth` (including `requiredIntegrity` and §8.15.9
+     `requiredEventIntegId`), **never unioning integrity across components**
+     (§8.12.8).
+   - **Stage 1 (`observeSlot` at source read):** Selects the exact observation
+     class (`shape`, `value`, `iterate`, or `pointer`) and runs value-intrinsic
+     exchange rules against *only* `derivedValueInteg` (never `declaredInteg`).
+     If a rule matches a concrete atom `I` against a user-relative `Concept(C)`
+     (§4.8.9), `observeSlot` appends a synthetic disjunctive alternative
+     `TrustGate(I, C, homePolicyId)` to that clause in `ConfTable`—preserving
+     per-location evidence across shared Tier 1 `joinConf` with zero per-user
+     IVM duplication!
+   - **Stage 2 (`checkBoundary` at display, write, or sink):** Evaluates
+     `(exchangedConfId, boundaryProfileId, viewerPrincipalId, policyEpoch)` to
+     `validUntilSec: u64`, where `boundaryProfileId` interns
+     `(sinkName, sinkClass, fieldRole, allowedPathId)` (enforcing §8.10.5
+     `Caveat` routing vs. display distinction!) and resolves `TrustGate`
+     alternatives against `viewerTrustClosure(viewerId)`. A check passes iff
+     `evalTimeSec <= validUntilSec`.
 
-Because `LabelTripleId`s are dense integers:
-- `joinConf(a, b)` and `joinInteg(a, b)` hit an L1-resident `(u32, u32) -> u32`
-  open-addressed memo cache (`< 5 ns` on hit);
-- Overwriting a field updates `derivedValueConf` and `derivedValueInteg`
-  (replace-on-overwrite, §8.12.8), leaves **`derivedShapeConf` frozen at
-  entity/row creation**, checks `declared` monotonicity via
-  `canUpdateStoreLabel(old.declared, new.declared)`, and verifies the writer's
-  `(artifactId, symbolId)` is a member of `writeAuth`—all in `< 30 ns` per
-  written slot; and
-- Active `CfcGrant`s and exchange rules in a space increment a `policyEpoch: u32`
-  only when ACLs or grants mutate, allowing `canFlow(labelTripleId, viewerPrincipalId, policyEpoch)`
-  to memoize to a single dense bitmatrix!
+### 4.4 Concurrency, refcounted counters, and commit-thread sequence allocation
 
-### 4.4 Concurrency, conflict handling, and shared allocators
+- **Slot-granular MVCC (`u48` watermarks):** Disjoint slot writes on the same
+  entity and disjoint `itemKeyHash` writes on `KeyedMap` never conflict.
+- **Refcounted `CounterDelta` (preventing taint-poisoning DoS & undo taint
+  creep):** Every `CounterDelta(entityUid, slotId, delta, bounds?)` enforces
+  `canWrite(deltaConfId, counter.declaredConfId)` at commit, joins
+  `counter.effectiveConfId` into conditional `bounds` checks, and maintains
+  `SmallMap<ConfId, u32>` active contributor refcounts so `derivedValueConf` is
+  the join of active strata and compensating undo decrements its exact `ConfId`
+  refcount cleanly!
+- **Synchronous commit-thread `Namespace.allocateSeq` (no symbolic strings in
+  WASM):** Because authoritative `ComputeWASM` handlers execute on the server's
+  single-writer commit pipeline in `< 2 µs`, calling
+  `Namespace.allocateSeq("top/")` allocates the concrete integer (`43`) in RAM
+  *synchronously* (`< 50 ns`, rolled back if the handler traps or CFC refuses)
+  and passes real UTF-8 `"top/43"` into WASM—so the handler can format
+  `"Created #43"`, hash it, and
+  return `{ item, name: "43" }` as a `StreamCap` receipt with **zero**
+  multi-user CAS retries! On the client, `SpeculationOverlay` mints provisional
+  `"top/~local-1"` for local preview and submits only the verb event.
 
-Transactions declare typed slot reads `(entityUid, slotId, basisSeq)` and emit
-typed slot/collection operations:
+### 4.5 Timing-normalized CAS, View-Z-Set client resync, and crash recovery
 
-- **Disjoint field writes never conflict:** Concurrent transactions writing
-  `(topicUid, TITLE_SLOT)` and `(topicUid, STATUS_SLOT)` validate against
-  independent `lastSlotWriteSeq` watermarks and commit in sequence without
-  retrying.
-- **Algebraic commutative operations:**
-  - `KeyedMapUpsert(mapUid, itemKeyHash, tupleBytes, labelTripleId)` and
-    `KeyedMapRemove`: conflict only on the identical `itemKeyHash` (`FabriChat`
-    reactions and `LunchPoll` per-voter ballots never contend across voters).
-  - `CounterDelta(entityUid, slotId, delta: i64, bounds?: [i64, i64])`: commutes
-    whenever intermediate and final values remain within `bounds`, joining
-    contributor `derivedValue` labels into an accumulator `ConfId` (§8.17.4).
-  - `CollabTextOp(entityUid, slotId, baseTextSeq, opBytes)`: rebases character
-    insertions/deletions via deterministic OT/Fugue sequence integration inside
-    the commit thread without decoding surrounding fields.
-- **Shared monotonic allocators and uniqueness constraints:**
-  - **`NamespaceAllocateSeq(namespaceUid, prefix)`**: Allocates the next dense
-    integer (`top/43`) at commit serialization time and binds the newly created
-    `entityUid` in `namespaceUid`'s B+Tree in one atomic step. Patterns never
-    read the `Namespace` counter during optimistic preparation; handlers receive
-    a symbolic `AllocatedKeyRef` resolved during commit, eliminating the #1
-    multi-user create bottleneck in `Topics`.
-  - **`AssertUnique(indexId, keyTuple)`**: Checked against the secondary B+Tree
-    at commit time under the space's single-writer MVCC serialization point
-    (`~150 µs` group-commit batch throughput: `> 25,000` tx/s per active space).
-
-### 4.5 Large blobs / CAS (CFC §17.4–17.5), client resync, and crash recovery
-
-- **Timing-normalized label-bound CAS:** Payloads `> 4 KB` (images, large
-  documents, `ArtifactBundle` binaries) live in `cas/<sha256[0..2]>/<sha256>`
-  outside B+Tree pages. An append-only `cas_label_bindings` B+Tree maps
-  `sha256 -> SmallVec<ConfId>` (§17.4). Every CAS read passes
-  `(sha256, expectedConfId, callerClearance)` and always performs both the disk
-  stat/header hash check and the label-membership scan in constant work: if the
-  blob is missing **or** `expectedConfId` is not bound on that hash, the engine
-  returns the identical `CasUnavailable` code so unprivileged callers cannot use
-  CAS deduplication as an existence oracle over secret files (§17.5).
-- **Client-side binary caching and watermark delta resync:**
-  - Browser clients persist subscribed binary tuples and CAS artifacts in OPFS /
-    IndexedDB keyed by `(spaceDid, spaceSeq, userSeq, watchQuerySetHash)`.
-  - On reconnect, the client sends `{ spaceSeq, userSeq, queryDescriptors }`. If
-    `headSeq - spaceSeq <= RETAINED_DELTA_WINDOW`, the server streams only the
-    slot deltas `(entityUid, slotId, newBytes, clearedEffectiveLabelId)` where
-    `lastSlotWriteSeq > spaceSeq` and `canFlow` passes for that viewer. If the
-    client has been offline longer than the delta window, a 2-level page-digest
-    exchange reconciles only changed `4 KB` B+Tree leaves.
-  - Note the subtle CFC redaction transition: if a slot's `declared` label was
-    tightened (or a viewer's grant expired) at `seq > clientSpaceSeq` so the
-    viewer can *no longer* read a tuple they cached earlier, the delta stream
-    emits an explicit `TombstoneEvict(entityUid, slotId)` frame instructing the
-    honest client cache to purge the stale cleartext while refusing future server
-    reads immediately.
-- **Crash recovery:** `space.vlog` uses group-commit `fdatasync` before issuing
-  `CommittedReceipt`s; `space.hot` flushes dirty CoW pages and flips its
-  dual-root superblock asynchronously every `16 MB` of log growth. On restart
-  after power loss, `space.hot` opens at its last valid superblock (`O(1)`) and
-  replays the trailing `<= 16 MB` of typed binary ops from `space.vlog` in
-  `< 20 ms`. Effectful outbox dispatches write an `IntentAttempt` record to
-  `space.sec` + `space.vlog` *before* transmitting network bytes, preventing
-  crash-loop duplicate execution of single-use effects (CFC §6.5).
+- **Memory-first timing-normalized CAS (CFC §17.4–17.6):** `cas_label_bindings`
+  maps `sha256 -> SmallVec<(ConfId, IntegId)>` (preserving full integrity +
+  confidentiality per binding). On **CAS read**, the kernel checks
+  `cas_label_bindings` and `checkBoundary` *purely in memory/B+Tree first* and
+  **never calls OS VFS `stat`/`open`** on unauthorized or missing hashes
+  (eliminating OS page/dentry-cache timing oracles!). On **CAS write**,
+  incoming bytes always stream and `fdatasync` to a staging file before atomic
+  link-or-discard so commit latency depends solely on caller payload size.
+- **Hard server-client authority split & View-Z-Set differential sync:**
+  - **Server executes:** All authoritative `ComputeWASM` handlers (making
+    `writeAuthorizedBy` unforgeable), all commits, all `StandingDuty` runs, and
+    all Tier 1 `GraphIR` IVM operators.
+  - **Client worker executes:** `PerSession` store, Tier 2 local formatting/sort
+    projections, and disposable `SpeculationOverlay` previews; clients submit
+    only verb events, authorized direct UI-slot edits, and
+    `SignedGestureAttestation`s.
+  - **Never sync raw `4 KB` B+Tree leaves or filter by slot `lastSlotWriteSeq`**
+    (raw leaves leak secret sibling columns/rows, and
+    `lastSlotWriteSeq > spaceSeq` drops unchanged columns when `Topic #51`
+    enters `LIMIT 50`!). Instead, the
+    server streams **DBSP View-Z-Set transitions** per subscribed `queryId`
+    with session-remapped `WireLabelId: u16`s (redacted per CFC §4.6.4.1 so
+    co-holders' DIDs and foreign caveat sources never leak):
+    - `ViewRowInsert(queryId, rowKey, fullProjectedTupleBytes, wireLabelIds[])`
+      (`+1` entering view—always carries all projected columns!);
+    - `ViewRowPatch(queryId, rowKey, dirtyColMask, colBytes, wireLabelIds[])`;
+    - `ViewRowRetract(queryId, rowKey, "displaced" | "deleted" | "redacted")`
+      (`-1` leaving view, purging OPFS/IndexedDB immediately on `"redacted"`).
+  - Short disconnects replay an in-memory `2,048`-entry **View Delta Ring**
+    (canceling `+1`/`-1` pairs); long disconnects reconcile a `1.2 KB`
+    **Projected View-Row Digest List** (`50 rows * 24 B`), never raw pages.
+- **Single-`fdatasync` crash recovery:** All `space.sec` mutations journal as
+  `SecOp` records inside `space.vlog` (one sequential `fdatasync` per batch,
+  zero dual-file torn-write window). On restart, `space.hot` and `space.sec`
+  open at their latest superblock and replay `<= 16 MB` of `space.vlog` in
+  `< 20 ms`.
 
 ---
 
 ## 5. Derived-value persistence and demand-driven execution
 
-### 5.1 Exact three-tier criteria for storing vs. caching vs. recomputing
-
-Consider a multi-stage reactive pipeline mapping base sources
-$S_1, \dots, S_m$ through derived stages $D_1 \to D_2 \to \dots \to D_k$ into a
-rendered UI view $V$. Writing $D_1 \dots D_k$ and $V$ into the commit log caused
-the `21 GB` Estuary write storm and `26 MB`/item memory footprint. In the new
-architecture, persistence is governed by a strict **Reproducibility &
-Boundary Criterion**:
+### 5.1 Three-tier persistence and label-stratified Differential IVM
 
 | Tier | What qualifies | Where it lives | Lifecycle & replay rule |
 | --- | --- | --- | --- |
-| **Tier 0: Durable Verifiable Store & Log** | 1. Base authored entity writes, assertions, and algebraic ops.<br>2. **External effectful sink settlements** (`fetchData`, `llmTurn`, `compilePattern` outputs + input-digest memo rows), because re-execution bills, mutates external state, or returns non-deterministic responses.<br>3. **Cross-boundary attested commitments & explicit declassification events** (CFC §8.12.7 modes 2b/2c), where a downstream space or auditor lacks read access to private upstream inputs $S_i$ and relies on the signed boundary tuple + receipt. | `space.vlog` + `space.hot` | Permanent part of the hash-chained execution log; required for deterministic historical replay. |
-| **Tier 1: Ephemeral Incremental View Cache (IVM)** | Pure deterministic multi-input `GraphIR` operators shared across requests or viewers: relational joins (`withAspects`), reverse-assertion groupings (`crossrefTable`), inverted search/mention indexes, and `groupBy` / `topK` aggregates whose fan-in or state size makes per-read recomputation $> O(1)$. | In-memory DBSP / Z-set operator state + optional **disposable** `space.ivm` mmap checkpoint file | **Never enters `space.vlog`**. Keyed by `(artifactGraphHash, watermarkSeq)`. Evicted when space goes cold; rebuilt or fast-forwarded from `space.hot` deltas on wake. |
-| **Tier 2: On-the-Fly Fused & Client-Local Projections** | 1. Single-consumer linear map/filter chains (fused at compile time into upstream/downstream operators so intermediate collections are never allocated).<br>2. Cheap scalar formatting (`snippet`, relative timestamps, badge labels).<br>3. All `PerSession` filtering/sorting and UI template slot projections. | Transient registers during scan, or client worker WASM linear memory | Zero server memory, zero disk I/O, zero network chattiness. |
+| **Tier 0: Durable Verifiable Store & Log** | 1. Base authored entities, assertions, and algebraic ops.<br>2. **Settled external sink receipts** (`QueryOutbox`, `CommandOutbox`, `llmTurn`, `agent()`, `compilePattern` outputs + input-digest memos).<br>3. **Cross-boundary attested commitments & §8.12.7 declassification events**. | `space.vlog` + `space.hot` (or `.uvlog` + `.uhot`) | Permanent hash-chained log state required for deterministic replay. |
+| **Tier 1: Label-Stratified Incremental View Cache (IVM)** | Shared multi-input `GraphIR` operators: label-stratified `groupBy` aggregates, `EffectiveMask`-partitioned `topK` windows, `BoundedFixpoint`, and inverted indexes. (Foreign-key and `withAspect` joins fuse directly as **stateless index-lookup delta probes** against `space.hot` pre/post-commit MVCC roots, avoiding `4x–6x` DBSP arrangement RAM duplication!) | Server RAM Z-sets keyed on `(tupleBytes, effectiveLabelId)` + disposable `space.ivm` checkpoint | **Never enters `space.vlog`**. Cold wake replays `space.vlog` pre-image frames (`-1 old`, `+1 new`) for `<= 8,192` commits, or bulk-scans `space.hot` (`~4 ms` / `10k` rows). |
+| **Tier 2: Fused, Ephemeral & Client-Local Projections** | 1. Single-consumer map/filter chains (fused at compile time).<br>2. Ephemeral cleared LLM token multicast streams.<br>3. `PerSession` filtering/sorting and compiled UI `SlotPatchFrame` bindings. | Transient registers, WebSocket sideband, or client worker WASM | Zero server storage, zero `space.vlog` commits. |
 
-Why this split is optimal along deep pipelines: in a five-stage pipeline
-`RawMessages -> ParsedMentions -> TopicBacklinkCounts -> SortedLeaderboard -> LeaderboardUI`,
-`RawMessages` is Tier 0; `ParsedMentions` fuses directly into the incremental
-delta edge feeding `TopicBacklinkCounts` and `SortedLeaderboard` (two compact
-Tier 1 indexed Z-sets in RAM taking `< 64 B` per topic); and `LeaderboardUI` is
-Tier 2 on the viewing client. Appending one message writes **one** `RawMessages`
-log frame (`~300 B`) and updates two in-memory B+Tree entries in `< 15 µs`—zero
-derived commits.
+#### Non-commutativity of `topK`, `groupBy`, and `antiJoin` with CFC clearances
 
-### 5.2 Demand-driven triggering + autonomous background work
+Post-filtering a single space-wide `topK(50)` or `count` Z-set by viewer
+clearance is unsound: if ranks `1..40` are `TeamA`-confidential, post-filtering
+hands a `Public` viewer `10` rows instead of `50` (and leaks the count `40` of
+secret rows!), while a single `count` entry either leaks private mentions or
+taint-poisons public counts. Tier 1 IVM resolves this without
+$O(\text{viewers})$ duplication:
 
-Execution is governed by reference-counted **Demand Leases** over `GraphIR`
-nodes so unwatched pipelines perform zero work while standing background duties
-execute reliably without leaking secret triggers:
+1. **Label-stratified partial aggregates:** Abelian aggregates (`count`, `sum`)
+   maintain `(groupKey, existenceConfId) -> partialAgg` (typically `1–4` strata
+   per group, invariant across `policyEpoch`). A viewer at ceiling $P$ sums
+   strata passing `checkBoundary(c, P)` (carrying ceiling $P$ on open-world
+   `cleared` scans, or $L_0$ on `whereExistenceAtMost(L_0)` public badges).
+2. **Operator-scoped `EffectiveMask(u, Op)` equivalence classes + personal
+   overlays:** Each viewer's clearance is projected onto *only* the `ConfId`s
+   present in operator `Op` (`EffectiveMask(u, Op)`), and `topK(K)` pushes
+   below `PerUser` `withAspect` joins whenever sort/filter keys are
+   space-scoped—collapsing 50 viewers into `2–4` shared role masks! Where
+   `topK` sorts by a stratified count including personal strata, Tier 1
+   maintains one sorted B+Tree per `SharedRoleMask` ($\le 8$) and merges User
+   $u$'s sparse $m_u$-row personal `.uhot` delta on the fly in
+   $O(K + m_u \log N)$.
+3. **Zero-rebuild `policyEpoch` & `ExpiryTimerWheel` transitions:** Grant
+   add/revoke (`policyEpoch++`) or `ExpiryTimerWheel` deadline passage does
+   **zero** $O(N)$ base recomputation: it re-projects `EffectiveMask`
+   ($M_{\text{old}} \to M_{\text{new}}$), diffs the $K$-row output in `< 50 µs`,
+   and pushes `ViewRowRetract("redacted")` + replacement `ViewRowInsert`s.
 
-1. **Pull-activated demand leases for interactive and cross-space readers:**
-   - **Active viewers:** Mounting a compiled UI template acquires a demand lease
-     on its bound `GraphIR` output queries, pushing viewport `LIMIT / OFFSET`
-     bounds into `topK` operators so off-screen items (`Topics` rows `51..10,000`)
-     never instantiate per-row subgraphs. When the last viewer closes the tab,
-     lease counts drop to zero and Tier 1 operators pause at their current
-     `watermarkSeq`.
-   - **On-demand reads (`cf` CLI, verb calls, FUSE reads):** Acquire a one-shot
-     snapshot lease at `headSeq`. Only the ancestor cone of the queried node
-     advances from its `watermarkSeq` to `headSeq` (applying accumulated
-     `space.hot` slot deltas), returns the projected value, and releases.
-   - **Cross-space consumers:** Space B holds an expiring **Remote Demand Lease**
-     on Space A's exported projection view. If Space B itself becomes idle (zero
-     viewers and zero standing duties downstream), Space B suspends its upstream
-     lease on Space A transitively.
-2. **Autonomous work when nobody is viewing (`StandingDuty`):**
-   - Background agents, household automation rules, scheduled rollups, and
-     ingest-journal processors cannot rely on a browser staying open. Patterns
-     declare explicit root demanders in `GraphIR`:
+### 5.2 Demand leases and side-channel-free `StandingDuty` execution
+
+- **Pull-activated demand leases:** Active client queries, one-shot `cf`/FUSE
+  reads, and expiring cross-space subscriptions ref-count `GraphIR` sink nodes;
+  when ref-counts reach zero, Tier 1 operators pause at `watermarkSeq`.
+- **Autonomous `StandingDuty` root demanders:**
 
 ```ts
+// Shown at module scope.
+
+/**
+ * Typed reactive query handle whose row deltas can wake a standing duty.
+ */
 export interface ReadableQuery<Row> {
+  /** Phantom row-type witness for query output projection. */
   readonly rowMarker?: Row;
 }
 
+/**
+ * Deterministic execution context supplied to a standing duty turn.
+ */
 export interface DutyContext {
+  /** Causal wave ingress timestamp quantized to a one-second grid. */
   readonly eventTimeSec: number;
+
+  /** Deterministic idempotency key derived from the waking causal event. */
   readonly eventKey: string;
 }
 
+/**
+ * Autonomous background duty registered in a space or per-user duty table.
+ */
 export interface StandingDutySpec<TriggerRow, OutOp> {
+  /** Stable duty name within the pattern module manifest. */
   readonly name: string;
 
-  /** Root query or #now/cadence stream whose delta wakes this duty. */
+  /** Root query or quantized `#now/N` cadence stream waking this duty. */
   readonly watch: ReadableQuery<TriggerRow>;
 
-  /** Principal whose authority and quota back background execution. */
+  /** Principal whose authority and isolated quota back execution. */
   readonly sponsor: "spaceOwner" | "pieceCreator";
 
-  /** Pure deterministic handler producing writes or outbox sink intents. */
+  /** Pure deterministic kernel emitting tuple writes or outbox intents. */
   readonly run: (
     deltaRows: ReadonlyArray<TriggerRow>,
     ctx: DutyContext,
@@ -868,129 +954,90 @@ export interface StandingDutySpec<TriggerRow, OutOp> {
 }
 ```
 
-   - When a pattern is deployed or updated, the server registers its
-     `StandingDutySpec` entries in the space's persistent **`DutyTable`**.
-     Registered duties hold permanent demand leases **only** on their minimal
-     `watch` ancestor cone; sibling UI views and unrelated derivations in the
-     same space remain completely asleep.
-3. **Preventing secret-trigger side channels in autonomous execution:**
-   Suppose Alice deploys a household rule in a social space that watches a
-   `User(Alice)`-confidential financial balance and sends Alice an alert when
-   the balance drops below a threshold. Two potential leaks are closed by
-   construction:
-   - **Data and egress flow confinement:** The duty's execution `pc` is
-     initialized to `join(watchPredicateLabels)`. Every tuple write or outbox
-     sink request emitted by `run()` inherits `pc >= User(Alice)`. If `run()`
-     attempts to mutate a `Public` space entity or trigger a `Public` webhook
-     without an explicit integrity-qualified declassification policy, the CFC
-     gate rejects the effect at compile time (when static) and at commit time.
-   - **Partition and sequence isolation (hiding *whether* the duty fired):** Any
-     `StandingDuty` whose `watch` cone depends on non-public (`> SpaceMembers`)
-     confidentiality must target either the sponsoring principal's isolated
-     `PerUser` partition (`userSeq`) or a private outbox queue keyed to that
-     sponsor. Consequently:
-     1. Firing the secret duty **never increments `spaceSeq`** and never writes
-        to `space.vlog`'s shared public sequence stream (each `PerUser`
-        partition maintains its own encrypted/gated `user.vlog` chain!);
-     2. Background duty compute budgets are metered against the `sponsor`'s
-        per-principal token bucket rather than a space-shared pool; and
-     3. Private outbox dispatches release on a quantized cadence grid so
-        co-members in the social space observe neither sequence gaps, quota
-        starvation, nor commit-latency jitter when Alice's secret trigger fires.
+  Binding `sponsor: "spaceOwner"` requires space-owner deployment authority
+  (preventing unprivileged quota theft). Any `StandingDuty` whose `watch` cone
+  exceeds `SpaceMembers` confidentiality executes on the sponsor's dedicated
+  `PerUser` worker pool, writes exclusively to `users/<hmac>.uhot` + `.uvlog`
+  (`userSeq`, isolated `LabelInterner`, isolated `user.sec` nullifiers), and
+  charges a `(sponsorId, confTier)` token bucket—never incrementing `spaceSeq`,
+  never contending on the `space.hot` commit thread, and releasing private
+  outbox requests on quantized ticks.
 
 ---
 
 ## 6. UI rendering, precomputation, and trusted UI actions
 
-### 6.1 Compiled fine-grained UI templates (zero VDOM cells in storage)
+### 6.1 Static UI templates and `RoleOnlyPrincipal` Hydration Shells
 
-Today, JSX compiles into reactive `[UI]` VDOM cells that allocate `computed:`
-documents, run JSON Schema validation, serialize across worker IPC, and drive
-`WorkerReconciler` tree diffs (`139.8 ms` mount+unmount at 128 children).
+- **Compiled JSX templates (`[UI]` & `[TILE_UI]`):** Static HTML/`cf-*`
+  skeletons ship once in `ArtifactBundle`; dynamic expressions bind directly to
+  client worker view tuples and post transferable binary `SlotPatchFrame` typed
+  arrays (framed by `pieceCodeEpoch`, zero VDOM documents, zero
+  `SharedArrayBuffer`).
+- **`RoleOnlyPrincipal` Hydration Cache:** Never persist VDOM. Instead, cache
+  disposable `LIMIT 50` binary viewport slices at the serving edge keyed by
+  `(artifactHash, rootUid, headSpaceSeq, policyEpoch, RoleOnlyPrincipal(role))`.
+  Evaluating against synthetic `RoleOnlyPrincipal` (zero `User(did)` atoms,
+  zero personal grants, empty personal trust closure) guarantees **zero**
+  cross-viewer leak of authored OR-clauses (`User(Alice) ∨ User(Carol)`) or
+  personal grants (`< 30–50 ms` first paint, followed immediately by the
+  authenticated user's personal overlay delta).
 
-In the redesigned runtime, JSX compiles at build time into **Static UI
-Templates + Binary Slot Descriptors** inside the `ArtifactBundle`:
+### 6.2 Trust model for trusted UI actions (CFC §3.8, §6.3, Safety Invariant 13)
 
-1. **Static HTML / `cf-*` skeleton shipped once:** All constant tag names,
-   theme classes, layout structure (`<cf-screen>`, `<cf-vstack>`), and static
-   attributes compile into an immutable `<template>` string table loaded once
-   per `ArtifactHash`.
-2. **Direct binary tuple-to-DOM slot bindings:** Dynamic expressions
-   (`{row.title}`, `$value={draft}`, `<For each={topics}>`, `<Show when={open}>`)
-   compile to integer `slotIndex` descriptors bound directly to the client
-   worker's local binary tuple view.
-3. **Typed-array `SlotPatchFrame` IPC:** When a subscribed tuple slot changes in
-   the client worker, the worker checks `canDisplay(slotLabelId, surfaceCeiling)`
-   (a single `u32` bitmatrix lookup) and posts a transferable binary
-   `SlotPatchFrame` (`[instanceId, slotId, opKind, byteOffset, byteLen]`) to the
-   main thread—no VDOM allocation, no JSON clone, and no `SharedArrayBuffer`
-   (preserving Spectre cross-thread timer isolation).
-
-### 6.2 Should UI state ever be persisted or precomputed?
-
-- **Never persist VDOM or UI trees in durable storage.** Persisting UI trees
-  couples presentation refactors to stored data, bloats commits by `10x–50x`,
-  and leaks per-viewer layout work onto the write path.
-- **Precompute disposable stateless Hydration Shells for cold load:** Cold-loading
-  a 5,000-message `FabriChatRoom` today takes seconds because the client waits
-  for pieces, modules, and watch graphs to bootstrap iteratively. Instead, the
-  serving edge maintains an **ephemeral LRU Hydration Cache** keyed by
-  `(artifactHash, rootEntityUid, headSpaceSeq, viewerClearanceProfileId)`. Each
-  cache entry holds:
-  1. The `ArtifactHash` reference (cached immutable in the browser HTTP/CAS
-     cache); and
-  2. The pre-projected binary tuple slice for the initial viewport (`LIMIT 50`
-     rows + root fields) already filtered for `viewerClearanceProfileId`.
-  On cold navigation, the browser receives the hydration frame in the very first
-  WebSocket/HTTP response and paints the real interactive DOM in `< 30–50 ms`
-  while the client worker initializes its WASM IVM replica seamlessly behind the
-  first frame.
-
-### 6.3 Trust model for trusted UI actions (CFC §3.8, §6.3, Safety Invariant 13)
-
-A foundational CFC trust path allows a human user's explicit UI gesture to
-authorize a sensitive action—declassifying private notes into an outbound email,
-approving a payment verb, or granting space access—**provided** the gesture came
-from a reviewed UI surface whose rendered labels, disclosures, and bound
-arguments were neither spoofed nor silently swapped by untrusted code or prompt
-injection.
-
-#### How far the server can verify without trusting the client
-
-Because both `GraphIR` and JSX templates are AOT-compiled into the signed
-`ArtifactBundle`, every trusted control (`<UiAction>`, `<UiDisclosure>`,
-`<UiPromptSlot>`, `<cf-cfc-authorship>`) emits a static, content-hashed
-**`UiSurfaceManifest`** entry known to the server:
+Every `<UiAction>`, `<UiDisclosure>`, `<UiPicker>`, `<UiPromptSlot>`, and
+`<cf-cfc-authorship>` compiles to a static **`UiSurfaceManifest`** descriptor:
 
 ```ts
+// Shown at module scope.
+
+/**
+ * Static manifest entry describing a compiled trusted UI action surface.
+ */
 export interface UiSurfaceManifest {
+  /** Content hash of the verified pattern artifact defining this surface. */
   readonly artifactHash: string;
+
+  /** Dense surface identifier within the artifact's UI template table. */
   readonly surfaceId: number;
 
-  /** GraphIR boolean query proving this control is mounted and enabled. */
+  /** `GraphIR` predicate query proving this control is mounted and enabled. */
   readonly reachabilityQueryId: number;
 
-  /** Exact GraphIR slot projections for bound capability/value arguments. */
+  /** Exact `GraphIR` slot projections for bound capability and scalar args. */
   readonly boundArgumentProjections: ReadonlyArray<{
     readonly paramName: string;
     readonly querySlotPath: string;
   }>;
 
-  /** Integrity required on every text/attribute slot inside authorship chrome. */
+  /** Integrity atoms required on every slot inside authorship chrome. */
   readonly requiredTextIntegrityAtomIds: ReadonlyArray<number>;
 
-  /** Exact GraphIR projections feeding required <UiDisclosure> summaries. */
+  /** `GraphIR` projections feeding mandatory `<UiDisclosure>` summaries. */
   readonly disclosureProjectionIds: ReadonlyArray<number>;
 
-  /** Scalar schemas for user-typed <UiPromptSlot> inputs (capabilities barred). */
+  /** Structured caveat discharge bindings (CFC Safety Invariant 10). */
+  readonly caveatDischarges: ReadonlyArray<{
+    readonly caveatKind: string;
+    readonly targetSink: string;
+    readonly fieldRole: "content" | "routing";
+  }>;
+
+  /** Empty-mount scalar schemas for user-typed `<UiPromptSlot>` inputs. */
   readonly localPromptSchemas: ReadonlyArray<{
     readonly slotName: string;
     readonly scalarType: "string" | "number" | "boolean";
   }>;
 }
 
+/**
+ * Device-signed gesture attestation submitted alongside a trusted UI commit.
+ */
 export interface SignedGestureAttestation {
+  /** Expected active `ArtifactHash` of the target piece. */
   readonly artifactHash: string;
+
+  /** Target surface index in `UiSurfaceManifest`. */
   readonly surfaceId: number;
 
   /** Space MVCC sequence watermark rendered by the client. */
@@ -999,283 +1046,247 @@ export interface SignedGestureAttestation {
   /** User-partition MVCC sequence watermark rendered by the client. */
   readonly renderUserSeq: number;
 
-  /** Signed ViewProjectionReceipts for any foreign-space data on the surface. */
+  /** Coarse client gesture timestamp checked against 5 s short-intent TTL. */
+  readonly gestureTimeSec: number;
+
+  /** Signed `ViewProjectionReceipt` blobs for foreign-space surface inputs. */
   readonly crossSpaceReceipts: ReadonlyArray<Uint8Array>;
 
-  /** Key identifying which row in a <For> list was clicked. */
+  /** Primary key bytes identifying the clicked row in a `<For>` list. */
   readonly rowKeyBytes: Uint8Array;
 
-  /** Content hash of bound capability and scalar arguments at renderSeq. */
+  /** Content hash of bound arguments computed at `renderSpaceSeq`. */
   readonly boundArgumentsDigest: Uint8Array;
 
-  /** Content hash of rendered <UiDisclosure> summaries shown to the user. */
+  /** Content hash of rendered `<UiDisclosure>` summaries shown to the user. */
   readonly disclosureDigest: Uint8Array;
 
-  /** Fresh scalar values typed directly by the user into <UiPromptSlot>s. */
+  /** Scalar values typed directly into empty-mounted `<UiPromptSlot>` boxes. */
   readonly localPromptValues: Readonly<
     Record<string, string | number | boolean>
   >;
 
+  /** Unique 128-bit nonce preventing replay within the short-intent window. */
   readonly gestureNonce: Uint8Array;
+
+  /** User device signature (and optional WebAuthn `txAuthSimple` assertion). */
   readonly userDeviceSignature: Uint8Array;
 }
 ```
 
-When a client submits a commit backed by a `SignedGestureAttestation`, the
-server runs a **four-step independent verification protocol**:
+#### Four-step server verification (zero Undo-Arena cliff, zero TOCTOU hole)
 
-1. **Server-side MVCC reachability, argument binding, and text-integrity check
-   at `renderSeq`:**
-   Using its retained MVCC Undo Arena at `(renderSpaceSeq, renderUserSeq)`, the
-   server re-evaluates `reachabilityQueryId`, `boundArgumentProjections`, and
-   `disclosureProjectionIds` for `rowKeyBytes`:
-   - It proves the control was genuinely reachable and enabled at `renderSeq`;
-   - It proves the acting user held CFC read and display clearance for every
-     input feeding the surface and its `<UiDisclosure>` at `renderSeq`;
-   - It recomputes `boundArgumentsDigest` and `disclosureDigest` on the server
-     and requires an exact match—making it **impossible** for a compromised
-     pattern worker or prompt-injected state to substitute `attacker@evil.example`
-     for the `recipientCap` that was actually bound to the rendered row; and
-   - It inspects the `IntegId` of every slot rendered inside the enclosing
-     `<cf-cfc-authorship>` boundary at `renderSeq` and verifies
-     `satisfies(slotIntegId, requiredTextIntegrityAtomIds)` (CFC Safety
-     Invariant 13).
-2. **Local user inputs and drafts (`<UiPromptSlot>`):**
-   Text freshly typed into a local draft box did not exist on the server at
-   `renderSeq`. The server validates `localPromptValues` against
-   `localPromptSchemas`, which **forbid raw capabilities** (if the user picks a
-   capability target from a dropdown/autocomplete, `<UiPicker>` binds the
-   selected `rowKeyBytes` from a server-verified candidate query at `renderSeq`,
-   so the client cannot invent an unrendered capability!). Accepted scalar
-   inputs receive `UserSurfaceInput(userDid, artifactHash, surfaceId, H(val), disclosureDigest)`.
-   *Explicit client trust boundary:* If the user's own OS or browser binary is
-   compromised by local malware, that malware can synthesize keystrokes and
-   clicks on the user's behalf—no remote server can distinguish a compromised
-   local OS from the human typing at the keyboard (unless paired with an
-   external hardware authenticator via WebAuthn `txAuthSimple` or Passkey
-   signing over `disclosureDigest`, which the protocol supports for high-value
-   owner releases). What server verification **completely eliminates** is trust
-   in pattern code, trust in worker state, unrendered argument substitution,
-   text-integrity laundering, and stale authority replay.
-3. **Multi-space data without cross-server locks:**
-   When a trusted surface displays data from Foreign Space B alongside Home
-   Space A, Space B's server issues an Ed25519-signed `ViewProjectionReceipt`
-   (`spaceBDid`, `seqB`, `viewerDid`, `queryHash`, `tupleSliceBytes`,
-   `labelTripleIds`, `issuedAtSec`)
-   over its watched query projection. The client includes `crossSpaceReceipts`
-   in the gesture; Space A verifies Space B's host signature, confirms
-   `issuedAtSec` is within the policy freshness window, and feeds the attested
-   tuple slice directly into the `UiSurfaceManifest` check.
-4. **Visual spoofing defense and `renderSeq -> commitSeq` revocation gate:**
-   - **Anti-spoofing in the browser:** Pattern templates cannot emit raw
-     `<style>`, arbitrary `z-index`, `position: fixed`, or negative margins
-     escaping their component box (`contain: layout paint style`). Every
-     `<UiAction>` and its paired `<UiDisclosure>` render inside a **closed
-     Shadow DOM Trusted Chrome frame** owned by the host shell, which requires
-     `MouseEvent.isTrusted === true` and `IntersectionObserver` v2
-     (`trackVisibility: true`) confirming 100% unoccluded visibility for
-     $\ge 150\text{ ms}$ prior to activation. Cross-origin `cf-iframe` guests
-     have **zero capability** to mint `SignedGestureAttestation`s; an iframe
-     requesting a privileged action must trigger a host-rendered confirmation
-     sheet outside the iframe frame.
-   - **Revocation & TOCTOU check at `commitSeq`:** Between `renderSeq` and
-     `commitSeq`, permissions may have changed. At `commitSeq`, the server
-     checks **live (`commitSeq`)** `AuthorityEpochLedger` ACLs, **live**
-     non-revoked `CfcGrant`s, **live** `Expires(t)` bounds, and **live**
-     `LinearNullifierSet` membership, and aborts with `StaleDisclosureConflict`
-     if any slot feeding `disclosureProjectionIds` or `boundArgumentProjections`
-     mutated in `(renderSeq, commitSeq]`. Revocation takes effect immediately
-     with zero TOCTOU grace hole.
+1. **Live Point-Witness Read Cone verification (`< 5 µs`, immune to high-rate
+   unrelated space traffic):**
+   Instead of re-running historical queries inside a small commit-count undo
+   buffer (which wraps in seconds under busy traffic and lacks historical
+   secondary indexes), the server evaluates the surface's **Point-Witness Read
+   Cone** (`reachability`, `boundArguments`, `disclosures`,
+   `<cf-cfc-authorship>` text slots, and any `<UiPicker>` candidate row + its
+   displayed option label) against **live `commitSeq` `space.hot` + Tier 1
+   strata** and checks `lastChangeSeq <= renderSpaceSeq` across the cone:
+   - If any disclosure, bound-argument, authorship-text, or picker-label slot
+     mutated in `(renderSpaceSeq, commitSeq]` (or `artifactHash` mismatches
+     `piece.activeArtifactHash`), the server aborts with
+     `StaleDisclosureConflict` so the client refreshes;
+   - If a non-disclosure reachability slot mutated, the server resolves just
+     that `(entityUid, slotId)` from a time-bounded `15 min` mmap Undo Ring;
+   - Thus a user reading a disclosure for 10 minutes while 500,000 unrelated
+     chat messages land in the space commits cleanly in $O(1)$!
+   - The server verifies display clearance, `boundArgumentsDigest`,
+     `disclosureDigest`, structured `caveatDischarges` (Invariant 10),
+     `requiredTextIntegrityAtomIds` across all authorship text *and*
+     `<UiPicker>` option labels (joining candidate-query selection taint +
+     option-row taint), and `commitTimeSec - gestureTimeSec <= 5` for short
+     intents (§6.4.4, with `LongIntent` cancellation cells in `space.sec`).
+2. **Local `<UiPromptSlot>` drafts and explicit client-OS boundary:**
+   `<UiPromptSlot>` controls must mount empty (rejecting pattern-supplied
+   pre-filled strings) and accept only Trusted Chrome input events; raw
+   capabilities are barred (`<UiPicker>` binds server-verified `rowKeyBytes`).
+   While local malware on a rootkitted client OS can simulate keystrokes for
+   that user (mitigated optionally via WebAuthn Passkey hardware signing over
+   `disclosureDigest`), pattern code and worker state can **never** forge
+   unrendered capabilities, bypass text integrity, or replay stale authority.
+3. **Lock-free foreign-space freshness recheck at `commitSeq` (CFC §8.2.5):**
+   TTLs alone cannot establish revocation freshness. When `crossSpaceReceipts`
+   are present, Space A performs a lock-free read-only
+   `VerifyReceiptFresh(spaceBDid, seqB, policyEpochB, viewerDid, readBasisHash)`
+   RPC against Space B's live `space.sec` and witness watermarks at `commitSeq`
+   (failing closed if revoked or unreachable).
+4. **Cross-browser Trusted Chrome anti-spoofing:**
+   - High-consequence actions (declassification, external egress, ACL/grant
+     changes) always open a **host-owned top-layer `<dialog>` (`showModal()`)
+     confirmation sheet** immune to pattern layout shifts and CSS overlays,
+     mandatory for any request originating from a `<cf-iframe>`.
+   - Inline `<UiAction>` controls render inside closed Shadow DOM host chrome
+     requiring `isTrusted === true`, Unicode BiDi control stripping on
+     disclosures, zero ancestor `transform`/`filter`/`opacity < 1`, synchronous
+     `getBoundingClientRect()` stationarity ($\Delta x = \Delta y = 0$), and
+     $\ge 300\text{ ms}$ post-`requestAnimationFrame` paint and focus dwell
+     (preventing programmatic focus-shift `Enter`/`Space` hijacking across
+     Chromium, WebKit, and Gecko).
 
 ---
 
 ## 7. Rollback, undo, and branching
 
-### 7.1 Isolating the Branch-Invariant Global Security Ledger (`space.sec`)
+### 7.1 Separating Branch-Global `space.sec` from Per-Branch Policy Ratchets
 
-Naive database snapshots, branches, or point-in-time rollbacks break
-information-flow and capability systems in four fatal ways:
-1. Rolling back a store policy could un-tighten a monotone `declared`
-   confidentiality label (§8.12.8);
-2. Forking or rolling back to an old `seq` could resurrect a revoked space
-   member or revoked `CfcGrant`;
-3. Rewinding across a single-use `IntentOnce` action could erase its consumption
-   marker and permit replay of an external payment or message (§6.4); and
-4. Deleting or rolling back a branch could erase audit records of real external
-   network egress.
+Putting `DeclaredPolicyRatchet` or `WriteAuthBindings` in a branch-global table
+would cause a `setsrc` rehearsal branch to mutate live `main`, and putting
+`derivedShapeConf` in a monotone ratchet would violate CFC §8.12.8 (which
+requires `derivedShape` to clear on delete/re-create). Security state therefore
+splits cleanly into two layers:
 
-To make every rollback, undo, and branch operation structurally incapable of
-violating these invariants, every space maintains **`space.sec`**, an
-append-only **Branch-Invariant Global Security Ledger** that sits *outside* all
-MVCC branch timelines and holds four strictly monotone state tables:
-
-1. **`DeclaredPolicyRatchet`**: Maps `(entityUid, slotId) -> (declaredConfId, declaredIntegId, frozenShapeConfId, writeAuthId)`.
-   Tightening updates ratchet immediately across all branches; widening requires
-   an explicit §8.12.7 release certificate recorded in `space.sec`.
-2. **`AuthorityEpochLedger`**: Current Space ACLs, active/revoked `CfcGrant`s,
-   revoked `IngestChannel` tokens, and retired `ArtifactHash` bindings. Checked
-   at the **current security epoch** on every read, watch push, and commit
-   across *every* branch.
-3. **`LinearNullifierSet`**: Append-only set of 256-bit nullifiers for every
-   claimed `IntentAttempt`, consumed `IntentOnce` token, and single-use grant
-   across *any* branch or timeline.
-4. **`PermanentEgressJournal`**: Append-only audit log of every external request
-   ever dispatched from the space (`seq`, `branchId`, `sinkKind`, `destDigest`,
-   `payloadLabelId`, `timestampSec`).
+1. **Branch-Global Security Ledger (`space.sec`, journaled as `SecOp(GLOBAL)`
+   in `space.vlog` with `(effectiveFromSecSeq, revokedAtSecSeq)` intervals so
+   live serving checks *now* while historical audit replay checks *then*):**
+   - **`AuthorityEpochLedger`**: Space ACLs, `CfcGrant`s, `LongIntent`
+     cancellations, and `IngestChannel` revocations—enforced live across *all*
+     branches immediately.
+   - **`LinearNullifierSet`**: Domain-separated 256-bit nullifiers gated by CFC
+     §2.4 `canFlow(pc, nullifierLabel)` (preventing cross-confidentiality
+     nullifier probing), recording pre-send `IntentAttempt(id, attemptNum)`
+     claims (§6.5.3) and post-send `IntentConsumed(id)` markers.
+   - **`PermanentEgressJournal`**: Written **only post-send** alongside
+     `IntentConsumed` before clearing the `Outbox` entry (conforming to CFC
+     §8.10.7: never overstating unsent egress!).
+2. **Per-Branch Timeline-Monotone Policy Trees (CoW B+Trees in `space.hot`,
+   forked $O(1)$ on rehearsal branches, clamped monotonically across Undo and
+   PITR within a timeline, retained permanently across `dropSlot`, and
+   ratcheted on merge):**
+   - **`DeclaredPolicyRatchet`**: maps `(entityUid, slotId)` to
+     `(declared.{shape,value,iterate}, declaredInteg, requiredIntegrityFloor)`.
+   - **`WriteAuthBindings`**: `(entityUid, slotId) -> WriteAuthId` (preserving
+     cross-pattern union entries when one piece upgrades, §8.15.8).
+   - *(Note: `derivedShapeConf` lives on the live tuple/map entry itself—frozen
+     while the entity/entry exists, deleted when removed, and freshly minted on
+     re-creation per §8.12.8.)*
 
 ### 7.2 Concrete semantics of the five timeline operations
 
-| Mechanism | How state updates | How `space.sec` & CFC invariants hold |
+| Mechanism | How state updates | How security & CFC invariants hold |
 | --- | --- | --- |
-| **1. Transaction abort** | Discards uncommitted WASM linear-memory scratch buffer and staged `TypedBinaryOp` list before `seq` assignment. | External egress is strictly post-commit via `Outbox`. Single-use `IntentOnce` claims commit their `LinearNullifierSet` attempt marker in a dedicated pre-egress micro-commit (§6.5), so an abort never erases an in-flight attempt. |
-| **2. Optimistic client rollback** | Client maintains a local `SpeculationOverlay` queue atop `confirmedServerSeq` with `sinkPolicy: "suppress"`. On server `ConflictError` or `CfcDenied`, drops the rejected overlay entry and replays subsequent local user intents against new `confirmedServerSeq`. | Suppressed local outbox rows never leave the client prior to server confirmation; no server state, nullifiers, or revocations are touched. |
-| **3. Multiplayer user-facing undo / redo** | **Causal compensating forward commits**—never history truncation. Each user gesture tags its ops with `actionGroupId` and typed pre-images (`SetSlot(old -> new)`, `AssertClaim(uid)`, `CounterDelta(+d)`). "Undo" submits a *new* commit at `headSeq + 1` applying semantic inverses (`SetSlot(new -> old)` with CAS check `cur == new`, `RetractClaim(uid)`, `CounterDelta(-d)`). | 1. **Multiplayer safety:** If Bob edited `title` after Alice, Alice's undo CAS (`cur == Alice.new`) fails cleanly and offers a merge prompt instead of overwriting Bob.<br>2. **CFC soundness:** Overwriting a slot with its prior value replaces `derivedValue` taint with the prior value's provenance (§8.12.8) while checking current `DeclaredPolicyRatchet`, current `writeAuthorizedBy`, and current ACLs. Gesture groups that fired external egress are flagged `irreversibleEgress: true` in the UI. |
-| **4. Speculative / rehearsal branching & merge** | `fork(parentBranch, forkSeq)` allocates an $O(1)$ CoW B+Tree root in `space.hot` sharing all immutable pages (`< 50 µs`, replacing multi-gigabyte `VACUUM INTO` copies for `cf space clone` rehearsals). Branches default to `sinkPolicy: "quarantine"` (recording outbox rows in `branch_quarantined_outbox` without network dispatch) or `"mock"`. | Branch reads and commits consult live `space.sec` (a revoked user loses branch access instantly; `IntentOnce` tokens consumed on a branch burn their global nullifier if real egress is enabled). **Merging back** submits a standard forward merge commit on the target branch that re-runs slot conflict checks against `(forkSeq, targetHeadSeq]` and re-verifies every written slot against target `DeclaredPolicyRatchet`, `writeAuthorizedBy`, and live ACLs. |
-| **5. Space-level point-in-time recovery (PITR)** | Never truncates `space.vlog` or `space.sec`. An owner-quorum-signed `RecoveryCommit(targetSeq, reason)` appends at `headSeq + 1`, restoring entity and assertion values reconstructed at `targetSeq`. | Every restored slot's `declared` and `frozenShape` labels are clamped to `join(historicalLabel, DeclaredPolicyRatchet[slot])` (preventing policy downgrade); revoked ACL principals and grants in `AuthorityEpochLedger` remain revoked; burned `LinearNullifierSet` tokens remain burned; and `space.vlog` preserves an unbroken verifiable chain recording the recovery transition. |
+| **1. Transaction abort** | Resets WASM bump arena + `TxOverlayBuffer` before `seq` assignment. | Post-commit `Outbox` ensures zero external egress; pre-send `IntentAttempt` commits in its own durable micro-commit prior to network bytes. |
+| **2. Optimistic client rollback** | Drops rejected entry from client `SpeculationOverlay` (`sinkPolicy: "suppress"`) and replays subsequent local verb intents atop new `SettledWatermark`. | Client never transmits raw ops for non-UI slots and never dispatches outbox requests locally. |
+| **3. Multiplayer user-facing undo / redo** | **Server-side opaque pre-image forward commits.** `CommitFrame` pre-images stay server-only under `oldEffectiveLabelId` (preventing blind-overwrite pre-image leaks!). Undo references opaque `(targetSeq, slotId)` and commits a forward CAS copy (`cur == expectedNew`) or refcounted `CounterDelta(-d)`. | Kernel historical-slot copy strips `provenance` atoms, sets `derivedValueConf := oldDerivedConf ⊔ undoGesturePc` (retaining `oldDerivedValueInteg` without client forgery!), and enforces live ACLs, `WriteAuthBindings`, and `DeclaredPolicyRatchet`. |
+| **4. Speculative / rehearsal branching & merge** | `fork(parentBranch, forkSeq)` snapshots `space.hot` *including* per-branch `DeclaredPolicyRatchet` + `WriteAuthBindings` in `< 50 µs` (`sinkPolicy: "quarantine"` or `"mock"`). | `setsrc` rehearsals safely test new `WriteAuthBindings` and tightened policies in isolation while consulting live `AuthorityEpochLedger` ACLs. Merging back submits a forward commit on `main` re-verifying every write against `main`'s policy trees and live ACLs. |
+| **5. Space-level point-in-time recovery (PITR)** | Appends owner-quorum-signed `RecoveryCommit(targetSeq, reason)` at `headSeq + 1`, restoring entity/assertion values from `targetSeq` without truncating `space.vlog`. | Clamps restored slots to the branch's `DeclaredPolicyRatchet`; keeps `AuthorityEpochLedger` revocations, `LinearNullifierSet` claims, and `PermanentEgressJournal` intact. |
 
 ---
 
 ## 8. Schema evolution, live upgrades, and migration
 
-### 8.1 Evolving stored data, verbs, and CFC policies on live spaces
+### 8.1 Two-phase `setsrc` cutover, schema evolution, and CFC policy rebinding
 
-1. **Named structural state slots (retiring positional `{ $generated: N }`):**
-   Because Tier 1 derived nodes and Tier 2 UI bindings are never written to
-   `space.vlog` or `space.hot`, refactoring internal `computed` pipelines,
-   reordering JSX elements, or splitting helper functions has **zero effect on
-   stored addresses**. Durable pattern state uses explicit named declarations
-   (`state("draftTitle", StringSchema)`) hashed to stable 64-bit `SlotId`s;
-   renaming or deleting a durable state slot fails compile-time upgrade check
-   unless accompanied by an explicit `renameSlot("old", "new")` or `dropSlot`
-   directive in the module's upgrade manifest.
-2. **Zero-version structural schema evolution:**
-   Schemas carry no integer version numbers. Each written tuple stamps its
-   writer `schemaLayoutId` (registered immutably in the space's append-only
-   `SchemaRegistry`), while every reader compiles against a **structural demand
-   projection** (`TopicDemand`):
-   - *Compatible evolution (adding optional fields or fields with defaults,
-     widening unions, adding new stand-off `Aspect`s):* Handled via **zero-copy
-     projection tables** cached per `(writerLayoutId, readerProjectionId)`. Old
-     tuples satisfy new readers in $O(1)$ by reading the default constant for
-     absent slots without rewriting historical pages.
-   - *Type-changing or invariant-splitting migrations:* When an owner upgrades a
-     pattern (`setsrc`) with a non-subtyping field change, the upgrade bundle
-     supplies a pure, fuel-bounded **`migrateTuple` WASM kernel**. For tables
-     under `100,000` tuples, `setsrc` rewrites head tuples atomically in the
-     upgrade commit (`< 50 ms`); for larger tables, migration runs lazily on
-     page touch plus a background compaction duty while historical revisions in
-     `space.vlog` remain immutable.
-3. **Static verb and interface compatibility gates:**
-   Before admitting a `setsrc` upgrade on a live piece, the engine checks every
-   exported `StreamCap` verb and readable projection against both repository
-   baselines and active in-space caller bindings:
-   - Existing verb names permit **contravariant input widening** (new event
-     fields must be optional or carry defaults) and **covariant result
-     extension**;
-   - Breaking an input requirement or changing output meaning requires minting a
-     new verb name (preserving existing callers) unless the space owner signs an
-     explicit rehearsal-verified `--break-callers` override.
-4. **CFC policy evolution without label laundering + multi-year verifiable log
-   replay:**
-   - **Explicit `writeAuthorizedBy` re-authorization (CFC §8.15.6):** Upgrading
-     a piece from `ArtifactHash_A` to `ArtifactHash_B` runs an authenticated
-     setup commit under the piece updater's authority that explicitly updates
-     `WriteAuthTable` bindings on that piece's slots (and binds any newly
-     introduced fields' owner placeholders to the recorded piece-creator
-     principal, never first-writer-wins).
-   - **Zero taint laundering across migrations:** Every existing slot keeps its
-     stored `derivedValue`, `derivedShape`, and `linkCarried` labels. When a
-     `migrateTuple` WASM kernel computes `newSlot` from `oldSlots`, the CFC
-     kernel sets `newSlot.derivedValue = join(oldSlots.effectiveLabels, migrateKernelPc)`
-     and checks `canUpdateStoreLabel(oldSlot.declared, newSlot.declared)` against
-     `DeclaredPolicyRatchet`—tightening `declared` confidentiality or raising
-     `requiredIntegrity` succeeds automatically, whereas loosening `declared`
-     confidentiality refuses unless paired with an owner §8.12.7 release!
-   - **Self-contained historical log replay:** Because `space.vlog` pins every
-     `ArtifactBundle` (`GraphIR` + `ComputeWASM`), `SchemaLayout`, and
-     `PolicyManifest` (`PolicyDigest`, CFC Safety Invariant 15) in CAS by
-     SHA-256, replaying commit `seq = k` years later executes the **exact**
-     deterministic WASM bytecode and exact `PolicyDigest` active at `seq = k`,
-     independently of every subsequent upgrade.
+1. **Named durable state slots & `pieceCodeEpoch` wave fencing:**
+   Tier 1/2 nodes have zero stored footprint; durable state slots use explicit
+   names (`state("draftTitle", StringSchema)`), retaining
+   `DeclaredPolicyRatchet` entries permanently even across `dropSlot`. Every
+   piece stores `pieceCodeEpoch: u64` checked in every handler and
+   `StandingDuty` MVCC `readBasis`: when `setsrc` activates `ArtifactHash_B` at
+   `seq = U`, any in-flight wave from `ArtifactHash_A` aborts cleanly
+   (`ArtifactEpochSuperseded`) and re-runs under `B`, eliminating dual-version
+   write storms. Connected clients receive an `ArtifactCutoverFrame` pausing
+   slot patches until worker `ArtifactBundle_B` loads.
+2. **Zero-version structural projections & Two-Phase Expand–Backfill–Cutover
+   (never physical mutation on read touch):**
+   - *Compatible evolution (`95%+` of changes):* Zero-copy
+     `(writerLayoutId, readerProjectionId)` offset tables return default
+     constants stamped with `(declaredFieldConfId, EMPTY_INTEG_ID)` (never
+     forging writer integrity on schema-substituted defaults, CFC §8.10.3; new
+     placeholder-owner policies bind to the recorded piece-creator principal
+     without minting content `AuthoredBy` stamps, §8.15.4).
+   - *Non-subtyping `migrateTuple` upgrades:* Mutating `space.hot` lazily on
+     read page-touches would leave secondary B+Trees (`AssertUnique`, `topK`)
+     stale and make `stateRadixRoot` depend on read traffic. Instead, for tables
+     `> 4,096` rows, `setsrc` stages `ArtifactHash_B` and runs sequenced
+     `MigrateBatchCommit(cursorUid, limit = 2048)` micro-batches (`<= 1.5 ms`
+     each, logged in `space.vlog` while dual-maintaining live writes and
+     building `idx_v2`), followed by an atomic `ActivateArtifact` commit—keeping
+     `stateRadixRoot`, `AssertUnique`, and secondary indexes 100% deterministic.
+3. **Scoped verb break certificates & two-class `Outbox` cutover:**
+   - Verb compatibility checks both event inputs and `StreamCap<Event, Result>`
+     receipt schemas against an in-space inverse demand index
+     `idx_recorded_demands(targetPieceUid, memberHash)` so
+     `cf piece setsrc --dry-run` reports exact caller blast radius; intentional
+     breaks require **Scoped Break Certificates** naming the specific broken
+     member/consumer rather than a blanket flag, alongside
+     `InterfaceId@major.minor` declarations.
+   - At `seq = U`, matching idempotent `QueryOutbox` requests are adopted by
+     `B`; stateful `llmDialog` / `agent()` / `CommandOutbox` responses always
+     record their settlement receipt and dispatch into `B` only when `B`
+     declares a signature-compatible `sinkStableName` (otherwise marking the
+     turn `InterruptedByUpgrade`, with `cf piece setsrc --drain-outbox`
+     supported for zero-interruption deploys).
+4. **Taint-preserving policy evolution & multi-decade replay:**
+   `migrateTuple` runs inside the CFC kernel
+   (`newDerivedValue = join(oldEffective, migratePc)`) and verifies
+   `canUpdateStoreLabel` against `DeclaredPolicyRatchet`. Pinning every
+   `ArtifactBundle`, `SchemaLayout`, `PolicyManifest`, `TzdbSnapshotHash`, and
+   `UnicodeDataHash` in CAS guarantees bit-identical replay of commit `k` under
+   its original `PolicyDigest` and `Then`-epoch `AuthorityEpochLedger`.
 
-### 8.2 Phase 0 validation experiment: differential benchmark & CFC oracle
+### 8.2 CFC specification correspondence & Phase 0 differential validation
 
-Rather than committing to a multi-quarter rewrite on faith, Phase 0 validates
-both the performance thesis and CFC equivalence in a **timeboxed 3-week
-prototype** (`runtime/prism-proto`, zero UI or legacy-compat dependencies)
-tested directly against `main`:
+Per `docs/development/cfc-spec-correspondence.md`, every security mechanism in
+this design is classified before implementation:
 
-1. **Scope of the Phase 0 prototype:**
-   - Implement `LabelInterner` (`u32` CNF confidentiality, three-class integrity,
-     three-component §8.12.8 `LabelTriple`, `canFlow`, `canUpdateStoreLabel`);
-   - Implement `HotTupleStore` + `space.vlog` + `space.sec` (binary fixed-layout
-     entities, `AssertionTuple` forward/reverse B+Trees, slot-granular MVCC,
-     `NamespaceAllocateSeq`);
-   - Implement core Differential IVM operators (`filter`, `project`, `equiJoin`,
-     `withAspects`, `count/sum` aggregates, `topK`) + Wasmtime/V8-WASM pure
-     kernel runner; and
-   - Lower **two flagship real workloads**:
-     - **Workload A (`Topics` Scale Ladder):** `createNamed`, body mention
-       extraction, reverse backlink index (`rowMode: "cleared"` with mixed
-       `Public` and `User(Alice)` private links), stand-off `ReviewAspect`
-       annotations, and cold-load top-50 board projection at `100`, `1,000`, and
-       `10,000` topics.
-     - **Workload B (`LunchPoll` / `FabriChat` Multiplayer Burst):** `5` to `50`
-       concurrent viewing sessions with distinct clearances under a `100`-vote /
-       `200`-message burst mixing `PerSpace` keyed writes and `PerUser` state.
-2. **Differential correctness & CFC conformance oracle:**
-   Drive identical randomized operation and revocation traces through both
-   `main` (`memory/v2` + `runner` under `enforce-strict`) and `prism-proto`,
-   asserting **bit-exact agreement** on:
-   - All cleared query projections across every principal;
-   - Every CFC commit/read allow vs. deny decision and effective label envelope;
-     and
-   - All critical kernel test vectors from the committed CFC specification
-     snapshot (`spec-snapshot.json`).
-3. **Quantitative Phase 0 Go / No-Go performance targets (Apple M-series, single
-   space thread):**
+| Mechanism | Spec correspondence class | Governing CFC section / required specs action |
+| --- | --- | --- |
+| Two-stage `SlotLabelRecord` + `TrustGate` CNF + factored `Expires(t)` & value witnesses (§4.3) | **Conforming implementation** | Exact algebraic bijection with CFC §§3.1–3.4, §4.4.5, §4.6.3, §4.8.9, §5.3, §8.10.5, §8.12.6, §8.12.8 |
+| Label-stratified `(groupKey, ConfId)` IVM + `EffectiveMask` + `RoleOnlyPrincipal` hydration (§5.1, §6.1) | **Conforming implementation** | Preserves exact per-viewer §8.17 semantics and §3.1.8 OR-clause privacy |
+| Network-sealed `<cf-iframe>` CSP + `iframePcLabelId` gate + ephemeral cleared LLM token stream (§1.3) | **Host arrangement** | Host boundary enforcement of CFC §5.1 sink ceilings and `TIMING_SIDE_CHANNELS.md` Channel 6 |
+| Live Point-Witness Cone `renderSeq` check + lock-free `VerifyReceiptFresh` RPC (§6.2) | **Conforming implementation** | Exact point-in-time equivalence with §3.8, §6.3, §6.4.4, §8.2.5, Safety Invariants 10 & 13 |
+| Multi-issuer stand-off `AssertionTuple` `.uhot` placement & `whereExistenceAtMost` count floor (§3.2) | **Semantic ruling check** | Aligns with §8.17.1–8.17.6; file `commonfabric/specs` PR formalizing multi-partition union under `skipPolicy: "audited"` |
+| `RecoveryCommit` PITR clamping against per-branch `DeclaredPolicyRatchet` (§7.2) | **Semantic ruling + Lean proof** | File `commonfabric/specs` PR proving store monotonicity (§8.12.1) across partial historical state restores |
 
-| Benchmark gate | Current `main` | Phase 0 target | Expected improvement |
+#### Phase 0 validation experiment (3-week prototype: `runtime/prism-proto`)
+
+Build a standalone prototype of `LabelInterner` (two-stage `TrustGate` +
+`ExpiryTimerWheel`), `HotTupleStore` + `space.vlog` + `space.sec`,
+label-stratified Tier 1 IVM + `ViewRow*` delta emitter, and pooled
+`ComputeWASM` (`fabric_pure_v1`), driving randomized multi-principal operation
+and revocation traces side-by-side against `main` (`enforce-strict`) as a
+**bit-exact query + CFC verdict differential oracle** across two workloads:
+- **Workload A (`Topics` Scale Ladder):** `100` $\to$ `1,000` $\to$ `10,000`
+  topics with `Namespace.allocateSeq`, RE2 mention parsing, `Mentions`
+  backlinks (`Public`, `TeamEng`, and `.uhot` `User(Alice)`), stand-off
+  aspects, and `RoleOnlyPrincipal` top-50 cold hydration.
+- **Workload B (`LunchPoll` / `FabriChat` Burst):** `5–50` concurrent viewers
+  with distinct clearances under `100`-vote / `200`-message bursts.
+
+| Benchmark gate (Apple M-series, single space thread) | Current `main` | Phase 0 target | Expected improvement |
 | --- | --- | --- | --- |
 | `Topics` single `createNamed` @ `128` topics | `~300–890 ms` | **`< 0.4 ms`** | `> 750x` faster |
-| `Topics` seed **`10,000` topics** (time & peak RSS) | Infeasible (`274 s` & `2.6 GB` @ `100`!) | **`< 4.0 s` total, `< 160 MB` RSS** | `~1,000x` scale unlock |
+| `Topics` seed **`10,000` topics** (time & peak RSS) | Infeasible (`274 s` & `2.6 GB` @ `100`) | **`< 4.0 s` total, `< 160 MB` RSS** | `~1,000x` scale unlock |
 | `2,000`-row 2-hop linked projection (`eager-link-read`) | `106.6 ms` (`6,001` schema walks) | **`< 0.3 ms`** (`0` schema walks) | `> 350x` faster |
-| `25`-vote burst fan-out across `5` viewers | `~60,000` selector/schema evals | **`< 1.5 ms`** (`1` delta + `5` `u32` checks) | `> 200x` less server CPU |
-| Cold artifact load + verification (`451 KB` pattern) | `55.4 ms` JS AST verify + `19.3 ms` SES | **`< 0.5 ms`** hash + WASM validate | `> 100x` faster |
+| `25`-vote burst fan-out across `5` viewers | `~60,000` selector/schema evals | **`< 1.5 ms`** (stratified IVM + `ViewRow*`) | `> 200x` less server CPU |
+| Cold artifact load + verification (`451 KB` pattern) | `55.4 ms` JS AST verify + `19.3 ms` SES | **`< 0.5 ms`** hash + pooled WASM | `> 100x` faster |
 
-### 8.3 Coexistence and migration path for existing patterns and spaces
+### 8.3 Coexistence (`BridgeMembrane`) and live space migration
 
-Once Phase 0 passes its differential oracle and performance gates, migration
-proceeds in four non-disruptive stages:
-
-- **Stage 1 — AOT compiler frontend over the existing authoring surface:**
-  Compile existing `patterns/` TypeScript/TSX modules directly to `GraphIR` +
-  `ComputeWASM`. Patterns already moving to cast-free TypeScript
-  (`cast-free-patterns`) compile cleanly; any pattern still using dynamic JS idioms receives precise
-  diagnostics so an automated migration agent can rewrite them to typed
-  `KeyedMap` / `Aspect` / reactive-sink forms. Unmigrated legacy patterns run in
-  a quarantined **SES Compatibility Operator** at piece boundaries so spaces can
-  mix `v2` and `v3` pieces during transition.
-- **Stage 2 — Compiled UI templates & client-local `PerSession` store:**
-  Lower JSX to static `<template>` + `SlotPatchFrame` bindings and move
-  `PerSession` out of server commits, immediately eliminating `[UI]` and
-  per-session write amplification for all compiled patterns.
-- **Stage 3 — Offline space converter (`cf space migrate-v3`) & clone
-  rehearsal:**
-  Read a `memory/v2` SQLite snapshot (`head` documents, `cfc` envelopes, ACLs,
-  active grants, `op_*` collaborative text state):
-  1. Discard persisted `computed:` and `[UI]` documents (dropping `> 80%` of
-     dead rows immediately);
-  2. Intern all stored `cfc` envelopes into `LabelInterner` and populate
-     `DeclaredPolicyRatchet` + `AuthorityEpochLedger` in `space.sec`;
-  3. Pack base `of:` entities into fixed-layout binary tuples in `space.hot`;
-     and
-  4. Write a signed genesis anchor in `space.vlog` recording the final
-     `memory/v2` commit sequence and SHA-256 database fingerprint.
-  Rehearse every production space migration on a `cf space clone` copy first,
-  running dual-read equivalence checks across all mounted patterns before
-  cutover.
-- **Stage 4 — Retire `traverse.ts`, SES pattern compartments, and `memory/v2`
-  serving loop:**
-  Once all live spaces cut over to `space.hot` + `space.vlog`, delete runtime
-  JSON Schema interpretation on hot paths and archive the `v2` engine.
+1. **Stage 1 — CTS AOT compiler & `BridgeMembrane` (`v2 <-> v3` coexistence):**
+   Compile cast-free `patterns/` modules directly to `ArtifactBundle`s while
+   quarantining unmigrated legacy patterns behind a **`BridgeMembrane`**:
+   - *Ocap anti-forgery:* `v3` capabilities cross into `v2` SES compartments
+     only as frozen `BridgeCell` proxies registered in a kernel-private
+     `WeakMap<BridgeCell, KernelCapDescriptor>`; forged `{ "$link": "/of:..." }`
+     JSON strings created inside `v2` carry zero authority in `v3`.
+   - *Zero `traverse.ts` contagion:* At bind time, the `v2` link's JSON Schema
+     compiles once into a demand-leased binary-to-JSON boundary emitter leaf on
+     `v3`'s `GraphIR`, preserving all three §8.12.8 store label components and
+     all three integrity classes across the membrane.
+2. **Stage 2 — Compiled UI templates, ephemeral LLM streaming & client-local
+   `PerSession`:**
+   Eliminates `[UI]` documents, `PerSession` server rows, and server-execution
+   token-streaming regressions across compiled patterns.
+3. **Stage 3 — `cf space migrate-v3` & `cf space clone` rehearsal:**
+   Reads a `memory/v2` SQLite snapshot, drops `computed:` and `[UI]` rows
+   (`> 80%` row reduction), interns `cfc` envelopes into `SlotLabelTable` +
+   per-branch `DeclaredPolicyRatchet` + `space.sec`, packs `of:` entities into
+   `space.hot` / `.uhot` + Fugue text B-trees, anchors the final `v2` SHA-256
+   fingerprint in `space.vlog`, and verifies dual-read equivalence on rehearsed
+   clones before atomic cutover.
+4. **Stage 4 — Retire `traverse.ts`, SES pattern compartments, and `memory/v2`
+   serving waves.**
