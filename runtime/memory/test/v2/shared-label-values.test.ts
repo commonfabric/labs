@@ -280,6 +280,29 @@ describe("shared-label-values", () => {
           expect(maps.share(thawed)).toBe(thawed);
         });
 
+        it("returns the document given, with its value still unfrozen, when only its label map is deep-frozen", () => {
+          const maps = new SharedLabelMaps();
+          const value = { title: "t", tags: ["x"] };
+          const document = {
+            value,
+            cfc: deepFreeze({
+              version: 2,
+              schemaHash: "h",
+              labelMap: {
+                version: 1,
+                entries: [
+                  { path: ["a"], label: labelFor("alice") },
+                  { path: ["a"], label: labelFor("alice") },
+                ],
+              },
+            }),
+          } as EntityDocument;
+
+          expect(maps.share(document)).toBe(document);
+          expect(Object.isFrozen(value)).toBe(false);
+          expect(Object.isFrozen(value.tags)).toBe(false);
+        });
+
         it("keeps an entry as stored where its label is no record or its path no list of strings", () => {
           const maps = new SharedLabelMaps();
           const entries = [

@@ -132,7 +132,7 @@ export class SharedLabelMaps {
    * labels with every document this instance has seen, and their paths with
    * one another. The result holds what `document` holds, member for member
    * and in the same order, and is deep-frozen. `document` itself is returned
-   * when it stores no label map, when its label map is not deep-frozen, or
+   * when it stores no label map, when any part of it is not deep-frozen, or
    * when its entries already share everything there is to share.
    *
    * Only a whole label and a whole path are replaced, and only where the
@@ -147,9 +147,12 @@ export class SharedLabelMaps {
     const labelMap = cfc.labelMap;
     if (!isFabricPlainObject(labelMap)) return document;
     const entries = labelMap.entries;
+    // The whole document, not only its entries: the result holds every
+    // other member of `document` as it is, and freezing the result would
+    // freeze a member the caller can still change.
     if (
       !isFabricArray(entries) || this.#lists.has(entries) ||
-      !isDeepFrozen(entries)
+      !isDeepFrozen(document)
     ) {
       return document;
     }

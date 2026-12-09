@@ -141,6 +141,38 @@ describe("resolveStoredCfcMetadata()", () => {
     expect(resolved[1].path).toBe(entries[1].path);
   });
 
+  it("returns the frozen label and the frozen path an envelope that is not frozen stores, each as stored", () => {
+    const held = resolve(storedEnvelope([
+      { path: ["a"], label: { integrity: [by("did:key:zShareHalfThawed")] } },
+    ])).labelMap.entries[0];
+    const entries = [
+      {
+        path: Object.freeze(["a"]),
+        observes: "value" as const,
+        label: deepFreeze({ integrity: [by("did:key:zShareHalfThawed")] }),
+      },
+      {
+        path: Object.freeze(["a"]),
+        observes: "shape" as const,
+        label: deepFreeze({ integrity: [by("did:key:zShareHalfThawed")] }),
+      },
+    ];
+    const stored = interpretStoredEnvelope("of:doc", {
+      version: 2,
+      schemaHash: "h",
+      labelMap: { version: 1, entries },
+    });
+    if (stored === undefined) throw new Error("No envelope.");
+
+    const resolved = resolve(stored).labelMap.entries;
+
+    expect(resolved[0].label).toBe(entries[0].label);
+    expect(resolved[0].label).not.toBe(held.label);
+    expect(resolved[1].label).toBe(entries[1].label);
+    expect(resolved[0].path).toBe(entries[0].path);
+    expect(resolved[1].path).toBe(entries[1].path);
+  });
+
   it("returns a version-1 envelope's entries as it stores them", () => {
     const stored = storedEnvelope([
       { path: ["a"], label: { integrity: [by("did:key:zShareV1")] } },

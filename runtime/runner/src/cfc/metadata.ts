@@ -303,21 +303,22 @@ export type CfcLabelDocumentReader = (id: URI) => unknown;
 
 /**
  * Helper for {@link resolveStoredCfcMetadata}, which produces the label a
- * stored entry holds: the realm's shared copy of the entry's own label when
- * inline, else the content of the label document it references, which the
- * registry shares. The document is read through
- * `read`, its content verified against its id, and the verified label
- * registered so the realm resolves it without the read; a document `read`
- * does not supply resolves through the registry, whose entries were
+ * stored entry holds: the entry's own label when inline, as the realm's
+ * shared copy of it when `share` is set, else the content of the label
+ * document it references, which the registry shares. The document is read
+ * through `read`, its content verified against its id, and the verified
+ * label registered so the realm resolves it without the read; a document
+ * `read` does not supply resolves through the registry, whose entries were
  * verified at registration. Anything else throws
  * {@link UnresolvableCfcLabelDocumentError}.
  */
 const resolveStoredLabel = (
   entry: StoredLabelMapEntry,
   read: CfcLabelDocumentReader,
+  share: boolean,
 ): IFCLabel => {
   if (!isCfcLabelReference(entry.label)) {
-    return sharedInlineCfcLabel(entry.label);
+    return share ? sharedInlineCfcLabel(entry.label) : entry.label;
   }
   const hash = parseCfcLabelReference(entry.label);
   if (hash === undefined) {
@@ -381,8 +382,9 @@ const resolveStoredLabel = (
  * distinct label, shared with every envelope the realm has resolved, and one
  * array for each distinct path, shared within the envelope. So what is keyed
  * by a label or a path, here or in a consumer, holds one entry for each and
- * not one for every label-map entry. An envelope that is not frozen shares
- * nothing: its entries hold the labels and paths it stores.
+ * not one for every label-map entry. An envelope whose label map is not
+ * deep-frozen shares nothing, whether or not a label or a path inside it is
+ * frozen: its entries hold the inline labels and the paths it stores.
  *
  * The result is built from the members this reader validated and from
  * nothing else, so a member a stored envelope carries beside them, such as
@@ -403,12 +405,13 @@ export const resolveStoredCfcMetadata = (
         decodedLabelMaps.set(stored.labelMap, labelMap);
       }
     } else {
-      const sharePath = sharedPaths<readonly string[]>();
+      const share = isDeepFrozen(stored.labelMap);
+      const sharePath = share ? sharedPaths<readonly string[]>() : undefined;
       labelMap = decodeLabelMap(
         stored.labelMap.entries.map((entry) => ({
           ...entry,
-          path: sharePath(entry.path),
-          label: resolveStoredLabel(entry, read),
+          path: sharePath === undefined ? entry.path : sharePath(entry.path),
+          label: resolveStoredLabel(entry, read, share),
         })),
       );
       decodedLabelMaps.set(stored.labelMap, labelMap);
