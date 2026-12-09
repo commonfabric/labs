@@ -9560,7 +9560,7 @@ export class Runner {
     this.#collectResumeOwnedCells(
       pattern,
       cell,
-      [],
+      undefined,
       new Set(),
       readTx,
       instances,
@@ -9576,8 +9576,7 @@ export class Runner {
       let owesSeed = false;
       let startsApart = false;
       for (const descriptor of owner.derivedInternalCells ?? []) {
-        const link = getDerivedInternalCell(ownerCell, descriptor)
-          .getAsNormalizedFullLink();
+        const link = getDerivedInternalCellLink(ownerCell, descriptor);
         const record = presyncNamed &&
           ownedCellRecordSuffices(link, ownerScope);
         if (present(link, record)) continue;
@@ -12575,20 +12574,29 @@ export class Runner {
           ]);
         }
         logger.time(readStart, "start", "resumeCrossSpaceRead");
-        const pending = manager.pendingLoadAddresses();
-        if (pending.length === 0) continue;
+        const pending = manager.pendingLoadGeneration === undefined
+          ? manager.pendingLoadAddresses()
+          : undefined;
+        if ((pending?.length ?? manager.pendingLoadCount?.()) === 0) continue;
         const readKeys = new Set<string>();
-        for (const read of getTransactionReadActivities(readTx)) {
+        for (const activity of getTransactionReadActivities(readTx)) {
           if (
-            read.scopeKey !== undefined ||
-            canResolveScopeKey(read.scope, readIdentity)
+            activity.scopeKey !== undefined ||
+            canResolveScopeKey(activity.scope, readIdentity)
           ) {
-            readKeys.add(entityKey(read, readIdentity));
+            const key = entityKey(activity, readIdentity);
+            if (!awaited.has(key)) readKeys.add(key);
           }
         }
-        const planKeys = pending
-          .map((address) => entityKey(address, this.#runtime.scopeKeyIdentity))
-          .filter((key) => readKeys.has(key) && !awaited.has(key));
+        // A plan can read several paths in one document. Look up the load
+        // once per document, independently of other pieces' pending loads.
+        const planKeys = pending === undefined
+          ? [...readKeys].filter((key) =>
+            manager.pendingLoadGeneration!(key) !== undefined
+          )
+          : pending.map((address) =>
+            entityKey(address, this.#runtime.scopeKeyIdentity)
+          ).filter((key) => readKeys.has(key));
         if (planKeys.length === 0) continue;
         for (const key of planKeys) keys.add(key);
         next.push(read);
@@ -13143,8 +13151,8 @@ export class Runner {
 
   /**
    * Walks the pattern tree — this pattern and every nested sub-pattern — and
-   * collects each one's owned (derived internal) cells into `out`, so the
-   * resume pre-sync pulls them before instantiation reads them. A sub-pattern
+   * collects each one's owned cells into `out` for the resume pre-sync.
+   * A caller that needs just the instances omits `out`. A sub-pattern
    * node's result cell is the cell reserved by the node's resolved output spot,
    * the same `resultFor` identity `instantiatePatternNode()` mints; deriving
    * owned cells from it matches what the child's setup will use. The `seen` set
@@ -13155,7 +13163,7 @@ export class Runner {
   #collectResumeOwnedCells(
     pattern: Pattern,
     resultCell: Cell<any>,
-    out: Cell<any>[],
+    out: Cell<any>[] | undefined,
     seen: Set<string>,
     tx: IExtendedStorageTransaction,
     // Every (pattern, result cell) the walk visits, for the pre-sync's
@@ -13181,8 +13189,10 @@ export class Runner {
     const argumentLink = getMetaLink(resultCell, "argument") ??
       this.#resumeArgumentStandIn(link.space, argumentInputs);
 
-    for (const descriptor of pattern.derivedInternalCells ?? []) {
-      out.push(getDerivedInternalCell(resultCell, descriptor));
+    if (out !== undefined) {
+      for (const descriptor of pattern.derivedInternalCells ?? []) {
+        out.push(getDerivedInternalCell(resultCell, descriptor));
+      }
     }
 
     for (const [nodeIndex, node] of pattern.nodes.entries()) {
@@ -13407,7 +13417,7 @@ export class Runner {
     this.#collectResumeOwnedCells(
       pattern,
       rootCell,
-      [],
+      undefined,
       new Set(),
       readTx,
       instances,
@@ -13419,8 +13429,10 @@ export class Runner {
       const ownerScope = instance.resultCell.getAsNormalizedFullLink().scope;
       let owesSeed = false;
       for (const descriptor of instance.pattern.derivedInternalCells ?? []) {
-        const derived = getDerivedInternalCell(instance.resultCell, descriptor);
-        const derivedLink = derived.getAsNormalizedFullLink();
+        const derivedLink = getDerivedInternalCellLink(
+          instance.resultCell,
+          descriptor,
+        );
         // A demander without a session owes no session instance.
         if (
           !ownedCellOwesSeed(derivedLink, ownerScope) ||
@@ -13437,7 +13449,10 @@ export class Runner {
         ) {
           // The store may hold a value the replica has not loaded; the
           // probe after the load reads what arrived.
-          await this.#syncFamilyCell(derived, identity);
+          await this.#syncFamilyCell(
+            this.#runtime.getCellFromLink(derivedLink),
+            identity,
+          );
           if (!isCurrent()) return false;
           readTx = this.#familyReadTx(identity);
           if (this.#instanceHoldsDefault(readTx, derivedLink)) continue;

@@ -1007,6 +1007,9 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    */
   crossSpaceSettled?(): Promise<void>;
 
+  /** The number of distinct document instances with a load in flight. */
+  pendingLoadCount?(): number;
+
   /**
    * Documents whose load (`syncCell`) is currently in flight, as
    * `(space, scope, id)` addresses. The scheduler's event preflight parks the
