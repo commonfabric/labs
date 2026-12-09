@@ -7,18 +7,44 @@ import type { AppBindings } from "@/lib/types.ts";
 
 /**
  * Verifies the first-party proof of `c`'s request, putting the verified DID
- * on the context for the route's own authorization, or throws.
+ * on the context for the route's own authorization. Returns why the request
+ * has no valid proof, or `undefined` when it has one.
  */
-async function verifyProof(c: Context<AppBindings>): Promise<void> {
-  const { userDid } = await verifyFirstPartyHttpRequest({
-    request: c.req.raw,
-    publicOrigin: new URL(env.API_URL),
-  });
-  c.set("verifiedUserDid", userDid);
-  // Enrich the active request span (started by the otel middleware, which
-  // runs earlier in the chain) with the verified user. Defensive: no-op if
-  // no span/provider is active.
-  trace.getActiveSpan()?.setAttribute("user.did", userDid);
+async function proofFailure(
+  c: Context<AppBindings>,
+): Promise<string | undefined> {
+  try {
+    const { userDid } = await verifyFirstPartyHttpRequest({
+      request: c.req.raw,
+      publicOrigin: new URL(env.API_URL),
+    });
+    c.set("verifiedUserDid", userDid);
+    // Enrich the active request span (started by the otel middleware, which
+    // runs earlier in the chain) with the verified user. Defensive: no-op if
+    // no span/provider is active.
+    trace.getActiveSpan()?.setAttribute("user.did", userDid);
+    return undefined;
+  } catch (error) {
+    return describeFailure(error);
+  }
+}
+
+/** Logs `message` about `c`'s request, with where it came from. */
+function warn(
+  c: Context<AppBindings>,
+  message: string,
+  error: string | undefined,
+): void {
+  c.get("logger").warn(
+    {
+      path: c.req.path,
+      method: c.req.method,
+      origin: c.req.header("Origin"),
+      userAgent: c.req.header("User-Agent"),
+      error,
+    },
+    message,
+  );
 }
 
 /**
@@ -31,24 +57,15 @@ export function requireFirstPartyHttpAuth(
   options: { code?: string } = {},
 ): MiddlewareHandler<AppBindings> {
   return async (c, next) => {
-    try {
-      await verifyProof(c);
-      // TODO(auth): Check that the verified DID is authorized for this
-      // privileged route before continuing. Authorization is per-route because
-      // it depends on the resource: see lib/space-authority.ts, where the
-      // ingest control plane resolves the verified DID against the target
-      // space's ACL. Routes that spend server-held authority (agent-tools,
-      // sandbox, image, voice, link-preview, LLM) still have no such check.
-    } catch (error) {
-      const logger = c.get("logger");
-      logger.warn(
-        {
-          path: c.req.path,
-          method: c.req.method,
-          error: describeFailure(error),
-        },
-        "Rejected unauthenticated first-party HTTP request",
-      );
+    // TODO(auth): Check that the verified DID is authorized for this
+    // privileged route before continuing. Authorization is per-route because
+    // it depends on the resource: see lib/space-authority.ts, where the
+    // ingest control plane resolves the verified DID against the target
+    // space's ACL. Routes that spend server-held authority (agent-tools,
+    // sandbox, image, voice, link-preview, LLM) still have no such check.
+    const failure = await proofFailure(c);
+    if (failure !== undefined) {
+      warn(c, "Rejected unauthenticated first-party HTTP request", failure);
       return c.json(
         options.code === undefined
           ? { error: "Unauthorized" }
@@ -62,26 +79,29 @@ export function requireFirstPartyHttpAuth(
 
 /**
  * Admit every request, verifying the first-party proof of a request that
- * carries one, as {@link requireFirstPartyHttpAuth} does. A request without a
- * valid proof is logged with where it came from, so that the callers that
+ * carries one, as {@link requireFirstPartyHttpAuth} does. A request that
+ * route would refuse, for want of a valid proof, or that a page on another
+ * origin sent, is logged with where it came from, so that the callers that
  * still send such requests can be found and changed before the route
- * requires a proof.
+ * requires a proof and refuses other origins.
  */
 export function reportFirstPartyHttpAuth(): MiddlewareHandler<AppBindings> {
   return async (c, next) => {
-    try {
-      await verifyProof(c);
-    } catch (error) {
-      const logger = c.get("logger");
-      logger.warn(
-        {
-          path: c.req.path,
-          method: c.req.method,
-          origin: c.req.header("Origin"),
-          userAgent: c.req.header("User-Agent"),
-          error: describeFailure(error),
-        },
+    const failure = await proofFailure(c);
+    const origin = c.req.header("Origin");
+    if (failure !== undefined) {
+      warn(
+        c,
         "Admitted first-party HTTP request without a valid proof",
+        failure,
+      );
+    } else if (
+      origin !== undefined && origin !== new URL(env.API_URL).origin
+    ) {
+      warn(
+        c,
+        "Admitted first-party HTTP request from another origin",
+        undefined,
       );
     }
     await next();

@@ -18,13 +18,11 @@ const body = JSON.stringify({ messages: [] });
 
 /**
  * A router that answers `POST /call` behind `middleware` with the DID it
- * verified, or `none`, and the messages it logged.
+ * verified, or `none`, and the lines it logged.
  */
 function routed(middleware: MiddlewareHandler<AppBindings>) {
-  const logged: { msg: string; origin?: string }[] = [];
-  const logger = pino({}, {
-    write: (line: string) => logged.push(JSON.parse(line)),
-  });
+  const logged: string[] = [];
+  const logger = pino({}, { write: (line: string) => logged.push(line) });
   const router = createRouter();
   router.use("*", async (c, next) => {
     c.set("logger", logger);
@@ -36,6 +34,15 @@ function routed(middleware: MiddlewareHandler<AppBindings>) {
     (c) => c.text(c.get("verifiedUserDid") ?? "none"),
   );
   return { router, logged };
+}
+
+/** A logged line whose message is `message`, from `origin` if given. */
+function line(message: string, origin?: string) {
+  return expect.stringMatching(
+    origin === undefined
+      ? `"msg":"${message}"`
+      : `"origin":"${origin}".*"msg":"${message}"`,
+  );
 }
 
 /** `router`'s answer to a call whose proof was made for another body. */
@@ -73,8 +80,8 @@ describe("first-party-http-auth", () => {
 
       expect(response.status).toBe(401);
       expect(await response.json()).toEqual({ error: "Unauthorized" });
-      expect(logged.map(({ msg }) => msg)).toEqual([
-        "Rejected unauthenticated first-party HTTP request",
+      expect(logged).toEqual([
+        line("Rejected unauthenticated first-party HTTP request"),
       ]);
     });
   });
@@ -88,8 +95,28 @@ describe("first-party-http-auth", () => {
         by: caller,
       });
 
+      expect(response.status).toBe(200);
       expect(await response.text()).toBe(caller.did());
       expect(logged).toEqual([]);
+    });
+
+    it("admits a signed call from another origin with its DID, logging the origin", async () => {
+      const { router, logged } = routed(reportFirstPartyHttpAuth());
+      const response = await firstPartyRequest(router, "/call", {
+        method: "POST",
+        headers: { Origin: "https://elsewhere.example" },
+        body,
+        by: caller,
+      });
+
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(caller.did());
+      expect(logged).toEqual([
+        line(
+          "Admitted first-party HTTP request from another origin",
+          "https://elsewhere.example",
+        ),
+      ]);
     });
 
     it("admits an unsigned call with no DID, logging where it came from", async () => {
@@ -103,10 +130,10 @@ describe("first-party-http-auth", () => {
       expect(response.status).toBe(200);
       expect(await response.text()).toBe("none");
       expect(logged).toEqual([
-        expect.objectContaining({
-          msg: "Admitted first-party HTTP request without a valid proof",
-          origin: "https://elsewhere.example",
-        }),
+        line(
+          "Admitted first-party HTTP request without a valid proof",
+          "https://elsewhere.example",
+        ),
       ]);
     });
 
@@ -116,8 +143,8 @@ describe("first-party-http-auth", () => {
 
       expect(response.status).toBe(200);
       expect(await response.text()).toBe("none");
-      expect(logged.map(({ msg }) => msg)).toEqual([
-        "Admitted first-party HTTP request without a valid proof",
+      expect(logged).toEqual([
+        line("Admitted first-party HTTP request without a valid proof"),
       ]);
     });
   });

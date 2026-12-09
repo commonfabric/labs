@@ -159,8 +159,9 @@ The LLM builtins sign every model call with the runtime's key
 (`Runtime.llmCallOptionsFor()`), for the endpoint the runtime resolves for the
 calling space: the space's host, or the runtime's deployment. A pattern supplies
 the model request but not the URL. `cf pattern publish` signs its model call
-with the person's identity. Another caller of `@commonfabric/llm` passes a
-signer with each call.
+with the person's identity. Another caller of `@commonfabric/llm` should pass a
+signer with each call, since the model routes are to refuse a call without a
+valid proof (see "Deferred Routes").
 
 For the fetch builtins and the runtime client, the runtime adds request proofs
 only to narrow requests. For a fetch builtin:
@@ -179,19 +180,22 @@ looks like a toolshed route.
 
 ## Deferred Routes
 
-These routes are privileged but are not changed in this pass:
+These privileged routes are not in the protected set above:
 
 - The model routes, `POST /api/ai/llm` and `POST /api/ai/llm/generateObject`.
   They use the model providers' keys or the AI gateway. Every caller in this
-  repository signs its calls (see "First-Party Caller Behavior"). The routes
-  verify the proof of a call that carries one, but answer a call without a
-  valid proof, and allow requests from any origin, because callers outside this
-  repository, and copies of the runtime that predate signing, do not yet sign.
-  Each such call is logged as "Admitted first-party HTTP request without a valid
-  proof", with its origin and user agent. Once those logs show no caller that
-  still needs to work, the routes require the proof and allow no cross-origin
-  request, like the routes above. `GET /api/ai/llm/models` lists the models a
-  deployment serves. It spends nothing, so it takes no proof.
+  repository signs its calls (see "First-Party Caller Behavior"), and the
+  routes verify the proof of a call that carries one. They still answer a call
+  without a valid proof, because callers outside this repository, and copies of
+  the runtime that predate signing, do not sign. They still allow requests from
+  any origin, because a runtime in a page on another origin, such as one a host
+  that embeds the app serves, may call them. Each call of either kind is logged,
+  with its origin and user agent, as "Admitted first-party HTTP request without
+  a valid proof" or "Admitted first-party HTTP request from another origin".
+  Once those logs show no caller that still needs to work, the routes require
+  the proof and allow no cross-origin request, like the routes above.
+  `GET /api/ai/llm/models` lists the models a deployment serves. It spends
+  nothing, so it takes no proof.
 - Memory WebSocket `session.open`. It already has its own DID-key verification
   path. This change intentionally does not modify that protocol.
 
@@ -211,8 +215,6 @@ These routes are privileged but are not changed in this pass:
 - A verified proof proves control of the DID key. It does not prove that the
   caller is code shipped by the shell. Toolshed does not yet have a server-side
   logged-in user registry or DID allowlist for these local HTTP routes.
-- The deferred privileged routes remain unauthenticated unless they already have
-  a route-specific mechanism.
 - To find the auth cell, the OAuth routes follow its links with the server's
   authority, reading each document on the way whatever its space. Only the
   cell the links lead to is then read or written, and only when the caller may
