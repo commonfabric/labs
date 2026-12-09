@@ -1735,7 +1735,7 @@ describe("actions", () => {
       await sessions.perform(shop, { action: "get", kind: "title" });
     });
 
-    it("holds the number under a token in the consent's words, the same token for the same number, and words for a new one in words the run has no consent to", () => {
+    it("holds the number under a token in the consent's words, the same token for the same number, and words for any number in words the run has no consent to", () => {
       const prompt = sessions.consent.intents[0].prompt;
       const token = tokenIn(prompt);
 
@@ -1748,8 +1748,10 @@ describe("actions", () => {
         digits: CARD,
         description: DESCRIPTION,
       });
-      expect(sessions.referenceCards("again: 4111-1111-1111-1111", false))
+      expect(sessions.referenceCards("again: 4111-1111-1111-1111", true))
         .toBe(`again: [${DESCRIPTION}: ${token}]`);
+      expect(sessions.referenceCards("earlier: 4111-1111-1111-1111", false))
+        .toBe(`earlier: [${DESCRIPTION}, which this run cannot enter]`);
       expect(sessions.referenceCards("or 5555 5555 5555 4444", false)).toBe(
         "or [the payment card number the person wrote, ending 4444, which this run cannot enter]",
       );

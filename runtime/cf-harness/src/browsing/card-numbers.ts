@@ -9,10 +9,10 @@ const DIGIT = "[0-9\\uff10-\\uff19]";
 
 /**
  * What may stand between two groups of a card number's digits: white space,
- * zero-width spaces, dots, slashes, and hyphens, dashes and minus signs,
- * with white space around any of the others.
+ * zero-width spaces and joiners, dots, slashes, and hyphens, dashes and minus
+ * signs, with white space around any of the others.
  */
-const SEPARATOR = "[\\s\\u200b-\\u200d./\\u2010-\\u2015\\u2212-]+";
+const SEPARATOR = "[\\s\\u200b-\\u200d\\u2060./\\u2010-\\u2015\\u2212-]+";
 
 /** A run of digits in groups, as a card number is written. */
 const DIGIT_RUN = new RegExp(`${DIGIT}+(?:${SEPARATOR}${DIGIT}+)*`, "g");
@@ -106,7 +106,7 @@ const cardEndingAfter = (
  * one more space, or a non-breaking one, between two groups is still one.
  */
 const separatorKind = (separator: string): string => {
-  const mark = separator.replace(/[\s\u200b-\u200d]/g, "");
+  const mark = separator.replace(/[\s\u200b-\u200d\u2060]/g, "");
   return separator === ""
     ? ""
     : mark === ""

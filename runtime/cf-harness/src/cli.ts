@@ -3884,11 +3884,18 @@ export const runCfHarnessCli = async (
         "a run is given browser sessions only with the person's consent to its prompt",
       );
     }
+    if (browsing !== undefined && quotedContext !== undefined) {
+      throw new Error(
+        "a run that browses is given the person's words and nothing else of theirs",
+      );
+    }
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // In a run that browses, no model reads a payment card number the person
     // wrote: the prompt, which the person consented to, holds a reference to
     // each instead, and the earlier prompts its instructions quote, which no
-    // consent of the run covers, words that say what each was.
+    // consent of the run covers, words that say what each was. A run with a
+    // browser host but no sessions takes the older one-page path, which this
+    // leaves as it is until that path is deleted.
     const words = browsing === undefined ? parsed : {
       ...parsed,
       ...(parsed.prompt !== undefined

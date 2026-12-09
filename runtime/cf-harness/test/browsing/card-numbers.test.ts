@@ -23,6 +23,7 @@ describe("card-numbers", () => {
           "4111\u00a01111\u00a01111\u00a01111",
           "4111 1111  1111\u00a01111",
           "4111 - 1111 -1111 - 1111",
+          "4111\u20601111\u20601111\u20601111",
         ]
       ) {
         expect([written, cardNumbersIn(`pay with ${written}, thanks`)])

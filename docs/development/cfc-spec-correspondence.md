@@ -666,7 +666,8 @@ follows a direction given on 2026-12-04 to the agent session that recorded it,
 in these words: "we're going to keep hand-off as an option that agents can use,
 but never rely on it. for example, we will support the agent filling in payment
 instrument details if they have them, and not require a hand-off for that." It
-stands until the specification follows.
+admits more at the strict default, with no default-off dial, so it does not
+satisfy step 4 above. It stands until the specification follows.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in

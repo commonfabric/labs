@@ -3,10 +3,8 @@
  * session carries, what may be sent to a site, and what each agent's read
  * ceiling admits.
  *
- * Every decision here follows the proposed rulings of the CFC specification's
- * §13.13.19, "Browsing in Separate Sessions", which are pending. Each is
- * fail-closed, as the correspondence procedure requires of marked code at the
- * strict default: a label here adds clauses, and a release admits only the
+ * Every decision here follows the CFC specification's §13.13.19, "Browsing in
+ * Separate Sessions". A label here adds clauses, and a release admits only the
  * alternatives it names. The person's words, which carry no label elsewhere,
  * are labeled theirs and released to the task they state, since a run starts
  * only with words they consented with. The decisions that admit more, the

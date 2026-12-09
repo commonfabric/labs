@@ -3267,6 +3267,62 @@ test("runCfHarnessCli gives a run that browses its prompt and instructions with 
   assertStringIncludes(ordinary.given?.systemPrompt ?? "", EARLIER);
 });
 
+test("runCfHarnessCli refuses to start a run that browses when it is handed a screen snapshot, and starts one that does not browse", async () => {
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const run = async (browses: boolean) => {
+    const { io, stderr } = createIoBuffers();
+    let started = false;
+    const exitCode = await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Find the opening hours",
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        quotedContext: { screen: "card 4111 1111 1111 1111" },
+        ...(browses
+          ? {
+            browserHost,
+            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          }
+          : {}),
+        createPromptLoop: () => ({
+          runPrompt: () => {
+            started = true;
+            return Promise.reject(new Error("the loop stops here"));
+          },
+          runTranscript: () =>
+            Promise.reject(new Error("unexpected resume path")),
+        }),
+      },
+    );
+    return { exitCode, started, stderr: stderr.join("") };
+  };
+
+  const browsing = await run(true);
+  const ordinary = await run(false);
+
+  assertEquals(browsing.exitCode, 1);
+  assertEquals(browsing.started, false);
+  assertStringIncludes(
+    browsing.stderr,
+    "a run that browses is given the person's words and nothing else of theirs",
+  );
+  assertEquals(ordinary.started, true);
+});
+
 test("runCfHarnessCli executes the prompt loop and prints result metadata", async () => {
   const { io, stdout, stderr } = createIoBuffers();
   let createdOptions: Record<string, unknown> | undefined;

@@ -294,10 +294,10 @@ export class BrowsingSessions {
   /**
    * `text`, words of the person's, with each payment card number in it
    * replaced by the token of a {@link BrowsingCardRef}, so that no model reads
-   * the number. A number the run already holds keeps its token. A new one is
-   * held when the run has the person's consent to the words (`consented`);
-   * otherwise it is replaced by words that say only what it was, since no
-   * input of this run may enter it.
+   * the number, when the run has the person's consent to the words
+   * (`consented`); a number the run already holds keeps its token. In words
+   * without consent, each number is replaced by words that say only what it
+   * was, since no input of this run may enter it.
    */
   // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   referenceCards(text: string, consented: boolean): string {
@@ -305,11 +305,11 @@ export class BrowsingSessions {
       const description = `the payment card number the person wrote, ending ${
         digits.slice(-4)
       }`;
+      if (!consented) {
+        return `[${description}, which this run cannot enter]`;
+      }
       let token = this.#cards.get(digits);
       if (token === undefined) {
-        if (!consented) {
-          return `[${description}, which this run cannot enter]`;
-        }
         token = this.mintRef({ kind: "card", digits, description });
         this.#cards.set(digits, token);
       }

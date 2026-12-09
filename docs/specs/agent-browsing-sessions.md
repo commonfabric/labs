@@ -523,9 +523,8 @@ gains a source that a declassifier reports as missing today.
     separators, in other scripts' digits, or run together with its security
     code, is not found, and models read it as written.
     - A number in words the person consented to is held under its reference.
-      A number that the run does not already hold, in words that no consent of
-      the run covers, such as an earlier job's prompt, becomes words that say
-      what it was, and nothing enters it.
+      A number in words that no consent of the run covers, such as an earlier
+      job's prompt, becomes words that say what it was, and nothing enters it.
     - Only `browser_act` on a locked-down session enters the number, and only
       into a form that the page marks as having a field for card details. The
       number carries the label of the person's words, and code sends it only
