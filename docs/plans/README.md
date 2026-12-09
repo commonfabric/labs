@@ -10,6 +10,11 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [A compiled runtime for multiplayer patterns](compiled-pattern-runtime.md)
+  proposes typed queries and commands over an indexed space log. A keyed
+  vote, its labeled tally and three concurrent viewers form the first
+  experiment against the current runtime.
+
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several
