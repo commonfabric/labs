@@ -710,8 +710,12 @@ crossing can come from. A toolshed entry may say `"delegating": false`, a
 boolean when present: that toolshed holds the spaces placed on it, and the
 directory admits it to no toolshed's delegating class. A person's own
 toolshed is listed so; it reads nothing as an owner here and carries no
-actors. A toolshed configured with `MEMORY_DELEGATING_DIDS` takes its peers
-from that list and none from the directory. The list is read from the current snapshot on each
+actors. The `unlisted` rule may not place spaces on such a toolshed, and a
+directory whose rule does is invalid. A toolshed that predates the field reads
+past it and admits that toolshed to its delegating class, so every toolshed
+of the deployment runs a version that reads the field before its directory
+lists one. A toolshed configured with `MEMORY_DELEGATING_DIDS` is behind no
+memory router: it refuses to start with `MEMORY_ROUTER_CONFIG_FILE` too. The list is read from the current snapshot on each
 decision; an unreadable or invalid snapshot lists no toolshed, and each
 toolshed then admits its own identity alone. A router's identity is never of
 the delegating class: a directory that lists a router's DID as a toolshed is

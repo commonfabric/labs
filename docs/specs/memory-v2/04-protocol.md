@@ -2314,7 +2314,8 @@ It does nothing else:
 - a `served` request from it is refused with `forbidden` (section 4.3.12)
 - its open of a space with no store on the server is refused, and creates none
 - its open may neither present a proof chain nor redeem an invitation, and
-  its `space.invite` requests are refused
+  its `space.invite` requests are refused. Nor is anyone's open admitted
+  with a chain that passes through it
 - every request needing WRITE or OWNER, and a removal of its own access-list
   entry, is refused with `AuthorizationError`, whatever the list grants it,
   `ANYONE` included. A list that grants `ANYONE` WRITE still admits any other

@@ -75,7 +75,8 @@ export async function closeMemory(
  * flags `getEnv` reads, and starts its private Mode A listener when
  * `MEMORY_ROUTER_CONFIG_FILE` names one.
  *
- * @throws If Mode A or `MEMORY_DELEGATING_DIDS` is configured without
+ * @throws If Mode A and `MEMORY_DELEGATING_DIDS` are both configured, or
+ * either is configured without
  * directory storage and enforced explicit ACLs, or `MEMORY_DELEGATING_DIDS`
  * without server execution or naming a service DID.
  */
@@ -107,6 +108,14 @@ export async function openMemory(
     throw new Error(
       "MEMORY_DELEGATING_DIDS requires directory storage and enforced " +
         "explicit ACLs",
+    );
+  }
+  // A person's toolshed is in no deployment's directory as a delegating
+  // toolshed, and a deployment's toolshed takes its peers from its directory.
+  if (delegating.length > 0 && routerPolicy !== undefined) {
+    throw new Error(
+      "MEMORY_DELEGATING_DIDS and MEMORY_ROUTER_CONFIG_FILE cannot both be " +
+        "set: a toolshed takes its delegating peers from one of them",
     );
   }
 
@@ -161,8 +170,7 @@ export async function openMemory(
       console.log(
         `Memory: MEMORY_DELEGATING_DIDS names ${delegating.length} ` +
           "delegating peer(s), which read as each space's owner and change " +
-          "nothing here; the memory router's directory names none " +
-          "(docs/specs/memory-v2/04-protocol.md §4.3.13)",
+          "nothing here (docs/specs/memory-v2/04-protocol.md §4.3.13)",
       );
     } else if (memoryAclPrincipals.isDelegatingPeer !== undefined) {
       console.log(

@@ -5289,8 +5289,9 @@ export class Server {
       return toError("AuthorizationError", "Routed memory request denied");
     }
     // A delegating peer that only reads here is refused every request needing
-    // more, whatever the access list grants it, `ANYONE` included, and in
-    // every mode.
+    // more, whatever the access list grants it, `ANYONE` included. In `off`
+    // mode some requests never reach this check; a host that admits such
+    // peers enforces access lists.
     if (requirement !== "READ" && this.#isReadOnlyPeer(principal)) {
       return readOnlyPeerRefusal(principal!);
     }
