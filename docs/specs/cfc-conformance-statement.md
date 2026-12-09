@@ -1197,12 +1197,12 @@ procedure's step 4. Its two deciding sites, the recording in
 
 The re-derivation amends that design ahead of the same ruling, at strict and
 with no dial. @seefeldb authorized landing it ahead of the ruling, without a
-flag, on 2026-12-09, recorded in the correspondence procedure as a
-nonconforming semantic gap. Against the pin it admits more, since a successor inherits the
-authority of a module an earlier update recorded no edge to, and it changes
-what the member stores, so it does not satisfy the correspondence procedure's
-step 4 either. Its deciding site, `PatternManager`'s `#replayedSuccession`,
-carries the specs#101 `SPEC-PENDING` marker.
+flag, on 2026-12-09, recorded in the correspondence procedure as a nonconforming
+semantic gap. Against the pin it admits more, since a successor inherits the
+authority of a module an earlier update recorded no edge to, and it changes what
+the member stores, so it does not satisfy the correspondence procedure's step 4
+either. Its deciding site, `PatternManager`'s `#replayedSuccession`, carries the
+specs#101 `SPEC-PENDING` marker.
 
 **Residuals.**
 
