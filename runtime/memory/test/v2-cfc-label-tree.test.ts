@@ -980,6 +980,7 @@ describe("cfc-label-tree", () => {
         labels: {},
         rows: [],
         nodes: [],
+        rowCount: 3,
       });
     });
 
@@ -994,6 +995,7 @@ describe("cfc-label-tree", () => {
         labels: {},
         rows: [{ path: [".a", ".c", "k8"], row: SECRET }],
         nodes: [],
+        rowCount: 4,
       });
     });
 
@@ -1024,6 +1026,7 @@ describe("cfc-label-tree", () => {
         labels: {},
         rows: [{ path: [".a", ".c", "k24"], row: OPEN }],
         nodes: [],
+        rowCount: 3,
       });
     });
 
@@ -1038,6 +1041,7 @@ describe("cfc-label-tree", () => {
         labels: { [HELD]: held },
         rows: [{ path: [".d", "k8"], row: HELD }],
         nodes: [],
+        rowCount: 4,
       });
     });
 
@@ -1052,6 +1056,7 @@ describe("cfc-label-tree", () => {
         labels: {},
         rows: [{ path: [".d", "k8"] }],
         nodes: [],
+        rowCount: 3,
       });
     });
 
@@ -1067,6 +1072,7 @@ describe("cfc-label-tree", () => {
         labels: {},
         rows: [],
         nodes: [[".e"]],
+        rowCount: 3,
       });
     });
 
@@ -1080,6 +1086,7 @@ describe("cfc-label-tree", () => {
         labels: {},
         rows: [],
         nodes: [[".d"]],
+        rowCount: 2,
       });
       expect(Object.keys(written(from, writes).labels)).toEqual([
         SECRET,
@@ -1098,6 +1105,7 @@ describe("cfc-label-tree", () => {
         labels: {},
         rows: [{ path: [".d", "k24"], row: [OPEN, SECRET] }],
         nodes: [],
+        rowCount: 3,
       });
     });
 
@@ -1106,6 +1114,38 @@ describe("cfc-label-tree", () => {
       const to = treeWith({ ".a": { k24: SECRET } });
 
       expect(labelTreeWrites(from, to).nodes).toEqual([[".a", ".b"]]);
+    });
+
+    it("returns as `rowCount` the number of rows of the tree it was computed for, a row of several names as one", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        { path: [], origin: "derived", label: secret },
+        { path: [], origin: "derived", label: open },
+        { path: ["a"], origin: "declared", label: secret },
+      ]);
+
+      expect(labelTreeWrites(from, to).rowCount).toBe(2);
+      expect(labelTreeWrites(from, treeOf([])).rowCount).toBe(0);
+    });
+
+    it("returns the row that differs between trees nested deeper than a call for each level could compare", () => {
+      const depth = 100_000;
+      const nested = (row: StoredLabelTreeNode): StoredLabelTreeNode => {
+        let rows = row;
+        for (let level = 0; level < depth; level++) rows = { ".a": rows };
+        return rows;
+      };
+      const from = treeWith(nested({ k9: SECRET }));
+      const to = treeWith(nested({ k9: SECRET, k24: SECRET }));
+
+      const writes = labelTreeWrites(from, to);
+
+      expect(writes.rows.length).toBe(1);
+      expect(writes.rows[0].path.length).toBe(depth + 1);
+      expect(writes.rows[0].path.at(-1)).toBe("k24");
+      expect(writes.rows[0].row).toBe(SECRET);
+      expect(writes.nodes).toEqual([]);
+      expect(writes.rowCount).toBe(2);
     });
 
     it("leaves a tree that reads as the entries of the tree it was computed for", () => {

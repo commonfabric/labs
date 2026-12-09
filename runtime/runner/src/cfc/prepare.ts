@@ -16750,9 +16750,13 @@ const writesStoredEnvelope = (
  * row the two envelopes share is left as the store holds it, whatever
  * another writer has made of it since.
  *
+ * Where the rows and nodes to write come to more than half the rows `next`
+ * holds, it writes `rows` whole, which is then the smaller write.
+ *
  * Before it writes anything it reads, with {@link labelMemberWriteRead},
  * each row it writes or removes, each node it removes, and the node of each
- * value path `tx` wrote in the document. The commit carries those reads, so
+ * value path `tx` wrote in the document, or the whole of `rows` where it
+ * writes that. The commit carries those reads, so
  * the store refuses it where another writer first changed one of those
  * members, or anything above or beneath one, and the persist runs again on
  * the tree that writer left. The node of a written value path is read
@@ -16780,14 +16784,16 @@ const writeStoredTreeMembers = (
     path: ["cfc", ...path],
   });
   const writes = labelTreeWrites(stored.labelMap, next.labelMap);
+  const rowsWhole =
+    2 * (writes.rows.length + writes.nodes.length) > writes.rowCount;
 
   // The members to read, each as its path beneath `rows`. A read of a member
   // covers everything beneath it, so a path beneath another is left out.
-  const reads = [
+  const reads: (readonly string[])[] = rowsWhole ? [[]] : [
     ...writes.nodes,
     ...writes.rows.map(({ path }) => path),
   ];
-  for (const write of writeDetailsOf(tx, target)) {
+  for (const write of rowsWhole ? [] : writeDetailsOf(tx, target)) {
     if (
       sameDocument(write.address, target) &&
       write.address.path[0] === "value"
@@ -16820,6 +16826,13 @@ const writeStoredTreeMembers = (
   }
   for (const [name, label] of Object.entries(writes.labels)) {
     tx.writeOrThrow(at("labelMap", "labels", name), label as FabricValue);
+  }
+  if (rowsWhole) {
+    tx.writeOrThrow(
+      at("labelMap", "rows"),
+      next.labelMap.rows as unknown as FabricValue,
+    );
+    return;
   }
   for (const path of writes.nodes) {
     tx.writeOrThrow(at("labelMap", "rows", ...path), undefined, {

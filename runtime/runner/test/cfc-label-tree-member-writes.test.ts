@@ -194,6 +194,26 @@ describe("CFC label tree member writes", () => {
     return tx;
   };
 
+  /**
+   * A transaction of `session` that writes what it reads of the note to each
+   * of `paths` of the shared document without reading what any of them
+   * holds, so that the commit carries no read of a value it replaces.
+   */
+  const writeNoteUnreadToEach = (
+    session: Session,
+    paths: readonly (readonly string[])[],
+  ): IExtendedStorageTransaction => {
+    const tx = session.runtime.edit();
+    const { text } = session.runtime
+      .getCell<{ text: string }>(space, "note", NOTE_SCHEMA, tx).get();
+    const shared = session.runtime
+      .getCell(space, "shared", SHARED_SCHEMA, tx).getAsNormalizedFullLink();
+    for (const path of paths) {
+      tx.writeValueOrThrow({ ...shared, path: [...path] }, text);
+    }
+    return tx;
+  };
+
   /** A transaction of `session` that writes a literal to `member`. */
   const writeLiteralTo = (
     session: Session,
@@ -299,8 +319,11 @@ describe("CFC label tree member writes", () => {
     });
 
     it("removes the row a write of a literal drops, and leaves the member's other row", async () => {
+      // The tree holds the rows of two members, so the one row removed is
+      // not more than half of what it then holds.
+
       const session = connect();
-      await seed(session);
+      await seed(session, ["a", "c"]);
 
       const tx = writeLiteralTo(session, "c");
       const writes = prepare(session, tx);
@@ -309,7 +332,33 @@ describe("CFC label tree member writes", () => {
       // `k25` is the member name of a derived row that observes a value.
       expect(writes.filter((path) => path.startsWith("cfc/labelMap/")))
         .toEqual(["cfc/labelMap/rows/.c/k25"]);
-      expect(derivedRows((await stored()).entries)).toEqual(["c shape"]);
+      expect(derivedRows((await stored()).entries)).toEqual([
+        "a shape",
+        "a value",
+        "c shape",
+      ]);
+    });
+
+    it("writes `rows` whole where it changes more than half of the rows the tree then holds", async () => {
+      // The seeded tree holds the two rows of `c`. Labeling `a` and `b`
+      // adds four, of the six the tree then holds.
+
+      const session = connect();
+      await seed(session);
+
+      const tx = writeNoteUnreadToEach(session, [["a"], ["b"]]);
+      const writes = prepare(session, tx);
+      expect(await commit(session, tx)).toBeUndefined();
+
+      expect(writes).toEqual(["cfc/labelMap/rows"]);
+      expect(derivedRows((await stored()).entries)).toEqual([
+        "a shape",
+        "a value",
+        "b shape",
+        "b value",
+        "c shape",
+        "c value",
+      ]);
     });
 
     it("writes the envelope whole where the document stores a version-2 envelope", async () => {
@@ -399,14 +448,79 @@ describe("CFC label tree member writes", () => {
     it("refuses the second commit as a conflict where it replaces a member whole and the first labeled a path beneath that member", async () => {
       // The second commit writes no row the first wrote, and read no value.
       // What makes it stale is its read of the node of the member it
-      // replaced, beneath which the first added rows.
+      // replaced, beneath which the first added rows. The tree holds the
+      // rows of three members, so neither commit writes `rows` whole.
+
+      const first = connect();
+      const second = connect();
+      await seed(first, ["a", "b", "c"]);
+
+      const firstTx = writeNoteUnreadTo(first, ["d", "x"]);
+      const secondTx = writeNoteUnreadTo(second, ["d"]);
+      for (const path of prepare(second, secondTx)) {
+        expect(path).toMatch(/^cfc\/labelMap\/rows\/\.d\//);
+      }
+      expect(await commit(first, firstTx)).toBeUndefined();
+      const refusal = await commit(second, secondTx);
+
+      const { value, entries } = await stored();
+      expect(refusal?.name).toBe("ConflictError");
+      expect(value).toEqual({
+        a: "s for a",
+        b: "s for b",
+        c: "s for c",
+        d: { x: "s", y: "one" },
+      });
+      expect(derivedRows(entries)).toEqual([
+        "a shape",
+        "a value",
+        "b shape",
+        "b value",
+        "c shape",
+        "c value",
+        "d/x shape",
+        "d/x value",
+      ]);
+    });
+
+    it("refuses the second commit as a conflict where it writes `rows` whole and the first labeled another member", async () => {
+      // The second commit read no value and wrote no row the first wrote.
+      // What makes it stale is its read of `rows`, which it replaces.
 
       const first = connect();
       const second = connect();
       await seed(first);
 
-      const firstTx = writeNoteUnreadTo(first, ["d", "x"]);
-      const secondTx = writeNoteUnreadTo(second, ["d"]);
+      const firstTx = writeNoteUnreadToEach(first, [["a"]]);
+      const secondTx = writeNoteUnreadToEach(second, [["b"], ["d", "x"]]);
+      expect(prepare(second, secondTx)).toEqual(["cfc/labelMap/rows"]);
+      expect(await commit(first, firstTx)).toBeUndefined();
+      const refusal = await commit(second, secondTx);
+
+      const { value, entries } = await stored();
+      expect(refusal?.name).toBe("ConflictError");
+      expect(value).toEqual({
+        a: "s",
+        b: "one",
+        c: "s for c",
+        d: { x: "one", y: "one" },
+      });
+      expect(derivedRows(entries)).toEqual([
+        "a shape",
+        "a value",
+        "c shape",
+        "c value",
+      ]);
+    });
+
+    it("refuses the second commit as a conflict where it labels one member and the first wrote `rows` whole", async () => {
+      const first = connect();
+      const second = connect();
+      await seed(first);
+
+      const firstTx = writeNoteUnreadToEach(first, [["b"], ["d", "x"]]);
+      const secondTx = writeNoteUnreadToEach(second, [["a"]]);
+      expect(prepare(first, firstTx)).toEqual(["cfc/labelMap/rows"]);
       expect(await commit(first, firstTx)).toBeUndefined();
       const refusal = await commit(second, secondTx);
 
@@ -414,11 +528,13 @@ describe("CFC label tree member writes", () => {
       expect(refusal?.name).toBe("ConflictError");
       expect(value).toEqual({
         a: "one",
-        b: "one",
+        b: "s",
         c: "s for c",
         d: { x: "s", y: "one" },
       });
       expect(derivedRows(entries)).toEqual([
+        "b shape",
+        "b value",
         "c shape",
         "c value",
         "d/x shape",

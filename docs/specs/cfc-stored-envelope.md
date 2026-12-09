@@ -324,9 +324,14 @@ members that differ between the stored envelope and the one it derived:
 A row beneath a node the stored tree lacks is written at its own path, and
 the store creates the nodes above it. So two writers that add rows beneath
 one new node write different members. Every row the two envelopes share is
-left as the store holds it: two writers that label different paths of one
-document at once both keep their rows, where two whole envelopes would
-leave only the rows of the later one.
+left as the store holds it, so two writers that label different paths of
+one document at once both keep their rows.
+
+Where the rows and nodes to write come to more than half of the rows the
+derived tree holds, the persist writes `labelMap/rows` whole instead, as
+one member: each row written by itself carries its whole path, so past
+that share the whole of `rows` is the smaller write. Labels are still
+added by name.
 
 A member write adds a label and never removes one. A label no row names
 any longer stays in the tree, where a reader reads past it, until the
@@ -339,13 +344,16 @@ The commit carries a read of each member the write rests on
 
 - each row it writes or removes;
 - each node it removes;
-- the node of each value path the transaction wrote in the document.
+- the node of each value path the transaction wrote in the document;
+- `labelMap/rows`, in place of all of the above, where it writes that
+  whole.
 
 The store refuses the commit as a conflict where another writer has
 changed one of those members, or anything above or beneath one, since the
 transaction read the document, and the writer derives its labels again
 against the tree that writer left. So two writers of one row conflict, and
-two writers of different rows do not. The node of a written value path is
+two writers of different rows do not. A writer of `rows` whole conflicts
+with every writer of a row. The node of a written value path is
 read because the rows at and beneath it describe the value the
 transaction replaced: a row another writer added there in the meantime
 would otherwise stay beside a value it was not derived for. In every other

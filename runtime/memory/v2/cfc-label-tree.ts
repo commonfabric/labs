@@ -723,6 +723,8 @@ export const labelTreeOf = <Members, Label>(
  *   member is removed.
  * - `nodes`: the nodes to remove with everything beneath them, each at the
  *   path of its member beneath `rows`.
+ * - `rowCount`: the number of rows the tree holds afterwards, for a writer
+ *   that writes `rows` whole where that is the smaller write.
  */
 export type LabelTreeWrites<Label = unknown> = {
   readonly labels: { readonly [name: string]: Label };
@@ -731,6 +733,7 @@ export type LabelTreeWrites<Label = unknown> = {
     readonly row?: StoredLabelTreeRow;
   }[];
   readonly nodes: readonly (readonly string[])[];
+  readonly rowCount: number;
 };
 
 /**
@@ -766,40 +769,64 @@ export const labelTreeWrites = <Label>(
 ): LabelTreeWrites<Label> => {
   const rows: { path: readonly string[]; row?: StoredLabelTreeRow }[] = [];
   const nodes: (readonly string[])[] = [];
-  const walk = (
-    path: readonly string[],
-    before: StoredLabelTreeNode | undefined,
-    after: StoredLabelTreeNode,
-  ): void => {
-    for (const [member, value] of Object.entries(after)) {
-      const held = before !== undefined && Object.hasOwn(before, member)
-        ? before[member]
-        : undefined;
-      if (member.charCodeAt(0) === CHILD) {
-        walk(
-          [...path, member],
-          held as StoredLabelTreeNode | undefined,
-          value as StoredLabelTreeNode,
-        );
-        continue;
+  let rowCount = 0;
+  // The path, beneath `rows`, of the node being compared.
+  const path: string[] = [];
+  // A stack of the nodes being compared, each a node of `to` with the node
+  // `from` holds at its path and the members still to compare, so trees of
+  // any depth are compared without a call for each level.
+  const walked: {
+    readonly before: StoredLabelTreeNode | undefined;
+    readonly after: StoredLabelTreeNode;
+    readonly members: readonly string[];
+    next: number;
+  }[] = [{
+    before: from.rows,
+    after: to.rows,
+    members: Object.keys(to.rows),
+    next: 0,
+  }];
+  while (walked.length > 0) {
+    const frame = walked[walked.length - 1];
+    const { before, after } = frame;
+    if (frame.next === frame.members.length) {
+      // Every member of the node of `to` is compared: what is left is the
+      // members of the node of `from` that `to` lacks.
+      for (const member of before === undefined ? [] : Object.keys(before)) {
+        if (Object.hasOwn(after, member)) continue;
+        if (member.charCodeAt(0) === CHILD) {
+          nodes.push([...path, member]);
+        } else {
+          rows.push({ path: [...path, member] });
+        }
       }
-      const row = value as StoredLabelTreeRow;
-      if (held !== undefined && isSameRow(held as StoredLabelTreeRow, row)) {
-        continue;
-      }
-      rows.push({ path: [...path, member], row });
+      // The root has no member name, and popping an empty list does nothing.
+      walked.pop();
+      path.pop();
+      continue;
     }
-    if (before === undefined) return;
-    for (const member of Object.keys(before)) {
-      if (Object.hasOwn(after, member)) continue;
-      if (member.charCodeAt(0) === CHILD) {
-        nodes.push([...path, member]);
-      } else {
-        rows.push({ path: [...path, member] });
-      }
+    const member = frame.members[frame.next++];
+    const held = before !== undefined && Object.hasOwn(before, member)
+      ? before[member]
+      : undefined;
+    if (member.charCodeAt(0) === CHILD) {
+      const child = after[member] as StoredLabelTreeNode;
+      path.push(member);
+      walked.push({
+        before: held as StoredLabelTreeNode | undefined,
+        after: child,
+        members: Object.keys(child),
+        next: 0,
+      });
+      continue;
     }
-  };
-  walk([], from.rows, to.rows);
+    const row = after[member] as StoredLabelTreeRow;
+    rowCount++;
+    if (held !== undefined && isSameRow(held as StoredLabelTreeRow, row)) {
+      continue;
+    }
+    rows.push({ path: [...path, member], row });
+  }
   return {
     // A name is a member whatever it spells: built from pairs, the record
     // holds each as its own member.
@@ -810,6 +837,7 @@ export const labelTreeWrites = <Label>(
     ),
     rows,
     nodes,
+    rowCount,
   };
 };
 
