@@ -1283,7 +1283,10 @@ holds the measurements and the conditions for revisiting.
   the store holds it, and its commit carries a read of each row it writes, so
   two writers of one row conflict and two writers of different rows of one
   document both keep their rows ("Changing a tree in place" in the same
-  document). With the flag off, a stored version 3 is left as it is
+  document). Such a persist adds labels and removes none, so where it would
+  leave more than 16 labels that no row names, and more than the labels in
+  use, it writes the envelope whole, which holds the labels in use alone.
+  With the flag off, a stored version 3 is left as it is
   while its labels are unchanged, and is written in the version
   `cfcContentAddressedLabels` selects when they change.
 - **Current default and planned end state.** Off. On by default once every

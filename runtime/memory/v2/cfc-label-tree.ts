@@ -783,6 +783,8 @@ export const labelTreeOf = <Members, Label>(
  *   tree take afterwards (`whole`), for a writer that writes `rows` whole
  *   where that is the smaller write. Both count a character of a name as
  *   one, whatever JSON writes it as.
+ * - `unusedLabels`: how many labels the tree holds after these writes that
+ *   none of its rows names, for a writer that bounds them.
  */
 export type LabelTreeWrites<Label = unknown> = {
   readonly labels: { readonly [name: string]: Label };
@@ -792,6 +794,7 @@ export type LabelTreeWrites<Label = unknown> = {
   }[];
   readonly nodes: readonly (readonly string[])[];
   readonly size: { readonly members: number; readonly whole: number };
+  readonly unusedLabels: number;
 };
 
 /**
@@ -840,7 +843,9 @@ export const labelTreeNodePath = (path: readonly string[]): string[] =>
  * names stays in the written tree, where a reader reads past it: removing it
  * could leave a row that another writer adds at the same time naming
  * nothing. So the tree these writes leave holds the rows of `to`, and the
- * labels of both trees.
+ * labels of both trees. The labels of `from` that `to` does not hold are
+ * the ones no row names afterwards, and `unusedLabels` counts them: only a
+ * write of the whole label map removes them.
  */
 export const labelTreeWrites = <Label>(
   from: StoredCfcLabelTree<Label>,
@@ -918,6 +923,10 @@ export const labelTreeWrites = <Label>(
     rows.push({ path: [...path, member], row });
     members += WRITE_OPERATION_SIZE + pathSize + member.length + 1 + size;
   }
+  let unusedLabels = 0;
+  for (const name of Object.keys(from.labels)) {
+    if (!Object.hasOwn(to.labels, name)) unusedLabels++;
+  }
   return {
     // Built from pairs, so the record holds every name as a member of its
     // own, `__proto__` included.
@@ -929,6 +938,7 @@ export const labelTreeWrites = <Label>(
     rows,
     nodes,
     size: { members, whole },
+    unusedLabels,
   };
 };
 

@@ -318,9 +318,12 @@ node of each value path it wrote, marked `labelMemberWriteRead`, and those
 reads stay commit dependencies
 ([cfc-stored-envelope.md](../cfc-stored-envelope.md), "Changing a tree in
 place"). Two writers of one row conflict, and two writers of different rows
-of one document do not. The transaction's read of the envelope at `["cfc"]`
-is dropped, as it is for every transaction with no mergeable op on the
-document.
+of one document do not. Where such a transaction writes the envelope whole to
+drop the labels no row names any longer, it reads the envelope at `["cfc"]`
+with the same mark, and that read stays a commit dependency, so the write
+conflicts with every other writer of the document's label map. A read of the
+envelope at `["cfc"]` without that mark is dropped, as it is for every
+transaction with no mergeable op on the document.
 
 Handler-initiated label introspection (`inspectConfLabel`) consumes through an
 explicit observation record rather than through the raw read, so its result

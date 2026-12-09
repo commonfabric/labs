@@ -16752,6 +16752,28 @@ const writesStoredEnvelope = (
 const ROWS_WHOLE_FLOOR = 4096;
 
 /**
+ * How many labels that no row names a persist leaves in a stored label map
+ * before it asks whether to write the envelope whole. A member write adds
+ * labels and removes none, so a document whose labels keep changing would
+ * gather the ones it no longer uses without bound. A persist that would
+ * leave more unused labels than this, and more than the labels in use,
+ * writes the envelope whole, which holds the labels in use and no other.
+ * So the label map a persist leaves holds no more unused labels than
+ * sixteen, or than the labels it uses where those are more.
+ *
+ * Both conditions limit how often the envelope is written whole, since
+ * that write restates every row and conflicts with every other writer of
+ * the document's label map. Sixteen unused labels take about two kilobytes
+ * at most: a label held inline is 128 bytes of JSON at most, and one held
+ * by reference is 63. A document that drops one label at each write then
+ * writes its envelope whole once in seventeen writes. A document that uses
+ * more labels than sixteen writes it whole only once it has dropped as
+ * many labels as it uses, so the size of the whole write is spread over
+ * that many member writes.
+ */
+const UNUSED_LABELS_FLOOR = 16;
+
+/**
  * Helper for {@link writeStoredCfcEnvelope}, which takes the version-3
  * envelope `stored` that `target` holds to `next` by writing the members
  * that differ: `schemaHash` and `stampPlacement` where they changed, and of
@@ -16762,12 +16784,15 @@ const ROWS_WHOLE_FLOOR = 4096;
  *
  * Where writing the rows and nodes that differ would take more than
  * {@link ROWS_WHOLE_FLOOR} characters and more than the whole of `rows`
- * does, it writes `rows` whole.
+ * does, it writes `rows` whole. Where the member writes would leave more
+ * than {@link UNUSED_LABELS_FLOOR} labels that no row names, and more than
+ * the labels `next` holds, it writes the envelope whole as `next`, which
+ * holds none.
  *
  * Before it writes anything it reads, with {@link labelMemberWriteRead},
  * each row it writes or removes, each node it removes, and the node of each
- * value path `tx` wrote in the document, or the whole of `rows` where it
- * writes that. The commit carries those reads, so
+ * value path `tx` wrote in the document, or the whole of `rows` or of the
+ * envelope where it writes that. The commit carries those reads, so
  * the store refuses it where another writer first changed one of those
  * members, or anything above or beneath one, and the persist runs again on
  * the tree that writer left. The node of a written value path is read
@@ -16795,6 +16820,17 @@ const writeStoredTreeMembers = (
     path: ["cfc", ...path],
   });
   const writes = labelTreeWrites(stored.labelMap, next.labelMap);
+  if (
+    writes.unusedLabels > UNUSED_LABELS_FLOOR &&
+    writes.unusedLabels > Object.keys(next.labelMap.labels).length
+  ) {
+    // The envelope replaces every row and label the store holds, so the
+    // commit has to have seen all of them: another writer's row may name a
+    // label this write drops.
+    tx.readOrThrow(at(), { meta: labelMemberWriteRead });
+    tx.writeOrThrow(at(), next);
+    return;
+  }
   const rowsWhole = writes.size.members > ROWS_WHOLE_FLOOR &&
     writes.size.members > writes.size.whole;
 

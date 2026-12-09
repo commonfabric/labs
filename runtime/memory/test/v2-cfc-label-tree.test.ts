@@ -1166,6 +1166,34 @@ describe("cfc-label-tree", () => {
       ]);
     });
 
+    it("returns as `unusedLabels` how many labels of the starting tree no row names afterwards", () => {
+      const from = treeOf(base);
+
+      expect(labelTreeWrites(from, treeAfter(from, base)).unusedLabels).toBe(0);
+      expect(
+        labelTreeWrites(from, treeAfter(from, base.slice(0, 2))).unusedLabels,
+      ).toBe(1);
+      expect(labelTreeWrites(from, treeAfter(from, [])).unusedLabels).toBe(2);
+    });
+
+    it("counts in `unusedLabels` a label the starting tree held that no row of it named", () => {
+      // The tree the first write leaves holds `open`, which no row names.
+      const first = treeOf(base);
+      const left = written(
+        first,
+        labelTreeWrites(first, treeAfter(first, base.slice(0, 2))),
+      );
+      const to = treeAfter(left, [
+        ...base.slice(0, 2),
+        { path: ["e"], origin: "derived", label: { integrity: ["other"] } },
+      ]);
+
+      const writes = labelTreeWrites(left, to);
+
+      expect(Object.keys(writes.labels).length).toBe(1);
+      expect(writes.unusedLabels).toBe(1);
+    });
+
     it("returns a row of two names where it held one", () => {
       const from = treeOf(base);
       const to = treeAfter(from, [
