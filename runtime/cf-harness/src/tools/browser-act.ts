@@ -92,7 +92,7 @@ const INPUT_SCHEMA: JSONSchema = {
     valueRef: {
       type: "string",
       description:
-        "For fill, type, and select, instead of value: a value reference from loom_search_released for this session's site, or the card- reference that stands for a payment card number the person wrote, for a card form.",
+        "For fill, type, and select, instead of value: a value reference from loom_search_released or state_need for this session's site, one state_need released to the task, or the card- reference that stands for a payment card number the person wrote, for a card form.",
     },
     key: {
       type: "string",

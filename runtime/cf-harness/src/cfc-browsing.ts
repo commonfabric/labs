@@ -280,6 +280,13 @@ export const browsingReleasableToResearch = (
 export interface BrowsingCeiling {
   accountData: BrowsingCeilingSites;
   released: BrowsingCeilingSites;
+
+  /**
+   * Whether it admits the person's own data as such. Only the finder's does:
+   * it reads what a search of their data returned, and what it answers
+   * reaches an agent only through a need's schema and a release.
+   */
+  person?: true;
 }
 
 /** The sites of a {@link BrowsingCeiling}. */
@@ -292,7 +299,9 @@ export type BrowsingCeilingSites = "every" | readonly string[];
  * neither at any. A logged-in agent's admits account data alone, since its
  * `scroll` would send a released value to the site under no consent
  * assessment; a reader cannot scroll, and a checker's scrolls carry the
- * consent assessment of the action it judges.
+ * consent assessment of the action it judges. The finder's admits what the
+ * main agent's does, since its question carries the main agent's context, and
+ * the person's own data, which it reads (CFC §13.13.19.13).
  */
 export const browsingCeilingOf = (
   role: "main" | BrowsingAgentRole,
@@ -302,6 +311,8 @@ export const browsingCeilingOf = (
   switch (role) {
     case "main":
       return { accountData: "every", released: "every" };
+    case "finder":
+      return { accountData: "every", released: "every", person: true };
     case "research":
       return { accountData: [], released: [] };
     case "logged-in":
@@ -316,7 +327,8 @@ export const browsingCeilingOf = (
  * `confidentiality`. A clause that page caveats alone make up answers to the
  * agent's observation policy rather than to its ceiling. Every other clause
  * needs an alternative that is `task` itself, or its person's account data or
- * a value released to them at a site of the ceiling's.
+ * a value released to them at a site of the ceiling's, or, for a ceiling with
+ * `person`, the finder's, the person's own `User` atom.
  */
 export const browsingCeilingAdmits = (
   confidentiality: CfcObservedConfidentiality,
@@ -335,6 +347,8 @@ export const browsingCeilingAdmits = (
     isCaveatClause(clause) ||
     clauseAlternatives(clause).some((atom) =>
       isBrowserTask(atom, task) ||
+      (ceiling.person === true && isObjectNotArray(atom) &&
+        atom.type === CFC_ATOM_TYPE.User && atom.subject === task.person) ||
       admits(atom, WEB_ACCOUNT_DATA_CLASS, ceiling.accountData) ||
       admits(atom, RELEASED_TO_SITE_CLASS, ceiling.released)
     )

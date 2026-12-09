@@ -222,16 +222,18 @@ import {
   BROWSING_MAIN_GUIDANCE,
 } from "./browsing/guidance.ts";
 import { type BrowsingAccess, BrowsingAnswerSlot } from "./browsing/access.ts";
+import { needJsonSchema } from "./browsing/needs.ts";
+import { finderAnswerJsonSchema } from "./tools/answer.ts";
 import type { BrowsingSessions } from "./browsing/sessions.ts";
 import {
   browsingCeilingOf,
   browsingHoldsMaterialRisk,
-  browsingHoldsReleasedValue,
 } from "./cfc-browsing.ts";
 import { webFetchCaveatLabel } from "./cfc-web-fetch.ts";
 import {
   type BrowsingAgentOutcome,
   type BrowsingAgentSpec,
+  receiptQuestionOf,
   VERDICT_SCHEMA,
 } from "./browsing/agents.ts";
 import { PIECE_OUTPUT_GUIDANCE } from "./piece-output.ts";
@@ -4440,7 +4442,13 @@ export class CfHarnessPromptLoop {
           cfcEnforcementMode: this.engine.getRunState().cfcEnforcementMode,
           browserHost: this.engine.browserHost !== undefined,
           subagentProfiles: [...this.#allowedSubagentProfiles],
-          ...(browsing !== undefined && browsing.role !== "main"
+          ...(browsing?.role === "finder"
+            ? {
+              answerJsonSchema: finderAnswerJsonSchema(
+                needJsonSchema(browsing.schema),
+              ),
+            }
+            : browsing !== undefined && browsing.role !== "main"
             ? { answerSchema: browsing.answer.schema }
             : {}),
         };
@@ -7360,7 +7368,9 @@ export class CfHarnessPromptLoop {
       ) => void | Promise<void>;
     },
   ): Promise<BrowsingAgentOutcome> {
-    const schema = "schema" in spec ? spec.schema : VERDICT_SCHEMA;
+    const schema = "schema" in spec && spec.role !== "finder"
+      ? spec.schema
+      : VERDICT_SCHEMA;
     const answer = new BrowsingAnswerSlot(schema);
     const access: BrowsingAccess = spec.role === "research"
       ? {
@@ -7371,12 +7381,20 @@ export class CfHarnessPromptLoop {
       }
       : spec.role === "consent-checker"
       ? { role: spec.role, sessions, answer }
+      : spec.role === "finder"
+      ? {
+        role: spec.role,
+        sessions,
+        answer,
+        need: spec.need,
+        schema: spec.schema,
+      }
       : { role: spec.role, sessions, session: spec.session, answer };
     const profileConfig = getHarnessSubagentProfileConfig(spec.role);
     const parentRunState = this.engine.getRunState();
     const site = spec.role === "consent-checker"
       ? spec.site
-      : spec.session === undefined
+      : spec.role === "finder" || spec.session === undefined
       ? null
       : sessions.session(spec.session)?.site;
     if (
@@ -7471,10 +7489,8 @@ export class CfHarnessPromptLoop {
         ? { session: spec.session }
         : {}),
       // What the question quotes of the person's data stays in the run.
-      question: browsingHoldsReleasedValue(spec.shown ?? [])
-        ? "It quotes values released to a site, which this record does not hold."
-        : spec.question,
-      schema,
+      question: receiptQuestionOf(spec),
+      schema: spec.role === "finder" ? spec.need.schema : schema,
     });
     const childLoop = new CfHarnessPromptLoop({
       engine: childEngine,
@@ -7496,7 +7512,7 @@ export class CfHarnessPromptLoop {
           "You are a cf-harness browsing subagent. You start with a fresh context and know nothing of the conversation that started you; your task holds everything you are told.",
           ...BROWSING_AGENT_GUIDANCE[spec.role],
         ].join("\n"),
-        prompt: "schema" in spec
+        prompt: "schema" in spec && spec.role !== "finder"
           ? `${spec.question}\n\nThe schema your answer must match:\n${
             JSON.stringify(spec.schema)
           }`
@@ -7531,7 +7547,10 @@ export class CfHarnessPromptLoop {
         []),
     ];
     const answered = answer.answer;
-    if (answered !== undefined && spec.role !== "consent-checker") {
+    if (
+      answered !== undefined && spec.role !== "consent-checker" &&
+      spec.role !== "finder"
+    ) {
       this.#browsed = true;
     }
     return answered === undefined
