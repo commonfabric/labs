@@ -110,7 +110,6 @@ export const answerTool: HarnessToolDefinition<
  * tells goes into `observed`. A URL reference is a token the agent's own
  * `get url` gave it.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 const answerResolvers = (
   context: HarnessToolContext,
   access: Exclude<BrowsingAccess, { role: "main" }>,

@@ -724,6 +724,81 @@ describe("actions", () => {
         expect(checkersAsked()).toEqual([]);
         expect(host.actionsOn(shop)).toEqual(["session-open", "describe"]);
       });
+
+      describe("a field the page marks", () => {
+        const NO_FORM = { password: false, oneTimeCode: false, card: false };
+        const fields = {
+          "@e5": { ...EMAIL_FIELD, inputType: "password", name: "Password" },
+          "@e6": {
+            ...EMAIL_FIELD,
+            inputType: "text",
+            autocomplete: "section-login current-password",
+          },
+          "@e7": { ...EMAIL_FIELD, autocomplete: "cc-number" },
+          "@e8": { ...EMAIL_FIELD, formHas: { ...NO_FORM, password: true } },
+        };
+        const enter = (
+          ref: keyof typeof fields,
+          action: "fill" | "type" = "fill",
+        ) =>
+          performBlindAction(deps(), {
+            action,
+            session: shop,
+            node: nodeOn(shop, ref),
+            value: { kind: "composed", text: "4111 1111 1111 1111" },
+            goal: "check out",
+          });
+
+        beforeEach(() => {
+          for (const [ref, element] of Object.entries(fields)) {
+            host.setElement(shop, ref, element);
+          }
+        });
+
+        it("refuses a value entered into a password field, by its type or its autocomplete, and runs no checker, and clicks one", async () => {
+          const outcomes = [await enter("@e5"), await enter("@e6", "type")];
+          const refusedActions = host.actionsOn(shop);
+          const click = await performBlindAction(deps(), {
+            action: "click",
+            session: shop,
+            node: nodeOn(shop, "@e5"),
+            goal: "show the password field",
+          });
+
+          for (const outcome of outcomes) {
+            expect(outcome).toMatchObject({
+              outcome: "refused",
+              step: "describe",
+              reason: "no agent enters a value into a password field",
+            });
+          }
+          expect(refusedActions).toEqual([
+            "session-open",
+            "describe",
+            "describe",
+          ]);
+          expect(click).toMatchObject({ outcome: "performed" });
+          expect(host.actionsOn(shop).at(-1)).toBe("click");
+        });
+
+        it("enters a value into a card field, and into another field of a form with a password field, under the checkers", async () => {
+          const card = await enter("@e7");
+          const username = await enter("@e8", "type");
+
+          expect(card).toMatchObject({ outcome: "performed" });
+          expect(username).toMatchObject({ outcome: "performed" });
+          expect(checkersAsked()).toEqual([
+            "goal",
+            "scam",
+            "side-effect",
+            "goal",
+            "scam",
+            "side-effect",
+          ]);
+          expect(host.actionsOn(shop).filter((action) => action !== "describe"))
+            .toEqual(["session-open", "fill", "type"]);
+        });
+      });
     });
 
     describe("checkers", () => {
@@ -1620,6 +1695,226 @@ describe("actions", () => {
       for (const digest of digests) {
         expect(digest).toMatch(/^[0-9a-f]{64}$/);
       }
+    });
+  });
+
+  describe("a payment card number the person wrote", () => {
+    const CARD = "4111111111111111";
+    const DESCRIPTION = "the payment card number the person wrote, ending 1111";
+    const NO_FORM = { password: false, oneTimeCode: false, card: false };
+    const CARD_FIELD = {
+      ...EMAIL_FIELD,
+      inputType: "text",
+      autocomplete: "cc-number",
+      formHas: { ...NO_FORM, card: true },
+    };
+    const tokenIn = (words: string): string =>
+      words.match(/card-[0-9a-f-]+/)?.[0] ?? "no token";
+    const enterCard = (token: string, session = shop, at = "@e6") =>
+      performBlindAction(deps(), {
+        action: "fill",
+        session,
+        node: nodeOn(session, at),
+        value: { kind: "ref", token },
+        goal: "pay for the socks",
+      });
+
+    beforeEach(async () => {
+      sessions = scope({
+        consent: {
+          intents: [{
+            authorizedBy: "intent-1",
+            prompt: "buy blue socks with 4111 1111 1111 1111, exp 12/29",
+          }],
+          standingGrants: [],
+        },
+      });
+      shop = await open("locked-down", `${SHOP}/cart`);
+      host.setElement(shop, "@e4", EMAIL_FIELD);
+      host.setElement(shop, "@e6", CARD_FIELD);
+      await sessions.perform(shop, { action: "get", kind: "title" });
+    });
+
+    it("holds the number under a token in the consent's words, the same token for the same number, and words for any number in words the run has no consent to", () => {
+      const prompt = sessions.consent.intents[0].prompt;
+      const token = tokenIn(prompt);
+
+      expect(prompt).not.toContain("4111");
+      expect(prompt).toBe(
+        `buy blue socks with [${DESCRIPTION}: ${token}], exp 12/29`,
+      );
+      expect(sessions.cardRef(token)).toEqual({
+        kind: "card",
+        digits: CARD,
+        description: DESCRIPTION,
+      });
+      expect(sessions.referenceCards("again: 4111-1111-1111-1111", true))
+        .toBe(`again: [${DESCRIPTION}: ${token}]`);
+      expect(sessions.referenceCards("earlier: 4111-1111-1111-1111", false))
+        .toBe(`earlier: [${DESCRIPTION}, which this run cannot enter]`);
+      expect(sessions.referenceCards("or 5555 5555 5555 4444", false)).toBe(
+        "or [the payment card number the person wrote, ending 4444, which this run cannot enter]",
+      );
+      expect(sessions.valueRef(token)).toBeUndefined();
+    });
+
+    it("holds a number in a follow-up, and in a standing grant's words", () => {
+      const words = sessions.addIntent({
+        authorizedBy: "intent-2",
+        prompt: "use 5555 5555 5555 4444 instead",
+      });
+      const granted = scope({
+        consent: {
+          intents: [],
+          standingGrants: [{
+            want: "want-1",
+            text: "buy socks monthly with 5555 5555 5555 4444",
+          }],
+        },
+      });
+      const grantWords = granted.consent.standingGrants[0].text;
+
+      expect(words).not.toContain("5555");
+      expect(sessions.consent.intents[1].prompt).toBe(words);
+      expect(sessions.cardRef(tokenIn(words))?.digits).toBe(
+        "5555555555554444",
+      );
+      expect(grantWords).not.toContain("5555");
+      expect(granted.cardRef(tokenIn(grantWords))?.digits).toBe(
+        "5555555555554444",
+      );
+    });
+
+    it("enters the number into a card form on a locked-down session's page loaded over verified TLS, as an elevated action whose judges see its description and token, never its digits", async () => {
+      const token = tokenIn(sessions.consent.intents[0].prompt);
+      const outcome = await enterCard(token);
+
+      expect(outcome).toMatchObject({ outcome: "performed" });
+      expect(checkersAsked()).toEqual(["goal", "scam", "side-effect"]);
+      expect(host.operationsOn(shop).at(-1)).toEqual({
+        action: "fill",
+        ref: "@e6",
+        value: { kind: "handle-value", text: CARD, description: DESCRIPTION },
+      });
+      expect(asked[0].question).toContain(`${DESCRIPTION} (${token})`);
+      expect(JSON.stringify(asked)).not.toContain(CARD);
+      expect(JSON.stringify(receipts)).not.toContain(CARD);
+      expect(receipts.at(-1)).toMatchObject({
+        action: "fill",
+        tier: "elevated",
+        outcome: "performed",
+      });
+    });
+
+    it("enters the number through an element that tells of no account data only on a page that loaded over verified TLS, at planning and after the checkers ran", async () => {
+      // A guest checkout: the node reference holds no account data and
+      // nothing released, so only the card's own checks require verified TLS.
+      const token = tokenIn(sessions.consent.intents[0].prompt);
+      const plainNode = () =>
+        sessions.mintRef({
+          kind: "node",
+          session: shop,
+          ref: "@e6",
+          confidentiality: [],
+        });
+      const fill = (overrides: Partial<BlindActionDeps> = {}) =>
+        performBlindAction(deps(overrides), {
+          action: "fill",
+          session: shop,
+          node: plainNode(),
+          value: { kind: "ref", token },
+          goal: "pay for the socks",
+        });
+      const verified = await fill();
+      host.setTls(shop, false);
+      await sessions.perform(shop, { action: "get", kind: "title" });
+      const unverified = await fill();
+      host.setTls(shop, true);
+      await sessions.perform(shop, { action: "get", kind: "title" });
+      const lost = await fill({
+        runAgent: async (spec) => {
+          if (spec.role === "checker") {
+            host.setTls(shop, false);
+            await sessions.perform(shop, { action: "get", kind: "title" });
+          }
+          return runAgent(spec);
+        },
+      });
+
+      expect(verified).toMatchObject({ outcome: "performed" });
+      for (const outcome of [unverified, lost]) {
+        expect(outcome).toMatchObject({
+          outcome: "refused",
+          step: "code-checks",
+          reason:
+            "a payment card number goes only to a page that loaded over verified TLS",
+        });
+      }
+      expect(host.actionsOn(shop).filter((action) => action === "fill"))
+        .toEqual(["fill"]);
+    });
+
+    it("enters the number on no page that lost its verified TLS while the checkers ran", async () => {
+      const token = tokenIn(sessions.consent.intents[0].prompt);
+      const outcome = await performBlindAction(
+        deps({
+          runAgent: async (spec) => {
+            if (spec.role === "checker") {
+              host.setTls(shop, false);
+              await sessions.perform(shop, { action: "get", kind: "title" });
+            }
+            return runAgent(spec);
+          },
+        }),
+        {
+          action: "fill",
+          session: shop,
+          node: nodeOn(shop, "@e6"),
+          value: { kind: "ref", token },
+          goal: "pay for the socks",
+        },
+      );
+
+      expect(outcome).toMatchObject({
+        outcome: "refused",
+        step: "code-checks",
+      });
+      expect(checkersAsked()).toEqual(["goal", "scam", "side-effect"]);
+      expect(host.actionsOn(shop)).not.toContain("fill");
+    });
+
+    it("enters the number into no field outside a card form, on no page that has not loaded over verified TLS, on no read-only session, and for no token it does not hold", async () => {
+      const token = tokenIn(sessions.consent.intents[0].prompt);
+      const notCard = await enterCard(token, shop, "@e4");
+      host.setTls(shop, false);
+      await sessions.perform(shop, { action: "get", kind: "title" });
+      const unverified = await enterCard(token);
+      const web = await open("read-only", "https://news.example/");
+      host.setElement(web, "@e6", CARD_FIELD);
+      const research = await enterCard(token, web);
+      host.setTls(shop, true);
+      await sessions.perform(shop, { action: "get", kind: "title" });
+      const unknown = await enterCard("card-nothing");
+
+      expect(notCard).toMatchObject({
+        outcome: "refused",
+        step: "describe",
+        reason:
+          "a payment card number goes only into a form with a field for card details",
+      });
+      for (const outcome of [unverified, research, unknown]) {
+        expect(outcome).toMatchObject({
+          outcome: "refused",
+          step: "code-checks",
+        });
+      }
+      expect(unknown).toMatchObject({
+        reason: expect.stringContaining(
+          "from an earlier run is one the person writes again",
+        ),
+      });
+      expect(host.actionsOn(shop)).not.toContain("fill");
+      expect(host.actionsOn(web)).not.toContain("fill");
     });
   });
 

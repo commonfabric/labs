@@ -3,7 +3,8 @@ name: topics
 description: Search, read, file, and update Topics on the Common Fabric team's
   Topics board on Estuary with `deno task -q topics`. Use when looking for a Topic,
   reading one, filing one, posting a progress comment, replacing a body,
-  attaching pull request links, or adding references between Topics.
+  attaching pull request links, adding references between Topics, or waiting
+  for a Topic to change.
 ---
 
 # Topics on Estuary
@@ -48,6 +49,7 @@ material.
 | link a pull request           | `deno task -q topics link --agent-name <name> top/42 <url> --kind pr`                  |
 | take back a link              | `deno task -q topics unlink --agent-name <name> top/42 <url>`                          |
 | reference another Topic       | `deno task -q topics mention top/42 top/7`                                             |
+| wait for a Topic to change    | `deno task -q topics follow --agent-name <name> --seen <file> top/42 top/7`            |
 
 A search term is a case-insensitive regular expression; a Topic matches when
 every term matches its title, body, a comment, a link, or an author's name, or
@@ -65,6 +67,54 @@ person to watch, and `deno task -q topics browse` lets a person read and write
 it there, with menus, the mouse, and a search that narrows as it is typed. Both
 take over the terminal until a key quits them, so do not run either as an agent;
 point a person at `browse` when they want to read the board.
+
+## Following a Topic
+
+`follow` waits until one of the Topics named changes, prints each change on
+standard output, and exits. Nothing it waits on is a timer: the server pushes
+each change to it. Run it so that you are told when it exits while you keep
+working, such as a background command in a harness that reports when one ends
+(Claude Code's `run_in_background` does); when it exits, read what it printed
+and run the same command again to go on waiting. Where nothing can tell you of
+an exit, run it when you have nothing else to do. Follow a Topic where a change
+would alter what you do: after filing or commenting on one that awaits an
+answer, or while one records work you depend on. Stop following it once a change
+would not.
+
+```bash
+deno task -q topics comment --agent-name <name> --seen <file> top/42 < reply.md
+deno task -q topics follow --agent-name <name> --seen <file> top/42  # in the background
+# when it exits: read what it printed, act on it, and run the same follow again
+```
+
+- `--seen <file>` is required. The file records what you have been told of each
+  Topic, so a change made while nothing was following is printed as soon as the
+  next run starts. Keep it where no other agent writes, such as a scratch
+  directory of your own, since a change one reader records as seen is not
+  printed to another; a `.lock` file appears beside it. Use one file for as long
+  as you follow, and pass the same one every time; a Topic left out of a run
+  keeps its record for the next run that names it.
+- A Topic the file does not hold yet counts as seen as it stands when `follow`
+  first reads it. So give the commands you run on it the same `--seen <file>`:
+  `new` records the Topic as filed, and `comment`, `body`, `title`, `link`, and
+  `unlink` record it as they read it before writing, each unless the file holds
+  it already; `show` records each Topic as it printed it, in place of what the
+  file holds, since you have then read it. Every change after that is printed,
+  even one made before `follow` starts. Commands may record Topics in the file
+  while `follow` runs.
+- Your own comments and links are left out when they are signed with the name
+  `--agent-name` or `CF_AGENT_NAME` gives. The board records no author for a
+  rename, a new body, a reference, a retraction, or a link taken back, so those
+  are printed whoever made them.
+- `--only <kinds>` (of `comment`, `edited`, `retracted`, `retitled`, `body`,
+  `link`, `unlinked`, `mention`, `unmentioned`) and `--match <pattern>` narrow
+  what is printed; a change they leave out is taken as seen, never printed
+  later.
+- Read what it printed whatever its exit status: a change is recorded as seen
+  only after it is printed. A run that ends early, with an error such as the
+  connection to the server ending or because something killed it, loses nothing:
+  the next run prints whatever it had not. It notes on standard error once it is
+  waiting.
 
 ## What holds throughout
 

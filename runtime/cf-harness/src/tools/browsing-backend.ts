@@ -213,7 +213,6 @@ const patternHost = (pattern: string): string | undefined => {
  * on the open web, and an https one in a locked-down session, which binds
  * only to an https site.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingDestinationError = (
   url: string,
   kind: "read-only" | "locked-down" = "read-only",
@@ -317,7 +316,6 @@ const READS: ReadonlySet<BrowserHostPageOperation["action"]> = new Set([
  * The call waits for the host however long it takes, since a hand-off waits
  * for the person, and ends early only when the run's signal aborts.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const performOnSession = async (
   context: HarnessToolContext,
   sessions: BrowsingSessions,

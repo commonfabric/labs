@@ -53,12 +53,9 @@ import {
   RECORD_SCHEMA_VERSION,
   type StoredReportGroup,
 } from "@commonfabric/test-support/records";
+import type { CiDataset } from "./config.ts";
 import type { GitHubRun } from "./github-runs.ts";
-import { dashboardCacheFile } from "./history-files.ts";
-import {
-  TEST_RECORDS_BUCKET,
-  TEST_RECORDS_CI_PREFIX,
-} from "./test-records-history.ts";
+import { ciRecordsPrefix } from "./test-records-history.ts";
 
 /** The group holding the repository-wide uncovered-line count. */
 export const WORKSPACE_GROUP = "workspace";
@@ -67,9 +64,6 @@ export const WORKSPACE_GROUP = "workspace";
 const FETCH_CONCURRENCY = 8;
 
 const DAY_MS = 86_400_000;
-
-const COVERAGE_DEBT_FILE = () =>
-  dashboardCacheFile("fabric-wall-coverage-debt.json");
 
 /** What one day's `main` runs measured. */
 export interface CoverageDebtSample {
@@ -204,16 +198,17 @@ export function workspaceDebtOf(report: StoredReportGroup): number | undefined {
   return figures.cold ? undefined : figures.groups.get(WORKSPACE_GROUP);
 }
 
-/** The record store as it really is. */
+/** The records of `dataset` as the store really holds them. */
 export function liveCoverageDebtSource(
+  dataset: CiDataset,
   fetchImpl?: typeof fetch,
 ): CoverageDebtSource {
-  const bucket = TEST_RECORDS_BUCKET;
+  const bucket = dataset.store.bucket;
   return {
     list: (day) =>
       listObjects({
         bucket,
-        prefix: `${TEST_RECORDS_CI_PREFIX}/v${RECORD_SCHEMA_VERSION}/` +
+        prefix: `${ciRecordsPrefix(dataset)}/v${RECORD_SCHEMA_VERSION}/` +
           `${datePartition(`${day}T00:00:00Z`)}/`,
         matchGlob: COVERAGE_OBJECT_GLOB,
         ...(fetchImpl === undefined ? {} : { fetch: fetchImpl }),
@@ -235,7 +230,7 @@ export class CoverageDebtStore {
   #dirty = false;
 
   /** Constructs an instance over `file`, which need not exist yet. */
-  constructor(file: string = COVERAGE_DEBT_FILE()) {
+  constructor(file: string) {
     this.#file = file;
   }
 

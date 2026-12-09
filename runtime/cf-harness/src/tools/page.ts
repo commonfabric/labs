@@ -120,7 +120,6 @@ export const pageTool: HarnessToolDefinition<
         message: "page belongs to a logged-in agent",
       };
     }
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // Whether a wait for an address ends would test a guess at the address,
     // which a logged-in agent holds only as a URL reference.
     if (Object.hasOwn(input, "urlPattern")) {
@@ -146,7 +145,6 @@ export const pageTool: HarnessToolDefinition<
         message: "your session is no longer open",
       };
     }
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // A scroll sends the site what the agent holds of the person's, which
     // goes only to a verified audience; saying so tells of the page.
     const label = access.sessions.contentConfidentialityOf(session, undefined);

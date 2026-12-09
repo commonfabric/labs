@@ -21,17 +21,17 @@ import {
   type TestIdentity,
   testIdentityKey,
 } from "@commonfabric/test-support/records";
+import type { CiDataset } from "./config.ts";
 import {
   type FixState,
   type FixStates,
   type FlakyFixes,
   isTentative,
-  sharedFlakyFixes,
 } from "./flaky-fixes.ts";
 import {
   commitUrl,
-  FLAKY_FIXES_PATH,
-  FLAKY_TESTS_JSON_PATH,
+  flakyFixesPath,
+  flakyTestsJsonPath,
   runUrl,
 } from "./flaky-tests-json.ts";
 import { type LivePageContent, livePageResponse } from "./live-page.ts";
@@ -41,10 +41,7 @@ import {
   groupDigits,
 } from "./lib.ts";
 import { STATUS_EDGE, STATUS_WASH } from "./palette.ts";
-import {
-  collectionSub,
-  sharedTestSelection,
-} from "./test-selection-history.ts";
+import { collectionSub } from "./test-selection-history.ts";
 import {
   corpusSeconds,
   FLAKE_EXCLUSION_FALLBACK,
@@ -75,8 +72,10 @@ export const UNSCHEDULABLE_SECTION_ID = "unschedulable";
 /** The fragment the cost model's health is under. */
 export const HEALTH_SECTION_ID = "cost-model";
 
-/** Where the page lives, and what both tiles link to. */
-export const TEST_SELECTION_PATH = "/test-selection";
+/** Where `dataset`'s page lives, and what both of its tiles link to. */
+export function testSelectionPath(dataset: CiDataset): string {
+  return `/${dataset.name}/test-selection`;
+}
 
 const STYLES = `
   .summary{display:flex;flex-wrap:wrap;gap:10px 34px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 16px;margin-bottom:4px}
@@ -227,8 +226,11 @@ function isTentativelyFixed(
   return isTentative(fixes.get(testIdentityKey(withheld.test)));
 }
 
-/** Rows of flaky tests, beside the fix each is marked with. */
+/**
+ * Rows of flaky tests of `repo`, beside the fix each is marked with.
+ */
 function flakyRows(
+  repo: string,
   tests: readonly FlakyTest[],
   fixes: FixStates,
   now: number,
@@ -240,27 +242,31 @@ function flakyRows(
         escapeHtml(flakeMeasure(entry)),
         entry.lastFailure === undefined ? "—" : daysAgo(entry.lastFailure, now),
         entry.lastRun === undefined ? "—" : daysAgo(entry.lastRun, now),
-        newestFlake(entry, now),
+        newestFlake(repo, entry, now),
       ]),
-      fixCell(fixes.get(testIdentityKey(withheld.test)), now),
+      fixCell(repo, fixes.get(testIdentityKey(withheld.test)), now),
     ],
   }));
 }
 
 /**
- * The fix a test is marked with, linked to its commit on GitHub, and what has
- * become of it since.
+ * The fix a test of `repo` is marked with, linked to its commit on GitHub,
+ * and what has become of it since.
  */
-function fixCell(fix: FixState | undefined, now: number): string {
+function fixCell(
+  repo: string,
+  fix: FixState | undefined,
+  now: number,
+): string {
   if (fix === undefined) return "—";
-  const commit = `<a href="${escapeHtml(commitUrl(fix.commit))}">${
+  const commit = `<a href="${escapeHtml(commitUrl(fix.commit, repo))}">${
     escapeHtml(fix.commit.slice(0, 7))
   }</a>`;
   const marked = `${commit} · marked ${
     compactSpan(now - Date.parse(fix.markedAt))
   } ago`;
   if (fix.failure !== undefined) {
-    return `${commit} · failed again ${failureLink(fix.failure, now)}`;
+    return `${commit} · failed again ${failureLink(repo, fix.failure, now)}`;
   }
   return fix.status === "unchecked"
     ? `${marked} · failures unchecked`
@@ -285,21 +291,21 @@ const PLACE_NAMES: Record<SeenRun["place"], string> = {
 
 /**
  * A failure as the day of its run and that run's job, linked to the run's log
- * on GitHub. A run with no job, such as one on a workstation, is named by
- * where it was made.
+ * on GitHub in `repo`. A run with no job, such as one on a workstation, is
+ * named by where it was made.
  */
-function failureLink(failure: TestFailure, now: number): string {
+function failureLink(repo: string, failure: TestFailure, now: number): string {
   const ci = failure.failed.ci;
   const run = ci === undefined
     ? escapeHtml(PLACE_NAMES[failure.failed.place])
-    : `<a href="${escapeHtml(runUrl(ci))}">${escapeHtml(ci.job)}</a>`;
+    : `<a href="${escapeHtml(runUrl(ci, repo))}">${escapeHtml(ci.job)}</a>`;
   return `${daysAgo(failure.day, now)} · ${run}`;
 }
 
-/** The newest disagreement a manifest kept for a test. */
-function newestFlake(entry: ManifestEntry, now: number): string {
+/** The newest disagreement a manifest kept for a test of `repo`. */
+function newestFlake(repo: string, entry: ManifestEntry, now: number): string {
   const newest = entry.disagreements?.at(-1);
-  return newest === undefined ? "—" : failureLink(newest, now);
+  return newest === undefined ? "—" : failureLink(repo, newest, now);
 }
 
 /**
@@ -458,31 +464,43 @@ function summary(manifest: Manifest, tentative: number): string {
 }
 
 /**
- * The page's frame, which every state of it wears. Everything that changes
- * from one manifest to the next is inside `<main>`, which the page brings up
- * to date as the server renders it again.
+ * The frame of `dataset`'s page, which every state of it wears. Everything
+ * that changes from one manifest to the next is inside `<main>`, which the
+ * page brings up to date as the server renders it again.
  */
-function frame(head: string, body: string): LivePageContent {
+function frame(
+  dataset: CiDataset,
+  head: string,
+  body: string,
+): LivePageContent {
+  const json = flakyTestsJsonPath(dataset);
   return {
-    title: "Test selection",
+    title: `${dataset.name} test selection`,
     styles: STYLES,
     head,
     body: `${body}
-  <p class="note">What a pull request runs, from the newest manifest the selection publisher wrote. The tests held back as flaky are served as JSON, with the runs each disagreed across, at <a href="${FLAKY_TESTS_JSON_PATH}">${FLAKY_TESTS_JSON_PATH}</a>. A test is marked as fixed by a request to ${FLAKY_FIXES_PATH}.</p>`,
+  <p class="note">What a pull request to ${
+      escapeHtml(dataset.repo)
+    } runs, from the newest manifest the selection publisher wrote. The tests held back as flaky are served as JSON, with the runs each disagreed across, at <a href="${json}">${json}</a>. A test is marked as fixed by a request to ${
+      flakyFixesPath(dataset)
+    }.</p>`,
   };
 }
 
 /**
- * The page for one manifest, or the page saying there is not one. `marks` is
- * `null` where the marks of the tests that have been fixed cannot be read.
+ * The page for one of `dataset`'s manifests, or the page saying there is not
+ * one. `marks` is `null` where the marks of the tests that have been fixed
+ * cannot be read.
  */
 export function testSelectionPage(
+  dataset: CiDataset,
   manifest: Manifest | undefined,
   now = Date.now(),
   marks: FixStates | null = new Map(),
 ): LivePageContent {
   if (manifest === undefined) {
     return frame(
+      dataset,
       "",
       `<p class="empty">No selection manifest has been published yet.</p>`,
     );
@@ -502,6 +520,7 @@ export function testSelectionPage(
     "fix",
   ];
   return frame(
+    dataset,
     head,
     `${summary(manifest, tentative.length)}
   ${lanesSection(manifest)}
@@ -517,7 +536,7 @@ export function testSelectionPage(
         id: FLAKY_SECTION_ID,
         lead: flakeLead(manifest),
         measures,
-        rows: flakyRows(open, fixes, now),
+        rows: flakyRows(dataset.repo, open, fixes, now),
       })
     }
   ${
@@ -526,7 +545,7 @@ export function testSelectionPage(
         id: TENTATIVE_SECTION_ID,
         lead: TENTATIVE_LEAD,
         measures,
-        rows: flakyRows(tentative, fixes, now),
+        rows: flakyRows(dataset.repo, tentative, fixes, now),
       })
     }
   ${
@@ -548,11 +567,15 @@ export function testSelectionPage(
 }
 
 /**
- * The page for a store that could not be read, which is a different thing
- * from a store holding no manifest and says so.
+ * `dataset`'s page for a store that could not be read, which is a different
+ * thing from a store holding no manifest and says so.
  */
-export function testSelectionUnavailable(reason: string): LivePageContent {
+export function testSelectionUnavailable(
+  dataset: CiDataset,
+  reason: string,
+): LivePageContent {
   return frame(
+    dataset,
     "",
     `<p class="empty">The selection manifest could not be read: ${
       escapeHtml(reason)
@@ -560,29 +583,37 @@ export function testSelectionUnavailable(reason: string): LivePageContent {
   );
 }
 
-/** Serves the page against the manifest the tiles are already reading. */
+/**
+ * Serves `dataset`'s page against the manifest its tiles are already
+ * reading.
+ */
 export async function testSelectionResponse(
-  read: ManifestReader = sharedTestSelection.latest,
+  dataset: CiDataset,
+  read: ManifestReader,
+  fixes: FlakyFixes,
   clock?: () => number,
-  fixes: FlakyFixes = sharedFlakyFixes,
 ): Promise<Response> {
   try {
     const manifest = await read();
     return livePageResponse(
       testSelectionPage(
+        dataset,
         manifest,
         clock?.(),
         manifest && await fixes.states(manifest).catch((error) => {
-          console.error("flaky fixes:", describeFailure(error));
+          console.error(
+            `${dataset.name} flaky fixes:`,
+            describeFailure(error),
+          );
           return null;
         }),
       ),
     );
   } catch (error) {
     const message = describeFailure(error);
-    console.error("test selection page:", message);
+    console.error(`${dataset.name} test selection page:`, message);
     return livePageResponse(
-      testSelectionUnavailable(collectionSub(error)),
+      testSelectionUnavailable(dataset, collectionSub(error)),
       503,
     );
   }

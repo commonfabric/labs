@@ -10,7 +10,13 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
-import { gitUncommitted, mine, pattern } from "../commands/pattern.ts";
+import { verifyFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
+import {
+  gitUncommitted,
+  mine,
+  pattern,
+  toolshedGenerator,
+} from "../commands/pattern.ts";
 import type { IndexDeps } from "../commands/pattern-index.ts";
 import { IdentityKeyfileError } from "../lib/identity.ts";
 import { FakePatternIndex } from "../../pattern-index/test/fake-pattern-index.ts";
@@ -94,6 +100,31 @@ describe("pattern", () => {
       await Deno.writeTextFile(join(dir, "a.tsx"), "export {};\n");
 
       expect(await gitUncommitted([join(dir, "a.tsx")])).toBeUndefined();
+    });
+  });
+
+  describe("toolshedGenerator()", () => {
+    it("asks the toolshed's model route with a request signed as the signer", async () => {
+      const signer = await Identity.generate();
+      const requests: Request[] = [];
+      const generate = toolshedGenerator(
+        "https://toolshed.test",
+        signer,
+        (input, init) => {
+          requests.push(new Request(input, init));
+          return Promise.resolve(Response.json({ object: { tag: "x" } }));
+        },
+      );
+
+      expect(
+        await generate({ system: "s", user: "u", schema: { type: "object" } }),
+      ).toEqual({ tag: "x" });
+      expect(requests.map((request) => request.url)).toEqual([
+        "https://toolshed.test/api/ai/llm/generateObject",
+      ]);
+      expect(
+        (await verifyFirstPartyHttpRequest({ request: requests[0] })).userDid,
+      ).toBe(signer.did());
     });
   });
 

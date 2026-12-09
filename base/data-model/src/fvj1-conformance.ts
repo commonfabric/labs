@@ -210,6 +210,18 @@ const UNVERSIONED_TAG_PAST_THE_LIMIT: readonly [string, string] = [
   "n".repeat(101),
 ];
 
+/**
+ * A registered symbol's key of exactly the length `3-json-encoding.md` section
+ * 3 allows, 1,024 code points, in 1,535 UTF-16 code units: 511 characters
+ * outside the Basic Multilingual Plane, a lone surrogate, and 512 ASCII
+ * letters. A key counted in code units would be past the limit.
+ */
+const SYMBOL_KEY_AT_THE_LIMIT = "\u{1F600}".repeat(511) + "\ud800" +
+  "k".repeat(512);
+
+/** A key one code point past that limit. */
+const SYMBOL_KEY_PAST_THE_LIMIT = `${SYMBOL_KEY_AT_THE_LIMIT}k`;
+
 /** Note shared by the cases with a key this implementation reserves. */
 const RESERVED_KEY_NOTE = "Section 4 lets a record carry any key, and its " +
   "note says this implementation does not yet meet that: it refuses " +
@@ -470,6 +482,16 @@ const FIXED_CASES: readonly Fvj1ConformanceCase[] = [
     name: "registered symbol with the empty key",
     section: SECTION_SYMBOL,
     make: () => Symbol.for(""),
+  },
+  {
+    name: "registered symbol with a key of 1,024 code points",
+    section: SECTION_SYMBOL,
+    make: () => Symbol.for(SYMBOL_KEY_AT_THE_LIMIT),
+  },
+  {
+    name: "registered symbol with a key of 1,025 code points",
+    section: SECTION_SYMBOL,
+    make: () => Symbol.for(SYMBOL_KEY_PAST_THE_LIMIT),
   },
   {
     name: "unregistered symbol",
@@ -761,6 +783,11 @@ const FIXED_CASES: readonly Fvj1ConformanceCase[] = [
     name: "symbol with a numeric state",
     section: SECTION_SYMBOL,
     text: 'fvj1:{"/Symbol@1":1}',
+  },
+  {
+    name: "symbol with a state of 1,025 code points",
+    section: SECTION_SYMBOL,
+    text: `fvj1:{"/Symbol@1":${JSON.stringify(SYMBOL_KEY_PAST_THE_LIMIT)}}`,
   },
   {
     name: "bytes with a null state",
@@ -1294,8 +1321,8 @@ function fixtureEntryOf(
     stated = textWithModsOf(value);
     specDecoded = { probes: probesOf(value, stated.patches) };
 
-    // What no text carries, a cycle or a symbol of no registry key, has no
-    // encoding either.
+    // What no text carries, a cycle or a symbol of no registry key or of too
+    // long a one, has no encoding either.
     specReencoded = (stated.patches === undefined)
       ? { text: stated.text }
       : { refused: "unencodable" };
