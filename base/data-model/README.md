@@ -47,14 +47,16 @@ Two things follow for a class written here:
 ## Size guarantees
 
 The format has an implementation state how large a value it guarantees to
-handle, by seven measures, each guarantee at least a floor the format sets
+handle, by eight measures, each guarantee at least a floor the format sets
 ([`3-json-encoding.md`](../../docs/specs/space-model-formal-spec/3-json-encoding.md)
 Section 12). This package encodes, decodes, hashes and compares any value within
-the figures below. Past one, it may refuse a value or may handle it. The figure
-for a registered symbol's key is also the format's limit, which this package's
-JSON codec enforces: it neither writes nor reads a longer key. Most of the other
-figures are set by the host rather than by a check in this package's code, and
-each says where its bound comes from.
+the figures below. Past one, it may refuse a value or may handle it. The figures
+for a registered symbol's key and for a record key are also the format's limits,
+which this package's JSON codec enforces: it neither writes nor reads a longer
+key. A value holding one is still a value, which hashes, compares and crosses a
+realm; it has no `fvj1:` text. Most of the other figures are set by the host
+rather than by a check in this package's code, and each says where its bound
+comes from.
 
 - **Arrays:** 2^26 (67,108,864) elements. An array of that length is within it
   even when every element is a hole: `fvj1:[{"/hole":67108864}]` decodes, and
@@ -76,6 +78,10 @@ each says where its bound comes from.
 - **Registered symbol keys:** 2^10 (1,024) code points, the format's limit as
   well as its floor. The JSON codec declines to encode a symbol whose key is
   longer, and refuses a `Symbol@1` state that is longer.
+- **Record keys:** 2^10 (1,024) code points, the format's limit as well as its
+  floor. The JSON codec declines to encode a value holding a record with a
+  longer key, and refuses text that writes one, in a bare record, a type's
+  state, or under `/object` or `/quote`.
 - **Depth:** 2^9 (512), the format's floor. The bound is the host's stack, which
   the codec, the hasher and `valueEqual()` each use up recursing through a
   value. On Deno's default stack the first of them to fail does so past about
