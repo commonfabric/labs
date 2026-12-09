@@ -7,9 +7,9 @@ what decoding the text returns as a list of probes, each a path into the value
 paired with what a reader finds there. Values are written only as `fvj1:` text.
 The one escape is for a string holding a lone surrogate, which a JSON reader may
 not keep, where it stands outside a text, as a key in a path or a symbol's
-description in a patch: `{"utf16": [...]}` writes it as its UTF-16 code units.
-An entry of either fixture may also state what a reader must support to read it
-at all, as [Requirements](#requirements) describes.
+description or key in a patch: `{"utf16": [...]}` writes it as its UTF-16 code
+units. An entry of either fixture may also state what a reader must support to
+read it at all, as [Requirements](#requirements) describes.
 [`fvj1-conformance.md`](fvj1-conformance.md) and
 [`hash-conformance.md`](hash-conformance.md) describe the fixtures themselves,
 and `src/conformance-fixtures.ts`, in `base/data-model`, writes and reads this
@@ -52,6 +52,11 @@ what the text cannot:
     `extras` names no such place, being no record of the error's own.
   - `{"unregisteredSymbol": description}`: a symbol of no registry key, under
     that description, a string, or `null` for none.
+  - `{"registeredSymbol": key}`: the symbol registered under that key, a string
+    longer than section 3 of
+    [`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+    allows a `Symbol@1` key to be, which no text carries. A key within that
+    limit is written in the text instead, and is not a patch.
 
   Follow every path before making any patch, so that no path runs into what a
   patch put. No two patches share a path. Where an instance holds what a patch
@@ -149,8 +154,8 @@ The one exception is a path where a patch puts a value. The patch is what states
 that part of the value, so there is no probe at its path or under it, and the
 reader counts the index, key or field it names as present. The arrays, records
 and instances on the way to it keep their special forms. A symbol of no registry
-key, and a cycle, whether it passes through instances or not, are stated that
-way, and have no probe.
+key, a symbol whose key is past the format's limit, and a cycle, whether it
+passes through instances or not, are stated that way, and have no probe.
 
 A path has one probe. A node's probe comes before the probes of what it holds:
 an array's elements and runs of holes in index order, a record's keys in UTF-8
@@ -177,7 +182,8 @@ skips the entry, whether or not it would in fact handle the value:
   surrogate counting as one.
 - `bytesLength`: the length of the longest byte sequence, in bytes.
 - `symbolKeyLength`: the length of the longest registered symbol's key, in code
-  points.
+  points. Section 12 makes the floor for this measure also the format's limit,
+  so no entry requires it: a key past the limit is malformed rather than large.
 - `depth`: the value's depth, counted as section 12 counts it.
 - `bigintBytes`: the size of the largest bigint, a `BigInt@1` value or the
   bigint of a temporal quantity, in bytes of its minimal two's-complement

@@ -92,7 +92,7 @@ const INPUT_SCHEMA: JSONSchema = {
     valueRef: {
       type: "string",
       description:
-        "For fill, type, and select, instead of value: a value reference from loom_search_released or state_need for this session's site, or one state_need released to the task.",
+        "For fill, type, and select, instead of value: a value reference from loom_search_released or state_need for this session's site, one state_need released to the task, or the card- reference that stands for a payment card number the person wrote, for a card form.",
     },
     key: {
       type: "string",
@@ -194,7 +194,6 @@ const MAIN_CEILING = browsingCeilingOf("main");
  * session: the step that refused, never a checker's reasoning, under the
  * label of what decided it.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingRefusalOutput = (
   sessions: BrowsingSessions,
   outputId: string,
@@ -342,7 +341,6 @@ const parseRequest = (
  * reference to a released value, a number, a date, or text the main agent
  * composed, a string of a list it gave an agent included.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 const parseValue = (
   input: BrowserActToolInput,
 ):

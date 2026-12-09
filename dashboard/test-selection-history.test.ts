@@ -20,13 +20,15 @@ import {
 import {
   MANIFEST_SHARE_MS,
   ManifestSchemaError,
-  TEST_SELECTION_PREFIX,
+  selectionPrefix,
 } from "./test-selection-manifest.ts";
 import { livePages } from "./live-page.ts";
-import { TEST_SELECTION_PATH } from "./test-selection-page.ts";
+import { testSelectionPath } from "./test-selection-page.ts";
 import { makeTestFlakes } from "./tiles/test-flakes.ts";
 import { makeTestSelection } from "./tiles/test-selection.ts";
 import type { Ctx, TileView } from "./types.ts";
+import { LABS_DATASET } from "./config.ts";
+import { FlakyFixes } from "./flaky-fixes.ts";
 
 const DAY = 86_400_000;
 const CTX: Ctx = {
@@ -65,7 +67,7 @@ function measurement(at: string, selected = 2, flaky = 1): Manifest {
 
 /** Returns the immutable object name used by the fake store. */
 const objectName = (at: string): string =>
-  `${TEST_SELECTION_PREFIX}manifest-${at}-measurement.json.gz`;
+  `${selectionPrefix(LABS_DATASET)}manifest-${at}-measurement.json.gz`;
 
 /** Serves paginated listings and mutable responses while recording every read. */
 function storeOf(manifests: Manifest[]) {
@@ -128,25 +130,25 @@ describe("test-selection-history", () => {
     await Deno.remove(directory, { recursive: true });
   });
 
-  describe("makeTestSelectionSource()", () => {
+  describe("makeTestSelectionSource(LABS_DATASET)", () => {
     it("reads every page and every available date once across the tiles and detail reader", async () => {
       const first = measurement("2025-01-01T00:00:00.000Z", 1, 0);
       const middle = measurement("2026-06-01T00:00:00.000Z", 2, 1);
       const last = measurement("2026-09-14T20:00:00.000Z", 1, 2);
       const store = storeOf([first, middle, last]);
-      store.objects[`${TEST_SELECTION_PREFIX}state/aggregate.json.gz`] = "{}";
+      store.objects[`${selectionPrefix(LABS_DATASET)}state/aggregate.json.gz`] = "{}";
       store.objects[objectName("2026-99-99T00:00:00.000Z")] = "{}";
       store
         .objects[
           "labs/test-selection/v10/manifest-2030-01-01T00:00:00Z-x.json.gz"
         ] = "{}";
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
       const [flakes, selection, manifest, history] = await Promise.all([
-        makeTestFlakes({ source }).collect(CTX),
-        makeTestSelection({ source }).collect(CTX),
+        makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX),
+        makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX),
         source.latest(),
         source.history(),
       ]);
@@ -198,7 +200,7 @@ describe("test-selection-history", () => {
           store.objects[objectName(last.generatedAt)] = status;
         }
         const historical = Promise.withResolvers<void>();
-        const source = makeTestSelectionSource({
+        const source = makeTestSelectionSource(LABS_DATASET, {
           cacheFile: join(directory, `history-${status}.json`),
           fetchImpl: async (input, init) => {
             const url = new URL(
@@ -217,8 +219,8 @@ describe("test-selection-history", () => {
         const flakes = Promise.withResolvers<TileView>();
         const selection = Promise.withResolvers<TileView>();
         const collecting = Promise.all([
-          makeTestFlakes({ source }).collect(CTX, flakes.resolve),
-          makeTestSelection({ source }).collect(CTX, selection.resolve),
+          makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX, flakes.resolve),
+          makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX, selection.resolve),
         ]);
         const [flakeHeadline, selectionHeadline] = await Promise.all([
           flakes.promise,
@@ -254,12 +256,12 @@ describe("test-selection-history", () => {
       const last = measurement("2026-09-01T00:00:00.000Z", 1, 0);
       const store = storeOf([first, last]);
       const options = { fetchImpl: store.fetchImpl, cacheFile };
-      const expected = await makeTestSelectionSource(options).history();
+      const expected = await makeTestSelectionSource(LABS_DATASET, options).history();
       const persisted = await Deno.readTextFile(cacheFile);
       expect(persisted.length).toBeLessThan(1000);
       expect(persisted).not.toContain("identities");
       store.reads.length = 0;
-      const restored = await makeTestSelectionSource(options).history();
+      const restored = await makeTestSelectionSource(LABS_DATASET, options).history();
       expect(restored).toEqual(expected);
       expect(store.reads.filter((name) => !name.startsWith("list:"))).toEqual([
         objectName(last.generatedAt),
@@ -272,7 +274,7 @@ describe("test-selection-history", () => {
       const middle = measurement("2026-05-01T00:00:00.000Z");
       const last = measurement("2026-09-01T00:00:00.000Z");
       const store = storeOf([first, middle]);
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -315,7 +317,7 @@ describe("test-selection-history", () => {
           schema: MANIFEST_SCHEMA_VERSION + 1,
         });
       }
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -357,7 +359,7 @@ describe("test-selection-history", () => {
           schema: MANIFEST_SCHEMA_VERSION + 1,
         });
       }
-      await makeTestSelectionSource({ fetchImpl: store.fetchImpl, cacheFile })
+      await makeTestSelectionSource(LABS_DATASET, { fetchImpl: store.fetchImpl, cacheFile })
         .history();
       store.reads.length = 0;
 
@@ -369,7 +371,7 @@ describe("test-selection-history", () => {
           manifest,
         );
       }
-      const restarted = makeTestSelectionSource({
+      const restarted = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -390,7 +392,7 @@ describe("test-selection-history", () => {
         ...manifest,
         schema: MANIFEST_SCHEMA_VERSION + 1,
       });
-      await makeTestSelectionSource({ fetchImpl: store.fetchImpl, cacheFile })
+      await makeTestSelectionSource(LABS_DATASET, { fetchImpl: store.fetchImpl, cacheFile })
         .history();
       // The whole file, not one field of it: a refusal recorded anywhere
       // in it would outlive the build that formed it, wherever it was put.
@@ -407,7 +409,7 @@ describe("test-selection-history", () => {
         ...older,
         schema: MANIFEST_SCHEMA_VERSION + 1,
       });
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -435,7 +437,7 @@ describe("test-selection-history", () => {
       const manifest = measurement("2026-09-01T00:00:00.000Z");
       const name = objectName(manifest.generatedAt);
       const store = storeOf([manifest]);
-      await makeTestSelectionSource({ fetchImpl: store.fetchImpl, cacheFile })
+      await makeTestSelectionSource(LABS_DATASET, { fetchImpl: store.fetchImpl, cacheFile })
         .history();
 
       store.objects[name] = JSON.stringify({
@@ -443,7 +445,7 @@ describe("test-selection-history", () => {
         schema: MANIFEST_SCHEMA_VERSION + 1,
       });
       store.reads.length = 0;
-      const later = await makeTestSelectionSource({
+      const later = await makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       }).history();
@@ -459,7 +461,7 @@ describe("test-selection-history", () => {
         ...ahead,
         schema: MANIFEST_SCHEMA_VERSION + 1,
       });
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -481,7 +483,7 @@ describe("test-selection-history", () => {
           schema: ahead,
         });
       }
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -509,7 +511,7 @@ describe("test-selection-history", () => {
           schema: ahead,
         });
       }
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -525,7 +527,7 @@ describe("test-selection-history", () => {
       const broken = measurement("2026-09-02T00:00:00.000Z");
       const store = storeOf([readable, broken]);
       store.objects[objectName(broken.generatedAt)] = "{not a manifest";
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -543,7 +545,7 @@ describe("test-selection-history", () => {
         ...ahead,
         schema: MANIFEST_SCHEMA_VERSION + 1,
       });
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -560,7 +562,7 @@ describe("test-selection-history", () => {
       const manifest = measurement("2026-09-01T00:00:00.000Z");
       const store = storeOf([manifest]);
       store.objects[objectName(manifest.generatedAt)] = 503;
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -591,7 +593,7 @@ describe("test-selection-history", () => {
       const store = storeOf([empty, broken, missing, last]);
       store.objects[objectName(broken.generatedAt)] = "{broken";
       store.objects[objectName(missing.generatedAt)] = 404;
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
@@ -629,13 +631,13 @@ describe("test-selection-history", () => {
       const last = measurement("2026-09-02T00:00:00.000Z");
       const store = storeOf([first, last]);
       store.objects[objectName(last.generatedAt)] = 503;
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
       const tiles = await Promise.all([
-        makeTestFlakes({ source }).collect(CTX),
-        makeTestSelection({ source }).collect(CTX),
+        makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX),
+        makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX),
       ]);
       for (const view of tiles) {
         expect(view.status).toBe("unknown");
@@ -656,14 +658,14 @@ describe("test-selection-history", () => {
         entries: [],
       });
       const store = storeOf([first, empty]);
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
       for (
         const tile of [
-          makeTestFlakes({ source }),
-          makeTestSelection({ source }),
+          makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }),
+          makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }),
         ]
       ) {
         const view = await tile.collect(CTX);
@@ -680,7 +682,7 @@ describe("test-selection-history", () => {
       const incompatible = {
         version: 1,
         bucket: "cf-ci-metadata",
-        prefix: TEST_SELECTION_PREFIX,
+        prefix: selectionPrefix(LABS_DATASET),
         counts: {
           [objectName(manifest.generatedAt)]: {
             flaky: 0,
@@ -729,7 +731,7 @@ describe("test-selection-history", () => {
         ]
       ) {
         await Deno.writeTextFile(cacheFile, body);
-        const history = await makeTestSelectionSource({
+        const history = await makeTestSelectionSource(LABS_DATASET, {
           fetchImpl: store.fetchImpl,
           cacheFile,
         }).history();
@@ -745,7 +747,7 @@ describe("test-selection-history", () => {
     it("keeps measurements visible through cache failures and later persists them", async () => {
       const store = storeOf([measurement("2026-09-01T00:00:00.000Z")]);
       const unavailable = join(directory, "missing", "history.json");
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile: unavailable,
       });
@@ -757,7 +759,7 @@ describe("test-selection-history", () => {
       });
       expect(failed.errors).toHaveLength(1);
       expect(failed.errors[0]).toContain("Could not write history cache");
-      const view = await makeTestFlakes({ source }).collect(CTX);
+      const view = await makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX);
       expect(view.status).toBe("warn");
       expect(view.value).toBe("1 flaky test");
       expect(view.extra).toContain("<circle");
@@ -774,7 +776,7 @@ describe("test-selection-history", () => {
       expect(JSON.parse(await Deno.readTextFile(unavailable)).version).toBe(1);
       const directoryCache = join(directory, "directory-cache");
       await Deno.mkdir(directoryCache);
-      const invalid = makeTestSelectionSource({
+      const invalid = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile: directoryCache,
       });
@@ -787,10 +789,10 @@ describe("test-selection-history", () => {
 
     it("leaves the cache intact when listing fails", async () => {
       const store = storeOf([measurement("2026-09-01T00:00:00.000Z")]);
-      await makeTestSelectionSource({ fetchImpl: store.fetchImpl, cacheFile })
+      await makeTestSelectionSource(LABS_DATASET, { fetchImpl: store.fetchImpl, cacheFile })
         .history();
       const persisted = await Deno.readTextFile(cacheFile);
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         cacheFile,
         fetchImpl: () => Promise.reject(new Error("no network")),
       });
@@ -802,13 +804,13 @@ describe("test-selection-history", () => {
   describe("the page behind the tiles", () => {
     it("shows an open page a manifest published after it loaded", async () => {
       const store = storeOf([measurement("2026-09-14T20:00:00.000Z")]);
-      const source = makeTestSelectionSource({
+      const source = makeTestSelectionSource(LABS_DATASET, {
         fetchImpl: store.fetchImpl,
         cacheFile,
       });
-      const pages = livePages(makeTestSelection({ source }).routes ?? []);
+      const pages = livePages(makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).routes ?? []);
       const stream = pages.open(
-        new URL(`http://dashboard/events?page=${TEST_SELECTION_PATH}`),
+        new URL(`http://dashboard/events?page=${testSelectionPath(LABS_DATASET)}`),
       ).body!.getReader();
       const decoder = new TextDecoder();
       const next = async () => decoder.decode((await stream.read()).value);

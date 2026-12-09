@@ -840,15 +840,18 @@ function when(at: number, { now, timeZone }: Now): string {
   return label.padEnd(10);
 }
 
-/** `2026-10-18 14:31Z`. */
-function minute(at: number): string {
+/**
+ * Formats the minute `at` falls in, in UTC: `2026-10-18 14:31Z`, `-` for
+ * none.
+ */
+export function minute(at: number): string {
   return at > 0
     ? new Date(at).toISOString().slice(0, 16).replace("T", " ") + "Z"
     : "-";
 }
 
 /** The comments that are not retracted, oldest first, as the Topic shows them. */
-function presentComments(topic: Topic): TopicComment[] {
+export function presentComments(topic: Topic): TopicComment[] {
   return topic.comments.filter((comment) => !comment.removed).toSorted((a, b) =>
     a.sentAt - b.sentAt
   );

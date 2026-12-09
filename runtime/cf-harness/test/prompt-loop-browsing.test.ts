@@ -570,6 +570,45 @@ describe("prompt-loop with browser sessions", () => {
       ]);
     });
 
+    it("hold a payment card number in a message as a reference, so the model never reads it", async () => {
+      const host = new FakeBrowserHost();
+      const requestBodies: unknown[] = [];
+      const { loop, browsing } = mainLoop(
+        host,
+        [finalTurn("Noted."), finalTurn("Done.")],
+        requestBodies,
+      );
+      let given = false;
+
+      const result = await loop.runPrompt({
+        prompt: "find me blue socks",
+        takeMessages: () => {
+          if (given) return [];
+          given = true;
+          return [{
+            content: "Pay with 4111 1111 1111 1111.",
+            authorizedBy: INTENT,
+          }];
+        },
+      });
+
+      const words = browsing.sessions.consent.intents[1].prompt;
+      const token = words.match(/card-[0-9a-f-]+/)?.[0] ?? "no token";
+      expect(words).toBe(
+        `Pay with [the payment card number the person wrote, ending 1111: ${token}].`,
+      );
+      expect(result.transcript).toContainEqual({
+        role: "user",
+        content: words,
+      });
+      expect(browsing.sessions.cardRef(token)).toMatchObject({
+        digits: "4111111111111111",
+      });
+      expect(JSON.stringify(requestBodies)).toContain(token);
+      expect(JSON.stringify(requestBodies)).not.toContain("4111");
+      expect(JSON.stringify(result.transcript)).not.toContain("4111");
+    });
+
     it("fail the run when a message is given to it without an intent", async () => {
       const { loop } = mainLoop(
         new FakeBrowserHost(),

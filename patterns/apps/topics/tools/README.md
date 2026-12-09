@@ -3,11 +3,12 @@
 `topics.ts` is a command-line client for the team's Topics board, run from a
 labs checkout as `deno task -q topics`. It searches, reads, and writes Topics
 with one command each: `search`, `similar`, `show`, `sync`, `new`, `comment`,
-`body`, `title`, `link`, `unlink`, `mention`, and `unmention`; `watch` shows the
-board live for a person to watch, and `browse` lets a person read and write it.
-`deno task -q topics --help` lists them, and `skills/topics/SKILL.md` is the
-guide to using it; this file is how it works. It is team tooling for this
-pattern, not part of the product's `cf`.
+`body`, `title`, `link`, `unlink`, `mention`, and `unmention`; `follow` waits
+for a change to the Topics it names, for a program to run in the background;
+`watch` shows the board live for a person to watch, and `browse` lets a person
+read and write it. `deno task -q topics --help` lists them, and
+`skills/topics/SKILL.md` is the guide to using it; this file is how it works. It
+is team tooling for this pattern, not part of the product's `cf`.
 
 ## Reads come from a local copy
 
@@ -178,6 +179,49 @@ Topic cited as `top/42`, is a terminal hyperlink. `watch.ts` runs the terminal,
 the session, and the frames an animation needs, drawing only when something
 changes or is still moving, and writing only the rows that changed. The copy is
 saved after every change, so the next command starts from it.
+
+## `follow` waits for a change to the Topics named
+
+`follow.ts` follows the board as `watch` does, over one memory session
+(`live.ts`), and runs `events.ts` each time the board changes, comparing the
+Topics named with what a file the caller names, `--seen`, records of them, read
+afresh each time. The first assembly is the copy brought up to date, so a change
+made since the file was written is found at once. Each change the filter lets
+through is printed and the command exits; each the filter leaves out is recorded
+as seen and the command goes on.
+
+The file is rewritten, by renaming a finished one into place, whenever a Topic
+named differs from what it holds, whether or not that made a change to print. It
+holds each Topic ever recorded whole, by address, as last seen, less its CFC
+labels, with what the display withholds already blanked; a Topic a run does not
+name keeps its entry. A file that is not one `follow` wrote, or that names
+another board, fails the command rather than being taken as empty, which would
+take every change since as seen. The local copy is saved before anything is
+printed, and what is printed is written before the file is, so a run cut short
+before the file is written prints the same changes again rather than none. An
+exclusive lock on a file beside the seen file, its name and `.lock`, is held
+only while the file is read, and while it is read again and rewritten, never
+while anything is printed, so the writes below can record a Topic in it while
+`follow` waits.
+
+A Topic the file does not hold counts as seen as it stands when `follow` first
+reads it. `--seen <file>` on a write records the Topic first, unless the file
+holds it: `new` as filed, its title and body with no comments, links, or
+references, and `comment`, `body`, `title`, `link`, and `unlink` as they read it
+before writing. `show --seen` records each Topic as it printed it, in place of
+what the file holds. A Topic named must be on the board when a run starts; one
+the board stops leading to later, as an entry can for a moment, is passed over
+until it leads there again. A reference is recorded once the Topic it names is
+on the board, and kept while that Topic is away, so it is printed once, when
+that Topic is first there.
+
+A comment or a link records who made it, so the filter can leave out the
+caller's own: those the board shows as written by the agent of the name its
+writes are signed with, `Name (agent)`, or by `Name` alone, as a legacy author
+shows. A rename, a new body, a reference, a retraction, and a link taken back
+record no author. The process ends after a change is printed, which leaves the
+waiting to whatever ran it: a harness that tells an agent when a background
+command exits is told then, with nothing polling in between.
 
 ## `browse` lets a person read and write the board
 

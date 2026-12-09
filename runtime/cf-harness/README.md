@@ -3968,7 +3968,9 @@ step refused and never why a checker did:
    checkers too, on different model families where the provider offers more than
    one. Every action is elevated except a number or date typed into a plain text
    field, outside any form that has a password, one-time-code or card field, by
-   a main agent that holds nothing released to a site.
+   a main agent that holds nothing released to a site. From the same facts, code
+   refuses a value entered into a password field (`type="password"`, or an
+   `autocomplete` of `current-password` or `new-password`).
 4. **Checkers.** The checkers run at once. The goal checker passes the action by
    answering true, and the scam and side-effect checkers by answering false.
 
@@ -3992,16 +3994,19 @@ read-only one needs the main agent's context to hold nothing of the person's,
 since the session sends its sites everything the agent knows. A sign-in has no
 target, so it skips the third step and is always elevated; it copies the
 person's cookies and local storage for the site from their own Weaver profile
-(`weaver-profile`), or first asks them to sign in there (`owner`). A hand-off is
-checked as a sign-in is, before the person is asked to act on the page themself,
-for one of the host's reasons (`sign-in`, `one-time-code`, `challenge`,
-`choice`); it ends when they say they are done or decline, or with the run. The
-host asks in its own words. No agent of the run uses the session until they
-answer, and once they decline, they are not asked for a hand-off on that site
-again in the run. A sign-in from `owner` is asked for in the same way. It is how
-a run gets past what it never does itself, such as paying in another site's
-frame, and it is asked for while the page is still on the session's site and
-shows no frame of a site where the person's state may be.
+(`weaver-profile`), or first asks them to sign in there (`owner`); that is the
+way the person signs in. An agent enters payment details it has as any other
+value, under the checkers, and hands off only a step it cannot take, such as a
+payment form in another site's frame. A hand-off is checked as a sign-in is,
+before the person is asked to act on the page themself, for one of the host's
+reasons other than `sign-in` (`one-time-code`, `challenge`, `choice`); it ends
+when they say they are done or decline, or with the run. The host asks in its
+own words. No agent of the run uses the session until they answer, and once they
+decline, they are not asked for a hand-off on that site again in the run. A
+sign-in from `owner` is asked for in the same way. A hand-off is asked for while
+the page is still on the session's site, before a checkout leaves it, and shows
+no frame of a site where the person's state may be. The `browser` child of the
+older path may still hand off for a sign-in.
 
 The person's consent, an intent over their own words and the standing grant of
 the want the job runs, comes from the job, never from a dialog. The runner reads
@@ -4053,6 +4058,19 @@ does and in which scope (`browses`), and the harness refuses to continue a run
 across that, or to resume one that browsed. A browsing job's report keeps the
 label of all its run read, as `resultLabel`.
 
+A run that browses holds each payment card number the person wrote as a
+reference that no model reads (`src/browsing/card-numbers.ts`): 13 to 19 digits
+that start with 2 to 9, pass the Luhn check, and are grouped as cards print
+them, with one kind of separator; a number written otherwise is not found. In
+the prompt, the standing grant's words, each delivered message, the earlier
+prompts the instructions quote, and a continued run's prompt, the harness
+replaces each number with a reference that names its last four digits; a number
+in words no consent of the run covers becomes words that say what it was. Only
+`browser_act` on a locked-down session enters it, into a card form, under the
+label of the person's words, as an elevated input on a page that code checks
+loaded over verified TLS, before the checkers run and again after. No reader
+agent is handed one.
+
 The words the person gives a run are theirs: the run's model context holds each
 prompt and message, from before the model reads it, as `User(<person>)` with the
 alternative
@@ -4061,8 +4079,8 @@ every site a session of that browsing scope contacts may receive. The browsing
 scope is the want the job runs, or else its conversation's first job, and every
 agent of the run may observe the task's words.
 
-Every result carries CFC labels (`src/cfc-browsing.ts`), pending rulings in the
-CFC specification's §13.13.19. For each site of the page, a result carries the
+Every result carries CFC labels (`src/cfc-browsing.ts`), as the CFC
+specification's §13.13.19 rules. For each site of the page, a result carries the
 unscreened prompt-injection caveat and the prompt-influence caveat, sourced to
 `WebPage(<site>)`. A result also carries its session's label, which only grows:
 the task's words and the caveats of everything sent to the session, and, for a

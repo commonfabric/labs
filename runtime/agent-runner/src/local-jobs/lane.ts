@@ -143,7 +143,6 @@ const BROWSING_CONTEXT_KEYS = ["directCommand", "standingGrants", "person"];
  * job. A field of the wrong shape gives nothing, and more than one standing
  * grant gives none, since a job runs one want.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingInputsOf = (
   job: Pick<LocalJob, "authorizedBy" | "continues" | "request">,
   root: string,
@@ -249,7 +248,6 @@ const browsingProfileOf = (profile: LocalJobProfile): LocalJobProfile => {
  * does not go on from, is told of it: the words the person gave its earlier
  * jobs that browsed, oldest first, each labeled as this job's words are.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 const earlierPromptsFraming = (
   prompts: readonly string[],
 ): string | undefined =>
@@ -503,7 +501,6 @@ const withHanded = (
  * follow-up goes on from the run recorded at `options.continueFrom`, or else
  * starts with `options.earlierPrompts`.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingJobSpecOf = async (
   job: LocalJob,
   profile: LocalJobProfile,
@@ -866,7 +863,6 @@ export class LocalJobLane {
             browses ? "browsing-workspace" : "workspace",
           ),
           signal,
-          // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
           // A message to a job that browses is decided as its task was. One
           // that is ordinary waits, and opens a follow-up.
           takeMessages: (turn: number) =>
@@ -1074,7 +1070,6 @@ export class LocalJobLane {
    * Words need the run when they would not browse without it. What the run's
    * label holds has no part in it.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   async #browsingGoesOn(
     job: LocalJob,
     predecessor: LocalJob,

@@ -62,7 +62,6 @@ export interface BrowsingTierFacts {
  * The page writes accessible names and submit roles, so nothing it says about
  * a control lowers the tier.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingActionTier = (
   facts: BrowsingTierFacts,
 ): BrowsingActionTier => {
@@ -76,12 +75,23 @@ export const browsingActionTier = (
   const { formHas, tag, inputType, autocomplete } = element;
   const plain = (tag === "textarea" ||
     (tag === "input" && PLAIN_INPUT_TYPES.has(inputType?.toLowerCase()))) &&
-    !/(^|\s)(one-time-code|current-password|new-password|cc-[a-z-]+)(\s|$)/i
-      .test(autocomplete ?? "");
+    !browsingIsPasswordField(element) &&
+    !/(^|\s)(one-time-code|cc-[a-z-]+)(\s|$)/i.test(autocomplete ?? "");
   return plain && !formHas.password && !formHas.oneTimeCode && !formHas.card
     ? "ordinary"
     : "elevated";
 };
+
+/**
+ * Whether `element` is a password field, as the page marks it by its type or
+ * its `autocomplete`, which no agent enters a value into: the person signs in
+ * only in their own profile.
+ */
+export const browsingIsPasswordField = (element: BrowserHostElement): boolean =>
+  element.inputType?.toLowerCase() === "password" ||
+  /(^|\s)(current-password|new-password)(\s|$)/i.test(
+    element.autocomplete ?? "",
+  );
 
 /** The checkers an action of `tier` gets. */
 export const browsingCheckersFor = (

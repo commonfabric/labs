@@ -139,7 +139,11 @@ jobs:
           # aggregates it could not read, what stopped it in each, and
           # what to do about it — and the summary below, which is where a
           # person reads a failed run, is built from this log alone.
+          #
+          # Git is what names the checked-out commit, which the manifest
+          # records as the commit its topology was read at.
           deno run --allow-read --allow-env --allow-net --allow-write \
+            --allow-run=git \
             tasks/test-selection-publish.ts --dry-run --out selection \
             "${args[@]}" 2>&1 | tee publish.log
 

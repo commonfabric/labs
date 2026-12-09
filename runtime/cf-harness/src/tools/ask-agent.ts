@@ -156,7 +156,6 @@ export const askAgentTool: HarnessToolDefinition<
     ) {
       return refuse("values is a list of value references");
     }
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     const asked = context.toolInputCfcLabel?.confidentiality ?? [];
     let spec: BrowsingAgentSpec;
     if (role === "research") {
@@ -321,7 +320,6 @@ export const askAgentTool: HarnessToolDefinition<
         },
       };
     }
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // A site can spell words, so only an answer without one is inert, and
     // the holder of a URL reference learns its site.
     const hasSitePath = typedAnswerSchemaHas(schema, "site") ||

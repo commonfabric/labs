@@ -3187,6 +3187,142 @@ test("runCfHarnessCli gives the run's main agent an embedder's browser sessions,
   assertEquals(context, undefined);
 });
 
+test("runCfHarnessCli gives a run that browses its prompt and instructions with each payment card number held as a reference, and an ordinary run its words as written", async () => {
+  const { io } = createIoBuffers();
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const PROMPT = "Buy socks on amazon.com with 4111 1111 1111 1111";
+  const EARLIER = "> Buy them with 5555 5555 5555 4444";
+  const run = async (browses: boolean) => {
+    let given: RunHarnessPromptOptions | undefined;
+    let createdOptions: Record<string, unknown> | undefined;
+    await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        PROMPT,
+        "--system-prompt",
+        EARLIER,
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        ...(browses
+          ? {
+            browserHost,
+            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          }
+          : {}),
+        createPromptLoop: (options) => {
+          createdOptions = options as Record<string, unknown>;
+          return {
+            runPrompt: (options) => {
+              given = options;
+              return Promise.reject(new Error("the loop stops here"));
+            },
+            runTranscript: () =>
+              Promise.reject(new Error("unexpected resume path")),
+          };
+        },
+      },
+    );
+    return {
+      given,
+      browsing: (createdOptions?.engine as { browsing?: BrowsingAccess })
+        ?.browsing,
+    };
+  };
+
+  const browsing = await run(true);
+  const ordinary = await run(false);
+
+  const prompt = browsing.given?.prompt ?? "";
+  const token = prompt.match(/card-[0-9a-f-]+/)?.[0] ?? "no token";
+  assertEquals(
+    prompt,
+    `Buy socks on amazon.com with [the payment card number the person wrote, ending 1111: ${token}]`,
+  );
+  assertEquals(browsing.given?.openingResearchTask, prompt);
+  assertEquals(browsing.browsing?.sessions.consent.intents[0].prompt, prompt);
+  assertEquals(
+    browsing.browsing?.sessions.cardRef(token)?.digits,
+    "4111111111111111",
+  );
+  const instructions = browsing.given?.systemPrompt ?? "";
+  assertStringIncludes(
+    instructions,
+    "[the payment card number the person wrote, ending 4444, which this run cannot enter]",
+  );
+  assertEquals(instructions.includes("5555"), false);
+  assertEquals(ordinary.given?.prompt, PROMPT);
+  assertStringIncludes(ordinary.given?.systemPrompt ?? "", EARLIER);
+});
+
+test("runCfHarnessCli refuses to start a run that browses when it is handed a screen snapshot, and starts one that does not browse", async () => {
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const run = async (browses: boolean) => {
+    const { io, stderr } = createIoBuffers();
+    let started = false;
+    const exitCode = await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Find the opening hours",
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        quotedContext: { screen: "card 4111 1111 1111 1111" },
+        ...(browses
+          ? {
+            browserHost,
+            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          }
+          : {}),
+        createPromptLoop: () => ({
+          runPrompt: () => {
+            started = true;
+            return Promise.reject(new Error("the loop stops here"));
+          },
+          runTranscript: () =>
+            Promise.reject(new Error("unexpected resume path")),
+        }),
+      },
+    );
+    return { exitCode, started, stderr: stderr.join("") };
+  };
+
+  const browsing = await run(true);
+  const ordinary = await run(false);
+
+  assertEquals(browsing.exitCode, 1);
+  assertEquals(browsing.started, false);
+  assertStringIncludes(
+    browsing.stderr,
+    "a run that browses is given the person's words and nothing else of theirs",
+  );
+  assertEquals(ordinary.started, true);
+});
+
 test("runCfHarnessCli executes the prompt loop and prints result metadata", async () => {
   const { io, stdout, stderr } = createIoBuffers();
   let createdOptions: Record<string, unknown> | undefined;

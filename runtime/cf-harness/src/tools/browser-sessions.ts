@@ -12,10 +12,10 @@ import type { JSONSchema } from "@commonfabric/api";
 import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 
 import {
-  BROWSER_HOST_HANDOFF_REASONS,
   BROWSER_HOST_LOAD_STATES,
   BROWSER_HOST_SESSION_KINDS,
   BROWSER_HOST_SIGN_IN_SOURCES,
+  type BrowserHostHandoffReason,
   type BrowserHostPage,
   type BrowserHostSessionKind,
 } from "../contracts/browser-host.ts";
@@ -93,6 +93,17 @@ const ACTIONS = [
   "hand-off",
 ] as const;
 
+/**
+ * The reasons the main agent may hand a page to the person for: every one of
+ * the host's but `sign-in`, since the person signs in through `sign-in` from
+ * `owner`, in their own profile.
+ */
+const HAND_OFF_REASONS = [
+  "one-time-code",
+  "challenge",
+  "choice",
+] as const satisfies readonly BrowserHostHandoffReason[];
+
 /** The fields each action reads, beyond the action. */
 const ACTION_FIELDS: Record<typeof ACTIONS[number], readonly string[]> = {
   open: ["kind", "url", "urlRef", "purpose"],
@@ -145,9 +156,9 @@ const INPUT_SCHEMA: JSONSchema = {
     },
     reason: {
       type: "string",
-      enum: [...BROWSER_HOST_HANDOFF_REASONS],
+      enum: [...HAND_OFF_REASONS],
       description:
-        "For hand-off: why the person is asked. sign-in: the page wants them signed in; one-time-code: it wants a code sent to them; challenge: it wants a person to prove they are one; choice: the next step is theirs, as paying is.",
+        "For hand-off: why the person is asked. one-time-code: the page wants a code sent to them; challenge: it wants a person to prove they are one; choice: the next step is theirs, as paying in another site's frame is.",
     },
     purpose: {
       type: "string",
@@ -168,7 +179,7 @@ export const browserSessionsTool: HarnessToolDefinition<
     toolId: "browser_sessions",
     title: "Browser Sessions",
     description:
-      "Manage this run's browser sessions, which you never see: open one (read-only, which keeps nothing and may visit any site, or locked-down, bound to one https site and able to hold the person's sign-in), list them, locate one (where its page is, and whether it is away from its site), close one, sign a locked-down one in, or hand a locked-down one's page to the person and wait for them. Opening a locked-down session, signing one in, and handing one off are checked by agents before they happen, and sessions open and close only while you hold nothing of the person's accounts and nothing released to a site. Hand a session to an agent with ask_agent.",
+      "Manage this run's browser sessions, which you never see: open one (read-only, which keeps nothing and may visit any site, or locked-down, bound to one https site and able to hold the person's sign-in), list them, locate one (where its page is, and whether it is away from its site), close one, sign a locked-down one in, or hand a locked-down one's page to the person, for a step you cannot take yourself, and wait for them. Opening a locked-down session, signing one in, and handing one off are checked by agents before they happen, and sessions open and close only while you hold nothing of the person's accounts and nothing released to a site. Hand a session to an agent with ask_agent.",
     effectClass: "side-effect",
     inputSchema: INPUT_SCHEMA,
     tags: ["browser", "browsing"],
@@ -428,9 +439,7 @@ export const browserSessionsTool: HarnessToolDefinition<
         const from = BROWSER_HOST_SIGN_IN_SOURCES.find((known) =>
           known === input.from
         );
-        const reason = BROWSER_HOST_HANDOFF_REASONS.find((known) =>
-          known === input.reason
-        );
+        const reason = HAND_OFF_REASONS.find((known) => known === input.reason);
         const perform = from !== undefined
           ? (deps: BlindActionDeps) =>
             performSignIn(deps, { session, from, purpose })
@@ -442,9 +451,7 @@ export const browserSessionsTool: HarnessToolDefinition<
           return refuse(
             action === "sign-in"
               ? "sign-in requires from, weaver-profile or owner"
-              : `hand-off requires a reason: ${
-                BROWSER_HOST_HANDOFF_REASONS.join(", ")
-              }`,
+              : `hand-off requires a reason: ${HAND_OFF_REASONS.join(", ")}`,
           );
         }
         const deps = browsingActionDeps(context, access, true);
