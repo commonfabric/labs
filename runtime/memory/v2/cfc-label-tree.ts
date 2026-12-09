@@ -230,12 +230,14 @@ const CLASS_NUMBERS = new Map<unknown, number>(
 
 /**
  * Whether `value` is one a row's name can hold for a member of an entry: a
- * string, a finite number, a boolean or `null`, each of which JSON writes
- * and reads back as the same value.
+ * string, a finite number other than negative zero, a boolean or `null`,
+ * each of which JSON writes and reads back as the same value. JSON writes
+ * negative zero as `0`.
  */
 const isRowMemberValue = (value: unknown): boolean =>
   value === null || typeof value === "string" || typeof value === "boolean" ||
-  (typeof value === "number" && Number.isFinite(value));
+  (typeof value === "number" && Number.isFinite(value) &&
+    !Object.is(value, -0));
 
 /**
  * The member name of the row that holds entries with `members` beside their
@@ -340,14 +342,18 @@ export const labelTreeDefect = (
     return true;
   };
   // A stack of the nodes still to check, so a tree of any depth is checked
-  // without a call for each level.
+  // without a call for each level. A node reached a second time is a node
+  // of no tree: stored JSON cannot hold one, and a value in memory that
+  // holds a node beneath itself would be walked without end.
   const pending: Readonly<Record<string, unknown>>[] = [labelMap.rows];
+  const visited = new Set<unknown>([labelMap.rows]);
   while (pending.length > 0) {
     const node = pending.pop()!;
     for (const member of Object.keys(node)) {
       const value = node[member];
       if (member.charCodeAt(0) === CHILD) {
-        if (!isPlainObject(value)) return "tree-node";
+        if (!isPlainObject(value) || visited.has(value)) return "tree-node";
+        visited.add(value);
         pending.push(value);
         continue;
       }

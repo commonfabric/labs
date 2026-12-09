@@ -20,6 +20,7 @@ import {
   respellBareDidEnvelope,
   retireBareDidLabels,
   runDocumentMigration,
+  UnrewritableDocumentError,
 } from "../v2/cfc-bare-did-migration.ts";
 import { applyCommit, close, type Engine, open, read } from "../v2/engine.ts";
 import { restoreBranch } from "../v2/history.ts";
@@ -471,20 +472,20 @@ describe("cfc-bare-did-migration", () => {
         ).toBeUndefined();
       });
 
-      it("returns `undefined` for an envelope whose tree holds by reference a label that, respelled, nests deeper than a tree holds one inline", () => {
+      it("throws an `UnrewritableDocumentError` for an envelope whose tree holds by reference a label that, respelled, nests deeper than a tree holds one inline", () => {
         let nested: unknown = "deep";
         for (let level = 0; level < 100; level++) nested = [nested];
         const held = { $ref: "cid:fid1:deepdeepdeep" };
 
-        expect(
+        expect(() =>
           respellBareDidEnvelope(
             treeEnvelope({ deepdeep: held }, { k9: "deepdeep" }),
             (ref) =>
               ref === held.$ref
                 ? { confidentiality: [OWNER, nested] }
                 : undefined,
-          ),
-        ).toBeUndefined();
+          )
+        ).toThrow(UnrewritableDocumentError);
       });
 
       it("returns `undefined` for an envelope whose tree no reader can produce labels from", () => {
@@ -727,6 +728,44 @@ describe("cfc-bare-did-migration", () => {
         expect(valueOf("of:a")).toEqual({ stale: false });
         expect(valueOf("of:b")).toEqual({ stale: true, broken: true });
         expect(valueOf("of:c")).toEqual({ stale: false });
+        expect(isMigrationDone(engine, freshen.name)).toBe(true);
+      });
+
+      it("rewrites every other instance of a batch whose rewrite throws an `UnrewritableDocumentError` for one, reports it once with the reason, and marks the store done", async () => {
+        commit([
+          set("of:a", { stale: true }),
+          set("of:b", { stale: true, broken: true }),
+          set("of:c", { stale: true, refused: true }),
+          set("of:d", { stale: true }),
+        ]);
+        // The store refuses the batch for `of:c`, so the walk reads each
+        // instance of it a second time.
+        const unable: DocumentMigration = {
+          ...freshen,
+          rewrite: (document) => {
+            const value = document.value as {
+              broken?: boolean;
+              refused?: boolean;
+            };
+            if (value.broken === true) {
+              throw new UnrewritableDocumentError("cannot be freshened");
+            }
+            return value.refused === true
+              ? [{ op: "replace", path: "/value/missing/deep", value: 1 }]
+              : freshen.rewrite(document, () => undefined);
+          },
+        };
+
+        const report = await runDocumentMigration(engine, unable);
+
+        expect(report.done).toBe(true);
+        expect(report.rewritten).toBe(2);
+        expect(
+          report.skipped.map(({ id, reason }) => [id, reason]).slice(0, 1),
+        ).toEqual([["of:b", "cannot be freshened"]]);
+        expect(report.skipped.map(({ id }) => id)).toEqual(["of:b", "of:c"]);
+        expect(valueOf("of:b")).toEqual({ stale: true, broken: true });
+        expect(valueOf("of:d")).toEqual({ stale: false });
         expect(isMigrationDone(engine, freshen.name)).toBe(true);
       });
 
