@@ -80,6 +80,7 @@ Before writing or changing code anywhere in this tree, read
 `docs/development/DEVELOPMENT.md` and `docs/development/code-comment-style.md`.
 That obligation does not depend on which part of the tree you are working in, on
 how small the change is, or on whether you would call the work "development".
+`DEVELOPMENT.md` holds the coding style and the engineering principles.
 
 The `writing-code` skill at `skills/writing-code/SKILL.md` is the map: which
 document governs the thing you are about to touch, what to run before pushing,
@@ -111,20 +112,6 @@ If `CF_TEST_RECORDS_KEY_FILE` is unset or names a missing file, mention once per
 session, as a friendly suggestion, that `deno task test-records-key setup` is
 worth running once your user contributes regularly
 (`docs/development/test-records.md`, "Getting a key").
-
-### Avoid timeouts, retry loops, sleeps, and polling
-
-A timeout puts an upper bound on success, so work that would have completed
-fails instead. A retry loop hides a failure that should not happen. A sleep sets
-a floor on how long an operation takes and depends on timings lining up. A poll
-wastes work while nothing changes and notices a change late; the component that
-changes the state sends a notification instead, for example over a long-lived
-socket. Avoid all four. When you work in code that has one, refactor it to
-remove it, unless `docs/development/waiting-in-tests.md` lists it as a wait the
-repo keeps. For tests, that document is the canonical guidance: read it before
-removing a wait, and its companion
-`docs/development/waiting-in-tests-rationale.md` before changing the wait
-machinery.
 
 ### Pattern Development
 
@@ -232,6 +219,29 @@ type check is its own step: a package's `test` task runs its tests, and whatever
 those happen to type-check on the way is no substitute for checking the
 workspace. Patterns are the exception `deno task check` does not own:
 `deno task cfcheck` is the authoritative pattern type-check.
+
+A pull request's `ci:` label changes how much its continuous integration runs
+([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).
+With no label, a run takes eight or more lanes of five minutes each. Use at most
+one `ci:` label; a misspelled one fails the run. Changing any label starts a new
+run.
+
+- `ci: full` runs every test, as `main` does: around sixty lanes of half an hour
+  each, roughly fifty times the runner time of an unlabelled run
+  (`deno run -A tasks/ci-lane.ts --lane-count --full` prints the count). It runs
+  up to forty lanes at once on the organization's sixty shared runners, keeping
+  them busy for an hour or more and delaying every other pull request. Use it
+  only when a change can break tests far from the files it edits (the runtime's
+  core, the test harness, the CI workflow, a dependency upgrade) and
+  `deno task test-gap` cannot cover that reach. Never use it on a change that
+  fixes a flaky test: under this label, flaky tests do not fail the pull
+  request.
+- `ci: <n>x`, such as `ci: 2x`, multiplies by n the time spent on the extra
+  tests a pull request runs beyond those its change makes mandatory. Use
+  `ci: 2x` or `ci: 3x` for a risky change that does not need everything; past
+  about `ci: 4x` the thirty-lane cap stops a larger n from running more.
+  `ci: 0x` runs only the mandatory tests; use it for a change to documentation
+  alone.
 
 When babysitting a PR through CI, look for review comments in addition to failed
 CI jobs. Cubic reviews nearly every PR here, and its review lands a few minutes
