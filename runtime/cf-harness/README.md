@@ -4183,18 +4183,39 @@ applies them in this order:
    did not complete, and `refused` when the command host refused it or had no
    source to search, when a hit has no label, and when a clause of the hits'
    joined label is neither a caveat nor one that holds the person's `User` atom.
-   A need for which nothing is found, in a search in which a source that was
-   asked did not answer, is `failed` too, whether the search had no hits or the
-   finder found nothing in them: the value may be in that source. A source did
-   not answer when its `source_status` row says it raised, ran out of time, had
-   no store to read, warned that it could not answer, or had no provider. That
-   it had no store may be the reason in its status or one of the row's `notes`
-   (`no_instance_state_dir`, `no_db_path`, `no_file_cabinet`, `no_channel`,
-   `no_configured_connection`). A row with hits has answered whatever its
-   status, and so has a row with any other note or warning. A `skipped:` row for
-   a source left out of the search was not asked. A status the tool does not
-   recognise reads as an answer, so a reason CFS adds later leaves `none` where
-   `failed` is due. CFS, the command host, searches only the person's own
+   `none` says that the search read every source it asked and the need is in
+   none of them. A need for which nothing is found, in a search that did not
+   read every source it asked, is `failed` too, whether the search had no hits
+   or the finder found nothing in them: the value may be in a source that was
+   not read. The receipt's reason is `source-unanswered` where some source was
+   read and `source-unread` where none was, which includes a search that sends
+   no `source_status`. The tool reads each `source_status` row by its status and
+   notes alone:
+   - **Not asked:** `skipped:filtered_out`, `skipped:not_searchable`,
+     `skipped:scaffold` and `skipped:not_indexed`, and the retrieval index's own
+     row (`loom.retrieval-index`) where it carries the note
+     `umbrella_fallback_served`, since the stores were then searched in its
+     place and their rows say what was read.
+   - **Read:** `ok`; `note:` followed by notes joined with `+`; and
+     `warning:filter_ignored`, `warning:malformed_hits` and
+     `warning:index_lagging`. Each note, in the status or in the row's `notes`,
+     must be one a source that was read carries: `filter_ignored`,
+     `filter_axis`, `indexed_through`, `not in the index`,
+     `umbrella_fallback_served`, `chat_metadata_unavailable` or
+     `replies_unreadable`, by the part before its first colon.
+   - **Not read:** every other row. That covers a source that raised, ran out of
+     time, had no store or no provider, or warned that it could not answer; one
+     that says it was not read, such as `note:operator_disabled`,
+     `note:sync_state_unreadable` and `note:no_catalog`; and a status or note
+     the tool does not know, so one CFS adds later leaves `failed` where `none`
+     may be due and never `none` where a source was not read.
+
+   The count of hits on a row does not enter. A connector's row carries the
+   worst status of its collections, so a row with hits and a failing status
+   holds a collection that was not read: its hits may support a release, and
+   they do not support `none`. The owner ruled on 2026-12-08 for the "stricter
+   reading" of nothing found; which rows count as read is this implementation's
+   reading of that ruling. CFS, the command host, searches only the person's own
    connector sources for a browsing run
    (`docs/specs/agent-browsing-sessions.md`). The tool checks each hit's label
    all the same: where one is someone else's too, its clauses stay on the error,

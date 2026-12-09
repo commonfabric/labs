@@ -712,7 +712,12 @@ owner ruled on 2026-12-08 that the tool ships with no flag, as the browsing
 rules did under the direction recorded above. A need that ends with nothing
 found carries no evidence and is not counted toward the eight; the section does
 not say whether it should be, and the owner ruled on the same day that it is not
-counted for now. Neither ruling makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
+counted for now. `none` is answered only where the search read every source it
+asked; otherwise nothing found is `failed`. The section has two outcomes and
+does not say what a search that read less than it asked answers; the owner ruled
+on 2026-12-08 for the "stricter reading", and which `source_status` rows count
+as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
+this implementation's reading of it. No ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
 regenerated at a commit that holds the section.
 
 The labels and provenance of `web_fetch` in runs that do not browse

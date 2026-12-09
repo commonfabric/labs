@@ -324,19 +324,23 @@ export const stateNeedTool: HarnessToolDefinition<
       hits.push(read.shown);
       join(searched, read.confidentiality);
     }
-    // Nothing found in a search in which a source that was asked did not
-    // answer does not say the person has no such data: the value may be in
-    // that source.
-    const unanswered = isObjectNotArray(outputs.source_status) &&
-      Object.values(outputs.source_status).some(sourceDidNotAnswer);
-    if (hits.length === 0) {
-      if (unanswered) {
-        return unsearched(
-          "failed",
+    // Nothing found says the person has no such data only where every source
+    // the search asked was read: the value may be in one that was not.
+    const unread = unreadSources(outputs.source_status);
+    const notRead = async (
+      searched: readonly CfcConfClause[] = [],
+    ): Promise<StateNeedToolOutput> => {
+      const [reason, message] = unread === "all"
+        ? ["source-unread", "no source the search asked was read"] as const
+        : [
           "source-unanswered",
-          "a source did not answer the search",
-        );
-      }
+          "a source the search asked was not read",
+        ] as const;
+      await record("failed", { reason });
+      return fail("failed", message, outcomeLabel(searched));
+    };
+    if (hits.length === 0) {
+      if (unread !== "none") return notRead();
       await record("none");
       return none();
     }
@@ -366,14 +370,7 @@ export const stateNeedTool: HarnessToolDefinition<
       ? { value: finder.value.value }
       : undefined;
     if (candidate === undefined) {
-      if (unanswered) {
-        await record("failed", { reason: "source-unanswered" });
-        return fail(
-          "failed",
-          "a source did not answer the search",
-          outcomeLabel(derived),
-        );
-      }
+      if (unread !== "none") return notRead(derived);
       await record("none");
       return none(derived);
     }
@@ -448,60 +445,100 @@ export const stateNeedTool: HarnessToolDefinition<
 };
 
 /**
- * The reasons with which CFS's search says a source's store is not there to
- * read, as a note on its row or after `note:` in its status, and the
- * `warning:` reasons with which it says a source could not answer. CFS keeps
- * the same sets to tell a search that ran from one that did not
- * (`search_reachability.py` there). A reason that is in neither reads as an
- * answer, so a reason CFS adds later leaves `none` where `failed` is due and
- * refuses nothing.
+ * The statuses with which CFS's search says a source was not asked: it was
+ * left out of the sources the search named, or cannot be searched.
  */
-const ABSENT_STORE = new Set([
-  "no_instance_state_dir",
-  "no_db_path",
-  "no_file_cabinet",
-  "no_channel",
-  "no_configured_connection",
-]);
-const NO_ANSWER_WARNINGS = new Set([
-  "auth_expired",
-  "store_busy",
-  "timeout",
-  "collection_mismatch",
-  "index_unavailable",
+const UNASKED = new Set([
+  "skipped:filtered_out",
+  "skipped:not_searchable",
+  "skipped:scaffold",
+  "skipped:not_indexed",
 ]);
 
 /**
- * Helper for {@link stateNeedTool}, which says whether a `source_status` row
- * is of a source that was asked and gave no answer: it raised
- * (`hard_error:`), ran out of time (`timeout:`), had no store to read, warned
- * that it could not answer, or was asked and had no provider that could run
- * (`skipped:no_provider`, `skipped:provider_error:`). A row with hits has
- * answered whatever its status, since a connector's row carries the worst
- * status of its collections. `ok`, `note:` and the other `warning:` rows are
- * answers, and the other `skipped:` rows are of sources that were not asked.
+ * The retrieval index's own row, and the note it carries when the stores
+ * were searched in its place: the row then says which tier served, and the
+ * stores' own rows say what was read.
  */
-const sourceDidNotAnswer = (row: unknown): boolean => {
-  if (!isObjectNotArray(row) || typeof row.status !== "string") return false;
-  if (typeof row.hits === "number" && row.hits > 0) return false;
-  const { status } = row;
-  const colon = status.indexOf(":");
-  const reason = colon < 0 ? "" : status.slice(colon + 1);
+const INDEX_SOURCE = "loom.retrieval-index";
+const FALLBACK_SERVED = "umbrella_fallback_served";
+
+/**
+ * The `warning:` reasons with which a source says it answered, and the notes
+ * a source that was read may carry, each by the part before its first colon.
+ */
+const READ_WARNINGS = new Set([
+  "filter_ignored",
+  "malformed_hits",
+  "index_lagging",
+]);
+const READ_NOTES = new Set([
+  "filter_ignored",
+  "filter_axis",
+  "indexed_through",
+  "not in the index",
+  FALLBACK_SERVED,
+  "chat_metadata_unavailable",
+  "replies_unreadable",
+]);
+
+/** The part of `text` before its first colon, and the rest. */
+const headOf = (text: string): [string, string] => {
+  const colon = text.indexOf(":");
+  return colon < 0 ? [text, ""] : [text.slice(0, colon), text.slice(colon + 1)];
+};
+
+/**
+ * Helper for {@link unreadSources}, which reads one `source_status` row of
+ * CFS's search (`connectors/search.py` there) as of a source that was asked
+ * and read, one that was asked and not read, or one that was not asked.
+ *
+ * A source was read where its row says so in a form this module knows: `ok`,
+ * a `note:` or a `warning:` of {@link READ_WARNINGS}, with no note outside
+ * {@link READ_NOTES}. Every other row of a source that was asked reads as not
+ * read, so a status or note CFS adds later leaves `failed` where `none` may be
+ * due, and never `none` where a source was not read. The count of hits does
+ * not enter: a connector's row carries the worst status of its collections,
+ * so one with hits and a failing status holds a collection that was not read.
+ */
+const sourceReading = (
+  id: string,
+  row: unknown,
+): "read" | "unread" | "unasked" => {
+  if (!isObjectNotArray(row) || typeof row.status !== "string") return "unread";
+  const notes: unknown[] = Array.isArray(row.notes) ? row.notes : [];
   if (
-    ABSENT_STORE.has(reason) ||
-    (Array.isArray(row.notes) &&
-      row.notes.some((note) =>
-        typeof note === "string" && ABSENT_STORE.has(note)
-      ))
+    UNASKED.has(row.status) ||
+    (id === INDEX_SOURCE && notes.includes(FALLBACK_SERVED))
   ) {
-    return true;
+    return "unasked";
   }
-  if (status.startsWith("warning:")) {
-    return NO_ANSWER_WARNINGS.has(reason.split(":", 1)[0]);
+  const [form, reason] = headOf(row.status);
+  if (form === "warning") {
+    if (!READ_WARNINGS.has(headOf(reason)[0])) return "unread";
+  } else if (form === "note") {
+    for (const note of reason.split("+")) notes.push(note);
+  } else if (row.status !== "ok") {
+    return "unread";
   }
-  return status.startsWith("hard_error:") || status.startsWith("timeout:") ||
-    status === "skipped:no_provider" ||
-    status.startsWith("skipped:provider_error");
+  return notes.every((note) =>
+      typeof note === "string" && READ_NOTES.has(headOf(note)[0])
+    )
+    ? "read"
+    : "unread";
+};
+
+/**
+ * Helper for {@link stateNeedTool}, which says how many of the sources a
+ * search asked were not read, from its `source_status`: `none` of them, `some`
+ * or `all`. A search that names no source it read has read none.
+ */
+const unreadSources = (sourceStatus: unknown): "none" | "some" | "all" => {
+  const readings = isObjectNotArray(sourceStatus)
+    ? Object.entries(sourceStatus).map(([id, row]) => sourceReading(id, row))
+    : [];
+  if (!readings.includes("read")) return "all";
+  return readings.includes("unread") ? "some" : "none";
 };
 
 /**

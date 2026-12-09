@@ -92,23 +92,26 @@ const card = (confidentiality: unknown[] = [OWNER]) => ({
   ifc: { confidentiality },
 });
 
-/** A command host answering every search with `hits`. */
+/**
+ * A command host answering every search with `hits`, and with the row of one
+ * source that was read.
+ */
 const answering = (hits: unknown[]): CommandHost =>
-  startCommandHost({
-    run: () => Response.json({ ok: true, outputs: { hits } }),
-  });
+  answeringWith(hits, [{ status: "ok", hits: hits.length }]);
+
+/** One row of a search's `source_status`, in the shapes CFS sends. */
+type StatusRow =
+  | string
+  | { id?: string; status: string; notes?: readonly string[]; hits?: number };
 
 /**
  * A command host answering every search with `hits` and one status row for
- * each of `statuses`, in the shapes CFS sends: a status string, a count of
- * hits and, for some, notes.
+ * each of `statuses`: a status string, a count of hits and, for some, notes
+ * and the id of the source.
  */
 const answeringWith = (
   hits: unknown[],
-  statuses: readonly (
-    | string
-    | { status: string; notes?: readonly string[]; hits?: number }
-  )[],
+  statuses: readonly StatusRow[],
 ): CommandHost =>
   startCommandHost({
     run: () =>
@@ -117,43 +120,70 @@ const answeringWith = (
         outputs: {
           hits,
           source_status: Object.fromEntries(
-            statuses.map((row, index) => [
-              `source.${index}`,
-              typeof row === "string"
-                ? { status: row, hits: 0 }
-                : { hits: 0, ...row },
-            ]),
+            statuses.map((row, index) => {
+              const { id = `source.${index}`, ...rest } = typeof row ===
+                  "string"
+                ? { status: row }
+                : row;
+              return [id, { hits: 0, ...rest }];
+            }),
           ),
         },
       }),
   });
 
-/**
- * The rows CFS sends a browsing run for a search every source it asked
- * answered: the sources asked, and one row for each connector left out.
- */
-const ANSWERED = [
+/** A row of a source that was asked and read, in each form CFS sends. */
+const READ: readonly StatusRow[] = [
   "ok",
-  "note:operator_disabled",
+  { status: "ok", hits: 3 },
+  "note:filter_ignored:since",
+  "note:filter_axis:observed+chat_metadata_unavailable",
+  { status: "note:replies_unreadable", notes: ["replies_unreadable"] },
   "warning:filter_ignored:person_ref",
-  "skipped:filtered_out",
-  "skipped:not_searchable",
-  "skipped:scaffold",
-  // A connector's row carries the worst status of its collections, so one
-  // with hits has answered whatever its status.
-  { status: "hard_error:PermissionError", hits: 2 },
-  { status: "timeout:15s", hits: 1 },
-] as const;
+  "warning:malformed_hits:2",
+  "warning:index_lagging",
+  {
+    status: "ok",
+    notes: [
+      "not in the index",
+      "indexed_through:2026-12-08T00:00:00Z",
+      "umbrella_fallback_served",
+    ],
+  },
+];
 
-/** A row of a source that was asked and did not answer, in each form. */
-const UNANSWERED = [
+/** A row of a source the search did not ask, in each form CFS sends. */
+const UNASKED: readonly StatusRow[] = [
+  {
+    status: "skipped:filtered_out",
+    notes: ["not in --sources filter; remove the filter to include"],
+  },
+  { status: "skipped:not_searchable", notes: ["connector has no collections"] },
+  "skipped:scaffold",
+  "skipped:not_indexed",
+  // The retrieval index's own row, when the stores were searched in its place.
+  {
+    id: "loom.retrieval-index",
+    status: "skipped:unsupported_request",
+    notes: ["deep", "umbrella_fallback_served"],
+  },
+];
+
+/**
+ * A row of a source that was asked and not read, in each form: one that did
+ * not answer, one that says it read nothing, and one the tool does not know.
+ */
+const UNREAD: readonly StatusRow[] = [
   "hard_error:PermissionError",
+  "hard_error:fanout_no_result",
   "timeout:15s",
+  "timeout:caller deadline",
   "warning:auth_expired",
   "warning:store_busy:locked",
   "warning:timeout",
   "warning:collection_mismatch",
   "warning:index_unavailable",
+  "warning:person_scope_error",
   "note:no_db_path",
   "note:no_file_cabinet",
   "note:no_channel",
@@ -161,7 +191,33 @@ const UNANSWERED = [
   { status: "ok", notes: ["no_instance_state_dir"] },
   "skipped:provider_error:boom",
   "skipped:no_provider",
-] as const;
+  // A source that says it was not read.
+  { status: "note:operator_disabled", notes: ["operator_disabled"] },
+  { status: "note:sync_state_unreadable", notes: ["sync_state_unreadable"] },
+  "note:no_catalog",
+  "note:catalog_unreadable",
+  "note:source_store_error:locked",
+  "note:filter_ignored:since+operator_disabled",
+  { status: "ok", notes: ["operator_disabled"] },
+  // A connector's row carries the worst status of its collections, so one
+  // with hits holds a collection that was not read.
+  { status: "hard_error:PermissionError", hits: 2 },
+  { status: "timeout:15s", hits: 1 },
+  // The index's statuses on the row of any other source, and on its own row
+  // where the stores were not searched in its place.
+  "skipped:unsupported_request",
+  "skipped:person_scope_unresolved",
+  {
+    id: "loom.retrieval-index",
+    status: "hard_error:retrieval_index_unavailable",
+  },
+  // What the tool does not know.
+  "later:unknown",
+  "note:later_unknown",
+  "warning:later_unknown",
+  "skipped:later_unknown",
+  "",
+];
 
 /** The need of "find a dentist near my office". */
 const OFFICE: StateNeedToolInput = {
@@ -480,32 +536,24 @@ describe("state_need", () => {
 
   it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
     await using empty = answering([]);
-    await using answered = answeringWith([], ANSWERED);
+    await using read = answeringWith([], [...READ, ...UNASKED]);
     await using full = answering([card()]);
-    await using fullAnswered = answeringWith([card()], ANSWERED);
-    // A row the tool cannot read, and a status it does not know, read as
-    // answers: they refuse nothing.
-    await using unknown = startCommandHost({
-      run: () =>
-        Response.json({
-          ok: true,
-          outputs: {
-            hits: [],
-            source_status: { a: "down", b: { status: "later:unknown" } },
-          },
-        }),
-    });
+    await using fullRead = answeringWith([card()], [...READ, ...UNASKED]);
     const outcomes = [
-      await state(unknown.url, OFFICE),
       await state(empty.url, OFFICE),
-      await state(answered.url, OFFICE),
-      await state(fullAnswered.url, OFFICE, { found: { found: false } }),
+      await state(read.url, OFFICE),
+      await state(fullRead.url, OFFICE, { found: { found: false } }),
       await state(full.url, OFFICE, { found: { found: false } }),
       await state(full.url, OFFICE, {
         found: { found: true, value: "1 Main St, 94110 San Francisco" },
       }),
       await state(full.url, OFFICE, { found: "94110" }),
     ];
+    // Each form of a row that was read, beside no other.
+    for (const row of READ) {
+      await using alone = answeringWith([], [row]);
+      outcomes.push(await state(alone.url, OFFICE));
+    }
 
     for (const { output } of outcomes) {
       const { outputId: _, ...rest } = output;
@@ -533,37 +581,41 @@ describe("state_need", () => {
     );
   });
 
-  it("answers failed, and not none, when nothing was found and a source that was asked did not answer", async () => {
-    for (const row of UNANSWERED) {
-      // Beside rows of sources that answered or were not asked.
-      await using hitless = answeringWith([], [...ANSWERED, row]);
-      await using full = answeringWith([card()], [...ANSWERED, row]);
+  /** What a need that failed for a source answers, whatever the source. */
+  const FAILED = {
+    outputId: expect.any(String),
+    message: expect.any(String),
+    status: "error",
+    code: "failed",
+    cfc: {
+      observedLabel: {
+        confidentiality: [{
+          anyOf: [
+            OWNER,
+            browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+          ],
+        }],
+        integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }],
+      },
+    },
+  };
+
+  it("answers failed, and not none, when nothing was found and a source that was asked was not read", async () => {
+    for (const row of UNREAD) {
+      // Beside rows of sources that were read or were not asked.
+      const rows = [...READ, ...UNASKED, row];
+      await using hitless = answeringWith([], rows);
+      await using full = answeringWith([card()], rows);
       const outcomes = [
         await state(hitless.url, OFFICE),
-        // The value may be in the source that did not answer.
+        // The value may be in the source that was not read.
         await state(full.url, OFFICE, { found: { found: false } }),
         // A finder that answered nothing of the form found nothing.
         await state(full.url, OFFICE, { found: undefined }),
       ];
 
       for (const { output } of outcomes) {
-        expect([row, output]).toEqual([row, {
-          outputId: expect.any(String),
-          message: expect.any(String),
-          status: "error",
-          code: "failed",
-          cfc: {
-            observedLabel: {
-              confidentiality: [{
-                anyOf: [
-                  OWNER,
-                  browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
-                ],
-              }],
-              integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }],
-            },
-          },
-        }]);
+        expect([row, output]).toEqual([row, FAILED]);
         expect(receipts.at(-1)).toMatchObject({
           type: "need",
           outcome: "failed",
@@ -572,7 +624,52 @@ describe("state_need", () => {
       }
     }
     // What the finder found is released all the same.
-    await using full = answeringWith([card()], [...ANSWERED, UNANSWERED[0]]);
+    await using full = answeringWith([card()], [...READ, UNREAD[0]]);
+    const found = await state(full.url, OFFICE, {
+      found: { found: true, value: "94110" },
+    });
+    expect(found.output).toMatchObject({ status: "released" });
+  });
+
+  it("answers failed, and not none, when nothing was found and no source that was asked was read", async () => {
+    const outputs = (source_status?: unknown) => (hits: unknown[]) =>
+      startCommandHost({
+        run: () =>
+          Response.json({ ok: true, outputs: { hits, source_status } }),
+      });
+    const searches = [
+      // No row, no rows, and rows that are no record.
+      outputs(),
+      outputs({}),
+      outputs([]),
+      outputs("ok"),
+      // Rows the tool cannot read.
+      outputs({ a: "ok", b: null, c: { hits: 0 }, d: { status: 0 } }),
+      // Only sources that were not asked, and only ones that were not read.
+      (hits: unknown[]) => answeringWith(hits, UNASKED),
+      (hits: unknown[]) => answeringWith(hits, UNREAD),
+      (hits: unknown[]) => answeringWith(hits, [...UNASKED, ...UNREAD]),
+    ];
+
+    for (const [index, search] of searches.entries()) {
+      await using hitless = search([]);
+      await using full = search([card()]);
+      const outcomes = [
+        await state(hitless.url, OFFICE),
+        await state(full.url, OFFICE, { found: { found: false } }),
+      ];
+
+      for (const { output } of outcomes) {
+        expect([index, output]).toEqual([index, FAILED]);
+        expect(receipts.at(-1)).toMatchObject({
+          type: "need",
+          outcome: "failed",
+          reason: "source-unread",
+        });
+      }
+    }
+    // What the finder found is released all the same.
+    await using full = outputs()([card()]);
     const found = await state(full.url, OFFICE, {
       found: { found: true, value: "94110" },
     });
