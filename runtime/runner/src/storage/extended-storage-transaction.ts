@@ -1384,8 +1384,10 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
 
   setCfcLabelTableEnvelopes(enabled: CfcLabelTableEnvelopes): void {
     // A spelling dial like the two above: version 3 resolves to the entries
-    // version 2 holds, so nothing is pinned or invalidated, and the value is
-    // read when the transaction prepares.
+    // version 2 holds, so nothing is pinned or invalidated. The value is read
+    // each time the transaction writes an envelope (`writeStoredCfcEnvelope`),
+    // which it does when it prepares and where it writes a document's
+    // envelope outside preparation.
     this.#cfcState.labelTableEnvelopes = enabled;
   }
 
