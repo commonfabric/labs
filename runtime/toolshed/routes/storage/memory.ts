@@ -75,10 +75,11 @@ export async function closeMemory(
  * flags `getEnv` reads, and starts its private Mode A listener when
  * `MEMORY_ROUTER_CONFIG_FILE` names one.
  *
- * @throws If Mode A and `MEMORY_DELEGATING_DIDS` are both configured, or
- * either is configured without
- * directory storage and enforced explicit ACLs, or `MEMORY_DELEGATING_DIDS`
- * without server execution or naming a service DID.
+ * @throws If Mode A and `MEMORY_DELEGATING_DIDS` are both configured; if
+ * either is configured without directory storage and enforced explicit ACLs;
+ * or if `MEMORY_DELEGATING_DIDS` is configured without server execution, or
+ * lists a DID that is not an Ed25519 DID, is this process's own identity, or
+ * is also in `MEMORY_SERVICE_DIDS`.
  */
 export async function openMemory(
   environment: MemoryEnvironment,
