@@ -102,7 +102,13 @@ const answering = (hits: unknown[]): CommandHost =>
 /** One row of a search's `source_status`, in the shapes CFS sends. */
 type StatusRow =
   | string
-  | { id?: string; status: string; notes?: readonly string[]; hits?: number };
+  | {
+    id?: string;
+    status: string;
+    notes?: unknown;
+    hits?: number;
+    truncated?: boolean;
+  };
 
 /**
  * A command host answering every search with `hits` and one status row for
@@ -140,8 +146,8 @@ const READ: readonly StatusRow[] = [
   "note:filter_axis:observed+chat_metadata_unavailable",
   { status: "note:replies_unreadable", notes: ["replies_unreadable"] },
   "warning:filter_ignored:person_ref",
-  "warning:malformed_hits:2",
-  "warning:index_lagging",
+  "note:operator_ignored:parentheses+operator_ignored:negated-text",
+  { status: "ok", notes: [], truncated: false },
   {
     status: "ok",
     notes: [
@@ -211,6 +217,17 @@ const UNREAD: readonly StatusRow[] = [
     id: "loom.retrieval-index",
     status: "hard_error:retrieval_index_unavailable",
   },
+  // A source that was read in part.
+  "warning:index_lagging",
+  "warning:malformed_hits:2",
+  "note:filter_axis:none",
+  "note:body_searched_through:2026-12-01T00:00:00Z",
+  { status: "ok", hits: 100, truncated: true },
+  // Notes that are no list of strings.
+  { status: "ok", notes: "no_db_path" },
+  { status: "ok", notes: { 0: "operator_disabled" } },
+  { status: "ok", notes: null },
+  { status: "ok", notes: [["operator_disabled"]] },
   // What the tool does not know.
   "later:unknown",
   "note:later_unknown",
@@ -623,6 +640,21 @@ describe("state_need", () => {
         });
       }
     }
+    // A search that cut its hits short has not shown all it read.
+    await using cut = startCommandHost({
+      run: () =>
+        Response.json({
+          ok: true,
+          outputs: {
+            hits: [card()],
+            truncated: true,
+            source_status: { a: { status: "ok", hits: 1 } },
+          },
+        }),
+    });
+    expect((await state(cut.url, OFFICE, { found: { found: false } })).output)
+      .toEqual(FAILED);
+    expect(receipts.at(-1)).toMatchObject({ reason: "source-unanswered" });
     // What the finder found is released all the same.
     await using full = answeringWith([card()], [...READ, UNREAD[0]]);
     const found = await state(full.url, OFFICE, {

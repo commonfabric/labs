@@ -326,7 +326,7 @@ export const stateNeedTool: HarnessToolDefinition<
     }
     // Nothing found says the person has no such data only where every source
     // the search asked was read: the value may be in one that was not.
-    const unread = unreadSources(outputs.source_status);
+    const unread = unreadSources(outputs);
     const notRead = async (
       searched: readonly CfcConfClause[] = [],
     ): Promise<StateNeedToolOutput> => {
@@ -464,17 +464,18 @@ const INDEX_SOURCE = "loom.retrieval-index";
 const FALLBACK_SERVED = "umbrella_fallback_served";
 
 /**
- * The `warning:` reasons with which a source says it answered, and the notes
- * a source that was read may carry, each by the part before its first colon.
+ * The `warning:` reasons with which a source says it was read, and the notes
+ * a source that was read may carry, each whole or by the part before its
+ * first colon. A source that answered from an index behind its store
+ * (`warning:index_lagging`), dropped hits (`warning:malformed_hits`) or
+ * excluded every row by a time window (`filter_axis:none`) was not read in
+ * full, and is not here.
  */
-const READ_WARNINGS = new Set([
-  "filter_ignored",
-  "malformed_hits",
-  "index_lagging",
-]);
+const READ_WARNINGS = new Set(["filter_ignored"]);
 const READ_NOTES = new Set([
   "filter_ignored",
-  "filter_axis",
+  "operator_ignored",
+  "filter_axis:observed",
   "indexed_through",
   "not in the index",
   FALLBACK_SERVED,
@@ -495,7 +496,7 @@ const headOf = (text: string): [string, string] => {
  *
  * A source was read where its row says so in a form this module knows: `ok`,
  * a `note:` or a `warning:` of {@link READ_WARNINGS}, with no note outside
- * {@link READ_NOTES}. Every other row of a source that was asked reads as not
+ * {@link READ_NOTES} and its hits not cut short. Every other row of a source that was asked reads as not
  * read, so a status or note CFS adds later leaves `failed` where `none` may be
  * due, and never `none` where a source was not read. The count of hits does
  * not enter: a connector's row carries the worst status of its collections,
@@ -506,7 +507,15 @@ const sourceReading = (
   row: unknown,
 ): "read" | "unread" | "unasked" => {
   if (!isObjectNotArray(row) || typeof row.status !== "string") return "unread";
-  const notes: unknown[] = Array.isArray(row.notes) ? row.notes : [];
+  // Notes that are no list say nothing the tool can read, and the hits a
+  // source cut short may hold the need.
+  if (
+    (row.notes !== undefined && !Array.isArray(row.notes)) ||
+    row.truncated === true
+  ) {
+    return "unread";
+  }
+  const notes: unknown[] = [...(row.notes ?? [])];
   if (
     UNASKED.has(row.status) ||
     (id === INDEX_SOURCE && notes.includes(FALLBACK_SERVED))
@@ -522,7 +531,8 @@ const sourceReading = (
     return "unread";
   }
   return notes.every((note) =>
-      typeof note === "string" && READ_NOTES.has(headOf(note)[0])
+      typeof note === "string" &&
+      (READ_NOTES.has(note) || READ_NOTES.has(headOf(note)[0]))
     )
     ? "read"
     : "unread";
@@ -530,15 +540,22 @@ const sourceReading = (
 
 /**
  * Helper for {@link stateNeedTool}, which says how many of the sources a
- * search asked were not read, from its `source_status`: `none` of them, `some`
- * or `all`. A search that names no source it read has read none.
+ * search asked were not read, from its outputs: `none` of them, `some` or
+ * `all`. A search that names no source it read has read none, and one that
+ * cut its hits short has not shown all it read. The tool sees the sources
+ * that have a row: it rests on CFS to send a row for every source it asked.
  */
-const unreadSources = (sourceStatus: unknown): "none" | "some" | "all" => {
+const unreadSources = (
+  outputs: Record<string, unknown>,
+): "none" | "some" | "all" => {
+  const { source_status: sourceStatus } = outputs;
   const readings = isObjectNotArray(sourceStatus)
     ? Object.entries(sourceStatus).map(([id, row]) => sourceReading(id, row))
     : [];
   if (!readings.includes("read")) return "all";
-  return readings.includes("unread") ? "some" : "none";
+  return readings.includes("unread") || outputs.truncated === true
+    ? "some"
+    : "none";
 };
 
 /**

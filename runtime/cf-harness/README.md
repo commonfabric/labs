@@ -4197,18 +4197,28 @@ applies them in this order:
      `umbrella_fallback_served`, since the stores were then searched in its
      place and their rows say what was read.
    - **Read:** `ok`; `note:` followed by notes joined with `+`; and
-     `warning:filter_ignored`, `warning:malformed_hits` and
-     `warning:index_lagging`. Each note, in the status or in the row's `notes`,
-     must be one a source that was read carries: `filter_ignored`,
-     `filter_axis`, `indexed_through`, `not in the index`,
+     `warning:filter_ignored`. Each note, in the status or in the row's `notes`,
+     must be one a source that was read in full carries: `filter_ignored`,
+     `operator_ignored`, `indexed_through`, `not in the index`,
      `umbrella_fallback_served`, `chat_metadata_unavailable` or
-     `replies_unreadable`, by the part before its first colon.
+     `replies_unreadable`, by the part before its first colon, or
+     `filter_axis:observed`.
    - **Not read:** every other row. That covers a source that raised, ran out of
      time, had no store or no provider, or warned that it could not answer; one
      that says it was not read, such as `note:operator_disabled`,
-     `note:sync_state_unreadable` and `note:no_catalog`; and a status or note
-     the tool does not know, so one CFS adds later leaves `failed` where `none`
-     may be due and never `none` where a source was not read.
+     `note:sync_state_unreadable` and `note:no_catalog`; one that was read in
+     part, which is a row with `truncated: true`, `warning:index_lagging`,
+     `warning:malformed_hits`, `filter_axis:none` and the notes
+     `body_searched_through`, `recent-window`, `coverage`,
+     `events_dropped_unparseable`, `never folded` and `person_scope`; a row
+     whose `notes` is no list of strings; and a status or note the tool does not
+     know, so one CFS adds later leaves `failed` where `none` may be due and
+     never `none` where a source was not read.
+
+   A search whose outputs say `truncated: true` has not shown all it read, so
+   nothing found in it is `failed` (`source-unanswered`) too. The tool sees only
+   the sources that have a row, and rests on CFS to send one for every source it
+   asked.
 
    The count of hits on a row does not enter. A connector's row carries the
    worst status of its collections, so a row with hits and a failing status

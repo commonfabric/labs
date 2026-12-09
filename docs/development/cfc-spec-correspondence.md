@@ -717,7 +717,9 @@ asked; otherwise nothing found is `failed`. The section has two outcomes and
 does not say what a search that read less than it asked answers; the owner ruled
 on 2026-12-08 for the "stricter reading", and which `source_status` rows count
 as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
-this implementation's reading of it. No ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
+this implementation's reading of it. The tool sees only the sources that have a
+row, so that `none` rests on CFS sending a row for every source it asked. No
+ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
 regenerated at a commit that holds the section.
 
 The labels and provenance of `web_fetch` in runs that do not browse

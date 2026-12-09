@@ -907,7 +907,8 @@ Labs and CFS agree on this shape:
     to its task, or one whose search the command host refused or that read data
     not the person's alone; `failed` is one whose search did not complete,
     or in which nothing was found while the search had not read every source
-    it asked (`source-unanswered`, or `source-unread` where it read none).
+    it asked or had cut its hits short (`source-unanswered`, or `source-unread`
+    where it read none).
     `reason` says which. `evidence` holds
     the atoms of the release, which carry a digest of the value and never the
     value. A finder's `subagent` receipt holds fixed words in place of its
