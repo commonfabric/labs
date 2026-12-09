@@ -38,12 +38,14 @@ sets all of this out in full, including the two places the division leaks.
   `LLMResponse`, `LLMGenerateObjectRequest`, tool calls and tool results, and
   the native model tools a request may ask a model to run for itself.
 - [`src/client.ts`](src/client.ts) — `LLMClient`, which posts to the toolshed
-  and reassembles a streamed answer. The toolshed's model routes take a
-  first-party proof, so a caller passes a signer with each call; this package
-  cannot make the proof itself, because the code that does is in the runner
-  (`docs/specs/toolshed-access-control.md`). It also carries the mock mode that
-  tests use in place of a live call, and the guard that blocks a live call under
-  `ENV=test` or `CI=true`.
+  and reassembles a streamed answer. A caller passes a signer with each call,
+  which adds the first-party proof the toolshed's model routes verify. The
+  routes still answer a call without a valid proof, and will refuse it once
+  every caller signs (`docs/specs/toolshed-access-control.md`, "Deferred
+  Routes"). This package cannot make the proof itself, because the code that
+  does is in the runner. It also carries the mock mode that tests use in place
+  of a live call, and the guard that blocks a live call under `ENV=test` or
+  `CI=true`.
 - [`src/schema-transport.ts`](src/schema-transport.ts) — the check that a schema
   is still the same schema after a round trip through JSON.
 
