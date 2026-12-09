@@ -4148,8 +4148,9 @@ applies them in this order:
    `pattern` is a sequence of characters, classes and counts, with no group or
    alternative, so that code checks it without backtracking
    (`src/browsing/need-pattern.ts`). A pattern is at most 1000 characters, a
-   list of strings with a pattern states a `maxItems`, and a schema whose
-   patterns would cost more than a fixed amount of work to check is refused.
+   list whose items hold a string with a pattern, directly or inside an object
+   or a list, states a `maxItems`, and a schema whose patterns would cost more
+   than a fixed amount of work to check is refused.
 2. **A basis, for a need to the task.** The need is `uninfluenced` when the
    label of the main agent's context holds no caveat. Otherwise the consent
    checker is asked whether the person's request covers the need, and its `true`
