@@ -271,6 +271,13 @@ version, on its next persist — without a data migration. A stored envelope
 of a later version than the writer selects is left alone, so writers on
 different settings that share a document do not rewrite it at each other.
 
+A writer that selects version 3 over a stored version-3 envelope writes
+the members of the envelope that differ, and leaves the rest as the store
+holds it
+([Changing a tree in place](cfc-stored-envelope.md#changing-a-tree-in-place)).
+A label document is staged for a label such a write adds, as for one a
+whole envelope references.
+
 ## Migration
 
 - **Readers first.** Every version reads; an envelope of any version

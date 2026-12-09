@@ -293,7 +293,10 @@ unchanged, so a store moves to the tree form one document at a time. The
 tree it writes holds a stored label once for the entries whose labels have
 equal canonical content. A label the stored tree holds keeps the name it
 has there, and no name the stored tree holds is given to another label, so
-a persist never changes which label a stored name stands for.
+a persist never changes which label a stored name stands for. Where the
+document already stores a tree, the persist path writes the members that
+differ and not the envelope
+([Changing a tree in place](#changing-a-tree-in-place)).
 
 With the flag off, which is the default, the persist path writes versions 1
 and 2. It leaves a stored version-3 envelope as it is when a write derives
@@ -304,6 +307,65 @@ The store's labeling of the anchors an edit moves rewrites an envelope in
 the version it holds, so a version-3 envelope it adds a label to stays a
 tree, in which every label that was there keeps its name. A build that
 predates version 3 fails closed on one, as on any version it does not know.
+
+### Changing a tree in place
+
+Where the flag is on and the document stores a version-3 envelope that a
+reader reads, a persist does not replace the envelope. It writes the
+members that differ between the stored envelope and the one it derived:
+
+- `schemaHash` and `stampPlacement`, each where it changed;
+- each label the stored tree does not hold, at `labelMap/labels/<name>`;
+- each row that is new, or that names other labels than the stored row
+  does, at its own member beneath `labelMap/rows`;
+- each row no entry stands for any longer, which it removes, and each node
+  left with no row at or beneath it, which it removes whole.
+
+A row beneath a node the stored tree lacks is written at its own path, and
+the store creates the nodes above it. So two writers that add rows beneath
+one new node write different members. Every row the two envelopes share is
+left as the store holds it: two writers that label different paths of one
+document at once both keep their rows, where two whole envelopes would
+leave only the rows of the later one.
+
+A member write adds a label and never removes one. A label no row names
+any longer stays in the tree, where a reader reads past it, until the
+envelope is next written whole. Removing it could leave a row that another
+writer adds at the same time naming nothing, which the store refuses.
+
+The commit carries a read of each member the write rests on
+(`labelMemberWriteRead` in
+[reactivity-log.ts](../../runtime/runner/src/storage/reactivity-log.ts)):
+
+- each row it writes or removes;
+- each node it removes;
+- the node of each value path the transaction wrote in the document.
+
+The store refuses the commit as a conflict where another writer has
+changed one of those members, or anything above or beneath one, since the
+transaction read the document, and the writer derives its labels again
+against the tree that writer left. So two writers of one row conflict, and
+two writers of different rows do not. The node of a written value path is
+read because the rows at and beneath it describe the value the
+transaction replaced: a row another writer added there in the meantime
+would otherwise stay beside a value it was not derived for. In every other
+way these are the persist path's own reads of the envelope. They are not
+among the reads an attempt consumed, and they schedule nothing.
+
+The persist path writes the envelope whole, as the one member `cfc`, where
+the document stores no envelope, an envelope of another version, or a tree
+no reader reads, and where the transaction has already written the
+envelope or the whole document.
+
+The store judges a commit that writes members of an envelope on the
+document those writes leave, as it judges one that writes the envelope
+whole, so
+[what it refuses of a handed envelope](#what-the-store-refuses-of-a-handed-envelope)
+and the checks of [a label's name](#the-name-of-a-label) apply to it
+unchanged. A revision that changed a tree in place holds operations on
+members beneath `/cfc/labelMap`. A reader of past revisions applies them
+as it applies any operation on a member: the state inspector and
+`cf inspect` rebuild the envelope of each revision from them.
 
 ## What each consumer owes the rule
 
