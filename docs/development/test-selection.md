@@ -1342,12 +1342,15 @@ onto.
 To run it by hand against the store without creating anything:
 
 ```bash
-deno run --allow-read --allow-env --allow-net --allow-write \
+deno run --allow-read --allow-env --allow-net --allow-write --allow-run=git \
   tasks/test-selection-publish.ts --days 1 --dry-run --out /tmp/selection
 ```
 
 That writes the manifest and the aggregate as plain JSON where you can
-read them, and creates nothing in the store.
+read them, and creates nothing in the store. The manifest names the commit
+checked out where the command runs, and the suites are read from the working
+tree there, so a run over uncommitted changes describes suites that commit
+does not hold. A run where git cannot name the commit stops and writes nothing.
 
 ## What a run leaves out
 
