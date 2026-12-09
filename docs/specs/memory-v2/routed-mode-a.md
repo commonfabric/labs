@@ -580,6 +580,9 @@ create a store is a delegating principal's `actingAs: "space-owner"` open, which
 arrives on a toolshed's own connection rather than a routed one, and only where
 the `unlisted` rule places the space: a serving loop can reach a space before
 its creator has made it, and the empty store holds its session until then.
+On a person's own toolshed, whose peers only read (`04-protocol.md`
+§4.3.12), a peer's open creates no store, so only the toolshed's own
+identity's open does.
 Until its genesis ACL lands, that DID is the only principal that may write
 there, and it may commit only the ACL, carrying the genesis declarations
 (`genesisRoot`, `spaceKind`) its signed open declared; a delegating principal's
@@ -703,7 +706,12 @@ on a session it opens as its own identity. The owner's memory server admits
 that session to the delegating class (`04-protocol.md` §4.3.12) when the
 directory lists the identity as a toolshed. The directory already decides
 which process owns each space, so the processes it names are the ones a
-crossing can come from. The list is read from the current snapshot on each
+crossing can come from. A toolshed entry may say `"delegating": false`, a
+boolean when present: that toolshed holds the spaces placed on it, and the
+directory admits it to no toolshed's delegating class. A person's own
+toolshed is listed so; it reads nothing as an owner here and carries no
+actors. A toolshed configured with `MEMORY_DELEGATING_DIDS` takes its peers
+from that list and none from the directory. The list is read from the current snapshot on each
 decision; an unreadable or invalid snapshot lists no toolshed, and each
 toolshed then admits its own identity alone. A router's identity is never of
 the delegating class: a directory that lists a router's DID as a toolshed is
