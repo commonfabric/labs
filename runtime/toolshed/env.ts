@@ -443,6 +443,14 @@ export const EnvSchema = z.object({
   // background service operator identity).
   MEMORY_SERVICE_DIDS: z.string().default(""),
 
+  // Comma-separated DIDs this toolshed admits as delegating peers in place of
+  // the memory router directory's toolsheds: on a person's own toolshed, the
+  // serving identities of the provider that person chose. They read as each
+  // space's owner and change nothing here. Requires server execution,
+  // `MEMORY_ACL_MODE=enforce` and directory storage. See
+  // docs/specs/memory-v2/04-protocol.md §4.3.12.
+  MEMORY_DELEGATING_DIDS: z.string().default(""),
+
   //
   // State-inspector remote dump endpoint (`cf inspect --remote`).
   //

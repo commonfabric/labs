@@ -1416,6 +1416,17 @@ const servedRequestRefusal = (
 });
 
 /**
+ * The refusal of a request from `principal`, a delegating peer that only reads
+ * on this server (`acl.readOnlyPeers`; 04-protocol.md §4.3.12).
+ */
+const readOnlyPeerRefusal = (principal: string): V2Error =>
+  toError(
+    "AuthorizationError",
+    `Principal ${principal} is a delegating peer, which only reads on this ` +
+      "server (memory ACL readOnlyPeers)",
+  );
+
+/**
  * A transport's sender. `payload`, when given, is `message` already encoded,
  * which the transport sends instead of encoding it again.
  */
@@ -4648,6 +4659,19 @@ export class Server {
         isDelegatingPeer?: (principal: string) => boolean;
 
         /**
+         * Whether a delegating peer, a principal `isDelegatingPeer` admits
+         * and `delegatingDids` does not list, only reads here
+         * (04-protocol.md §4.3.12). It may then open sessions, read, watch
+         * and carry a SQLite query's reader, and nothing else: it sends no
+         * `served` request, its open creates no store, it presents no proof
+         * chain and redeems or administers no invitation, and every request
+         * needing WRITE or OWNER is refused whatever the access list grants.
+         * A person's toolshed sets it, with its peers the serving identities
+         * of the provider its person chose.
+         */
+        readOnlyPeers?: boolean;
+
+        /**
          * Whether a `session.open` may present a UCAN proof chain
          * (04-protocol.md §4.5.1). When it may, the server verifies the
          * chain and resolves the session's capability, READ, WRITE and
@@ -4932,6 +4956,17 @@ export class Server {
     const acl = this.options.acl;
     return acl?.delegatingDids?.includes(principal) === true ||
       acl?.isDelegatingPeer?.(principal) === true;
+  }
+
+  /**
+   * Whether `principal` is a delegating peer that only reads here
+   * (`acl.readOnlyPeers`). Asked on each decision, as the class is.
+   */
+  #isReadOnlyPeer(principal: string | undefined): boolean {
+    const acl = this.options.acl;
+    return acl?.readOnlyPeers === true && principal !== undefined &&
+      acl.delegatingDids?.includes(principal) !== true &&
+      acl.isDelegatingPeer?.(principal) === true;
   }
 
   /**
@@ -5254,6 +5289,11 @@ export class Server {
       this.options.ownsSpace !== undefined && !this.options.ownsSpace(space)
     ) {
       return toError("AuthorizationError", "Routed memory request denied");
+    }
+    // A delegating peer only reads here (`acl.readOnlyPeers`), whatever the
+    // access list grants it, `ANYONE` included, and in every mode.
+    if (requirement !== "READ" && this.#isReadOnlyPeer(principal)) {
+      return readOnlyPeerRefusal(principal!);
     }
     // A connection's command meets the deletion check before it gets here,
     // but this policy answers for every caller: past this point, `observe`
@@ -5600,6 +5640,9 @@ export class Server {
     principal: string | undefined,
     commit: ClientCommit,
   ): V2Error | null {
+    // A self-removal needs only READ, but a peer that only reads commits
+    // nothing (`acl.readOnlyPeers`).
+    if (this.#isReadOnlyPeer(principal)) return readOnlyPeerRefusal(principal!);
     const requirement: Capability =
       !commitTouchesAclDoc(commit.operations, space)
         ? "WRITE"
@@ -7591,6 +7634,32 @@ export class Server {
       if (authContext !== undefined) {
         connection.consumeSessionOpenChallenge(authContext.challenge);
       }
+      // A proof chain the open presents (04-protocol.md §4.5.1).
+      const presentsChain = (isFabricPlainObject(message.authorization) &&
+        message.authorization.proofs !== undefined) ||
+        (isFabricPlainObject(message.invocation) &&
+          message.invocation.prf !== undefined);
+      // A delegating peer that only reads here (`acl.readOnlyPeers`) opens
+      // a space that already has its store, as itself or bound to its owner,
+      // and nothing more: its open creates no store, and it neither presents
+      // a chain, which would resolve its writes under another's grant, nor
+      // redeems an invitation, which would change the access list.
+      if (this.#isReadOnlyPeer(principal)) {
+        if (presentsChain || message.session.invite !== undefined) {
+          throw authorizationError(
+            `Principal ${principal} is a delegating peer, which only reads ` +
+              "on this server: its open presents no proof chain and " +
+              "redeems no invitation (memory ACL readOnlyPeers)",
+          );
+        }
+        if (!(await this.#spaceStoreExists(message.space))) {
+          throw authorizationError(
+            `Principal ${principal} is a delegating peer, which only reads ` +
+              `on this server: its open of ${message.space} creates no ` +
+              "store (memory ACL readOnlyPeers)",
+          );
+        }
+      }
       // Mode A: a DID with no store here names a space nobody has created
       // here. Its own key may create it, and so may a delegating principal's
       // owner-bound open: a serving runtime that reaches the space before
@@ -7674,10 +7743,6 @@ export class Server {
       // refused the same way everywhere; a server whose policy admits none
       // refuses every chain, so no client learns anything from one it
       // presents to the wrong server.
-      const presentsChain = (isFabricPlainObject(message.authorization) &&
-        message.authorization.proofs !== undefined) ||
-        (isFabricPlainObject(message.invocation) &&
-          message.invocation.prf !== undefined);
       let capabilityPrincipal: string | undefined;
       let chainIssuers: readonly string[] | undefined;
       let delegationEnd: number | undefined;
@@ -8324,6 +8389,14 @@ export class Server {
           "delegating class",
       );
     }
+    if (this.#isReadOnlyPeer(principal)) {
+      return servedRequestRefusal(
+        requestId,
+        "forbidden",
+        "A delegating peer only reads on this server, so it sends no " +
+          "`served` request (memory ACL readOnlyPeers)",
+      );
+    }
     const handler = this.#servedRequests;
     if (handler === undefined) {
       return servedRequestRefusal(
@@ -8378,8 +8451,16 @@ export class Server {
         toError("SessionError", "Unknown or replaced session for space"),
       );
     }
+    // A delegating peer that only reads here (`acl.readOnlyPeers`) neither
+    // issues, retires nor redeems an invitation.
     if (session.principal === undefined) {
       return spaceInviteRefusal(requestId, "not-owner");
+    }
+    if (this.#isReadOnlyPeer(session.principal)) {
+      return respondTypedError(
+        requestId,
+        readOnlyPeerRefusal(session.principal),
+      );
     }
     try {
       return {
