@@ -1045,12 +1045,10 @@ function symbolOf(put: FixtureJson): symbol {
  * description.
  */
 function isSameSymbol(leaf: PathLeaf, expected: symbol): boolean {
-  if (typeof leaf !== "symbol") {
-    return false;
-  } else if (Symbol.keyFor(expected) !== undefined) {
+  if (Symbol.keyFor(expected) !== undefined) {
     return leaf === expected;
   }
-  return Symbol.keyFor(leaf) === undefined &&
+  return typeof leaf === "symbol" && Symbol.keyFor(leaf) === undefined &&
     leaf.description === expected.description;
 }
 

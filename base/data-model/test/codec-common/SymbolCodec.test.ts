@@ -84,6 +84,11 @@ describe("SymbolCodec", () => {
       it("returns `true` for a key of any length given no limit", () => {
         expect(codec.canEncode(Symbol.for("x".repeat(2 ** 16)))).toBe(true);
       });
+
+      it("returns `false` for a value that is not a symbol", () => {
+        expect(codec.canEncode("yes")).toBe(false);
+        expect(limited.canEncode("yes")).toBe(false);
+      });
     });
 
     describe("encode()", () => {
