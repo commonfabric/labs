@@ -499,11 +499,12 @@ export type CfcStampPlacement = "committed";
  * `CfcMetadata` holds every label inline; `version` records which stored
  * spelling it was resolved from.
  *
- * The stored label map holds payload entries and document-rooted entries in
- * one list. A reader decodes them apart (spec §4.6.4): `labelMap.entries`
- * holds the payload entries alone, so no lookup over it can match a
- * document-rooted entry, and the persist path writes both back into the one
- * stored list.
+ * The stored label map holds payload entries and document-rooted entries
+ * together: in one list in versions 1 and 2, and as the rows of one tree in
+ * version 3 (`docs/specs/cfc-stored-envelope.md`, "The tree form"). A
+ * reader decodes them apart (spec §4.6.4): `labelMap.entries` holds the
+ * payload entries alone, so no lookup over it can match a document-rooted
+ * entry, and the persist path writes both back into the one stored map.
  */
 export type CfcMetadata = {
   version: CfcMetadataVersion;
@@ -1114,10 +1115,10 @@ export const DEFAULT_CFC_DECOMPOSED_ENVELOPES: CfcDecomposedEnvelopes = false;
  * Whether the envelope persist path stores version-2 envelopes, whose
  * labels above the inline limit are references to content-addressed label
  * documents (`docs/specs/content-addressed-cfc-labels.md`). Off stores
- * version 1, every label inline. Reading resolves either version. A
- * `Runtime` writes version 2 unless told otherwise
- * (`RUNTIME_CFC_DIAL_DEFAULTS`); the constant below is the floor of a
- * transaction no runtime configured, which keeps version 1.
+ * version 1, every label inline. Reading resolves every stored version,
+ * the tree form of version 3 included. A `Runtime` writes version 2 unless
+ * told otherwise (`RUNTIME_CFC_DIAL_DEFAULTS`); the constant below is the
+ * floor of a transaction no runtime configured, which keeps version 1.
  */
 export type CfcContentAddressedLabels = boolean;
 

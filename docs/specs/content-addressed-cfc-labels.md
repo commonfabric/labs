@@ -17,7 +17,7 @@ label of that tree inline or by reference under the rules below.
 
 ## Last Updated
 
-2026-12-08
+2026-12-09
 
 ## Motivation
 
@@ -261,14 +261,17 @@ spelling the document holds. Canonicalization drops `undefined` label
 members so that a label resolved from a document (which never carries
 them) compares equal to a freshly derived one (which may).
 
-One exception to "equal means skip", in one direction: when the flag
+Two exceptions to "equal means skip", each in one direction. When the flag
 selects version 2 and the stored envelope is version 1, the envelope is
 rewritten in version 2 even though its labels are unchanged. That is how
 an existing store migrates — each document rewrites at most once, on its
 next persist — without a data migration. A stored version 2 is left alone
 by a writer with the flag off, and a stored version 3 by a writer on
 either setting, so writers that share a document do not rewrite it at each
-other.
+other. And an envelope of any version that does not carry
+`stampPlacement: "committed"` is rewritten, in the version the flag
+selects, by a write that derives the same labels and adds that member
+([cfc-stored-envelope.md](cfc-stored-envelope.md)).
 
 ## Migration
 

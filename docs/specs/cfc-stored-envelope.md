@@ -291,8 +291,9 @@ A tree may hold a label no row names, and a node with no members. A
 reader reads the rows it has.
 
 The runtime's persist path writes versions 1 and 2. It leaves a stored
-version-3 envelope as it is when a write derives the same labels, and
-writes the version its flag selects when they change. The store's
+version-3 envelope as it is when a write derives the same schema and labels
+and does not add `stampPlacement: "committed"` to it. A write that changes
+either, or adds that member, writes the version its flag selects. The store's
 labeling of the anchors an edit moves rewrites an envelope in the version
 it holds, so a version-3 envelope it adds a label to stays a tree, in
 which every label that was there keeps its name. A build that predates
