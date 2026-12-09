@@ -231,6 +231,23 @@ misses these budgets by `20×–1,000×`:
 | `Topics` board (`217`-topic CLI survey; historical list-board seed `100` items; cold park wake) | `3.5–5.1 s` (`24.7 MB`, `20,039` docs); `274 s` & `2.6 GB` (list board); `21.9–22.8 s` wake | `57 KB`/topic metadata & persisted `computed:` rows ([CLI board cost](../history/development/performance/2026-09-cf-cli-topics-board-cost.md), [write storm](../history/development/performance/2026-10-07-topics-space-write-storm.md)). Newer `main` (`93e7cf5ed0`) indexes membership in SQL (`LIMIT 50`) and serves as the live Phase 0 control. |
 | `Weaver` `93`-space family root (`cell:get` / `cell:getCfcLabel`) | `4.2–6.3 s` p50 / `22.8–36.5 s` p90 / `301 s` max | Handler takes `3–8 ms`, waiting behind `5–76 s` synchronous stalls on one serial worker holding `93` spaces ([Weaver label reads](../history/development/performance/2026-10-18-weaver-family-root-label-reads.md)). |
 
+#### Measured heap, WebAssembly linear memory, and SQLite disk footprint (`runHeapProfileSlice`)
+
+Measured on Apple M5 Max (`Deno 2.9.8 --v8-flags=--expose-gc`, double full
+mark-sweep-compact GC around every phase):
+
+| Subsystem / scale (`K = 50` viewport) | Measured (`@commonfabric/compiled-runtime`) | `main` baseline / budget comparison |
+| --- | --- | --- |
+| Shared `compiled_runtime_core.wasm` binary & steady-state linear memory arena | `126.19 KiB` binary; `1,152 KiB` (`1.125 MiB`) arena; **`0 B` growth** across `10,000` handler calls; `9.38 KiB` V8 wrapper | `< 128 KiB` binary budget; `0` per-call arena leaks |
+| Client `RebaseableOptimisticClient` (`K = 50` confirmed rows + `4` pending intents) | `8.35 KiB` (`N=100`) → **`5.88 KiB` (`N=1,000`)** → **`5.89 KiB` (`N=10,000`)** | **`O(K)` invariant** (`1 B` delta across `1,000 → 10,000` rows) |
+| Server checkpoint-woken `HOT`/`PARKED` space (`max(4K, 256)` bounded `mat` checkpoint) | **`534.4 KiB` (`N=100`)** → **`473.1 KiB` (`N=1,000`)** → **`533.8 KiB` (`N=10,000`)** (`79.5 KiB` checkpoint) | **`O(K)` invariant** (`~0.52 MiB` server heap at `N = 10,000`) |
+| Server full unpruned `HOT` `mat` (all `N` decoded rows cached in `scan` + `top_k` `Map`s) | `398.4 KiB` (`N=100`) → `1.34 MiB` (`N=1,000`) → `13.19 MiB` (`N=10,000`, `~1.35 KiB`/row) | Dropped to `9.66 KiB` on `parkCold()` and `533.8 KiB` on checkpoint wake |
+| On-disk SQLite footprint (`.sqlite` + `-wal`, `0` `computed:` / `[UI]` VDOM docs) | `188.0 KiB` (`N=100`) → `1.02 MiB` (`N=1,000`) → **`8.98 MiB` (`N=10,000`, `~941 B`/row)** | vs. `24.7 MB` (`20,039` docs) for `217` topics on `main` |
+| `217`-topic CLI summary survey & `1,000`-row `Cold` one-shot pull | **`20.35 KiB` wire** (`151.7 KiB` V8 payload); `Cold` pull writes **`0` WAL records** (`0` retained `mat`) | **`1,213×` smaller wire** than `24.7 MB` on `main` |
+| `SplitCfcEngine` across `10,000` labeled rows (`16` CNF classes, `32` integrity chains, `800R/200W` cache) | **`300.9 KiB` (`308,152 B`)** total retained V8 heap (**`30.82 B`/row** incl. `80 KB` `Uint32Array` columns) | Replaces `10,000` per-cell un-interned JSON label trees |
+| `LunchPoll` `100`-vote concurrent recast burst (`N = 10,000` votes + `3` active viewers) | `51.80 MiB` pre → `82.04 MiB` peak → **`51.75 MiB` post-GC (`0 B` net leak)**; **`322.4 MiB` process RSS** | vs. **`2.69 GiB` (`2,888 MB`) RSS** on `main` (`8.5×` lower RSS) |
+| `100`-space co-hosted `CoHostedActorPool` (`3,200` summary rows across `100` SQLite spaces) | **`966.2 KiB` total `COLD` (`9.66 KiB`/space, `0` FDs)**; **`5.37 MiB` total `WARM` (`54.9 KiB`/space)** | Supports thousands of parked spaces per worker GB |
+
 ```mermaid
 flowchart TD
   SRC["Legal TypeScript + JSX (pattern / computed / handler + Relation / Statement / Rule)"] --> COMP["Untrusted AOT Compiler (oxc_parser + warm tsgo, <15 ms)"]
@@ -1352,8 +1369,8 @@ full compiler migration or custom MMR disk storage:
 Building and validating the reference implementation
 (`@commonfabric/compiled-runtime`, recorded in
 [the December 2026 validation report](../history/development/performance/2026-12-09-compiled-relational-runtime-validation.md))
-surfaced twelve concrete lessons that a clean-slate production build should
-apply from day one:
+surfaced nine consolidated engineering lessons that a clean-slate production
+build should apply from day one:
 
 1. **Compiler AST boundary rules eliminate false reactive-write errors and lift
    direct lowering to `98.91%`:**
@@ -1449,3 +1466,16 @@ apply from day one:
      ship a compact per-frame `(wireLabelIdx -> §4.6.4.1 redacted
      InternedConfClause[])` table and re-stamp the `16 B` slot directory into
      the receiver's interner on arrival.
+9. **`SpaceActor.parkCold()` must evict `DemandIvmEngine` `mat` maps after
+   checkpointing so `COLD` parking and checkpoint wakes stay `O(K)` in RAM:**
+   - Double-GC heap profiling (`runHeapProfileSlice` under
+     `--v8-flags=--expose-gc`) caught that closing only the backing
+     `SqliteTupleStore` file descriptor on `parkCold()` leaves any previously
+     materialized `scan` + `top_k` `Map`s alive in V8 heap (`13.19 MiB` at
+     `N = 10,000`). Flushing the `max(4K, 256)`-capped `mat` checkpoint and
+     calling `DemandIvmEngine.evictToCold()` + `SplitCfcEngine.clearCaches()`
+     inside `SpaceActor.parkCold()` drops `COLD` space retention to
+     **`9.66 KiB`/space** (`966.2 KiB` across `100` co-hosted spaces, `0` open
+     FDs) and ensures subsequent wakes restore only the bounded `256`-row
+     checkpoint (**`533.8 KiB`** total server retained heap at `N = 10,000`,
+     matching `534.4 KiB` at `N = 100`).
