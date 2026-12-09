@@ -261,9 +261,16 @@ On decoding, `Symbol.for(state)` retrieves or creates the registry symbol with
 that key, so the result is identical to any other symbol interned under it in
 the same realm.
 
+A key is at most 1,024 (2^10) code points long, counted as Section 12 counts
+the length of a string: a surrogate pair is one code point, and so is a lone
+surrogate. This is a limit, and not only a guarantee: every implementation
+encodes and decodes a key of up to that length, and no `fvj1:` text carries a
+longer one.
+
 A symbol with no registry key has no portable representation, and the codec
-declines to encode one rather than coercing it to a key. On decoding, a state
-that is not a string produces a `ProblematicValue`.
+declines to encode one rather than coercing it to a key. It declines a symbol
+whose key is past the limit the same way. On decoding, a state that is not a
+string, or that is a string past the limit, produces a `ProblematicValue`.
 
 Whether such a value reaches the encoder at all depends on the `FabricValue`
 conversion gate (`1-fabric-values.md` Section 8.2). The encoding above is the
@@ -740,6 +747,11 @@ neither, so a conformance test asks nothing of a value past a stated
 guarantee, and in particular does not ask that one be refused. An implementation
 that states no figure for a measure guarantees every size by it.
 
+The length of a registered symbol's key is the exception. Its floor is also the
+format's limit (Section 3, `Symbol@1`), so every implementation's figure for it
+is exactly 2^10 code points, stated or not, and a conformance test may ask that
+a key past it be refused, by an encoder and by a decoder alike.
+
 Each measure has a floor, the smallest guarantee an implementation may state:
 
 | Measure | Floor |
@@ -748,9 +760,9 @@ Each measure has a floor, the smallest guarantee an implementation may state:
 | Members of a record | 2^14 (16,384) members |
 | Length of a string | 2^24 (16,777,216) code points |
 | Length of a byte sequence | 2^24 (16,777,216) bytes |
-| Length of a registered symbol's key | 2^10 (1,024) code points |
+| Length of a registered symbol's key | 2^10 (1,024) code points, also the limit |
 | Depth | 2^9 (512) containers |
-| Size of a bigint, in bytes of its two's-complement representation | 2^21 (2,097,152) bytes (2^24 bits) |
+| Size of a bigint, in bytes of its two's-complement representation | 2^16 (65,536) bytes (2^19 bits) |
 
 A guarantee covers one measure taken alone. The format sets no floor on a
 value's size as a whole, and an implementation may fail a value that is within
@@ -781,9 +793,10 @@ its count of code points, an escaped code unit taking six characters.
 counts the bytes, not the base64url characters of the state that writes them.
 
 **Registered symbol keys.** The key a `Symbol@1` state carries is measured as a
-string is, but has its own, smaller floor. For that one string, the
-implementation's guarantee for symbol keys takes the place of its guarantee for
-strings.
+string is, but has its own figure, smaller than the floor for strings, which is
+the same for every implementation: a key of up to 2^10 code points is encoded
+and decoded, and a longer one is refused. For that one string, this figure takes
+the place of the implementation's guarantee for strings.
 
 **Depth.** A value's depth is the greatest number of containers enclosing any
 point in it, counted as `2-hash-byte-format.md` Section 4.19 counts the path:
@@ -808,7 +821,12 @@ the base64url characters of the state that writes them. The guarantee covers
 every bigint the value holds: a `BigInt@1` value, and the bigint each temporal
 quantity carries.
 
-**What the floors do not bind.** The floors bind only the guarantees an
-implementation states. A caller reading untrusted text may set a lower bound
-for one decode, the slot limit of Section 3, and refusing text under that bound
-is no failure to meet a guarantee.
+The floor is set so that an implementation hosted on any major JavaScript engine
+can meet it. JavaScriptCore and SpiderMonkey hold a bigint of at most 2^20 bits,
+and V8 one of fewer than 2^30 bits (at most 2^30 - 64). The floor is half the
+smallest of those, which leaves such an implementation room.
+
+**What the floors do not bind.** Apart from the limit on a symbol's key, the
+floors bind only the guarantees an implementation states. A caller reading
+untrusted text may set a lower bound for one decode, the slot limit of Section
+3, and refusing text under that bound is no failure to meet a guarantee.

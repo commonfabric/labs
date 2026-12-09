@@ -21,10 +21,18 @@ import type {
   FabricPlainObject,
   FabricValue,
 } from "@/interface.ts";
-import { ProblematicValue, UnknownValue } from "@/codec-common";
+import {
+  codePointCountOf,
+  ProblematicValue,
+  UnknownValue,
+} from "@/codec-common";
 import { CODEC_META_TAGS } from "@/codec-interface/codec-meta-tags.ts";
 import { CODEC_TYPE_TAGS } from "@/codec-interface/codec-type-tags.ts";
-import { createBaseJsonRegistry, JsonCodecEngine } from "@/codec-json";
+import {
+  createBaseJsonRegistry,
+  JsonCodecEngine,
+  SYMBOL_KEY_LIMIT,
+} from "@/codec-json";
 import { deepFreeze } from "@/deep-freeze.ts";
 import {
   FabricError,
@@ -78,12 +86,14 @@ export type ValuePatch = {
 
   /**
    * What is put there: the array, record or instance at the path `cycle`,
-   * which closes a cycle, or a symbol of no registry key, under its
-   * description, `null` being none.
+   * which closes a cycle; a symbol of no registry key, under its description,
+   * `null` being none; or a symbol registered under a key longer than the
+   * `fvj1:` format allows.
    */
   readonly put:
     | { readonly cycle: ValuePath }
-    | { readonly unregisteredSymbol: FixtureString | null };
+    | { readonly unregisteredSymbol: FixtureString | null }
+    | { readonly registeredSymbol: FixtureString };
 };
 
 /**
@@ -269,7 +279,8 @@ const SIZE_MEASURES: readonly SizeMeasure[] = [
 /**
  * The floor `3-json-encoding.md` section 12 sets by each measure: the smallest
  * guarantee an implementation may state, and the size past which a fixture
- * entry states what it requires.
+ * entry states what it requires. The floor for a registered symbol's key is
+ * also the format's limit on one.
  */
 export const SIZE_FLOORS: { readonly [Measure in SizeMeasure]: number } = Object
   .freeze({
@@ -277,9 +288,9 @@ export const SIZE_FLOORS: { readonly [Measure in SizeMeasure]: number } = Object
     propertyCount: 2 ** 14,
     stringLength: 2 ** 24,
     bytesLength: 2 ** 24,
-    symbolKeyLength: 2 ** 10,
+    symbolKeyLength: SYMBOL_KEY_LIMIT,
     depth: 2 ** 9,
-    bigintBytes: 2 ** 21,
+    bigintBytes: 2 ** 16,
   });
 
 /**
@@ -294,7 +305,7 @@ export const SIZE_GUARANTEES: {
     propertyCount: Infinity,
     stringLength: 2 ** 26,
     bytesLength: 2 ** 27,
-    symbolKeyLength: 2 ** 26,
+    symbolKeyLength: SYMBOL_KEY_LIMIT,
     depth: 2 ** 9,
     bigintBytes: 2 ** 26,
   });
@@ -495,8 +506,13 @@ function measurePrimitiveState(
       noteBytes(fieldOf("hash"));
       break;
     case CODEC_TYPE_TAGS.Symbol:
+      // A key past the format's limit is malformed rather than large, and
+      // writes no key a reader could be asked to support.
       if (typeof state === "string") {
-        note("symbolKeyLength", codePointCountOf(state));
+        const length = codePointCountOf(state);
+        if (length <= SYMBOL_KEY_LIMIT) {
+          note("symbolKeyLength", length);
+        }
       }
       break;
     case CODEC_TYPE_TAGS.BigInt:
@@ -511,18 +527,6 @@ function measurePrimitiveState(
       // A number, written as a string or not at all.
       break;
   }
-}
-
-/**
- * Returns the count of Unicode code points in `text`, a lone surrogate
- * counting as one, as `3-json-encoding.md` section 12 counts them.
- */
-function codePointCountOf(text: string): number {
-  let count = 0;
-  for (const _ of text) {
-    count++;
-  }
-  return count;
 }
 
 /**
@@ -558,13 +562,13 @@ function holeCountOf(entry: unknown): number | undefined {
  * this package's encoder reserves.
  *
  * What no text carries is written as `null`, with a patch putting it there: a
- * cycle, where it closes, and a symbol of no registry key. An `UnknownValue`
- * under a tag one of this package's classes claims has that tag in
- * `unclaimed`. The walk finding these passes through arrays, records and the
- * fields of instances, by the paths `test/fixtures/value-probes.md` defines,
- * so that a cycle may pass through or close at an instance. Nor does a text
- * carry how a value was built: sharing, a `NaN`'s bits, bytes viewed through
- * part of a larger buffer.
+ * cycle, where it closes, a symbol of no registry key, and a symbol whose key
+ * is longer than the format allows. An `UnknownValue` under a tag one of this
+ * package's classes claims has that tag in `unclaimed`. The walk finding these
+ * passes through arrays, records and the fields of instances, by the paths
+ * `test/fixtures/value-probes.md` defines, so that a cycle may pass through or
+ * close at an instance. Nor does a text carry how a value was built: sharing, a
+ * `NaN`'s bits, bytes viewed through part of a larger buffer.
  *
  * @throws If the walk reaches an `UnknownValue` under one of the tags the
  *   format itself decides, which no codec can be left out for, so that no text
@@ -621,17 +625,26 @@ function replaceUntextual(
   patches: ValuePatch[],
   unknownTags: Set<string>,
 ): FabricValue {
-  if (typeof value === "symbol" && Symbol.keyFor(value) === undefined) {
-    const { description } = value;
-    patches.push({
-      at: path,
-      put: {
-        unregisteredSymbol: (description === undefined)
-          ? null
-          : fixtureStringOf(description),
-      },
-    });
-    return null;
+  if (typeof value === "symbol") {
+    const key = Symbol.keyFor(value);
+    if (key === undefined) {
+      const { description } = value;
+      patches.push({
+        at: path,
+        put: {
+          unregisteredSymbol: (description === undefined)
+            ? null
+            : fixtureStringOf(description),
+        },
+      });
+      return null;
+    } else if (codePointCountOf(key) > SYMBOL_KEY_LIMIT) {
+      patches.push({
+        at: path,
+        put: { registeredSymbol: fixtureStringOf(key) },
+      });
+      return null;
+    }
   } else if (value instanceof UnknownValue) {
     unknownTags.add(value.wireTypeTag);
   }
@@ -806,8 +819,7 @@ export function fabricValueOfTextWithMods(
   for (const { at, keys, put, target } of planned) {
     const { leaf } = followPath(result, keys);
     const holds = (target === undefined)
-      ? (typeof leaf === "symbol" && Symbol.keyFor(leaf) === undefined &&
-        leaf.description === symbolOf(put).description)
+      ? isSameSymbol(leaf, symbolOf(put))
       : (leaf === containerAt(result, target));
     if (!holds) {
       throw new Error(
@@ -1001,14 +1013,43 @@ function patchTargetOf(
     case "unregisteredSymbol": {
       return undefined;
     }
+    case "registeredSymbol": {
+      const key = stringOf(payload);
+      if (codePointCountOf(key) <= SYMBOL_KEY_LIMIT) {
+        throw new Error(
+          `A registered symbol's key that the format carries: ` +
+            JSON.stringify(payload),
+        );
+      }
+      return undefined;
+    }
   }
   throw new Error(`Not a patch kind: ${kind}`);
 }
 
-/** Returns the symbol of no registry key that `put` puts. */
+/**
+ * Returns the symbol that `put` puts: one of no registry key, or one
+ * registered under a key the format does not carry.
+ */
 function symbolOf(put: FixtureJson): symbol {
-  const [, description] = soleEntryOf(put);
-  return (description === null) ? Symbol() : Symbol(stringOf(description));
+  const [kind, payload] = soleEntryOf(put);
+  if (kind === "registeredSymbol") {
+    return Symbol.for(stringOf(payload));
+  }
+  return (payload === null) ? Symbol() : Symbol(stringOf(payload));
+}
+
+/**
+ * Indicates whether `leaf` is the symbol `expected` stands for: the same
+ * registered symbol, or a symbol of no registry key under the same
+ * description.
+ */
+function isSameSymbol(leaf: PathLeaf, expected: symbol): boolean {
+  if (Symbol.keyFor(expected) !== undefined) {
+    return leaf === expected;
+  }
+  return typeof leaf === "symbol" && Symbol.keyFor(leaf) === undefined &&
+    leaf.description === expected.description;
 }
 
 /**
@@ -1512,9 +1553,12 @@ function jsonTagOf(value: FabricValue): string {
  * every JSON reader keeps.
  */
 function fixtureStringOf(value: string): FixtureString {
-  return value.isWellFormed()
-    ? value
-    : { utf16: Array.from(value, (_, i) => value.charCodeAt(i)) };
+  return value.isWellFormed() ? value : {
+    utf16: Array.from(
+      { length: value.length },
+      (_, i) => value.charCodeAt(i),
+    ),
+  };
 }
 
 /** Returns the string a fixture's string writes. */
