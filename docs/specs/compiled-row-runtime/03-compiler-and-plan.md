@@ -255,6 +255,8 @@ an `Apply`.
 | `[...a, ...b]`, `a.concat(b)` | `Union` |
 | `rows.map((row) => <Sub ... />)`, and a pattern applied inside `map` | `PerRow` |
 | A call of an input typed as a function from parameters to rows | `Input`, with the arguments as its parameters |
+| `searchText(rows, query, options)`, and a `slice` of it | `TextSearch` over the call site's text index, then a `Window` ([Search](15-search.md)) |
+| `nearest(rows, key, target)`, and a `slice` of it | `Nearest` over the call site's vector index, then a `Window` ([Search](15-search.md)) |
 
 - **PLAN-28.** A recognized shape and its `Apply` form give the same value
   for every input. The compiler's tests run both on generated rows and

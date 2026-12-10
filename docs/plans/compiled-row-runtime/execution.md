@@ -132,6 +132,9 @@ of the specification is named neither by a work package nor here.
 | T-TGT-13 | M6.6 |
 | T-CLIENT-15 | M8.5, for the WebAssembly build and for the JavaScript of the whole client |
 | T-CLIENT-20 | M8.3 for a text field, M8.5 for the first screen, M8.6 for evidence |
+| T-SEARCH-2 | The language lane's L.6 for the vectors, and M4.9 for the tokenizer in both builds |
+| T-SEARCH-11 | M8.4 |
+| T-SEARCH-14 | M6.2 |
 
 ## Pull requests
 

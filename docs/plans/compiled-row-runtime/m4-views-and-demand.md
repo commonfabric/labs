@@ -3,17 +3,20 @@
 Milestone 4 of [the implementation plan](README.md). It makes reads cheap at
 size: windows answered from indexes, derived relations for windows ordered
 by a computed value, maintained views where a count requires one, demand
-that starts and stops work, and parking with nothing kept in memory.
+that starts and stops work, parking with nothing kept in memory, and text
+and vector search over indexes in the space's file.
 
 Workloads: "A board" and "Server operations" in
 [Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads):
 creating a topic and loading a Topics board at 100, 1,000, and 10,000
 topics, with a private backlink and two concurrent creates, with a plan
-written by hand; and one benchmark per row of the server tables within one
-space.
+written by hand; one benchmark per row of the server tables within one
+space; and "A search", over the same topics at 10,000 and 100,000, with
+vectors given as values until M9 adds the embedding sink.
 
 Specification:
-[Queries, views, and rules](../../specs/compiled-row-runtime/07-queries-views-and-rules.md).
+[Queries, views, and rules](../../specs/compiled-row-runtime/07-queries-views-and-rules.md)
+and [Search](../../specs/compiled-row-runtime/15-search.md).
 
 Needs: [M3](m3-one-vote.md).
 
@@ -36,6 +39,8 @@ answers differently.
 4. M4.7 is done per operator, only where those counts show a need. M4.8's
    counts are taken again after each change of M4.7, and its final figures
    after the last.
+5. M4.9 and M4.10 start when M4.2 and M4.3 are merged, run at the same
+   time, and report the search targets with M4.8's figures.
 
 ## Work packages
 
@@ -187,6 +192,48 @@ answers differently.
 - **Role.** One implementer for the plan and benchmarks. The measurer for
   the record.
 
+### M4.9 Text search
+
+- [ ] **Goal.** `TextSearch` over a text index in FTS5: the tokenizer of
+      the operation library registered with FTS5, tokens qualified by
+      contribution class, statistics per class, scores computed in the
+      core, the window kept by a heap, and a maintained search computed
+      again when a commit changes a class it reads.
+- **Needs.** M4.2 and M4.3.
+- **Read first.** Search: "Tokens", "Ranking", "The text index",
+  "Answering a text search", "The build". Store and commit: the schema,
+  retention.
+- **Files owned.** `runtime/core/oplib/src/tokenize/`,
+  `runtime/core/store/src/search/`, the SQLite build's options, and the
+  text search operator in `runtime/core/exec/`.
+- **Rules.** SQL chooses rows and computes no score (STORE-5). The store
+  builds every match expression from tokens and never from a person's
+  text. FTS5 and sqlite-vec are compiled into the binary, and loading an
+  extension from a file is compiled out. Every text index has
+  `secure-delete` set.
+- **Tests.** T-SEARCH-1 for text, T-SEARCH-3, T-SEARCH-4, T-SEARCH-5 and
+  T-SEARCH-6 for text indexes, T-SEARCH-10, T-SEARCH-12, and T-SEARCH-13.
+
+### M4.10 Nearest search
+
+- [ ] **Goal.** `Nearest` over a vector index: the distance arithmetic of
+      SEARCH-23 in the operation library, a scan of the memory image for a
+      loaded relation, a `vec0` table per call site with the contribution
+      class as its partition key for one that is not loaded, each
+      candidate's distance computed again within the stated bound, and a
+      maintained window.
+- **Needs.** M4.2, M4.3, and M0's search floors at many classes.
+- **Read first.** Search: "Vectors", "The build".
+- **Files owned.** `runtime/core/oplib/src/vector/`,
+  `runtime/core/store/src/vectors/`, and the nearest operator in
+  `runtime/core/exec/`.
+- **Rules.** There is no approximate index. A vector is overwritten with
+  zeros before its row is removed from the index. If M0's floors showed
+  that sqlite-vec misses the targets at many classes, and the owner chose
+  an ordinary table scanned by the core, this package builds that instead.
+- **Tests.** T-SEARCH-1 for nearest, T-SEARCH-5 and T-SEARCH-6 for vector
+  indexes, T-SEARCH-7, and T-SEARCH-10 for vectors.
+
 ## Gate
 
 - M4.1 passes for every view in the Lunch Poll and Topics plans, in both
@@ -198,3 +245,5 @@ answers differently.
 - A parked space holds no memory, by measurement.
 - The board's end-to-end targets hold in browsers through the proxy, at
   all three sizes.
+- The search targets hold on hand-written plans, with vectors given as
+  values, at 10,000 and 100,000 rows.

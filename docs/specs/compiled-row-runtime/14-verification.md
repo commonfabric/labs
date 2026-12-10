@@ -230,8 +230,9 @@ code it tests.
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-14` | 14 | M6 on one server, M10 across servers |
 | [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-12` | 12 | M7 for the lock, M11, M12 |
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-4` | 4 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies |
+| [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-14` | 14 | M4 for text and vector indexes, M6 across spaces, M8 for a pending event, M9 for embeddings |
 
-There are 247 tests in all. The six tests of this module run for every
+There are 261 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

@@ -31,7 +31,8 @@ one of the four rules below requires it.
   language only where JavaScript has nothing for the job. The added names
   are a statement and its issuer, removing a row from a collection by
   identity, a field reference a recipient writes through, the scope and
-  policy types, and the functions that declare a pattern and a handler.
+  policy types, the functions that declare a pattern and a handler, and the
+  search functions with their vector type.
 - **LANG-2. The source means what it means as JavaScript.** A derived value
   is an ordinary expression over collections. Its value is what that
   expression gives when it is run as plain JavaScript over arrays of the
@@ -428,6 +429,15 @@ ends.
   handler. [Effects and agents](10-effects-and-agents.md) owns the
   mechanism, the labels, and the budget.
 
+### Search
+
+- **LANG-82.** `searchText` orders the rows of a collection that match a
+  query's words by relevance, and `nearest` orders them by the distance of
+  each row's vector from a target, which `embed` requests from a sink. Each
+  has a reference implementation in the authoring package that the
+  plain-evaluation harness runs. [Search](15-search.md) defines both, and
+  the `Vector` type.
+
 ### Typing rules
 
 - **LANG-67.** `number` is a JavaScript number. `bigint` is a signed 64-bit
@@ -489,6 +499,7 @@ not in this table is a compile error that names the method.
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function: `get`, `set`, `has`, `delete`, `size`, iteration in insertion order | A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
+| Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
@@ -682,6 +693,8 @@ implementation plan sets out.
   how components bind.
 - [Effects and agents](10-effects-and-agents.md) defines effects, dialogs,
   and agents.
+- [Search](15-search.md) defines the search functions and the `Vector`
+  type.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) defines what a
   change to a row type does to stored rows, and parity of a rewrite.
 

@@ -137,6 +137,14 @@ defined once, here or in the module that owns it, and the module is named.
   index ([07](07-queries-views-and-rules.md)).
 - **Recomputing evaluator.** The evaluator that computes a view from the
   current rows and keeps nothing. It defines every view.
+- **Text search.** An ordering of the rows of a collection that match a
+  query's words, by a relevance score ([15](15-search.md)).
+- **Nearest search.** An ordering of the rows of a collection by the
+  distance of each row's vector from a target vector ([15](15-search.md)).
+- **Token.** One word, number, or character of a text as the search
+  tokenizer splits it ([15](15-search.md)).
+- **Embedding.** A vector that a model computes from a text, so that texts
+  of similar meaning have vectors that are close ([15](15-search.md)).
 
 ## Labels
 

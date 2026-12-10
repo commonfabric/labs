@@ -111,6 +111,30 @@ Conditions:
   a millisecond, so the reference hardware is part of the target and is named
   in [Reference hardware](#reference-hardware).
 
+## Search targets
+
+A search runs on the server and is measured like the server targets, on
+the search workload. Today's runtime has no search on the server, so these
+targets have floors and no control (TGT-16).
+
+| Operation | Median | p95 |
+| --- | --- | --- |
+| A 20-row window of a text search for three words over 100,000 rows of about 200 words each, of which up to 10,000 match, with no state kept for it | 8 ms | 20 ms |
+| The same window of a maintained text search, after a commit that changes a searched field in a class the view reads | 8 ms | 20 ms |
+| A 20-row window of a nearest search over 50,000 vectors of 768 dimensions, with the relation in memory | 10 ms | 25 ms |
+| The same with the relation not loaded, through the vector index | 40 ms | 100 ms |
+| One event that writes a searched field of about 200 words and the row's vector, through the durable commit | 2.0 ms | 5.0 ms |
+
+Conditions:
+
+- The conditions of the server targets hold.
+- The rows the viewer may read are in 10 contribution classes, and 10 other
+  classes hold as many rows that the viewer may not read.
+- Vectors are given as values, or come from a test connector that returns
+  fixed vectors, so no model's time is part of a figure.
+- Each figure is taken at 10,000 and at 100,000 rows (TGT-32), and the
+  entries or vectors the search read are printed beside it.
+
 ## What the end-to-end budgets leave
 
 At 50 ms per round trip, most of each budget is network time, so the number of
@@ -189,6 +213,7 @@ fixed data set and a fixed sequence of actions.
 | Server operations | One benchmark per row of the server tables, in one process with no client | The server targets within one space and on demand |
 | Many spaces | A join across two spaces, a rule fired across spaces, and a read of 100 spaces in memory and parked | The server targets across spaces |
 | Two servers | Two server processes with an injected round trip: a mirror, a pushed delta, a read across 20 remote spaces, a fenced commit, and a revocation racing each | The server targets across servers |
+| A search | The Topics board's topics at 10,000 and 100,000, with bodies of about 200 words, searched by words over titles and bodies and by meaning | The search targets |
 
 ## How a figure is taken
 

@@ -24,7 +24,7 @@ sink that may not see it cannot be taken back.
 ## Work packages
 
 M9.1 first. M9.2 and M9.3 at the same time. M9.4 needs M9.2 and the ruling.
-M9.5 and M9.6 need M9.4. M9.7 last.
+M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 
 ### M9.1 Tests against a sink the test controls
 
@@ -143,9 +143,30 @@ M9.5 and M9.6 need M9.4. M9.7 last.
       per response.
 - **Role.** One implementer, the measurer.
 
+### M9.8 Embeddings for search
+
+- [ ] **Goal.** `embed` is a request from a derived value whose response
+      type is a vector of its sink. The sink's binding names the model and
+      the dimension, and both are part of the request's digest. The vector
+      index of [M4.10](m4-views-and-demand.md) is a consumer of each row's
+      request, so a row's embedding is requested when its text is written.
+- **Needs.** M9.4.
+- **Read first.** Search: "Embeddings". Effects and agents: "Requests
+  from derived values".
+- **Files owned.** The embedding response type and its decoding in
+  `runtime/core/exec/src/effects/embed/`, and a test connector that
+  returns fixed vectors in `runtime/core/workloads/search/`.
+- **Rules.** The embedding sink is repeatable. A text whose label does not
+  flow to the sink's ceiling is never sent. No vector from one model is
+  compared with one from another.
+- **Tests.** T-SEARCH-8 and T-SEARCH-9.
+- **Done when.** The search workload runs with its vectors from the test
+  connector, and its figures are taken again.
+
 ## Gate
 
 - M9.1 passes, including after a restart at each step.
 - No request reaches a sink whose ceiling its label does not flow to, in
   any test.
-- M9.4 to M9.6 are merged, or recorded as waiting for a ruling.
+- M9.4 to M9.6 and M9.8 are merged, or recorded as waiting for a
+  ruling.

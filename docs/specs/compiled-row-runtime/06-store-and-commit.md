@@ -26,7 +26,9 @@ It leaves to other modules:
 - the outbox's order of operations
   ([Effects and agents](10-effects-and-agents.md));
 - undo and branches, which read what this module stores
-  ([Lifecycle and migration](13-lifecycle-and-migration.md)).
+  ([Lifecycle and migration](13-lifecycle-and-migration.md));
+- the text and vector indexes, which this module's transaction writes
+  ([Search](15-search.md)).
 
 ## Design
 
@@ -211,6 +213,7 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 | `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |
 | `outbox` | Effect requests not yet settled | [10](10-effects-and-agents.md) |
 | `derived_<view>` | Rows of a derived relation | [07](07-queries-views-and-rules.md#derived-relations) |
+| `search_<index>`, `search_rows`, `search_stats`, `vectors_<index>` | Text indexes through FTS5, their row numbers and statistics, and vector indexes through sqlite-vec | [15](15-search.md) |
 
 There is no table of superseded rows and no table of view checkpoints.
 Prior values are in the batch log. The only durable state a view has is a
