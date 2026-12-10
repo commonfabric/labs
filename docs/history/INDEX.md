@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Browser controls on the compiled row runtime fork](development/2026-12-10-compiled-row-browser-controls.md) — 2026-12-10, observed endpoints and control gaps for Home, FabriChat and Topics.
 - [Starting the compiled row runtime](development/2026-12-10-compiled-row-runtime-m0-start.md) — 2026-12-10, decisions, checks, and open gates from M0 and the language survey on the fork of pull request 10481.
 - [Lessons from the compiled relational runtime prototype](development/2026-12-09-compiled-relational-runtime-prototype/lessons.md) — 2026-12-09; what the reviews of pull request #10472 found in a first prototype of a runtime that compiles patterns to relational plans, as 69 lessons with the ledger entries that show each and the module of the compiled row runtime specification that answers it, and what held up.
 - [Ledger A: what the compiled relational runtime prototype's own documents say](development/2026-12-09-compiled-relational-runtime-prototype/ledger-a-own-documents.md) — 2026-12-09; 463 entries from the plan, validation record, README, and description of pull request #10472 at c42dbdfdc6: its authors' lessons, mechanisms, measurements, open problems, targets, and the places its documents disagree.
