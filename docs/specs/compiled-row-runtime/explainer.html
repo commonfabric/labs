@@ -254,6 +254,7 @@ nav .docname { display: none; }
 <li><a href="#m11">11 Server host</a></li>
 <li><a href="#m12">12 Across spaces and servers</a></li>
 <li><a href="#m13">13 Lifecycle and migration</a></li>
+<li><a href="#m15">15 Search</a></li>
 </ol></li>
 <li><a href="#correct">7. How it is shown correct</a></li>
 <li><a href="#targets">8. Targets</a></li>
@@ -276,7 +277,7 @@ the text says it was measured, and then it says where and when. The implementati
 status is "not started". This guide was written from the specification, the plan, and the
 lessons record, and is only as current as they were when it was written.</div>
 <p>This guide summarizes
-<a href="README.md">the specification</a> (modules 00 to 14),
+<a href="README.md">the specification</a> (modules 00 to 15),
 <a href="../../plans/compiled-row-runtime/README.md">the implementation plan</a>, and
 <a href="../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md">the
 lessons record</a> of the prototype. Where this guide and a module differ, the module is right.
@@ -679,13 +680,14 @@ lane</a> of the plan, beside the first milestones.</p>
 
 <section id="modules">
 <h2>6. The modules</h2>
-<p>The specification has fifteen modules. Modules 00 (terms), 01 (targets), 02 (the language),
+<p>The specification has sixteen modules. Modules 00 (terms), 01 (targets), 02 (the language),
 and 14 (verification) have their own sections on this page. This section covers modules 03 to
-13, one at a time. Each opens with the prefix of its requirement numbers and the knowledge a
+13, and 15, one at a time. Each opens with the prefix of its requirement numbers and the knowledge a
 reviewer needs, and ends with the failure it is designed against.</p>
 <p>The modules depend on each other in this order. Modules 02 and 03 depend on 05. Module 04
 depends on 03. Modules 06, 07, and 08 depend on 04 and 05. Modules 09 to 12 depend on 06 to
-08. Module 13 depends on all of them. Modules 01 and 14 state what every module is held to.</p>
+08. Module 15 depends on 06 to 08 and 10. Module 13 depends on all of them. Modules 01 and 14
+state what every module is held to.</p>
 
 <h3 id="m03">Module 03: Compiler and plan</h3>
 <div class="strip"><div><b>Requirements</b>PLAN</div><div><b>A reviewer needs to know</b>The TypeScript compiler API and the current transformers</div><div><b>Read</b><a href="03-compiler-and-plan.md">03-compiler-and-plan.md</a></div></div>
@@ -1744,6 +1746,106 @@ with a <em>parity map</em> that says which test of the original each of its test
 or revert policy (<span class="id">L-48</span>), a rewrite that drops behavior of its original
 (<span class="id">L-65</span>), and existing behavior with no stated path
 (<span class="id">L-68</span>).</p>
+
+<h3 id="m15">Module 15: Search</h3>
+<div class="strip"><div><b>Requirements</b>SEARCH</div><div><b>A reviewer needs to know</b>Search ranking, SQLite, and the embedding services</div><div><b>Read</b><a href="15-search.md">15-search.md</a></div></div>
+<p><strong>The idea.</strong> A pattern finds rows by the words in their text and by what their
+text means, and both are kept in the space's SQLite file: the words through SQLite's FTS5, the
+meaning through the sqlite-vec extension (<span class="id">D21</span>). A search is a derived value. Its meaning
+is a reference implementation in plain TypeScript run over the rows the viewer may read, and
+the indexes give the same answer faster (<span class="id">SEARCH-5</span>).</p>
+<pre><code>// Shown for illustration only.
+const byWords = searchText(recipes, query, {
+  fields: (r) =&gt; [r.name, r.method],
+  weights: [2, 1],
+}).slice(0, 20);
+
+const asked = embed({ sink: "embedder", text: query });
+const byMeaning = nearest(
+  recipes,
+  (r) =&gt; embed({ sink: "embedder", text: r.method }).result,
+  asked.result,
+).slice(0, 20);</code></pre>
+<p>A <code>slice</code> of either result is a window, with a cursor for paging
+(<span class="id">SEARCH-4</span>). Equal scores and equal distances keep the order the collection had, as a
+JavaScript sort does (<span class="id">SEARCH-3</span>).</p>
+<figure>
+<svg viewBox="0 0 760 214" role="img" aria-labelledby="f14t">
+<title id="f14t">A text search for one viewer: the query's tokens, the lists of the classes the viewer may read, and scores computed in the core</title>
+<text x="20" y="20" class="b">Query</text>
+<rect class="box" x="20" y="30" width="150" height="30" rx="3"/><text x="95" y="50" class="s m">"Rye bread"</text>
+<line class="ln" x1="95" y1="60" x2="95" y2="88" marker-end="url(#ah)"/>
+<rect class="box" x="20" y="90" width="150" height="44" rx="3"/>
+<text x="95" y="108" class="b m">Tokenizer</text><text x="95" y="124" class="s m">rye, bread</text>
+<text x="20" y="160" class="s">One tokenizer builds the</text>
+<text x="20" y="176" class="s">index, splits the query, and</text>
+<text x="20" y="192" class="s">defines the reference result.</text>
+<text x="230" y="20" class="b">The text index, in FTS5</text>
+<rect class="ok" x="230" y="30" width="270" height="30" rx="3"/><text x="365" y="50" class="s m">class 3: lists for rye and bread</text>
+<rect class="ok" x="230" y="68" width="270" height="30" rx="3"/><text x="365" y="88" class="s m">class 7: lists for rye and bread</text>
+<rect class="un" x="230" y="106" width="270" height="30" rx="3"/><text x="365" y="126" class="s m">class 9: not read for this viewer</text>
+<line class="ln" x1="170" y1="108" x2="228" y2="64" marker-end="url(#ah)"/>
+<text x="230" y="160" class="s">Each token is stored with its class, so a</text>
+<text x="230" y="176" class="s">search reads only the lists of the classes</text>
+<text x="230" y="192" class="s">the viewer may read.</text>
+<rect class="box" x="540" y="30" width="200" height="70" rx="3"/>
+<text x="640" y="50" class="b m">Core</text>
+<text x="640" y="68" class="s m">statistics of classes 3 and 7</text>
+<text x="640" y="84" class="s m">every match scored</text>
+<line class="ln" x1="500" y1="45" x2="538" y2="52" marker-end="url(#ah)"/>
+<line class="ln" x1="500" y1="83" x2="538" y2="76" marker-end="url(#ah)"/>
+<line class="ln" x1="640" y1="100" x2="640" y2="128" marker-end="url(#ah)"/>
+<rect class="pr" x="540" y="130" width="200" height="30" rx="3"/><text x="640" y="150" class="b m">a window of 20</text>
+<text x="540" y="184" class="s">SQL chooses rows and</text>
+<text x="540" y="200" class="s">computes no score.</text>
+</svg>
+<figcaption><b>Figure 14.</b> A text search for one viewer. The score is BM25 over the rows the
+viewer may read, so its statistics are summed over the viewer's classes and no row of another
+class changes a score (<span class="id">SEARCH-12</span>). Each token is stored qualified by its class
+(<span class="id">SEARCH-15</span>), and the core computes every score from FTS5's counts
+(<span class="id">SEARCH-19</span>).</figcaption>
+</figure>
+<p><strong>Mechanisms.</strong></p>
+<ul>
+<li><strong>Tokens.</strong> One tokenizer in the operation library folds case, removes
+diacritics, and splits text into runs of letters and numbers, with each character of a script
+written without spaces as a token of its own. The core registers it with FTS5, so the index,
+the query, and the reference agree (<span class="id">SEARCH-7</span>, <span class="id">SEARCH-9</span>).</li>
+<li><strong>A query has no syntax.</strong> A quotation mark, an asterisk, or a field name
+followed by a colon is ordinary text. The store builds FTS5's match expression from the
+tokens and never passes a person's text to FTS5 (<span class="id">SEARCH-10</span>).</li>
+<li><strong>Ranking.</strong> The score is BM25 summed over the weighted fields, with fixed
+parameters, computed in 64-bit floating point in a stated order, so both builds and the
+reference give the same bits (<span class="id">SEARCH-11</span>). Because every counted row decides every
+score, a score carries the join of the counted classes, as an aggregate does
+(<span class="id">SEARCH-13</span>).</li>
+<li><strong>Kept current.</strong> The index is written in the batch's transaction and
+rebuilt from the rows in tests. A maintained text search is computed again when a commit
+changes a class it reads, because a change to the statistics changes every score
+(<span class="id">SEARCH-16</span>, <span class="id">SEARCH-21</span>).</li>
+<li><strong>Nearest, exactly.</strong> A distance is defined in 64-bit floating point with a
+fixed order of sums. A loaded relation is scanned in memory. Otherwise sqlite-vec supplies
+candidates per class in its own 32-bit arithmetic, and the core computes each candidate's
+distance again until no unseen row can enter the window. There is no approximate index
+(<span class="id">SEARCH-23</span>, <span class="id">SEARCH-25</span>, <span class="id">SEARCH-26</span>).</li>
+<li><strong>Embeddings.</strong> <code>embed</code> is a request from a derived value. The
+model and the dimension are part of the request's digest, so a sink bound to another model
+requests new vectors. A row's embedding is requested when its text is written, within the
+call site's budget, and only where the text's label flows to the sink's ceiling
+(<span class="id">SEARCH-30</span> to <span class="id">SEARCH-32</span>).</li>
+<li><strong>Nothing left behind.</strong> FTS5's secure-delete is set, a removed vector is
+overwritten with zeros, and after retention no page of the file holds a removed token or
+vector (<span class="id">SEARCH-18</span>, <span class="id">SEARCH-29</span>).</li>
+<li><strong>The build.</strong> FTS5 and sqlite-vec are compiled into the server build, and
+loading an extension from a file is compiled out. The browser build has neither: a search
+reaches a client as a window, and a pending event does not change it (<span class="id">SEARCH-34</span>,
+<span class="id">SEARCH-35</span>).</li>
+</ul>
+<p><strong>Designed against.</strong> A score that counts rows the viewer may not read, an
+index read that touches a withheld class, a query passed to FTS5 as an expression, an
+approximate index whose answer depends on the order rows were added, and vectors from two
+models compared with each other. No ledger records a search, so these come from what search
+designs are known to risk.</p>
 </section>
 
 <section id="correct">
@@ -1793,7 +1895,7 @@ rule of its own. Its verdicts are compared with what the reference interpreter d
 </tbody></table></div>
 <p>Each module also lists its own numbered tests and a table that maps every failure the
 prototype's reviews found, and every finding of the reviews of the specification itself, to a
-requirement and a test. The catalog in module 14 counts 247 tests in all, and the plan assigns
+requirement and a test. The catalog in module 14 counts 261 tests in all, and the plan assigns
 each one to a work package. The plan's second standing rule ties this to measurement: no latency is reported
 for a workload before the paired-worlds test, the recomputation test, and the batch test pass
 for it.</p>
@@ -1979,7 +2081,7 @@ specification is right and the plan is fixed.</p>
 <line class="ln" x1="477" y1="20" x2="477" y2="284" style="stroke-width:2.5"/>
 <text x="477" y="14" class="b m">Gate A</text>
 </svg>
-<figcaption><b>Figure 14.</b> The order of the milestones. Columns show order and what may run
+<figcaption><b>Figure 15.</b> The order of the milestones. Columns show order and what may run
 at the same time. They are not dates or durations, and the plan gives none. The dashed M3 in
 the Client lane is the browser part of M3. M8 needs the entry points from M1 and compiled
 patterns from M7. M9 and M10 need Gate A, and M7 for compiled workloads. M11 and M12 need M7
@@ -1994,14 +2096,14 @@ M9.</figcaption>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m1-core-foundations.md">M1</a></td><td>Core foundations: the Cargo workspace, both builds in continuous integration, the function representation, the operation library, identity, the reference interpreter, the structural plan verifier, and the first kernel functions.</td><td>The two builds agree on every generated case. The verifier rejects every mutation in its suite. The reference interpreter passes the paired-worlds cases. The kernel passes the shared vectors.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m2-store-and-commit.md">M2</a></td><td>Store and commit: the SQLite layout, the sequencer and its batches, event identity, the memory image, durability, and restart.</td><td>Every test passes after a close and reopen. Every crash point recovers. One transaction and one sync per batch.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m3-one-vote.md">M3</a></td><td>One vote, end to end: a hand-written plan, labels enforced, the recomputing evaluator, deltas, a minimal server host, a minimal browser host, three browsers.</td><td>The meaning tests pass in both builds. The four shared-edit targets hold. Counts hold at 100, 1,000, and 10,000 rows of unrelated history.</td></tr>
-<tr><td class="k"><a href="../../plans/compiled-row-runtime/m4-views-and-demand.md">M4</a></td><td>Views and demand: incremental operators where a count requires them, parked and cold views, the change index, the board workload.</td><td>The read targets hold on a first read with nothing cached and on a read after a write. A parked space holds no memory, by measurement.</td></tr>
+<tr><td class="k"><a href="../../plans/compiled-row-runtime/m4-views-and-demand.md">M4</a></td><td>Views and demand: incremental operators where a count requires them, parked and cold views, the change index, text and vector search, the board and search workloads.</td><td>The read targets hold on a first read with nothing cached and on a read after a write. A parked space holds no memory, by measurement. The search targets hold with vectors given as values.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m5-rows-and-composition.md">M5</a></td><td>Rows that own state, and composition: sub-patterns per row, collections of instances, bindings and overrides, the room and Home workloads, and the choice of first screen.</td><td>The room and Home targets hold. Rows read to open a room and to send are the same at 120 and 10,000 messages. The first-screen option is chosen.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m6-many-spaces.md">M6</a></td><td>Many spaces on one server: reads and rules across spaces, and waking parked spaces.</td><td>This is Gate A, below.</td></tr>
 <tr><td class="k">Gate A</td><td>A decision by the owner.</td><td>Every target holds on hand-written plans, apart from the targets across servers, which are decided at M10's gate, or the record says which do not and by how much. No count grows with unrelated history. The record holds the matched comparison of indexed tables against one document per entity. The owner reads the record and decides whether the work continues, whether a target changes, or whether a part of the design changes.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/language-lane.md">Language lane</a></td><td>The language survey, the strict checker, the static flow check with its diagnostics for patterns on today's runtime, and the language's definition. It needs no engine and emits no plans before Gate A.</td><td>The four workload patterns are written in the language with nothing encoded around it. The static flow check passes its three acceptance cases. The owner has accepted the language's definition.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m7-compiler.md">M7</a></td><td>The compiler: lowering to plans, the complete plan verifier, static verdicts in the plan, the plain-evaluation test.</td><td>The four workloads compiled from source pass the meaning tests in both builds and hold every target Gate A recorded. The compiler has no case that emits a placeholder.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m8-client.md">M8</a></td><td>The client: templates from JSX, the UI package and the shell moved off the replaced packages, bindings for the kept components, pending events, trusted actions.</td><td>Every end-to-end target holds on compiled patterns in browsers. The WebAssembly build is within its size and start budget, and the JavaScript loaded before the first screen is under its ceiling.</td></tr>
-<tr><td class="k"><a href="../../plans/compiled-row-runtime/m9-effects-and-agents.md">M9</a></td><td>Effects and agents: sinks, requests issued by derived values, streaming, dialogs, the agent harness.</td><td>The tests pass after a restart at each step. No request reaches a sink whose ceiling its label does not flow to.</td></tr>
+<tr><td class="k"><a href="../../plans/compiled-row-runtime/m9-effects-and-agents.md">M9</a></td><td>Effects and agents: sinks, requests issued by derived values, embeddings for search, streaming, dialogs, the agent harness.</td><td>The tests pass after a restart at each step. No request reaches a sink whose ceiling its label does not flow to.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m10-two-servers.md">M10</a></td><td>Two servers: mirrors and leases, remote stages, the freshness fence, revocation.</td><td>The tests pass with two and with four processes. The targets across servers hold. No test passes by running two servers in one process.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m11-lifecycle-and-rewrite.md">M11</a></td><td>Lifecycle, and the rewrite of the patterns: evolution, upgrades, undo, branches, the transition tool, a root in the tree and an agent skill for rewrites, and every pattern on the owner's list rewritten against its original's tests.</td><td>Every pattern on the owner's list is rewritten and passes its original's tests. The transition tool has run on a copy of every space, and the owner has read its report of what was carried and what was left.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m12-cutover.md">M12</a></td><td>Cutover: one rehearsal on copies of every space, one switch of the whole deployment that the owner confirms, the tools and the documentation moved, and the replaced packages removed.</td><td>The deployment is served by the new engine. The targets hold on real spaces. Today's databases are kept as an archive, and the plan is archived.</td></tr>
@@ -2058,7 +2160,7 @@ published, deployed, or run against a space that holds real data.</p>
 
 <section id="decisions">
 <h2>10. Decisions and open questions</h2>
-<p>The specification records twenty decisions. Some were ruled by the owner in discussion.
+<p>The specification records twenty-one decisions. Some were ruled by the owner in discussion.
 The others are proposed and open to review. Some of the ruled ones also need a ruling in the
 CFC specification or in the timing requirements before they can be built.</p>
 <p class="legend"><span class="st st-ruled">Ruled</span> decided by the owner
@@ -2087,6 +2189,7 @@ CFC specification or in the timing requirements before they can be built.</p>
 <tr><td class="k">D18</td><td>The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations. The check is built in the language lane and reports on patterns running on today's runtime first.</td><td><span class="st st-ruled">Ruled</span> as a capability to build. <span class="st st-proposed">Proposed</span> mechanism.</td></tr>
 <tr><td class="k">D19</td><td>The deployment moves to this engine once, with every space at the same time. Data is carried for a few kinds of pattern the owner chooses, on a best effort, by a tool that is an ordinary client. Nothing in the design exists for the move, and the deployment does not move back.</td><td><span class="st st-ruled">Ruled</span></td></tr>
 <tr><td class="k">D20</td><td>All instances of a pattern in a space run one version of its plan and are upgraded together.</td><td><span class="st st-ruled">Ruled</span></td></tr>
+<tr><td class="k">D21</td><td>Full-text search ranked by relevance, and nearest-neighbor search among embedding vectors, are part of the engine. Both are kept in the space's SQLite file, through FTS5 and the sqlite-vec extension compiled into the core, and both return exactly what their plain JavaScript definitions return.</td><td><span class="st st-ruled">Ruled</span> as a capability to build. <span class="st st-proposed">Proposed</span> mechanism.</td></tr>
 </tbody></table></div>
 
 <h3 id="rulings">CFC rulings needed</h3>
@@ -2361,6 +2464,10 @@ words with these meanings.</p>
 <dt>Change index</dt><dd>An index of committed changes, ordered so that a view finds the changes in its own key range by a seek.</dd>
 <dt>Derived relation</dt><dd>Stored rows that hold a computed value, such as a count per group, so that a window ordered by that value is a seek in an index.</dd>
 <dt>Recomputing evaluator</dt><dd>The evaluator that computes a view from the current rows and keeps nothing. It defines every view.</dd>
+<dt>Text search</dt><dd>An ordering of the rows of a collection that match a query's words, by a relevance score.</dd>
+<dt>Nearest search</dt><dd>An ordering of the rows of a collection by the distance of each row's vector from a target vector.</dd>
+<dt>Token</dt><dd>One word, number, or character of a text as the search tokenizer splits it.</dd>
+<dt>Embedding</dt><dd>A vector that a model computes from a text, so that texts of similar meaning have vectors that are close.</dd>
 </dl>
 <h3>Labels</h3>
 <dl>
