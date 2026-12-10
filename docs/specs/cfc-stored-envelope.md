@@ -299,7 +299,10 @@ unchanged, so a store moves to the tree form one document at a time. The
 tree it writes holds a stored label once for the entries whose labels have
 equal canonical content. A label the stored tree holds keeps the name it
 has there, and no name the stored tree holds is given to another label, so
-a persist never changes which label a stored name stands for.
+a persist never changes which label a stored name stands for. Where the
+document already stores a tree, the persist path writes the members that
+differ and not the envelope
+([Changing a tree in place](#changing-a-tree-in-place)).
 
 With the flag off, which is the default, the persist path writes versions 1
 and 2. It leaves a stored version-3 envelope as it is when a write derives
@@ -311,6 +314,112 @@ The store's labeling of the anchors an edit moves rewrites an envelope in
 the version it holds, so a version-3 envelope it adds a label to stays a
 tree, in which every label that was there keeps its name. A build that
 predates version 3 fails closed on one, as on any version it does not know.
+
+### Changing a tree in place
+
+Where the flag is on and the document stores a version-3 envelope that a
+reader reads, a persist does not replace the envelope. It writes the
+members that differ between the stored envelope and the one it derived:
+
+- `schemaHash` and `stampPlacement`, each where it changed;
+- each label the stored tree does not hold, at `labelMap/labels/<name>`;
+- each row that is new, or that names other labels than the stored row
+  does, at its own member beneath `labelMap/rows`;
+- each row no entry stands for any longer, which it removes, and each node
+  left with no row at or beneath it, which it removes whole.
+
+A row beneath a node the stored tree lacks is written at its own path, and
+the store creates the nodes above it. So two writers that add rows beneath
+one new node write different members. Every row the two envelopes share is
+left as the store holds it, so two writers that label different paths of
+one document at once both keep their rows.
+
+A row written by itself carries its whole path, so a persist that changes
+many rows can write more than the rows of the tree take together. Where
+the operations that write the rows and nodes that differ would take more
+than 4,096 characters, and more than the whole of the derived rows, the
+persist writes `labelMap/rows` whole instead, as one member
+(`ROWS_WHOLE_FLOOR` in
+[prepare.ts](../../runtime/runner/src/cfc/prepare.ts)). Below that size a
+tree is always changed by member, because a write of `rows` whole conflicts
+with every other writer of a row. Labels are added by name either way.
+
+A member write adds a label and never removes one. A label no row names
+any longer stays in the tree, where a reader reads past it, until the
+envelope is next written whole. Removing it by itself could leave a row
+that another writer adds at the same time naming nothing, which the store
+refuses.
+
+A document whose labels keep changing would gather such labels without
+bound, so a persist counts the labels its member writes would leave with
+no row that names them. Where they would be more than 16, and more than
+the labels the derived tree holds, the persist writes the envelope whole
+instead, as the one member `cfc` (`UNUSED_LABELS_FLOOR` in
+[prepare.ts](../../runtime/runner/src/cfc/prepare.ts)). The envelope it
+writes holds the labels its rows name and no other. So the map a persist
+leaves holds no more unused labels than 16, or than the labels it uses
+where those are more.
+
+Both conditions limit how often the envelope is written whole, because
+that write conflicts with every other writer of the document's label map
+and restates every row. Sixteen unused labels take about two kilobytes at
+most, a label held inline being 128 bytes at most, so a document that
+drops one label at each write writes its envelope whole once in seventeen
+writes. A document that uses more labels than 16 writes it whole only once
+it has dropped as many labels as it uses, so the size of the whole write
+is spread over that many member writes. Writers that change one map at
+once each count against the map they read, so the store can hold more
+unused labels than the bound until the next persist that changes the
+document's labels, which then writes the envelope whole.
+
+The commit carries a read of each member the write rests on
+(`labelMemberWriteRead` in
+[reactivity-log.ts](../../runtime/runner/src/storage/reactivity-log.ts)):
+
+- each row it writes or removes;
+- each node it removes;
+- the node of each value path the transaction wrote in the document;
+- `labelMap/rows`, in place of all of the above, where it writes that
+  whole;
+- `schemaHash` and `stampPlacement`, where it changes neither;
+- the envelope, in place of all of the above, where it changes `schemaHash`
+  or `stampPlacement`, or writes the envelope whole to drop the labels no
+  row names.
+
+The rows a persist leaves were derived beside the schema the stored
+envelope names and what that envelope says of its stamps. So a persist
+that changes either member reads every row, and every other persist reads
+both members.
+
+The store refuses the commit as a conflict where another writer has
+changed one of those members, or anything above or beneath one, since the
+transaction read the document, and the writer derives its labels again
+against the tree that writer left. So two writers of one row conflict, and
+two writers of different rows do not. A writer of `rows` whole conflicts
+with every writer of a row. A writer that drops unused labels, or that
+changes `schemaHash` or `stampPlacement`, conflicts with every other writer
+of the document's envelope. The node of a written
+value path is
+read because the rows at and beneath it describe the value the
+transaction replaced: a row another writer added there in the meantime
+would otherwise stay beside a value it was not derived for. In every other
+way these are the persist path's own reads of the envelope. They are not
+among the reads an attempt consumed, and they schedule nothing.
+
+The persist path also writes the envelope whole, as the one member `cfc`,
+where the document stores no envelope, an envelope of another version, or
+a tree no reader reads, and where the transaction has already written the
+envelope or the whole document.
+
+The store judges a commit that writes members of an envelope on the
+document those writes leave, as it judges one that writes the envelope
+whole, so
+[what it refuses of a handed envelope](#what-the-store-refuses-of-a-handed-envelope)
+and the checks of [a label's name](#the-name-of-a-label) apply to it
+unchanged. A revision that changed a tree in place holds operations on
+members beneath `/cfc/labelMap`. A reader of past revisions applies them
+as it applies any operation on a member: the state inspector and
+`cf inspect` rebuild the envelope of each revision from them.
 
 ## What each consumer owes the rule
 

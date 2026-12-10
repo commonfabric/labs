@@ -281,9 +281,18 @@ on its next persist — without a data migration. A stored envelope of a
 later version than the writer selects is left alone, so writers on
 different settings that share a document do not rewrite it at each other.
 And an envelope of any version that does not carry
-`stampPlacement: "committed"` is rewritten, in the version the writer
-selects, by a write that derives the same labels and adds that member
+`stampPlacement: "committed"` gets that member from a write that derives
+the same labels and adds it. That write is not skipped: it stores the
+envelope in the version the writer selects, or the member alone where it
+changes a stored tree in place
 ([cfc-stored-envelope.md](cfc-stored-envelope.md)).
+
+A writer that selects version 3 over a stored version-3 envelope writes
+the members of the envelope that differ, and leaves the rest as the store
+holds it
+([Changing a tree in place](cfc-stored-envelope.md#changing-a-tree-in-place)).
+A label document is staged for a label such a write adds, as for one a
+whole envelope references.
 
 ## Migration
 

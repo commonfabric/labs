@@ -11,9 +11,11 @@ import {
   labelTreeDefect,
   labelTreeEntries,
   type LabelTreeEntry,
+  labelTreeNodePath,
   labelTreeOf,
   labelTreeRowMember,
   labelTreeRowsWhere,
+  labelTreeWrites,
   misnamedLabelIn,
   type StoredCfcLabelTree,
   type StoredLabelTreeNode,
@@ -1004,6 +1006,316 @@ describe("cfc-label-tree", () => {
           (label) => label === second ? undefined : label.key,
         ),
       ).toBe(SHARED_16);
+    });
+  });
+
+  describe("labelTreeNodePath()", () => {
+    it("returns the members that lead to the node holding a path's rows", () => {
+      const built = treeOf([{ path: ["a", "", "0"], label: secret }]);
+
+      const path = labelTreeNodePath(["a", "", "0"]);
+
+      expect(path).toEqual([".a", ".", ".0"]);
+      expect(built.rows).toEqual({ ".a": { ".": { ".0": { k0: SECRET } } } });
+    });
+
+    it("returns no member for the root path", () => {
+      expect(labelTreeNodePath([])).toEqual([]);
+    });
+  });
+
+  describe("labelTreeWrites()", () => {
+    /** The tree `writes` leave of `from`: its labels added, its rows written. */
+    const written = (
+      from: StoredCfcLabelTree<FabricValue>,
+      writes: ReturnType<typeof labelTreeWrites<FabricValue>>,
+    ): StoredCfcLabelTree<FabricValue> => {
+      const rows = structuredClone(from.rows) as Record<string, unknown>;
+      const parentOf = (path: readonly string[]): Record<string, unknown> => {
+        let node = rows;
+        for (const member of path.slice(0, -1)) {
+          node = (node[member] ??= {}) as Record<string, unknown>;
+        }
+        return node;
+      };
+      for (const path of writes.nodes) delete parentOf(path)[path.at(-1)!];
+      for (const { path, row } of writes.rows) {
+        if (row === undefined) delete parentOf(path)[path.at(-1)!];
+        else parentOf(path)[path.at(-1)!] = row;
+      }
+      return {
+        version: 2,
+        labels: { ...from.labels, ...writes.labels },
+        rows: rows as StoredLabelTreeNode,
+      };
+    };
+
+    /** What `writes` change, without the sizes they are estimated at. */
+    const changesOf = (
+      { labels, rows, nodes }: ReturnType<typeof labelTreeWrites<FabricValue>>,
+    ) => ({ labels, rows, nodes });
+
+    /** The tree of `entries` with the labels of `from` held. */
+    const treeAfter = (
+      from: StoredCfcLabelTree<FabricValue>,
+      entries: readonly Entry[],
+    ) => labelTreeOf(entries, hashStringOf, from.labels);
+
+    const base: readonly Entry[] = [
+      { path: ["a", "b"], origin: "declared", label: secret },
+      { path: ["a", "c"], origin: "derived", label: secret },
+      { path: ["d"], origin: "derived", label: open },
+    ];
+
+    it("returns no write for a tree of the same rows", () => {
+      const from = treeOf(base);
+
+      expect(changesOf(labelTreeWrites(from, treeAfter(from, base)))).toEqual({
+        labels: {},
+        rows: [],
+        nodes: [],
+      });
+    });
+
+    it("returns a row added beneath a stored node at the path of its member", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        ...base,
+        { path: ["a", "c"], origin: "declared", label: secret },
+      ]);
+
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
+        labels: {},
+        rows: [{ path: [".a", ".c", "k8"], row: SECRET }],
+        nodes: [],
+      });
+    });
+
+    it("returns each row beneath a node the starting tree lacks at its own path", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        ...base,
+        { path: ["e", "f"], origin: "derived", label: secret },
+        { path: ["e", "g"], origin: "derived", label: open },
+      ]);
+
+      expect(labelTreeWrites(from, to).rows).toEqual([
+        { path: [".e", ".f", "k24"], row: SECRET },
+        { path: [".e", ".g", "k24"], row: OPEN },
+      ]);
+      expect(labelTreeWrites(from, to).nodes).toEqual([]);
+    });
+
+    it("returns a row whose label changed with the label it holds afterwards", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        base[0],
+        { path: ["a", "c"], origin: "derived", label: open },
+        base[2],
+      ]);
+
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
+        labels: {},
+        rows: [{ path: [".a", ".c", "k24"], row: OPEN }],
+        nodes: [],
+      });
+    });
+
+    it("returns a label the starting tree lacks, by its name", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        ...base,
+        { path: ["d"], origin: "declared", label: held },
+      ]);
+
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
+        labels: { [HELD]: held },
+        rows: [{ path: [".d", "k8"], row: HELD }],
+        nodes: [],
+      });
+    });
+
+    it("returns a removed row with no `row`, where its node keeps another member", () => {
+      const from = treeOf([
+        ...base,
+        { path: ["d"], origin: "declared", label: secret },
+      ]);
+      const to = treeAfter(from, base);
+
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
+        labels: {},
+        rows: [{ path: [".d", "k8"] }],
+        nodes: [],
+      });
+    });
+
+    it("returns the highest node left with no row as a node to remove, and no row beneath it", () => {
+      const from = treeOf([
+        ...base,
+        { path: ["e", "f", "g"], origin: "derived", label: secret },
+        { path: ["e", "f", "h"], origin: "derived", label: secret },
+      ]);
+      const to = treeAfter(from, base);
+
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
+        labels: {},
+        rows: [],
+        nodes: [[".e"]],
+      });
+    });
+
+    it("returns no removal of a label that no row names afterwards", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, base.slice(0, 2));
+
+      const writes = labelTreeWrites(from, to);
+
+      expect(changesOf(writes)).toEqual({
+        labels: {},
+        rows: [],
+        nodes: [[".d"]],
+      });
+      expect(Object.keys(written(from, writes).labels)).toEqual([
+        SECRET,
+        OPEN,
+      ]);
+    });
+
+    it("returns as `unusedLabels` how many labels of the starting tree no row names afterwards", () => {
+      const from = treeOf(base);
+
+      expect(labelTreeWrites(from, treeAfter(from, base)).unusedLabels).toBe(0);
+      expect(
+        labelTreeWrites(from, treeAfter(from, base.slice(0, 2))).unusedLabels,
+      ).toBe(1);
+      expect(labelTreeWrites(from, treeAfter(from, [])).unusedLabels).toBe(2);
+    });
+
+    it("counts in `unusedLabels` a label the starting tree held that no row of it named", () => {
+      // The tree the first write leaves holds `open`, which no row names.
+      const first = treeOf(base);
+      const left = written(
+        first,
+        labelTreeWrites(first, treeAfter(first, base.slice(0, 2))),
+      );
+      const to = treeAfter(left, [
+        ...base.slice(0, 2),
+        { path: ["e"], origin: "derived", label: { integrity: ["other"] } },
+      ]);
+
+      const writes = labelTreeWrites(left, to);
+
+      expect(Object.keys(writes.labels).length).toBe(1);
+      expect(writes.unusedLabels).toBe(1);
+    });
+
+    it("returns a row of two names where it held one", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        ...base,
+        { path: ["d"], origin: "derived", label: secret },
+      ]);
+
+      expect(changesOf(labelTreeWrites(from, to))).toEqual({
+        labels: {},
+        rows: [{ path: [".d", "k24"], row: [OPEN, SECRET] }],
+        nodes: [],
+      });
+    });
+
+    it("returns an empty node of the starting tree as a node to remove", () => {
+      const from = treeWith({ ".a": { ".b": {}, k24: SECRET } });
+      const to = treeWith({ ".a": { k24: SECRET } });
+
+      expect(labelTreeWrites(from, to).nodes).toEqual([[".a", ".b"]]);
+    });
+
+    it("returns as `size.whole` the characters of the JSON of the rows it was computed for, and one more for each node that holds a member", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        { path: [], origin: "derived", label: secret },
+        { path: [], origin: "derived", label: open },
+        { path: ["a", "b"], origin: "declared", label: secret },
+      ]);
+
+      // The root, `a` and `a.b` each hold a member.
+      expect(labelTreeWrites(from, to).size.whole).toBe(
+        JSON.stringify(to.rows).length + 3,
+      );
+      expect(labelTreeWrites(from, treeOf([])).size.whole).toBe(2);
+    });
+
+    it("returns as `size.members` the characters of the patch operations that add its rows and remove its rows and nodes, each with a comma after it", () => {
+      const from = treeOf(base);
+      const to = treeAfter(from, [
+        base[0],
+        { path: ["a", "b"], origin: "derived", label: [secret, open][1] },
+        { path: ["a", "b"], origin: "derived", label: secret },
+        { path: ["e", "f"], origin: "derived", observes: "value", label: open },
+      ]);
+      const pointer = (path: readonly string[]) =>
+        `/cfc/labelMap/rows/${path.join("/")}`;
+
+      const writes = labelTreeWrites(from, to);
+      const operations = [
+        ...writes.nodes.map((path) => ({ op: "remove", path: pointer(path) })),
+        ...writes.rows.map(({ path, row }) =>
+          row === undefined
+            ? { op: "remove", path: pointer(path) }
+            : { op: "add", path: pointer(path), value: row }
+        ),
+      ];
+
+      // The JSON of the list has two brackets, and no comma after its last
+      // operation.
+      expect(writes.rows.length + writes.nodes.length).toBe(4);
+      expect(writes.size.members).toBe(JSON.stringify(operations).length - 1);
+    });
+
+    it("returns a `size.members` of 0 for a tree of the same rows", () => {
+      const from = treeOf(base);
+
+      expect(labelTreeWrites(from, treeAfter(from, base)).size.members).toBe(0);
+    });
+
+    it("returns the row that differs between trees nested deeper than a call for each level could compare", () => {
+      const depth = 100_000;
+      const nested = (row: StoredLabelTreeNode): StoredLabelTreeNode => {
+        let rows = row;
+        for (let level = 0; level < depth; level++) rows = { ".a": rows };
+        return rows;
+      };
+      const from = treeWith(nested({ k9: SECRET }));
+      const to = treeWith(nested({ k9: SECRET, k24: SECRET }));
+
+      const writes = labelTreeWrites(from, to);
+
+      expect(writes.rows.length).toBe(1);
+      expect(writes.rows[0].path.length).toBe(depth + 1);
+      expect(writes.rows[0].path.at(-1)).toBe("k24");
+      expect(writes.rows[0].row).toBe(SECRET);
+      expect(writes.nodes).toEqual([]);
+    });
+
+    it("leaves a tree that reads as the entries of the tree it was computed for", () => {
+      const from = treeOf([
+        ...base,
+        { path: ["e", "f"], origin: "derived", label: secret },
+        { path: [], origin: "structure", observes: "shape", label: open },
+      ]);
+      const after: readonly Entry[] = [
+        { path: ["a", "b"], origin: "declared", label: held },
+        { path: ["a", "c"], origin: "derived", label: secret },
+        { path: ["a", "c", "x"], origin: "link", label: held },
+        { path: ["z"], refinement: 3, label: secret },
+      ];
+      const to = treeAfter(from, after);
+
+      const left = written(from, labelTreeWrites(from, to));
+
+      expect(labelTreeDefect(left)).toBeUndefined();
+      expect(left.rows).toEqual(to.rows);
+      expect(entriesOf(left)).toEqual(entriesOf(to));
     });
   });
 });

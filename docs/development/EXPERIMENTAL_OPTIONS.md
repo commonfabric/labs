@@ -1278,8 +1278,22 @@ holds the measurements and the conditions for revisiting.
   in the store and in each of its revisions. With the flag on, a stored
   envelope of version 1 or 2 is rewritten in version 3 on its document's next
   persist even when its labels are unchanged, which is how a store moves over
-  without a data migration. With it off, a stored version 3 is left as it is
-  by a write that derives the same schema and labels and does not add
+  without a data migration. A persist over a stored version-3 envelope writes
+  the labels, rows and nodes that differ and leaves the rest of the tree as
+  the store holds it, and its commit carries a read of each row it writes, so
+  two writers of one row conflict and two writers of different rows of one
+  document both keep their rows ("Changing a tree in place" in the same
+  document). That holds for rows written by member. Where those writes
+  would take more than 4,096 characters, and more than the whole of the
+  rows, the persist writes `labelMap/rows` whole, which conflicts with
+  every other writer of a row. A persist that changes the envelope's
+  `schemaHash` or `stampPlacement` conflicts with every other writer of the
+  envelope. A persist by member adds labels and removes none, so where it would
+  leave more than 16 labels that no row names, and more than the labels in
+  use, it writes the envelope whole, which holds the labels in use alone
+  and conflicts in the same way.
+  With the flag off, a stored version 3 is left as it is by a write that
+  derives the same schema and labels and does not add
   `stampPlacement: "committed"` to it, and is otherwise written in the
   version `cfcContentAddressedLabels` selects.
 - **Current default and planned end state.** Off. On by default once every
@@ -1295,7 +1309,9 @@ holds the measurements and the conditions for revisiting.
   for versions 1 and 2, and pass a version-3 label map through as stored, so
   an inline label crosses once for each document that holds it rather than
   once for the message. The write path is covered by
-  `runtime/runner/test/cfc-content-addressed-labels.test.ts`, the plumbing by
+  `runtime/runner/test/cfc-content-addressed-labels.test.ts`, the writes of
+  changed members and their conflicts by
+  `runtime/runner/test/cfc-label-tree-member-writes.test.ts`, the plumbing by
   `runtime/runner/test/experimental-options.test.ts` and
   `runtime/runner/test/deployment-meta.test.ts`.
 - **Path to removal.** Turn the default on once deployed readers read

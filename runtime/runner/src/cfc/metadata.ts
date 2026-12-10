@@ -271,24 +271,26 @@ const readStoredEnvelope = (
     }, policy),
   );
 
+/** A stored envelope of version 3, whose label map is a tree. */
+export type StoredTreeEnvelope = Extract<StoredCfcMetadata, { version: 3 }>;
+
 /**
- * The labels the version-3 envelope stored for `target` holds, by name, or
+ * The version-3 envelope stored for `target`, labels unresolved, or
  * `undefined` where the document stores no version-3 envelope this build
- * reads. A writer of a version-3 envelope hands them to the tree writer, so
- * that each label the stored tree holds keeps its name and no name of the
- * stored tree is given to another label.
+ * reads. A writer of a version-3 envelope starts from it: each label the
+ * stored tree holds keeps its name, no name of the stored tree is given to
+ * another label, and a writer that changes the stored tree in place writes
+ * what differs from it.
  *
  * It returns `undefined` for a stored value it cannot interpret, where
  * {@link readStoredCfcMetadata} throws: a writer that replaces an envelope
- * no reader reads has no stored name to keep.
+ * no reader reads has nothing stored to start from.
  */
-export const readStoredTreeLabels = (
+export const readStoredTreeEnvelope = (
   tx: IExtendedStorageTransaction,
   target: StoredCfcTarget,
   policy: StoredCfcReadPolicy,
-):
-  | Extract<StoredCfcMetadata, { version: 3 }>["labelMap"]["labels"]
-  | undefined => {
+): StoredTreeEnvelope | undefined => {
   const value = tx.readOrThrow({
     space: target.space,
     id: target.id as URI,
@@ -301,7 +303,7 @@ export const readStoredTreeLabels = (
   // a stored one is found done.
   const stored = interpretedEnvelopes.get(value) ??
     (isCfcMetadata(value) ? value : undefined);
-  return stored?.version === 3 ? stored.labelMap.labels : undefined;
+  return stored?.version === 3 ? stored : undefined;
 };
 
 // Resolved entries by the identity of the stored `labelMap` they came
