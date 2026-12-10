@@ -101,14 +101,19 @@ impl Writer {
             .map_err(Failure::internal)?;
         commonfabric_core_store::effects::journal::install_schema(&writer.journal)
             .map_err(Failure::internal)?;
-        writer.sync_effects(db)?;
+        writer.sync_effects(db, None)?;
         writer.reserve(db)?;
         Ok(writer)
     }
 
-    pub(super) fn sync_effects(&mut self, db: &Connection) -> Result<()> {
-        commonfabric_core_store::effects::journal::checkpoint(db, &mut self.journal, &self.id)
-            .map_err(Failure::internal)
+    pub(super) fn sync_effects(&mut self, db: &Connection, request: Option<&str>) -> Result<()> {
+        commonfabric_core_store::effects::journal::checkpoint(
+            db,
+            &mut self.journal,
+            &self.id,
+            request,
+        )
+        .map_err(Failure::internal)
     }
 
     fn reserve(&mut self, db: &mut Connection) -> Result<()> {

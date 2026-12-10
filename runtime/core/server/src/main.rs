@@ -6,6 +6,7 @@ mod binding;
 mod database_verification;
 mod directory;
 mod effects;
+mod inspector;
 mod operator;
 mod peers;
 mod sequencer;
@@ -13,6 +14,7 @@ mod session_role;
 mod source;
 mod store;
 mod subscription;
+mod template;
 mod view_delta;
 
 use axum::{
@@ -41,19 +43,17 @@ use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
+#[cfg(test)]
 const FABRICHAT_COLLECTIONS: &str =
     include_str!(concat!(env!("OUT_DIR"), "/fabrichat.collections.json"));
+#[cfg(test)]
 const FABRICHAT_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/fabrichat.json"));
+#[cfg(test)]
 const HOME_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/home.json"));
+#[cfg(test)]
 const LUNCH_POLL_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/lunch_poll.json"));
+#[cfg(test)]
 const TOPICS_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/topics.json"));
-
-const WORKLOADS: [(&str, &str, bool, bool); 4] = [
-    ("lunch_poll", LUNCH_POLL_PLAN, false, true),
-    ("fabrichat", FABRICHAT_PLAN, false, false),
-    ("topics", TOPICS_PLAN, false, false),
-    ("home", HOME_PLAN, true, false),
-];
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -341,8 +341,12 @@ async fn first(
             } else {
                 identify(db, token.as_deref(), query.role)?
             };
-            let turn = db.read_as(&query.workload, &actor, query.instance)?;
-            Ok((turn.reply, cookie))
+            let mut reply = db.read_as(&query.workload, &actor, query.instance)?.reply;
+            let program = &db.programs[&query.workload];
+            if program.display["template"].is_array() {
+                reply["descriptor"] = source::describe(&query.workload, program);
+            }
+            Ok((reply, cookie))
         })
         .await?;
     session_response(&app, body, cookie)
@@ -363,6 +367,37 @@ async fn topic_detail(
     app.with_store(move |db| {
         authenticated(db, token.as_deref())?;
         Ok(Json(db.topic_detail(&query.key)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionThreadQuery {
+    workload: String,
+    relation: String,
+    root: String,
+    instance: Option<InstanceId>,
+}
+
+async fn collection_thread(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<CollectionThreadQuery>,
+) -> Result<Json<Value>> {
+    let token = cookie(&headers, &app.cookie_name);
+    if query.root.is_empty() || query.root.len() > 4096 {
+        return Err(Failure::new(400, "Invalid collection root"));
+    }
+    app.with_store(move |db| {
+        let actor = authenticated(db, token.as_deref())?;
+        Ok(Json(db.read_collection_thread(
+            &query.workload,
+            &query.relation,
+            &query.root,
+            &actor,
+            query.instance,
+        )?))
     })
     .await
 }
@@ -463,31 +498,26 @@ async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result
 }
 
 fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn std::error::Error>> {
+    #[derive(Deserialize)]
+    struct Demo {
+        id: String,
+        private: bool,
+        predict: bool,
+        file: String,
+        artifact: store::upgrade::Artifact,
+    }
+    let catalog: Vec<Demo> =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/demo-catalog.json")))?;
     let mut programs = BTreeMap::new();
-    for (id, source, private, predict) in WORKLOADS {
-        let plan = serde_json::from_str(source)?;
-        let program = Program::load(plan, private, predict)
-            .and_then(|program| {
-                program.with_collection_layouts(if id == "fabrichat" {
-                    FABRICHAT_COLLECTIONS
-                } else {
-                    "{}"
-                })
-            })
-            .map_err(|e| format!("Invalid {id} plan: {e}"))?;
-        let lock = match id {
-            "fabrichat" => include_str!(concat!(env!("OUT_DIR"), "/fabrichat.fields.json")),
-            "home" => include_str!(concat!(env!("OUT_DIR"), "/home.fields.json")),
-            "lunch_poll" => include_str!(concat!(env!("OUT_DIR"), "/lunch_poll.fields.json")),
-            "topics" => include_str!(concat!(env!("OUT_DIR"), "/topics.fields.json")),
-            _ => return Err("Unknown embedded workload".into()),
-        };
-        programs.insert(
-            id.to_owned(),
-            program
-                .with_field_lock(lock)
-                .map_err(|failure| failure.message)?,
-        );
+    for entry in catalog {
+        let mut program = entry
+            .artifact
+            .verified_program(entry.private, entry.predict)
+            .map_err(|failure| failure.message)?;
+        program.source_file = Some(entry.file);
+        if programs.insert(entry.id, program).is_some() {
+            return Err("Duplicate demo pattern ID".into());
+        }
     }
     Ok(programs)
 }
@@ -510,11 +540,19 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         if args.next().is_some() {
             return Err("Unexpected argument".into());
         }
-        let (_, source, _, _) = WORKLOADS
-            .iter()
-            .find(|(name, _, _, _)| *name == workload)
-            .ok_or("Unknown workload ID")?;
-        print!("{source}");
+        let programs = load_workloads()?;
+        let program = programs.get(&workload).ok_or("Unknown workload ID")?;
+        print!("{}", program.plan);
+        return Ok(());
+    }
+
+    if env::args().nth(1).as_deref() == Some("--inspect-store") {
+        args.next();
+        let path = PathBuf::from(args.next().ok_or("Pass an existing SQLite database")?);
+        if args.next().is_some() {
+            return Err("Unexpected argument".into());
+        }
+        println!("{}", inspector::summary(&path)?);
         return Ok(());
     }
 
@@ -551,18 +589,37 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.parse::<u16>())
         .transpose()?
         .unwrap_or(17363);
-    let operator_dir = match args.next().as_deref() {
-        None => None,
-        Some("--operator-dir") => Some(PathBuf::from(
-            args.next().ok_or("Pass a private operator directory")?,
-        )),
-        _ => return Err("Unknown server option".into()),
-    };
-    if args.next().is_some() {
-        return Err("Unexpected argument".into());
+    let mut operator_dir = None;
+    let mut private_http_dir = None;
+    while let Some(option) = args.next() {
+        let destination = match option.as_str() {
+            "--operator-dir" => &mut operator_dir,
+            "--private-http-dir" => &mut private_http_dir,
+            _ => return Err("Unknown server option".into()),
+        };
+        if destination.is_some() {
+            return Err("Duplicate server option".into());
+        }
+        *destination = Some(PathBuf::from(
+            args.next().ok_or("Pass a private socket directory")?,
+        ));
     }
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let host = listener.local_addr()?.to_string();
+    let (tcp, private, host, port) = if let Some(dir) = &private_http_dir {
+        if port == 0 || file.is_dir() {
+            return Err("Private HTTP serving requires one database and a fixed port for the logical HTTP origin".into());
+        }
+        let private = operator::bind_private(dir, "api.sock", "api.lock")?;
+        let host = if port == 80 {
+            "127.0.0.1".to_string()
+        } else {
+            format!("127.0.0.1:{port}")
+        };
+        (None, Some(private), host, port)
+    } else {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+        let address = listener.local_addr()?;
+        (Some(listener), None, address.to_string(), address.port())
+    };
     let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let programs = load_workloads()?;
     let programs = Arc::new(programs);
@@ -630,7 +687,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             effects: fixture.clone(),
         }
     };
-    let port = listener.local_addr()?.port();
     let _directory_lock = file
         .is_dir()
         .then(|| directory::Manifest::lock(&file))
@@ -663,6 +719,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         let peers = peers::Peers::start(&file, &consumers).await?;
         let mut root = Router::new();
+        let mut operators = BTreeMap::new();
         for (name, space) in &entries {
             let mut app = make_app(
                 space.clone(),
@@ -672,10 +729,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             app.peers = peers.clone();
             app.space_name = name.clone();
             app.bindings = Arc::new(consumers.remove(name).unwrap_or_default());
+            if operator_dir.is_some() {
+                operators.insert(name.clone(), app.clone());
+            }
             root = root.nest(&format!("/spaces/{name}/"), routes(app));
         }
         if let Some(dir) = &operator_dir {
-            operator::start(dir, entries.clone())?;
+            operator::start(dir, operators)?;
         }
         let entries = entries.into_values().collect();
         tokio::spawn(directory::sweep(
@@ -686,13 +746,19 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     } else {
         let db = Arc::new(directory::Space::parked(file, programs));
         db.with(|_| Ok(())).map_err(|e| e.message)?;
+        let app = make_app(db, format!("cf_row_session_{port}"), "/".into());
         if let Some(dir) = &operator_dir {
-            operator::start(dir, [("default".to_owned(), db.clone())].into())?;
+            operator::start(dir, [("default".to_owned(), app.clone())].into())?;
         }
-        routes(make_app(db, format!("cf_row_session_{port}"), "/".into()))
+        routes(app)
     };
-    println!("Compiled row server listening on http://{host}/");
-    axum::serve(listener, routes).await?;
+    if let Some((listener, _lock)) = private {
+        println!("Compiled row server listening on private HTTP socket for http://{host}/");
+        axum::serve(listener, routes).await?;
+    } else if let Some(listener) = tcp {
+        println!("Compiled row server listening on http://{host}/");
+        axum::serve(listener, routes).await?;
+    }
     Ok(())
 }
 
@@ -704,6 +770,7 @@ fn routes(app: App) -> Router {
         )
         .route("/api/session", get(session))
         .route("/api/view", get(view))
+        .route("/api/collection-thread", get(collection_thread))
         .route("/api/first", get(first))
         .route("/api/topic", get(topic_detail))
         .route("/api/search", get(search_topics))
@@ -714,6 +781,7 @@ fn routes(app: App) -> Router {
         .route("/api/effects/{id}/dispatch", post(effects::dispatch))
         .route("/api/effects/{id}/cancel", post(effects::cancel))
         .route("/api/remote/{name}", post(peers::read))
+        .route("/api/remote/{name}/event", post(peers::fenced_event))
         .route("/api/bindings/{name}", get(binding::read))
         .route("/api/changes", get(changes))
         .route("/api/subscribe", get(subscription::subscribe))

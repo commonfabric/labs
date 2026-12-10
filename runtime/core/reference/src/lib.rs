@@ -11,6 +11,7 @@ use commonfabric_core_oplib::{Fault, Fuel, numeric, text::Text};
 use commonfabric_core_verify::{VerifiedFunction, verify_value};
 
 mod confidentiality;
+pub mod row_scalars;
 pub use confidentiality::ConfidentialityKernel;
 
 const MAX_INPUT_UNITS: usize = 1_048_576;

@@ -121,6 +121,7 @@ fn run(
             let (reply, read) = oneshot::channel();
             sender
                 .try_send(Admission {
+                    fence: None,
                     token: Some(token(voter)),
                     event,
                     reply,

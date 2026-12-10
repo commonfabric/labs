@@ -76,6 +76,7 @@ pub(super) fn run_queue(
             let (reply, read) = oneshot::channel();
             sender
                 .try_send(Admission {
+                    fence: None,
                     token: Some(TOKEN.to_owned()),
                     event,
                     reply,

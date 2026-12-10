@@ -30,8 +30,12 @@ create-only terminal record before clearing pending state. The journal retains
 the immutable request fingerprint and a copy of the fixture payload for
 recovery. An idempotent sink receives the same key on retry. An unresolved
 non-idempotent attempt is fenced and reported as unknown. Restoring an older
-snapshot reapplies reserved keys and terminal outcomes from the journal. Journal
-growth and fixture receipt retention still need a production policy.
+snapshot reapplies reserved keys, cancellations, refusals and terminal outcomes
+from the journal. An interrupted reply from a non-idempotent sink reports an
+unknown outcome once a socket write has started. A terminal response clears the
+request body in the primary store. The directory ledger still retains its
+original reservation. Journal growth and fixture receipt retention still need a
+production policy.
 
 The acceptance driver runs its own loopback sink and disposable database.
 

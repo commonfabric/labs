@@ -136,6 +136,7 @@ fn submit(store: &mut Store, token: &str, action: &str, args: Value) -> u16 {
     let (reply, _) = oneshot::channel();
     store
         .submit(&[Admission {
+            fence: None,
             token: Some(token.to_owned()),
             event: Event {
                 id: Uuid::new_v4(),
@@ -394,4 +395,37 @@ fn an_installed_pattern_upgrade_keeps_its_catalog_and_archives_its_source() {
             .as_deref(),
         Some("old source")
     );
+}
+
+#[test]
+fn presentation_upgrade_preserves_the_executable_digest_and_populated_store() {
+    let directory = TempDirectory::new();
+    let path = directory.0.join("presentation.sqlite");
+    let mut store = Store::open(&path, BTreeMap::new()).unwrap();
+    let mut initial = artifact(true);
+    initial.display = Some(json!({"title":"My pattern"}));
+    initial.source = Some("plain source".to_owned());
+    store.install_pattern(NAME, initial.clone()).unwrap();
+    populate(&mut store, 4);
+    let mut candidate = initial;
+    candidate.field_lock["revision"] = json!(2);
+    candidate.source = Some("source with template".to_owned());
+    candidate.display = Some(json!({"template":[
+        {"tag":"section","attrs":{},"children":[{"slot":"count"}]}
+    ]}));
+    let report = store.upgrade_workload(NAME, candidate, Map::new()).unwrap();
+    assert_eq!(report["from"], report["to"]);
+    assert_eq!(report["rewrittenRows"], 0);
+    drop(store);
+
+    let reopened = Store::open(&path, BTreeMap::new()).unwrap();
+    let active = reopened.pattern_artifact(NAME).unwrap().unwrap();
+    assert_eq!(active.display.as_ref().unwrap()["title"], "My pattern");
+    assert_eq!(
+        active.display.as_ref().unwrap()["template"][0]["tag"],
+        "section"
+    );
+    assert!(active.source.unwrap().contains("with template"));
+    let (_, rows, _) = state(&reopened);
+    assert_eq!(rows.matches("oldFlag").count(), 4);
 }

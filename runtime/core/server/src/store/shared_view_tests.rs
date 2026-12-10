@@ -65,6 +65,7 @@ impl Viewer {
     ) -> Turn {
         let (reply, _) = oneshot::channel();
         let admission = Admission {
+            fence: None,
             token: Some(self.token.clone()),
             event: Event {
                 id,
@@ -99,7 +100,7 @@ impl Viewer {
 }
 
 #[test]
-fn public_snapshot_loads_once_per_revision_but_marks_are_viewer_specific() {
+fn public_image_advances_without_a_rescan_and_marks_are_viewer_specific() {
     let directory = TempDirectory::new();
     let mut store = open(&directory.0.join("public.sqlite"));
     let [ada, bea, cy] = std::array::from_fn(|_| Viewer::register(&store));
@@ -170,7 +171,7 @@ fn public_snapshot_loads_once_per_revision_but_marks_are_viewer_specific() {
         Uuid::new_v4(),
         None,
     );
-    let next_b = bea.read(&mut store, POLL, None, 1).unwrap().reply;
+    let next_b = bea.read(&mut store, POLL, None, 0).unwrap().reply;
     let next_a = ada.read(&mut store, POLL, None, 0).unwrap().reply;
     let next_c = cy.read(&mut store, POLL, None, 0).unwrap().reply;
     assert_eq!(next_b["revision"], saved.reply["revision"]);

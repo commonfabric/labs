@@ -59,9 +59,22 @@ interface Progress {
   attempts: Record<string, Attempt>;
 }
 
-async function session(base: URL, cookie?: string, role = "writer") {
-  const response = await fetch(new URL("session?role=" + role, base), {
+function request(
+  url: URL,
+  options: RequestInit & { client?: Deno.HttpClient },
+) {
+  return fetch(url, options);
+}
+
+async function session(
+  base: URL,
+  client: Deno.HttpClient | undefined,
+  cookie?: string,
+  role = "writer",
+) {
+  const response = await request(new URL("session?role=" + role, base), {
     headers: cookie ? { Cookie: cookie } : {},
+    client,
     redirect: "error",
   });
   if (!response.ok) throw new Error("Could not open transition session");
@@ -73,10 +86,16 @@ async function session(base: URL, cookie?: string, role = "writer") {
   return { actor: String(actor.id), cookie: token };
 }
 
-async function view(base: URL, cookie: string, kind: Candidate["kind"]) {
+async function view(
+  base: URL,
+  client: Deno.HttpClient | undefined,
+  cookie: string,
+  kind: Candidate["kind"],
+) {
   const { workload, view } = verbs[kind];
-  const response = await fetch(new URL("view?workload=" + workload, base), {
+  const response = await request(new URL("view?workload=" + workload, base), {
     headers: { Cookie: cookie },
+    client,
     redirect: "error",
   });
   if (!response.ok) throw new Error("Could not read destination view");
@@ -114,6 +133,7 @@ async function run(
   mapPath: string,
   target?: string,
   dir?: string,
+  socket?: string,
 ) {
   const config = parseConfig(JSON.parse(await Deno.readTextFile(mapPath)));
   const db = openSpace(dbPath);
@@ -135,6 +155,15 @@ async function run(
         "Rehearsal requires a loopback compiled server API directory",
       );
     }
+    const socketPath = socket ? await Deno.realPath(socket) : undefined;
+    using client = socketPath
+      ? Deno.createHttpClient({
+        proxy: { transport: "unix", path: socketPath },
+      })
+      : undefined;
+    const destination = socketPath
+      ? JSON.stringify([base.href, socketPath])
+      : base.href;
     await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
     using lock = await Deno.open(dir + "/writer.lock", {
       create: true,
@@ -152,26 +181,26 @@ async function run(
       progress = JSON.parse(await Deno.readTextFile(dir + "/progress.json"));
       progress.attempts = Object.assign(Object.create(null), progress.attempts);
       if (
-        progress.version !== 1 || progress.target !== base.href ||
+        progress.version !== 1 || progress.target !== destination ||
         progress.manifest !== manifest
       ) {
         throw new Error("The recorded target or source snapshot has changed");
       }
-      const reopened = await session(base, progress.cookie);
+      const reopened = await session(base, client, progress.cookie);
       if (reopened.actor !== progress.actor) {
         throw new Error("The transition principal changed");
       }
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
-      const actor = await session(base);
+      const actor = await session(base, client);
       for (const kind of new Set(candidates.map((c) => c.kind))) {
-        if ((await view(base, actor.cookie, kind)).length) {
+        if ((await view(base, client, actor.cookie, kind)).length) {
           throw new Error("A new rehearsal needs an empty destination view");
         }
       }
       progress = {
         version: 1,
-        target: base.href,
+        target: destination,
         manifest,
         ...actor,
         attempts: Object.create(null),
@@ -180,12 +209,12 @@ async function run(
     }
     const carried = [];
     const differences = [];
-    const observer = await session(base, undefined, "reader");
+    const observer = await session(base, client, undefined, "reader");
     for (const item of candidates) {
       const { workload, action } = verbs[item.kind];
       let attempt = progress.attempts[item.source];
       if (!attempt) {
-        const prior = await view(base, progress.cookie, item.kind);
+        const prior = await view(base, client, progress.cookie, item.kind);
         attempt = {
           retry: crypto.randomUUID(),
           before: prior.map((row) => row.$key),
@@ -194,7 +223,7 @@ async function run(
         await save(dir, progress);
       }
       if (!attempt.destination && !attempt.refusal) {
-        const reply = await fetch(new URL("event", base), {
+        const reply = await request(new URL("event", base), {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -206,6 +235,7 @@ async function run(
             id: attempt.retry,
             args: item.args,
           }),
+          client,
           redirect: "error",
         });
         await reply.arrayBuffer();
@@ -214,7 +244,7 @@ async function run(
         }
         if (!reply.ok) attempt.refusal = reply.status;
         else {
-          const after = await view(base, progress.cookie, item.kind);
+          const after = await view(base, client, progress.cookie, item.kind);
           const added = after.filter((row) =>
             !attempt.before.includes(row.$key)
           );
@@ -249,7 +279,7 @@ async function run(
           observer.cookie,
         ]]
       ) {
-        const row = (await view(base, cookie, item.kind)).find((r) =>
+        const row = (await view(base, client, cookie, item.kind)).find((r) =>
           r.$key === attempt.destination
         );
         for (const [key, original] of Object.entries(item.args)) {
@@ -266,14 +296,14 @@ async function run(
 }
 
 if (import.meta.main) {
-  const [mode, db, map, target, dir] = Deno.args;
+  const [mode, db, map, target, dir, socket] = Deno.args;
   if (
     !db || !map || !((mode === "inspect" && Deno.args.length === 3) ||
-      (mode === "apply" && Deno.args.length === 5))
+      (mode === "apply" && [5, 6].includes(Deno.args.length)))
   ) {
     throw new Error(
-      "Usage: rehearse.ts inspect COPY MAP | apply COPY MAP LOOPBACK_API STATE_DIRECTORY",
+      "Usage: rehearse.ts inspect COPY MAP | apply COPY MAP LOOPBACK_API STATE_DIRECTORY [HTTP_SOCKET]",
     );
   }
-  console.log(JSON.stringify(await run(db, map, target, dir)));
+  console.log(JSON.stringify(await run(db, map, target, dir, socket)));
 }

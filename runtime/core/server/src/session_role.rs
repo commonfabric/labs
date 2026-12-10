@@ -41,7 +41,8 @@ impl Session {
 
 pub(crate) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS session_observers(
+        "CREATE UNIQUE INDEX IF NOT EXISTS sessions_actor ON sessions(actor);
+         CREATE TABLE IF NOT EXISTS session_observers(
           actor TEXT PRIMARY KEY, FOREIGN KEY(actor) REFERENCES sessions(actor) ON DELETE CASCADE
          );",
     )?;

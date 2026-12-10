@@ -1,0 +1,23 @@
+[
+  {
+    "id": "lunch_poll",
+    "title": "Lunch Poll",
+    "source": "row-patterns/playable/lunch_poll.tsx",
+    "private": false,
+    "predict": true
+  },
+  {
+    "id": "fabrichat",
+    "title": "FabriChat",
+    "private": false,
+    "predict": false
+  },
+  { "id": "topics", "title": "Topics", "private": false, "predict": false },
+  {
+    "id": "home",
+    "title": "Home",
+    "source": "row-patterns/playable/home.tsx",
+    "private": true,
+    "predict": false
+  }
+]

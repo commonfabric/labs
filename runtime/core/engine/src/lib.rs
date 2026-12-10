@@ -245,9 +245,10 @@ impl CompiledPlan {
                 .collect(),
             _ => Vec::new(),
         };
+        let public = tables.values().all(|table| matches!(table.read, Read::All));
         let events = events
             .into_iter()
-            .map(|(event, mutations)| Ok((event, compile_steps(&tables, mutations)?)))
+            .map(|(event, mutations)| Ok((event, compile_steps(&tables, mutations, public)?)))
             .collect::<Result<_>>()?;
         Ok(Self {
             tables,
@@ -262,6 +263,11 @@ impl CompiledPlan {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum SourceMutation {
+    Schedule {
+        sink: String,
+        site: String,
+        payload: Value,
+    },
     Put {
         table: String,
         key: Value,
@@ -293,6 +299,10 @@ struct Mutation {
 }
 
 enum Instruction {
+    Schedule {
+        site: String,
+        payload: Expr,
+    },
     Put {
         table: String,
         key: Expr,
@@ -312,12 +322,42 @@ enum Instruction {
     },
 }
 
-fn compile_steps(tables: &Tables, steps: Vec<SourceMutation>) -> Result<Vec<Mutation>> {
+fn compile_steps(
+    tables: &Tables,
+    steps: Vec<SourceMutation>,
+    allow_schedule: bool,
+) -> Result<Vec<Mutation>> {
+    let mut can_schedule = allow_schedule;
     let compile = |expression| compile_expr(tables, expression);
     steps
         .into_iter()
         .map(|step| {
             let (when, operation) = match step {
+                SourceMutation::Schedule {
+                    sink,
+                    site,
+                    payload,
+                } => {
+                    if !can_schedule
+                        || sink != "loopback"
+                        || site.len() != 64
+                        || !site
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    {
+                        return Err(invalid(
+                            "Scheduled effects require a single public handler site",
+                        ));
+                    }
+                    let payload = compile(payload)?;
+                    if !payload.is_explicit_effect_text() {
+                        return Err(invalid(
+                            "Scheduled effect text must be explicit handler input",
+                        ));
+                    }
+                    can_schedule = false;
+                    (None, Instruction::Schedule { site, payload })
+                }
                 SourceMutation::Put {
                     table: name,
                     key,
@@ -370,8 +410,8 @@ fn compile_steps(tables: &Tables, steps: Vec<SourceMutation>) -> Result<Vec<Muta
                     when,
                     Instruction::If {
                         test: compile(test)?,
-                        then_steps: compile_steps(tables, then_steps)?,
-                        else_steps: compile_steps(tables, else_steps)?,
+                        then_steps: compile_steps(tables, then_steps, false)?,
+                        else_steps: compile_steps(tables, else_steps, false)?,
                     },
                 ),
                 SourceMutation::Require { test, when } => (
@@ -389,6 +429,14 @@ fn compile_steps(tables: &Tables, steps: Vec<SourceMutation>) -> Result<Vec<Muta
         .collect()
 }
 
+/// A public fixture intent emitted by one verified handler site.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledEffect {
+    pub site: String,
+    pub payload: String,
+}
+
 struct EventInputs<'a> {
     plan: &'a CompiledPlan,
     actor: &'a Actor,
@@ -403,6 +451,7 @@ impl Mutation {
         inputs: &EventInputs<'_>,
         snapshot: &mut Snapshot,
         touched: &mut TouchedRows,
+        scheduled: &mut Option<ScheduledEffect>,
     ) -> Result<()> {
         let plan = inputs.plan;
         let actor = inputs.actor;
@@ -433,8 +482,20 @@ impl Mutation {
                     else_steps
                 };
                 for step in steps {
-                    step.apply(inputs, snapshot, touched)?;
+                    step.apply(inputs, snapshot, touched, scheduled)?;
                 }
+                return Ok(());
+            }
+            Instruction::Schedule { site, payload } => {
+                let payload = eval(&context, payload)?;
+                let payload = payload
+                    .as_str()
+                    .filter(|text| text.len() <= 32 * 1024)
+                    .ok_or_else(|| failure("invalid_value", "Invalid scheduled effect text"))?;
+                *scheduled = Some(ScheduledEffect {
+                    site: site.clone(),
+                    payload: payload.to_owned(),
+                });
                 return Ok(());
             }
             Instruction::Require { test, .. } => {
@@ -556,6 +617,7 @@ impl CompiledPlan {
         let id = id.as_deref().filter(|id| !id.is_empty());
         validate_snapshot(&self.tables, &snapshot, "invalid_snapshot")?;
         let mut touched = TouchedRows::new();
+        let mut scheduled = None;
         match op {
             Operation::Initialize => {
                 if actor.role != Role::Owner || snapshot.values().any(|rows| !rows.is_empty()) {
@@ -580,6 +642,7 @@ impl CompiledPlan {
                     event.as_deref(),
                     &mut snapshot,
                     &mut touched,
+                    &mut scheduled,
                 )?;
             }
             Operation::Read => {}
@@ -599,7 +662,10 @@ impl CompiledPlan {
             let rows = snapshot.entry(name.clone()).or_default();
             rows.retain(|key, row| table.allows_read(&actor, key, row));
         }
-        Ok(json!({ "ok": true, "view": view, "patches": patches, "snapshot": snapshot }))
+        Ok(with_scheduled(
+            json!({ "ok": true, "view": view, "patches": patches, "snapshot": snapshot }),
+            scheduled,
+        ))
     }
 }
 
@@ -624,6 +690,7 @@ impl CompiledPlan {
         event: Option<&str>,
         snapshot: &mut Snapshot,
         touched: &mut TouchedRows,
+        scheduled: &mut Option<ScheduledEffect>,
     ) -> Result<()> {
         if inputs.actor.role == Role::Reader {
             return Err(refused("Actor may not dispatch events"));
@@ -632,9 +699,17 @@ impl CompiledPlan {
             .and_then(|event| self.events.get(event))
             .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
         for step in steps {
-            step.apply(inputs, snapshot, touched)?;
+            step.apply(inputs, snapshot, touched, scheduled)?;
         }
         Ok(())
+    }
+
+    /// Reports whether browser prediction must defer an effectful plan to its host.
+    pub fn has_scheduled_effects(&self) -> bool {
+        self.events
+            .values()
+            .flatten()
+            .any(|step| matches!(step.operation, Instruction::Schedule { .. }))
     }
 
     /// Runs a handler on one stable host transaction and returns its net writes.
@@ -660,6 +735,7 @@ impl CompiledPlan {
             };
             let mut snapshot = Snapshot::new();
             let mut touched = TouchedRows::new();
+            let mut scheduled = None;
             self.run_steps(
                 &EventInputs {
                     plan: self,
@@ -671,11 +747,22 @@ impl CompiledPlan {
                 Some(event),
                 &mut snapshot,
                 &mut touched,
+                &mut scheduled,
             )?;
-            Ok(json!({"ok":true,"patches":patches(&snapshot,touched)}))
+            Ok(with_scheduled(
+                json!({"ok":true,"patches":patches(&snapshot,touched)}),
+                scheduled,
+            ))
         })())
     }
 }
+fn with_scheduled(mut reply: Value, scheduled: Option<ScheduledEffect>) -> Value {
+    if let Some(intent) = scheduled {
+        reply["scheduledEffect"] = json!(intent);
+    }
+    reply
+}
+
 fn boolean(value: &Value) -> Result<bool> {
     value
         .as_bool()

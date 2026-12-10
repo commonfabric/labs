@@ -2,9 +2,17 @@
 
 import type { JSXElement } from "@commonfabric/api";
 
+type NativeIntrinsic = {
+  [Tag in keyof globalThis.JSX.IntrinsicElements]:
+    & Omit<globalThis.JSX.IntrinsicElements[Tag], "key">
+    & { key?: string | number };
+};
+
 export declare namespace JSX {
   type Element = JSXElement;
-  interface IntrinsicElements extends globalThis.JSX.IntrinsicElements {}
+  interface IntrinsicElements extends Omit<NativeIntrinsic, "form"> {
+    form: NativeIntrinsic["form"] & { onSubmit?: () => void };
+  }
   type ElementType =
     | keyof IntrinsicElements
     | ((props: never) => object | null);

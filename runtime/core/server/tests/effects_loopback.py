@@ -164,7 +164,10 @@ def basic(binary, root):
                 assert b"event: chunk" in payload and b"echo:immediate" in payload and b"event: finished" in payload
             assert server.calls.get(timeout=3)["key"] == immediate
             assert action(port, effect_path(immediate), cookie) == {"kind":"text","text":"echo:immediate"}
+            with connect(database, "ro") as conn:
+                assert conn.execute("SELECT payload FROM crr_outbox WHERE id=?", [immediate]).fetchone() == (None,)
             action(port, effect_path(immediate), other_cookie, status=404)
+            assert action(port, effect_path(immediate, "cancel"), cookie, {}) == {"cancelled": False}
 
             late = enqueue(port, cookie, "late")["id"]
             with dispatch(port, cookie, late) as reply:
@@ -271,11 +274,46 @@ def crash_restore(binary, root, idempotent):
             assert server.calls.empty()
 
 
+def stopped_restore(binary, root):
+    with sink() as server:
+        db = root / "stop.sqlite"
+        snapshot = root / "before-stop.sqlite"
+        with host(binary, db, server, idempotent=False) as (port, _):
+            _, cookie = actor(port)
+            victim, other = actor(port)
+            pending = enqueue(port, cookie, "cancel after snapshot")["id"]
+            refused = enqueue(port, other, "rejected after snapshot")["id"]
+            backup(db, snapshot, binary=binary)
+            late = enqueue(port, cookie, "new cancellation")["id"]
+            for item in (pending, late):
+                assert action(port, effect_path(item, "cancel"), cookie, {})["cancelled"]
+            with connect(db, "rw") as conn, conn:
+                conn.execute("INSERT INTO session_observers VALUES (?)", [victim])
+            action(port, effect_path(refused, "dispatch"), other, {}, status=422)
+            uncertain = enqueue(port, cookie, "broken")["id"]
+            with dispatch(port, cookie, uncertain) as reply:
+                assert b"event: finished" in reply.read()
+            assert server.calls.get(timeout=3)["key"] == uncertain
+            assert action(port, effect_path(uncertain), cookie)["kind"] == "unknown"
+        for _ in range(2):
+            restore(snapshot, db, binary=binary)
+            with host(binary, db, server, port=port, idempotent=False):
+                for item in (pending, late):
+                    assert action(port, effect_path(item), cookie)["kind"] == "cancelled"
+                    with dispatch(port, cookie, item) as reply:
+                        assert reply.status in (200, 422)
+                assert action(port, effect_path(refused), other)["kind"] == "error"
+                action(port, effect_path(refused, "dispatch"), other, {})
+                assert action(port, effect_path(uncertain), cookie)["kind"] == "unknown"
+                assert server.calls.empty()
+
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="row-effect-fixture-") as directory:
         root = Path(directory)
         basic(binary, root)
         tightened_ceiling(binary, root)
+        stopped_restore(binary, root)
         crash_restore(binary, root, True)
         crash_restore(binary, root, False)
     print("Passed authenticated loopback effect commit, live chunks, cancellation, rechecks, crash and restore")

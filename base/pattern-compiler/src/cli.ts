@@ -33,9 +33,10 @@ if (
     (source === "--artifact" && value && extra.length === 1))
 ) {
   const fieldLock = value ? await readLock(value) : undefined;
-  const { plan, collections, source: authoringSource, verbInputs } = checked(
-    compilePattern(option, fieldLock),
-  );
+  const { plan, collections, source: authoringSource, verbInputs, template } =
+    checked(
+      compilePattern(option, fieldLock),
+    );
   const title = extra[0]?.trim();
   if (extra.length && (!title || title.length > 128)) {
     throw new Error("Use a display title of 1 to 128 characters");
@@ -46,7 +47,9 @@ if (
       collections,
       fieldLock,
       source: authoringSource,
-      ...(title ? { display: { title, verbs: verbInputs } } : {}),
+      ...(title || template
+        ? { display: { title, verbs: verbInputs, template } }
+        : {}),
     },
   );
 } else if (
@@ -54,7 +57,7 @@ if (
 ) {
   const lock = await readLock(value);
   const { plan } = checked(
-    compilePattern(option, { ...lock, declarations: undefined }),
+    compilePattern(option, { ...lock, declarations: undefined }, true),
   );
   emit(await lockDeclarations(plan, lock));
 } else if (
@@ -95,7 +98,9 @@ if (
     Deno.exit(2);
   }
   const lock = option === "--field-lock" ? await readLock(value) : undefined;
-  const result = checked(compilePattern(source, lock));
+  const result = checked(
+    compilePattern(source, lock, option === "--create-lock"),
+  );
   emit(
     option === "--create-lock"
       ? await createFieldLock(result.plan, value)

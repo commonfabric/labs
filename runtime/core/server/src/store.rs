@@ -6,8 +6,10 @@ mod collection_layout;
 mod crash_tests;
 mod effects;
 mod event_source;
+mod image;
 mod ingress;
 mod installed;
+mod peer_generation;
 mod topics_search;
 pub(crate) use topics_search::TopicSearch;
 pub(crate) mod upgrade;
@@ -43,6 +45,9 @@ pub(crate) struct Program {
     pub(crate) plan: Value,
     compiled: Arc<CompiledPlan>,
     pub(crate) digest: String,
+    pub(crate) source_file: Option<String>,
+    pub(crate) source: Option<Arc<str>>,
+    pub(crate) display: Arc<Value>,
     private_space: bool,
     predict: bool,
     windows: Option<Vec<windows::WindowRead>>,
@@ -89,6 +94,9 @@ impl Program {
             layouts: BTreeMap::new(),
             layout_source: json!({}),
             field_lock: None,
+            source_file: None,
+            source: None,
+            display: Arc::default(),
         })
     }
 }
@@ -101,6 +109,7 @@ type SharedViews = BTreeMap<String, (i64, PreparedView)>;
 
 pub(crate) struct Store {
     shared_views: SharedViews,
+    image: image::PartitionImage,
     db: Connection,
     writer: Writer,
     path: PathBuf,
@@ -163,6 +172,7 @@ impl Store {
             db,
             writer,
             shared_views: SharedViews::new(),
+            image: Default::default(),
             path,
             needs_reopen: false,
             programs,
@@ -172,6 +182,19 @@ impl Store {
     pub(crate) fn checkpoint(&self) -> Result<()> {
         self.db
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    pub(crate) fn observe_peer_generation(
+        &mut self,
+        source: &str,
+        resource: &str,
+        generation: i64,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        peer_generation::observe(&tx, source, resource, generation)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -215,6 +238,34 @@ impl Store {
         Ok((generation, revision, rows))
     }
 
+    pub(crate) fn read_collection_thread(
+        &mut self,
+        name: &str,
+        relation: &str,
+        root: &str,
+        actor: &Session,
+        instance: Option<InstanceId>,
+    ) -> Result<Value> {
+        let program = self
+            .programs
+            .get(name)
+            .filter(|program| !program.private_space && program.layouts.contains_key(relation))
+            .ok_or_else(|| Failure::new(404, "Unavailable collection"))?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
+        let scope = room.as_ref().map_or("", |(scope, _)| scope.as_str());
+        let revision = open_space(&tx, name, scope, program)?;
+        let inputs = collection_layout::load_thread(&tx, name, scope, relation, root)?;
+        let mut result = program.compiled.evaluate(json!({
+            "op":"read","actor":{"id":actor.id,"role":actor.role.wire()},"snapshot":inputs
+        }));
+        require_success(&result)?;
+        let view = result["view"].take();
+        tx.commit()?;
+        Ok(json!({"revision":revision,"view":view}))
+    }
+
     pub(crate) fn topic_detail(&mut self, key: &str) -> Result<Value> {
         let program = self
             .programs
@@ -251,6 +302,7 @@ impl Store {
     pub(crate) fn reopen(&mut self) -> Result<()> {
         self.db = Self::connection(&self.path)?;
         self.shared_views.clear();
+        self.image = Default::default();
         self.needs_reopen = false;
         Ok(())
     }
@@ -275,7 +327,7 @@ impl Store {
              PRAGMA checkpoint_fullfsync=ON;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS sessions(
-               token_hash TEXT PRIMARY KEY, actor TEXT UNIQUE NOT NULL
+               token_hash TEXT PRIMARY KEY, actor TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS spaces(
                workload TEXT NOT NULL, scope TEXT NOT NULL, plan_hash TEXT NOT NULL,
@@ -324,6 +376,7 @@ impl Store {
         }
         session_role::install(&db)?;
         upgrade::install(&db)?;
+        peer_generation::install(&db)?;
         commonfabric_core_store::labels::install_schema(&db).map_err(Failure::internal)?;
         commonfabric_core_store::effects::install_schema(&db).map_err(Failure::internal)?;
         collection_layout::install_schema(&db)?;
@@ -391,13 +444,14 @@ impl Store {
         self.writer.check_epoch(&tx)?;
         let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
         let scope = room.as_ref().map(|(scope, _)| scope.as_str());
+        let mut image = self.image.clone();
         let mut result = read_view(
             &tx,
             &self.programs,
             name,
             actor,
             scope,
-            Some(&mut self.shared_views),
+            Some((&mut self.shared_views, &mut image)),
         )?;
         if let Some((_, title)) = room {
             result.1.reply["view"]["roomTitle"] = json!(title);
@@ -406,6 +460,7 @@ impl Store {
             self.shared_views.remove(name);
             return Err(error.into());
         }
+        self.image = image;
         Ok(result)
     }
 
@@ -436,7 +491,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
         let mut outcomes = Vec::with_capacity(batch.len());
-        let mut log = BatchLog::default();
+        let mut log = BatchLog::with_image(self.image.clone());
         for (admission, actor) in batch.iter().zip(actors) {
             let event = &admission.event;
             let outcome = actor.and_then(|actor| {
@@ -450,22 +505,35 @@ impl Store {
                     .as_ref()
                     .map(|(scope, _)| scope.as_str())
                     .unwrap_or(if program.private_space { &actor.id } else { "" });
+                if let Some(fence) = &admission.fence {
+                    if event.instance.is_some()
+                        || program.private_space
+                        || !program.compiled.all_rows_visible()
+                    {
+                        return Err(Failure::new(403, "Fenced events require a public workload"));
+                    }
+                    if !fence.fresh() {
+                        return Err(Failure::new(409, "Freshness confirmation expired"));
+                    }
+                }
                 apply_event(
                     &tx,
                     program,
                     scope,
                     &actor,
-                    event,
+                    admission,
                     &mut log,
                     &mut self.writer,
                 )
             });
             match outcome {
-                Err(error) if error.status.is_server_error() => return Err(error),
+                Err(error) if error.status.is_server_error() || admission.fence.is_some() => {
+                    return Err(error);
+                }
                 other => outcomes.push(other),
             }
         }
-        log.commit(tx)?;
+        self.image = log.commit(tx)?;
         if let Some(change) = outcomes
             .iter()
             .find_map(|outcome| outcome.as_ref().ok()?.change.as_ref())
@@ -506,7 +574,7 @@ fn read_view(
     name: &str,
     actor: &Session,
     instance: Option<&str>,
-    cache: Option<&mut SharedViews>,
+    cache: Option<(&mut SharedViews, &mut image::PartitionImage)>,
 ) -> Result<(Change, Turn)> {
     let program = programs
         .get(name)
@@ -515,16 +583,20 @@ fn read_view(
     let revision = open_space(tx, name, scope, program)?;
     let context = json!(actor);
     let predict = program.predict && actor.role == Role::Writer;
-    let shared = cache.filter(|_| {
+    let (prepared, mut image) = cache.unzip();
+    let shared = prepared.filter(|_| {
         actor.role == Role::Writer && scope.is_empty() && program.compiled.all_rows_visible()
     });
-    let view_inputs = || {
+    let mut view_inputs = || {
         if !program.layouts.is_empty() {
             return collection_layout::load(tx, name, scope, &program.layouts);
         }
         match &program.windows {
             Some(windows) => windows::load(tx, scope, windows),
-            None => snapshot(tx, name, scope),
+            None => match image.as_deref_mut() {
+                Some(image) => image.snapshot(tx, name, scope, revision),
+                None => snapshot(tx, name, scope),
+            },
         }
     };
     let mut output = if let Some(cache) = shared {
@@ -574,10 +646,11 @@ fn apply_event(
     program: &Program,
     scope: &str,
     actor: &Session,
-    event: &crate::Event,
+    admission: &Admission,
     log: &mut BatchLog,
     writer: &mut Writer,
 ) -> Result<Turn> {
+    let event = &admission.event;
     let name = event.workload.as_str();
     let mut revision = open_space(tx, name, scope, program)?;
     let request = json!([event.action, event.args]).to_string();
@@ -597,6 +670,9 @@ fn apply_event(
                 "Event ID was already used with different input",
             ));
         }
+        if let Some(fence) = &admission.fence {
+            peer_generation::verify_replay(tx, fence, event, &actor.id)?;
+        }
         return Ok(Turn {
             reply: serde_json::from_str(&reply)?,
             status,
@@ -611,12 +687,14 @@ fn apply_event(
         .args
         .as_object()
         .ok_or_else(|| Failure::new(400, "Event arguments must be an object"))?;
+    log.image.get_mut().at(name, scope, revision);
     let output = program.compiled.event_on(
         &event_source::EventSource {
             tx,
             workload: name,
             scope,
             layouts: &program.layouts,
+            image: &log.image,
         },
         &actor.id,
         actor.role.wire(),
@@ -634,6 +712,7 @@ fn apply_event(
         crash_tests::point("patched");
         if changed {
             revision += 1;
+            log.image.get_mut().revision = revision;
             tx.execute(
                 "UPDATE spaces SET revision=? WHERE workload=? AND scope=?",
                 params![revision, name, scope],
@@ -666,6 +745,9 @@ fn apply_event(
             reply.to_string(),ingress.to_be_bytes()
         ],
     )?;
+    if let Some(fence) = &admission.fence {
+        peer_generation::record(tx, fence, event, &actor.id)?;
+    }
     #[cfg(test)]
     crash_tests::point("receipt");
     log.admit(name, scope, ingress)?;
@@ -795,6 +877,9 @@ fn apply(
         let key = patch["key"].as_str().ok_or_else(malformed)?;
         if let Some(log) = log.as_deref_mut() {
             log.remember(tx, name, scope, relation, key)?;
+            log.image
+                .get_mut()
+                .write(relation, key, patch["row"].as_object());
         }
         match patch.get("row") {
             Some(Value::Null) => {

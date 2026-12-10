@@ -534,3 +534,29 @@ fn search_utf8_token_offsets_and_vector_types_are_distinct() {
         Ok(None)
     );
 }
+
+#[test]
+fn empty_vectors_and_skipped_distances_consume_fuel() {
+    use crate::vector::{Metric, Prepared, Vector};
+
+    assert!(matches!(
+        Vector::new("public", &[], &mut Fuel::new(0)),
+        Err(Fault::Fuel)
+    ));
+    let empty = Vector::new("public", &[], &mut Fuel::new(1)).unwrap();
+    for metric in [Metric::Euclidean, Metric::Cosine] {
+        assert!(matches!(
+            Prepared::new(&empty, metric, &mut Fuel::new(0)),
+            Err(Fault::Fuel)
+        ));
+        let prepared = Prepared::new(&empty, metric, &mut Fuel::new(1)).unwrap();
+        assert_eq!(
+            prepared.distance("public", [].into_iter(), &mut Fuel::new(0)),
+            Err(Fault::Fuel),
+        );
+        assert_eq!(
+            prepared.distance("another-source", [].into_iter(), &mut Fuel::new(0)),
+            Err(Fault::Fuel),
+        );
+    }
+}

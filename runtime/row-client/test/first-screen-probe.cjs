@@ -6,13 +6,13 @@ const address = process.env.ROW_SMOKE_PORT;
 assert.ok(address, "A disposable row server port is required");
 const origin = "http://127.0.0.1:" + address;
 const screens = [
-  ["lunch_poll", "Ranked lunch options"],
+  ["lunch_poll", "Ranked lunch options", true],
   ["fabrichat", "General"],
-  ["home", "Your profile"],
+  ["home", "Your profile", true],
   ["topics", "Board"],
 ];
 
-async function firstScreen(browser, [workload, heading]) {
+async function firstScreen(browser, [workload, heading, authored = false]) {
   const context = await browser.newContext();
   try {
     const page = await context.newPage();
@@ -85,8 +85,9 @@ async function firstScreen(browser, [workload, heading]) {
     assert.ok(
       javascript.some(({ path }) => path === "/src/render/template.js"),
     );
-    assert.ok(
+    assert.equal(
       javascript.some(({ path }) => path === "/src/render/workloads.js"),
+      !authored,
     );
     const api = [...requests.values()].filter(({ path, startedAt }) =>
       path.startsWith("/api/") && startedAt <= first.epoch
@@ -94,6 +95,7 @@ async function firstScreen(browser, [workload, heading]) {
     assert.deepEqual(api, ["/api/first"]);
     return {
       workload,
+      authored,
       firstFrameMs: first.elapsed,
       endpoint:
         "First authoritative template layout inside requestAnimationFrame",

@@ -443,3 +443,8 @@ textarea {
 #content [hidden] {
   display: none;
 }
+
+[data-can-write="false"] [data-writer-only],
+[data-can-write="true"] [data-reader-only] {
+  display: none;
+}

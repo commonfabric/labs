@@ -57,12 +57,12 @@ produce no plan. All four local service workloads compile from source at Cargo
 build time. Rust verifies the artifacts at installation and the server tests pin
 the canonical plan digests used by existing SQLite stores.
 
-| Source                                                  | Behavior                                                            |
-| ------------------------------------------------------- | ------------------------------------------------------------------- |
-| [FabriChat](../../row-patterns/playable/fabrichat.ts)   | Issuer-stamped sends and flat thread replies, ordered messages      |
-| [Home](../../row-patterns/playable/home.ts)             | Actor-scoped profiles, activated room and personal room listing     |
-| [Topics](../../row-patterns/playable/topics.ts)         | Consecutive numbering, windowed board, author-controlled references |
-| [Lunch Poll](../../row-patterns/playable/lunch_poll.ts) | Membership, three-color votes, own marks, and ranking               |
+| Source                                                   | Behavior                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------- |
+| [FabriChat](../../row-patterns/playable/fabrichat.ts)    | Issuer-stamped sends and flat thread replies, ordered messages      |
+| [Home](../../row-patterns/playable/home.tsx)             | Actor-scoped profiles, activated room and personal room listing     |
+| [Topics](../../row-patterns/playable/topics.ts)          | Consecutive numbering, windowed board, author-controlled references |
+| [Lunch Poll](../../row-patterns/playable/lunch_poll.tsx) | Membership, three-color votes, own marks, and ranking               |
 
 The local compatibility types describe existing storage keys and indexed row
 surfaces. They preserve the wire contracts and do not specify a production
@@ -116,3 +116,25 @@ artifact. It carries the exact checked source and a display signature derived
 from handlers' event types. A caller supplies a title when the pattern will be
 listed in the catalog. The [local server](../../runtime/core/server/README.md)
 verifies the emitted plan and its identities before opening it.
+
+### Authored templates
+
+A compiled pattern can put a `template` callback in its `[UI]` slot. The
+callback receives the authorized output values and the exported verbs. The
+compiler emits a bounded DOM descriptor in the artifact display metadata. The
+server checks that descriptor before serving it. The executable plan and its
+digest stay the same when a change only edits the template.
+
+The local subset covers allowlisted native tags and attributes, scalar slots,
+conditional regions, and lists keyed by their projected `$key`. A button can
+call one exported verb with typed literal or projection arguments. A form can
+bind an exported verb's named string arguments with `submit`. Dynamic text and
+attributes stay within the current row, root projection, or one `some` callback;
+they do not run an authored JavaScript callback in the browser.
+
+[Shared checklist](../../row-patterns/samples/checklist.tsx) uses a generated
+text form and item actions.
+[Lunch Poll](../../row-patterns/playable/lunch_poll.tsx) also uses keyed rank
+positions, the viewer's own mark, and conditional join controls. Compiling
+authored templates for nested thread selection, local draft state, and route
+transitions still needs language and renderer support.

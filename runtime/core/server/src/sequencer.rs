@@ -1,6 +1,12 @@
 //! Bounded admission of socket events to the SQLite writer.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::{
@@ -16,11 +22,15 @@ const QUEUE_CAPACITY: usize = 1024;
 pub(crate) struct Admission {
     pub(crate) token: Option<String>,
     pub(crate) event: Event,
+    pub(crate) fence: Option<crate::peers::live_mirror::Confirmed>,
     pub(crate) reply: oneshot::Sender<Result<Turn>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct Sequencer(mpsc::Sender<Admission>);
+pub(crate) struct Sequencer {
+    sender: mpsc::Sender<Admission>,
+    active: Arc<AtomicUsize>,
+}
 
 impl Sequencer {
     pub(crate) fn start(
@@ -29,8 +39,11 @@ impl Sequencer {
         workers: Arc<Semaphore>,
     ) -> Self {
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let active = Arc::new(AtomicUsize::new(0));
+        let current = active.clone();
         tokio::spawn(async move {
             while let Some(first) = receiver.recv().await {
+                current.store(1, Ordering::Relaxed);
                 let Ok(permit) = workers.clone().acquire_owned().await else {
                     break;
                 };
@@ -39,10 +52,11 @@ impl Sequencer {
                     let Ok(next) = receiver.try_recv() else { break };
                     batch.push_back(next);
                 }
+                current.store(batch.len(), Ordering::Relaxed);
                 let store = db.clone();
                 let changes = subscribers.clone();
                 // Only this task owns the receiver. It joins the fair semaphore
-                // queue again after each turn without retaining a worker.
+                // queue again after each batch without retaining a worker.
                 let joined = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     drain(batch, &changes, |batch, count| {
@@ -50,20 +64,47 @@ impl Sequencer {
                     });
                 })
                 .await;
+                current.store(0, Ordering::Relaxed);
                 if let Err(e) = joined {
                     Failure::internal(e);
                 }
             }
         });
-        Self(sender)
+        Self { sender, active }
+    }
+
+    pub(crate) fn gauges(&self) -> (usize, usize) {
+        (
+            self.sender.max_capacity() - self.sender.capacity(),
+            self.active.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) async fn submit(&self, token: Option<String>, event: Event) -> Result<Turn> {
+        self.enqueue(token, event, None).await
+    }
+
+    pub(crate) async fn submit_fenced(
+        &self,
+        token: Option<String>,
+        event: Event,
+        fence: crate::peers::live_mirror::Confirmed,
+    ) -> Result<Turn> {
+        self.enqueue(token, event, Some(fence)).await
+    }
+
+    async fn enqueue(
+        &self,
+        token: Option<String>,
+        event: Event,
+        fence: Option<crate::peers::live_mirror::Confirmed>,
+    ) -> Result<Turn> {
         let (reply, receive) = oneshot::channel();
-        self.0
+        self.sender
             .try_send(Admission {
                 token,
                 event,
+                fence,
                 reply,
             })
             .map_err(|_| {
@@ -103,10 +144,12 @@ fn submit_prefix(
     batch: &[Admission],
     count: &mut usize,
 ) -> Result<Vec<Result<Turn>>> {
-    *count += batch[1..]
-        .iter()
-        .take_while(|next| store.same_space(&batch[0], next))
-        .count();
+    if batch[0].fence.is_none() {
+        *count += batch[1..]
+            .iter()
+            .take_while(|next| next.fence.is_none() && store.same_space(&batch[0], next))
+            .count();
+    }
     store.submit(&batch[..*count])
 }
 

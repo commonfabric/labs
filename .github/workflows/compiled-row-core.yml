@@ -9,10 +9,13 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "tasks/check-row-patterns.ts"
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
       - "row-patterns/**"
       - "runtime/transition/**"
+      - "runtime/fuse/row-*.ts"
+      - "runtime/state-inspector/row-store.ts"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -25,10 +28,13 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "tasks/check-row-patterns.ts"
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
       - "row-patterns/**"
       - "runtime/transition/**"
+      - "runtime/fuse/row-*.ts"
+      - "runtime/state-inspector/row-store.ts"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -58,6 +64,10 @@ jobs:
         with:
           cache: "false"
 
+      - name: Prepare SQLite for the original-space rehearsal
+        working-directory: .
+        run: deno task initialize-db
+
       - name: 🔧 Install pinned Rust toolchain
         run: rustup show
 
@@ -81,6 +91,7 @@ jobs:
         run: |
           cargo test --locked -p commonfabric-core-kernel -p commonfabric-core-ir -p commonfabric-core-oplib -p commonfabric-core-reference -p commonfabric-core-verify --target wasm32-unknown-unknown --lib
           cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
+          cargo test --locked --package commonfabric-core-store --target wasm32-unknown-unknown --lib
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
           node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           bash check-wasm-size.sh
@@ -103,7 +114,9 @@ jobs:
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/rehearsal.py target/debug/commonfabric-row-server
-          python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server
+          python3 -B ../transition/test/cutover.py target/debug/commonfabric-row-server
+          python3 -B server/tests/template_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/tool_adapters.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/peer_reads.py target/debug/commonfabric-row-server
@@ -120,6 +133,7 @@ jobs:
         run: |
           npm ci --prefix ../row-client/test --no-audit --no-fund
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
+          python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           scratch=$(mktemp -d)
           target/debug/commonfabric-row-server "$scratch/runtime.sqlite" 17367 >"$scratch/server.log" 2>&1 &
           server_pid=$!

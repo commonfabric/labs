@@ -77,6 +77,7 @@ def main():
             "warmupPerCase": 5,
             "samplesPerCase": args.samples,
             "topicsPressureSize": args.topics_pressure_size,
+            "seedTransactions": "one batch per arm" if args.topics_pressure_size else "one commit per event",
             "order": "ABBA across pairs",
             "storage": "SQLite WAL FULL, fullfsync ON, WAL auto-checkpoint off",
             "stableMedia": "unverified; one commit hook per accepted event, xSync calls not traced",

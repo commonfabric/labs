@@ -133,6 +133,10 @@ impl Spec {
 pub(crate) struct Selection(pub(crate) u32, pub(crate) Value, pub(crate) Vec<u32>);
 
 impl Binding {
+    pub(super) fn source_name(&self) -> &str {
+        &self.source_name
+    }
+
     fn allowed(&self, viewer: &str, peer: Option<&str>) -> Result<bool> {
         let bytes = match std::fs::read(&self.grants) {
             Ok(b) => b,

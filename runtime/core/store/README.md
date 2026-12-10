@@ -65,3 +65,20 @@ Cold-open latency, production parking, durable settlement, detached thread
 delivery, and per-user subpattern state on the installed room remain open. The
 index joins the existing row table for payloads. The row-embedded layout and its
 single-scan gate remain open.
+
+## Durable row images
+
+The portable `image::Relation` stores columns in 256-slot chunks. A persistent
+identifier map resolves live rows to slots. Deletion retires a slot. A change
+copies the touched field chunk and its index path, and preserves other chunks
+and immutable values by reference. The same image tests run natively and in
+WebAssembly.
+
+The native host keeps the most recently demanded partition image. Full reads and
+handler scans load rows, while keyed cold reads and bounded SQL windows continue
+to use indexes. A batch starts with a private root and publishes it after the
+SQLite commit. The next Lunch Poll recomputation uses this new revision without
+rescanning the row table. A scope change, revision mismatch, offline upgrade or
+reopening discards the cached root. Cold loading and JSON materialization still
+run on the store thread. Typed fixed-width columns, cached reference targets,
+concurrent host readers and accounting for allocator overhead remain open.

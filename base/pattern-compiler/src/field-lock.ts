@@ -158,7 +158,7 @@ export function parseFieldLock(value: unknown): FieldLock {
       const path = list(item.path).map(name);
       if (
         !((["output", "verb"].includes(path[0]) && path.length === 2) ||
-          (path[0] === "write" && path.length === 3)) ||
+          (["write", "effect"].includes(path[0]) && path.length === 3)) ||
         (item.retired !== undefined && item.retired !== true)
       ) {
         reject("Invalid locked export or write site");
@@ -218,6 +218,7 @@ function declarationPaths(plan: Plan): string[][] {
   for (const [verb, instructions] of Object.entries(plan.events)) {
     paths.push(["verb", verb]);
     const tables = new Set<string>();
+    const sinks = new Set<string>();
     const walk = (steps: Instruction[]) => {
       for (const step of steps) {
         if (step.op === "if") {
@@ -228,11 +229,17 @@ function declarationPaths(plan: Plan): string[][] {
             reject(`Ambiguous write sites in ${verb} for ${step.table}`);
           }
           tables.add(step.table);
+        } else if (step.op === "schedule") {
+          if (sinks.has(step.sink)) {
+            reject(`Ambiguous effect sites in ${verb} for ${step.sink}`);
+          }
+          sinks.add(step.sink);
         }
       }
     };
     walk(instructions);
     for (const table of tables) paths.push(["write", verb, table]);
+    for (const sink of sinks) paths.push(["effect", verb, sink]);
   }
   return paths.sort((left, right) => {
     const a = JSON.stringify(left);
@@ -276,6 +283,72 @@ export async function lockDeclarations(
   return parseFieldLock({ ...lock, declarations });
 }
 
+/** Resolves effect sites after the field aliases are applied. */
+export function bindEffectSites(
+  plan: Plan,
+  lock: FieldLock | undefined,
+  draft: boolean,
+): Plan {
+  const sites = new Map(
+    (lock?.declarations ?? []).filter(({ retired, path }) =>
+      !retired && path[0] === "effect"
+    )
+      .map(({ path, id }) => [JSON.stringify(path), id]),
+  );
+  const publicTables = Object.values(plan.tables).every((table) =>
+    table.read === "all" && table.write !== "self" && table.write !== "issuer"
+  );
+  const stringPayload = (value: Expr): boolean => {
+    if (typeof value === "string") return true;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return false;
+    }
+    return value.$ === "arg" && typeof value.name === "string" ||
+      value.$ === "trim" && stringPayload(value.value);
+  };
+  const seen = new Set<string>();
+  const bind = (
+    verb: string,
+    instructions: Instruction[],
+    topLevel = true,
+  ): Instruction[] =>
+    instructions.map((instruction) => {
+      if (instruction.op === "if") {
+        return {
+          ...instruction,
+          then: bind(verb, instruction.then, false),
+          else: bind(verb, instruction.else, false),
+        };
+      }
+      if (instruction.op !== "schedule") return instruction;
+      if (!topLevel || !publicTables || !stringPayload(instruction.payload)) {
+        return reject(
+          "Schedule loopback only at the top level of a public handler with a direct string argument or literal",
+        );
+      }
+      const key = JSON.stringify(["effect", verb, instruction.sink]);
+      if (seen.has(key)) {
+        return reject(
+          `Ambiguous effect sites in ${verb} for ${instruction.sink}`,
+        );
+      }
+      seen.add(key);
+      const site = sites.get(key);
+      if (!site && !draft) {
+        return reject(`Lock the effect site in ${verb} before emitting a plan`);
+      }
+      return { ...instruction, site: site ?? "" };
+    });
+  return {
+    ...plan,
+    events: Object.fromEntries(
+      Object.entries(plan.events).map((
+        [name, instructions],
+      ) => [name, bind(name, instructions)]),
+    ),
+  };
+}
+
 /** Explicitly adopts an existing local plan's physical field names. */
 export async function createFieldLock(
   plan: Plan,
@@ -301,7 +374,13 @@ export async function createFieldLock(
       fields,
     });
   }
-  return parseFieldLock({ format: 1, lineage, revision: 1, relations });
+  const lock = await lockDeclarations(plan, {
+    format: 1,
+    lineage,
+    revision: 1,
+    relations,
+  });
+  return { ...lock, revision: 1 };
 }
 
 export type FieldChange =
@@ -515,6 +594,8 @@ export function bindFieldLock(plan: Plan, value: FieldLock): Plan {
       switch (item.op) {
         case "require":
           return { ...item, test: expr(item.test) };
+        case "schedule":
+          return { ...item, payload: expr(item.payload) };
         case "if":
           return {
             ...item,

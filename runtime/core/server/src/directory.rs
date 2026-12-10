@@ -71,6 +71,10 @@ pub(crate) struct Space {
 }
 
 impl Space {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn parked(path: PathBuf, programs: Arc<BTreeMap<String, Program>>) -> Self {
         Self {
             path,

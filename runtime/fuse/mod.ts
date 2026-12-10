@@ -41,6 +41,7 @@ import {
   type LoadedFuse,
   type MountHandle,
 } from "./platform.ts";
+import { compiledRowMounts, fillCompiledRowMount } from "./row-mount.ts";
 import { FsTree } from "./tree.ts";
 
 const encoder = new TextEncoder();
@@ -520,6 +521,25 @@ export async function main(
     return await failStartup(describeFailure(e));
   }
 
+  const apiUrl = args["api-url"];
+  const tree = new FsTree();
+  let rowMounts: Awaited<ReturnType<typeof compiledRowMounts>> = [];
+  try {
+    rowMounts = apiUrl
+      ? await compiledRowMounts(apiUrl, args.space as string[])
+      : [];
+    if (rowMounts.length) {
+      if (args["allow-other"] || cfcWritebackXattrs) {
+        return await failStartup(
+          "Compiled-row views require a private read-only mount",
+        );
+      }
+      await fillCompiledRowMount(tree, rowMounts, args.identity || undefined);
+    }
+  } catch (error) {
+    return await failStartup(describeFailure(error));
+  }
+
   let platform: FusePlatform;
   let fuse: LoadedFuse;
   try {
@@ -536,9 +556,7 @@ export async function main(
   } catch (e) {
     return await failStartup(describeFailure(e));
   }
-  const tree = new FsTree();
-  const apiUrl = args["api-url"];
-  const bridge = apiUrl
+  const bridge = apiUrl && rowMounts.length === 0
     ? host.createBridge(tree, args["exec-cli"] || "", {
       cfcAnnotations: cfcAnnotationsEnabled,
       statusProvider: () => {
@@ -603,7 +621,7 @@ export async function main(
         operations.reconcileCfcWritebacks();
         console.log(`Connected space: ${spaceName}`);
       }
-    } else {
+    } else if (rowMounts.length === 0) {
       tree.addFile(tree.rootIno, "hello.txt", "Hello from FUSE!\n", "string");
       console.log("Static mode: hello.txt");
     }
@@ -619,6 +637,7 @@ export async function main(
     cfcWritebackXattrs,
     ...cacheOptions,
   });
+  if (rowMounts.length) fuseArgs.push("-o", "ro");
   const { argsBuf, argv: _argv, encodedArgs: _ea } = platform.createFuseArgs(
     fuseArgs,
   );

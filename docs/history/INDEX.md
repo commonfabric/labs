@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Indexed rows and identifier-only documents on four compiled workloads](development/performance/2026-12-10-compiled-row-matched-storage.md) — 2026-12-10, paired offline storage measurements and their limits at Gate A.
+- [Local cutover decisions and effect recovery](development/2026-12-10-compiled-row-recovery-and-cutover.md) — 2026-12-10, private staging, both cutover decisions, operator counts and effect restore.
 - [Installing a fifth authored pattern after startup](development/2026-12-10-compiled-row-live-install.md) — 2026-12-10, hot installation, generated forms, offline schema upgrade and native backup verification.
 - [The first screen, its source and a carry rehearsal](development/2026-12-10-compiled-row-first-screen-and-carry.md) — 2026-12-10, live compiler input, vector results and explicit public carry on copies.
 - [Four authored workloads across independently stored spaces](development/2026-12-10-compiled-row-authored-spaces.md) — 2026-12-10, compiler compatibility, contention, authenticated peer reads and the vector storage choice.

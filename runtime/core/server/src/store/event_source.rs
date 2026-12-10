@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 pub(super) struct EventSource<'a> {
     pub tx: &'a Transaction<'a>,
+    pub image: &'a std::cell::RefCell<super::image::PartitionImage>,
     pub workload: &'a str,
     pub scope: &'a str,
     pub layouts: &'a BTreeMap<String, super::collection_layout::Layout>,
@@ -26,6 +27,9 @@ impl RowSource for EventSource<'_> {
     }
 
     fn seek(&self, relation: &str, key: &str) -> Result<Option<Map<String, Value>>, String> {
+        if let Some(image) = self.image.borrow_mut().get(relation) {
+            return Ok(image.slot(key).map(|slot| image.row(slot)));
+        }
         let mut stmt = self
             .tx
             .prepare_cached(
@@ -44,6 +48,12 @@ impl RowSource for EventSource<'_> {
     }
 
     fn scan(&self, relation: &str) -> Result<BTreeMap<String, Map<String, Value>>, String> {
+        if let Some(image) = self.image.borrow_mut().get(relation) {
+            return Ok(image
+                .keys()
+                .map(|(key, slot)| (key.clone(), image.row(*slot)))
+                .collect());
+        }
         let mut stmt = self
             .tx
             .prepare_cached(
@@ -55,11 +65,15 @@ impl RowSource for EventSource<'_> {
             .query(params![self.workload, self.scope, relation])
             .map_err(|e| e.to_string())?;
         let mut rows = BTreeMap::new();
+        let mut image = commonfabric_core_store::image::Relation::default();
         while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
-            let key = row.get(0).map_err(|e| e.to_string())?;
+            let key: String = row.get(0).map_err(|e| e.to_string())?;
             let body: String = row.get(1).map_err(|e| e.to_string())?;
-            rows.insert(key, serde_json::from_str(&body).map_err(|e| e.to_string())?);
+            let value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+            image.write(&key, Some(&value));
+            rows.insert(key, value);
         }
+        self.image.borrow_mut().load(relation, image);
         Ok(rows)
     }
 }

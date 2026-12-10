@@ -24,9 +24,14 @@ defined-before-use slots, returns, and bounded size and nesting. The limits are
 32 nested blocks, 1,024 slots per block, 65,536 slots plus exits across a
 function, 32,768 UTF-16 units per string, and 1,048,576 total string units each
 for constants and input arguments. The verifier works on an in-memory function.
-A canonical plan codec, hash validation, closed calls, loops, optional and union
-guards, locals, relations, staged effects, policy verification, and production
-kernel correspondence remain separate work.
+The compiled-row evaluator runs JSON-plan integer addition and Boolean negation
+through these verified scalar functions in both builds. The adapter keeps JSON
+input and output validation at the row boundary. Its operands carry empty
+confidentiality labels because the playable engine enforces its own row-level
+permissions and does not yet supply per-value CFC labels to the interpreter.
+
+A canonical plan codec, hash validation, optional and union guards, locals,
+relations, staged effects, and policy verification remain separate work.
 
 Run both builds from `runtime/core`.
 

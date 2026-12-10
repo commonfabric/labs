@@ -68,6 +68,30 @@ async function heldCast(page, label, color) {
   return request.postDataJSON().id;
 }
 
+async function committedCast(writer, label, viewers, tally) {
+  const [response] = await Promise.all([
+    writer.waitForResponse((response) =>
+      eventMatches(response.request(), "cast")
+    ),
+    btn(writer, label).press("Space"),
+  ]);
+  assert.equal(response.status(), 200);
+  const receipt = await response.json();
+  for (const viewer of viewers) {
+    await viewer.waitForFunction(
+      ([expected, revision]) => {
+        const content = document.querySelector("#content");
+        return content.dataset.viewSource === "authoritative" &&
+          Number(content.dataset.revision) >= revision &&
+          content.querySelector("[data-option=tacos] .meta")?.textContent ===
+            expected;
+      },
+      [tally, receipt.revision],
+    );
+  }
+  await writer.getByRole("status").filter({ hasText: /^Saved$/ }).waitFor();
+}
+
 function observeScopedFrames() {
   globalThis.scopedFrames = [];
   const BrowserEventSource = globalThis.EventSource;
@@ -243,6 +267,14 @@ async function verifyOfflineRoleChange(browser) {
     }
     await Promise.all(pages.map((p) => p.goto(url)));
     await Promise.all(pages.map(scoped));
+    if (process.env.ROW_ALLOW_LEGACY_LUNCH !== "1") {
+      for (const page of pages) {
+        assert.equal(
+          await page.locator("#content").getAttribute("data-template"),
+          "authored",
+        );
+      }
+    }
     const ids = await Promise.all(
       pages.map((p) =>
         p.evaluate(() =>
@@ -470,6 +502,52 @@ async function verifyOfflineRoleChange(browser) {
     console.log(
       "Three browsers agree after recast and an exact-ID retry of a committed neutral vote",
     );
+    await joinConfirmed(c, "Cam");
+    await committedCast(
+      a,
+      "Like Tacos",
+      pages,
+      "1 liked · 0 neutral · 0 ruled out",
+    );
+    await committedCast(
+      b,
+      "Neutral Tacos",
+      pages,
+      "1 liked · 1 neutral · 0 ruled out",
+    );
+    await committedCast(
+      c,
+      "Rule out Tacos",
+      pages,
+      "1 liked · 1 neutral · 1 ruled out",
+    );
+    for (
+      const [viewer, mark] of [[a, "Like"], [b, "Neutral"], [c, "Rule out"]]
+    ) {
+      assert.equal(
+        await btn(viewer, `${mark} Tacos`).getAttribute("aria-pressed"),
+        "true",
+      );
+    }
+    await committedCast(
+      a,
+      "Rule out Tacos",
+      pages,
+      "0 liked · 1 neutral · 2 ruled out",
+    );
+    await committedCast(
+      a,
+      "Rule out Tacos",
+      pages,
+      "0 liked · 1 neutral · 1 ruled out",
+    );
+    assert.equal(
+      await btn(a, "Rule out Tacos").getAttribute("aria-pressed"),
+      "false",
+    );
+    console.log(
+      "Three joined profiles cast, recast and removed a mark through the authored Lunch Poll",
+    );
     await Promise.all(pages.map((p) => open(p, "fabrichat")));
     await Promise.all(pages.map(scoped));
     const chatReads = viewRequests.get(c).length;
@@ -538,15 +616,30 @@ async function verifyOfflineRoleChange(browser) {
       "Remote update preserves the composing reply and one send clears its field",
     );
     await Promise.all([open(a, "home"), open(b, "home")]);
+    if (process.env.ROW_ALLOW_LEGACY_HOME !== "1") {
+      await a.locator('#content[data-template="authored"]').waitFor();
+      await b.locator('#content[data-template="authored"]').waitFor();
+    }
     await a.getByLabel("Name", { exact: true }).fill("Rina");
     await a.getByLabel("Bio").fill("Testing the compiled workspace.");
     await btn(a, "Save profile").click();
     await a.getByText("Saved", { exact: true }).waitFor();
+    await a.reload();
+    await a.waitForFunction(() =>
+      document.querySelector("#content input[name=name]")?.value === "Rina" &&
+      document.querySelector("#content textarea[name=bio]")?.value ===
+        "Testing the compiled workspace."
+    );
+    await a.getByLabel("Name", { exact: true }).fill("Unsaved Rina");
     await a.getByLabel("Private room name").fill("Rina room");
     await btn(a, "Create private room").click();
     const room = a.locator(".room").filter({ hasText: "Rina room" });
     await btn(room, "Select").click();
     await btn(room, "Selected").waitFor();
+    assert.equal(
+      await a.getByLabel("Name", { exact: true }).inputValue(),
+      "Unsaved Rina",
+    );
     assert.equal(await b.getByLabel("Name", { exact: true }).inputValue(), "");
     assert.equal(await b.getByText("Rina room", { exact: true }).count(), 0);
     await shot(a, "home");

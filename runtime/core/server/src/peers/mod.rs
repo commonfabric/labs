@@ -1,5 +1,6 @@
 //! Persistent mutually authenticated TLS links for installed public projections.
 
+pub(crate) mod live_mirror;
 mod proof;
 
 use crate::{App, Failure, Result, authenticated, binding::Binding, cookie};
@@ -8,7 +9,10 @@ use axum::{
     extract::{Path, State},
     http::HeaderMap,
 };
-use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
+use ed25519_dalek::{
+    SigningKey, VerifyingKey,
+    pkcs8::{DecodePrivateKey, DecodePublicKey},
+};
 use proof::{Proof, did};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -58,6 +62,8 @@ struct Export {
     handle: String,
     space: String,
     binding: String,
+    #[serde(default)]
+    mirror: bool,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +75,17 @@ struct Import {
     handle: String,
     address: SocketAddr,
     tls_name: String,
+    #[serde(default)]
+    mirror_source: Option<String>,
+    #[serde(default)]
+    fenced_event: Option<FencedAction>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FencedAction {
+    workload: String,
+    action: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +93,12 @@ struct Import {
 struct Request {
     version: u8,
     proof: Proof,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mirror: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirm_position: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mirror_since: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,29 +109,35 @@ struct Response {
     result: Value,
 }
 
+enum ReadKind {
+    Direct,
+    Mirror(Option<u64>),
+    Confirm(u64),
+}
+
 struct Link {
     config: Import,
     tls_name: ServerName<'static>,
     socket: Mutex<Option<TlsStream<TcpStream>>>,
+    mirror: Mutex<Option<live_mirror::Held>>,
 }
 
 pub(crate) struct Peers {
     did: String,
     measure_exports: bool,
     connector: TlsConnector,
-    exports: BTreeMap<(String, String), Arc<Binding>>,
+    signer: SigningKey,
+    exports: BTreeMap<(String, String), (Arc<Binding>, bool)>,
     imports: BTreeMap<(String, String), Link>,
 }
 
-fn certificate_did(certs: Option<&[CertificateDer<'_>]>) -> io::Result<String> {
+fn certificate_key(certs: Option<&[CertificateDer<'_>]>) -> io::Result<VerifyingKey> {
     let cert = certs
         .and_then(|arr| arr.first())
         .ok_or_else(|| io::Error::other("Missing peer certificate"))?;
     let cert = webpki::EndEntityCert::try_from(cert).map_err(io::Error::other)?;
     let spki = cert.subject_public_key_info();
-    Ok(did(
-        &VerifyingKey::from_public_key_der(spki.as_ref()).map_err(io::Error::other)?
-    ))
+    VerifyingKey::from_public_key_der(spki.as_ref()).map_err(io::Error::other)
 }
 
 async fn send<T: Serialize>(stream: &mut (impl AsyncWrite + Unpin), value: &T) -> io::Result<()> {
@@ -160,8 +189,15 @@ impl Peers {
         let cfg: Config = serde_json::from_slice(&bytes)?;
         let chain = CertificateDer::pem_file_iter(directory.join(cfg.certificate))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let identity = certificate_did(Some(&chain))?;
+        let identity = certificate_key(Some(&chain))?;
         let key = PrivateKeyDer::from_pem_file(directory.join(cfg.key))?;
+        let PrivateKeyDer::Pkcs8(pkcs8) = &key else {
+            return Err("Peer server requires a PKCS#8 Ed25519 key".into());
+        };
+        let signer = SigningKey::from_pkcs8_der(pkcs8.secret_pkcs8_der())?;
+        if signer.verifying_key() != identity {
+            return Err("Peer signing key does not match the certificate".into());
+        }
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_file_iter(directory.join(cfg.ca))? {
             roots.add(cert?)?;
@@ -182,7 +218,7 @@ impl Peers {
                 .ok_or("Peer export requires an installed local binding")?
                 .clone();
             if exports
-                .insert((ex.consumer_did, ex.handle), binding)
+                .insert((ex.consumer_did, ex.handle), (binding, ex.mirror))
                 .is_some()
             {
                 return Err("Duplicate peer export".into());
@@ -190,6 +226,9 @@ impl Peers {
         }
         let mut imports = BTreeMap::new();
         for im in cfg.imports {
+            if im.fenced_event.is_some() && im.mirror_source.is_none() {
+                return Err("Fenced event requires an installed public mirror".into());
+            }
             let name = ServerName::try_from(im.tls_name.clone())?;
             if imports
                 .insert(
@@ -198,6 +237,7 @@ impl Peers {
                         config: im,
                         tls_name: name,
                         socket: Mutex::default(),
+                        mirror: Mutex::default(),
                     },
                 )
                 .is_some()
@@ -206,7 +246,8 @@ impl Peers {
             }
         }
         let state = Arc::new(Self {
-            did: identity,
+            did: did(&identity),
+            signer,
             measure_exports: cfg.measure_exports,
             connector: TlsConnector::from(Arc::new(client)),
             exports,
@@ -247,13 +288,16 @@ impl Peers {
                 let Ok(Ok(mut tls)) = timeout(DEADLINE, acceptor.accept(tcp)).await else {
                     return;
                 };
-                let Ok(peer) = certificate_did(tls.get_ref().1.peer_certificates()) else {
+                let Ok(peer) =
+                    certificate_key(tls.get_ref().1.peer_certificates()).map(|key| did(&key))
+                else {
                     return;
                 };
+                let mut offered = None;
                 while let Ok(Ok(request)) =
                     timeout(Duration::from_secs(60), receive::<Request>(&mut tls)).await
                 {
-                    let response = state.answer(&peer, request).await;
+                    let response = state.answer(&peer, request, &mut offered).await;
                     let Ok(data) = response.frame() else {
                         return;
                     };
@@ -268,7 +312,12 @@ impl Peers {
         }
     }
 
-    async fn answer(&self, peer: &str, request: Request) -> Response {
+    async fn answer(
+        &self,
+        peer: &str,
+        request: Request,
+        offered: &mut Option<live_mirror::Offered>,
+    ) -> Response {
         let fail = |status, kind| Response {
             version: 1,
             status,
@@ -281,15 +330,22 @@ impl Peers {
         if proof.verify(peer, &self.did, &proof.export).is_none() {
             return fail(403, "refused");
         }
-        let Some(binding) = self
+        let Some((binding, mirror_allowed)) = self
             .exports
             .get(&(peer.to_owned(), proof.export.clone()))
             .cloned()
         else {
             return fail(404, "unavailable");
         };
+        if (request.mirror && !mirror_allowed)
+            || (request.confirm_position.is_some() && !request.mirror)
+        {
+            return fail(403, "refused");
+        }
         let peer = peer.to_owned();
         let generation = proof.generation;
+        let source_space = binding.source_name().to_owned();
+        let lease_proof = request.mirror.then(|| proof.clone());
         let source = self.did.clone();
         let measure = self.measure_exports;
         let read = tokio::task::spawn_blocking(move || {
@@ -304,6 +360,42 @@ impl Peers {
             Ok(rows)
         })
         .await;
+        if let Some(proof) = lease_proof {
+            return match read {
+                Ok(Ok(rows)) if request.confirm_position.is_some() => {
+                    let Some(position) = request.confirm_position.filter(|&position| {
+                        rows["generation"].as_u64() == Some(generation)
+                            && rows["position"].as_u64() == Some(position)
+                    }) else {
+                        return fail(409, "stale");
+                    };
+                    live_mirror::confirmation(&proof, &source_space, position, &self.signer)
+                        .unwrap_or_else(|| fail(503, "unavailable"))
+                }
+                Ok(Ok(rows)) if rows["generation"].as_u64() == Some(generation) => {
+                    live_mirror::lease(
+                        &proof,
+                        &source_space,
+                        &self.signer,
+                        Some(rows),
+                        request.mirror_since,
+                        offered,
+                    )
+                    .unwrap_or_else(|| fail(503, "unavailable"))
+                }
+                Ok(Err(Failure { status, .. })) if status.as_u16() == 403 => live_mirror::lease(
+                    &proof,
+                    &source_space,
+                    &self.signer,
+                    None,
+                    request.mirror_since,
+                    offered,
+                )
+                .unwrap_or_else(|| fail(403, "refused")),
+                Ok(Err(Failure { status, .. })) if status.as_u16() == 400 => fail(400, "invalid"),
+                _ => fail(503, "unavailable"),
+            };
+        }
         match read {
             Ok(Ok(rows)) if rows["generation"].as_u64() == Some(generation) => Response {
                 version: 1,
@@ -317,7 +409,7 @@ impl Peers {
     }
 
     async fn read(
-        &self,
+        self: &Arc<Self>,
         space: &str,
         name: &str,
         recipient: &str,
@@ -337,12 +429,107 @@ impl Peers {
                 "Source proof does not cover this session and export",
             ));
         }
+        if let Some(source_space) = &link.config.mirror_source {
+            let mut cached = link.mirror.lock().await;
+            let scope = live_mirror::binding(&proof, source_space)
+                .ok_or_else(|| Failure::new(403, "Invalid mirror binding"))?;
+            if let Some(held) = cached.as_mut().filter(|held| held.binding == scope)
+                && let Some(response) = held.read()
+            {
+                return Ok(response);
+            }
+            let (response, key) = self
+                .request(link, proof.clone(), ReadKind::Mirror(None))
+                .await?;
+            if response.result.get("lease").is_none() {
+                return Ok(response);
+            }
+            let mut held = live_mirror::Held::new(scope.clone(), key);
+            held.receive(response)
+                .ok_or_else(|| Failure::new(503, "Invalid source lease"))?;
+            let response = held
+                .read()
+                .ok_or_else(|| Failure::new(503, "Source lease unavailable"))?;
+            let refresh = !held.revoked;
+            *cached = Some(held);
+            if refresh {
+                let state = self.clone();
+                let target = (space.to_owned(), name.to_owned());
+                tokio::spawn(async move { state.refresh(target, scope, proof).await });
+            }
+            return Ok(response);
+        }
+        self.request(link, proof, ReadKind::Direct)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn refresh(
+        self: Arc<Self>,
+        target: (String, String),
+        scope: commonfabric_row_server::public_mirror::PublicBinding,
+        proof: Proof,
+    ) {
+        let link = &self.imports[&target];
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let known_position = {
+                let mut cached = link.mirror.lock().await;
+                let Some(held) = cached.as_mut().filter(|held| held.binding == scope) else {
+                    return;
+                };
+                if held.revoked {
+                    return;
+                }
+                if held.last_used.elapsed() >= Duration::from_secs(3)
+                    || live_mirror::now().is_none_or(|now| now >= proof.expires())
+                {
+                    held.release();
+                    *cached = None;
+                    return;
+                }
+                held.position()
+            };
+            let response = self
+                .request(link, proof.clone(), ReadKind::Mirror(known_position))
+                .await;
+
+            let mut cached = link.mirror.lock().await;
+            let Some(held) = cached.as_mut().filter(|held| held.binding == scope) else {
+                return;
+            };
+            if let Ok((response, _)) = response {
+                if response.result.get("lease").is_some() {
+                    if held.receive(response).is_none() {
+                        held.release();
+                    }
+                } else if response.status != 200 {
+                    held.release();
+                }
+            }
+        }
+    }
+
+    async fn request(
+        &self,
+        link: &Link,
+        proof: Proof,
+        kind: ReadKind,
+    ) -> Result<(Response, VerifyingKey)> {
+        let (mirror, confirm_position, mirror_since) = match kind {
+            ReadKind::Direct => (false, None, None),
+            ReadKind::Mirror(since) => (true, None, since),
+            ReadKind::Confirm(position) => (true, Some(position), None),
+        };
         let mut cached = link.socket.lock().await;
         let existing = cached.take();
         let result = timeout(DEADLINE, async {
             let request = Request {
                 version: 1,
                 proof: proof.clone(),
+                mirror,
+                confirm_position,
+                mirror_since,
             };
             if let Some(mut socket) = existing
                 && let Ok(response) = exchange(&mut socket, &request).await
@@ -351,7 +538,9 @@ impl Peers {
             }
             let tcp = TcpStream::connect(link.config.address).await?;
             let mut socket = self.connector.connect(link.tls_name.clone(), tcp).await?;
-            if certificate_did(socket.get_ref().1.peer_certificates())? != link.config.source_did {
+            if did(&certificate_key(socket.get_ref().1.peer_certificates())?)
+                != link.config.source_did
+            {
                 return Err(io::Error::other("Unexpected peer identity"));
             }
             let response = exchange(&mut socket, &request).await?;
@@ -360,6 +549,8 @@ impl Peers {
         .await;
         match result {
             Ok(Ok((reply, socket))) => {
+                let key = certificate_key(socket.get_ref().1.peer_certificates())
+                    .map_err(Failure::internal)?;
                 *cached = Some(socket);
                 if proof
                     .verify(&self.did, &link.config.source_did, &link.config.handle)
@@ -370,11 +561,106 @@ impl Peers {
                         "Viewer statement expired during the remote read",
                     ));
                 }
-                Ok(reply)
+                Ok((reply, key))
             }
             _ => Err(Failure::new(503, "Remote source is unavailable")),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FencedRequest {
+    proof: Proof,
+    position: u64,
+    event: crate::Event,
+}
+
+pub(crate) async fn fenced_event(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(FencedRequest {
+        proof,
+        position,
+        event,
+    }): Json<FencedRequest>,
+) -> Result<(axum::http::StatusCode, Json<Value>)> {
+    let token = cookie(&headers, &app.cookie_name);
+    let auth = token.clone();
+    let actor = app
+        .with_store(move |db| authenticated(db, auth.as_deref()))
+        .await?;
+    actor.require_writer()?;
+    let peers = app
+        .peers
+        .as_ref()
+        .ok_or_else(|| Failure::new(404, "Unknown fenced event"))?;
+    let link = peers
+        .imports
+        .get(&(app.space_name.clone(), name))
+        .ok_or_else(|| Failure::new(404, "Unknown fenced event"))?;
+    let expected = link
+        .config
+        .fenced_event
+        .as_ref()
+        .filter(|declared| declared.workload == event.workload && declared.action == event.action)
+        .filter(|_| event.instance.is_none());
+    if expected.is_none()
+        || actor.id != proof.recipient
+        || proof
+            .verify(&peers.did, &link.config.source_did, &link.config.handle)
+            .is_none()
+    {
+        return Err(Failure::new(403, "Fenced event is not authorized"));
+    }
+    let source_space = link
+        .config
+        .mirror_source
+        .as_deref()
+        .ok_or_else(|| Failure::new(403, "Fenced event is not authorized"))?;
+    let scope = live_mirror::binding(&proof, source_space)
+        .ok_or_else(|| Failure::new(403, "Invalid mirror binding"))?;
+    if !link
+        .mirror
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|held| held.binding == scope && !held.revoked)
+    {
+        return Err(Failure::new(409, "A live mirror basis is required"));
+    }
+    let (response, _) = peers
+        .request(link, proof, ReadKind::Confirm(position))
+        .await?;
+    if response.status != 200 {
+        let status =
+            axum::http::StatusCode::from_u16(response.status).map_err(Failure::internal)?;
+        if response.status == 403 {
+            let mut cache = link.mirror.lock().await;
+            if let Some(held) = cache.as_mut().filter(|held| held.binding == scope)
+                && held.receive(response).is_none()
+            {
+                held.release();
+            }
+            return Ok((status, Json(json!({"kind":"refused"}))));
+        }
+        return Ok((status, Json(json!({"kind": response.result["kind"]}))));
+    }
+    let confirmation = link
+        .mirror
+        .lock()
+        .await
+        .as_mut()
+        .filter(|held| held.binding == scope)
+        .and_then(|held| held.confirm(response, position))
+        .ok_or_else(|| Failure::new(409, "Freshness confirmation is unavailable"))?;
+    let turn = app
+        .sequencer
+        .submit_fenced(token, event, confirmation)
+        .await?;
+    let status = axum::http::StatusCode::from_u16(turn.status).map_err(Failure::internal)?;
+    Ok((status, Json(turn.reply)))
 }
 
 async fn exchange(socket: &mut TlsStream<TcpStream>, request: &Request) -> io::Result<Response> {
@@ -400,7 +686,31 @@ pub(crate) async fn read(
         .peers
         .as_ref()
         .ok_or_else(|| Failure::new(404, "Remote source is unavailable"))?;
-    match peers.read(&app.space_name, &name, &actor.id, proof).await {
+    let mirror = peers
+        .imports
+        .get(&(app.space_name.clone(), name.clone()))
+        .is_some_and(|link| link.config.mirror_source.is_some());
+    let mut observation = peers
+        .read(&app.space_name, &name, &actor.id, proof.clone())
+        .await;
+    if mirror
+        && observation
+            .as_ref()
+            .is_ok_and(|response| response.status == 200)
+    {
+        let source = proof.source.clone();
+        let resource = proof.export.clone();
+        let generation = i64::try_from(proof.generation)
+            .map_err(|_| Failure::new(503, "Invalid source generation"))?;
+        observation = match app
+            .with_store(move |db| db.observe_peer_generation(&source, &resource, generation))
+            .await
+        {
+            Ok(()) => peers.read(&app.space_name, &name, &actor.id, proof).await,
+            Err(error) => Err(error),
+        };
+    }
+    match observation {
         Ok(reply) => {
             let status =
                 axum::http::StatusCode::from_u16(reply.status).map_err(Failure::internal)?;
@@ -413,5 +723,23 @@ pub(crate) async fn read(
             Ok((error.status, Json(json!({"kind":"unavailable"}))))
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_projection_returns_a_small_versioned_diagnostic() {
+        let response = Response {
+            version: 1,
+            status: 200,
+            result: json!({"rows":["x".repeat(FRAME_LIMIT)]}),
+        };
+        let reply: Response = serde_json::from_slice(&response.frame().unwrap()).unwrap();
+        assert_eq!(reply.version, 1);
+        assert_eq!(reply.status, 413);
+        assert_eq!(reply.result, json!({"kind":"too_large"}));
     }
 }

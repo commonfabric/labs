@@ -1,3 +1,5 @@
+import { mountTemplate } from "./template.js";
+
 function element(tag, text, className) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
@@ -122,7 +124,66 @@ function verbForm({ name, args }, send) {
   return { node: form, box };
 }
 
-export function mountInstalled(content, descriptor, send) {
+function mountAuthored(content, descriptor, send, fail) {
+  const visible = element("section");
+  visible.setAttribute("aria-label", "Pattern view");
+  content.replaceChildren(visible);
+  const verbs = new Map(descriptor.verbs.map(({ name, args }) => [name, args]));
+  let state;
+  let mounted;
+  const host = {
+    permitsAction: () => state.canWrite,
+    saving: () => state.saving,
+    // Authored forms keep native input values until their action is accepted.
+    getDraft: () => undefined,
+    setDraft: () => {},
+    action(verb, supplied, _key, reset) {
+      const fields = verbs.get(verb);
+      if (!fields) return;
+      const args = Object.create(null);
+      for (const { name, type, required } of fields) {
+        const value = Object.hasOwn(supplied, name)
+          ? supplied[name]
+          : undefined;
+        if (value === undefined && required === false) continue;
+        if (
+          (type === "string" && typeof value === "string") ||
+          (type === "boolean" && typeof value === "boolean") ||
+          (type === "integer" && Number.isSafeInteger(value)) ||
+          (type === "json" && value !== undefined)
+        ) {
+          args[name] = value;
+        } else {
+          fail(`Enter a valid value for ${labelFor(name)}.`);
+          return;
+        }
+      }
+      send(verb, args, reset);
+    },
+  };
+  return {
+    update(next) {
+      state = next;
+      visible.dataset.canWrite = String(next.canWrite);
+      if (mounted) mounted.update(next.view);
+      else {mounted = mountTemplate(
+          visible,
+          descriptor.template,
+          next.view,
+          host,
+        );}
+    },
+    dispose() {
+      mounted?.dispose();
+      visible.remove();
+    },
+  };
+}
+
+export function mountInstalled(content, descriptor, send, fail) {
+  if (Array.isArray(descriptor.template)) {
+    return mountAuthored(content, descriptor, send, fail);
+  }
   const visible = element("section", undefined, "panel");
   visible.setAttribute("aria-label", "Pattern view");
   const forms = element("section", undefined, "stack");

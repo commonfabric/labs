@@ -233,14 +233,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let source = Self::source(&tx, self.format);
-        let reply = plan.event_on(
-            &source,
-            &verb.actor,
-            verb.role,
-            verb.name,
-            verb.args.as_object().unwrap(),
-            &verb.id,
-        );
+        let reply = verb.evaluate(plan, &source);
         let mut counts = source.counts();
         if reply["ok"] == true {
             Self::apply(&tx, self.format, &reply["patches"])?;
@@ -308,6 +301,17 @@ impl Verb {
             id: format!("event-{n}"),
             args,
         }
+    }
+
+    fn evaluate(&self, plan: &CompiledPlan, source: &Source) -> Value {
+        plan.event_on(
+            source,
+            &self.actor,
+            self.role,
+            self.name,
+            self.args.as_object().unwrap(),
+            &self.id,
+        )
     }
 }
 
@@ -396,6 +400,7 @@ fn measured(
     count: usize,
     server: &Path,
     scratch: &Path,
+    batched_seed: bool,
 ) -> Result<()> {
     let source = Command::new(server)
         .args(["--print-compiled-plan", workload])
@@ -448,13 +453,31 @@ fn measured(
         Store::apply(&tx, store.format, &init["patches"])?;
         tx.commit()?;
     }
-    for n in 0..size {
-        let verb = seed_verb(workload, n);
-        let left = stores[0].write(&plan, &verb)?.0;
-        let right = stores[1].write(&plan, &verb)?.0;
-        success(&left);
-        assert_eq!(left, right);
-        memory_apply(&mut memory, &left["patches"]);
+    if batched_seed {
+        let [indexed, document] = &mut stores;
+        let left = indexed.db.transaction()?;
+        let right = document.db.transaction()?;
+        for n in 0..size {
+            let verb = seed_verb(workload, n);
+            let indexed = verb.evaluate(&plan, &Store::source(&left, Format::Indexed));
+            let document = verb.evaluate(&plan, &Store::source(&right, Format::Document));
+            success(&indexed);
+            assert_eq!(indexed, document);
+            Store::apply(&left, Format::Indexed, &indexed["patches"])?;
+            Store::apply(&right, Format::Document, &document["patches"])?;
+            memory_apply(&mut memory, &indexed["patches"]);
+        }
+        left.commit()?;
+        right.commit()?;
+    } else {
+        for n in 0..size {
+            let verb = seed_verb(workload, n);
+            let left = stores[0].write(&plan, &verb)?.0;
+            let right = stores[1].write(&plan, &verb)?.0;
+            success(&left);
+            assert_eq!(left, right);
+            memory_apply(&mut memory, &left["patches"]);
+        }
     }
     let rows: BTreeMap<&str, usize> = relations
         .iter()
@@ -556,6 +579,7 @@ fn main() -> Result<()> {
             count,
             server,
             scratch,
+            true,
         );
     }
     for (workload, size) in [
@@ -567,7 +591,7 @@ fn main() -> Result<()> {
         ("topics", 1000),
         ("topics", 10000),
     ] {
-        measured(workload, size, count, server, scratch)?;
+        measured(workload, size, count, server, scratch, false)?;
     }
     Ok(())
 }

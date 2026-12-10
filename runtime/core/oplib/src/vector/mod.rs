@@ -16,7 +16,7 @@ pub struct Vector {
 impl Vector {
     /// Round once to binary32 and refuse overflow or a nonfinite input.
     pub fn new(source: &str, values: &[f64], fuel: &mut Fuel) -> Result<Self, Fault> {
-        fuel.charge(values.len() as u64)?;
+        fuel.charge((values.len() as u64).max(1))?;
         let components = values
             .iter()
             .map(|value| {
@@ -62,9 +62,12 @@ pub struct Prepared<'a> {
 impl<'a> Prepared<'a> {
     pub fn new(target: &'a Vector, metric: Metric, fuel: &mut Fuel) -> Result<Self, Fault> {
         let target_norm = match metric {
-            Metric::Euclidean => 0.0,
+            Metric::Euclidean => {
+                fuel.charge(1)?;
+                0.0
+            }
             Metric::Cosine => {
-                fuel.charge(target.components.len() as u64)?;
+                fuel.charge((target.components.len() as u64).max(1))?;
                 sum(target
                     .components
                     .iter()
@@ -87,13 +90,14 @@ impl<'a> Prepared<'a> {
         fuel: &mut Fuel,
     ) -> Result<Option<f64>, Fault> {
         if source != self.target.source || components.len() != self.target.components.len() {
+            fuel.charge(1)?;
             return Ok(None);
         }
         let lanes = components.len() as u64;
         let paired = components.zip(self.target.components.iter().copied());
         match self.metric {
             Metric::Euclidean => {
-                fuel.charge(lanes)?;
+                fuel.charge(lanes.max(1))?;
                 let mut invalid = false;
                 let distance = sum(paired.map(|(row, target)| {
                     invalid |= !row.is_finite();
@@ -107,7 +111,10 @@ impl<'a> Prepared<'a> {
                     Ok(Some(distance))
                 }
             }
-            Metric::Cosine if self.target_norm == 0.0 => Ok(None),
+            Metric::Cosine if self.target_norm == 0.0 => {
+                fuel.charge(1)?;
+                Ok(None)
+            }
             Metric::Cosine => {
                 fuel.charge(lanes.saturating_mul(2))?;
                 let mut squared = [0.0; 8];

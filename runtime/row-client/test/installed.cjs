@@ -2,7 +2,10 @@ const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
 const origin = process.argv[2];
-const patternTitle = process.argv[3] ?? "Checklist";
+const patternTitle =
+  process.argv.slice(3).find((arg) => !arg.startsWith("--")) ??
+    "Checklist";
+const authored = !process.argv.includes("--generic");
 if (!origin) {
   throw new Error(
     "Pass the URL of a disposable server with Checklist installed.",
@@ -19,6 +22,34 @@ const feed = (page) =>
   page.locator('#connection[data-transport="scoped"]').waitFor();
 const view = (page) => page.getByRole("region", { name: "Pattern view" });
 const action = (page, name) => page.getByRole("form", { name, exact: true });
+
+async function checkAuthored(writer, reader) {
+  const title = "Check the compiled template";
+  const item = writer.getByLabel("Item", { exact: true });
+  await item.fill(title);
+  await writer.getByRole("button", { name: "Add", exact: true }).click();
+  const row = (page) =>
+    view(page).getByRole("listitem").filter({ hasText: title });
+  await row(reader).waitFor();
+  await row(writer).waitFor();
+  assert.equal(await row(reader).getByRole("button").count(), 0);
+  const sent = writer.waitForRequest((request) =>
+    request.method() === "POST" &&
+    new URL(request.url()).pathname.endsWith("/api/event") &&
+    request.postDataJSON().action === "check"
+  );
+  await row(writer).getByRole("button", { name: "Done", exact: true }).click();
+  const { id, done } = (await sent).postDataJSON().args;
+  assert.equal(typeof id, "string");
+  assert.ok(id.length > 0);
+  assert.equal(done, true);
+  await row(reader).getByText("Completed", { exact: true }).waitFor();
+  await reader.reload();
+  await row(reader).getByText("Completed", { exact: true }).waitFor();
+  console.log(
+    "The authored template bound a keyed action and projected its update to an independent reader after reload.",
+  );
+}
 
 async function run() {
   const browser = await launch();
@@ -39,8 +70,13 @@ async function run() {
     const installed = writer.getByRole("navigation", {
       name: "Installed patterns",
     });
-    await installed.getByRole("link", { name: patternTitle, exact: true })
-      .click();
+    const patternLink = installed.getByRole("link", {
+      name: patternTitle,
+      exact: true,
+    });
+    const idInCatalog = await patternLink.getAttribute("data-workload");
+    assert.ok(idInCatalog);
+    await patternLink.click();
     await writer.getByRole("heading", { level: 1, name: patternTitle })
       .waitFor();
     await source(writer);
@@ -52,16 +88,23 @@ async function run() {
     await sourceTab.locator("pre").getByText(/compareRowKeys/).waitFor();
     await sourceTab.close();
     // The writer arrived through the catalog. A separate reader deep-links.
-    await reader.goto(new URL("?plan=checklist&role=reader", origin).href);
+    const readerUrl = new URL(origin);
+    readerUrl.searchParams.set("plan", idInCatalog);
+    readerUrl.searchParams.set("role", "reader");
+    await reader.goto(readerUrl.href);
     await reader.getByRole("heading", { level: 1, name: patternTitle })
       .waitFor();
     await source(reader);
     await feed(reader);
-    await view(reader).getByText("No items yet.", { exact: true }).waitFor();
     assert.equal(
       await reader.getByRole("button", { name: "Add", exact: true }).count(),
       0,
     );
+    if (authored) {
+      await checkAuthored(writer, reader);
+      return;
+    }
+    await view(reader).getByText("No items yet.", { exact: true }).waitFor();
     assert.equal(
       await reader.getByRole("button", { name: "Check", exact: true }).count(),
       0,

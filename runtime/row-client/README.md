@@ -13,6 +13,11 @@ copy its **Row ID** from the view. **Pattern source** opens the installed
 authoring source. Installed views clear on disconnect and reload from the server
 when the session reconnects.
 
+An installed pattern can supply a verified authored template. The browser binds
+it to the authorized projection and dispatches its declared actions through the
+same session as the generated forms. Authored actions can carry the row key
+directly from the rendered item.
+
 The browser evaluates Lunch Poll events in the Rust Wasm worker when the server
 supplies prediction input. The current view marks its source with
 `#content[data-view-source]` and counts successful Wasm evaluations in
@@ -46,18 +51,27 @@ in an external directory. Set `CHROME_PATH` to use an existing Chrome binary.
 With the separately compiled Checklist fixture installed on a disposable server,
 run `node runtime/row-client/test/installed.cjs http://127.0.0.1:17367/`. It
 checks the four built-in routes, finds Checklist through the catalog, and
-submits its typed actions. An independent reader observes the updates and
-reloads the persisted result.
+exercises the add form and the keyed Done button from the compiled template. An
+independent reader observes the updates and reloads the persisted result. For a
+Checklist artifact without an authored template, add `--generic` to exercise the
+generated forms.
 
 ## Templates and Topics search
 
-The four workloads use the native template bundle in `src/render/`. It defines
-fixed elements, scalar display bindings, conditional regions, keyed rows and
-verb bindings. The host updates existing elements when subscribed rows change. A
-browser smoke checks focus across ranking changes, text composition and reset,
-and private scope boundaries. This bundle is the native DOM adapter for the
-installed projections. Compiler-emitted JSX templates and existing `cf-*`
-component bindings are separate milestone work.
+Lunch Poll and Home declare their screens in the same TSX sources that define
+their durable behavior. The server returns the verified template descriptor in
+`/api/first`. The browser uses its scalar, conditional, keyed-list, and verb
+bindings without loading the built-in template bundle. The executable plan and
+its stored identity are independent of the display descriptor.
+
+FabriChat and Topics use the built-in templates while their client behavior is
+being moved to source. FabriChat needs session-local thread selection, nested
+keyed lists selected by the parent row, server-authorized room labels, and a
+reply form with a bound root message ID. Topics needs a source template
+interface for the authorized maintained search feed, transient board selection,
+and older linked topic detail. The browser smoke checks these existing paths
+alongside the authored screens. Existing `cf-*` component bindings remain
+separate milestone work.
 
 A fresh profile can open `?role=reader` for a read-only session. Readers can
 view chat threads and navigate rooms available to the session. Topics search is

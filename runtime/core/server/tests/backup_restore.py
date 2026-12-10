@@ -43,7 +43,9 @@ def check(binary):
             actor.event("home", "addRoom", {"title": "After backup"})
             actor.event("topics", "file", {"title": "After backup", "body": "Orchard"})
             lost = {r["$key"] for r in actor.view("home")["privateRooms"]}
-            with connect(db, "ro") as conn:
+            with connect(db, "rw") as conn:
+                conn.execute("INSERT INTO row_peer_generations VALUES('fixture-peer','projection',2)")
+                conn.commit()
                 ident, generation, epoch, bound = metadata(conn)
         with running_server(binary, other):
             backup(other, root / "foreign.sqlite", binary=binary)
@@ -55,6 +57,7 @@ def check(binary):
         restore(snap, db, binary=binary)
         with connect(db, "ro") as conn:
             assert metadata(conn) == (ident, generation + 1, epoch, bound)
+            assert conn.execute("SELECT generation FROM row_peer_generations").fetchall() == [(2,)]
         with running_server(binary, db, port):
             assert actor.view("home") == kept
             result, _ = call(port, "/api/search?query=orchard", actor.cookie)

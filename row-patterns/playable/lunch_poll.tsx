@@ -3,6 +3,7 @@ import {
   pattern,
   type PerSpace,
   type Statement,
+  UI,
   type Verb,
 } from "@commonfabric/pattern-language";
 import {
@@ -15,6 +16,8 @@ import {
   require,
   rowKey,
   seedRows,
+  submit,
+  template,
 } from "@commonfabric/pattern-language/prototype";
 
 interface Option {
@@ -59,16 +62,21 @@ interface RankedOption extends OptionCard {
   yellow: Integer;
 }
 
-interface Output {
+interface Visible {
   options: OptionCard[];
   joined: boolean;
   tallies: { red: Tally[]; green: Tally[]; yellow: Tally[] };
   ownVotes: Cast[];
   participants: Participant[];
   ranking: RankedOption[];
+}
+
+interface Verbs {
   join: Verb<Participant>;
   cast: Verb<Cast>;
 }
+
+type Output = Visible & Verbs & { [UI]: unknown };
 
 export const initial = seedRows({
   options: {
@@ -159,4 +167,90 @@ export default pattern<Poll, Output>((
   ),
   join: join({ roster }),
   cast: cast({ options, roster, votes }),
+  [UI]: template((view: Visible, verbs: Verbs) => (
+    <div className="stack">
+      {view.joined ? null : (
+        <section className="panel join" data-writer-only="">
+          <h2>Join the poll</h2>
+          <form className="form" onSubmit={submit(verbs.join)}>
+            <label className="field">
+              Your name<input name="name" maxLength={80} required />
+            </label>
+            <button type="submit" className="primary">Join</button>
+          </form>
+        </section>
+      )}
+      <section className="panel">
+        <h2>Ranked lunch options</h2>
+        <p className="meta">Fewer rule-outs rank first. Likes break ties.</p>
+        <ol className="ranking">
+          {view.ranking.map((item, index) => (
+            <li key={item.$key} className="option" data-option={item.$key}>
+              <span className="rank" aria-label={"Rank " + (index + 1)}>
+                {index + 1}
+              </span>
+              <div>
+                <h3>{item.title}</h3>
+                <p className="meta">
+                  {item.green}
+                  {" liked · "}
+                  {item.yellow}
+                  {" neutral · "}
+                  {item.red}
+                  {" ruled out"}
+                </p>
+              </div>
+              <div className="votes">
+                <button
+                  type="button"
+                  id={"vote-green-" + item.$key}
+                  className="vote green"
+                  data-readonly="disabled"
+                  aria-label={"Like " + item.title}
+                  aria-pressed={view.ownVotes.some((v) =>
+                    v.optionId === item.$key && v.color === "green"
+                  )}
+                  disabled={!view.joined}
+                  onClick={() =>
+                    verbs.cast({ optionId: item.$key, color: "green" })}
+                >
+                  Like
+                </button>
+                <button
+                  type="button"
+                  id={"vote-yellow-" + item.$key}
+                  className="vote yellow"
+                  data-readonly="disabled"
+                  aria-label={"Neutral " + item.title}
+                  aria-pressed={view.ownVotes.some((v) =>
+                    v.optionId === item.$key && v.color === "yellow"
+                  )}
+                  disabled={!view.joined}
+                  onClick={() =>
+                    verbs.cast({ optionId: item.$key, color: "yellow" })}
+                >
+                  Neutral
+                </button>
+                <button
+                  type="button"
+                  id={"vote-red-" + item.$key}
+                  className="vote red"
+                  data-readonly="disabled"
+                  aria-label={"Rule out " + item.title}
+                  aria-pressed={view.ownVotes.some((v) =>
+                    v.optionId === item.$key && v.color === "red"
+                  )}
+                  disabled={!view.joined}
+                  onClick={() =>
+                    verbs.cast({ optionId: item.$key, color: "red" })}
+                >
+                  Rule out
+                </button>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </section>
+    </div>
+  )),
 }));

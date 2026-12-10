@@ -25,6 +25,13 @@ pub(super) fn did(key: &VerifyingKey) -> String {
 }
 
 impl Proof {
+    pub(super) fn viewer(&self) -> &str {
+        &self.viewer
+    }
+    pub(super) fn expires(&self) -> u64 {
+        self.expires
+    }
+
     pub(super) fn verify(&self, consumer: &str, source: &str, export: &str) -> Option<&str> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         if self.consumer != consumer

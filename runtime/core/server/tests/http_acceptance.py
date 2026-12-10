@@ -13,6 +13,7 @@ import selectors
 import subprocess
 import tempfile
 import threading
+from urllib.parse import urlencode
 import uuid
 
 
@@ -106,7 +107,11 @@ def check_source(port):
                 assert response.status == 200
                 page = response.read().decode()
             code = re.search(r'<pre[^>]*><code>(.*?)</code></pre>', page, re.S)
-            source = (root / "row-patterns/playable" / (name + ".ts")).read_text()
+            sources = root / "row-patterns/playable"
+            path = sources / (name + ".tsx")
+            if not path.exists():
+                path = path.with_suffix(".ts")
+            source = path.read_text()
             assert code and html.unescape(code[1]) == source
             client.request("GET", "/plans/" + name + ".json")
             with client.getresponse() as response:
@@ -182,6 +187,20 @@ def check(binary):
             )
             messages = a.view("fabrichat", instance=r1)["messages"]
             assert [row["replyTo"] for row in messages] == ["", root["$key"]]
+            thread_messages = messages
+            a.event("fabrichat", "send", {"text": "Outside this thread"}, instance=r1)
+            messages = a.view("fabrichat", instance=r1)["messages"]
+            assert len(messages) == 3
+            def thread_url(root_id, room_id):
+                return "/api/collection-thread?" + urlencode({
+                    "workload": "fabrichat", "relation": "messages", "root": root_id, "instance": room_id,
+                })
+            route = thread_url(root["$key"], r1)
+            response, _ = call(port, route, a.cookie)
+            assert response["view"]["messages"] == thread_messages
+            call(port, route, b.cookie, status=404)
+            call(port, thread_url(root["$key"], r2), a.cookie, status=404)
+            call(port, thread_url(thread_messages[1]["$key"], r1), a.cookie, status=404)
             assert a.view("fabrichat", instance=r2)["messages"] == []
             assert a.view("fabrichat")["messages"] == []
 

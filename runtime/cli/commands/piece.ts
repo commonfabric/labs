@@ -1,3 +1,8 @@
+import {
+  rowEndpoint,
+  RowSession,
+  rowWorkloadId,
+} from "@commonfabric/fuse/row-protocol";
 import { Command, ValidationError } from "@cliffy/command";
 import { Table } from "@cliffy/table";
 import type { CellScope, FabricValue } from "@commonfabric/api";
@@ -3815,6 +3820,58 @@ export interface PieceCellCommandDependencies {
   exit?: (code: number) => never;
 }
 
+async function compiledRowTarget(options: PieceCLIOptions, cell?: string) {
+  if (options.url || !options.apiUrl || !cell) return;
+  const address = cell.startsWith("/")
+    ? normalizeLLMFriendlyRef(cell, { space: options.space })
+    : undefined;
+  const space = address?.embeddedSpace ?? options.space;
+  const endpoint = await rowEndpoint(options.apiUrl, space);
+  if (!endpoint) return;
+  const workload = rowWorkloadId(address?.pieceId ?? cell);
+  if (
+    !/^[A-Za-z0-9_-]+$/.test(workload) || address?.input ||
+    (address?.scope && address.scope !== "space") ||
+    (address?.embeddedSpace && options.space &&
+      address.embeddedSpace !== options.space)
+  ) {
+    throw new Error(
+      "Use a compiled-row workload output address in the selected space",
+    );
+  }
+  return { endpoint, workload, path: address?.path ?? [] };
+}
+
+function compiledRowField(value: unknown, path: (string | number)[]) {
+  for (const field of path) {
+    if (!value || typeof value !== "object" || !Object.hasOwn(value, field)) {
+      throw new Error(`Compiled-row output has no field ${field}`);
+    }
+    value = (value as Record<string, unknown>)[String(field)];
+  }
+  return value;
+}
+
+async function compiledRowArgs(tail: string[]) {
+  if (!tail.length) return {};
+  const [first, second] = tail;
+  const payload = tail.length === 2 && first === "--json" ? second : first;
+  if (
+    (tail.length !== 1 && !(tail.length === 2 && first === "--json")) ||
+    payload.startsWith("--")
+  ) {
+    throw new Error("Supply one JSON object or - to read stdin");
+  }
+  const text = payload === "-"
+    ? await new Response(Deno.stdin.readable).text()
+    : payload;
+  const args = JSON.parse(text);
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("Compiled-row event input must be a JSON object");
+  }
+  return args;
+}
+
 /**
  * The `cf cell get` action: the target may ride `--cell` or sit in the
  * first positional as a canonical address ({@link readTargetPositionals}
@@ -3835,6 +3892,31 @@ export async function getCellValueFromCommand(
 ): Promise<void> {
   setQuietMode(!!options.quiet);
   const target = readTargetPositionals(options, first, second);
+  if (!deps.getCellValue) {
+    const row = await compiledRowTarget(
+      options,
+      target.address ?? options.cell,
+    );
+    if (row) {
+      if (
+        options.input || options.step || options.run === false ||
+        options.select ||
+        options.schema || options.filter
+      ) {
+        throw new Error(
+          "Compiled-row reads accept an output address and an optional relative path",
+        );
+      }
+      const client = await RowSession.open(row.endpoint, options.identity);
+      const path = [...row.path, ...parseCellPath(target.pathString ?? "")];
+      (deps.render ?? render)(
+        compiledRowField(await client.view(row.workload), path),
+        { json: true },
+      );
+      return;
+    }
+  }
+
   const initialConfig = {
     ...parsePieceOptions(
       target.address ? { ...options, cell: target.address } : options,
@@ -4063,6 +4145,42 @@ export async function callFromCommand(
   const tail = asksVerbHelp
     ? sectionWithVerbHelp(sectionTail, literalArgs)
     : sectionTail;
+  if (!deps.executePieceCallable) {
+    const row = await compiledRowTarget(options, cell ?? options.cell);
+    if (row) {
+      if (
+        row.path.length || options.invocationSession ||
+        Object.keys(readSection).length
+      ) {
+        throw new Error(
+          "Compiled-row calls accept a workload address and a JSON event",
+        );
+      }
+      const args = await compiledRowArgs(tail);
+      const id = options.invocation ?? crypto.randomUUID();
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+        throw new Error("Use a UUID as the compiled-row invocation ID");
+      }
+      const client = await RowSession.open(
+        row.endpoint,
+        options.identity,
+        true,
+      );
+      const result = await client.request("api/event", {
+        id,
+        workload: row.workload,
+        action: callableName,
+        args,
+      }).catch((error) => {
+        throw new Error(
+          `Compiled-row invocation ${id}: ${describeFailure(error)}`,
+        );
+      });
+
+      (deps.render ?? render)(JSON.stringify({ id, ...result }));
+      return;
+    }
+  }
   const readback = { ...readSection, showLinks: options.showLinks };
   const identity = resolveInvocationIdentity(
     options.invocation,

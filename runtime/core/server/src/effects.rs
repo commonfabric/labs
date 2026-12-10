@@ -174,15 +174,19 @@ pub(crate) async fn cancel(
     let (actor, cancelled) = app
         .with_store(move |store| store.cancel_effect(token.as_deref(), &current))
         .await?;
-    let active = fixture
-        .active
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let signalled = active
-        .as_ref()
-        .filter(|attempt| attempt.actor == actor && attempt.id == id)
-        .is_some_and(|attempt| attempt.cancel.send(true).is_ok());
-    Ok(Json(json!({"cancelled":cancelled || signalled})))
+    if cancelled {
+        let active = fixture
+            .active
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(attempt) = active
+            .as_ref()
+            .filter(|item| item.actor == actor && item.id == id)
+        {
+            attempt.cancel.send_replace(true);
+        }
+    }
+    Ok(Json(json!({"cancelled":cancelled})))
 }
 
 type FrameSender = mpsc::Sender<std::result::Result<Frame, Infallible>>;
@@ -232,28 +236,28 @@ pub(crate) async fn dispatch(
     tokio::spawn(async move {
         let _gate = gate;
         let current = id.clone();
-        let outcome = match app
-            .with_store(move |store| store.effect_cancelled(&current))
-            .await
-        {
-            Ok(false) => tokio::select! {
-            _ = cancelled.changed() => db_effects::Outcome::Cancelled,
-            result = tokio::time::timeout(Duration::from_secs(5), connect(&fixture, &attempt, &send)) =>
-                result.ok().and_then(std::result::Result::ok).unwrap_or(db_effects::Outcome::Error),
-            },
-            Ok(true) => db_effects::Outcome::Cancelled,
-            Err(_) => db_effects::Outcome::Error,
-        };
-        let spec = fixture.clone();
-        let current = id.clone();
-        let recorded = app
-            .with_store(move |store| store.record_effect(&spec, &current, outcome))
-            .await;
-        let done = if recorded.is_ok() {
+        let done: Result<()> = async {
+            let stopped = app.with_store(move |store| store.effect_cancelled(&current)).await?;
+            let mut write_started = false;
+            let outcome = if stopped {
+                db_effects::Outcome::Cancelled
+            } else {
+                let observed = tokio::select! {
+                    _ = cancelled.changed() => db_effects::Outcome::Cancelled,
+                    result = tokio::time::timeout(Duration::from_secs(5), connect(&fixture, &attempt, &send, &mut write_started)) =>
+                        result.ok().and_then(std::result::Result::ok).unwrap_or(db_effects::Outcome::Error),
+                };
+                match observed {
+                    db_effects::Outcome::Error | db_effects::Outcome::Cancelled if write_started && !fixture.idempotent =>
+                        db_effects::Outcome::Unknown,
+                    other => other,
+                }
+            };
+            let spec = fixture.clone();
+            let current = id.clone();
+            app.with_store(move |store| store.record_effect(&spec, &current, outcome)).await?;
             app.with_store(move |store| store.finish_effect(&id)).await
-        } else {
-            recorded
-        };
+        }.await;
         fixture
             .active
             .lock()
@@ -283,10 +287,12 @@ async fn connect(
     fixture: &Fixture,
     attempt: &db_effects::Attempt,
     send: &FrameSender,
+    write_started: &mut bool,
 ) -> std::result::Result<db_effects::Outcome, Box<dyn std::error::Error + Send + Sync>> {
     let mut socket = TcpStream::connect(fixture.endpoint).await?;
     let mut request = serde_json::to_vec(&json!({"key":attempt.key(),"text":attempt.payload}))?;
     request.push(b'\n');
+    *write_started = true;
     socket.write_all(&request).await?;
     let mut decoder = BufReader::new(socket.take(128 * 1024)).lines();
     let mut text = String::new();

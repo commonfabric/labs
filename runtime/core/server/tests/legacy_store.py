@@ -34,6 +34,8 @@ def check(binary):
                 compact(["addRoom", args]), 200, compact({"ok": True, "revision": 1})))
         with running_server(binary, database) as port:
             cookie = f"cf_row_session_{port}={token}"
+            observer, _ = call(port, "/api/session?role=reader")
+            assert observer["actor"]["role"] == "reader"
             view, _ = call(port, "/api/view?workload=home", cookie)
             assert view["view"]["privateRooms"] == [{"$key": room, **args}]
             call(port, "/api/view?workload=fabrichat&instance=" + room, cookie)

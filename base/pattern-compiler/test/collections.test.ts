@@ -28,7 +28,7 @@ describe("deriveAppendCollections", () => {
   });
 
   it("keeps mutable vote rows and numbered topics outside the append contract", () => {
-    for (const file of ["lunch_poll.ts", "topics.ts", "home.ts"]) {
+    for (const file of ["lunch_poll.tsx", "topics.ts", "home.tsx"]) {
       const compiled = compilePattern(fromFileUrl(new URL(file, fixture)));
       assert(compiled.ok, JSON.stringify(compiled));
       assertEquals(deriveAppendCollections(compiled.plan), {});

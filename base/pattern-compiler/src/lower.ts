@@ -1,6 +1,7 @@
 /** Lowers verified source constructs into the local row engine plan format. */
 
 import ts from "typescript";
+import { lowerTemplate, type TemplateNode } from "./template.ts";
 import {
   authoring,
   authoringImport,
@@ -29,6 +30,7 @@ export type Instruction =
   | Put
   | { op: "delete"; table: string; key: Expr; when?: Expr }
   | { op: "require"; test: Expr }
+  | { op: "schedule"; sink: "loopback"; site: string; payload: Expr }
   | {
     op: "if";
     test: Expr;
@@ -108,6 +110,7 @@ export class Lowering {
     string,
     { args: Record<string, InputDescriptor> }
   > = Object.create(null);
+  template?: TemplateNode[];
   readonly rowLinks = new Map<string, string>();
   #helpers = new Map<ts.Symbol, ts.ArrowFunction>();
   #activeHelpers = new Set<ts.Symbol>();
@@ -242,12 +245,24 @@ export class Lowering {
     const view: [string, Expr][] = [];
     const events: [string, Instruction[]][] = [];
     const used = new Set<ts.Symbol>();
+    let templateSource: ts.Expression | undefined;
+    const projectedTypes = new Map<string, ts.Type>();
     for (const property of object(this.#result(body, bindings)).properties) {
       if (
         !ts.isPropertyAssignment(property) &&
         !ts.isShorthandPropertyAssignment(property)
       ) {
         refuse(property, "Use named view values or bound verbs");
+      }
+      if (
+        ts.isPropertyAssignment(property) &&
+        ts.isComputedPropertyName(property.name) &&
+        ts.isIdentifier(property.name.expression) &&
+        this.#intrinsic(property.name.expression, "UI")
+      ) {
+        if (templateSource) refuse(property, "Export one authored template");
+        templateSource = property.initializer;
+        continue;
       }
       const name = propertyName(property.name);
       if (name === "$") refuse(property, "Choose a view name other than $");
@@ -297,6 +312,7 @@ export class Lowering {
         };
       } else {
         view.push([name, this.#expr(value, bindings)]);
+        projectedTypes.set(name, this.#checker.getTypeAtLocation(value));
       }
     }
     for (const [symbol, handler] of handlers) {
@@ -308,6 +324,17 @@ export class Lowering {
       if (!this.#usedHelpers.has(symbol)) {
         refuse(helper, "Remove this unused helper or call it from the pattern");
       }
+    }
+    if (templateSource) {
+      this.template = lowerTemplate(
+        templateSource,
+        projectedTypes,
+        this.#checker,
+        this.verbInputs,
+        (node, name) => this.#intrinsic(node, name, prototype),
+        (node) => this.#symbol(node),
+        refuse,
+      );
     }
     return {
       tables: this.#tables,
@@ -1480,6 +1507,14 @@ export class Lowering {
       ts.isExpressionStatement(step) && ts.isCallExpression(step.expression)
     ) {
       const call = step.expression;
+      if (this.#isCall(call, "scheduleLoopback", prototype)) {
+        return [{
+          op: "schedule",
+          sink: "loopback",
+          site: "",
+          payload: this.#expr(call.arguments[0], state, event),
+        }];
+      }
       const owned = this.#ownedMethod(call, state, "set");
       if (owned && call.arguments.length === 1) {
         return [{
@@ -1646,6 +1681,9 @@ function checkReadAfterWrite(
     switch (instruction.op) {
       case "require":
         visit(instruction.test);
+        break;
+      case "schedule":
+        visit(instruction.payload);
         break;
       case "put":
         visit(instruction.fields);

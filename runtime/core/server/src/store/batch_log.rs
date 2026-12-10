@@ -9,12 +9,20 @@ use crate::{Failure, Result};
 
 #[derive(Default)]
 pub(super) struct BatchLog {
+    pub(super) image: std::cell::RefCell<super::image::PartitionImage>,
     space: Option<(String, String)>,
     events: Vec<String>,
     prior_rows: BTreeMap<String, BTreeMap<String, Option<Value>>>,
 }
 
 impl BatchLog {
+    pub(super) fn with_image(image: super::image::PartitionImage) -> Self {
+        Self {
+            image: image.into(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn admit(&mut self, workload: &str, scope: &str, ingress: u64) -> Result<()> {
         let (name, partition) = self
             .space
@@ -53,7 +61,7 @@ impl BatchLog {
         Ok(())
     }
 
-    pub(super) fn commit(self, tx: Transaction<'_>) -> Result<()> {
+    pub(super) fn commit(self, tx: Transaction<'_>) -> Result<super::image::PartitionImage> {
         if let Some((name, scope)) = self.space {
             tx.execute(
                 "INSERT INTO event_batches(workload,scope,events,prior_rows) VALUES (?,?,?,?)",
@@ -73,6 +81,6 @@ impl BatchLog {
             // An exact replay or pre-admission refusal adds no durable state.
             tx.rollback()?;
         }
-        Ok(())
+        Ok(self.image.into_inner())
     }
 }

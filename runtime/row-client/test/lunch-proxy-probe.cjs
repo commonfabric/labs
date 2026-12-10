@@ -254,6 +254,12 @@ async function main() {
       "all three scoped feeds must traverse the delay relay",
     );
     assert.ok(cookies.every((cookie) => relay.observed.has(cookie)));
+    const templateModes = await Promise.all(
+      views.map((page) =>
+        page.locator("#content").getAttribute("data-template")
+      ),
+    );
+    assert.deepEqual(templateModes, ["authored", "authored", "authored"]);
     assert.equal(await views[0].locator(".option").count(), 10);
     assert.equal(
       new Set(
@@ -354,6 +360,7 @@ async function main() {
       comparison: "No matched original current-runtime arm",
       checks: {
         distinctProxiedFeeds: 3,
+        templateModes,
         warmup,
         verifiedTurns: 3 * (warmup + rounds),
         displayAssertions: 9 * (warmup + rounds),

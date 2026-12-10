@@ -13,9 +13,10 @@ sys.path.insert(0, str(ROOT / "runtime/core/server/tests"))
 from http_acceptance import Actor, call, running_server
 
 
-def deno(script, *args):
+def deno(script, *args, socket_path=None):
+    net = "127.0.0.1" + (",unix:" + str(socket_path.resolve()) if socket_path else "")
     command = ["deno", "run", "--frozen", "--allow-read", "--allow-write", "--allow-ffi",
-               "--allow-env", "--allow-net=127.0.0.1", str(ROOT / "runtime/transition" / script)]
+               "--allow-env", "--allow-net=" + net, str(ROOT / "runtime/transition" / script)]
     return json.loads(subprocess.check_output([*command, *map(str, args)], cwd=ROOT))
 
 

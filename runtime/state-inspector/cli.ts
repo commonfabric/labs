@@ -18,6 +18,7 @@
 //   inspect converge-scan --dir <dir> [--limit <n>] [--branch <b>]
 
 import { openSpace } from "./db.ts";
+import { compiledRowSummary, isCompiledRowStore } from "./row-store.ts";
 import {
   annotate,
   escapeTerminalText,
@@ -505,6 +506,18 @@ export function main(argv: string[], output: CliOutput): number {
       valuePath = parsePathFlags(flags);
     } catch (e) {
       output.error(`error: ${(e as Error).message}`);
+      return 1;
+    }
+  }
+
+  if (cmd === "summary") {
+    try {
+      if (isCompiledRowStore(dbPath)) {
+        output.log(JSON.stringify(compiledRowSummary(dbPath), null, 2));
+        return 0;
+      }
+    } catch (error) {
+      output.error(`error: ${(error as Error).message}`);
       return 1;
     }
   }

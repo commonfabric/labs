@@ -23,13 +23,18 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PATH");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for (workload, title) in [
-        ("fabrichat", "FabriChat"),
-        ("home", "Home"),
-        ("lunch_poll", "Lunch Poll"),
-        ("topics", "Topics"),
-    ] {
-        let source = format!("row-patterns/playable/{workload}.ts");
+    let catalog_path = repository.join("row-patterns/playable/catalog.json");
+    println!("cargo:rerun-if-changed={}", catalog_path.display());
+    let mut catalog: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(catalog_path).expect("Read demo catalog"))
+            .expect("Parse demo catalog");
+    for entry in &mut catalog {
+        let workload = entry["id"].as_str().expect("Read demo pattern ID");
+        let title = entry["title"].as_str().expect("Read demo title");
+        let source = entry["source"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("row-patterns/playable/{workload}.ts"));
         let lock = format!("row-patterns/playable/{workload}.lock.json");
         println!(
             "cargo:rerun-if-changed={}",
@@ -66,15 +71,19 @@ fn main() {
             source_bytes,
             "Workload changed during compilation"
         );
-        fs::write(out_dir.join(format!("{workload}.ts")), source_bytes)
-            .expect("Embed compiler input");
+
         let artifact: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("Parse the checked workload artifact");
+        assert_eq!(
+            artifact["source"]
+                .as_str()
+                .expect("Read compiler input")
+                .as_bytes(),
+            source_bytes
+        );
         for (key, filename) in [
             ("plan", format!("{workload}.json")),
             ("collections", format!("{workload}.collections.json")),
-            ("fieldLock", format!("{workload}.fields.json")),
-            ("display", format!("{workload}.display.json")),
         ] {
             let output = artifact
                 .get(key)
@@ -83,5 +92,12 @@ fn main() {
             fs::write(out_dir.join(filename), output.to_string())
                 .expect("Write the compiler output to OUT_DIR");
         }
+        entry["file"] = source.into();
+        entry["artifact"] = artifact;
     }
+    fs::write(
+        out_dir.join("demo-catalog.json"),
+        serde_json::to_vec(&catalog).expect("Encode demo catalog"),
+    )
+    .expect("Write demo catalog");
 }

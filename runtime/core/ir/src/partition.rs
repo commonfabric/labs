@@ -13,9 +13,18 @@ pub enum Scope {
 /// The partition of one admitted actor's relation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Partition<'a> {
-    Space { space: &'a str },
-    User { space: &'a str, actor: &'a str },
-    Session { space: &'a str, session: &'a str },
+    Space {
+        space: &'a str,
+    },
+    User {
+        space: &'a str,
+        actor: &'a str,
+    },
+    Session {
+        space: &'a str,
+        actor: &'a str,
+        session: &'a str,
+    },
 }
 
 /// Context that the host derives from an authenticated session.
@@ -45,6 +54,7 @@ impl<'a> AuthenticatedScope<'a> {
             },
             Scope::Session => Partition::Session {
                 space: self.space,
+                actor: self.actor,
                 session: self.session,
             },
         }
@@ -99,7 +109,11 @@ mod tests {
     fn user_partitions_follow_actor_but_session_partitions_follow_tabs() {
         let first = AuthenticatedScope::new("room", "ada", "ada-tab-1");
         let second = AuthenticatedScope::new("room", "ada", "ada-tab-2");
-        let other = AuthenticatedScope::new("room", "bea", "bea-tab");
+        let other = AuthenticatedScope::new("room", "bea", "ada-tab-1");
+        assert_ne!(
+            first.partition(Scope::Session),
+            other.partition(Scope::Session)
+        );
         assert_eq!(first.partition(Scope::Space), other.partition(Scope::Space));
         assert_eq!(first.partition(Scope::User), second.partition(Scope::User));
         assert_ne!(first.partition(Scope::User), other.partition(Scope::User));

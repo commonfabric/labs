@@ -53,6 +53,15 @@ pub(super) enum Expr {
 }
 
 impl Expr {
+    pub(super) fn is_explicit_effect_text(&self) -> bool {
+        match self {
+            Self::Literal(value) => value.is_string(),
+            Self::Arg(_) => true,
+            Self::Trim(value) => value.is_explicit_effect_text(),
+            _ => false,
+        }
+    }
+
     /// Checks for actor-dependent operands. Sharing also requires every table
     /// to be visible to all readers, since row filtering can depend on the actor.
     pub(super) fn independent(&self) -> bool {
@@ -504,11 +513,16 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .as_str()
             .map(|value| json!(value.trim()))
             .ok_or_else(|| failure("invalid_value", "Expected a string")),
-        Expr::Not(value) => Ok(json!(!boolean(&evaluate(value)?)?)),
+        Expr::Not(value) => Ok(json!(
+            commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?,)
+        )),
         Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
         Expr::Eq(left, right) => Ok(json!(evaluate(left)? == evaluate(right)?)),
         Expr::Add(left, right) => {
-            integer_result(integer(&evaluate(left)?)?.checked_add(integer(&evaluate(right)?)?))
+            integer_result(commonfabric_core_reference::row_scalars::add_integer(
+                integer(&evaluate(left)?)?,
+                integer(&evaluate(right)?)?,
+            ))
         }
     }
 }
@@ -756,9 +770,9 @@ impl super::CompiledPlan {
     }
 
     fn public_selection(&self, output: &str) -> Option<&(String, Expr)> {
-        if !self.all_rows_visible() {
-            return None;
-        }
+        self.public_windows()?
+            .into_iter()
+            .find(|window| window.output == output && window.limit.is_some())?;
         let Expr::Object(fields) = &self.view else {
             return None;
         };
@@ -844,6 +858,7 @@ impl super::CompiledPlan {
                         && validate(else_steps, name, order_field, parent_field, found)
                 }
                 Instruction::Require { .. } => true,
+                Instruction::Schedule { .. } => false,
             })
         }
         let mut found = false;

@@ -83,48 +83,74 @@ fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn declared_paths(plan: &Value) -> Result<BTreeSet<Vec<String>>> {
-    fn write_sites(steps: &[Value], verb: &str, paths: &mut BTreeSet<Vec<String>>) -> Result<()> {
+fn declared_paths(
+    plan: &Value,
+    include_writes: bool,
+) -> Result<BTreeMap<Vec<String>, Option<&str>>> {
+    fn sites<'a>(
+        steps: &'a [Value],
+        verb: &str,
+        paths: &mut BTreeMap<Vec<String>, Option<&'a str>>,
+        include_writes: bool,
+    ) -> Result<()> {
         for action in steps {
-            match action["op"].as_str() {
-                Some("put") => {
-                    let table = action["table"]
-                        .as_str()
-                        .ok_or_else(|| refused("A write site has no table"))?;
-                    if !paths.insert(vec!["write".to_owned(), verb.to_owned(), table.to_owned()]) {
-                        return Err(refused("An event has indistinguishable write sites"));
-                    }
-                }
+            let (kind, target, id) = match action["op"].as_str() {
+                Some("put") if include_writes => ("write", &action["table"], None),
+                Some("schedule") => (
+                    "effect",
+                    &action["sink"],
+                    Some(
+                        action["site"]
+                            .as_str()
+                            .ok_or_else(|| refused("An effect has no site ID"))?,
+                    ),
+                ),
                 Some("if") => {
                     for branch in ["then", "else"] {
                         if let Some(steps) = action[branch].as_array() {
-                            write_sites(steps, verb, paths)?;
+                            sites(steps, verb, paths, include_writes)?;
                         }
                     }
+                    continue;
                 }
-                _ => {}
+                _ => continue,
+            };
+            let target = target
+                .as_str()
+                .ok_or_else(|| refused("A site has no target"))?;
+            if paths
+                .insert(
+                    vec![kind.to_owned(), verb.to_owned(), target.to_owned()],
+                    id,
+                )
+                .is_some()
+            {
+                return Err(refused("An event has indistinguishable sites"));
             }
         }
         Ok(())
     }
 
-    let mut paths = BTreeSet::new();
-    if let Some(view) = plan["view"].as_object() {
+    let mut paths = BTreeMap::new();
+    if include_writes && let Some(view) = plan["view"].as_object() {
         for name in view.keys() {
-            paths.insert(vec!["output".to_owned(), name.clone()]);
+            paths.insert(vec!["output".to_owned(), name.clone()], None);
         }
     }
     for (verb, steps) in plan["events"]
         .as_object()
         .ok_or_else(|| refused("The lock has no event interface"))?
     {
-        paths.insert(vec!["verb".to_owned(), verb.clone()]);
-        write_sites(
+        if include_writes {
+            paths.insert(vec!["verb".to_owned(), verb.clone()], None);
+        }
+        sites(
             steps
                 .as_array()
                 .ok_or_else(|| refused("An event has no instruction list"))?,
             verb,
             &mut paths,
+            include_writes,
         )?;
     }
     Ok(paths)
@@ -192,25 +218,32 @@ fn check_lock(source: &Value, plan: &Program) -> Result<Lock> {
             return Err(refused("The field lock does not cover all active fields"));
         }
     }
+    let expected = declared_paths(&plan.plan, lock.declarations.is_some())?;
     if let Some(declarations) = &lock.declarations {
-        let mut active = BTreeSet::new();
+        let mut active = BTreeMap::new();
         for item in declarations {
             let path = item.path.as_slice();
             if !valid_id(&item.id)
                 || !ids.insert(&item.id)
                 || !path.iter().all(|part| valid_name(part))
                 || !matches!(path, [kind, _] if kind == "output" || kind == "verb")
-                    && !matches!(path, [kind, _, _] if kind == "write")
-                || !item.retired && !active.insert(item.path.clone())
+                    && !matches!(path, [kind, _, _] if kind == "write" || kind == "effect")
+                || !item.retired && active.insert(item.path.clone(), item.id.as_str()).is_some()
             {
                 return Err(refused("An export or write-site lock identity is invalid"));
             }
         }
-        if active != declared_paths(&plan.plan)? {
+        if active.keys().ne(expected.keys())
+            || expected
+                .iter()
+                .any(|(path, site)| site.is_some_and(|id| active.get(path) != Some(&id)))
+        {
             return Err(refused(
-                "The locked exports and write sites do not match the plan",
+                "The locked exports and sites do not match the plan",
             ));
         }
+    } else if !expected.is_empty() {
+        return Err(refused("An effect plan requires locked site identities"));
     }
     Ok(lock)
 }
@@ -468,11 +501,15 @@ pub(super) fn install(db: &Connection) -> Result<()> {
 
 impl Artifact {
     pub(crate) fn verified_program(&self, private_space: bool, predict: bool) -> Result<Program> {
-        let program = Program::load(self.plan.clone(), private_space, predict)
+        let mut program = Program::load(self.plan.clone(), private_space, predict)
             .and_then(|program| program.with_collection_layouts(&self.collections.to_string()))
             .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
             .with_field_lock(&self.field_lock.to_string())?;
-        check_lock(&self.field_lock, &program)?;
+        if let Some(display) = &self.display {
+            crate::template::check_display(display, &program.plan)?;
+        }
+        program.source = self.source.as_deref().map(Into::into);
+        program.display = self.display.clone().unwrap_or_default().into();
         Ok(program)
     }
 
@@ -650,6 +687,14 @@ impl Store {
             }
             if artifact.display.is_none() {
                 artifact.display = previous.display.clone();
+            } else if let Some(display) = artifact.display.as_mut().and_then(Value::as_object_mut)
+                && !display.contains_key("title")
+                && let Some(title) = previous
+                    .display
+                    .as_ref()
+                    .and_then(|value| value.get("title"))
+            {
+                display.insert("title".to_owned(), title.clone());
             }
         }
         let old_lock = check_lock(
@@ -745,6 +790,7 @@ impl Store {
         tx.commit()?;
         self.programs.insert(workload.into(), next);
         self.shared_views.remove(workload);
+        self.image = Default::default();
         Ok(report)
     }
 }

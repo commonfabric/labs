@@ -1,10 +1,28 @@
 /** Checks authored row workload source without executing it. */
 
 import ts from "typescript";
+import { fromFileUrl } from "@std/path";
+import type { TemplateNode } from "./template.ts";
 import { permitted, prototype } from "./authoring-modules.ts";
 import { type Collections, deriveAppendCollections } from "./collections.ts";
 import { type InputDescriptor, Lowering, type Plan, Refusal } from "./lower.ts";
-import { bindFieldLock, type FieldLock, FieldLockError } from "./field-lock.ts";
+import {
+  bindEffectSites,
+  bindFieldLock,
+  type FieldLock,
+  FieldLockError,
+} from "./field-lock.ts";
+
+// The template lowerer checks the actual tags and attributes. Keep the
+// permissive TypeScript declarations inside this compiler program.
+const templateDeclaration = `
+declare namespace JSX {
+  type Element = object;
+  interface IntrinsicElements {
+    [name: string]: Record<string, unknown>;
+  }
+}
+`;
 
 export interface Diagnostic {
   file: string;
@@ -21,6 +39,7 @@ export type CompileResult =
     collections: Collections;
     verbInputs: Record<string, { args: Record<string, InputDescriptor> }>;
     source: string;
+    template?: TemplateNode[];
   }
   | { ok: false; diagnostics: Diagnostic[] };
 
@@ -41,7 +60,11 @@ function position(
 }
 
 /** Checks the source with TypeScript and emits no plan on any diagnostic. */
-export function compilePattern(path: string, lock?: FieldLock): CompileResult {
+export function compilePattern(
+  path: string,
+  lock?: FieldLock,
+  draft = false,
+): CompileResult {
   const options: ts.CompilerOptions = {
     strict: true,
     noEmit: true,
@@ -60,7 +83,15 @@ export function compilePattern(path: string, lock?: FieldLock): CompileResult {
         ? { resolvedFileName: target, extension: ts.Extension.Ts }
         : undefined;
     });
-  const program = ts.createProgram([sourcePath], options, host);
+  const templateTypes = fromFileUrl(
+    new URL("./template-jsx.d.ts", import.meta.url),
+  );
+  const readSource = host.getSourceFile;
+  host.getSourceFile = (file, target, onError, fresh) =>
+    file === templateTypes
+      ? ts.createSourceFile(file, templateDeclaration, target)
+      : readSource(file, target, onError, fresh);
+  const program = ts.createProgram([sourcePath, templateTypes], options, host);
   const errors = ts.getPreEmitDiagnostics(program).filter(
     (item) => item.category === ts.DiagnosticCategory.Error,
   );
@@ -87,7 +118,11 @@ export function compilePattern(path: string, lock?: FieldLock): CompileResult {
   try {
     const compiler = new Lowering(program);
     const raw = compiler.module(source);
-    const plan = lock ? bindFieldLock(raw, lock) : raw;
+    const plan = bindEffectSites(
+      lock ? bindFieldLock(raw, lock) : raw,
+      lock,
+      draft,
+    );
     const links = new Map([...compiler.rowLinks].map(([table, field]) => [
       table,
       lock?.relations.find((relation) => relation.name === table)?.fields
@@ -100,6 +135,7 @@ export function compilePattern(path: string, lock?: FieldLock): CompileResult {
       collections: deriveAppendCollections(plan, links),
       verbInputs: compiler.verbInputs,
       source: source.text,
+      ...(compiler.template ? { template: compiler.template } : {}),
     };
   } catch (error) {
     if (error instanceof FieldLockError) {

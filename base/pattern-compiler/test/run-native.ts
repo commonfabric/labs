@@ -84,6 +84,7 @@ async function plain(fixture: Fixture) {
     ts.transpileModule(await Deno.readTextFile(fixture.source), {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.React,
         target: ts.ScriptTarget.ESNext,
       },
       fileName: fromFileUrl(fixture.source),
@@ -97,6 +98,7 @@ async function plain(fixture: Fixture) {
   let requestId: string | undefined;
   const prototype = {
     rowKey,
+    template: (callback: unknown) => callback,
     compareRowKeys: (left: Row, right: Row) =>
       byText(rowKey(left), rowKey(right)),
     compareText: byText,
@@ -121,6 +123,7 @@ async function plain(fixture: Fixture) {
     },
   };
   const authoring = {
+    UI: Symbol("ui"),
     pattern: (body: Pattern) => body,
     handler: <State>(
       body: (event: Event, state: State, context: { issuer: string }) => void,
@@ -238,7 +241,7 @@ async function check(fixture: Fixture) {
   const lock = fixture.source.pathname.includes("/row-patterns/playable/")
     ? parseFieldLock(JSON.parse(
       await Deno.readTextFile(
-        new URL(fixture.source.href.replace(/\.ts$/, ".lock.json")),
+        new URL(fixture.source.href.replace(/\.tsx?$/, ".lock.json")),
       ),
     ))
     : undefined;
@@ -332,8 +335,19 @@ async function check(fixture: Fixture) {
   );
 }
 
-const playback = (name: string) =>
-  new URL(`../../../row-patterns/playable/${name}.ts`, import.meta.url);
+const catalog = JSON.parse(
+  await Deno.readTextFile(
+    new URL("../../../row-patterns/playable/catalog.json", import.meta.url),
+  ),
+) as { id: string; source?: string }[];
+const playback = (name: string) => {
+  const entry = catalog.find(({ id }) => id === name);
+  assert(entry, `Missing authored source for ${name}`);
+  return new URL(
+    `../../../${entry.source ?? `row-patterns/playable/${name}.ts`}`,
+    import.meta.url,
+  );
+};
 const firstMessage = JSON.stringify(["ada", "open"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";

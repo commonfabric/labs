@@ -52,3 +52,21 @@ memory engine, reads the expected value through that engine, and checks two
 applications to a fresh compiled host. Production carry choices, deployment
 admission, and comparison through the original application for each authorized
 member remain owner and implementation gates.
+
+For an isolated staging run, start the single-space host with a private HTTP
+socket. The port in its logical origin supplies the host header and cookie name.
+Only clients with access to the socket directory can enter the ordinary session
+and event protocol. The host opens no TCP listener in this mode.
+
+```sh
+commonfabric-row-server staged.sqlite 17367 --private-http-dir "$private_dir"
+```
+
+Pass the socket path as the last argument of `rehearse.ts apply`. Deno requires
+network permission for the logical loopback origin and the absolute Unix socket
+path (`--allow-net=127.0.0.1,unix:/absolute/private/api.sock`). The progress
+file binds its retries to both. The [cutover rehearsal](test/cutover.py) takes a
+copy after the original fixture writer closes, verifies the comparison in the
+isolated host, and exercises both decisions. Declining discards the staged
+database and makes a new commit through the original engine. Accepting reopens
+the staged database on TCP while the original file stays byte-identical.

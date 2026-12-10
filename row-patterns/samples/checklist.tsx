@@ -2,6 +2,7 @@ import {
   handler,
   pattern,
   type PerSpace,
+  UI,
   type Verb,
 } from "@commonfabric/pattern-language";
 import {
@@ -11,6 +12,8 @@ import {
   requestId,
   require,
   rowKey,
+  submit,
+  template,
 } from "@commonfabric/pattern-language/prototype";
 
 interface Item {
@@ -31,11 +34,16 @@ interface Check {
   done: boolean;
 }
 
-interface View {
+interface Visible {
   items: (Item & { $key: string })[];
+}
+
+interface Verbs {
   add: Verb<Add>;
   check: Verb<Check>;
 }
+
+type View = Visible & Verbs & { [UI]: unknown };
 
 const add = handler<Add, State>((event, { items }, { issuer }) => {
   const title = event.title.trim();
@@ -60,4 +68,35 @@ export default pattern<State, View>(({ items }) => ({
   })),
   add: add({ items }),
   check: check({ items }),
+  [UI]: template((view: Visible, verbs: Verbs) => (
+    <section aria-label="Shared checklist">
+      <h2>Shared checklist</h2>
+      <form onSubmit={submit(verbs.add)}>
+        <label>
+          Item<input name="title" required />
+        </label>
+        <button type="submit">Add</button>
+      </form>
+      <ol>
+        {view.items.map((item) => (
+          <li key={item.$key}>
+            <span>{item.title}</span>
+            <span>{item.done ? "Completed" : "Open"}</span>
+            <button
+              type="button"
+              onClick={() => verbs.check({ id: item.$key, done: true })}
+            >
+              Done
+            </button>
+            <button
+              type="button"
+              onClick={() => verbs.check({ id: item.$key, done: false })}
+            >
+              Reopen
+            </button>
+          </li>
+        ))}
+      </ol>
+    </section>
+  )),
 }));

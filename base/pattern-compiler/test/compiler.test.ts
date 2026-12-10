@@ -10,7 +10,9 @@ async function withSource(
   check: (path: string) => void,
   source = fixture,
 ) {
-  const path = await Deno.makeTempFile({ suffix: ".ts" });
+  const path = await Deno.makeTempFile({
+    suffix: source.pathname.endsWith(".tsx") ? ".tsx" : ".ts",
+  });
   try {
     await Deno.writeTextFile(path, rewrite(await Deno.readTextFile(source)));
     check(path);
@@ -40,7 +42,7 @@ describe("compilePattern", () => {
 
   it("retains exact authoring source and typed checklist form inputs", async () => {
     const source = new URL(
-      "../../../row-patterns/samples/checklist.ts",
+      "../../../row-patterns/samples/checklist.tsx",
       import.meta.url,
     );
     const result = compilePattern(fromFileUrl(source));
@@ -55,6 +57,37 @@ describe("compilePattern", () => {
         },
       },
     });
+  });
+
+  it("rejects unsupported template tags, attributes, and missing occurrence keys", async () => {
+    const source = new URL(
+      "../../../row-patterns/samples/checklist.tsx",
+      import.meta.url,
+    );
+    for (
+      const [change, message] of [
+        [
+          (source: string) =>
+            source.replace("<h2>", "<script>").replace("</h2>", "</script>"),
+          "Unsupported template element",
+        ],
+        [
+          (source: string) => source.replace("<h2>", '<h2 title="unexpected">'),
+          "Unsupported or duplicate template attribute",
+        ],
+        [
+          (source: string) => source.replace(" key={item.$key}", ""),
+          "A mapped template item requires key={row.$key}",
+        ],
+      ] as const
+    ) {
+      await withSource(change, (file) => {
+        const result = compilePattern(file);
+        assert(!result.ok);
+        assertEquals(result.diagnostics[0].code, "Unsupported");
+        assertEquals(result.diagnostics[0].message, message);
+      }, source);
+    }
   });
 
   it("preserves issuer-only scope and conditional writes", () => {

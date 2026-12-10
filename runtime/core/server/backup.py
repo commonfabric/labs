@@ -53,6 +53,25 @@ def backup(database, output, *, binary):
             os.close(descriptor)
 
 
+def preserve_peer_generations(primary, stage):
+    table = primary.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='row_peer_generations'"
+    ).fetchone()
+    if table is None:
+        return
+    stage.execute("""
+        CREATE TABLE IF NOT EXISTS row_peer_generations (
+            source TEXT NOT NULL, resource TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0),
+            PRIMARY KEY(source,resource)
+        ) STRICT, WITHOUT ROWID
+    """)
+    stage.executemany("""
+        INSERT INTO row_peer_generations VALUES(?,?,?)
+        ON CONFLICT(source, resource) DO UPDATE SET generation=max(generation, excluded.generation)
+    """, primary.execute("SELECT source,resource,generation FROM row_peer_generations"))
+
+
+
 def restore(snapshot, database, *, binary):
     database = database.resolve(strict=True)
     if os.path.samefile(snapshot, database) or database.stat().st_nlink != 1:
@@ -83,6 +102,7 @@ def restore(snapshot, database, *, binary):
                 with stage:
                     reconcile_labels(stage, dst, journal, store)
                     reconcile_effects(stage, dst, journal, store)
+                    preserve_peer_generations(dst, stage)
                     stage.execute(
                         "UPDATE writer_meta SET generation=?,epoch=?,reserved=? WHERE singleton=1",
                         (generation + 1, epoch, high),

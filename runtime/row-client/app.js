@@ -1,5 +1,4 @@
 import { mountTemplate } from "./src/render/template.js";
-import { models, templates } from "./src/render/workloads.js";
 
 const pages = {
   lunch_poll: [
@@ -39,10 +38,11 @@ let routeGeneration = 0;
 let searchStream;
 let installed;
 let catalogRequest;
+let legacyTemplates;
 
 const builtIn = (name) => Object.hasOwn(pages, name);
 const validPatternId = (id) =>
-  typeof id === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(id);
+  typeof id === "string" && /^[a-z0-9_-]{1,64}$/.test(id);
 
 function catalog() {
   return catalogRequest ??= request("api/catalog").then(({ patterns }) =>
@@ -658,7 +658,7 @@ function render() {
     selectedTopic,
   };
   const focused = document.activeElement;
-  if (!builtIn(workload)) {
+  if (installed?.descriptor.id === workload || !builtIn(workload)) {
     if (!installed || installed.descriptor.id !== workload) {
       rendered = undefined;
       return;
@@ -667,17 +667,25 @@ function render() {
       content,
       installed.descriptor,
       (verb, args, reset) => mutate(verb, args, undefined, reset),
+      (message) => showNotice(message, true),
     );
     mounted.update({ view, canWrite: context.canWrite, saving });
+    content.dataset.template = Array.isArray(installed.descriptor.template)
+      ? "authored"
+      : "generated";
+  } else if (!legacyTemplates) {
+    rendered = undefined;
+    return;
   } else if (!mounted) {
     content.replaceChildren();
     mounted = mountTemplate(
       content,
-      templates[workload],
-      models[workload](view, context),
+      legacyTemplates.templates[workload],
+      legacyTemplates.models[workload](view, context),
       templateHost,
     );
-  } else mounted.update(models[workload](view, context));
+    content.dataset.template = "built-in";
+  } else mounted.update(legacyTemplates.models[workload](view, context));
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });
   }
@@ -717,13 +725,18 @@ function route() {
   else showNotice(state.pending ? "Saving…" : undefined);
   delete content.dataset.viewSource;
   delete content.dataset.revision;
+  delete content.dataset.template;
   content.setAttribute("aria-busy", "true");
   clearTemplate();
   const loading = document.createElement("p");
   loading.className = "empty";
   loading.textContent = "Loading…";
   content.replaceChildren(loading);
-  if (builtIn(workload) && workload !== "home" && !instance) render();
+  if (
+    builtIn(workload) && workload !== "home" && !instance && !state.authored
+  ) {
+    render();
+  }
   const generation = ++routeGeneration;
   if (navigator.onLine) void boot(workload, instance, generation);
   else disconnected(workload, instance, "Offline");
@@ -736,6 +749,32 @@ function sessionLock(read) {
     : read();
 }
 
+async function prepareRenderer(name, descriptor, current) {
+  if (!builtIn(name) || Array.isArray(descriptor?.template)) {
+    const [display, { mountInstalled }] = await Promise.all([
+      descriptor ?? request(`api/descriptor?${scope(name)}`),
+      // deno-lint-ignore cf-imports/no-inline-module-import -- Source-authored and installed patterns use this renderer.
+      import("./src/render/installed.js"),
+    ]);
+    if (!current()) return;
+    if (display.id !== name || !Array.isArray(display.verbs)) {
+      throw new Error("This pattern is unavailable.");
+    }
+    if (!builtIn(name)) heading(display.title ?? name, display.description);
+    const rendererKey = JSON.stringify(display);
+    if (installed?.key === rendererKey) return;
+    installed = {
+      descriptor: display,
+      mount: mountInstalled,
+      key: rendererKey,
+    };
+    clearTemplate();
+  } else if (!legacyTemplates) {
+    // deno-lint-ignore cf-imports/no-inline-module-import -- Authored first screens do not load the legacy workload templates.
+    legacyTemplates = await import("./src/render/workloads.js");
+  }
+}
+
 async function boot(name, room, generation) {
   status("Connecting…");
   const current = () => generation === routeGeneration && navigator.onLine;
@@ -743,23 +782,6 @@ async function boot(name, room, generation) {
   const role = new URLSearchParams(location.search).get("role");
   if (role === "reader") params.set("role", role);
   try {
-    if (!builtIn(name)) {
-      const [patterns, descriptor, { mountInstalled }] = await Promise.all([
-        catalog(),
-        request(`api/descriptor?${scope(name)}`),
-        // deno-lint-ignore cf-imports/no-inline-module-import -- Built-in first screens need no installed-pattern renderer.
-        import("./src/render/installed.js"),
-      ]);
-      if (!current()) return;
-      const pattern = patterns.find(({ id }) => id === name);
-      if (
-        !pattern || descriptor.id !== name || !Array.isArray(descriptor.verbs)
-      ) {
-        throw new Error("This pattern is unavailable.");
-      }
-      heading(pattern.title, pattern.description);
-      installed = { descriptor, mount: mountInstalled };
-    }
     let initial;
     try {
       initial = await sessionLock(() => request(`api/first?${params}`));
@@ -772,11 +794,15 @@ async function boot(name, room, generation) {
         : "api/session";
       const session = await sessionLock(() => request(path));
       if (!current()) return;
+      await prepareRenderer(name, undefined, current);
+      if (!current()) return;
       actor = session.actor;
       if (room) readRoomLabel();
       subscribe(name, room);
       return;
     }
+    if (!current()) return;
+    await prepareRenderer(name, initial.descriptor, current);
     if (!current()) return;
     if (
       actor &&
@@ -789,6 +815,8 @@ async function boot(name, room, generation) {
       replyRoot = undefined;
     }
     actor = initial.actor;
+    record(name, room).authored = installed?.descriptor.id === name &&
+      Array.isArray(installed.descriptor.template);
     acceptView(name, room, initial.revision, initial, true);
     // Paint the authorized first frame before opening the steady-state stream.
     await new Promise((resolve) =>

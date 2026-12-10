@@ -29,15 +29,27 @@ class Relay(socketserver.ThreadingTCPServer):
         self.target_port = target_port
         self.opens = 0
         self.bytes_forwarded = 0
+        self.tunnels = set()
+        self.lock = threading.Lock()
         self.held = threading.Event()
         self.release = threading.Event()
         self.release.set()
         super().__init__(("127.0.0.1", 0), Tunnel)
 
+    def disconnect(self):
+        with self.lock:
+            for sock in self.tunnels:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
 
 class Tunnel(socketserver.BaseRequestHandler):
     def handle(self):
-        self.server.opens += 1
+        with self.server.lock:
+            self.server.opens += 1
+            self.server.tunnels.add(self.request)
         with socket.create_connection(("127.0.0.1", self.server.target_port)) as upstream:
             try:
                 while True:
@@ -53,10 +65,14 @@ class Tunnel(socketserver.BaseRequestHandler):
                             if not self.server.release.wait(timeout=5):
                                 return
                         time.sleep(0.025)
-                        (upstream if source is self.request else self.request).sendall(data)
-                        self.server.bytes_forwarded += len(data)
+                        with self.server.lock:
+                            (upstream if source is self.request else self.request).sendall(data)
+                            self.server.bytes_forwarded += len(data)
             except (OSError, ValueError):
                 return
+            finally:
+                with self.server.lock:
+                    self.server.tunnels.discard(self.request)
 
 
 def run(args, cwd):
@@ -145,6 +161,16 @@ def measure_pushdown(relay, consumer, key, source_http, prefix, owner, host, mea
 
 
 
+def query_at_position(peer, position):
+    deadline = time.monotonic() + 5
+    while True:
+        result, _ = call(*peer)
+        if result["position"] == position:
+            return result
+        assert time.monotonic() < deadline, result
+        time.sleep(0.05)
+
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="row-mtls-") as temp, ExitStack() as stack:
         root = Path(temp)
@@ -161,7 +187,7 @@ def check(binary):
         stack.callback(relay.shutdown)
         handle = "recent-topics"
         binding = {"consumer":"bridge","source":"board","name":"latest","workload":"topics","export":"topics","lock":{"title":{"id":3},"number":{"id":4}},"fields":[{"id":7,"name":"title","kind":"string"},{"id":12,"name":"number","kind":"integer"}]}
-        exports = [{"consumer_did":d,"handle":handle,"space":"bridge","binding":"latest"} for d in did[1:]]
+        exports = [{"consumer_did":d,"handle":handle,"space":"bridge","binding":"latest","mirror":d==did[3]} for d in did[1:]]
         config(hosts[0], source_port, ["board","bridge"], exports=exports, bindings=[binding], measure_exports=True)
         measured = root / "source-stderr"
         stderr = stack.enter_context(measured.open("w"))
@@ -176,18 +202,22 @@ def check(binary):
         clients=[]
         for path,client_did in zip(hosts[1:],did[1:]):
             imports=[{"space":"desk","name":"recent","source_did":did[0],"handle":handle,"address":f"127.0.0.1:{relay.server_address[1]}","tls_name":"localhost"}]
+            if client_did == did[3]:
+                imports[0]["mirror_source"] = "board"
+                imports[0]["fenced_event"] = {"workload": "topics", "action": "file"}
             config(path,port(),["desk"],imports=imports)
             channel=stack.enter_context(running_server(binary,path))
             client,cookie,recipient=session(channel,"desk")
             args={"consumer":client_did,"recipient":recipient,"source":did[0],"export":handle,"generation":1,"expires":int(time.time())+180}
             proof=json.loads(sign(client_key,args))
             clients.append((channel,client+"/remote/recent",cookie,proof))
-            data,_=call(*clients[-1])
-            assert data["rows"]==[{"7":"Shared","12":1}] and data["position"]==1
-        assert relay.opens==3 and relay.bytes_forwarded>0
-        one, two, _ = clients
+            if client_did != did[3]:
+                data,_=call(*clients[-1])
+                assert data["rows"]==[{"7":"Shared","12":1}] and data["position"]==1
+        assert relay.opens==2 and relay.bytes_forwarded>0
+        one, two, mirror = clients
         assert call(*one)[0]["rows"]==[{"7":"Shared","12":1}]
-        assert relay.opens==3, "expected TLS connection reuse"
+        assert relay.opens==2, "expected TLS connection reuse"
         call(*two[:3],one[3],status=403)
         call(*one[:3],{**one[3],"export":"another"},status=403)
         call(*one[:3],{**one[3],"signature":""},status=403)
@@ -206,7 +236,72 @@ def check(binary):
         assert call(*two)[0]["rows"]==[{"7":"Shared","12":1}]
         verify_unsigned_tls(root, source_port, two[3])
         measure_pushdown(relay, two, client_key, source_http, prefix, owner, hosts[0], measured)
-        print(f"Passed four mTLS hosts, three persistent delayed links, signed viewer scope, generation and in-flight source revocation ({relay.bytes_forwarded} encrypted bytes)")
+        connections = relay.opens
+        relay.disconnect()
+        assert len(call(*two)[0]["rows"]) == 50
+        assert relay.opens == connections + 1, "A stale TLS link must reconnect within one read"
+        mirrored, _ = call(*mirror)
+        direct, _ = call(*two)
+        assert mirrored == direct
+        with sqlite3.connect(hosts[3] / "desk.sqlite") as db:
+            assert db.execute("SELECT generation FROM row_peer_generations").fetchall() == [(1,)]
+        fenced_route = mirror[1] + "/event"
+        event_id = str(uuid.uuid4())
+        event = {
+            "id": event_id, "workload": "topics", "action": "file",
+            "args": {"title": "Fenced local event", "body": "Public fixture"},
+        }
+        framed = {"proof": mirror[3], "position": mirrored["position"], "event": event}
+        accepted, _ = call(mirror[0], fenced_route, mirror[2], framed)
+        assert accepted["ok"] and accepted["revision"] == 1
+        assert call(mirror[0], fenced_route, mirror[2], framed)[0] == accepted
+        with sqlite3.connect(hosts[3] / "desk.sqlite") as db:
+            assert db.execute(
+                "SELECT generation,position FROM row_peer_event_basis WHERE event_id=?", (event_id,)
+            ).fetchall() == [(1, 2)]
+            assert db.execute("SELECT COUNT(*) FROM receipts WHERE event_id=?", (event_id,)).fetchone() == (1,)
+        call(source_http, prefix + "/event", owner, {
+            "id": str(uuid.uuid4()), "workload": "topics", "action": "file",
+            "args": {"title": "New source position", "body": "Public fixture"},
+        })
+        stale = {**framed, "event": {**event, "id": str(uuid.uuid4())}}
+        assert call(mirror[0], fenced_route, mirror[2], stale, status=409)[0] == {"kind": "stale"}
+        previous = query_at_position(mirror, 3)
+        assert previous["position"] == 3
+        grant_file.write_text(json.dumps(grants[1:2]))
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                result, _ = call(*mirror, status=403)
+            except AssertionError as error:
+                if time.monotonic() >= deadline:
+                    raise
+                assert error.args[0][1] == 200, error
+                time.sleep(0.05)
+                continue
+            assert result == {"kind": "refused"}
+            break
+        denied_id = str(uuid.uuid4())
+        denied = {**framed, "position": 3, "event": {**event, "id": denied_id}}
+        call(mirror[0], fenced_route, mirror[2], denied, status=409)
+        with sqlite3.connect(hosts[3] / "desk.sqlite") as db:
+            assert db.execute("SELECT COUNT(*) FROM receipts WHERE event_id=?", (denied_id,)).fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM rows WHERE relation='topics'").fetchone() == (1,)
+        assert call(*two)[0]["position"] == 3
+        # Re-authorize a new viewer statement in a later generation, then
+        # ask the live consumer to accept a signed snapshot from the old one.
+        grant_file.write_text(json.dumps(grants[1:]))
+        with sqlite3.connect(hosts[0] / "board.sqlite") as db:
+            db.execute("UPDATE writer_meta SET generation=2")
+        proof2 = json.loads(sign(client_key, {**mirror[3], "generation": 2}))
+        assert call(*mirror[:3], proof2)[0]["generation"] == 2
+        with sqlite3.connect(hosts[3] / "desk.sqlite") as db:
+            assert db.execute("SELECT generation FROM row_peer_generations").fetchall() == [(2,)]
+        with sqlite3.connect(hosts[0] / "board.sqlite") as db:
+            db.execute("UPDATE writer_meta SET generation=1")
+        stale_generation = json.loads(sign(client_key, {**mirror[3], "expires": mirror[3]["expires"] + 1}))
+        assert call(*mirror[:3], stale_generation, status=503)[0] == {"kind": "unavailable"}
+        print(f"Passed four mTLS hosts, persistent delayed links, signed viewer scope, mirror and in-flight source revocation ({relay.bytes_forwarded} encrypted bytes)")
 
 
 if __name__=="__main__":

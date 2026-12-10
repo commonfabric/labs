@@ -107,6 +107,72 @@ describe("check-cfc-correspondence", () => {
       expect(collectFindings(input({ citationFiles: [citing] }))).toEqual([]);
     });
 
+    describe("pinned Rust decisions", () => {
+      const path = "runtime/core/kernel/src/decisions/mod.rs";
+      const declaration = "pub fn atom_le() {}";
+      const header = `/// @spec ${STORE} §8.12.1 atomLe sha256:${HASH_A}`;
+      const rustFindings = (text: string) =>
+        collectFindings(input({ rustDecisionFiles: [{ path, text }] }));
+
+      it("accepts the real decision module against the checked-in snapshot", async () => {
+        const actual = await readInput(
+          fromFileUrl(new URL("..", import.meta.url)),
+        );
+        const module = actual.rustDecisionFiles?.find((file) =>
+          file.path === path
+        );
+        expect(module).toBeDefined();
+        expect(collectFindings(input({
+          snapshot: actual.snapshot,
+          manifest: [],
+          criticalSections: [],
+          kernelFiles: [],
+          rustDecisionFiles: [module!],
+        }))).toEqual([]);
+      });
+
+      it("reports absent, stale and differently named headers at the public function", () => {
+        const cases = [
+          [declaration, 1],
+          [header.replace(HASH_A, HASH_B) + "\n" + declaration, 2],
+          [
+            header.replace("atomLe", "isMoreRestrictiveCNF") + "\n" +
+            declaration,
+            2,
+          ],
+        ] as const;
+        for (const [text, line] of cases) {
+          expect(rustFindings(text)).toEqual([{
+            file: path,
+            line,
+            message:
+              "Rust kernel decision \`atom_le()\` needs one matching pinned \`@spec\` header",
+          }]);
+        }
+      });
+
+      it("refuses std, host and external module paths while allowing label types", () => {
+        const code = [
+          "use super::{Atom, Label};",
+          "use serde::Deserialize;",
+          "use std::{cmp, net};",
+          "use crate::filesystem::read;",
+          header,
+          "pub fn atom_le() {",
+          "    std::time::SystemTime::now();",
+          "}",
+        ];
+        expect(rustFindings(code.join("\n"))).toEqual(
+          [2, 3, 4, 7].map((line) => ({
+            file: path,
+            line,
+            message:
+              "A Rust kernel decision reaches outside its allowed data types",
+          })),
+        );
+      });
+    });
+
     describe("the manifest against the snapshot", () => {
       it("reports a row naming a function the snapshot lacks", () => {
         const row: ManifestRow = { ...cnfRow, name: "canUpdateStoreLabel" };

@@ -221,6 +221,41 @@ pub(super) fn load(
     Ok(serde_json::to_value(relations)?)
 }
 
+const LOAD_CHILDREN: &str = "SELECT occurrence.id,row.body FROM crr_inline_occurrence AS occurrence
+    JOIN rows AS row ON row.workload=occurrence.workload AND row.scope=occurrence.scope
+      AND row.relation=occurrence.relation AND row.row_key=occurrence.id
+    WHERE occurrence.workload=? AND occurrence.scope=? AND occurrence.relation=? AND occurrence.parent=?
+    ORDER BY occurrence.order_value,occurrence.id LIMIT 50";
+
+pub(super) fn load_thread(
+    tx: &Transaction<'_>,
+    workload: &str,
+    scope: &str,
+    relation: &str,
+    root: &str,
+) -> Result<Value> {
+    let root_body: String = tx
+        .prepare_cached(
+            "SELECT row.body FROM crr_inline_occurrence AS occurrence
+          JOIN rows AS row ON row.workload=occurrence.workload AND row.scope=occurrence.scope
+            AND row.relation=occurrence.relation AND row.row_key=occurrence.id
+          WHERE occurrence.workload=? AND occurrence.scope=? AND occurrence.relation=?
+            AND occurrence.id=? AND occurrence.parent IS NULL",
+        )?
+        .query_row(params![workload, scope, relation, root], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| Failure::new(404, "Unknown collection root"))?;
+    let mut selected = Map::new();
+    selected.insert(root.to_owned(), serde_json::from_str(&root_body)?);
+    let mut children = tx.prepare_cached(LOAD_CHILDREN)?;
+    let mut rows = children.query(params![workload, scope, relation, root])?;
+    while let Some(row) = rows.next()? {
+        let body: String = row.get(1)?;
+        selected.insert(row.get(0)?, serde_json::from_str(&body)?);
+    }
+    Ok(serde_json::json!({relation: selected}))
+}
+
 const MAX_ORDERED: &str = "SELECT order_value FROM crr_inline_occurrence
         WHERE workload=? AND scope=? AND relation=? ORDER BY order_value DESC LIMIT 1";
 
@@ -302,6 +337,7 @@ mod tests {
     fn reopens_old_rooms_and_maintains_the_compiled_index_in_native_commits() {
         let mut costs = vec![];
         let mut read_costs = vec![];
+        let mut thread_costs = vec![];
         for size in [120, 10_000] {
             let scratch = TempDirectory::new();
             let path = scratch.0.join("fab-collections.sqlite");
@@ -333,6 +369,7 @@ mod tests {
             )
             .unwrap();
             let send = |root| Admission {
+                fence: None,
                 token: Some(token.clone()),
                 event: Event {
                     id: Uuid::new_v4(),
@@ -383,6 +420,26 @@ mod tests {
             drop(rows);
             assert_eq!(count, 50);
             read_costs.push(select.get_status(StatementStatus::VmStep));
+            let mut children = tx.prepare(LOAD_CHILDREN).unwrap();
+            assert_eq!(
+                children
+                    .query_map(["fabrichat", "", "messages", "old-1"], |row| row
+                        .get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            thread_costs.push(children.get_status(StatementStatus::VmStep));
+            drop(children);
+            assert_eq!(
+                load_thread(&tx, "fabrichat", "", "messages", "old-1").unwrap()["messages"]
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                2,
+            );
             drop(select);
             drop(measure);
             drop(tx);
@@ -399,8 +456,9 @@ mod tests {
             read_costs[0], read_costs[1],
             "Indexed view window depends on history: {read_costs:?}"
         );
+        assert_eq!(thread_costs[0], thread_costs[1]);
         println!(
-            "SQLite VM steps at 120 and 10,000 rows: append maximum {costs:?}; 50-row window {read_costs:?}"
+            "SQLite VM steps at 120 and 10,000 rows: append maximum {costs:?}; 50-row window {read_costs:?}; thread children {thread_costs:?}"
         );
         assert_eq!(
             costs[0], costs[1],

@@ -85,7 +85,7 @@ impl Store {
         let outcome = db_effects::reserve(&tx, id, &session.id, now, &fixture.sink(), writer)
             .map_err(failure)?;
         tx.commit()?;
-        self.writer.sync_effects(&self.db)?;
+        self.writer.sync_effects(&self.db, Some(id))?;
         Ok((session.id, outcome))
     }
 
@@ -99,7 +99,7 @@ impl Store {
         self.writer.check_epoch(&tx)?;
         db_effects::record(&tx, id, outcome, &fixture.sink()).map_err(failure)?;
         tx.commit()?;
-        self.writer.sync_effects(&self.db)?;
+        self.writer.sync_effects(&self.db, Some(id))?;
         Ok(())
     }
 
@@ -128,6 +128,7 @@ impl Store {
         self.writer.check_epoch(&tx)?;
         let cancelled = db_effects::cancel(&tx, id, &session.id).map_err(failure)?;
         tx.commit()?;
+        self.writer.sync_effects(&self.db, Some(id))?;
         Ok((session.id, cancelled))
     }
 

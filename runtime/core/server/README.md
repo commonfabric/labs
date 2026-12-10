@@ -96,6 +96,18 @@ personal chat instances, and plans with restricted row reads follow the
 per-actor read path. A changed commit drops the old shared read. A replay or
 no-op retains it. Reopening the store clears all prepared reads.
 
+## Collection thread reads
+
+`GET /api/collection-thread` takes `workload`, `relation`, `root`, and an
+optional room `instance`. It applies the ordinary room admission and looks up
+the root and up to 50 replies through the installed collection's index. The
+compiled plan supplies the returned projection. Other rooms and reply
+identifiers used as roots return unavailable.
+
+With one reply held fixed, the indexed child statement takes 33 SQLite VM steps
+at 120 and 10,000 room rows. FabriChat's normal browser view still loads the
+full room, and the thread endpoint has no browser consumer yet.
+
 ## Event identities and backups
 
 The browser sends a UUID retry key. The server matches it within the workload,
@@ -143,6 +155,42 @@ identity, and the source requires the configured consumer identity and current
 export grant. The [peer test](tests/peer_reads.py) starts four hosts with a
 temporary certificate authority and exercises the HTTP and peer protocols.
 
+## Public cross-space test components
+
+A signed peer request can select one equality predicate and project a subset of
+the installed binding's typed consumer field IDs. The source checks its grant
+and evaluates the selection within the authorized indexed export window.
+Responses distinguish refusal, unavailability, a too-large projection, and a
+successful read with zero rows. A stale pooled connection reconnects within the
+read deadline.
+
+The two-server test measures 50 examined rows, 360 SQLite VM steps, no full-scan
+steps, two output records, and 736 encrypted bytes at both 100 and 10,000 source
+rows on one warmed mTLS link. The test keeps the two matches fixed and adds
+older synthetic history. Arbitrary parameterized relations and compiler-emitted
+remote stages remain open.
+
+An export with `mirror: true` and a matching import whose `mirror_source` names
+the source space can serve local reads from a signed public mirror. The consumer
+polls on its persistent mTLS link while the projection has an active reader. The
+source answers with a signed snapshot, changed rows, an unchanged heartbeat, or
+a revocation. A fresh read uses the local lease. The lease expires
+conservatively under the skew allowance, and a signed revocation removes the
+rows on receipt.
+
+An import can also name a `fenced_event` with `workload` and `action`. The route
+`POST /api/remote/{name}/event` accepts a viewer proof, the observed `position`,
+and an ordinary `event`. The source confirms the exact observed position under
+its grant. The consumer queues the event through its ordinary sequencer and
+records the authorized source generation and position in the same SQLite
+transaction as the event receipt. Backup restore preserves the highest verified
+generation for each source and resource.
+
+The SQLite public-feed prototype replays a public event through target admission
+after reopen and retains its exact outcome. Rule scheduling, unsolicited push
+with release acknowledgment, private mirrors, and authority spending remain
+open.
+
 ## Upgrade a stored workload
 
 Use a stopped local server and an existing copy of its database. Compile the
@@ -185,7 +233,7 @@ In another terminal, compile and install the sample.
 ```sh
 python3 runtime/core/server/install-pattern.py --operator-dir ./operator \
   --id checklist --title 'Shared checklist' \
-  row-patterns/samples/checklist.ts row-patterns/samples/checklist.lock.json
+  row-patterns/samples/checklist.tsx row-patterns/samples/checklist.lock.json
 ```
 
 Open **Installed patterns** in the browser, or open
@@ -197,3 +245,24 @@ indexes. The same installation can be retried, and the store reloads installed
 patterns on startup. Replacing an installed program goes through the separate
 upgrade command. Installation is available only through the local operator
 socket.
+
+### Operator work counts
+
+`GET /spaces/{space}/metrics` on the private operator socket returns the waiting
+event count, the size of the batch held by the sequencer, the restore
+generation, the latest committed batch sequence, the durable receipt count and
+the number of unresolved effects eligible for dispatch checks. Queue counters
+are sampled live. The SQLite counters share one read snapshot. Reading these
+counters opens a read-only handle and leaves an idle space parked. A space
+without a database returns a null store snapshot.
+
+```sh
+curl --unix-socket "$operator_dir/install.sock" http://localhost/spaces/default/metrics
+```
+
+For a private API on a Unix socket, run a single database with
+`DATABASE PORT --private-http-dir DIRECTORY`. The directory is private to the
+operator and serves the ordinary API at `api.sock`. The logical HTTP origin uses
+the chosen loopback port. The TCP port is available to other processes. The
+[cutover rehearsal](../../transition/README.md) uses this form before a space is
+opened to other clients.

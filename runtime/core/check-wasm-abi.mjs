@@ -103,7 +103,10 @@ const generatedPlan = {
         score: { $: "add", left: arg("score"), right: 1 },
         title: { $: "trim", value: arg("title") },
       },
-    }, { op: "require", test: arg("allow") }],
+    }, {
+      op: "require",
+      test: { $: "not", value: { $: "not", value: arg("allow") } },
+    }],
     remove: [{ op: "delete", table: "notes", key: arg("key") }],
   },
   view: {

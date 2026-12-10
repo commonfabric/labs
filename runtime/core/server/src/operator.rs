@@ -8,15 +8,15 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Failure, Result, directory::Space, store::upgrade::Artifact};
+use crate::{App, Failure, Result, store::upgrade::Artifact};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path as Params, State},
-    routing::post,
+    routing::{get, post},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-type Spaces = Arc<BTreeMap<String, Arc<Space>>>;
+type Spaces = Arc<BTreeMap<String, App>>;
 
 async fn install(
     State(spaces): State<Spaces>,
@@ -27,14 +27,57 @@ async fn install(
         .get(&space)
         .cloned()
         .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
-    let receipt =
-        tokio::task::spawn_blocking(move || space.with(|db| db.install_pattern(&name, artifact)))
-            .await
-            .map_err(Failure::internal)??;
+    let receipt = space
+        .with_store(move |db| db.install_pattern(&name, artifact))
+        .await?;
     Ok(Json(receipt))
 }
 
-pub(crate) fn start(dir: &Path, spaces: BTreeMap<String, Arc<Space>>) -> io::Result<()> {
+async fn metrics(
+    State(spaces): State<Spaces>,
+    Params(name): Params<String>,
+) -> Result<Json<Value>> {
+    let app = spaces
+        .get(&name)
+        .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
+    let path = app.db.path().to_owned();
+    let totals = tokio::task::spawn_blocking(move || -> Result<Value> {
+        if !path.try_exists().map_err(Failure::internal)? {
+            return Ok(Value::Null);
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let result = db.query_row(
+            "SELECT generation, (SELECT max(sequence) FROM event_batches),
+                (SELECT count(*) FROM receipts),
+                (SELECT count(*) FROM crr_outbox o WHERE cancelled=0 AND
+                    NOT EXISTS(SELECT 1 FROM crr_effect_egress e WHERE e.id=o.id) AND
+                    NOT EXISTS(SELECT 1 FROM crr_effect_response r WHERE r.id=o.id))
+             FROM writer_meta WHERE singleton=1",
+            [],
+            |row| {
+                Ok(json!({"generation":row.get::<_,i64>(0)?,
+                 "lastBatch":row.get::<_,Option<i64>>(1)?,"receipts":row.get::<_,i64>(2)?,
+                 "pendingEffects":row.get::<_,i64>(3)?}))
+            },
+        )?;
+        Ok(result)
+    })
+    .await
+    .map_err(Failure::internal)??;
+    let (queued, batch) = app.sequencer.gauges();
+    Ok(Json(
+        json!({"space":name,"queuedEvents":queued,"currentBatchSize":batch,"store":totals}),
+    ))
+}
+
+pub(crate) fn bind_private(
+    dir: &Path,
+    socket_name: &str,
+    lock_name: &str,
+) -> io::Result<(tokio::net::UnixListener, fs::File)> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         other => other?,
@@ -50,9 +93,9 @@ pub(crate) fn start(dir: &Path, spaces: BTreeMap<String, Arc<Space>>) -> io::Res
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("host.lock"))?;
+        .open(dir.join(lock_name))?;
     lock.try_lock().map_err(io::Error::from)?;
-    let socket = dir.join("install.sock");
+    let socket = dir.join(socket_name);
     match socket.symlink_metadata() {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
         Ok(_) => return Err(io::Error::other("Operator socket path is occupied")),
@@ -61,8 +104,14 @@ pub(crate) fn start(dir: &Path, spaces: BTreeMap<String, Arc<Space>>) -> io::Res
     }
     let listener = tokio::net::UnixListener::bind(&socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    Ok((listener, lock))
+}
+
+pub(crate) fn start(dir: &Path, spaces: BTreeMap<String, App>) -> io::Result<()> {
+    let (listener, lock) = bind_private(dir, "install.sock", "host.lock")?;
     let router = Router::new()
         .route("/spaces/{space}/install/{name}", post(install))
+        .route("/spaces/{space}/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(Arc::new(spaces));
     tokio::spawn(async move {

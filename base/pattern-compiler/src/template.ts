@@ -1,0 +1,518 @@
+/** Lowers the local JSX template subset into scalar bindings over authorized output. */
+
+import ts from "typescript";
+
+type Scalar = string | number | boolean | null;
+type Value =
+  | Scalar
+  | { slot: string }
+  | { root: string }
+  | { match: string }
+  | { index: true }
+  | {
+    op: "not" | "and" | "eq" | "if" | "add" | "get" | "coalesce";
+    args: Value[];
+  }
+  | { op: "some"; array: Value; test: Value };
+
+export type TemplateNode =
+  | Value
+  | {
+    tag: string;
+    attrs: Record<string, Value>;
+    children: TemplateNode[];
+    action?: { verb: string; args: Record<string, Value> };
+    field?: string;
+  }
+  | { rows: { slot: string }; key: "$key"; item: TemplateNode }
+  | { test: Value; yes: TemplateNode[]; no: TemplateNode[] };
+
+function localLink(value: Value): boolean {
+  if (typeof value === "string") return value.startsWith("#");
+  if (!value || typeof value !== "object" || !("args" in value)) return false;
+  if (value.op === "add") return localLink(value.args[0]);
+  return value.op === "if" && localLink(value.args[1]) &&
+    localLink(value.args[2]);
+}
+
+type Input = { type: string; required: boolean };
+
+const allowedTags = new Set([
+  "a",
+  "article",
+  "button",
+  "div",
+  "form",
+  "h2",
+  "h3",
+  "input",
+  "label",
+  "li",
+  "ol",
+  "option",
+  "p",
+  "section",
+  "select",
+  "span",
+  "textarea",
+]);
+const allowedAttribute =
+  /^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role)$/;
+
+type Refuse = (node: ts.Node, message: string) => never;
+
+export function lowerTemplate(
+  input: ts.Expression,
+  outputs: ReadonlyMap<string, ts.Type>,
+  checker: ts.TypeChecker,
+  verbs: Record<string, { args: Record<string, Input> }>,
+  intrinsic: (node: ts.Identifier, name: string) => boolean,
+  symbol: (node: ts.Node) => ts.Symbol,
+  refuse: Refuse,
+): TemplateNode[] {
+  if (
+    !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
+    !intrinsic(input.expression, "template") || input.arguments.length !== 1
+  ) {
+    return refuse(input, "Use template with one authored JSX callback");
+  }
+  const callback = input.arguments[0];
+  if (
+    !ts.isArrowFunction(callback) || ts.isBlock(callback.body) ||
+    callback.parameters.length !== 2 ||
+    !ts.isIdentifier(callback.parameters[0].name) ||
+    !ts.isIdentifier(callback.parameters[1].name)
+  ) {
+    return refuse(
+      callback,
+      "Use a JSX template callback with projected values and bound verbs",
+    );
+  }
+  const parameters = checker.getTypeAtLocation(callback.parameters[0]);
+  for (const property of checker.getPropertiesOfType(parameters)) {
+    const actual = outputs.get(property.getName());
+    const declared = checker.getTypeOfSymbolAtLocation(
+      property,
+      callback.parameters[0],
+    );
+    if (!actual || !checker.isTypeAssignableTo(actual, declared)) {
+      return refuse(
+        callback.parameters[0],
+        "Template values must match the exported projection types",
+      );
+    }
+  }
+  const model = symbol(callback.parameters[0].name);
+  const boundVerbs = symbol(callback.parameters[1].name);
+
+  type Scope = { current: ts.Symbol; index?: ts.Symbol; candidate?: ts.Symbol };
+
+  function scalar(expression: ts.Expression, scope: Scope): Value {
+    if (ts.isParenthesizedExpression(expression)) {
+      return scalar(expression.expression, scope);
+    }
+    if (ts.isStringLiteral(expression)) return expression.text;
+    if (ts.isNumericLiteral(expression)) return Number(expression.text);
+    switch (expression.kind) {
+      case ts.SyntaxKind.TrueKeyword:
+        return true;
+      case ts.SyntaxKind.FalseKeyword:
+        return false;
+      case ts.SyntaxKind.NullKeyword:
+        return null;
+    }
+    if (
+      ts.isIdentifier(expression) && scope.index &&
+      symbol(expression) === scope.index
+    ) {
+      return { index: true };
+    }
+    if (
+      ts.isPrefixUnaryExpression(expression) &&
+      expression.operator === ts.SyntaxKind.ExclamationToken
+    ) {
+      return { op: "not", args: [scalar(expression.operand, scope)] };
+    }
+    if (ts.isBinaryExpression(expression)) {
+      const op =
+        expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+          ? "and"
+          : expression.operatorToken.kind ===
+              ts.SyntaxKind.EqualsEqualsEqualsToken
+          ? "eq"
+          : expression.operatorToken.kind === ts.SyntaxKind.PlusToken
+          ? "add"
+          : expression.operatorToken.kind ===
+              ts.SyntaxKind.QuestionQuestionToken
+          ? "coalesce"
+          : undefined;
+      if (!op) {
+        return refuse(
+          expression.operatorToken,
+          "Unsupported template scalar operation",
+        );
+      }
+      return {
+        op,
+        args: [scalar(expression.left, scope), scalar(expression.right, scope)],
+      };
+    }
+    if (ts.isConditionalExpression(expression)) {
+      return {
+        op: "if",
+        args: [
+          scalar(expression.condition, scope),
+          scalar(expression.whenTrue, scope),
+          scalar(expression.whenFalse, scope),
+        ],
+      };
+    }
+    if (
+      ts.isCallExpression(expression) &&
+      ts.isPropertyAccessExpression(expression.expression) &&
+      expression.expression.name.text === "some" &&
+      expression.arguments.length === 1
+    ) {
+      const array = scalar(expression.expression.expression, scope);
+      const predicate = expression.arguments[0];
+      if (
+        scope.candidate || !array || typeof array !== "object" ||
+        !("root" in array || "slot" in array) ||
+        !ts.isArrowFunction(predicate) || predicate.parameters.length !== 1 ||
+        !ts.isIdentifier(predicate.parameters[0].name) ||
+        ts.isBlock(predicate.body)
+      ) {
+        return refuse(
+          expression,
+          "Test one projected collection with a scalar some callback",
+        );
+      }
+      return {
+        op: "some",
+        array,
+        test: scalar(predicate.body, {
+          ...scope,
+          candidate: symbol(predicate.parameters[0].name),
+        }),
+      };
+    }
+    if (
+      ts.isPropertyAccessExpression(expression) &&
+      ["__proto__", "constructor", "prototype"].includes(expression.name.text)
+    ) {
+      return refuse(expression.name, "Bind a projected data field");
+    }
+    if (
+      ts.isPropertyAccessExpression(expression) &&
+      !ts.isIdentifier(expression.expression)
+    ) {
+      return {
+        op: "get",
+        args: [scalar(expression.expression, scope), expression.name.text],
+      };
+    }
+    if (
+      !ts.isPropertyAccessExpression(expression) ||
+      !ts.isIdentifier(expression.expression)
+    ) {
+      return refuse(
+        expression,
+        "Bind a supported scalar expression over projected fields",
+      );
+    }
+    const parent = symbol(expression.expression);
+    const name = expression.name.text;
+    if (parent === model) {
+      if (!outputs.has(name)) {
+        return refuse(expression, "Bind an exported output field");
+      }
+      return scope.current === model ? { slot: name } : { root: name };
+    }
+    if (parent === scope.current) return { slot: name };
+    if (parent === scope.candidate) return { match: name };
+    return refuse(
+      expression,
+      "Bind a field from an active template lexical scope",
+    );
+  }
+
+  function verb(expression: ts.Expression): string {
+    if (
+      !ts.isPropertyAccessExpression(expression) ||
+      !ts.isIdentifier(expression.expression) ||
+      symbol(expression.expression) !== boundVerbs ||
+      !Object.hasOwn(verbs, expression.name.text)
+    ) {
+      return refuse(expression, "Bind a declared exported verb");
+    }
+    return expression.name.text;
+  }
+
+  function node(
+    expression: ts.Expression,
+    scope: Scope,
+    item = false,
+  ): TemplateNode {
+    if (ts.isParenthesizedExpression(expression)) {
+      return node(expression.expression, scope, item);
+    }
+    if (
+      !ts.isJsxElement(expression) && !ts.isJsxSelfClosingElement(expression)
+    ) {
+      return refuse(expression, "Use a supported JSX element");
+    }
+    const opening = ts.isJsxElement(expression)
+      ? expression.openingElement
+      : expression;
+    if (
+      !ts.isIdentifier(opening.tagName) ||
+      !allowedTags.has(opening.tagName.text)
+    ) {
+      return refuse(opening.tagName, "Unsupported template element");
+    }
+    const tag = opening.tagName.text;
+    const attrs = Object.create(null) as Record<string, Value>;
+    let action: { verb: string; args: Record<string, Value> } | undefined;
+    let key = false;
+    for (const attribute of opening.attributes.properties) {
+      if (!ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name)) {
+        return refuse(
+          attribute,
+          "Use a named template attribute without spreading",
+        );
+      }
+      const sourceName = attribute.name.text;
+      const name = sourceName === "className"
+        ? "class"
+        : sourceName === "maxLength"
+        ? "maxlength"
+        : sourceName;
+      const initializer = attribute.initializer;
+      const value = initializer && ts.isJsxExpression(initializer)
+        ? initializer.expression
+        : undefined;
+      if (name === "key") {
+        const member = value && scalar(value, scope);
+        if (
+          !item || key || !member || typeof member !== "object" ||
+          !("slot" in member) || member.slot !== "$key"
+        ) {
+          return refuse(
+            attribute,
+            "Use the projected row's $key on the list item",
+          );
+        }
+        key = true;
+      } else if (name === "onClick") {
+        if (
+          action || tag !== "button" || !value || !ts.isArrowFunction(value) ||
+          value.parameters.length || !ts.isCallExpression(value.body) ||
+          value.body.arguments.length !== 1 ||
+          !ts.isObjectLiteralExpression(value.body.arguments[0])
+        ) {
+          return refuse(
+            attribute,
+            "A button click calls one exported verb with named scalar arguments",
+          );
+        }
+        const name = verb(value.body.expression);
+        const args = Object.create(null) as Record<string, Value>;
+        for (const property of value.body.arguments[0].properties) {
+          if (
+            !ts.isPropertyAssignment(property) ||
+            !ts.isIdentifier(property.name) ||
+            !Object.hasOwn(verbs[name].args, property.name.text) ||
+            Object.hasOwn(args, property.name.text)
+          ) {
+            return refuse(
+              property,
+              "Use a distinct declared verb argument name",
+            );
+          }
+          args[property.name.text] = scalar(property.initializer, scope);
+        }
+        if (
+          Object.entries(verbs[name].args).some(([field, input]) =>
+            input.required && !Object.hasOwn(args, field)
+          )
+        ) {
+          return refuse(attribute, "Supply all required verb arguments");
+        }
+        action = { verb: name, args };
+      } else if (name === "onSubmit") {
+        if (
+          action || tag !== "form" || !value || !ts.isCallExpression(value) ||
+          !ts.isIdentifier(value.expression) ||
+          !intrinsic(value.expression, "submit") ||
+          value.arguments.length !== 1
+        ) {
+          return refuse(
+            attribute,
+            "Bind a form using submit with one exported verb",
+          );
+        }
+        action = { verb: verb(value.arguments[0]), args: {} };
+      } else {
+        if (!allowedAttribute.test(name) || Object.hasOwn(attrs, name)) {
+          return refuse(
+            attribute,
+            "Unsupported or duplicate template attribute",
+          );
+        }
+        attrs[name] = !initializer
+          ? true
+          : ts.isStringLiteral(initializer)
+          ? initializer.text
+          : value
+          ? scalar(value, scope)
+          : refuse(initializer, "Use a static or scalar-bound attribute");
+        if (name === "href" && !localLink(attrs.href)) {
+          return refuse(
+            attribute,
+            "Template links must target the current workspace",
+          );
+        }
+      }
+    }
+    if (item && !key) {
+      return refuse(opening, "A mapped template item requires key={row.$key}");
+    }
+    const children: TemplateNode[] = [];
+    for (
+      const child of ts.isJsxElement(expression) ? expression.children : []
+    ) {
+      if (ts.isJsxText(child)) {
+        const text = child.text.replace(/\s+/g, " ");
+        if (text.trim()) children.push(text);
+      } else if (ts.isJsxExpression(child)) {
+        const hole = child.expression;
+        if (!hole) continue;
+        const arm = (expression: ts.Expression): TemplateNode[] => {
+          if (ts.isParenthesizedExpression(expression)) {
+            return arm(expression.expression);
+          }
+          if (expression.kind === ts.SyntaxKind.NullKeyword) return [];
+          if (
+            ts.isJsxElement(expression) ||
+            ts.isJsxSelfClosingElement(expression)
+          ) {
+            return [node(expression, scope)];
+          }
+          return [scalar(expression, scope)];
+        };
+        if (ts.isConditionalExpression(hole)) {
+          children.push({
+            test: scalar(hole.condition, scope),
+            yes: arm(hole.whenTrue),
+            no: arm(hole.whenFalse),
+          });
+          continue;
+        }
+        if (
+          ts.isBinaryExpression(hole) &&
+          hole.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        ) {
+          children.push({
+            test: scalar(hole.left, scope),
+            yes: arm(hole.right),
+            no: [],
+          });
+          continue;
+        }
+        if (
+          ts.isCallExpression(hole) &&
+          ts.isPropertyAccessExpression(hole.expression) &&
+          hole.expression.name.text === "map" && hole.arguments.length === 1
+        ) {
+          const rows = scalar(hole.expression.expression, scope);
+          const mapper = hole.arguments[0];
+          if (
+            scope.current !== model || !rows || typeof rows !== "object" ||
+            !("slot" in rows) ||
+            !ts.isArrowFunction(mapper) ||
+            (mapper.parameters.length !== 1 &&
+              mapper.parameters.length !== 2) ||
+            !ts.isIdentifier(mapper.parameters[0].name) ||
+            (mapper.parameters[1] &&
+              !ts.isIdentifier(mapper.parameters[1].name)) ||
+            ts.isBlock(mapper.body)
+          ) {
+            return refuse(
+              hole,
+              "Map a projected collection with one keyed JSX row callback",
+            );
+          }
+          children.push({
+            rows,
+            key: "$key",
+            item: node(mapper.body, {
+              current: symbol(mapper.parameters[0].name),
+              ...(mapper.parameters[1]
+                ? { index: symbol(mapper.parameters[1].name) }
+                : {}),
+            }, true),
+          });
+        } else {
+          children.push(scalar(hole, scope));
+        }
+      } else if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child)) {
+        children.push(node(child, scope));
+      } else {
+        return refuse(child, "Unsupported JSX view child");
+      }
+    }
+    if (tag === "button" && !attrs.type) {
+      attrs.type = action ? "button" : "submit";
+    }
+    if (action && tag === "button" && attrs.type !== "button") {
+      return refuse(
+        opening,
+        "A button with a click action must have type button",
+      );
+    }
+    const result: Extract<TemplateNode, { tag: string }> = {
+      tag,
+      attrs,
+      children,
+      ...(action ? { action } : {}),
+    };
+    if (tag === "form" && action) {
+      const inputs = verbs[action.verb].args;
+      const found = new Set<string>();
+      const formFields = (children: TemplateNode[]): void => {
+        for (const child of children) {
+          if (!child || typeof child !== "object" || !("tag" in child)) {
+            continue;
+          }
+          if (child.tag === "input" || child.tag === "textarea") {
+            const field = child.attrs.name;
+            if (
+              typeof field !== "string" || found.has(field) ||
+              !Object.hasOwn(inputs, field) ||
+              inputs[field].type !== "string" ||
+              (child.attrs.type && child.attrs.type !== "text")
+            ) {
+              return refuse(
+                opening,
+                "Use one named text field per string form argument",
+              );
+            }
+            found.add(field);
+            child.field = field;
+          }
+          formFields(child.children);
+        }
+      };
+      formFields(children);
+      if (
+        Object.entries(inputs).some(([field, input]) =>
+          input.required && !found.has(field)
+        )
+      ) {
+        return refuse(opening, "The form is missing a required verb argument");
+      }
+    }
+    return result;
+  }
+  return [node(callback.body, { current: model })];
+}

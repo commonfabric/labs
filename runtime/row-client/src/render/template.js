@@ -31,18 +31,56 @@ const nodes = new Set([
   "textarea",
 ]);
 
-function read(value, scope) {
-  return value && typeof value === "object" && Object.hasOwn(value, "slot")
-    ? scope[value.slot]
-    : value;
+const rowContext = Symbol("template row context");
+const isBinding = (value) =>
+  value && typeof value === "object" &&
+  (Object.hasOwn(value, "slot") || Object.hasOwn(value, "root") ||
+    Object.hasOwn(value, "index") || Object.hasOwn(value, "match") ||
+    Object.hasOwn(value, "op"));
+const own = (scope, key) =>
+  scope && Object.hasOwn(scope, key) ? scope[key] : undefined;
+
+function read(value, scope, candidate) {
+  if (!isBinding(value)) return value;
+  if (Object.hasOwn(value, "slot")) return own(scope, value.slot);
+  if (Object.hasOwn(value, "root")) {
+    return own(scope?.[rowContext]?.root ?? scope, value.root);
+  }
+  if (Object.hasOwn(value, "index")) return scope?.[rowContext]?.index;
+  if (Object.hasOwn(value, "match")) return own(candidate, value.match);
+  const readArg = (index) => read(value.args[index], scope, candidate);
+  switch (value.op) {
+    case "not":
+      return !readArg(0);
+    case "and":
+      return readArg(0) && readArg(1);
+    case "eq":
+      return readArg(0) === readArg(1);
+    case "if":
+      return readArg(0) ? readArg(1) : readArg(2);
+    case "add":
+      return readArg(0) + readArg(1);
+    case "get":
+      return own(readArg(0), readArg(1)) ?? null;
+    case "coalesce":
+      return readArg(0) ?? readArg(1);
+    case "some": {
+      const rows = read(value.array, scope, candidate);
+      return Array.isArray(rows) &&
+        rows.some((row) => Boolean(read(value.test, scope, row)));
+    }
+  }
 }
 
-function bindProperties(attributes, element, scope, old) {
+function bindProperties(attributes, element, scope, old, keepInput = false) {
   for (const [name, value] of Object.entries(attributes)) {
+    if (name === "value" && keepInput) continue;
     const next = read(value, scope);
     if (next === old.get(name) && old.has(name)) continue;
     if (name === "disabled") element.disabled = Boolean(next);
-    else if (
+    else if (name === "value" && element.tagName === "TEXTAREA") {
+      element.defaultValue = next ?? "";
+    } else if (
       name === "href" && (typeof next !== "string" || !next.startsWith("#"))
     ) {
       throw new Error("Template links must target the current workspace");
@@ -69,9 +107,7 @@ function compileElement(template) {
   const prototypes = new WeakMap();
   const entries = Object.entries(attrs);
   const bound = Object.fromEntries(
-    entries.filter(([, value]) =>
-      value && typeof value === "object" && Object.hasOwn(value, "slot")
-    ),
+    entries.filter(([, value]) => isBinding(value)),
   );
   const fixed = Object.fromEntries(
     entries.filter(([name]) => !Object.hasOwn(bound, name)),
@@ -103,17 +139,26 @@ function compileElement(template) {
         const form = element.form;
         if (form) delete form.dataset.composing;
         host.setDraft(scope.formKey, field, element.value);
+        if (host.permitsAction) update(scope);
       });
       element.addEventListener("input", () => {
         host.setDraft(scope.formKey, field, element.value);
       });
     }
     if (action) {
+      if (tag === "form" && host.permitsAction) {
+        element.addEventListener("compositionstart", () => composing = true);
+        element.addEventListener("compositionend", () => composing = false);
+      }
       element.addEventListener(tag === "form" ? "submit" : "click", (event) => {
         if (tag === "form") {
           event.preventDefault();
-          if (element.dataset.composing || host.saving()) return;
+          if (composing || element.dataset.composing) return;
         }
+        if (
+          ((tag === "form" || host.permitsAction) && host.saving()) ||
+          host.permitsAction?.() === false
+        ) return;
         const args = Object.fromEntries(
           Object.entries(action.args ?? {}).map((
             [name, value],
@@ -126,6 +171,9 @@ function compileElement(template) {
           action.verb,
           args,
           tag === "form" ? scope.formKey : undefined,
+          tag === "form" && host.permitsAction
+            ? () => element.reset()
+            : undefined,
         );
       });
     }
@@ -134,8 +182,24 @@ function compileElement(template) {
     );
     function update(next) {
       scope = next;
-      bindProperties(bound, element, scope, properties);
-      if (field && !composing) {
+      bindProperties(
+        bound,
+        element,
+        scope,
+        properties,
+        Boolean(host.permitsAction && composing),
+      );
+      if (action && host.permitsAction) {
+        const writable = host.permitsAction();
+        element.hidden = !writable && attrs["data-readonly"] !== "disabled";
+        if (tag === "form") element.inert = !writable || host.saving();
+        else {
+          element.disabled = !writable ||
+            Boolean(read(attrs.disabled, scope)) ||
+            host.saving();
+        }
+      }
+      if (field && !composing && !host.permitsAction) {
         const fallback = scope.defaults?.[field] ?? "";
         const draft = host.getDraft(scope.formKey, field);
         if (draft !== previousDraft || fallback !== previousDefault) {
@@ -179,17 +243,19 @@ function compileList(template) {
     parent.insertBefore(start, before);
     parent.insertBefore(end, before);
     const items = new Map();
+    const identity = (row) => row[template.key ?? "key"];
     function update(scope) {
-      const rows = read(template.rows, scope);
+      const rows = read(template.rows, scope) ?? [];
       const keys = new Set();
       for (const row of rows) {
+        const key = identity(row);
         if (
-          (typeof row.key !== "string" && typeof row.key !== "number") ||
-          keys.has(row.key)
+          (typeof key !== "string" && typeof key !== "number") ||
+          keys.has(key)
         ) {
           throw new Error("Malformed template list identity");
         }
-        keys.add(row.key);
+        keys.add(key);
       }
       for (const [key, item] of items) {
         if (!keys.has(key)) {
@@ -198,14 +264,22 @@ function compileList(template) {
         }
       }
       let anchor = end;
-      for (const row of rows.toReversed()) {
-        let item = items.get(row.key);
+      for (let index = rows.length - 1; index >= 0; index--) {
+        const row = rows[index];
+        const key = identity(row);
+        const context = template.key
+          ? {
+            ...row,
+            [rowContext]: { root: scope[rowContext]?.root ?? scope, index },
+          }
+          : row;
+        let item = items.get(key);
         if (item) {
-          item.update(row);
+          item.update(context);
           moveRange(parent, item, anchor);
         } else {
-          item = mountItem(parent, anchor, row, host);
-          items.set(row.key, item);
+          item = mountItem(parent, anchor, context, host);
+          items.set(key, item);
         }
         anchor = item.first;
       }
@@ -281,7 +355,7 @@ function compileScope({ model, item }) {
 
 function compile(template) {
   if (
-    !template || typeof template !== "object" || Object.hasOwn(template, "slot")
+    !template || typeof template !== "object" || isBinding(template)
   ) {
     return compileText(template);
   }

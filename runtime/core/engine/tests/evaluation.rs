@@ -169,3 +169,23 @@ fn emits_only_final_changes_for_each_row() {
         json!([{"table":"items","key":"a","row":{"label":"green","score":6}}])
     );
 }
+
+#[test]
+fn public_exports_require_an_executable_bounded_storage_window() {
+    let mut plan = json!({
+        "tables":{"rows":{"fields":{"label":"string","number":"integer"},"read":"all","write":"writer"}},
+        "events":{},
+        "view":{"rows":{"$":"rows","table":"rows","project":["label","number"],
+                 "sort":[{"field":"number"}],"limit":2}}
+    });
+    let installed = |value: &Value| CompiledPlan::compile(value.clone()).unwrap();
+    assert!(installed(&plan).public_export_schema("rows").is_some());
+    plan["view"]["rows"]["sort"][0]["field"] = json!("label");
+    assert!(installed(&plan).public_export_schema("rows").is_none());
+    plan["view"]["rows"]["sort"][0]["field"] = json!("number");
+    plan["view"]["rows"]
+        .as_object_mut()
+        .unwrap()
+        .remove("limit");
+    assert!(installed(&plan).public_export_schema("rows").is_none());
+}

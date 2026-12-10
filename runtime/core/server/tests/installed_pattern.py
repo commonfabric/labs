@@ -34,7 +34,7 @@ def check(binary, browser):
     with tempfile.TemporaryDirectory(prefix="row-install-") as temp, tempfile.TemporaryDirectory(dir="/tmp",prefix="row-op-") as short:
         root = Path(temp)
         operator = Path(short)
-        source = ROOT / "row-patterns/samples/checklist.ts"
+        source = ROOT / "row-patterns/samples/checklist.tsx"
         lock = source.with_suffix(".lock.json")
         artifact = loader.compile_source(source, lock, "Shared checklist")
         with host(binary, root / "rows.sqlite", operator, 0) as (process, port):
@@ -69,6 +69,18 @@ def check(binary, browser):
             if browser:
                 subprocess.run(["node","runtime/row-client/test/installed.cjs", f"http://127.0.0.1:{port}/","Shared checklist"],cwd=ROOT,check=True)
             actor.event("checklist","add",{"title":"Keep after restart"})
+            with closing(loader.OperatorConnection(operator)) as connection:
+                connection.request("GET", "/spaces/default/metrics")
+                with connection.getresponse() as response:
+                    metrics = json.loads(response.read())
+                    assert response.status == 200
+                    assert metrics["space"] == "default" and metrics["queuedEvents"] == 0
+                    assert metrics["store"]["receipts"] >= 1 and metrics["store"]["lastBatch"] >= 1
+                    assert metrics["store"]["pendingEffects"] == 0
+            with closing(http.client.HTTPConnection("127.0.0.1", port)) as public:
+                public.request("GET", "/spaces/default/metrics")
+                with public.getresponse() as response:
+                    assert response.status == 404
             first = actor.view("checklist")
             assert any(row["title"] == "Keep after restart" for row in first["items"])
         with host(binary,root/"rows.sqlite",operator,port):

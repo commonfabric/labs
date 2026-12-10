@@ -225,6 +225,7 @@ pub fn reserve(
                 FROM crr_outbox WHERE id=?",
                 [id],
             )?;
+            discard_terminal_payload(tx, id)?;
         } else {
             record(tx, id, Outcome::Unknown, sink)?;
         }
@@ -291,6 +292,11 @@ pub fn finish(tx: &Transaction<'_>, id: &str) -> Result<()> {
         SELECT * FROM crr_effect_egress WHERE id=? ON CONFLICT(id) DO NOTHING",
         [id],
     )?;
+    discard_terminal_payload(tx, id)
+}
+
+fn discard_terminal_payload(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute("UPDATE crr_outbox SET payload=NULL WHERE id=?1 AND payload IS NOT NULL AND EXISTS(SELECT 1 FROM crr_effect_response WHERE id=?1)", [id])?;
     Ok(())
 }
 
@@ -307,37 +313,24 @@ pub fn cancellation_requested(tx: &Transaction<'_>, id: &str) -> Result<bool> {
 pub fn cancel(tx: &Transaction<'_>, id: &str, actor: &str) -> Result<bool> {
     Ok(tx.execute(
         "UPDATE crr_outbox SET cancelled=1 WHERE id=? AND actor=? AND cancelled=0
-        AND NOT EXISTS(SELECT 1 FROM crr_effect_response WHERE id=?1)",
+        AND NOT EXISTS(SELECT 1 FROM crr_effect_response WHERE id=?1)
+        AND NOT EXISTS(SELECT 1 FROM crr_effect_egress WHERE id=?1)",
         params![id, actor],
     )? != 0)
 }
 
-struct StoredResponse {
-    kind: String,
-    text: Option<String>,
-    label: Vec<u8>,
-}
-
-/// Reads the authorized actor's response through the current confidentiality check.
+/// Reads response bytes only after both labels admit the authenticated principal.
 pub fn status(tx: &Transaction<'_>, id: &str, actor: &str, now: u64) -> Result<Value> {
-    let (cancelled, request_label, response) = tx
+    let (cancelled, request_label, response_label) = tx
         .query_row(
-            "SELECT cancelled,kind,body,response.label,crr_outbox.label FROM crr_outbox
+            "SELECT cancelled,crr_outbox.label,response.label FROM crr_outbox
          LEFT JOIN crr_effect_response AS response USING(id) WHERE id=? AND actor=?",
             params![id, actor],
             |row| {
-                let kind: Option<String> = row.get(1)?;
                 Ok((
                     row.get::<_, bool>(0)?,
-                    row.get::<_, Vec<u8>>(4)?,
-                    kind.map(|kind| {
-                        Ok::<_, rusqlite::Error>(StoredResponse {
-                            kind,
-                            text: row.get(2)?,
-                            label: row.get(3)?,
-                        })
-                    })
-                    .transpose()?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
                 ))
             },
         )
@@ -345,16 +338,19 @@ pub fn status(tx: &Transaction<'_>, id: &str, actor: &str, now: u64) -> Result<V
         .ok_or(Error::Missing)?;
     let facts = [commonfabric_core_kernel::Atom::User(actor.to_owned())];
     let principal = commonfabric_core_kernel::make_principal(now, &facts);
-    let label: Label = serde_json::from_slice(&request_label)?;
-    if !commonfabric_core_kernel::can_access(&principal, &label) {
-        return Err(Error::Missing);
-    }
-    if let Some(StoredResponse { kind, text, label }) = response {
-        let label: Label = serde_json::from_slice(&label)?;
+    for bytes in std::iter::once(&request_label).chain(response_label.iter()) {
+        let label: Label = serde_json::from_slice(bytes)?;
         if !commonfabric_core_kernel::can_access(&principal, &label) {
             return Err(Error::Missing);
         }
-        return Ok(json!({"kind":kind,"text":text}));
+    }
+    if response_label.is_some() {
+        let (kind, body) = tx.query_row(
+            "SELECT kind,body FROM crr_effect_response WHERE id=?",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )?;
+        return Ok(json!({"kind":kind,"text":body}));
     }
     Ok(json!({"kind":if cancelled { "cancelled" } else { "pending" }}))
 }

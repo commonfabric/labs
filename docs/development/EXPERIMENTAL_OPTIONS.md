@@ -3758,8 +3758,18 @@ survives replacement sessions, user guidance for updates and unconfirmed writes,
 and tested behavior through reconnects, repeated reads, and navigation. See
 [client attribution](../../runtime/memory/README.md#client-attribution).
 
+## Compiled row host
+
 The compiled-row fixture server accepts `measure_exports: true` in its private
 `peers.json` configuration. This logs the selected export statement's loaded
 row count, VM steps, and full-scan steps to local stderr for transport tests.
 The option defaults to false and changes neither the peer response nor export
 authorization.
+
+The single-space executable accepts `--private-http-dir DIRECTORY` to serve its
+ordinary HTTP API on a Unix socket. The directory requires owner-only access.
+The fixed port supplies the logical origin and cookie name. With
+`--operator-dir DIRECTORY`, a separate private socket accepts artifact
+installation and reports work counts. The default is a loopback HTTP listener
+with operator access disabled. These options belong to the experimental host
+in `runtime/core/server`.

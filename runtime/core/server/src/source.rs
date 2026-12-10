@@ -1,6 +1,6 @@
 //! Describes the active program and shows its associated compiler input.
 
-use crate::{App, Failure, Result, Store, store::hash};
+use crate::{App, Failure, Program, Result, Store};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -9,62 +9,14 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-struct Source {
-    title: String,
-    text: Option<String>,
-    file: String,
-    display: Value,
-    digest: String,
+fn active<'a>(db: &'a Store, id: &str) -> Result<&'a Program> {
+    db.programs
+        .get(id)
+        .ok_or_else(|| Failure::new(404, "Unknown pattern"))
 }
 
-macro_rules! embedded {
-    ($name:literal,$plan:expr) => {
-        (
-            include_str!(concat!(env!("OUT_DIR"), "/", $name, ".ts")),
-            include_str!(concat!(env!("OUT_DIR"), "/", $name, ".display.json")),
-            $plan,
-        )
-    };
-}
-
-fn active(db: &Store, name: &str) -> Result<Source> {
-    let program = db
-        .programs
-        .get(name)
-        .ok_or_else(|| Failure::new(404, "Unknown pattern"))?;
-    let digest = program.digest.clone();
-    let builtin = match name {
-        "lunch_poll" => Some(embedded!("lunch_poll", crate::LUNCH_POLL_PLAN)),
-        "fabrichat" => Some(embedded!("fabrichat", crate::FABRICHAT_PLAN)),
-        "topics" => Some(embedded!("topics", crate::TOPICS_PLAN)),
-        "home" => Some(embedded!("home", crate::HOME_PLAN)),
-        _ => None,
-    };
-    let (display, text, file) = if let Some(artifact) = db.pattern_artifact(name)? {
-        (
-            artifact.display.unwrap_or(Value::Null),
-            artifact.source,
-            format!("{name}.ts"),
-        )
-    } else if let Some((source, metadata, compiled)) = builtin
-        && hash(compiled.as_bytes()) == digest
-    {
-        (
-            serde_json::from_str(metadata)?,
-            Some(source.to_owned()),
-            format!("row-patterns/playable/{name}.ts"),
-        )
-    } else {
-        (Value::Null, None, format!("{name}.ts"))
-    };
-    let title = display["title"].as_str().unwrap_or(name).to_owned();
-    Ok(Source {
-        title,
-        text,
-        file,
-        display,
-        digest,
-    })
+fn title<'a>(id: &'a str, program: &'a Program) -> &'a str {
+    program.display["title"].as_str().unwrap_or(id)
 }
 
 #[derive(Deserialize)]
@@ -74,11 +26,11 @@ pub(crate) struct Descriptor {
 
 pub(crate) async fn catalog(State(app): State<App>) -> Result<Json<Value>> {
     app.with_store(|db| {
-        let mut patterns = Vec::new();
-        for id in db.programs.keys() {
-            let source = active(db, id)?;
-            patterns.push(json!({"id":id,"title":source.title}));
-        }
+        let patterns = db
+            .programs
+            .iter()
+            .map(|(id, program)| json!({"id":id,"title":title(id, program)}))
+            .collect::<Vec<_>>();
         Ok(Json(json!({"patterns":patterns})))
     })
     .await
@@ -90,19 +42,32 @@ pub(crate) async fn descriptor(
 ) -> Result<Json<Value>> {
     app.with_store(move |db| {
         let id = query.workload;
-        let source = active(db,&id)?;
-        let mut verbs = Vec::new();
-        // The plan defines the accepted verb names. Its display metadata
-        // supplies the scalar form hints checked by the source compiler.
-        if let Some(events) = db.programs[&id].plan["events"].as_object() {
-            for name in events.keys() {
-                let Some(fields) = source.display["verbs"][name]["args"].as_object() else { continue; };
-                let args = fields.iter().map(|(name,field)| json!({"name":name,"type":field["type"],"required":field["required"]})).collect::<Vec<_>>();
-                verbs.push(json!({"name":name,"args":args}));
-            }
+        Ok(Json(describe(&id, active(db, &id)?)))
+    })
+    .await
+}
+
+pub(crate) fn describe(id: &str, program: &Program) -> Value {
+    let mut verbs = Vec::new();
+    // Verb names are drawn from the verified plan.
+    if let Some(events) = program.plan["events"].as_object() {
+        for name in events.keys() {
+            let Some(fields) = program.display["verbs"][name]["args"].as_object() else {
+                continue;
+            };
+            let args = fields
+                .iter()
+                .map(|(name, field)| {
+                    json!({"name":name,"type":field["type"],"required":field["required"]})
+                })
+                .collect::<Vec<_>>();
+            verbs.push(json!({"name":name,"args":args}));
         }
-        Ok(Json(json!({"id":id,"title":source.title,"digest":source.digest,"verbs":verbs})))
-    }).await
+    }
+    json!({
+        "id":id,"title":title(id,program),"digest":program.digest,
+        "verbs":verbs,"template":program.display["template"]
+    })
 }
 
 fn escape(text: &str) -> String {
@@ -113,15 +78,24 @@ fn escape(text: &str) -> String {
 
 pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Result<Html<String>> {
     let requested = name.clone();
-    let Source {
-        title,
-        text,
-        file,
-        digest,
-        ..
-    } = app.with_store(move |db| active(db, &requested)).await?;
-    let text =
-        text.ok_or_else(|| Failure::new(409, "Source for the active plan is unavailable"))?;
+    let (title, text, file, digest) = app
+        .with_store(move |db| {
+            let source = active(db, &requested)?;
+            let text = source
+                .source
+                .clone()
+                .ok_or_else(|| Failure::new(409, "Source for the active plan is unavailable"))?;
+            Ok((
+                title(&requested, source).to_owned(),
+                text,
+                source
+                    .source_file
+                    .clone()
+                    .unwrap_or_else(|| format!("{requested} (installed source)")),
+                source.digest.clone(),
+            ))
+        })
+        .await?;
     let title = escape(&title);
     Ok(Html(format!(
         r#"<!doctype html>

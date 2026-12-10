@@ -57,3 +57,14 @@ export declare function countBy<Row extends object, Field extends keyof Row>(
 
 /** An existing same-relation wire link. The empty string denotes no parent. */
 export type LocalRowLink = string;
+
+/** Describes a template over the pattern's authorized output and exported verbs. */
+export declare function template<Model, Verbs, Element>(
+  render: (values: Model, verbs: Verbs) => Element,
+): Element;
+
+/** Binds a template form's named string fields to an exported verb. */
+export declare function submit<Event>(verb: (event: Event) => void): () => void;
+
+/** Schedules the opt-in local fixture connector at the handler's locked site. */
+export declare function scheduleLoopback(payload: string): void;

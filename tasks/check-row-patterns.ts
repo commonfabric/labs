@@ -9,7 +9,7 @@ const root = join(REPO_ROOT, ROW_PATTERNS_DIR);
 const files = ["playable", "samples"].flatMap((name) => {
   const directory = join(root, name);
   const sources = [...Deno.readDirSync(directory)]
-    .filter((entry) => entry.isFile && entry.name.endsWith(".ts"))
+    .filter((entry) => entry.isFile && /\.tsx?$/.test(entry.name))
     .map((entry) => join(directory, entry.name)).sort();
   if (!sources.length) {
     throw new Error(`No runnable row sources in ${directory}`);
@@ -20,7 +20,7 @@ const files = ["playable", "samples"].flatMap((name) => {
 let failures = 0;
 for (const file of files) {
   const lock = parseFieldLock(
-    JSON.parse(Deno.readTextFileSync(file.replace(/\.ts$/, ".lock.json"))),
+    JSON.parse(Deno.readTextFileSync(file.replace(/\.tsx?$/, ".lock.json"))),
   );
   const result = compilePattern(file, lock);
   if (result.ok) continue;
