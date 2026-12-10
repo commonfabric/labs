@@ -1157,9 +1157,11 @@ such a space at that toolshed, and writes nothing into it.
   the serving runtime reads the record in the home of its space's owner, the
   owner the space's access list resolves (`resolveSpaceOwner`). It reads no
   other home, so a record in someone else's home redirects nothing of this
-  space's. A tenure whose space has no owner, or whose owner's record cannot be
-  read, reads none, and its reads go where they would without one. A change to
-  the record takes effect at the space's next tenure.
+  space's. A space with no owner, or one that owns itself, whose own space cell
+  its members may write, reads no record. A record that cannot be read fails
+  the tenure, as any failed activation does, rather than sending the space's
+  reads through the route. A change to the record takes effect at the space's
+  next tenure.
 - **What the deployment allows.** `SERVER_EXECUTION_HOLDER_ORIGINS` lists the
   origins a record may name, each exact or with a first label of `*`; unset, no
   record is read. A recorded space at an origin the list does not allow is not
@@ -1167,8 +1169,16 @@ such a space at that toolshed, and writes nothing into it.
   the route for it instead. The setting requires owner routing.
 - **Reads.** Every session the serving runtime opens in a recorded space,
   other than in the space it serves, dials the holder instead of the route,
-  once, signed as the serving identity with `actingAs: "space-owner"`, as a
-  routed session opens. Cell reads, watches and SQLite queries ride that
+  signed as the serving identity with `actingAs: "space-owner"`, as a routed
+  session opens. The first dial is made once; a connection that drops later
+  reconnects as any memory client's does.
+- **The holder answers as the owner.** A session open names as its audience
+  the identity of the server that sent its challenge, which a server at a
+  recorded address could take from another server it relays to. The serving
+  runtime signs a holder's open only when that audience is the DID of the
+  owner whose home records it, so the toolshed holding a user's spaces runs
+  under that user's own identity, and a relay can reach no toolshed but the
+  owner's own. Cell reads, watches and SQLite queries ride that
   session, a query carrying its reader as any served foreign query does
   ([sqlite-builtin 04](../sqlite-builtin/04-server-execution-and-transactions.md)).
   A holder that cannot be reached fails the open, and a query on it fails with
@@ -1180,6 +1190,11 @@ such a space at that toolshed, and writes nothing into it.
   nor the route is sent one. Since no session in a recorded space reaches the
   route, the deployment creates no store for it, and the holder refuses a peer
   that only reads an open of a space it does not hold.
+- **What the deployment trusts.** Nothing about the holder: what it returns is
+  the owner's own statement about the space, which reaches the runtimes serving
+  the owner's spaces, and the members of those spaces, and no one else's. The
+  holder learns which recorded spaces are read, the queries run there, and the
+  reader each carries.
 - **What this does not do.** It writes nothing into such a space, reads no
   scoped instance there (the grant-scoped read of
   [protocol.md §2](protocol.md) resolves on the reading process's own server),
