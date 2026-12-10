@@ -46,9 +46,11 @@ What the guides cannot leave to judgment:
   a database, a presence room, or a verb is named in `resourceKinds`, since the
   host cannot tell those from a cell on its own.
 - `guest.js` is `deno bundle` output and is kept in the tree: `main.tsx` reads
-  it as it is, so rebundle after every guest change. A React `guest.tsx` names
-  React's JSX factory in pragmas, because the repository's JSX configuration is
-  the pattern runtime's.
+  it as it is, so rebundle after every guest change. In this repository
+  `deno task bundle-iframe-guests` rebuilds every bundle, and
+  `deno task check-iframe-bundles` fails on a stale one. A React `guest.tsx`
+  names React's JSX factory in pragmas, because the repository's JSX
+  configuration is the pattern runtime's.
 - When the pattern exposes an action as a verb, prefer having the guest send
   that verb an event over making the same change through its own cell writes.
   The general guide's "Optional streams" section covers this, including LLM

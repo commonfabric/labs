@@ -3336,22 +3336,19 @@ export class RuntimeProcessor {
   }
 
   /**
-   * Tells the user's chat manager that the user has joined the FabriChat room
-   * declared by the space `request` names, when it passes vetting, as
-   * `PiecesController.joinVisitedRoom()` says, and returns what was
-   * decided. A user with no Home gets nothing done and no decision: Home is
-   * never created for it, and an existing Home is brought up as any other
-   * bring-up does.
+   * Joins the user to the space `request` names, a space they visit, as
+   * `PiecesController.joinVisitedRoom()` says: Home lists a social space its
+   * catalog holds no entry for, and the user's chat manager is told of the
+   * room the space declares. Returns what came of it. A user with no Home
+   * gets nothing done and no decision: Home is never created for it, and an
+   * existing Home is brought up as any other bring-up does.
    */
   async handleJoinVisitedRoom(
     request: JoinVisitedRoomRequest,
   ): Promise<JoinVisitedRoomResponse> {
     if (!(await this.#homeExists())) return {};
     await this.#ensureHomePattern();
-    const decision = await this.#homeController().joinVisitedRoom(
-      request.space,
-    );
-    return { decision };
+    return await this.#homeController().joinVisitedRoom(request.space);
   }
 
   /**

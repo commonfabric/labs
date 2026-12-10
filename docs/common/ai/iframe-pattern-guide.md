@@ -1090,6 +1090,12 @@ bundle runs the guest as it was. `deno bundle` inlines the guest's imports,
 `@commonfabric/iframe-sandbox/guest` and pinned `npm:` modules among them, into
 the one module the sandbox runs.
 
+In this repository, `deno task bundle-iframe-guests` runs that command for every
+committed `guest.js`, and `deno task check-iframe-bundles`, which continuous
+integration runs, fails on one that differs from what its guest builds now. A
+change to the data model or to `@commonfabric/iframe-sandbox` makes every bundle
+stale, not only one whose guest changed, so rebuild with the task.
+
 A `guest.tsx` names React's JSX factory in pragmas at its top, because the JSX
 settings `deno bundle` reads from the repository's configuration are the
 pattern runtime's, and without the pragmas the bundle draws in that runtime

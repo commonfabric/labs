@@ -476,7 +476,9 @@ describe("join-visited-room", () => {
     it("joins the visitor to the room through their Home's chat manager", async () => {
       const space = await visitedSpace({});
 
-      expect(await controller.joinVisitedRoom(space)).toBe("sent");
+      expect(await controller.joinVisitedRoom(space)).toStrictEqual({
+        decision: "sent",
+      });
       expect(await joinedNow()).toStrictEqual([{ space, named: false }]);
     });
   });

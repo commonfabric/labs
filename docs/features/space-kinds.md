@@ -113,10 +113,14 @@ admits a `loom` offer of a space declaring `loom` or no kind, and refuses one
 of a space declaring another kind, for good. A host that cannot tell the kind
 leaves the offer to be vetted again;
 [the private inbox](private-inbox.md#the-share-intake) describes the intake. The
-labs shell's join of a room the user visits uses the kind to select a locator:
-`fabrichat-room` uses that strict root contract, while every other kind,
-including an undeclared kind, uses the root's explicit `chatRoom` link
-([joining a room the user visits](private-inbox.md#joining-a-room-the-user-visits)).
+labs shell's join of a space the user visits uses the kind twice. It joins a
+space Home's catalog holds no entry for at all, under any kind, as a space of
+the kind it declares, or as a `loom` where it declares none, with the vetting
+that kind's offer gets. And it
+selects the locator of the room the space declares: `fabrichat-room` uses that
+strict root contract, while every other kind, including an undeclared kind,
+uses the root's explicit `chatRoom` link
+([joining a space the user visits](private-inbox.md#joining-a-space-the-user-visits)).
 The declaration may name a room document in the container's own space or a
 foreign standalone room passing the strict root contract. A container's root
 must belong to its own space, but need not use a reserved root address.
