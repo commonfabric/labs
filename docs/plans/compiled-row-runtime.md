@@ -265,7 +265,9 @@ plain JavaScript function, for browsers and for the server; because the
 verifier has shown the function closed, it needs no compartment. The other is
 the reference interpreter, for replay and for differential testing. The two
 are written separately, so that neither repeats the other's mistakes. A native
-executor is a later decision that measurement informs.
+executor is a third back end, and
+[The data plane and native code](#the-data-plane-and-native-code) says where
+it goes and when.
 
 Whatever executes functions is entered once per operator for a batch of rows,
 over columns. It is never entered once per row across a boundary that copies
@@ -397,6 +399,48 @@ write-behind image, in which only the log is synced and tables follow later;
 and a storage engine other than SQLite. The disk layout is judged by four
 targets only: the durable commit, the wake from disk, the read of 100 parked
 spaces, and recovery. Every other target is decided in memory.
+
+### The data plane and native code
+
+The server is divided by what a part does, and the division is the same
+whatever language a part is written in.
+
+- The **data plane** holds rows, the memory image, and indexes. It commits
+  batches, evaluates operators over columns, runs lowered functions, and
+  compares label identifiers.
+- The **control plane** decides policy, compiles and verifies plans, runs
+  legacy nodes, and handles transport and effects.
+
+The control plane enters the data plane once per batch, per commit, or per
+read, and never once per row. Policy reaches the data plane as a table: for
+each pair of label identifiers in use, whether the first may flow to the
+second, and what their join is. A pair the table does not hold stops the
+operation and is put to the control plane. It has no default.
+
+Both planes start in TypeScript. The data plane is the part that may move to
+Rust, as a native library loaded into the server process. It is not
+WebAssembly on the server, because a native library can share memory between
+threads, call SQLite directly, and keep its rows outside the garbage-collected
+heap. Three costs make it likely to move:
+
+- A handler that authors write allocates, and a garbage collection pause is
+  longer than several of the server budgets at the 95th percentile.
+- Two spaces on different threads cannot read each other's column arrays in
+  JavaScript without shared buffers.
+- Reading rows through the SQLite binding costs about a microsecond per row.
+
+The control plane stays in TypeScript. Policy decisions are code held to the
+specification by
+[the correspondence procedure](../development/cfc-spec-correspondence.md), and
+a second implementation of them would be new trusted code. A legacy node needs
+a JavaScript engine. The browser keeps the JavaScript back end in either case.
+
+A part of the data plane moves when two things are true: its counts of work
+are as designed, and the same operation written by hand in JavaScript still
+misses its target at the median or at the 95th percentile. Until then a faster
+language would only hide a mistake in structure. A native part is one more
+back end under [Meaning and execution](#meaning-and-execution): the reference
+interpreter defines what it must do, and the two tests there apply to it.
 
 ### Labels
 
@@ -780,8 +824,8 @@ items are, or may be, semantic gaps. None is assumed in Phase 0.
 Phase 0 builds no compiler, no storage engine, and no native executor. It
 runs hand-written plans over SQLite tables, a memory image, an evaluator, and
 a template renderer, in TypeScript and outside the product's code paths,
-against current `main`. Native code is written only for the check on constant
-factors that the gate describes.
+against current `main`. Rust is written only for the floors and for the check
+on constant factors that the gate describes.
 
 The items below are done in the order listed, apart from the census, which
 runs alongside. A workload is started when the one before it holds its
@@ -807,9 +851,13 @@ work or a target requires it.
 - [ ] **Floors.** For each read and write in [Targets](#targets), the same
       operation written by hand with no engine: an indexed query in SQLite, a
       pass over column arrays in memory, and one transaction with one sync.
-      Every figure the engine reports is shown beside its floor, and an engine
-      figure more than a few times its floor is investigated before anything
-      is built on it.
+      Each is written twice, in JavaScript and in Rust, and run to a median
+      and a 95th percentile, once without allocating and once allocating as a
+      handler would. Every figure the engine reports is shown beside its
+      floor, and an engine figure more than a few times its floor is
+      investigated before anything is built on it. The difference between the
+      two languages' floors, per target, is the evidence for which parts of
+      the data plane move to Rust.
 - [ ] **Census.** A checker built on the existing transformer reports, for
       every reactive callback and handler that `deno task cfcheck` compiles,
       whether it lowers to the IR, and the reason when it does not. It runs
@@ -906,10 +954,10 @@ figure:
   need a legacy node.
 
 A server target can be missed on the TypeScript prototype while its counts of
-work are as designed. That miss is a constant factor of the executor, and the
-same kernel is then measured in a native build before the gate is judged. A
-target that holds only in the native build moves the native executor into
-Phase 2.
+work are as designed. That miss is a constant factor, and the floors say
+whether Rust removes it. The part of the data plane concerned is then built
+in Rust and measured before the gate is judged, and a target that holds only
+in that build moves that part into Phase 2.
 
 If indexed rows alone account for most of the gain, that part is carried
 forward and the compiler, the store, and the renderer are evaluated
@@ -959,9 +1007,11 @@ Each phase ends in something that runs and is measured against the targets.
       and witnesses for freshness, as
       [verifiable execution](../specs/verifiable-execution/README.md)
       describes.
-- [ ] **A native executor**, in Phase 2 if the Phase 0 gate required one, and
-      otherwise if measurement after Phase 3 shows the executor's or the
-      store's own overhead dominating.
+- [ ] **A native data plane**, part by part, as
+      [The data plane and native code](#the-data-plane-and-native-code)
+      describes: in Phase 2 for the parts the Phase 0 gate required, and
+      otherwise when measurement after Phase 3 shows the data plane's own
+      overhead dominating. The control plane does not move.
 
 ## Risks and open questions
 
@@ -975,13 +1025,20 @@ Each phase ends in something that runs and is measured against the targets.
   latency, is not designed here.
 - **Sub-millisecond targets on a JavaScript executor.** A garbage collection
   pause is longer than several of the server budgets, so the paths they cover
-  have to allocate almost nothing. The two-hop join and the wide commit check
-  allow about 100 ns per item and are the most likely to need native code.
+  have to allocate almost nothing. An operator over columns can be written
+  that way. A handler that an author wrote cannot be relied on to, so handler
+  execution is the most likely part to need native code, followed by the
+  two-hop join and the wide commit check, which allow about 100 ns per item.
+- **Two languages in one process.** A native data plane adds a build, a
+  toolchain to pin, and a boundary to keep narrow. A crash in it takes the
+  server process down, and a function implemented on both sides can drift,
+  which the recomputation test has to catch.
 - **Reading another space's memory image from another thread.** A JavaScript
   worker cannot read another worker's arrays unless they are in shared
   memory. The choices are shared column arrays, placing spaces that read each
-  other on one thread, or reading through a second SQLite connection, and the
-  0.3 ms join across two spaces decides among them.
+  other on one thread, reading through a second SQLite connection, or a
+  native data plane that holds every space's image, and the 0.3 ms join across
+  two spaces decides among them.
 - **Sync time.** The durable targets depend on storage that syncs in about a
   millisecond. A developer's laptop may take several times that, so those
   targets are judged on the reference hardware only. On macOS a sync does not
