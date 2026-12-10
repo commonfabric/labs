@@ -52,8 +52,9 @@ interface Outcome {
  * `input` is
  * whatever the caller sent, well formed or not, since what is under test is
  * how each operation refuses what it cannot accept. `broken` runs it against
- * a catalog that holds a malformed entry, and `profiles` hands a registration
- * a recorder whose records are malformed.
+ * a catalog that holds a malformed entry, `stored` against one holding a
+ * receipt whose key is past the bound on a new one, and `profiles` hands a
+ * registration a recorder whose records are malformed.
  */
 const attempt = handler<
   {
@@ -62,21 +63,24 @@ const attempt = handler<
     // deno-lint-ignore no-explicit-any
     input: any;
     broken?: boolean;
+    stored?: boolean;
     profiles?: boolean;
   },
   {
     catalog: Writable<SharedSpaceCatalogStorage>;
     malformed: Writable<SharedSpaceCatalogStorage>;
+    storedCatalog: Writable<SharedSpaceCatalogStorage>;
     records: Writable<SharedSpaceProfileStorage>;
     outcomes: Writable<Record<string, Outcome>>;
   }
->(({ label, op, input, broken, profiles }, {
+>(({ label, op, input, broken, stored, profiles }, {
   catalog,
   malformed,
+  storedCatalog,
   records,
   outcomes,
 }) => {
-  const target = broken ? malformed : catalog;
+  const target = broken ? malformed : stored ? storedCatalog : catalog;
   try {
     if (op === "notice") {
       markSharedSpaceNoticeIn(target, input);
@@ -204,7 +208,13 @@ export default pattern(() => {
   // Records keyed by space are an object; a list is not.
   const records = new Writable<SharedSpaceProfileStorage>([]);
   const outcomes = new Writable<Record<string, Outcome>>({});
-  const run = attempt({ catalog, malformed, records, outcomes });
+  const run = attempt({
+    catalog,
+    malformed,
+    storedCatalog: stored,
+    records,
+    outcomes,
+  });
 
   const registration = { space: ROOM, host: HOST, kind: "loom" };
   const notAnOffer = "not an offer";
@@ -421,12 +431,26 @@ export default pattern(() => {
   });
 
   // A stored receipt is held to storage's limit on a key, in code points, and
-  // not to the bound on a new one, in code units.
-  const assert_stored_key_past_bound_reads = assert(() => {
+  // not to the bound on a new one, in code units, whether it is read or its
+  // offer is registered again.
+  const action_replay_stored_key_past_bound = action(() => {
+    run.send({
+      label: "offer-key-past-bound-replayed",
+      op: "register",
+      input: {
+        ...registration,
+        offer: { from: SENDER, id: idStorablePastKeyBound },
+      },
+      stored: true,
+    });
+  });
+  const assert_stored_key_past_bound = assert(() => {
     const key = JSON.stringify([SENDER, idStorablePastKeyBound]);
     return key.length === 1026 && [...key].length === 978 &&
       isSharedSpaceCatalog(stored.get()) &&
-      stored.get().offers[key]?.id === idStorablePastKeyBound;
+      stored.get().offers[key]?.id === idStorablePastKeyBound &&
+      outcomeOf(outcomes, "offer-key-past-bound-replayed")?.status ===
+        "existing";
   });
 
   // None of the refusals wrote anything.
@@ -455,7 +479,8 @@ export default pattern(() => {
       { assertion: assert_notice_marks },
       { action: action_offer_key_bound },
       { assertion: assert_offer_key_bound },
-      { assertion: assert_stored_key_past_bound_reads },
+      { action: action_replay_stored_key_past_bound },
+      { assertion: assert_stored_key_past_bound },
     ],
   };
 });

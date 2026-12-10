@@ -255,14 +255,15 @@ const OFFER_KEY_MAX_LENGTH = 1024;
 
 /**
  * Returns the offer identity shared by all collection consumers, the key a
- * receipt and a notice mark are filed under.
+ * receipt and a notice mark are filed under. The key's length is not bounded
+ * here, so a key already filed is found whatever its length; a new one is
+ * held to {@link OFFER_KEY_MAX_LENGTH} where it is filed.
  *
- * @throws When `from` is not a well-formed DID, `id` is empty or longer than
- *   320 characters, or the key the two make is longer than
- *   {@link OFFER_KEY_MAX_LENGTH}.
+ * @throws When `from` is not a well-formed DID, or `id` is empty or longer
+ *   than 320 characters.
  */
 export function sharedSpaceOfferKey(from: string, id: string): string {
-  const key = newOfferKeyOf(from, id);
+  const key = offerKeyOf(from, id);
   if (key === undefined) {
     throw new TypeError("Catalog offer requires a sender DID and stable ID.");
   }
@@ -373,8 +374,7 @@ function readSharedSpaceProfiles(
 /**
  * The key a receipt or a notice mark from `from` under `id` is filed under, or
  * `undefined` when `from` is not a well-formed DID or `id` is not an `id` an
- * offer may carry. The key's length is not bounded here; see
- * {@link newOfferKeyOf}.
+ * offer may carry. The key's length is not bounded here.
  */
 function offerKeyOf(from: unknown, id: unknown): string | undefined {
   return isWellFormedDID(from) && boundedString(id, 320)
@@ -383,15 +383,11 @@ function offerKeyOf(from: unknown, id: unknown): string | undefined {
 }
 
 /**
- * Like {@link offerKeyOf}, except that it also returns `undefined` for a key
- * longer than {@link OFFER_KEY_MAX_LENGTH}, which is no key to file a new
- * receipt or notice mark under.
+ * Whether `key` may be filed as a new receipt's or notice mark's key: it is no
+ * longer than {@link OFFER_KEY_MAX_LENGTH}.
  */
-function newOfferKeyOf(from: unknown, id: unknown): string | undefined {
-  const key = offerKeyOf(from, id);
-  return key !== undefined && key.length <= OFFER_KEY_MAX_LENGTH
-    ? key
-    : undefined;
+function isNewOfferKeyWithinBound(key: string): boolean {
+  return key.length <= OFFER_KEY_MAX_LENGTH;
 }
 
 /** Whether a value has the record shape a catalog accepts. */
@@ -538,8 +534,9 @@ function membershipAction(
  *
  * @throws When `input` is not a valid registration, when it names a profile
  *   and there is no `recorder`, when `catalog` holds something other than a
- *   valid catalog, or when `recorder.records` holds something other than a
- *   record keyed by space.
+ *   valid catalog, when `recorder.records` holds something other than a
+ *   record keyed by space, or when it names an offer with no receipt yet whose
+ *   key is longer than {@link OFFER_KEY_MAX_LENGTH}.
  */
 export function registerSharedSpaceIn(
   catalog: Writable<SharedSpaceCatalogStorage>,
@@ -569,6 +566,9 @@ export function registerSharedSpaceIn(
   }
   const key = offer && sharedSpaceOfferKey(offer.from, offer.id);
   const receipt = key === undefined ? undefined : stored.offers[key];
+  if (key !== undefined && !receipt && !isNewOfferKeyWithinBound(key)) {
+    throw new TypeError("Catalog offer requires a sender DID and stable ID.");
+  }
   if (
     receipt &&
     (receipt.space !== space || receipt.host !== host ||
@@ -893,16 +893,18 @@ export function retitleSharedSpaceIn(
 
 /**
  * Whether `value` is a notice mark {@link markSharedSpaceNoticeIn} takes: a
- * sender DID and an `id` an offer may carry, which together make a key
- * {@link sharedSpaceOfferKey} returns, and a `sharedAt` that is a nonnegative
- * integer.
+ * sender DID and an `id` an offer may carry, whose key
+ * ({@link sharedSpaceOfferKey}) is no longer than
+ * {@link OFFER_KEY_MAX_LENGTH}, whether or not a mark is already filed under
+ * it, and a `sharedAt` that is a nonnegative integer. It reads no catalog, so
+ * a caller can ask it before marking.
  */
 export function isSharedSpaceNoticeMark(
   value: unknown,
 ): value is SharedSpaceNoticeMark {
-  return plainObject(value) &&
-    newOfferKeyOf(value.from, value.id) !== undefined &&
-    admissionTime(value.sharedAt);
+  if (!plainObject(value) || !admissionTime(value.sharedAt)) return false;
+  const key = offerKeyOf(value.from, value.id);
+  return key !== undefined && isNewOfferKeyWithinBound(key);
 }
 
 /**
