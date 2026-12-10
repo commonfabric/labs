@@ -83,9 +83,14 @@ _lock_: a file beside the pattern's source, committed with it.
   to update the lock, and the change to the lock is then part of the
   reviewed change. A compiler change that would renumber an unchanged
   pattern fails the same check.
-- **PLAN-12.** A site is identified by the declaration that contains it and
-  its ordinal among the sites of that declaration, and never by a line or a
-  column. Adding a comment or reformatting changes no site.
+- **PLAN-12.** A site has a permanent identifier that the lock records
+  ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
+  its entry by the declaration that contains it and by what the site
+  allocates or applies. The identifier is never taken from the site's
+  position among other sites, a line, or a column, so adding, removing, or
+  moving another site in the same declaration changes no site's identifier
+  (DATA-64). Where two sites of one declaration cannot be told apart, the
+  compiler reports them, and the author says which entry each continues.
 
 What a change to the lock does to stored rows is decided by
 [Lifecycle and migration](13-lifecycle-and-migration.md).
@@ -128,7 +133,7 @@ struct Plan {
 | Handlers | For each handler: its function, its event and result types, its state references, whether it is an exported verb, and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
-| Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings | The client, and the server when it fills a first frame |
+| Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
 | Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
 | Policies | The portable policy representation of every declaration | The kernel |
 | Label derivations | For each operator output column, each element's existence, each handler write, each effect request, and each function result: an expression over the labels of its inputs | The verifier, the executor |
@@ -362,11 +367,11 @@ The instructions, by group:
   assertion", which is one of the fixed faults that
   [Core execution](04-core-execution.md) lists. It is what `throw` lowers
   to. The reason is a string value and is an observation with a label.
-- **PLAN-40.** An `if`, a `switch`, or a loop may carry a _narrowing
-  list_: every value and local that any of its arms assigns. It is a request
-  to end the branch's contribution to the branch label where the construct
-  ends, and the verifier accepts it only when the list is complete on every
-  path (LABEL-31). A construct with no list keeps the reference rule.
+- **PLAN-40.** No construct ends a branch's contribution to the branch
+  label. The representation has no field that says so, and the rule of the
+  reference interpreter, that the branch label never shrinks (D12), is the
+  only rule for the reference interpreter, the executor, and the static
+  flow check (LABEL-31).
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues
@@ -383,7 +388,11 @@ The instructions, by group:
   execution profile. A run with the same inputs is charged the same fuel in
   both builds.
 - **PLAN-44.** Recursion is permitted and is bounded by fuel and by a call
-  depth in the execution profile.
+  depth in the execution profile. A call to a function in a cycle is
+  checked as any call is, against the callee's declared types, reads,
+  writes, and label derivation (PLAN-45), so the verifier iterates to no
+  fixed point (CORE-30). A call chain in a diagnostic lists a function of a
+  cycle once.
 
 ### Label derivations and declared effects
 
@@ -489,6 +498,15 @@ error: this write to a field anyone in the space may read reveals whether
   | Allowed | The same, and the kernel allows the flow | The site compiles, and its pairs are known before the handler runs (LABEL-21) |
   | Decided at run time | A term depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the ceiling of a sink, or is `Dynamic` | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
 
+- **PLAN-87.** A field has two declared labels, and the analysis keeps them
+  apart, as the authoring types define them. The _declared floor_ is what
+  `Confidential` gives: every value read from the field carries at least
+  it. The _write ceiling_ is the floor joined with what
+  `MaxConfidentiality` allows: a value written to the field has a label
+  that flows to it. A flow into a field is checked against the write
+  ceiling, and "the destination's label" in PLAN-78 and PLAN-84 means that.
+  A relation whose floor is public and whose ceiling is a team's label
+  takes a value with the team's label.
 - **PLAN-79.** The verdict is the kernel's. The compiler passes the
   derivations and the declared policies, in the portable policy
   representation, to the kernel's flow decision
@@ -564,8 +582,12 @@ know about a plan without reading its body.
   crate and independent of any compiler: sections in a fixed order, lists in
   the order this module gives them meaning, maps sorted by key bytes, each
   integer in one minimal form, each `Number` constant as its bits, and
-  strings as UTF-8 with no normalization. A decoder refuses bytes that are
-  not canonical.
+  strings in the stored encoding of CORE-80, with no normalization. That
+  encoding gives an unpaired surrogate bytes of its own, so two string
+  constants that the language tells apart never have the same bytes. An
+  encoder that replaces an unpaired surrogate, as the platform's UTF-8
+  encoder does, is not used. A decoder refuses bytes that are not
+  canonical.
 - **PLAN-56.** A plan's identity is the SHA-256 hash of the canonical
   encoding of every section except `debug`. It covers what executes, the
   policies, the interface, the format version, and the execution profile.
@@ -716,6 +738,10 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
 | A flow the declarations forbid is found only when an event is refused at run time, and the refusal does not say which read caused it | PLAN-76 to PLAN-82, LABEL-88 | T-PLAN-19, T-PLAN-20, T-LABEL-28 | B-171, B-172 |
 | A check done ahead of time and the check done at run time are two implementations of one decision, and they disagree | PLAN-79, PLAN-83, CORE-99 | T-PLAN-21 | B-173, B-053 |
 | A query's membership, order, or count carries what its values do not, and no check names the predicate that carried it | PLAN-48, PLAN-84 | T-PLAN-22 | B-174 |
+| A site is numbered by its position in a declaration, so adding one above it moves another site's state to it | PLAN-12 | T-LIFE-1 | D-026 |
+| Two string constants that differ only in an unpaired surrogate get the same canonical bytes, and two plans get one hash | PLAN-55 | T-PLAN-23 | D-011 |
+| A branch's label is dropped at the join on the evidence of a list of assigned values, and an early return, a fault, a value changed in place, or a difference in fuel leaks the condition | PLAN-40 | T-CORE-4 | D-017 |
+| A destination has one declared label, so a field whose floor is public and whose ceiling is a team's refuses the team's writes | PLAN-87 | T-PLAN-19 | D-018 |
 
 ## Tests
 
@@ -817,6 +843,11 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
 - **T-PLAN-22. What a query reveals.** A count, a filter, and an order over
   confidential rows, each reaching an output everyone may read, produce a
   diagnostic that names the aggregate, the predicate, or the order key.
+- **T-PLAN-23. Strings in the canonical encoding.** Two plans that differ
+  only in one string constant, an unpaired surrogate in one and the
+  replacement character in the other, have different canonical bytes and
+  different hashes, in the compiler, the native build, and the WebAssembly
+  build. Each constant decodes to the string it was.
 
 ## Interfaces to other modules
 

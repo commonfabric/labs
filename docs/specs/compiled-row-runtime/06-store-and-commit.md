@@ -328,7 +328,12 @@ handler's fuel is bounded, so the time one batch can take is bounded.
   state. The senders still hold their events and send them again.
 - **STORE-29.** A shared allocator, such as a counter that numbers orders
   for people to read, is a row that a handler increments. It is application
-  data and is not the identity of anything.
+  data and is not the identity of anything. Its value carries the label of
+  everything the handler read or branched on before the increment
+  (LABEL-81), so a handler that has read a confidential row cannot advance
+  a public sequence, at the creation of a row or anywhere else. A pattern
+  that numbers rows of more than one confidentiality keeps a sequence for
+  each.
 - **STORE-30.** Nothing is written at a commit that is not listed in
   STORE-26. In particular no view output, template, diagnostic, or
   session-scope row is written.

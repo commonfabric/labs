@@ -285,9 +285,14 @@ source.
   the function reads. A function whose derivation the verifier does not
   check is marked, and the executor computes its labels dynamically by the
   reference rule (LABEL-20).
-- **CORE-48.** A narrowing of the branch label is accepted only when the
-  plan lists every value either arm assigns and the verifier confirms the
-  list on every path (LABEL-31).
+- **CORE-48.** Nothing narrows the branch label (PLAN-40). The executor's
+  branch label equals the reference interpreter's at every point of a run,
+  which CORE-67 compares.
+- **CORE-101.** For each event binding of a template, the lookups, the
+  session-scope fields, and the mark that says it can be predicted are
+  checked against the bound handler: the lookups listed are the ones its
+  body performs, and the fields listed are the session-scope fields it
+  reads.
 
 **Resources**
 
@@ -695,8 +700,8 @@ which CORE-20, CORE-21, and CORE-61 remove.
   to a slot of another type, a layout with reordered slots, a handler whose
   body writes a relation it does not declare, a function with one parameter
   more than its entry states, a label derivation narrower than the
-  conservative join, and a narrowing whose list of assigned values omits
-  one.
+  conservative join, and an event binding whose listed lookups omit one
+  its handler performs.
 - **T-CORE-3. Nothing taken on trust.** A plan whose body was changed and
   whose stated hash was not is rejected. A plan whose authorization fields
   disagree with its policy section is rejected. No entry point accepts a

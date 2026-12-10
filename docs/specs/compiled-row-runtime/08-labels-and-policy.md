@@ -166,9 +166,13 @@ Checks run in four places:
   label identifier as they happen. A written row takes its label from its
   handler's derivation. Where a derivation is static, the pairs are known
   before the handler runs.
-- **LABEL-22.** An integrity floor is checked against the class of record a
-  write site produces, which the plan fixes, and not against each row's
-  record, unless the requirement depends on the row.
+- **LABEL-22.** An integrity floor is checked against the integrity record
+  a write produces. Two rows written at one site can produce different
+  records, because stored integrity is derived from the values that were
+  read (LABEL-71). The check is therefore made for each distinct pair of
+  produced record and requirement, and memoized on that pair with the
+  policy and grant positions (LABEL-5). Rows of a batch that produce one
+  record are checked once.
 - **LABEL-23.** The verdict on a commit is reached before anything is
   written. A refused event writes nothing but its outcome.
 - **LABEL-71.** The commit check receives what the run computed: its final
@@ -189,8 +193,9 @@ Checks run in four places:
   missing time, and missing context for evidence.
 - **LABEL-75.** Every input of a decision comes from stored state or from
   the authenticated session: a principal's clearance and integrity, a
-  row's labels, the ceiling of a write from the declared schema, the
-  partition a read includes, and the lattice from the dictionary. None is
+  row's labels, the declared floor and the write ceiling of a field from
+  the declared schema (PLAN-87), the partition a read includes, and the
+  lattice from the dictionary. None is
   a parameter of a request, an operand a compiler chose, a value a host
   passes in, or a field of an object a caller holds. No argument selects
   an exemption from a check.
@@ -238,11 +243,15 @@ the meaning. In summary:
   assigned it. A value that an untaken arm would have assigned, an early
   return, and a failed assertion are therefore all covered.
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
-  narrowing. It is admitted as an optimization only when the compiler lists
-  every value either arm assigns, the executor raises those values' labels
-  at the join, and the verifier checks that the list is complete on every
-  path. The depth of a control stack is not evidence: two paths that reach a
-  branch at the same depth can carry different labels.
+  narrowing, and this design has none (PLAN-40). A list of the values the
+  arms assign is not enough to make one sound: an arm that returns, faults,
+  or leaves an outer block assigns nothing and still tells an observer
+  which way the branch went, a local array, `Map`, or `Set` is changed in
+  place without an assignment, and two arms that cost different fuel
+  differ in whether a later step runs. The depth of a control stack is not
+  evidence either: two paths that reach a branch at the same depth can
+  carry different labels. A narrowing rule is a row of
+  [Rulings needed](#rulings-needed).
 - **LABEL-80.** A test for whether a row is present carries the same label
   whether it finds the row or not: the label of the key, joined with the
   existence label the relation declares for rows the test could match.
@@ -485,6 +494,8 @@ requirements are changed to say so when this engine implements D13.
 | An outbox entry is sent with no check of its label against the sink's ceiling | LABEL-8, and the outbox rules of [Effects and agents](10-effects-and-agents.md) | T-LABEL-21 | C-104 |
 | Nothing shapes or batches delivery, handlers read a millisecond clock, and a document claims timing bounds that no code implements | LABEL-54 to LABEL-60, LABEL-68, LABEL-87 | T-LABEL-16 | C-105, A-427 to A-430 |
 | A refusal says only that a write was refused, so its author cannot find the read that caused it, or it names the cause to a caller who may not read it | LABEL-88, LABEL-33 | T-LABEL-28 | B-172 |
+| An integrity floor is checked once for a write site, and a row whose values came from an unverified source passes with the rest | LABEL-22 | T-LABEL-9 | D-019 |
+| A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | The ruling on writes into a user-scope field | T-LABEL-28 | D-018 |
 
 ## Tests
 
@@ -630,6 +641,9 @@ its ruling.
 | Item | Why it needs a ruling |
 | --- | --- |
 | The plan verifier as the trusted component for flow precision | §8.9.1 requires the component asserting a label narrower than the conservative join to be trusted |
+| A write into a user-scope or session-scope field of a value read from a confidential shared row | The value's label and the partition's label are not comparable. Refusing the write refuses every bookmark, draft, and per-row flag on a confidential row. Storing the value under the partition's label alone leaves it readable after its owner loses access to the shared row. Storing it under the join of both, when the acting principal is cleared for the value, is proposed and is not in the specification. |
+| Which exchange rules run when a boundary check is given evidence bound to a value | A discharge bound to a value (LABEL-27, LABEL-76) adds a fact about that value at the commit check. The rules that the evaluation of a read applies to a value would have to run there too, or the discharge matches nothing. Which rules run at which stage is the specification's to say. |
+| Ending a branch's contribution to the branch label | Not part of this design (LABEL-31). A rule would have to be given for the reference interpreter and would have to cover early exits, faults, fuel, and local values changed in place. |
 | Labels on rows and columns in place of paths in a document | The envelope of §4.6.4 is defined over paths |
 | Statements, acceptance rules, and private statements kept in the issuer's partition | §8.5 and §8.17 cover collections and row-set reads, not a set formed across issuers and partitions. A reader's permission is not inferred from where a row is stored. |
 | Fields of a joined annotation keeping separate labels | The claim that a subject's integrity is unaffected needs to follow from §8.6 |
@@ -668,8 +682,11 @@ its ruling.
   gives the site and its influences to a caller who may read what the
   refusal depends on. What an author who may not read it can be told is
   open.
-- **Whether a narrowing at the end of a branch is worth its proof** under
-  LABEL-31 is decided by measurement of how many checks it removes.
+- **How much a branch label that never shrinks costs authors.** With no
+  narrowing (LABEL-31), every write after a branch on a confidential value
+  carries that value's label. The language lane's record of the static
+  flow check over the existing patterns shows how many sites this refuses,
+  and that count decides whether a narrowing rule is asked for.
 - **Viewers that share nothing.** When every row's label derives from its
   own data, each viewer's first screen and each `skip` aggregate is computed
   per viewer. How common that is in the pattern corpus is not known.
