@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-# CORE-17. The cold-open budget and its assumptions are in README.md.
+# CORE-17 scaffold guard. README.md defines how the owner sets the ceiling.
 ceiling_bytes=250000
 wasm_path="${1:-target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm}"
 wire_bytes=$(gzip -n -9 -c -- "$wasm_path" | wc -c)

@@ -27,25 +27,24 @@ The workspace keeps Rust's target panic strategies. A native release can unwind
 to the server boundary required by CORE-76. A browser trap ends its WebAssembly
 instance under CORE-77.
 
-## Proposed browser size ceiling
+## Browser size ceiling
 
-The provisional CORE-17 ceiling is **250,000 gzip-compressed bytes** for the
-release browser `.wasm`. It requires owner agreement before M1.
+The size gate currently uses a provisional scaffold guard of **250,000
+gzip-compressed bytes**. The latency table provides no basis for choosing a byte
+ceiling. The
+[cold-open budget](../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md#what-the-end-to-end-budgets-leave)
+allows 250 ms at the median and spends 50 ms on the one round trip. The
+remaining 200 ms is shared by waking the space, computing and delivering the
+first screen, compiling the browser module, and rendering. The table assigns no
+fixed portion of that interval to transfer.
 
-- The
-  [cold-open target](../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md#end-to-end-targets)
-  gives 250 ms at the median and fixes the round trip at 50 ms.
-- The proposal reserves a further 50 ms for server work, browser compilation,
-  and rendering. That leaves 150 ms for transfer at an assumed 20 Mbit/s
-  effective throughput, or 375,000 bytes, using decimal units.
-- An assumed 125,000 compressed bytes cover the shell assets, session data,
-  templates, and first-screen content fetched alongside the core. That leaves
-  250,000 bytes for the browser module.
+Measure on the intended Home and room with an empty core cache. Record effective
+throughput, when transfer overlaps server or client work, and the compressed
+bytes for the shell assets, session data, templates, and rows delivered on the
+same path. The remaining transfer budget and bytes determine a possible core
+allowance for each workload. Use the tighter case when proposing a ceiling.
 
-Run the cold-open measurement on the intended Home and room with an empty core
-cache. Record the bytes transferred for the rest of the first screen under the
-target's shell-cache conditions and measure effective throughput and time
-outside transfer. Use the slower case to verify the allowance before the owner
-approves the ceiling. The size gate measures the browser module with
-`gzip -n -9`. When the host ships it, verify the on-wire compression against the
-same sample build.
+The owner must agree to the measured allowance before engine code starts. Once
+that happens, record the agreed ceiling and set the gate to that number. The
+gate measures the module with `gzip -n -9`. Verify on-wire compression against
+the same sample build when the host ships it.
