@@ -12,6 +12,7 @@
     "./base/json",
     "./base/logger",
     "./base/pattern-contract",
+    "./base/pattern-language",
     "./base/platform",
     "./base/text",
     "./base/data-model",
