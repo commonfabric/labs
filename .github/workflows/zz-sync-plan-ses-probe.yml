@@ -51,6 +51,18 @@ jobs:
           git diff --stat
           grep -n '^  reporting:\|^  errorTaming:' "$f"
 
+      - name: 🧪 Run the plan step once directly, printing SES's report
+        timeout-minutes: 10
+        working-directory: ${{ env.CHECKOUT }}
+        run: |
+          deno run --frozen --allow-read --allow-write --allow-env --allow-net \
+            --allow-ffi --allow-run=git runtime/pattern-index/sync-plan.ts \
+            --repo-root . --program-root patterns \
+            --include 'patterns/examples/cf-checkbox-cell/**' \
+            --out "$RUNNER_TEMP/plan.json" 2>&1 | tee "$RUNNER_TEMP/plan.log"
+          echo "--- SES removals:"
+          grep -n "Removing\|NotSerializable\|URLSearchParams" "$RUNNER_TEMP/plan.log" || echo "none"
+
       - name: 🧪 Run the sync-plan test ten times
         timeout-minutes: 25
         working-directory: ${{ env.CHECKOUT }}/runtime/pattern-index
