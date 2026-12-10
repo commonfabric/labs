@@ -24,10 +24,12 @@ and `confidential.tsx`, return only their own `expenses` and `budgets`.
 
 ## What the proof reports
 
-`apps/budget-tracker/data-view.tsx` over its one baseline,
-`20260729T020824Z-vZ6FzGnFLVYnNW-2`, blames the single path
+`apps/budget-tracker/data-view.tsx` over the one baseline recorded before this
+change, `20260729T020824Z-vZ6FzGnFLVYnNW-2`, blames the single path
 `result.spentByCategory`: the recorded contract declared a record of numbers
-there, and a list is not one. No other pattern's contract moved.
+there, and a list is not one. No other pattern's contract moved. The new
+contract is recorded as the data view's second baseline,
+`20261210T213333Z-vaDOEmn05NFF4YK6`.
 
 ## What happens to a piece holding the old shape
 
