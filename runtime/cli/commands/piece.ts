@@ -2787,10 +2787,10 @@ export const piece = targetOptions(
 --expect makes the update conditional on the pattern a caller read ('cf piece
 inspect --pattern-identity --json' or 'cf piece getsrc --json' reports it): a
 piece on another pattern when the update reads it, or whose source any other
-write changes between that read and the commit, is refused, writing nothing,
-with exit status 3. A serving deployment whose runtime predates this refuses the
-second case as a failure, with exit status 1. --json prints the update's
-receipt as JSON.`),
+write changes between that read and the commit, is refused, leaving the
+piece's source as it was, with exit status 3. A serving deployment whose
+runtime predates this refuses the second case as a failure, with exit status
+1. --json prints the update's receipt as JSON.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
@@ -6283,8 +6283,9 @@ export function setsrcReceiptJson(update: PieceSourceUpdate): {
 /**
  * Applies `piece setsrc` and renders the receipt returned by the commit, as
  * JSON under `--json`. A piece off the `--expect` pin ends the command with
- * {@link PIN_REFUSED_EXIT_CODE} and one line on stderr, having written
- * nothing.
+ * {@link PIN_REFUSED_EXIT_CODE} and one line on stderr, with the piece's
+ * source as it was; the program the update carried may already be stored in
+ * the space.
  */
 export async function applyPieceSourceCommandAction(
   options: PieceCLIOptions,
