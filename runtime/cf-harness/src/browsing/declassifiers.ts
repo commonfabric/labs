@@ -117,8 +117,16 @@ export type SiteOf = (
   hosts: readonly string[],
 ) => Promise<readonly (string | null)[]>;
 
-/** The declassifiers there are. */
-export type Declassifier = "site-correspondence" | "my-identity" | "called-for";
+/**
+ * The declassifiers there are. The first three decide from a hit's facts;
+ * `stated-need` releases the value of a need an agent stated for one site
+ * (`needs.ts`).
+ */
+export type Declassifier =
+  | "site-correspondence"
+  | "my-identity"
+  | "called-for"
+  | "stated-need";
 
 /** A hit a declassifier released. */
 export interface ReleasedHit {

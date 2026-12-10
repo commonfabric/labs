@@ -34,6 +34,7 @@ export { codePointCountOf } from "./codePointCountOf.ts";
 export { hasOnlyKeys } from "./hasOnlyKeys.ts";
 export { isCodecTypeTag } from "./isCodecTypeTag.ts";
 export { isInterchangeTag } from "./isInterchangeTag.ts";
+export { isWithinCodePointLimit } from "./isWithinCodePointLimit.ts";
 export { CodecRegistry } from "./CodecRegistry.ts";
 export { BaseCodecAct } from "./BaseCodecAct.ts";
 export { BaseCodecEngine } from "./BaseCodecEngine.ts";

@@ -30,7 +30,6 @@ import { type ACL, isACLUser, isCapability } from "@commonfabric/memory/acl";
 import type { MemorySpace } from "@commonfabric/memory/interface";
 import {
   isDeletedSpaceError,
-  isFirstHandshakeFailure,
   type PresenceEvent,
   type PresenceMembership,
 } from "@commonfabric/memory/v2/client";
@@ -65,6 +64,7 @@ import {
   removeFromSocialSpace,
   type ShareIntake,
   socialSpaceOf,
+  spaceReadFailure,
 } from "@commonfabric/piece/ops";
 import type { RuntimeOptions } from "@commonfabric/runner";
 import {
@@ -3796,12 +3796,8 @@ export class RuntimeProcessor {
    * otherwise read as one with no root, which an owner goes on to create.
    */
   #throwIfUnreadable(space: MemorySpace): void {
-    const storage = this.#runtime.storageManager;
-    const denied = storage.spaceAccessError?.(space) ??
-      storage.authorizationError?.(space);
-    if (denied !== undefined) throw denied;
-    const sessionError = storage.spaceSessionError?.(space);
-    if (isFirstHandshakeFailure(sessionError)) throw sessionError;
+    const failure = spaceReadFailure(this.#runtime, space);
+    if (failure !== undefined) throw failure;
   }
 
   /**

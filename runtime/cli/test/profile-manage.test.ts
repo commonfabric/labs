@@ -17,6 +17,7 @@ import {
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { Identity } from "@commonfabric/identity";
 import { isWellFormedDID } from "@commonfabric/identity/did";
+import { firstHandshakeFailedError } from "@commonfabric/memory/v2/client";
 import {
   type Cell,
   getDerivedInternalCellLink,
@@ -452,6 +453,58 @@ describe("profile management", () => {
   describe("listProfiles()", () => {
     it("returns no profiles for a person who has none", async () => {
       expect(await listProfiles(CONFIG, { loadPieces })).toEqual([]);
+    });
+
+    describe("for a home space its runtime could not read", () => {
+      /**
+       * Lists the profiles of a home whose runtime holds none of it and whose
+       * session the storage manager reports as ended with `sessionError`, and
+       * returns what the listing rejected with, or `undefined`.
+       */
+      async function listingFailure(sessionError: Error): Promise<unknown> {
+        // A runtime that read none of the home space holds none of it, so
+        // this one reads an empty store of its own.
+        const storage = EmulatedStorageManager.emulate({ as: signer });
+        using _sessionError = stub(
+          storage,
+          "spaceSessionError",
+          () => sessionError,
+        );
+        const unread = new Runtime({
+          moduleByteCache,
+          apiUrl: new URL(import.meta.url),
+          storageManager: storage,
+        });
+        const pieces = new PiecesController(
+          { as: signer, space },
+          unread,
+          { deferSpaceCellSync: true },
+        );
+        const failure = await listProfiles(CONFIG, {
+          loadPieces: () => Promise.resolve(pieces),
+        }).then(() => undefined, (error: unknown) => error);
+        await storage.close();
+        return failure;
+      }
+
+      it("rejects with the failed first handshake when its connection never reached the space", async () => {
+        const unreachable = firstHandshakeFailedError(
+          5,
+          "wss://memory.test/",
+          new Error("getaddrinfo ENOTFOUND memory.test"),
+        );
+
+        expect(await listingFailure(unreachable)).toBe(unreachable);
+      });
+
+      it("rejects with the session's revocation when the server requires a client update", async () => {
+        const revoked = Object.assign(new Error("Client update required"), {
+          name: "SessionRevokedError",
+          clientUpdateRequired: true,
+        });
+
+        expect(await listingFailure(revoked)).toBe(revoked);
+      });
     });
 
     it("returns no profiles, creating no home, when the identity's home is not there", async () => {

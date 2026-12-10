@@ -95,7 +95,7 @@ const INPUT_SCHEMA: JSONSchema = {
       type: "array",
       items: { type: "string" },
       description:
-        "For a logged-in agent: value references from loom_search_released for its session's site, which it may read, without scrolling, to answer; for example a code inside a message the site sent.",
+        "Value references the agent may read. For a research agent: values state_need released to the task, which your question names by their references, such as a postal code to search near. For a logged-in agent: values from loom_search_released for its session's site, which it reads without scrolling, such as a code inside a message the site sent.",
     },
   },
   required: ["role", "session", "question", "answer"],
@@ -165,11 +165,23 @@ export const askAgentTool: HarnessToolDefinition<
           "not_allowed",
         );
       }
-      if (tokens.length > 0) {
-        return refuse(
-          "a research agent is handed no value of the person's",
-          "not_allowed",
-        );
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/125
+      // A research agent is handed only what was released to the task: the
+      // value of a stated need, which its sessions may send to any site.
+      const handed: { token: string; released: BrowsingValueRef }[] = [];
+      for (const token of tokens) {
+        const released = sessions.valueRef(token);
+        if (
+          released === undefined || released.release.site !== null ||
+          released.value === undefined ||
+          !sessions.holdsConsent(released.release.intentId)
+        ) {
+          return refuse(
+            "a research agent is handed only values state_need released to the task, under consent this run holds",
+            "not_allowed",
+          );
+        }
+        handed.push({ token, released });
       }
       if (typedAnswerSchemaHas(schema, "node-ref")) {
         return refuse(
@@ -177,13 +189,29 @@ export const askAgentTool: HarnessToolDefinition<
           "not_allowed",
         );
       }
-      if (!browsingReleasableToResearch(asked, sessions.task)) {
+      const shown = handed.flatMap(({ released }) => released.confidentiality);
+      if (
+        !browsingReleasableToResearch([...asked, ...shown], sessions.task)
+      ) {
         return refuse(
           "a research agent's session sends its question to the sites it visits, and you hold what you read in the person's accounts or data",
           "not_allowed",
         );
       }
-      spec = { role, session, question, schema };
+      spec = {
+        role,
+        session,
+        ...(shown.length > 0 ? { shown } : {}),
+        question: handed.length === 0 ? question : [
+          question,
+          "",
+          "Values of the person's that the question names by reference, released for this task:",
+          ...handed.map(({ token, released }) =>
+            `${token}: ${JSON.stringify(released.value)}`
+          ),
+        ].join("\n"),
+        schema,
+      };
     } else if (role === "logged-in") {
       if (record.kind !== "locked-down" || record.site === null) {
         return refuse(

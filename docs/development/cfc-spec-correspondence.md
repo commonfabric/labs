@@ -669,6 +669,63 @@ instrument details if they have them, and not require a hand-off for that." It
 admits more at the strict default, with no default-off dial, so it does not
 satisfy step 4 above. It stands until the specification follows.
 
+The rules for releasing what a task needs
+(`runtime/cf-harness/src/browsing/needs.ts`) implement
+[specs#125](https://github.com/commonfabric/specs/pull/125), §13.13.19.13, which
+merged after the snapshot's pin. Its deciding sites carry the `SPEC-PENDING`
+marker until the snapshot is regenerated at a commit that holds the ruling. The
+module checks a need's schema, validates a value against it, says which parts of
+a value are held by reference, brings a value to the need's level with
+`Generalized` evidence, and applies R-need and R-declassify for a stated need by
+the rule on the person's `User` atom (§13.13.19.8). The two release functions,
+`releaseNeedToTask()` and `releaseNeedToSite()`, refuse unless every condition
+the section names holds, and read the need's own schema again to do so, so each
+is fail-closed at the strict default. The other functions are helpers that
+decide nothing by themselves. A string's `pattern` is checked by
+`need-pattern.ts` in time linear in the string, and a schema whose patterns
+would cost more than a fixed amount of work to check is refused when the need is
+stated. Two parts are stricter than the
+section. `needBasisOf()` gives no basis to a context that holds any caveat,
+where the section exempts the caveats of text that R-prompt covers; such a need
+goes to the consent checker. Both release functions refuse a need that gives
+`from` or `at`, since the rules for a value the starter holds (BD33) and for one
+read at a site (BD36) are not built. The `state_need` tool
+(`runtime/cf-harness/src/tools/state-need.ts`) is the only caller of the two
+release functions; `answer` and the prompt loop use the module's schema helpers
+for the finder. The ceiling of its finder subagent
+(`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
+atom, which the section requires of the agent that reads what search returns;
+that agent holds only `answer`. CFS searches only the person's own connector
+sources for a browsing run (§13.13.19.8). The tool does not rest on that: it
+refuses a need whose search answered with a hit that is not the person's alone,
+and the refusal keeps that hit's clauses.
+The count of releases to the task, the released values and their references are
+held in memory by the run's `BrowsingSessions`; a run resumed in a new process
+starts a new count, so the limit of eight holds for each process of a run and
+not across a resumption. That admission carries no `SPEC-PENDING` marker
+of its own, because the budget of forty markers is full; the markers named above
+are those of `needs.ts`. The tool admits more than the snapshot's pin at the
+strict default, with no default-off dial, so it does not satisfy step 4 above: a
+browsing run with a command host may release the person's data to its task or to
+one site. The ruling it follows has merged (specs#125, `603cc13a`), and the
+owner ruled on 2026-12-08 that the tool ships with no flag, as the browsing
+rules did under the direction recorded above. A need that ends with nothing
+found carries no evidence and is not counted toward the eight; the section does
+not say whether it should be, and the owner ruled on the same day that it is not
+counted for now. `none` is answered only where the search read every source it
+asked; otherwise nothing found is `failed`. The section has two outcomes and
+does not say what a search that read less than it asked answers; the owner ruled
+on 2026-12-08 for the "stricter reading", and which `source_status` rows count
+as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
+this implementation's reading of it. The owner ruled on 2026-12-09 that a
+source the person switched off or never connected is "Not asked", so it does not
+prevent `none`; the `none` answer and its receipt name those sources
+(`leftOut`), which the section does not have and which is the coordinating
+session's addition, under the label an outcome has. The tool sees only the sources that have a
+row, so that `none` rests on CFS sending a row for every source it asked. No
+ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
+regenerated at a commit that holds the section.
+
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in
 `runtime/cf-harness/src/tools/web-fetch.ts`, the `web_fetch` observation in

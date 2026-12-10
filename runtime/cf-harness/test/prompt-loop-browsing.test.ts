@@ -20,6 +20,7 @@ import { CfHarnessPromptLoop } from "../src/prompt-loop.ts";
 import type { SandboxRuntime } from "../src/sandbox/types.ts";
 import type { BuiltinToolId } from "../src/contracts/tool-descriptor.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "./browsing/fake-browser-host.ts";
+import { startCommandHost } from "./support/command-host.ts";
 import {
   chatViewOfRequest,
   responsesBodyFromChatFixture,
@@ -305,6 +306,7 @@ describe("prompt-loop with browser sessions", () => {
           "browser_sessions",
           "finish_task",
           "loom_search_released",
+          "state_need",
         ]);
       },
     );
@@ -423,6 +425,97 @@ describe("prompt-loop with browser sessions", () => {
     expect(JSON.stringify(receipts[0])).not.toContain("4821");
     expect(result.runState.cfcModelContext?.label.confidentiality)
       .toContainEqual({ anyOf: expect.arrayContaining([OWNER, released]) });
+  });
+
+  it("answers a stated need through a finder that has only its answer, which a value outside the need's schema does not finish, and tells the main agent no value", async () => {
+    await using commandHost = startCommandHost({
+      run: () =>
+        Response.json({
+          ok: true,
+          outputs: {
+            hits: [{
+              sourceSystem: "apple.contacts",
+              title: "Work",
+              snippet: "Office: 1 Main St, 94110 San Francisco",
+              ifc: { confidentiality: [OWNER] },
+            }],
+          },
+        }),
+    });
+    const host = new FakeBrowserHost();
+    const requestBodies: unknown[] = [];
+    const receipts: BrowsingReceipt[] = [];
+    const browsing = mainAccess(host, {
+      onReceipt: (receipt) => {
+        receipts.push(receipt);
+      },
+    });
+    const need = {
+      what: "the place where the person works",
+      level: "postal code",
+      schema: { type: "string", pattern: "^[0-9]{5}$", maxLength: 5 },
+      why: "to search for dentists nearby",
+      to: "task",
+    };
+    const loop = new CfHarnessPromptLoop({
+      apiKey: "test-key",
+      engine: new CfHarnessEngine({
+        sandboxRuntime: sandbox,
+        runId: `run-browsing-${crypto.randomUUID()}`,
+        model: "gpt-5.4",
+        cfcEnforcementMode: "disabled",
+        browsing,
+        skillsShSearchClientFactory: noSkillSearch,
+        loomCommands: { url: commandHost.url, actor: "agent", runId: "job-1" },
+      }),
+      allowedToolIds: [...MAIN_TOOLS, "state_need"],
+      allowedSubagentProfiles: [],
+      fetchFn: scriptedFetch([
+        toolCallTurn("call-need", "state_need", need),
+        toolCallTurn("answer-1", "answer", {
+          value: { found: true, value: "1 Main St, 94110 San Francisco" },
+        }),
+        toolCallTurn("answer-2", "answer", {
+          value: { found: true, value: "94110" },
+        }),
+        finalTurn("Searching near your office."),
+      ], requestBodies),
+    });
+
+    const result = await loop.runPrompt({ prompt: "find me blue socks" });
+
+    const finder = chatViewOfRequest(requestBodies[1]);
+    expect(finder.tools).toEqual(["answer"]);
+    expect(JSON.stringify(finder.messages)).toContain("94110 San Francisco");
+    expect(JSON.stringify(finder.messages)).toContain(
+      "the place where the person works",
+    );
+    // The street address did not match the schema, so the finder went on.
+    expect(
+      JSON.stringify(chatViewOfRequest(requestBodies[2]).messages),
+    ).toContain("invalid_answer");
+    const main = chatViewOfRequest(requestBodies[3]);
+    const told = main.messages.find((message) =>
+      message.role === "tool" && message.tool_call_id === "call-need"
+    );
+    expect(String(told?.content)).toContain('"status":"released"');
+    expect(JSON.stringify(main.messages)).not.toContain("94110");
+    expect(JSON.stringify(main.messages)).not.toContain("Main St");
+    expect(receipts).toContainEqual(
+      expect.objectContaining({ type: "subagent", role: "finder" }),
+    );
+    expect(receipts).toContainEqual(
+      expect.objectContaining({ type: "need", outcome: "released" }),
+    );
+    expect(JSON.stringify(receipts)).not.toContain("94110");
+    expect(result.runState.cfcModelContext?.label.confidentiality)
+      .toContainEqual({
+        anyOf: [
+          OWNER,
+          browserTaskAtom({ person: PERSON, browsingScope: "want-1" }),
+        ],
+      });
+    expect(browsing.sessions.releasedToTask).toBe(1);
   });
 
   describe("the person's words", () => {
