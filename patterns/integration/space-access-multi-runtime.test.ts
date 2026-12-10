@@ -9,7 +9,8 @@
  * server-execution posture the storage server runs in `enforce` mode; with the
  * harness's default of `off`, the guest would read every room from the start.
  *
- * No toolshed or browser required (Deno workers + in-process storage server).
+ * The harness starts from a closed SQLite database. Each Deno worker reaches
+ * a fresh server process through a 50 ms round-trip socket proxy.
  */
 
 import { expect } from "@std/expect";
@@ -41,20 +42,56 @@ describe("space access across runtimes", () => {
   let harness: MultiRuntimeHarness;
   let owner: MultiRuntimeSession;
   let guest: MultiRuntimeSession;
+  let ownedDatabasePath: string | undefined;
 
   beforeAll(async () => {
+    let observedColdStart = false;
     harness = await MultiRuntimeHarness.create({
       programPath: PROGRAM_PATH,
       rootPath: ROOT_PATH,
       sessions: ["space-access-owner", "space-access-guest"],
-      aclMode: "enforce",
+      coldFileServer: {
+        onColdStart({
+          databasePath,
+          databaseBytes,
+          openSpaces,
+          openDatabaseFiles,
+          seedServerPid,
+          serverPid,
+        }) {
+          expect(seedServerPid).not.toBe(Deno.pid);
+          expect(serverPid).not.toBe(Deno.pid);
+          expect(serverPid).not.toBe(seedServerPid);
+          expect(databasePath.endsWith(".sqlite")).toBe(true);
+          expect(databaseBytes).toBeGreaterThan(0);
+          expect(openSpaces).toEqual([]);
+          if (Deno.build.os === "darwin" || Deno.build.os === "linux") {
+            expect(openDatabaseFiles).toEqual([]);
+          }
+          observedColdStart = true;
+          ownedDatabasePath = databasePath;
+        },
+      },
     });
+    expect(observedColdStart).toBe(true);
     [owner, guest] = harness.sessions;
     await harness.settle();
   });
 
   afterAll(async () => {
-    await harness?.dispose();
+    if (!harness) return;
+    try {
+      expect(() => harness.terminate()).toThrow(
+        "Await dispose() for a harness with coldFileServer",
+      );
+    } finally {
+      await harness.dispose();
+    }
+    if (ownedDatabasePath) {
+      await expect(Deno.stat(ownedDatabasePath)).rejects.toThrow(
+        Deno.errors.NotFound,
+      );
+    }
   });
 
   /**
