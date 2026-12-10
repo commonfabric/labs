@@ -169,6 +169,10 @@ describe("sync-plan", () => {
     expect(await Deno.readTextFile(`${repo}/summary.md`)).toContain(
       "3 entries: 1 compiled, 1 without a description, 1 failed.",
     );
+    // The plan keeps only the message; stderr keeps the failure's stack.
+    expect(output.stderr).toMatch(
+      /patterns\/broken\/main\.tsx failed:\n[^\n]*\n\s+at /,
+    );
   });
 
   it("reads the record of moves `--moves-table` names, as JSON", async () => {

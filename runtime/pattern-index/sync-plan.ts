@@ -117,6 +117,25 @@ const planMarkdown = (plan: RepoSyncPlan): string => {
   return lines.join("\n") + "\n";
 };
 
+/**
+ * `step` for the entry at `path`, its error also written to stderr with its
+ * stack. The plan keeps only an error's message, which can leave the cause
+ * unfindable: an error thrown while the sandbox is set up names the property
+ * it failed on, but not how it got there. A CI log keeps stderr.
+ */
+const reportingFailure = async <T>(
+  path: string,
+  step: () => Promise<T>,
+): Promise<T> => {
+  try {
+    return await step();
+  } catch (error) {
+    console.error(`sync-plan: ${path} failed:`);
+    console.error(error);
+    throw error;
+  }
+};
+
 const main = async (): Promise<number> => {
   const flags = parseArgs(Deno.args, {
     string: [
@@ -169,12 +188,16 @@ const main = async (): Promise<number> => {
         trackedFiles: () => gitTrackedFiles(repoRoot),
         readTextFile: (path) => Deno.readTextFile(path),
         resolveProgram: (entry, root) =>
-          resolveLocalProgram(
-            (resolver) => runtime.harness.resolve(resolver),
-            { main: entry, root },
-          ),
+          reportingFailure(entry, () =>
+            resolveLocalProgram(
+              (resolver) => runtime.harness.resolve(resolver),
+              { main: entry, root },
+            )),
         compileProgram: (program) =>
-          compileProgram(runtime, signer.did(), program),
+          reportingFailure(
+            program.main,
+            () => compileProgram(runtime, signer.did(), program),
+          ),
         experimental: runtime.experimental,
       },
     );
