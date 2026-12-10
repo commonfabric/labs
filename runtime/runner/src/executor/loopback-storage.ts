@@ -198,13 +198,15 @@ class LoopbackSessionFactory implements SessionFactory {
    * toolshed"). A space not recorded, and the served space itself, return
    * `undefined`.
    */
-  #holderFor(space: MemorySpace): URL | undefined {
+  #holderFor(
+    space: MemorySpace,
+  ): { address: URL; audience: string } | undefined {
     const holder = space === this.#home ? undefined : this.#holders?.get(space);
     if (holder === undefined) return undefined;
     if ("refused" in holder) {
       throw new Error(`space ${space} cannot be read: ${holder.refused}`);
     }
-    return holder.address;
+    return holder;
   }
 
   /**
@@ -276,7 +278,7 @@ class LoopbackSessionFactory implements SessionFactory {
     // the session, which ends the dial.
     const holder = this.#holderFor(space);
     const client = await MemoryClient.connect({
-      transport: this.#transport(space, signer, holder),
+      transport: this.#transport(space, signer, holder?.address),
       signal,
       client: this.#clientInfo,
       instanceNames: this.#instanceNames,
@@ -303,13 +305,21 @@ class LoopbackSessionFactory implements SessionFactory {
           targetSpace: string,
           descriptor: SessionDescriptor,
           context: MemoryClient.SessionOpenAuthContext,
-        ) =>
-          createSignedSessionOpenAuth(
+        ) => {
+          if (holder !== undefined && context.audience !== holder.audience) {
+            throw new Error(
+              `space ${space}: the toolshed at ${holder.address.origin} ` +
+                `answers as ${context.audience}, not as the space's ` +
+                `recorded owner ${holder.audience}`,
+            );
+          }
+          return createSignedSessionOpenAuth(
             signer,
             targetSpace as MemorySpace,
             descriptor,
             context,
-          ),
+          );
+        },
         signal,
       );
       return { client, session };

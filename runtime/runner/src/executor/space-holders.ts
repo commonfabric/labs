@@ -86,13 +86,15 @@ export function parseHolderOrigins(
 }
 
 /**
- * Returns the holders `record`, the value of a home space cell's
+ * Returns the holders `record`, the value of `owner`'s home space cell's
  * `spaceHolders`, names: each space DID with its holder's origin where
- * `allowed` allows it, and with the reason it is refused where it does not or
- * the entry is malformed. Fields the record does not define are ignored.
+ * `allowed` allows it, which must answer as `owner`, and with the reason it is
+ * refused where `allowed` does not or the entry is malformed. Fields the
+ * record does not define are ignored.
  */
 export function spaceHoldersFromRecord(
   record: unknown,
+  owner: MemorySpace,
   allowed: HolderOrigins,
 ): SpaceHolders {
   const holders = new Map<MemorySpace, SpaceHolder>();
@@ -106,7 +108,7 @@ export function spaceHoldersFromRecord(
       "refused" in read
         ? { refused: `its recorded holder address is refused: ${read.refused}` }
         : allowed.allows(read.origin)
-        ? { address: read.origin }
+        ? { address: read.origin, audience: owner }
         : {
           refused: `its recorded holder ${read.origin.origin} is not an ` +
             "origin this deployment allows",
@@ -133,7 +135,11 @@ const HOME_RECORD_SCHEMA = {
 /**
  * Reads the holders `owner` records in their home space, the space whose DID
  * is the owner's own, through `runtime`. Only the owner's home is read, so a
- * record anywhere else redirects nothing of this owner's.
+ * record anywhere else redirects nothing of this owner's. Each holder must
+ * answer as `owner`: a session open names the identity of the server that
+ * sent its challenge as its audience, so a toolshed under any other identity,
+ * another user's among them, gets no open signed for it, whether dialed or
+ * reached through a relay at the recorded address.
  */
 export async function readSpaceHolders(
   runtime: Runtime,
@@ -142,7 +148,7 @@ export async function readSpaceHolders(
 ): Promise<SpaceHolders> {
   const cell = runtime.getSpaceCell(owner, HOME_RECORD_SCHEMA);
   await cell.sync();
-  return spaceHoldersFromRecord(cell.get()?.spaceHolders, allowed);
+  return spaceHoldersFromRecord(cell.get()?.spaceHolders, owner, allowed);
 }
 
 /**

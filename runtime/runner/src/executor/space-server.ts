@@ -2527,9 +2527,10 @@ export class SpaceServer implements TransactionSealDestination {
   /**
    * The spaces the tenure's space's owner records as held by their own
    * toolshed, read in the owner's home through `runtime`, or `undefined`
-   * where the deployment allows no holder or the space has no owner. A record
-   * that cannot be read leaves the tenure with none, and the space's reads
-   * go where they go without one.
+   * where the deployment allows no holder, or the space has no owner but
+   * itself, whose own space cell its members may write. A record that cannot
+   * be read fails the tenure, since without it the space's reads would go
+   * through the route and place a recorded space on the deployment.
    */
   async #readSpaceHolders(
     runtime: Runtime,
@@ -2537,20 +2538,12 @@ export class SpaceServer implements TransactionSealDestination {
     const { holderOrigins, server, engine, space } = this.#options;
     if (holderOrigins === undefined) return undefined;
     const owner = server.resolveSpaceOwner(engine, space);
-    if (owner === undefined) return undefined;
-    try {
-      return await readSpaceHolders(
-        runtime,
-        owner as MemorySpace,
-        holderOrigins,
-      );
-    } catch (error) {
-      logger.warn("space-holders-unread", () => [
-        `space ${space}: the holders its owner records could not be read`,
-        error,
-      ]);
-      return undefined;
-    }
+    if (owner === undefined || owner === space) return undefined;
+    return await readSpaceHolders(
+      runtime,
+      owner as MemorySpace,
+      holderOrigins,
+    );
   }
 
   /** Resolve the co-hosted engines for a closing wave's foreign spaces

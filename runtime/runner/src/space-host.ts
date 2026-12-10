@@ -97,7 +97,14 @@ export type SpaceHostRegistration =
  * space is not read at all.
  */
 export type SpaceHolder =
-  | { readonly address: URL }
+  | {
+    readonly address: URL;
+    /**
+     * The identity the toolshed at `address` must answer as: the audience
+     * its session open names, which a serving runtime signs for no other.
+     */
+    readonly audience: string;
+  }
   | { readonly refused: string };
 
 /** The spaces an owner's record names, each with where it is read. */

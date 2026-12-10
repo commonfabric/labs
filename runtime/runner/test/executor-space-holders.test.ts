@@ -80,6 +80,9 @@ const heldSpace = heldSigner.did() as MemorySpace;
 /** Where the tests' holder is, as a record names it. */
 const HOLDER_ORIGIN = "https://holder.example:8443";
 
+/** An allowed origin whose server relays to Bob's own toolshed. */
+const RELAY_ORIGIN = "https://relay.example:8443";
+
 const NOTE_ID = "of:space-holders-note";
 
 const DB: SqliteDbRef = {
@@ -171,19 +174,28 @@ describe("space-holders", () => {
     const origins = originsOf(HOLDER_ORIGIN);
 
     it("returns each recorded space at its holder where the origin is allowed", () => {
-      const holders = spaceHoldersFromRecord({
-        [heldSpace]: { address: HOLDER_ORIGIN, futureField: 1 },
-      }, origins);
+      const holders = spaceHoldersFromRecord(
+        {
+          [heldSpace]: { address: HOLDER_ORIGIN, futureField: 1 },
+        },
+        alice,
+        origins,
+      );
 
       expect([...holders]).toEqual([[heldSpace, {
         address: new URL(HOLDER_ORIGIN),
+        audience: alice,
       }]]);
     });
 
     it("returns a refusal for a space at an origin the deployment does not allow", () => {
-      const holders = spaceHoldersFromRecord({
-        [heldSpace]: { address: "https://elsewhere.example" },
-      }, origins);
+      const holders = spaceHoldersFromRecord(
+        {
+          [heldSpace]: { address: "https://elsewhere.example" },
+        },
+        alice,
+        origins,
+      );
 
       expect(holders.get(heldSpace)).toEqual({
         refused: expect.stringContaining("not an origin this deployment"),
@@ -191,18 +203,23 @@ describe("space-holders", () => {
     });
 
     it("returns a refusal for a malformed entry, and ignores a key that is no DID", () => {
-      const holders = spaceHoldersFromRecord({
-        [heldSpace]: { address: `${HOLDER_ORIGIN}/api` },
-        "not-a-did": { address: HOLDER_ORIGIN },
-      }, origins);
+      const holders = spaceHoldersFromRecord(
+        {
+          [heldSpace]: { address: `${HOLDER_ORIGIN}/api` },
+          "not-a-did": { address: HOLDER_ORIGIN },
+        },
+        alice,
+        origins,
+      );
 
       expect([...holders.keys()]).toEqual([heldSpace]);
       expect(holders.get(heldSpace)).toHaveProperty("refused");
     });
 
     it("returns no holders for a record that is not an object", () => {
-      expect(spaceHoldersFromRecord(undefined, origins).size).toBe(0);
-      expect(spaceHoldersFromRecord([HOLDER_ORIGIN], origins).size).toBe(0);
+      expect(spaceHoldersFromRecord(undefined, alice, origins).size).toBe(0);
+      expect(spaceHoldersFromRecord([HOLDER_ORIGIN], alice, origins).size)
+        .toBe(0);
     });
   });
 
@@ -213,6 +230,7 @@ describe("space-holders", () => {
   describe("refusingHeldSpaces()", () => {
     const holders = spaceHoldersFromRecord(
       { [heldSpace]: { address: HOLDER_ORIGIN } },
+      alice,
       originsOf(HOLDER_ORIGIN),
     );
     const sent: string[] = [];
@@ -292,6 +310,8 @@ describe("space-holders", () => {
     let deploymentStore: URL;
     let deployment: MemoryV2Server.Server;
     let holder: MemoryV2Server.Server;
+    /** Bob's own toolshed, which answers as Bob. */
+    let bobToolshed: MemoryV2Server.Server;
     let hosts: ExecutorHost[];
     let managers: EmulatedStorageManager[];
     let runtimes: Runtime[];
@@ -312,6 +332,8 @@ describe("space-holders", () => {
       dialed.push(address.origin);
       return address.origin === HOLDER_ORIGIN
         ? MemoryClient.loopback(holder, { inProcess: false })
+        : address.origin === RELAY_ORIGIN
+        ? MemoryClient.loopback(bobToolshed, { inProcess: false })
         : new WebSocketTransport(
           toSpaceWebSocketAddress(storageAddressForHost(address), space),
         );
@@ -376,7 +398,7 @@ describe("space-holders", () => {
       operations: { op: "set"; id: string; value: unknown }[],
     ): Promise<void> => {
       applyCommit(await server.engineForSpace(space), {
-        sessionId: "space-holders-setup",
+        sessionId: crypto.randomUUID(),
         space,
         principal,
         commit: {
@@ -450,6 +472,30 @@ describe("space-holders", () => {
       return cell.get();
     };
 
+    /**
+     * A user's own toolshed over a store in `root`, answering as `identity`:
+     * its own identity is its delegating class, and the deployment's service
+     * identity a peer that only reads.
+     */
+    const newToolshed = (
+      root: string,
+      identity: string,
+    ): MemoryV2Server.Server =>
+      new MemoryV2Server.Server({
+        authorizeSessionOpen: authorizeLoopbackSessionOpen,
+        sessionOpenAuth: { audience: identity },
+        subscriptionRefreshDelayMs: 0,
+        store: toFileUrl(`${root}/`),
+        requireExplicitAcl: true,
+        acl: {
+          mode: "enforce",
+          delegatingDids: [holderSigner.did()],
+          isDelegatingPeer: (principal) =>
+            principal === serviceSigner.did() && "reads",
+        },
+        namesInstances: namesInstancesByDefault,
+      });
+
     /** Whether `store` holds a store for `space`. */
     const hasStore = async (store: URL, space: string): Promise<boolean> => {
       try {
@@ -468,6 +514,7 @@ describe("space-holders", () => {
       roots = [
         await Deno.makeTempDir({ prefix: "space-holders-deployment-" }),
         await Deno.makeTempDir({ prefix: "space-holders-holder-" }),
+        await Deno.makeTempDir({ prefix: "space-holders-bob-" }),
       ];
       deploymentStore = toFileUrl(`${roots[0]}/`);
       deployment = new MemoryV2Server.Server({
@@ -481,22 +528,9 @@ describe("space-holders", () => {
       deployment.setServedRequestHandler(
         servedRequestHandler({ server: deployment }),
       );
-      // Alice's own toolshed: its own identity is its delegating class, and
-      // the deployment's service identity a peer that only reads.
-      holder = new MemoryV2Server.Server({
-        authorizeSessionOpen: authorizeLoopbackSessionOpen,
-        sessionOpenAuth: { audience: TEST_SESSION_OPEN_AUDIENCE },
-        subscriptionRefreshDelayMs: 0,
-        store: toFileUrl(`${roots[1]}/`),
-        requireExplicitAcl: true,
-        acl: {
-          mode: "enforce",
-          delegatingDids: [holderSigner.did()],
-          isDelegatingPeer: (principal) =>
-            principal === serviceSigner.did() && "reads",
-        },
-        namesInstances: namesInstancesByDefault,
-      });
+      // Alice's own toolshed, which answers as Alice.
+      holder = newToolshed(roots[1], alice);
+      bobToolshed = newToolshed(roots[2], bob);
       hosts = [];
       managers = [];
       runtimes = [];
@@ -560,6 +594,7 @@ describe("space-holders", () => {
       for (const client of clients) await client.close();
       await deployment.close();
       await holder.close();
+      await bobToolshed.close();
       for (const root of roots) await Deno.remove(root, { recursive: true });
       releaseServerExecution();
     });
@@ -587,6 +622,76 @@ describe("space-holders", () => {
       expect(answered).toEqual({ rows: [{ body: "alice's row" }] });
       expect(dialed).toContain(HOLDER_ORIGIN);
       expect(await hasStore(deploymentStore, heldSpace)).toBe(false);
+    });
+
+    it("signs no session open for a holder answering as anyone but the space's owner, and reads nothing there", async () => {
+      // Bob's space on Bob's own toolshed, and Alice's record naming it at an
+      // allowed origin whose server relays to that toolshed.
+      const genesis = await mountOver(
+        MemoryClient.loopback(bobToolshed),
+        heldSpace,
+        heldSigner,
+      );
+      clients.push(genesis.client);
+      await genesis.session.transact({
+        localSeq: 1,
+        reads: { confirmed: [], pending: [] },
+        operations: [
+          {
+            op: "set",
+            id: `of:${heldSpace}`,
+            value: { value: { [bob]: "OWNER" } },
+          },
+        ],
+      });
+      const owner = await mountOver(
+        MemoryClient.loopback(bobToolshed),
+        heldSpace,
+        bobSigner,
+      );
+      clients.push(owner.client);
+      await owner.session.transact({
+        localSeq: 1,
+        reads: { confirmed: [], pending: [] },
+        operations: [
+          { op: "set", id: NOTE_ID, value: { value: "bob's note" } },
+        ],
+      });
+      await createHome(alice, { [heldSpace]: { address: RELAY_ORIGIN } });
+      newHost(`${HOLDER_ORIGIN}, ${RELAY_ORIGIN}`);
+      const serving = await activateServed();
+
+      const query = serving.storageManager.open(heldSpace).sqliteQuery!(
+        DB,
+        "SELECT body FROM notes",
+        [],
+        { principal: alice },
+      );
+
+      await expect(query).rejects.toThrow(
+        `answers as ${bob}, not as the space's recorded owner ${alice}`,
+      );
+      expect(dialed).toEqual([RELAY_ORIGIN]);
+    });
+
+    it("reads no record in a space that owns itself, whose own space cell its members may write", async () => {
+      await commitDirect(deployment, servedSpace, servedSpace, [{
+        op: "set",
+        id: `of:${servedSpace}`,
+        value: { value: { [servedSpace]: "OWNER", [alice]: "WRITE" } },
+      }]);
+      await commitDirect(deployment, servedSpace, alice, [{
+        op: "set",
+        id: spaceCellId(servedSpace),
+        value: {
+          value: { spaceHolders: { [heldSpace]: { address: HOLDER_ORIGIN } } },
+        },
+      }]);
+      newHost(HOLDER_ORIGIN);
+      const serving = await activateServed();
+
+      expect(await readNote(serving)).toBeUndefined();
+      expect(dialed).toEqual([]);
     });
 
     it("dials no holder for a space only another user's home records", async () => {
