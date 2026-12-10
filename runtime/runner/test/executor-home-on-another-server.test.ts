@@ -1,10 +1,11 @@
 /**
  * A person's own toolshed serving a piece of theirs, whose home is held by
- * another server: a deployment the person also uses. The toolshed runs under
- * the person's own key, as a person's toolshed does, and reaches every space
- * but the one it serves through its own memory, which does not hold the home.
- * A wish in the piece reads the home, so the serving runtime must read it
- * where it lives.
+ * another server: a deployment the person also uses (serving-loop.md §2, "A
+ * space at a host the launch names"). The toolshed runs under the person's
+ * own key, as a person's toolshed does, and reaches every space but the one
+ * it serves through its own memory, which does not hold the home. Its launch
+ * names the deployment as the home's host, so the serving runtime reads the
+ * home there, in an ordinary session signed by the person's key.
  *
  * The two servers have store directories of their own.
  */
@@ -16,7 +17,7 @@ import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import * as MemoryClient from "@commonfabric/memory/v2/client";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
 import { acquireServerExecutionEnabler } from "@commonfabric/memory/v2";
-import { applyCommit } from "@commonfabric/memory/v2/engine";
+import { applyCommit, read as readDoc } from "@commonfabric/memory/v2/engine";
 import { resolveSpaceStoreUrl } from "@commonfabric/memory/v2/storage-path";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { Runtime } from "../src/runtime.ts";
@@ -24,6 +25,7 @@ import type { MemorySpace } from "../src/storage/interface.ts";
 import { ExecutorHost } from "../src/executor/host.ts";
 import { LoopbackStorageManager } from "../src/executor/loopback-storage.ts";
 import { servedRequestHandler } from "../src/executor/served-requests.ts";
+import { stampWaveRunContext } from "../src/executor/wave.ts";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
 import { ArrivalLog } from "./support/serving-waits.ts";
 import {
@@ -47,6 +49,8 @@ const deploymentSigner = await Identity.fromPassphrase(
   "home elsewhere deployment",
 );
 const servedSigner = await Identity.fromPassphrase("home elsewhere served");
+/** Someone whose toolshed's launch names Alice's home: its key is not hers. */
+const bobSigner = await Identity.fromPassphrase("home elsewhere bob");
 /** The client whose demand activates the served space. The host takes no
  * demand from its own service identity, which here is Alice's key. */
 const viewerSigner = await Identity.fromPassphrase("home elsewhere viewer");
@@ -56,6 +60,9 @@ const alice = aliceSigner.did() as MemorySpace;
 const servedSpace = servedSigner.did() as MemorySpace;
 
 const NOTE_ID = "of:home-elsewhere-note";
+
+/** Where the deployment is, as the toolshed's launch names it. */
+const DEPLOYMENT_ORIGIN = "https://deployment.example";
 
 describe("a person's own toolshed whose home another server holds", () => {
   let roots: string[];
@@ -70,6 +77,9 @@ describe("a person's own toolshed whose home another server holds", () => {
   let cleanups: (() => void)[];
   let servingRuntime: Runtime | undefined;
   let activations: ArrivalLog<string>;
+  let waveCycles: ArrivalLog<void>;
+  /** Each origin a serving runtime dialed for a space at a named host. */
+  let dialed: string[];
   let releaseServerExecution: () => void;
 
   const commitDirect = async (
@@ -103,22 +113,32 @@ describe("a person's own toolshed whose home another server holds", () => {
   };
 
   /** The toolshed's host, set up as a person's toolshed is: its service
-   * identity is Alice's key, and its route to every space but the served one
-   * is its own memory (`MEMORY_URL` names the toolshed itself). */
-  const newHost = (): ExecutorHost =>
+   * identity is its person's key, Alice's unless `signer` says otherwise, its
+   * route to every space but the served one is its own memory (`MEMORY_URL`
+   * names the toolshed itself), and its launch names the deployment as
+   * Alice's home's host. */
+  const newHost = (signer: Identity = aliceSigner): ExecutorHost =>
     new ExecutorHost({
       server: toolshed,
       route: {
         createTransport: () =>
           MemoryClient.loopback(toolshed, { inProcess: false }),
-        sessionOpenAuth: testPrincipalSessionOpenAuthFactory(aliceSigner),
+        sessionOpenAuth: testPrincipalSessionOpenAuthFactory(signer),
       },
-      serviceIdentity: alice,
+      serviceIdentity: signer.did(),
+      spaceHostMap: { [alice]: DEPLOYMENT_ORIGIN },
       createRuntime: (space, context) => {
         const manager = LoopbackStorageManager.connect(toolshed, {
-          as: aliceSigner,
+          as: signer,
           servingHomeSpace: space,
+          spaceHostTransport: (address) => {
+            dialed.push(address.origin);
+            return MemoryClient.loopback(deployment, { inProcess: false });
+          },
           ...(context.route === undefined ? {} : { route: context.route }),
+          ...(context.spaceHostMap === undefined
+            ? {}
+            : { spaceHostMap: context.spaceHostMap }),
         });
         const runtime = new Runtime({
           apiUrl: new URL(import.meta.url),
@@ -136,10 +156,11 @@ describe("a person's own toolshed whose home another server holds", () => {
         });
       },
       policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
+      onWaveCycle: (space) => {
+        if (space === servedSpace) waveCycles.record();
+      },
       onActivationSettled: (space, outcome) => {
-        if (space === servedSpace && outcome === "active") {
-          activations.record(outcome);
-        }
+        if (space === servedSpace) activations.record(outcome);
       },
     });
 
@@ -162,6 +183,7 @@ describe("a person's own toolshed whose home another server holds", () => {
     );
     cleanups.push(demand.sink(() => {}));
     await activations.reached(1);
+    expect(activations.entries[0]).toBe("active");
     return servingRuntime!;
   };
 
@@ -177,7 +199,7 @@ describe("a person's own toolshed whose home another server holds", () => {
       sessionOpenAuth: { audience: TEST_SESSION_OPEN_AUDIENCE },
       subscriptionRefreshDelayMs: 0,
       store: toolshedStore,
-      acl: { mode: "off", delegatingDids: [alice] },
+      acl: { mode: "off", delegatingDids: [alice, bobSigner.did()] },
       namesInstances: namesInstancesByDefault,
     });
     toolshed.setServedRequestHandler(
@@ -197,6 +219,8 @@ describe("a person's own toolshed whose home another server holds", () => {
     host = undefined;
     servingRuntime = undefined;
     activations = new ArrivalLog();
+    waveCycles = new ArrivalLog();
+    dialed = [];
 
     // Alice's home, on the deployment alone, with a note in it.
     await commitDirect(deployment, alice, alice, [
@@ -232,7 +256,73 @@ describe("a person's own toolshed whose home another server holds", () => {
 
     expect({
       note: note.get(),
+      dialed: [...new Set(dialed)],
       homeStoreOnToolshed: await hasStore(toolshedStore, alice),
-    }).toEqual({ note: "alice's note", homeStoreOnToolshed: false });
+    }).toEqual({
+      note: "alice's note",
+      dialed: [DEPLOYMENT_ORIGIN],
+      homeStoreOnToolshed: false,
+    });
+  });
+
+  it("fails the tenure where the home's host refuses the toolshed's key, rather than showing an empty home", async () => {
+    // Bob's toolshed, whose launch names Alice's home, which grants Bob
+    // nothing.
+    host = newHost(bobSigner);
+    const manager = EmulatedStorageManager.connectTo(toolshed, {
+      as: viewerSigner,
+    });
+    managers.push(manager);
+    const runtime = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: manager,
+    });
+    runtimes.push(runtime);
+    cleanups.push(
+      runtime.getCell<{ n: number }>(
+        servedSpace,
+        "home-elsewhere-demand",
+        undefined,
+      ).sink(() => {}),
+    );
+    await activations.reached(1);
+
+    expect({
+      outcome: activations.entries[0],
+      dialed: [...new Set(dialed)],
+      homeStoreOnToolshed: await hasStore(toolshedStore, alice),
+    }).toEqual({
+      outcome: "failed",
+      dialed: [DEPLOYMENT_ORIGIN],
+      homeStoreOnToolshed: false,
+    });
+  });
+
+  it("refuses a served write into the home, which changes nothing at the deployment and makes no copy on the toolshed", async () => {
+    host = newHost();
+    const serving = await activateServed();
+    const note = serving.getCellFromEntityId<string>(alice, NOTE_ID);
+    await note.sync();
+
+    const tx = serving.edit();
+    stampWaveRunContext(tx, {
+      actionId: "home-elsewhere-handler",
+      kind: "event-handler",
+      eventId: "e-home-elsewhere",
+      acting: { user: alice, session: "sess-home-elsewhere" },
+      capabilityRef: "event-consequence:e-home-elsewhere",
+    });
+    note.withTx(tx).set("overwritten");
+    await tx.commit().settled;
+    // The wave the write joined commits, or fails its foreign part, as the
+    // cycle it closed in ends.
+    await waveCycles.reached(waveCycles.entries.length + 1);
+
+    expect({
+      atDeployment: readDoc(await deployment.engineForSpace(alice), {
+        id: NOTE_ID,
+      })?.value,
+      homeStoreOnToolshed: await hasStore(toolshedStore, alice),
+    }).toEqual({ atDeployment: "alice's note", homeStoreOnToolshed: false });
   });
 });
