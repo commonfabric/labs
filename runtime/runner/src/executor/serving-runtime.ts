@@ -139,6 +139,9 @@ export function servingRuntimeFactory(
         ? {}
         : { foreignScopedReadGrant: context.foreignScopedReadGrant }),
       ...(context.route === undefined ? {} : { route: context.route }),
+      ...(context.spaceHostMap === undefined
+        ? {}
+        : { spaceHostMap: context.spaceHostMap }),
     });
     // Installed ahead of the runtime, so no read this factory could ever
     // perform reaches the session.

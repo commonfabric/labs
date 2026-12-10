@@ -82,6 +82,10 @@ import {
   refusingOwnerHostedSpaces,
   type SpaceHostOrigins,
 } from "./owner-space-hosts.ts";
+import {
+  refusingSeededSpaces,
+  type SeededSpaceHosts,
+} from "./seeded-space-hosts.ts";
 import { routedWaveCommitSink } from "./routed-wave-sink.ts";
 import type {
   ParkedRuntimeHandle,
@@ -536,6 +540,13 @@ export type RuntimeFactoryContext = {
    * then dials that space's owner instead of this process's server.
    */
   route?: RouteOptions;
+
+  /**
+   * The spaces at a host the launch names, each with that host
+   * (`SpaceServerOptions.spaceHostMap`), for a factory to seed its storage
+   * manager's `spaceHostMap` with.
+   */
+  spaceHostMap?: SeededSpaceHosts;
 };
 
 /**
@@ -643,6 +654,16 @@ export type SpaceServerOptions = {
    * site table is read.
    */
   spaceHostOrigins?: SpaceHostOrigins;
+
+  /**
+   * The spaces at a host the launch names, each with that host
+   * (serving-loop.md §2, "A space at a host the launch names"), which the
+   * factory's storage manager seeds (`RuntimeFactoryContext.spaceHostMap`).
+   * Present, each tenure first reads each of them at its host, and fails
+   * where one refuses this runtime's key or cannot be reached; and it writes
+   * into none.
+   */
+  spaceHostMap?: SeededSpaceHosts;
 
   /** Fired on each successfully committed wave — the host's
    * failure-streak reset signal (real served progress, as opposed to an
@@ -2152,6 +2173,9 @@ export class SpaceServer implements TransactionSealDestination {
     const { runtime, dispose } = await this.#options.createRuntime({
       foreignScopedReadGrant,
       ...(storeReadThrough === undefined ? {} : { storeReadThrough }),
+      ...(this.#options.spaceHostMap === undefined
+        ? {}
+        : { spaceHostMap: this.#options.spaceHostMap }),
     });
     this.#runtime = runtime;
     this.#disposeRuntime = dispose;
@@ -2182,6 +2206,7 @@ export class SpaceServer implements TransactionSealDestination {
     if (this.#ownerHosts !== undefined) {
       runtime.storageManager.installOwnerSpaceHosts?.(this.#ownerHosts);
     }
+    await this.#openSeededSpaces(runtime);
     // MINOR-2: fold from where this runtime's demand-root counters stand —
     // 0 on a fresh runtime, and wherever the last tenure folded them to on
     // one retained across an idle park.
@@ -2234,10 +2259,14 @@ export class SpaceServer implements TransactionSealDestination {
     // fails foreign, since a disposed scope refuses every call, and the
     // event replays on the next tenure.
     const plainScope = this.#options.route?.scope();
-    const routeScope =
+    const ownerScope =
       plainScope === undefined || this.#ownerHosts === undefined
         ? plainScope
         : refusingOwnerHostedSpaces(plainScope, this.#ownerHosts);
+    const seeded = this.#options.spaceHostMap;
+    const routeScope = ownerScope === undefined || seeded === undefined
+      ? ownerScope
+      : refusingSeededSpaces(ownerScope, seeded);
     const routed = routeScope === undefined
       ? sink
       : routedWaveCommitSink(sink, routeScope, space, this.#options.stats);
@@ -2533,6 +2562,31 @@ export class SpaceServer implements TransactionSealDestination {
    * fails the tenure, since without it the space's reads would go through the
    * route and place an owner-hosted space on the deployment.
    */
+  /**
+   * Opens each space at a host the launch names, at that host, and fails
+   * the tenure where one refuses this runtime's key or cannot be reached:
+   * the launch says the space is there, so a tenure that read it as absent
+   * would show its pieces an empty space, as one that cannot read its
+   * owner's site table would place an owner-hosted space on the deployment.
+   */
+  async #openSeededSpaces(runtime: Runtime): Promise<void> {
+    for (const seeded of Object.keys(this.#options.spaceHostMap ?? {})) {
+      const space = seeded as MemorySpace;
+      if (space === this.#options.space) continue;
+      const host = this.#options.spaceHostMap?.[space];
+      await runtime.storageManager.awaitSpaceAnswer?.(space);
+      const refusal = runtime.storageManager.spaceAccessError?.(space);
+      if (refusal !== undefined) {
+        throw new Error(
+          `space ${space} at ${host} refused this runtime's key; the ` +
+            "launch names that host for it, so the tenure does not run " +
+            "without it",
+          { cause: refusal },
+        );
+      }
+    }
+  }
+
   async #readOwnerSpaceHosts(
     runtime: Runtime,
   ): Promise<OwnerSpaceHosts | undefined> {

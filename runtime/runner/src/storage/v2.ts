@@ -2614,10 +2614,15 @@ export class StorageManager implements IStorageManager {
    * (`servingHomeSpace` set) send it; clients and the toolshed's own
    * non-serving runtimes never do, and the fresh-space BOOTSTRAP
    * session (which signs as the SPACE identity, an implicit owner)
-   * never does either.
+   * never does either. Nor does a session in a space `spaceHostMap` seeds:
+   * that host is not this deployment's memory server, which lists the
+   * serving identity as delegating, so the session there is an ordinary
+   * one signed by the manager's own key (pattern-imports, "Cross-host
+   * references"; serving-loop.md §2, "A space at a host the launch names").
    */
-  #servingActingAs(): { actingAs?: "space-owner" } {
-    return this.#servingHomeSpace !== undefined
+  #servingActingAs(space: MemorySpace): { actingAs?: "space-owner" } {
+    return this.#servingHomeSpace !== undefined &&
+        this.#seedHosts[space] === undefined
       ? { actingAs: "space-owner" }
       : {};
   }
@@ -2637,7 +2642,7 @@ export class StorageManager implements IStorageManager {
     const listed = this.#branches[space];
     const branch = listed ?? this.#forkBranch;
     return {
-      ...this.#servingActingAs(),
+      ...this.#servingActingAs(space),
       ...(this.#sessionReadCeiling !== undefined
         ? { readCeiling: this.#sessionReadCeiling }
         : {}),

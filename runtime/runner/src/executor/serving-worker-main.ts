@@ -177,6 +177,9 @@ export function serveFromPort(
       ...(spaceHostOrigins === undefined
         ? {}
         : { spaceHostOrigins: spaceHostOrigins.origins }),
+      ...(init.spaceHostMap === undefined
+        ? {}
+        : { spaceHostMap: init.spaceHostMap }),
       ...(init.route === undefined ? {} : {
         route: webSocketRoute(
           new URL(init.route),

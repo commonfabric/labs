@@ -167,11 +167,26 @@ export function refusingOwnerHostedSpaces(
   scope: RoutedScope,
   hosts: OwnerSpaceHosts,
 ): RoutedScope {
+  return refusingSpaces(
+    scope,
+    (space) => ownerHostedWriteRefusal(hosts, space),
+  );
+}
+
+/**
+ * `scope` with every append, commit, access-list change and watch in a space
+ * for which `refusal` gives a reason refused with that reason, as its owner
+ * refuses one (`isServedRefusal()` with code `refused`).
+ */
+export function refusingSpaces(
+  scope: RoutedScope,
+  refusal: (space: MemorySpace) => string | undefined,
+): RoutedScope {
   const refused = (space: MemorySpace): Promise<never> | undefined => {
-    const refusal = ownerHostedWriteRefusal(hosts, space);
-    return refusal === undefined
+    const reason = refusal(space);
+    return reason === undefined
       ? undefined
-      : Promise.reject(servedRefusal("refused", refusal));
+      : Promise.reject(servedRefusal("refused", reason));
   };
   return {
     append: (space, entry) => refused(space) ?? scope.append(space, entry),

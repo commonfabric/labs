@@ -46,6 +46,7 @@ import {
 } from "./parked-runtime.ts";
 import { RoutedPlane, type RouteOptions } from "./routed-plane.ts";
 import type { SpaceHostOrigins } from "./owner-space-hosts.ts";
+import type { SeededSpaceHosts } from "./seeded-space-hosts.ts";
 import { type RunEvent, runEventKey } from "./run-beacon.ts";
 import { runInServingContext } from "./serving-context.ts";
 import {
@@ -222,6 +223,13 @@ export type ExecutorHostOptions = {
    */
   spaceHostOrigins?: SpaceHostOrigins;
 
+  /**
+   * The spaces at a host the launch names, each with that host, forwarded to
+   * every SpaceServer this host builds (`SpaceServerOptions.spaceHostMap`).
+   * Given only with a route.
+   */
+  spaceHostMap?: SeededSpaceHosts;
+
   /** DIAGNOSTIC (tests): forwarded to every SpaceServer this host
    * builds, with the space it serves — see `SpaceServerOptions`. */
   onWaveCycle?: (space: MemorySpace) => void;
@@ -372,6 +380,15 @@ export class ExecutorHost {
         "an ExecutorHost given space host origins needs a route to each " +
           "space's owner (serving-loop.md §2, \"A space hosted by the " +
           "owner's own toolshed\")",
+      );
+    }
+    // Without a route, a write into a space at a host the launch names goes
+    // to this process's server, past the refusal the route's scope carries,
+    // and makes a copy of the space there.
+    if (options.spaceHostMap !== undefined && options.route === undefined) {
+      throw new Error(
+        "an ExecutorHost given space hosts needs a route to each space's " +
+          'owner (serving-loop.md §2, "A space at a host the launch names")',
       );
     }
     this.#route = options.route === undefined
@@ -981,6 +998,9 @@ export class ExecutorHost {
         ...(this.#options.spaceHostOrigins === undefined
           ? {}
           : { spaceHostOrigins: this.#options.spaceHostOrigins }),
+        ...(this.#options.spaceHostMap === undefined
+          ? {}
+          : { spaceHostMap: this.#options.spaceHostMap }),
         onParked: (reason) => {
           parked = true;
           try {

@@ -22,7 +22,10 @@ import {
 } from "@commonfabric/memory/v2/client-info";
 import { namesInstancesByDefault } from "../builder/instance-name.ts";
 import type { LoopbackMemoryServer } from "./host-memory-server.ts";
-import type { SpaceHostRegistration } from "../space-host.ts";
+import {
+  normalizeSpaceHost,
+  type SpaceHostRegistration,
+} from "../space-host.ts";
 import {
   type Options,
   type SessionFactory,
@@ -37,7 +40,7 @@ import {
 } from "../storage/v2-remote-session.ts";
 import type { RouteOptions } from "./routed-plane.ts";
 import { runInServingContext } from "./serving-context.ts";
-import type { OwnerSpaceHost, OwnerSpaceHosts } from "./owner-space-hosts.ts";
+import type { OwnerSpaceHosts } from "./owner-space-hosts.ts";
 
 /**
  * Where a loopback session connects: the memory server reached in-process,
@@ -58,16 +61,19 @@ export type LoopbackPlane =
  * serving runtime creates signed by that space's key. A manager with a
  * route and no home space routes every session. A space the served space's
  * owner's own toolshed hosts (`installOwnerSpaceHosts()`) is read there
- * instead of through the route.
+ * instead of through the route, and a space `spaceHostMap` seeds is read at
+ * the host it names, in an ordinary session signed by the manager's own key
+ * (serving-loop.md §2, "A space at a host the launch names").
  */
-export type LoopbackOptions = Omit<Options, "memoryHost" | "spaceHostMap"> & {
+export type LoopbackOptions = Omit<Options, "memoryHost"> & {
   route?: Pick<RouteOptions, "createTransport">;
 
   /**
    * A transport to the toolshed at `address` that hosts `space`, for a space
    * the served space's owner's own toolshed hosts
-   * (`installOwnerSpaceHosts()`). Absent, a WebSocket to that toolshed's
-   * memory endpoint, which is what a deployment dials.
+   * (`installOwnerSpaceHosts()`), or for a space `spaceHostMap` seeds.
+   * Absent, a WebSocket to that host's memory endpoint, which is what a
+   * deployment dials.
    */
   spaceHostTransport?: SpaceHostTransport;
 };
@@ -144,6 +150,9 @@ class LoopbackSessionFactory implements SessionFactory {
   /** The space the manager serves, whose session stays on the plane. */
   readonly #home: MemorySpace | undefined;
 
+  /** The host each space `spaceHostMap` seeds is read at. */
+  readonly #seeded: ReadonlyMap<string, URL>;
+
   /** The manager's own signer, which every session but a genesis is signed by. */
   readonly #as: Signer;
 
@@ -179,7 +188,13 @@ class LoopbackSessionFactory implements SessionFactory {
     onServerFrame?: (frame: string) => void,
     clientBuild?: ClientBuild,
     spaceHostTransport: SpaceHostTransport = webSocketSpaceHostTransport,
+    spaceHostMap: Readonly<Record<string, string>> = {},
   ) {
+    this.#seeded = new Map(
+      Object.entries(spaceHostMap).map((
+        [space, host],
+      ) => [space, normalizeSpaceHost(host)]),
+    );
     this.#plane = plane;
     this.#route = route;
     this.#spaceHostTransport = spaceHostTransport;
@@ -208,12 +223,22 @@ class LoopbackSessionFactory implements SessionFactory {
   }
 
   /**
-   * Where a session on `space` reads a space its owner's own toolshed hosts
-   * (serving-loop.md §2, "A space hosted by the owner's own toolshed"), or
-   * `undefined` for any other space and for the served space itself.
+   * Where a session on `space` reads it, for a space not reached through the
+   * route or the plane: the host `spaceHostMap` seeds it at, with no
+   * audience to hold that host to, since the session there is an ordinary
+   * one (serving-loop.md §2, "A space at a host the launch names"); else
+   * where its owner's own toolshed hosts it (serving-loop.md §2, "A space
+   * hosted by the owner's own toolshed"). `undefined` for any other space
+   * and for the served space itself.
    */
-  #ownerHostFor(space: MemorySpace): OwnerSpaceHost | undefined {
-    return space === this.#home ? undefined : this.#ownerHosts?.get(space);
+  #hostFor(
+    space: MemorySpace,
+  ): { address: URL; audience?: string } | undefined {
+    if (space === this.#home) return undefined;
+    const seeded = this.#seeded.get(space);
+    return seeded !== undefined
+      ? { address: seeded }
+      : this.#ownerHosts?.get(space);
   }
 
   /**
@@ -281,11 +306,10 @@ class LoopbackSessionFactory implements SessionFactory {
   ) {
     // A routed session dials the owner over the network, with the handshake
     // attempts the routed plane gives its own sessions; a session at an
-    // owner's own toolshed dials it once, so one that cannot be reached fails
-    // the open
-    // with its reason. `signal` aborts once the provider has no more use for
+    // owner's own toolshed, or at a host the launch names, dials it once, so
+    // one that cannot be reached fails the open with its reason. `signal` aborts once the provider has no more use for
     // the session, which ends the dial.
-    const host = this.#ownerHostFor(space);
+    const host = this.#hostFor(space);
     this.#opened.add(space);
     const client = await MemoryClient.connect({
       transport: this.#transport(space, signer, host?.address),
@@ -316,7 +340,9 @@ class LoopbackSessionFactory implements SessionFactory {
           descriptor: SessionDescriptor,
           context: MemoryClient.SessionOpenAuthContext,
         ) => {
-          if (host !== undefined && context.audience !== host.audience) {
+          if (
+            host?.audience !== undefined && context.audience !== host.audience
+          ) {
             throw new Error(
               `space ${space}: the toolshed at ${host.address.origin} ` +
                 `answers as ${context.audience}, not as the space's ` +
@@ -373,6 +399,7 @@ export class LoopbackStorageManager extends StorageManager {
       onServerFrame,
       rest.clientBuild,
       spaceHostTransport,
+      rest.spaceHostMap,
     );
     const manager = new LoopbackStorageManager(
       {

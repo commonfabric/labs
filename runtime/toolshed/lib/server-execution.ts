@@ -29,6 +29,10 @@ import {
   type SpaceHostOrigins,
 } from "@commonfabric/runner/executor/owner-space-hosts";
 import {
+  parseSeededSpaceHosts,
+  type SeededSpaceHosts,
+} from "@commonfabric/runner/executor/seeded-space-hosts";
+import {
   DEFAULT_CURRENCY_EPOCH,
   DEFAULT_FLUSH_DEADLINE_MS,
 } from "@commonfabric/runner/executor/space-server";
@@ -743,6 +747,7 @@ export function startServerExecutionHost(options: {
     );
   }
   const spaceHostOrigins = spaceHostOriginsFromEnv(envGet, memoryUrl);
+  const spaceHostMap = spaceHostMapFromEnv(envGet, memoryUrl);
   const fileStore = options.store?.protocol === "file:";
   // One set of compile workers for every serving runtime of this process,
   // and one cache for every process on the host.
@@ -791,6 +796,7 @@ export function startServerExecutionHost(options: {
       collectBeforeEnding: garbageCollectorExposed(),
       ...(memoryUrl === undefined ? {} : { route: memoryUrl }),
       ...(spaceHostOrigins === undefined ? {} : { spaceHostOrigins }),
+      ...(spaceHostMap === undefined ? {} : { spaceHostMap }),
       moduleCompiler,
       ...(compile.compileCacheDir === undefined
         ? {}
@@ -833,6 +839,7 @@ export function startServerExecutionHost(options: {
         ),
       }),
       ...(spaceHostOrigins === undefined ? {} : { spaceHostOrigins }),
+      ...(spaceHostMap === undefined ? {} : { spaceHostMap }),
       // The serving runtimes' own flags: the environment's, with the ones
       // every serving runtime forces on top. `/api/meta` publishes those same
       // forced flags below.
@@ -920,6 +927,45 @@ export function spaceHostOriginsFromEnv(
       " (SERVER_EXECUTION_SPACE_HOST_ORIGINS)",
   );
   return parsed.origins;
+}
+
+/**
+ * The spaces `SERVER_EXECUTION_SPACE_HOSTS` names at a host of their own
+ * (serving-loop.md §2, "A space at a host the launch names"), or `undefined`
+ * where it names none. The value is a comma-separated list of entries, each a
+ * space's DID, `=`, and an HTTP or HTTPS origin.
+ *
+ * @throws Error When an entry is not one, or when owner routing has no
+ * `memoryUrl` to route through: such a space's writes are refused on the
+ * route, so a loop without one is not started.
+ */
+export function spaceHostMapFromEnv(
+  envGet: EnvReader,
+  memoryUrl: URL | undefined,
+): SeededSpaceHosts | undefined {
+  const parsed = parseSeededSpaceHosts(
+    envGet("SERVER_EXECUTION_SPACE_HOSTS"),
+  );
+  if (parsed === undefined) return undefined;
+  if ("refused" in parsed) {
+    throw new Error(
+      `SERVER_EXECUTION_SPACE_HOSTS is refused: ${parsed.refused}`,
+    );
+  }
+  if (memoryUrl === undefined) {
+    throw new Error(
+      "SERVER_EXECUTION_SPACE_HOSTS needs owner routing with a memory " +
+        "endpoint (SERVER_EXECUTION_OWNER_ROUTING on and MEMORY_URL set)",
+    );
+  }
+  console.log(
+    "Server-execution v2: serving runtimes read " +
+      Object.entries(parsed.hosts).map(([space, host]) => `${space} at ${host}`)
+        .join(", ") +
+      " in ordinary sessions signed by this process's key, and write into " +
+      "none of them (SERVER_EXECUTION_SPACE_HOSTS)",
+  );
+  return parsed.hosts;
 }
 
 /**
