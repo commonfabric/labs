@@ -374,16 +374,36 @@ built-in escape, or an encoding error.
 > keys in the wire format are always encoding signals, never literal user-data
 > keys.
 
-> **JS implementation note.** "Any keys" is the format's rule and this
-> implementation does not yet meet it: a plain object carrying `__proto__` or
-> `constructor` is refused rather than encoded, on both sides of the wire and in
-> the inert check that decides what a `FabricValue` is at all. Neither name is
+> **JS implementation note.** "Any keys" is the format's rule, within the limit
+> on a key's length below, and this implementation does not yet meet it: a
+> plain object carrying `__proto__` or `constructor` is refused rather than
+> encoded, on both sides of the wire and in the inert check that decides what a
+> `FabricValue` is at all. Neither name is
 > reserved by the format, and neither is a limit of JavaScript. Both are about
 > copying: this implementation rebuilds a record by assignment, which for
 > `__proto__` reaches a prototype accessor instead of creating a property, and
 > other boundaries here already drop `constructor`. An implementation on a host
 > that does not route property assignment through a prototype chain reserves no
 > names at all, which is the behavior the format describes.
+
+**Record key length.** A record's key is at most 1,024 (2^10) code points long,
+counted as Section 12 counts the length of a string: a surrogate pair is one
+code point, and so is a lone surrogate. This is a limit, and not only a
+guarantee: every implementation encodes and decodes a key of up to that length,
+and no `fvj1:` text carries a longer one. The limit holds the key of every
+member of every record the body writes, a record being what Section 12 says it
+is: a plain object, including one wrapped in `/object` or `/quote` (Section 6),
+and equally a type's state, such as an `Error@1` state with its custom
+properties. The keys of a record under `/quote` are record keys of the value
+like any other, though nothing else under that escape is decoded.
+
+An encoder declines a value holding a record whose key is past the limit, as it
+declines a symbol with no registry key (Section 3, `Symbol@1`). A decoder
+refuses text that writes one, as malformed wire data, settled against
+`lenient` like a structural violation (Section 9). The key of the single-key
+object wrapping a tagged value is not held to this limit: it is a tag with `/`
+in front of it, which the tag syntax of `1-fabric-values.md` Section 2.5
+bounds, and the keys `/object`, `/quote`, and `/hole` are the format's own.
 
 The common case — a **tagged value** — is a single-key object whose sole key
 starts with `/`:
@@ -449,7 +469,9 @@ nested special forms:
 ```
 
 Decodes to: `{ "/Link@1": { "id": "..." } }` — the inner structure is *not*
-decoded. It remains a plain object.
+decoded. It remains a plain object. Its keys are still held to the limit on a
+record key's length (Section 4), so a decoder refuses a quoted record with a
+longer key.
 
 **Freeze guarantee.** Although `/quote` skips type-tag interpretation, the
 result is still deep-frozen (arrays and plain objects within the quoted value
@@ -747,10 +769,11 @@ neither, so a conformance test asks nothing of a value past a stated
 guarantee, and in particular does not ask that one be refused. An implementation
 that states no figure for a measure guarantees every size by it.
 
-The length of a registered symbol's key is the exception. Its floor is also the
-format's limit (Section 3, `Symbol@1`), so every implementation's figure for it
-is exactly 2^10 code points, stated or not, and a conformance test may ask that
-a key past it be refused, by an encoder and by a decoder alike.
+The lengths of a registered symbol's key and of a record key are the
+exceptions. The floor for each is also the format's limit (Section 3,
+`Symbol@1`, and Section 4), so every implementation's figure for each is
+exactly 2^10 code points, stated or not, and a conformance test may ask that a
+key past it be refused, by an encoder and by a decoder alike.
 
 Each measure has a floor, the smallest guarantee an implementation may state:
 
@@ -761,6 +784,7 @@ Each measure has a floor, the smallest guarantee an implementation may state:
 | Length of a string | 2^24 (16,777,216) code points |
 | Length of a byte sequence | 2^24 (16,777,216) bytes |
 | Length of a registered symbol's key | 2^10 (1,024) code points, also the limit |
+| Length of a record key | 2^10 (1,024) code points, also the limit |
 | Depth | 2^9 (512) containers |
 | Size of a bigint, in bytes of its two's-complement representation | 2^16 (65,536) bytes (2^19 bits) |
 
@@ -783,8 +807,9 @@ single-key object that wraps a tagged value has one member.
 pair is one code point, and so is a lone surrogate, which the format treats as
 a code point of its own value (`1-fabric-values.md` Section 6.7, and the WTF-8
 encoding of `2-hash-byte-format.md` Section 4.4). The guarantee covers every
-string the value holds: string values, record keys, and the strings in a
-type's state, such as an `Error@1` message. It is about
+string the value holds: string values, and the strings in a type's state, such
+as an `Error@1` message. A record key and a registered symbol's key are
+measured the same way, and each has its own figure, below. It is about
 the value, not the text: a string's JSON text can be several times as long as
 its count of code points, an escaped code unit taking six characters.
 
@@ -797,6 +822,15 @@ string is, but has its own figure, smaller than the floor for strings, which is
 the same for every implementation: a key of up to 2^10 code points is encoded
 and decoded, and a longer one is refused. For that one string, this figure takes
 the place of the implementation's guarantee for strings.
+
+**Record keys.** The key of each member of a record, a record being what
+**Records** above says it is, is measured as a string is, and has the same
+figure as a registered symbol's key, the same for every implementation: a key
+of up to 2^10 code points is encoded and decoded, and a longer one is refused
+(Section 4). For a record key, this figure takes the place of the
+implementation's guarantee for strings. The key of the single-key object
+wrapping a tagged value is a tag, which the tag syntax bounds, and is not
+measured here.
 
 **Depth.** A value's depth is the greatest number of containers enclosing any
 point in it, counted as `2-hash-byte-format.md` Section 4.19 counts the path:
@@ -826,7 +860,8 @@ can meet it. JavaScriptCore and SpiderMonkey hold a bigint of at most 2^20 bits,
 and V8 one of fewer than 2^30 bits (at most 2^30 - 64). The floor is half the
 smallest of those, which leaves such an implementation room.
 
-**What the floors do not bind.** Apart from the limit on a symbol's key, the
-floors bind only the guarantees an implementation states. A caller reading
-untrusted text may set a lower bound for one decode, the slot limit of Section
-3, and refusing text under that bound is no failure to meet a guarantee.
+**What the floors do not bind.** Apart from the limits on a symbol's key and on
+a record key, the floors bind only the guarantees an implementation states. A
+caller reading untrusted text may set a lower bound for one decode, the slot
+limit of Section 3, and refusing text under that bound is no failure to meet a
+guarantee.

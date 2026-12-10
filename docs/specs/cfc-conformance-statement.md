@@ -1307,12 +1307,22 @@ Where the implementation departs from that text:
 - Of the browser's fixed hand-off reasons, the main agent's tool offers all
   but `sign-in`, since the person signs in in their own profile. This admits
   less than the specification.
+- `state_need` releases what a task needs of the person's data by §13.13.19.13
+  of [specs#125](https://github.com/commonfabric/specs/pull/125), which merged
+  after the snapshot's pin. It admits more than the pin at the strict default,
+  with no default-off dial: a browsing run with a command host may release a
+  value to its task, on the stating agent's uninfluenced context or the consent
+  checker's assessment, or to one site. The section lists as not bounded what a
+  misled agent and checker release; the code adds no bound of its own. The gap
+  closes when the snapshot is regenerated at a commit that holds the section.
 - The sources a search reads are the command host's to keep to the person's own.
-  A hit with a clause that is not exactly `User(p)` or caveats alone is withheld,
-  and joins that clause to the label of the answer, which an agent observes only
-  where its ceiling admits it. Since specs#118, §13.13.19.8 releases a clause that has `User(p)`
-  among its alternatives and withholds only for a clause with no `User(p)`. This
-  admits less than the specification.
+  A hit of `loom_search_released` with a clause that is not exactly `User(p)` or
+  caveats alone is withheld, and joins that clause to the label of the answer,
+  which an agent observes only where its ceiling admits it. Since specs#118,
+  §13.13.19.8 releases a clause that has `User(p)` among its alternatives and
+  withholds only for a clause with no `User(p)`, which is what `state_need`
+  does (`personRelease`). For `loom_search_released` this admits less than the
+  specification.
 - Whether a job browses is decided once, before its first model turn, by a fixed
   rule over the person's words that refuses any sign of the person's own. Since
   specs#125, BD33 has the job's own agent decide by its judgment, at any point,

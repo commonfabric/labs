@@ -18,6 +18,7 @@ import type {
   BrowsingAgentSpec,
   RunBrowsingAgent,
 } from "../../src/browsing/agents.ts";
+import { parseNeed } from "../../src/browsing/needs.ts";
 import { MemoryScopeRecord } from "../../src/browsing/scope-record.ts";
 import {
   BrowsingSessions,
@@ -711,6 +712,43 @@ describe("browsing tools", () => {
 
       expect(unseen).toMatchObject({ status: "error" });
       expect(seen).toMatchObject({ status: "ok" });
+    });
+
+    it("takes of a finder a value of its need's schema, or that it found none, and nothing else", async () => {
+      const parsed = parseNeed({
+        what: "when the person's passport expires",
+        level: "month",
+        schema: {
+          type: "string",
+          pattern: "^[0-9]{4}-[0-9]{2}$",
+          maxLength: 7,
+        },
+        why: "to check an entry rule",
+        to: "task",
+      });
+      if (parsed.error !== undefined) throw new Error(parsed.error);
+      const slot = new BrowsingAnswerSlot({ type: "boolean" });
+      const engine = engineFor({
+        role: "finder",
+        sessions,
+        answer: slot,
+        need: parsed.need,
+        schema: parsed.schema,
+      });
+      const answer = async (value: unknown) =>
+        (await engine.invokeBuiltinTool("answer", { value })).output.status;
+
+      expect(await answer("2031-05")).toBe("error");
+      expect(await answer({ found: true, value: "next spring" })).toBe("error");
+      expect(await answer({ found: true })).toBe("error");
+      expect(slot.answer).toBeUndefined();
+      // A full date is one code reduces to the month the need states.
+      expect(await answer({ found: true, value: "2031-05-17" })).toBe("ok");
+      expect(slot.answer).toEqual({
+        value: { found: true, value: "2031-05-17" },
+      });
+      expect(await answer({ found: false })).toBe("ok");
+      expect(slot.answer).toEqual({ value: { found: false } });
     });
 
     it("accepts no node reference on a session that has closed", async () => {
@@ -1890,6 +1928,72 @@ describe("browsing tools", () => {
         status: "answered",
       })]);
       expect(JSON.stringify(receipts)).not.toContain('"value"');
+    });
+
+    /** A value `state_need` released, to the task or to `site`. */
+    const needValue = (site: string | null) =>
+      sessions.mintRef({
+        kind: "value",
+        value: "94110",
+        content: '"94110"',
+        description: "the person's data for a stated need",
+        confidentiality: [{
+          anyOf: [
+            OWNER,
+            site === null
+              ? browserTaskAtom(sessions.task)
+              : releasedToSiteAtom(PERSON, site),
+          ],
+        }],
+        release: { site, by: "stated-need", intentId: "intent-1" },
+      });
+
+    it("hands a research agent a value released to the task, which its question names by reference", async () => {
+      const web = await open("read-only", "https://search.example/");
+      const token = needValue(null);
+
+      const { output, asked } = await askWith({
+        role: "research",
+        session: web,
+        question: `Which dentists are near ${token}?`,
+        answer: { type: "number" },
+        values: [token],
+      }, { answer: { value: 3, confidentiality: [] } });
+
+      expect(output).toMatchObject({ status: "answered", value: 3 });
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toMatchObject({
+        role: "research",
+        shown: [{ anyOf: [OWNER, browserTaskAtom(sessions.task)] }],
+      });
+      expect(asked[0].question).toContain(`${token}: "94110"`);
+    });
+
+    it("hands a research agent no value released to one site, and none this run's consent does not cover", async () => {
+      const web = await open("read-only", "https://search.example/");
+      const elsewhere = sessions.mintRef({
+        kind: "value",
+        value: "94110",
+        content: '"94110"',
+        description: "the person's data for a stated need",
+        confidentiality: [{
+          anyOf: [OWNER, browserTaskAtom(sessions.task)],
+        }],
+        release: { site: null, by: "stated-need", intentId: "intent-9" },
+      });
+
+      for (const token of [needValue(SHOP), elsewhere, "value-unknown"]) {
+        const { output, asked } = await askWith({
+          role: "research",
+          session: web,
+          question: `Which dentists are near ${token}?`,
+          answer: { type: "number" },
+          values: [token],
+        });
+
+        expect(output).toMatchObject({ status: "error", code: "not_allowed" });
+        expect(asked).toEqual([]);
+      }
     });
 
     it("refuses a schema with free text", async () => {

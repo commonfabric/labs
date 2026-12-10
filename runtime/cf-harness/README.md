@@ -174,9 +174,9 @@ What works today:
   - `browser` (structured browser control for the browser subagent profile only,
     executed by a browser host attached to the run or else through the Browser
     Access lease; see [A browser host](#a-browser-host))
-    - `browser_sessions`, `browser_act`, `ask_agent`, and `loom_search_released`
-      (the main agent's, in a run with browser sessions), and `browse`, `page`,
-      and `answer` (its browsing subagents'); see
+    - `browser_sessions`, `browser_act`, `ask_agent`, `loom_search_released` and
+      `state_need` (the main agent's, in a run with browser sessions), and
+      `browse`, `page`, and `answer` (its browsing subagents'); see
       [Browser sessions](#browser-sessions)
   - `read_file`
   - `view_image`
@@ -3876,14 +3876,15 @@ code (`src/browsing/`, and the tools named below):
 - The **main agent** never sees a page. It opens, lists, locates, closes and
   signs in sessions, and hands their pages to the person, with
   `browser_sessions`; asks agents questions with `ask_agent`; acts on a
-  locked-down session with `browser_act`; and searches the person's data for a
-  value to enter on a site with `loom_search_released`. It holds no tool that
-  reads a page, none that reaches the web outside a session, and none that reads
-  the person's data: a run that browses offers only the tools
-  `BROWSING_RUN_TOOL_IDS` (`src/contracts/tool-descriptor.ts`) lists. So it has
-  no shell, script or file tool, since a sandbox with no network still reaches a
-  host's mounted directories and the file queue of its data broker. Of the
-  host's data, it reads only what `loom_search_released` releases. It delegates
+  locked-down session with `browser_act`; searches the person's data for a value
+  to enter on a site with `loom_search_released`; and states what the task needs
+  of the person's data with `state_need`. It holds no tool that reads a page,
+  none that reaches the web outside a session, and none that reads the person's
+  data: a run that browses offers only the tools `BROWSING_RUN_TOOL_IDS`
+  (`src/contracts/tool-descriptor.ts`) lists. So it has no shell, script or file
+  tool, since a sandbox with no network still reaches a host's mounted
+  directories and the file queue of its data broker. Of the host's data, it
+  reads only what `loom_search_released` and `state_need` release. It delegates
   to no other subagent. A tool result outside the browsing tools that carries
   the unscreened prompt-injection caveat is withheld from it as
   `observation_refused`. Among the browsing tools' results, that caveat reaches
@@ -3937,12 +3938,14 @@ agent's session, and reaches the asker as a token bound to that session. A
 string from the asker's list comes back as the asker spelled it.
 
 A research agent is asked nothing while the main agent's context holds anything
-of the person's accounts or data, and a logged-in agent nothing that holds
-another site's, nor anything of the person's before its page on its site loaded
-over verified TLS. No agent starts when what its question tells is above its
-ceiling. A subagent starts with the main agent's context, and a reader, checker
-or consent checker with the labels of the hits or values its question shows as
-well, so its answer carries them whether or not it reads a page.
+of the person's accounts or data that is not released to the task (the value of
+a need stated for the task is, and may be quoted to it), and a logged-in agent
+nothing that holds another site's, nor anything of the person's before its page
+on its site loaded over verified TLS. No agent starts when what its question
+tells is above its ceiling. A subagent starts with the main agent's context, and
+a reader, checker, consent checker or finder with the labels of the hits or
+values its question shows as well, so its answer carries them whether or not it
+reads a page.
 
 An action on a locked-down session (`src/browsing/actions.ts`) is performed only
 after each of these steps passes, in order, and the main agent is told which
@@ -4104,8 +4107,11 @@ to its ceiling, each agent's ceiling admits the task's words, and the person's
 account data and released values on its own sites, and nothing else of the
 person's. The main agent's sites, for both, are all sites; a logged-in agent's
 are its own session's, for account data; a reader's, a checker's and a consent
-checker's are their own, for both; and a research agent has none. A result the
-agent may not observe is reported as having run, with nothing of the page.
+checker's are their own, for both; and a research agent has none. A finder's
+ceiling alone also admits the person's own data that nothing has released, which
+is what a search for a stated need returns; a finder holds only `answer`. A
+result the agent may not observe is reported as having run, with nothing of the
+page.
 
 `loom_search_released` searches the person's data for something to enter on one
 locked-down session's site. `loom search` returns each hit with its label and
@@ -4144,6 +4150,137 @@ clause released to the site for what it tells, and every clause of the hits
 searched that is not the person's alone, so a main agent that has searched for a
 site acts only on that site from then on, and an answer with someone else's data
 in it, or an unlabeled hit, is withheld whole.
+
+`state_need` releases what the task needs of the person's data (CFC
+§13.13.19.13, merged with specs#125 after the pinned snapshot, so its deciding
+sites carry `SPEC-PENDING` until the snapshot is regenerated). The main agent
+states a need: `what` it needs, the `level` of detail, a `schema` for the value,
+`why`, and `to`, which is `"task"` or the name of a locked-down session. The
+rules are in `src/browsing/needs.ts`, and the tool (`src/tools/state-need.ts`)
+applies them in this order:
+
+1. **The schema.** Code accepts a schema only from the forms it can check: a
+   boolean, a number with bounds, a date, an enumeration of strings, a string
+   with a maximum length, and objects and arrays of those in which every
+   property and item is named. It refuses any other keyword by name. A string's
+   `pattern` is a sequence of characters, classes and counts, with no group or
+   alternative, so that code checks it without backtracking
+   (`src/browsing/need-pattern.ts`). A pattern is at most 1000 characters, a
+   list whose items hold a string with a pattern, directly or inside an object
+   or a list, states a `maxItems`, and a schema whose patterns would cost more
+   than a fixed amount of work to check is refused.
+2. **A basis, for a need to the task.** The need is `uninfluenced` when the
+   label of the main agent's context holds no caveat. Otherwise the consent
+   checker is asked whether the person's request covers the need, and its `true`
+   is recorded as `NeedConsented`. With neither, the tool answers with the error
+   `refused` before any search, and so does a ninth need for the task: a run
+   releases to the task at most eight times. A refusal tells only of the need
+   and of what its agent had read, and nothing of the person's data. A need to a
+   site takes no basis: R-declassify decides it.
+3. **The search.** `loom search` runs with `what` as its query. A search that
+   finds nothing answers `none`. A search that gave no answer is an error and
+   not an outcome, as it is for `loom_search_released`: `failed` when the search
+   did not complete, and `refused` when the command host refused it or had no
+   source to search, when a hit has no label, and when a clause of the hits'
+   joined label is neither a caveat nor one that holds the person's `User` atom.
+   `none` says that the search read every source it asked and the need is in
+   none of them. A need for which nothing is found, in a search that did not
+   read every source it asked, is `failed` too, whether the search had no hits
+   or the finder found nothing in them: the value may be in a source that was
+   not read. The receipt's reason is `source-unanswered` where some source was
+   read and `source-unread` where none was, which includes a search that sends
+   no `source_status`. The tool reads each `source_status` row by its status and
+   notes alone:
+   - **Left out by the person, and so not asked:** a row that would count as
+     read (`ok`, `note:` or `warning:filter_ignored`, with no other note outside
+     those of a source that was read) and carries the note `operator_disabled`
+     or `no_db_path` or `no_catalog`. Such a source does not prevent `none`. The
+     `none` answer and its receipt name each in `leftOut`, as
+     `{ source, reason }`, in the order of the source ids, so that the main
+     agent can say what was not searched. `operator_disabled` is named
+     `switched-off`, and covers a source the person never turned on as well as
+     one they turned off. `no_db_path` and `no_catalog` are named
+     `not-connected`: the source has no store. Telegram and WhatsApp also say
+     `no_db_path` where the instance's state directory is not visible at all or
+     a path override points at the wrong place; those two cases, which are
+     unlikely, read as not connected where not read is due. iMessage and Signal
+     have no such note: with no store they answer `ok` with no hits, count as
+     read, and are not named. A left-out row whose id is not a connector's id in
+     form is not read. A store that is connected and did not open
+     (`source_store_error`, or a row that raised) is not read, and neither is
+     `no_instance_state_dir`, with which a source says the search could not see
+     the instance's stores.
+   - **Not asked:** `skipped:filtered_out`, `skipped:not_searchable`,
+     `skipped:scaffold` and `skipped:not_indexed`, and the retrieval index's own
+     row (`loom.retrieval-index`) where it carries the note
+     `umbrella_fallback_served`, since the stores were then searched in its
+     place and their rows say what was read.
+   - **Read:** `ok`; `note:` followed by notes joined with `+`; and
+     `warning:filter_ignored`. Each note, in the status or in the row's `notes`,
+     must be one a source that was read in full carries: `filter_ignored`,
+     `operator_ignored`, `indexed_through`, `not in the index`,
+     `umbrella_fallback_served`, `chat_metadata_unavailable` or
+     `replies_unreadable`, by the part before its first colon, or
+     `filter_axis:observed`.
+   - **Not read:** every other row. That covers a source that raised, ran out of
+     time, had no store or no provider, or warned that it could not answer; one
+     that says it was not read, such as `note:sync_state_unreadable` and
+     `note:source_store_error`; one that was read in part, which is a row with
+     `truncated: true`, `warning:index_lagging`, `warning:malformed_hits`,
+     `filter_axis:none` and the notes `body_searched_through`, `recent-window`,
+     `coverage`, `events_dropped_unparseable`, `never folded` and
+     `person_scope`; a row whose `notes` is no list of strings; and a status or
+     note the tool does not know, so one CFS adds later leaves `failed` where
+     `none` may be due and never `none` where a source was not read.
+
+   A search whose outputs say `truncated: true` has not shown all it read, so
+   nothing found in it is `failed` too: `source-unanswered` where it read a
+   source, and `source-unread` where it read none. Nothing found covers a search
+   with no hits, a finder that found nothing in them, and a value the release
+   did not take. The tool sees only the sources that have a row, and rests on
+   CFS to send one for every source it asked.
+
+   The count of hits on a row does not enter. A connector's row carries the
+   worst status of its collections, so a row with hits and a failing status
+   holds a collection that was not read: its hits may support a release, and
+   they do not support `none`. The owner ruled on 2026-12-08 for the "stricter
+   reading" of nothing found, and on 2026-12-09 that a switched-off or
+   never-connected source is "Not asked". Which rows count as read, and which
+   notes say a source was never connected, is this implementation's reading of
+   those rulings; naming the sources left out is the coordinating session's
+   addition. At least one source must have been read: a search whose sources
+   were all left out is `failed` (`source-unread`). CFS, the command host,
+   searches only the person's own connector sources for a browsing run
+   (`docs/specs/agent-browsing-sessions.md`). The tool checks each hit's label
+   all the same: where one is someone else's too, its clauses stay on the error,
+   and the main agent that reads it can then send nothing to a site.
+4. **The finder.** A subagent with the `finder` role, which holds only `answer`,
+   reads the hits and answers `{ found, value? }` under the need's schema. Its
+   ceiling admits the person's own data, and it reaches no site and no other
+   tool. Code brings its value to the need's level (a date to a month or a year
+   by code; otherwise the finder's answer is taken as at the level, with
+   `Generalized` evidence naming the finder) and validates it against the
+   schema.
+5. **The release.** For the task, R-need adds the `browser-task` alternative to
+   every clause that holds the person's `User` atom, with `NeedReleased`
+   evidence. For a site, R-declassify adds `released-to-site`, with
+   `ReleaseDecided` evidence whose `declassifier` is `stated-need`. Caveat
+   clauses are kept unchanged.
+
+A need whose search answered with the person's own data has one of two outcomes,
+`released` and `none`, and `none` does not say which step refused. Of a released
+value, the main agent reads the closed forms (booleans, numbers, dates,
+enumeration members) and receives every other string as an opaque value
+reference. A value released to the task may be quoted to a research agent
+through `ask_agent`'s `values`, and entered on a locked-down session with
+`browser_act`; one released to a site is entered only on that site. Each need
+leaves a `need` receipt with the need as code checked it and its outcome,
+`released`, `none`, `refused` or `failed`, and for the last two a `reason`. The
+count of releases to the task, the released values and their references are held
+in memory by the run's `BrowsingSessions`, so a run that is resumed in a new
+process starts a new count and holds none of the earlier references. A question
+to a research agent that quotes a value released to the task leaves fixed words
+in its receipt.
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question

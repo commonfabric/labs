@@ -259,6 +259,12 @@ export abstract class BaseDecodeAct<Encoded, SerializedForm = Encoded>
     // one takes it expanded. The casts restate what `instanceof` just
     // established, which TypeScript drops on a generic class.
     const terminal = matched instanceof BaseTerminalCodec;
+    if (terminal) {
+      const report = this.reportTerminalState(tag, rawState);
+      if (report !== undefined) {
+        return report;
+      }
+    }
     const state = terminal ? rawState : this.decodeValue(rawState);
 
     let decoded: FabricValue;
@@ -344,6 +350,22 @@ export abstract class BaseDecodeAct<Encoded, SerializedForm = Encoded>
     // frozen, making it an O(1) cache hit -- and the lenient fallback above
     // alike.
     return this.#settleFrozenness(decoded);
+  }
+
+  /**
+   * Returns a report on `state`, the state a terminal codec is about to be
+   * handed under `tag`, which the walk hands over without descending it, where
+   * it breaks a rule this format holds all of its text to; or `undefined`
+   * where it breaks none. A report is made through {@link #reportMalformed},
+   * so that it settles against leniency. The default finds nothing.
+   *
+   * @throws If this act is not lenient and `state` breaks a rule.
+   */
+  protected reportTerminalState(
+    _tag: string,
+    _state: Encoded,
+  ): FabricValue | undefined {
+    return undefined;
   }
 
   /**

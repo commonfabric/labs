@@ -56,6 +56,10 @@ import type {
   LoomSearchReleasedToolInput,
   LoomSearchReleasedToolOutput,
 } from "./tools/loom-search-released.ts";
+import type {
+  StateNeedToolInput,
+  StateNeedToolOutput,
+} from "./tools/state-need.ts";
 import type { PageToolInput } from "./tools/page.ts";
 import {
   dirname,
@@ -430,6 +434,7 @@ export interface BuiltinToolInputMap {
   browser_act: BrowserActToolInput;
   ask_agent: AskAgentToolInput;
   loom_search_released: LoomSearchReleasedToolInput;
+  state_need: StateNeedToolInput;
   browse: BrowseToolInput;
   page: PageToolInput;
   answer: AnswerToolInput;
@@ -481,6 +486,7 @@ export interface BuiltinToolOutputMap {
   browser_act: BrowserActToolOutput;
   ask_agent: AskAgentToolOutput;
   loom_search_released: LoomSearchReleasedToolOutput;
+  state_need: StateNeedToolOutput;
   browse: BrowsingToolOutput;
   page: BrowsingToolOutput;
   answer: AnswerToolOutput;
