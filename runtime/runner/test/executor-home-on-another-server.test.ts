@@ -325,4 +325,44 @@ describe("a person's own toolshed whose home another server holds", () => {
       homeStoreOnToolshed: await hasStore(toolshedStore, alice),
     }).toEqual({ atDeployment: "alice's note", homeStoreOnToolshed: false });
   });
+
+  it("refuses a served write into the home where the toolshed keeps a stale copy of the home that grants it", async () => {
+    // A copy of Alice's home on her toolshed, as one that read the home
+    // through its own memory made, granting her what the wave's own grant
+    // check admits a write on.
+    await commitDirect(toolshed, alice, alice, [
+      { op: "set", id: `of:${alice}`, value: { value: { [alice]: "OWNER" } } },
+      { op: "set", id: NOTE_ID, value: { value: "a stale note" } },
+    ]);
+    host = newHost();
+    const serving = await activateServed();
+    const note = serving.getCellFromEntityId<string>(alice, NOTE_ID);
+    await note.sync();
+
+    const tx = serving.edit();
+    stampWaveRunContext(tx, {
+      actionId: "home-elsewhere-stale-handler",
+      kind: "event-handler",
+      eventId: "e-home-elsewhere-stale",
+      acting: { user: alice, session: "sess-home-elsewhere" },
+      capabilityRef: "event-consequence:e-home-elsewhere-stale",
+    });
+    note.withTx(tx).set("overwritten");
+    await tx.commit().settled;
+    await waveCycles.reached(waveCycles.entries.length + 1);
+
+    expect({
+      read: note.get(),
+      atDeployment: readDoc(await deployment.engineForSpace(alice), {
+        id: NOTE_ID,
+      })?.value,
+      onToolshed: readDoc(await toolshed.engineForSpace(alice), {
+        id: NOTE_ID,
+      })?.value,
+    }).toEqual({
+      read: "alice's note",
+      atDeployment: "alice's note",
+      onToolshed: "a stale note",
+    });
+  });
 });
