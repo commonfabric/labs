@@ -26,9 +26,10 @@ mutation.
   requires memory-server confirmation.
 - An advertised private inbox needs host vetting of identity and grants. Home
   adopts or creates according to the current deciding profile, keeps prior
-  inboxes, and surfaces a refusal while the deciding profile still names it.
-  Replacement is via the owner's trusted surface, and repointing does not
-  overwrite a profile's unrelated inbox.
+  inboxes, and surfaces a refusal while the deciding profile still names it. The
+  refusal clears on a later eligible ensure or when the owner
+  [replaces the refused inbox](../../../../docs/features/private-inbox.md#replacing-a-refused-inbox)
+  through the trusted surface. Repointing leaves unrelated inboxes alone.
 
 Home state is in its private space. The current primary tab uses a named
 Home-scoped writable. The nested shared-space collection also uses session

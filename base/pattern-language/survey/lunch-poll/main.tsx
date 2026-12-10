@@ -90,6 +90,8 @@ export default pattern<CurrentDayInput, PollSummary>(
     const ranked = tallies.toSorted((a, b) =>
       (a.red - b.red) || (b.green - a.green)
     );
+    // The current poll gates on all current-day votes, including a stored
+    // vote whose option no longer resolves to a card.
     const topChoice = todaysVotes.length === 0 ? undefined : ranked[0];
     return {
       [UI]: (
