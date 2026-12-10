@@ -125,7 +125,7 @@ of the specification is named neither by a work package nor here.
 | T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 |
 | T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
-| T-STORE-22 | M2, in the package that writes the event record, and M8.6 for evidence of a gesture |
+| T-STORE-22 | M2.2, in the package that writes the event record, and M8.6 for evidence of a gesture |
 | T-STORE-23, T-STORE-24 | M2.1 |
 | T-VIEW-21, T-VIEW-23 | M4.1 |
 | T-VIEW-22 | M4.1, with M3.4 for the audit record |
@@ -135,6 +135,97 @@ of the specification is named neither by a work package nor here.
 | T-SEARCH-2 | The language lane's L.6 for the vectors, and M4.9 for the tokenizer in both builds |
 | T-SEARCH-11 | M8.4 |
 | T-SEARCH-14 | M6.2 |
+| T-TGT-5 | M0.6 |
+| T-PLAN-1 | M7.1 |
+| T-CORE-16 | M0.4 for the size gate and M1.9 for the shipped build |
+| T-TGT-6, T-TGT-12 | M0.2 |
+| T-TGT-11 | M0.1, with M5.7 for the production parking path |
+| T-TGT-2, T-TGT-3, T-TGT-9 | M4.8 |
+| T-TGT-10 | M3.3, extended by each workload’s measurement package |
+| T-LANG-1 | L.1 and L.3 |
+| T-LANG-4 | L.3 |
+| T-LANG-5 | L.7 and M7.1 |
+| T-LANG-6 | M1.2 and M7.4 |
+| T-LANG-7 | M3.2 and M7.4 |
+| T-LANG-8 | M7.4 |
+| T-LANG-9 | M7.9 |
+| T-LANG-10 | L.2 and M7.2 |
+| T-LANG-11, T-LANG-13 | M5.1 and M8.1 |
+| T-LANG-12 | M5.2 and M7.6 |
+| T-LANG-14, T-LANG-15 | L.3 and M7.3 |
+| T-PLAN-2, T-PLAN-11, T-PLAN-18 | M7.9 |
+| T-PLAN-3, T-PLAN-17 | M7.3 |
+| T-PLAN-4, T-PLAN-5, T-PLAN-14 | M7.1 |
+| T-PLAN-6 | M1.5 |
+| T-PLAN-7 | M7.3 and M7.7 |
+| T-PLAN-8 | M7.7 |
+| T-PLAN-9 | M7.5 |
+| T-PLAN-10 | M7.2 |
+| T-PLAN-13 | M7.4 and M7.8 |
+| T-PLAN-15 | M7.4, extended in M9.2 for the outbox |
+| T-CORE-1 | M1.4 |
+| T-CORE-2, T-CORE-3, T-CORE-6 | M1.5 and M7.7 |
+| T-CORE-4 | M3.3 |
+| T-CORE-5 | M3.4 |
+| T-CORE-7, T-CORE-12 | M1.9 |
+| T-CORE-8 | M6.5 and M8.4 |
+| T-CORE-9 | M3.8 and M8.4 |
+| T-CORE-10 | M1.8 |
+| T-CORE-11 | M1.3 and M1.9 |
+| T-CORE-13 | M2.3, extended in M9.2 for the outbox |
+| T-CORE-15 | M2.2 |
+| T-STORE-1, T-STORE-3, T-STORE-6, T-STORE-19 | M2.3 |
+| T-STORE-4, T-STORE-5 | M2.2 |
+| T-STORE-7 | M2.1 on M0.6’s verified machine |
+| T-STORE-10, T-STORE-18, T-STORE-21 | M2.4 |
+| T-STORE-14, T-STORE-15 | M2.7 and M11.3 |
+| T-STORE-16 | M2.6 |
+| T-STORE-17 | M2.1 |
+| T-STORE-20 | M2.7, extended in each package that adds a store test |
+| T-VIEW-2, T-VIEW-5 | M4.2 |
+| T-VIEW-3, T-VIEW-17 | M4.4 |
+| T-VIEW-4, T-VIEW-14 | M4.1 and M4.7 |
+| T-VIEW-6, T-VIEW-11, T-VIEW-12 | M4.7 |
+| T-VIEW-8, T-VIEW-18 | M4.5 |
+| T-VIEW-9 | M3.5 and M4.1 |
+| T-VIEW-15 | M6.3 |
+| T-VIEW-16 | M4.8 |
+| T-VIEW-19 | M4.6 |
+| T-LABEL-5, T-LABEL-24 | M5.1 |
+| T-LABEL-6 | L.3 and M7.2 |
+| T-LABEL-9, T-LABEL-17, T-LABEL-20, T-LABEL-22, T-LABEL-23 | M2.5 and M3.4 |
+| T-LABEL-12, T-LABEL-13, T-LABEL-25 | M3.4 and M4.1 |
+| T-LABEL-16 | M3.6 and M8.6 |
+| T-LABEL-19 | M11.1 |
+| T-LABEL-21 | M2.5 and M4.8 |
+| T-LABEL-26 | M1.6 |
+| T-LABEL-27 | M3.6 |
+| T-CLIENT-1, T-CLIENT-7, T-CLIENT-13 | M8.3 |
+| T-CLIENT-2, T-CLIENT-10 | M8.2 |
+| T-CLIENT-3, T-CLIENT-4, T-CLIENT-5, T-CLIENT-19 | M8.4 |
+| T-CLIENT-6, T-CLIENT-11, T-CLIENT-14 | M8.1 |
+| T-CLIENT-8, T-CLIENT-9 | M8.5 |
+| T-CLIENT-12 | M8.6 |
+| T-CLIENT-17, T-CLIENT-18 | M8.7 |
+| T-EFFECT-1, T-EFFECT-2, T-EFFECT-4 | M9.2 |
+| T-EFFECT-3, T-EFFECT-14 | M9.3 |
+| T-EFFECT-5, T-EFFECT-6, T-EFFECT-7, T-EFFECT-8, T-EFFECT-9, T-EFFECT-16 | M9.4 |
+| T-EFFECT-10 | M9.5 |
+| T-EFFECT-11, T-EFFECT-12, T-EFFECT-13, T-EFFECT-15 | M9.6 |
+| T-EFFECT-17 | M9.7 |
+| T-SERVER-1, T-SERVER-3, T-SERVER-4, T-SERVER-5, T-SERVER-6, T-SERVER-9, T-SERVER-11 | M3.6 |
+| T-SERVER-7 | M6.4 |
+| T-SERVER-8 | M6.5 |
+| T-SERVER-10 | M6.3, extended by M9.2 and M10.3 as their ingress paths land |
+| T-SERVER-13 | M3.6, extended by each package that adds a message |
+| T-SERVER-14 | M11.3 |
+| T-SERVER-15 | M2.7 and M6.5 |
+| T-XSPACE-2, T-XSPACE-3, T-XSPACE-5, T-XSPACE-10 | M6.2 |
+| T-XSPACE-6, T-XSPACE-13 | M6.3 |
+| T-XSPACE-7, T-XSPACE-8, T-XSPACE-14 | M10.4 |
+| T-XSPACE-11 | M10.2 |
+| T-XSPACE-12 | M10.1 and M10.6 |
+| T-LIFE-2 | M11.2 |
 
 ## Pull requests
 
