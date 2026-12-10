@@ -60,7 +60,27 @@ export type LoopbackPlane =
  */
 export type LoopbackOptions = Omit<Options, "memoryHost" | "spaceHostMap"> & {
   route?: Pick<RouteOptions, "createTransport">;
+
+  /**
+   * A transport to the toolshed at `address` that holds `space`, for a space
+   * the served space's owner records as held there
+   * (`installSpaceHolders()`). Absent, a WebSocket to that toolshed's memory
+   * endpoint, which is what a deployment dials.
+   */
+  holderTransport?: HolderTransport;
 };
+
+/** A transport to the toolshed at `address`, for its session on `space`. */
+export type HolderTransport = (
+  address: URL,
+  space: MemorySpace,
+) => MemoryClient.Transport;
+
+/** The WebSocket to the memory endpoint of the toolshed at `address`. */
+const webSocketHolderTransport: HolderTransport = (address, space) =>
+  new WebSocketTransport(
+    toSpaceWebSocketAddress(storageAddressForHost(address), space),
+  );
 
 /**
  * `inner` with its receiver wrapped by `wrapReceiver`, every other member
@@ -117,6 +137,7 @@ class LoopbackSessionFactory implements SessionFactory {
 
   readonly #plane: LoopbackPlane;
   readonly #route: Pick<RouteOptions, "createTransport"> | undefined;
+  readonly #holderTransport: HolderTransport;
 
   /** The space the manager serves, whose session stays on the plane. */
   readonly #home: MemorySpace | undefined;
@@ -153,9 +174,11 @@ class LoopbackSessionFactory implements SessionFactory {
     as: Signer,
     onServerFrame?: (frame: string) => void,
     clientBuild?: ClientBuild,
+    holderTransport: HolderTransport = webSocketHolderTransport,
   ) {
     this.#plane = plane;
     this.#route = route;
+    this.#holderTransport = holderTransport;
     this.#home = home;
     this.#as = as;
     this.#onServerFrame = onServerFrame;
@@ -220,9 +243,7 @@ class LoopbackSessionFactory implements SessionFactory {
   ): MemoryClient.Transport {
     const route = this.#routeFor(space, signer);
     const inner = holder !== undefined
-      ? new WebSocketTransport(
-        toSpaceWebSocketAddress(storageAddressForHost(holder), space),
-      )
+      ? this.#holderTransport(holder, space)
       : route !== undefined
       ? route.createTransport(space)
       : "createTransport" in this.#plane
@@ -330,7 +351,7 @@ export class LoopbackStorageManager extends StorageManager {
      * that has to act after one waits on this. */
     onServerFrame?: (frame: string) => void,
   ): LoopbackStorageManager {
-    const { route, ...rest } = options;
+    const { route, holderTransport, ...rest } = options;
     const sessions = new LoopbackSessionFactory(
       plane,
       route,
@@ -338,6 +359,7 @@ export class LoopbackStorageManager extends StorageManager {
       rest.as,
       onServerFrame,
       rest.clientBuild,
+      holderTransport,
     );
     const manager = new LoopbackStorageManager(
       {
