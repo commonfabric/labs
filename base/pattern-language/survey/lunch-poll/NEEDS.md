@@ -6,8 +6,11 @@ The survey source starts after the original current-day selection. It uses typed
 space-scoped collections, identity equality, lookup, count, mapping, and stable
 ranking. Anyone with read access can see the votes and roster, including a
 viewer who has not joined. Ranking sorts by fewer red votes, then more green
-votes, and keeps the options' original order on ties. The original puts no vote
-controls in the ranked list.
+votes, and keeps the options' original order on ties. The original
+[ranked summary](../../../../patterns/apps/lunch-poll/main.tsx#L1795) renders
+swatches. The
+[interactive cards](../../../../patterns/apps/lunch-poll/main.tsx#L1901) iterate
+the unranked options.
 
 ## Authority and state
 
@@ -17,8 +20,8 @@ controls in the ranked list.
 | Claim host                                | Any participant with a live profile can take over, without the current host or a resolved display-name string.                                                                                                                                                      |
 | Cast                                      | Requires live profile and current roster membership. One vote per profile and option. Repeating the same color today deletes it. A click for a stale vote recasts it. The shared clock must have resolved.                                                          |
 | Clear own vote                            | Requires the caller's live profile and removes only their own vote. This handler does not check the roster.                                                                                                                                                         |
-| Add and remove options, save image, reset | Host only. Image persistence also checks the URL. Removing an option deletes its votes, and reset deletes all voters' votes, including their records and membership.                                                                                                |
-| Log, remove, and clear visits             | Host only. Log accepts a titled option or free title and a business-date backdate. It holds a snapshot of today's votes, name and option title, and caps the log at the 200 most recent dates.                                                                      |
+| Add and remove options, save image, reset | Host only. Image persistence also checks the URL. Option removal deletes keyed votes for the option, and skips legacy votes whose key cannot be resolved. Reset replaces the entire membership list and also deletes addressable vote records.                      |
+| Log, remove, and clear visits             | Host only. Log accepts a titled option or free title and a business-date backdate. It holds a snapshot of today's votes, name and option title, and keeps up to 200 entries ordered by visit date when the cap is reached.                                          |
 
 Options, roster, votes, host and visits are shared. Form drafts and pending
 confirmations are per session. The current viewer override is an exported
@@ -48,7 +51,10 @@ authenticated test identities and inject clocks through the test host.
   neither date selection, raw vote output, nor visit snapshot writes.
 - **Legacy and presentation.** Today's cast handler does not check that the
   supplied option ID still names a live option. Requiring a resolved option
-  reference changes that legacy case. A rewrite needs a decision. Profile
-  badges/setup, initials, localized date labels, visit aggregates, and generated
-  art remain outside the slice. Initials use Unicode mark, modifier, regional
-  indicator, and ZWJ handling, a concrete grapheme need.
+  reference changes that legacy case. The winner gate
+  [checks the raw current-day count](../../../../patterns/apps/lunch-poll/main.tsx#L1498).
+  A dangling vote can make a zero-vote option appear as the winner. A rewrite
+  needs a parity ruling for any change to that behavior. Profile badges/setup,
+  initials, localized date labels, visit aggregates, and generated art remain
+  outside the slice. Initials use Unicode mark, modifier, regional indicator,
+  and ZWJ handling, a concrete grapheme need.

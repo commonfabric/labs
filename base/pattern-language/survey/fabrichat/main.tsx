@@ -26,6 +26,7 @@ export interface RepliedMessage {
 export interface Message extends RepliedMessage {
   editedAt?: bigint;
   replyTo?: {
+    /** The room root row reference, compared by row identity (LANG-10). */
     thread?: RepliedMessage;
     quotes?: RepliedMessage;
     shownIn: "main" | "thread" | "both";
@@ -111,11 +112,16 @@ export default pattern<RoomInput, RoomListOutput>(({ messages }) => {
     const reply = message.replyTo;
     return reply === undefined || reply.shownIn !== "thread";
   });
+  const repliesByRoot = new Map<RepliedMessage, Message[]>();
+  for (const message of messages) {
+    const reply = message.replyTo;
+    if (reply === undefined || reply.thread === undefined) continue;
+    const existing = repliesByRoot.get(reply.thread);
+    if (existing === undefined) repliesByRoot.set(reply.thread, [message]);
+    else existing.push(message);
+  }
   const threads = inMain.flatMap((root) => {
-    const replies = messages.filter((message) => {
-      const reply = message.replyTo;
-      return reply !== undefined && reply.thread === root;
-    });
+    const replies = repliesByRoot.get(root) ?? [];
     const latestReplyAt = replies.reduce<bigint | undefined>(
       (latest, reply) =>
         latest === undefined || reply.sentAt > latest ? reply.sentAt : latest,
@@ -135,11 +141,12 @@ export default pattern<RoomInput, RoomListOutput>(({ messages }) => {
       reply.quotes === undefined;
   }).length;
   const latest = inMain.slice(-maxWindowCount);
+  const threadsByRoot = new Map(threads.map((thread) => [thread.root, thread]));
   return {
     [UI]: (
       <section>
         {latest.map((message) => {
-          const thread = threads.find((thread) => thread.root === message);
+          const thread = threadsByRoot.get(message);
           return (
             <MessageRow
               message={message}

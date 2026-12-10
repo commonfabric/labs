@@ -21,9 +21,10 @@ room list fact. The source exports no message mutation.
   retains authorship unless configured as obliteration. Both remove content and
   reactions and keep a tombstone. An obliterated row has no original author.
 - A supplied target, thread root, and quote must belong to the room. A thread
-  member cannot become a root. A file must belong to the room's file store.
-  Reactions deduplicate by actor and emoji on the target. Retraction checks both
-  reaction membership and authenticated authorship.
+  member cannot become a root. A file must belong to the room's file store. An
+  add deduplicates by the selected profile and emoji on the target. A person
+  using two profiles can react under each. Retraction checks both reaction
+  membership and authenticated authorship.
 - Room member admission, manager join, direct/group/container distinctions,
   thread and room title mutations, and access offers have separate admission
   conditions. A catalog receipt does not confer a standing grant.
@@ -39,11 +40,13 @@ occurrence through reorder under DATA-31.
   current room-space grant, the canonical profile, and the target's current
   writer integrity. A caller's profile, a client-selected viewer, or a rendered
   availability flag cannot stand in for those facts.
-- Typed references admit equality and membership lookup (LANG-10, LANG-30).
-  Navigation, quote and heterogeneous provider interfaces also pass links
-  without needing to read the target. The open opaque-reference problem affects
-  all three. A reference to a known room collection cannot be built from a
-  client string in a rewrite.
+- Typed references admit equality and membership lookup (LANG-10, LANG-30). The
+  room keys local association maps on those references. A plain-evaluation
+  adapter has to preserve identity when a reply refers to its root. Navigation,
+  quote and heterogeneous provider interfaces also pass links without needing to
+  read the target. The open opaque-reference problem affects all three. A
+  reference to a known room collection cannot be built from a client string in a
+  rewrite.
 - Composer file adds/removes use idempotent outcome receipts and can arrive
   after the next action. Admission, offers and manager updates cross spaces.
   LANG-41 and LANG-66 describe effects but do not define the type, its protected
