@@ -162,6 +162,13 @@ export type ServingWorkerInit = {
   readonly route: string | undefined;
 
   /**
+   * The origins at which the worker's host lets a space's owner's site table
+   * place their spaces on their own toolshed
+   * (`ExecutorHostOptions.spaceHostOrigins`), as configured; absent, none.
+   */
+  readonly spaceHostOrigins?: readonly string[];
+
+  /**
    * Whether the worker's serving runtimes compile on the server's thread,
    * through `compiler.compile`, in the compile workers the process shares.
    * Absent or false, they compile where the worker's entry module says.

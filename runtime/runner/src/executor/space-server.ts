@@ -76,6 +76,12 @@ import {
 
 import type { HostMemoryServer } from "./host-memory-server.ts";
 import type { RoutedPlane, RouteOptions } from "./routed-plane.ts";
+import {
+  type OwnerSpaceHosts,
+  readOwnerSpaceHosts,
+  refusingOwnerHostedSpaces,
+  type SpaceHostOrigins,
+} from "./owner-space-hosts.ts";
 import { routedWaveCommitSink } from "./routed-wave-sink.ts";
 import type {
   ParkedRuntimeHandle,
@@ -627,6 +633,16 @@ export type SpaceServerOptions = {
    * this process's server.
    */
   route?: RoutedPlane;
+
+  /**
+   * The origins at which the deployment reads a space its owner's site
+   * table records at their own toolshed (serving-loop.md §2, "A space hosted
+   * by the owner's own toolshed"). Present, each tenure reads the site table
+   * in its space's owner's home before anything else runs, reads each space
+   * it records at an allowed origin there, and writes into none. Absent, no
+   * site table is read.
+   */
+  spaceHostOrigins?: SpaceHostOrigins;
 
   /** Fired on each successfully committed wave — the host's
    * failure-streak reset signal (real served progress, as opposed to an
@@ -2160,6 +2176,12 @@ export class SpaceServer implements TransactionSealDestination {
     runtime.storageManager.installForeignScopedReadGrant?.(
       foreignScopedReadGrant,
     );
+    // Before anything runs, so no session opens in an owner-hosted space
+    // through the route, which would place it on the deployment.
+    this.#ownerHosts = await this.#readOwnerSpaceHosts(runtime);
+    if (this.#ownerHosts !== undefined) {
+      runtime.storageManager.installOwnerSpaceHosts?.(this.#ownerHosts);
+    }
     // MINOR-2: fold from where this runtime's demand-root counters stand —
     // 0 on a fresh runtime, and wherever the last tenure folded them to on
     // one retained across an idle park.
@@ -2211,7 +2233,11 @@ export class SpaceServer implements TransactionSealDestination {
     // it when the tenure ends, and a batch still in flight at a park then
     // fails foreign, since a disposed scope refuses every call, and the
     // event replays on the next tenure.
-    const routeScope = this.#options.route?.scope();
+    const plainScope = this.#options.route?.scope();
+    const routeScope =
+      plainScope === undefined || this.#ownerHosts === undefined
+        ? plainScope
+        : refusingOwnerHostedSpaces(plainScope, this.#ownerHosts);
     const routed = routeScope === undefined
       ? sink
       : routedWaveCommitSink(sink, routeScope, space, this.#options.stats);
@@ -2480,6 +2506,9 @@ export class SpaceServer implements TransactionSealDestination {
    * engine the memory server closes once the tenure has ended. */
   readonly #foreignEngines = new Map<MemorySpace, Engine.Engine>();
 
+  /** The spaces the tenure's owner's own toolshed hosts. */
+  #ownerHosts: OwnerSpaceHosts | undefined;
+
   #foreignEngineFor(space: MemorySpace): Engine.Engine {
     const engine = this.#foreignEngines.get(space);
     if (engine === undefined) {
@@ -2494,6 +2523,28 @@ export class SpaceServer implements TransactionSealDestination {
       );
     }
     return engine;
+  }
+
+  /**
+   * The spaces the tenure's space's owner's own toolshed hosts, read in the
+   * owner's home site table through `runtime`, or `undefined` where the
+   * deployment allows no such origin, or the space has no owner but itself,
+   * whose own site table its members may write. A table that cannot be read
+   * fails the tenure, since without it the space's reads would go through the
+   * route and place an owner-hosted space on the deployment.
+   */
+  async #readOwnerSpaceHosts(
+    runtime: Runtime,
+  ): Promise<OwnerSpaceHosts | undefined> {
+    const { spaceHostOrigins, server, engine, space } = this.#options;
+    if (spaceHostOrigins === undefined) return undefined;
+    const owner = server.resolveSpaceOwner(engine, space);
+    if (owner === undefined || owner === space) return undefined;
+    return await readOwnerSpaceHosts(
+      runtime,
+      owner as MemorySpace,
+      spaceHostOrigins,
+    );
   }
 
   /** Resolve the co-hosted engines for a closing wave's foreign spaces
@@ -10116,10 +10167,14 @@ export class SpaceServer implements TransactionSealDestination {
     // Only an idle park offers the runtime on (serving-loop.md §1,
     // "Parking"): the loop settled, nothing was queued, and no session
     // demanded anything, so the runtime holds a served state a successor
-    // can take up as it stands.
+    // can take up as it stands. A runtime whose sessions read spaces at the
+    // owner's own toolshed is not offered: the next tenure reads the site
+    // table again, and its sessions would stay where this one's table put
+    // them (serving-loop.md §2, "A space hosted by the owner's own toolshed").
     const offerRuntime = reason === "idle" && wasActive &&
       this.#runtime !== undefined &&
-      this.#options.retainParkedRuntime !== undefined;
+      this.#options.retainParkedRuntime !== undefined &&
+      (this.#ownerHosts === undefined || this.#ownerHosts.size === 0);
     this.#active = false;
     this.#parkRequested = true;
     this.#nextRest.resolve();

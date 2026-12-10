@@ -646,6 +646,10 @@ with the host given a route to each space's owner
 (memory-v2 04-protocol.md §4.3.12), admitted there from the
 delegating-class session under the same carried actor: "co-hosted"
 then means one deployment rather than one process.
+An append, a foreign batch, an access-list change or a watch in a space its
+owner's site table places on their own toolshed is refused as the owner's
+`refused` answer, before it is sent
+([serving-loop.md, "A space hosted by the owner's own toolshed"](serving-loop.md#a-space-hosted-by-the-owners-own-toolshed)).
 Rejection at the target (LT4, RULED 2026-08-03): the outbox's
 at-least-once retry covers TRANSPORT failures only; a
 DETERMINISTIC admission rejection — an invalid capability grant,

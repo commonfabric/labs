@@ -40,6 +40,7 @@ import type {
   ServingWorkerInit,
 } from "./serving-port-protocol.ts";
 import { servingRuntimeFactory } from "./serving-runtime.ts";
+import { parseSpaceHostOrigins } from "./owner-space-hosts.ts";
 import { watchHeapLimit } from "./serving-thread.ts";
 import { holdTeardownConnection } from "./thread-teardown.ts";
 
@@ -143,6 +144,13 @@ export function serveFromPort(
     const moduleCompiler = init.compileOnHost === true
       ? plane.compiler
       : ownCompiler;
+    const spaceHostOrigins = parseSpaceHostOrigins(init.spaceHostOrigins);
+    if (spaceHostOrigins !== undefined && "refused" in spaceHostOrigins) {
+      throw new Error(
+        `the serving worker's space host origins are refused: ` +
+          spaceHostOrigins.refused,
+      );
+    }
     const host = new ExecutorHost({
       server: plane.server,
       serviceIdentity: identity.did(),
@@ -166,6 +174,9 @@ export function serveFromPort(
       ...(init.ensureSpaceRoots === undefined
         ? {}
         : { ensureSpaceRoots: init.ensureSpaceRoots }),
+      ...(spaceHostOrigins === undefined
+        ? {}
+        : { spaceHostOrigins: spaceHostOrigins.origins }),
       ...(init.route === undefined ? {} : {
         route: webSocketRoute(
           new URL(init.route),

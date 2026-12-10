@@ -19,6 +19,7 @@ import {
   serverExecutionWorkerFromEnv,
   servingCompileFromEnv,
   servingWorkerPoolFromEnv,
+  spaceHostOriginsFromEnv,
   startServerExecutionHost,
   stopServerExecutionHost,
 } from "@/lib/server-execution.ts";
@@ -876,6 +877,61 @@ describe("startServerExecutionHost with the store read-through on", () => {
       await stopServerExecutionHost();
       await server.close();
     }
+  });
+});
+
+describe("spaceHostOriginsFromEnv()", () => {
+  const memoryUrl = new URL("http://localhost:8000");
+
+  it("returns `undefined` when the setting is unset or blank", () => {
+    expect(spaceHostOriginsFromEnv(envOf({}), memoryUrl)).toBeUndefined();
+    expect(
+      spaceHostOriginsFromEnv(
+        envOf({ SERVER_EXECUTION_SPACE_HOST_ORIGINS: " " }),
+        memoryUrl,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("returns the listed origins, allowing those and no other", () => {
+    using _log = stub(console, "log");
+    const origins = spaceHostOriginsFromEnv(
+      envOf({
+        SERVER_EXECUTION_SPACE_HOST_ORIGINS:
+          "https://*.hosts.example, http://10.0.0.5:8000",
+      }),
+      memoryUrl,
+    )!;
+
+    expect(origins.configured).toEqual([
+      "https://*.hosts.example",
+      "http://10.0.0.5:8000",
+    ]);
+    expect(origins.allows(new URL("https://a.hosts.example"))).toBe(true);
+    expect(origins.allows(new URL("http://10.0.0.5:8000"))).toBe(true);
+    expect(origins.allows(new URL("http://10.0.0.6:8000"))).toBe(false);
+  });
+
+  it("throws for a value that lists something other than an origin", () => {
+    expect(() =>
+      spaceHostOriginsFromEnv(
+        envOf({
+          SERVER_EXECUTION_SPACE_HOST_ORIGINS: "alice.toolshed.example",
+        }),
+        memoryUrl,
+      )
+    ).toThrow(/SERVER_EXECUTION_SPACE_HOST_ORIGINS is refused/);
+  });
+
+  it("throws when owner routing has no memory endpoint to route through", () => {
+    expect(() =>
+      spaceHostOriginsFromEnv(
+        envOf({
+          SERVER_EXECUTION_SPACE_HOST_ORIGINS: "https://alice.toolshed.example",
+        }),
+        undefined,
+      )
+    ).toThrow(/needs owner routing/);
   });
 });
 
