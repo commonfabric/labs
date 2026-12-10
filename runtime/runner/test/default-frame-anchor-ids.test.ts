@@ -42,7 +42,10 @@ describe("list elements a runtime's own frame writes", () => {
     const owner = await Identity.fromPassphrase(name);
     const shared = newSharedServer();
     server = shared;
-    return async (update: (rows: readonly Row[]) => Row[]) => {
+    return async (
+      update: (rows: readonly Row[]) => Row[],
+      how: "set" | "push" = "set",
+    ) => {
       const storageManager = EmulatedStorageManager.connectTo(shared, {
         as: owner,
       });
@@ -55,7 +58,8 @@ describe("list elements a runtime's own frame writes", () => {
         await list.sync();
         const result = await runtime.editWithRetry((tx) => {
           const rows = list.withTx(tx);
-          rows.set(update(rows.get() ?? []));
+          if (how === "push") rows.push(...update([]));
+          else rows.set(update(rows.get() ?? []));
         });
         await storageManager.synced();
         return {
@@ -90,6 +94,17 @@ describe("list elements a runtime's own frame writes", () => {
     expect(await write((rows) => [...rows, ...named("x")])).toEqual({
       error: undefined,
       names: ["q", "x"],
+    });
+  });
+
+  it("does not overwrite an element when a later runtime pushes", async () => {
+    const write = await bench("default-frame-anchor-ids-push");
+    await write(() => named("a", "b", "c"));
+    await write(() => named("only"));
+
+    expect(await write(() => named("x"), "push")).toEqual({
+      error: undefined,
+      names: ["only", "x"],
     });
   });
 });
