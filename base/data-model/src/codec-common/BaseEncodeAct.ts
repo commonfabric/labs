@@ -93,10 +93,9 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
    * Enters a value, refusing a repeat visit.
    *
    * @throws `UnencodableValueError` if `value` is already being encoded. A
-   *   cycle has no encoding at
-   *   all, so this refuses rather than reporting, unlike its decode-side
-   *   counterpart: what is being refused is a local caller's own value, not
-   *   data off a channel.
+   *   cycle has no encoding at all, so this refuses rather than reporting,
+   *   unlike its decode-side counterpart: what is being refused is a local
+   *   caller's own value, not data off a channel.
    */
   enter(value: object): void {
     if (!this.tryEnter(value)) {
@@ -112,9 +111,9 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
    * registry says about it and handing a container to this format's own arms.
    *
    * @throws `UnencodableValueError` if `value` holds something the format
-   *   cannot carry: a
-   *   `FabricSpecialObject` whose class no codec in the registry claims, a
-   *   cycle, or an object that is no kind of `FabricValue` at all.
+   *   cannot carry: a `FabricSpecialObject` whose class no codec in the
+   *   registry claims, a cycle, or an object that is no kind of `FabricValue`
+   *   at all.
    */
   encodeValue(value: FabricValue): Encoded {
     const matched = this.registry.codecFromValue(value);

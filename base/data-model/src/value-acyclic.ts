@@ -90,8 +90,9 @@ function isKnownAcyclicChild(value: FabricValue): boolean {
 
 /**
  * Rejects reference cycles, including cycles through instance codec state,
- * with an `UnencodableValueError` of kind `cycle`. Shared subtrees are allowed. Validation never copies or freezes input;
- * successful checks of deep-frozen roots are memoized by identity.
+ * with an `UnencodableValueError` of kind `cycle`. Shared subtrees are allowed.
+ * Validation never copies or freezes input; successful checks of deep-frozen
+ * roots are memoized by identity.
  */
 export function assertAcyclicFabricValue(value: FabricValue): void {
   if (!isFabricContainerValue(value) || acyclic.has(value)) return;

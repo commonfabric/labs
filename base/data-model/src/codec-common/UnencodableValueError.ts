@@ -53,7 +53,9 @@ export class UnencodableValueError extends Error {
     this.#kind = kind;
   }
 
-  /** What kind of content was refused. See {@link UnencodableValueErrorKind}. */
+  /**
+   * What kind of content was refused. See {@link UnencodableValueErrorKind}.
+   */
   get kind(): UnencodableValueErrorKind {
     return this.#kind;
   }

@@ -186,8 +186,9 @@ export abstract class BaseCodecEngine<
    *   cannot carry: a `FabricSpecialObject` whose class no codec in the
    *   registry claims, a cycle, a record key the format or this runtime does
    *   not allow, or an instance whose class a codec does claim but whose
-   *   present state this format cannot write down. A value that is no `FabricValue` at
-   *   all falls under the input contract above rather than here.
+   *   present state this format cannot write down. A value that is no
+   *   `FabricValue` at all falls under the input contract above rather than
+   *   here.
    */
   encode(
     value: FabricValue,
