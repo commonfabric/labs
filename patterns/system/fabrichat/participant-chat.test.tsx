@@ -8,6 +8,7 @@
  */
 import {
   action,
+  type AddIntegrity,
   assert,
   type Cell,
   computed,
@@ -93,6 +94,12 @@ const writeOwnProfile = handler<unknown, ProfileWriteState>((
 ) => {
   profile.set({ name } as OwnProfile);
 });
+
+/** A profile whose label names no principal. */
+type UnclaimedProfile = AddIntegrity<
+  ChatProfile,
+  readonly ["fabrichat-test-profile"]
+>;
 
 const sendGesture = { surface: CHAT_SEND_SURFACE, action: CHAT_SEND_ACTION };
 const startGesture = { surface: CHAT_START_SURFACE, action: CHAT_START_ACTION };
@@ -232,6 +239,14 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     member: computed(() => memberNamed(bobDid.get(), "OWNER", [profile])),
     ...chipFor,
   } as ChipArg);
+  // Alice's chip, to a viewer whose profile is no one's.
+  const unclaimedViewerChip = MemberChip({
+    member: computed(() =>
+      memberNamed(setup.aliceDid.get(), "WRITE", [aliceProfile])
+    ),
+    myProfile: Writable.of<UnclaimedProfile>({ name: "Nobody" }),
+    startDirect: manager.openDirect,
+  } as ChipArg);
   const profilelessChip = MemberChip({
     member: computed(() => memberNamed(setup.aliceDid.get(), "WRITE", [])),
     ...chipFor,
@@ -262,6 +277,14 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         assertion: assert(() =>
           chatDisplay(aliceChip[UI]) === "inline-flex" &&
           chatDisplay(ownChip[UI]) === "none"
+        ),
+      },
+      // A viewer whose profile is no one's can't be told from any member,
+      // so is offered no chat with anyone.
+      {
+        assertion: assert(() =>
+          chatNamed(unclaimedViewerChip[UI]) !== undefined &&
+          chatDisplay(unclaimedViewerChip[UI]) === "none"
         ),
       },
       // A member with no profile is shown by their principal, and offers no

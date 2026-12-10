@@ -220,10 +220,10 @@ export interface MemberChipOutput {
  * One member of the room's space, shown by the first of their profiles, or by
  * their principal, shortened (`shortDid()`), while they have none, with a
  * control that starts a direct chat with them. The control shows for a member
- * other than the viewer, who has a profile, to a viewer with a profile.
- * Whether the viewer has a manager is not read here. The chip's display is a
- * computed cell in the room's space, and the viewer's manager lives in their
- * Home's space: a computed that reads labeled data from another space is held
+ * other than the viewer, who has a profile, to a viewer whose profile is
+ * known to be their own (`profileOwnerOf()`). Whether the viewer has a
+ * manager is not read here. The chip's display is a computed cell in the
+ * room's space, and the viewer's manager lives in their Home's space: a computed that reads labeled data from another space is held
  * to what the room's space admits, which a manager carrying its person's
  * `PersonalSpace` label does not fit, so a display that read the manager
  * would be refused. So the control shows while the viewer's `#chatManager`
@@ -255,8 +255,10 @@ export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
     // moves its data.
     const chatDisplayForUser = computed((): PerUser<ChatDisplay> => {
       const viewer = viewerProfileOf(myProfile);
-      return viewer !== undefined &&
-          profileOwnerOf(viewer) !== member.principal
+      const principal = viewer === undefined
+        ? undefined
+        : profileOwnerOf(viewer);
+      return principal !== undefined && principal !== member.principal
         ? "inline-flex"
         : "none";
     });
