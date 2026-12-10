@@ -2327,10 +2327,14 @@ naming is refused from its next request, its owner-bound sessions with
 starts, so removing a peer from that list takes effect at the restart, which
 ends every session.
 
-These rules rest on the toolshed enforcing explicit access lists
-(`acl.mode` `enforce`, `requireExplicitAcl`) over a store per space, with
-server execution on and no peer among its service DIDs. The toolshed refuses
-to start otherwise.
+These rules rest on the toolshed enforcing access lists (`acl.mode` `enforce`)
+over a store per space, with server execution on and no peer among its service
+DIDs. The toolshed refuses to start otherwise. It does not set
+`requireExplicitAcl`: a space without an access list stays readable and
+writable by its authenticated principals, as on any toolshed outside Mode A,
+and the holder's own identity, which under server execution is no service DID,
+keeps the OWNER rights each space's list grants it, disk-source registration
+among them. A peer still writes nothing there.
 
 ## 4.4 Selectors
 
