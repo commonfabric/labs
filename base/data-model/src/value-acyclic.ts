@@ -1,5 +1,6 @@
 /** Cycle validation for boundaries whose value encoding cannot carry cycles. */
 
+import { UnencodableValueError } from "./codec-common/UnencodableValueError.ts";
 import { BaseFabricPrimitive } from "./fabric-bases/BaseFabricPrimitive.ts";
 import type {
   FabricArray,
@@ -44,7 +45,10 @@ class AcyclicVisitor extends DefaultValueVisitor {
   }
 
   override visitCycle(): never {
-    throw new Error("Cannot encode a cyclic Fabric value");
+    throw new UnencodableValueError(
+      "cycle",
+      "Cannot encode a cyclic Fabric value",
+    );
   }
 
   static {
@@ -85,8 +89,8 @@ function isKnownAcyclicChild(value: FabricValue): boolean {
 }
 
 /**
- * Rejects reference cycles, including cycles through instance codec state.
- * Shared subtrees are allowed. Validation never copies or freezes input;
+ * Rejects reference cycles, including cycles through instance codec state,
+ * with an `UnencodableValueError` of kind `cycle`. Shared subtrees are allowed. Validation never copies or freezes input;
  * successful checks of deep-frozen roots are memoized by identity.
  */
 export function assertAcyclicFabricValue(value: FabricValue): void {
