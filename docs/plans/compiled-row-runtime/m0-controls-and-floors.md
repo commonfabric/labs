@@ -32,7 +32,11 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Files owned.** The harness, and a new delay proxy beside it.
 - **Tests.** T-TGT-4: an empty round trip through the proxy takes 50 ms
   within a stated tolerance. A scenario that starts parked shows no open
-  database file for the space before the first request.
+  database file for the space before the first request. The harness's
+  `coldFileServer` option provides a process restart with the seeded file
+  closed, distinct server PIDs, and descriptor evidence on macOS and Linux.
+  T-TGT-11 also needs a space parked by the production path. A restart-only
+  sample stays outside the cold-open control.
 - **Out of scope.** Changing what today's runtime does.
 - **Done when.** One existing integration scenario passes with all four
   conditions on.
