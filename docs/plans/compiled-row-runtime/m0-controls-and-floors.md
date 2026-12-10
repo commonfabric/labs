@@ -152,10 +152,12 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   | F15 | Applying 50 row deltas to a list of elements in a browser |
   | F16 | An empty request and response over the injected 50 ms round trip, between a browser and a server and between two server processes |
   | F17 | Drawing a first screen in a browser from one response: creating the elements of a template and filling them with 50 rows |
-  | F18 | A text search for three words over 100,000 rows in an FTS5 table, with the tokenizer registered, tokens qualified by class, the scores computed in Rust, and 20 kept by a heap |
-  | F19 | The 20 nearest of 50,000 vectors of 768 dimensions held in column arrays in memory, with the arithmetic of SEARCH-23 |
-  | F20 | The same through a `vec0` table of sqlite-vec with 20 partitions, with each candidate's distance computed again in Rust |
+  | F18 | A text search for three words in an FTS5 table that holds 100,000 rows of about 200 words each in 10 classes the viewer reads, of which 10,000 match, and as many rows again in 10 classes it does not read, with the tokenizer registered, tokens qualified by class, the scores computed in Rust, and 20 kept by a heap |
+  | F19 | The 20 nearest of 50,000 vectors of 768 dimensions held in column arrays in memory, in 10 classes the viewer reads, with the arithmetic of SEARCH-23 |
+  | F20 | The same 50,000 vectors in a `vec0` table of sqlite-vec with 20 partitions, 10 of them read, with each candidate's distance computed again in Rust |
   | F21 | One transaction that writes one row, its 200 words to an FTS5 table, and its vector to a `vec0` table, with one sync |
+  | F22 | Replacing the 200 words of one row of F18's table in FTS5, with its class's statistics, in one transaction and with no sync |
+  | F23 | The same 50,000 vectors as values in an ordinary table led by class, read from the file and scanned in Rust with the arithmetic of SEARCH-23 |
 
 - **The floor of each target.** Every row of the target tables has a floor
   or a sum of floors (TGT-18). The results script prints the sum beside
@@ -189,16 +191,19 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   | A read that reaches 1 to 20 remote spaces | F16 between servers + F13 over 20 |
   | The same with the remote spaces parked | F16 between servers + F9 for 20 files |
   | A commit that depends on remote state being current | F16 between servers + F5 + F6 |
-  | A text search window over 100,000 rows, kept nothing or maintained | F18 |
+  | A text search window over 100,000 rows, with no state kept for it | F18 |
+  | The same window of a maintained text search, after a commit that changes a searched field | F22 + F18 |
   | A nearest window over 50,000 vectors in memory | F19 |
-  | The same through the vector index | F20 |
+  | The same through the vector index | F20, or F23 where the vectors are an ordinary table (M4.10) |
   | One event that writes a searched field and its vector | F5 + F21 |
 
-- **Search floors at many classes.** F18 and F20 are also taken with the
-  same rows in 1,000 classes of 50 rows each, which is what many small
+- **Search floors at many classes.** F18 is also taken with its readable
+  rows in 1,000 classes of 100 rows each, and F20 and F23 with their
+  vectors in 1,000 classes of 50 vectors each, which is what many small
   contribution classes give. The record says whether FTS5 with qualified
-  tokens and sqlite-vec's partitions hold the search targets there. If
-  sqlite-vec does not, the owner is told before M4.10 starts
+  tokens, sqlite-vec's partitions, and the ordinary table hold the search
+  targets there. If sqlite-vec does not, the owner is told before M4.10
+  starts
   ([Search](../../specs/compiled-row-runtime/15-search.md#open-questions)).
 
 - **Tests.** Each floor asserts its own result against a naive computation.

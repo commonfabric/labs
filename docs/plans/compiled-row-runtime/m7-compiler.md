@@ -86,9 +86,13 @@ counts a compiled plan has to match.
 - **Rules.** What is recognized is decided by the type and the method's
   symbol. Anything not recognized is correct as a recomputed function, and
   the compiler reports a recompute whose input it cannot bound.
-  `searchText` and `nearest` lower to `TextSearch` and `Nearest` over an
-  index the plan declares, a `slice` of either to a window, and the plan's
-  interface names each call site's cost (SEARCH-22, SEARCH-26).
+  `searchText` and `nearest` over a stored collection or a collection
+  input lower to `TextSearch` and `Nearest` over an index the plan
+  declares, and a `slice` of either to a window. Over a collection the
+  query computes, such as a filtered one, they run on the recomputing
+  evaluator, and the compiler reports the call site as a recompute whose
+  input it cannot bound (SEARCH-38). The plan's interface names each call
+  site with its cost (SEARCH-22, SEARCH-26, VIEW-11).
 
 ### M7.4 Handlers
 

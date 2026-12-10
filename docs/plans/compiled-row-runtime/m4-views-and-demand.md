@@ -39,7 +39,7 @@ answers differently.
 4. M4.7 is done per operator, only where those counts show a need. M4.8's
    counts are taken again after each change of M4.7, and its final figures
    after the last.
-5. M4.9 and M4.10 start when M4.2 and M4.3 are merged, run at the same
+5. M4.9 and M4.10 start when M4.2 to M4.5 are merged, run at the same
    time, and report the search targets with M4.8's figures.
 
 ## Work packages
@@ -199,7 +199,8 @@ answers differently.
       contribution class, statistics per class, scores computed in the
       core, the window kept by a heap, and a maintained search computed
       again when a commit changes a class it reads.
-- **Needs.** M4.2 and M4.3.
+- **Needs.** M4.2 to M4.5: windows, derived relations, a view's inputs
+  and invalidation, and demand.
 - **Read first.** Search: "Tokens", "Ranking", "The text index",
   "Answering a text search", "The build". Store and commit: the schema,
   retention.
@@ -211,8 +212,11 @@ answers differently.
   text. FTS5 and sqlite-vec are compiled into the binary, and loading an
   extension from a file is compiled out. Every text index has
   `secure-delete` set.
-- **Tests.** T-SEARCH-1 for text, T-SEARCH-3, T-SEARCH-4, T-SEARCH-5 and
-  T-SEARCH-6 for text indexes, T-SEARCH-10, T-SEARCH-12, and T-SEARCH-13.
+- **Tests.** T-SEARCH-1 for text, T-SEARCH-2 for the tokenizer in both
+  builds, T-SEARCH-3, T-SEARCH-4, T-SEARCH-5 and T-SEARCH-6 for text
+  indexes, T-SEARCH-10, T-SEARCH-12, and T-SEARCH-13. M4.1's harness runs
+  for every text search view of the search plan, with its parks and wakes
+  (T-VIEW-1).
 
 ### M4.10 Nearest search
 
@@ -222,7 +226,7 @@ answers differently.
       class as its partition key for one that is not loaded, each
       candidate's distance computed again within the stated bound, and a
       maintained window.
-- **Needs.** M4.2, M4.3, and M0's search floors at many classes.
+- **Needs.** M4.2 to M4.5, and M0's search floors at many classes.
 - **Read first.** Search: "Vectors", "The build".
 - **Files owned.** `runtime/core/oplib/src/vector/`,
   `runtime/core/store/src/vectors/`, and the nearest operator in
@@ -230,14 +234,18 @@ answers differently.
 - **Rules.** There is no approximate index. A vector is overwritten with
   zeros before its row is removed from the index. If M0's floors showed
   that sqlite-vec misses the targets at many classes, and the owner chose
-  an ordinary table scanned by the core, this package builds that instead.
+  an ordinary table scanned by the core, this package builds that instead,
+  and its figures are printed beside F23 and not F20.
 - **Tests.** T-SEARCH-1 for nearest, T-SEARCH-5 and T-SEARCH-6 for vector
-  indexes, T-SEARCH-7, and T-SEARCH-10 for vectors.
+  indexes, T-SEARCH-7, and T-SEARCH-10 for vectors. M4.1's harness runs
+  for every nearest view of the search plan, with its parks and wakes
+  (T-VIEW-1).
 
 ## Gate
 
 - M4.1 passes for every view in the Lunch Poll and Topics plans, in both
-  builds.
+  builds, and for every view in the search plan in the server build, which
+  is the only build with search (SEARCH-35).
 - The read targets hold on a first read with nothing cached, on a read
   after a relevant write, and on another viewer's first read.
 - Rows read, pages read, and bytes sent are flat across 100, 1,000, and
