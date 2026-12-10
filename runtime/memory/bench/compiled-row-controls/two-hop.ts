@@ -6,6 +6,7 @@
 import { join, toFileUrl } from "@std/path";
 
 import { valueEqual } from "@commonfabric/data-model";
+import { linkRefFrom } from "@commonfabric/data-model/cell-rep";
 
 import type { EntityDocument, GraphQuery, Operation } from "../../v2.ts";
 import { connect, loopback, type SpaceSession } from "../../v2/client.ts";
@@ -23,7 +24,7 @@ const histories = [100, 1_000, 10_000] as const;
 const rowId = (relation: "parent" | "leaf", index: number) =>
   `of:crr-control-${relation}-${index}`;
 
-const link = (id: string) => ({ "/": { "link@1": { id, path: [], space } } });
+const link = (id: string) => linkRefFrom({ id, path: [], space });
 
 const rootValue = {
   parents: Array.from(
@@ -267,7 +268,7 @@ if (import.meta.main) {
     throw new Error("Usage: two-hop.ts SCRATCH_DIRECTORY [SAMPLES_PER_SCALE]");
   }
   const temporary = await Deno.makeTempDir({
-    dir: scratch,
+    dir: await Deno.realPath(scratch),
     prefix: "crr-controls-",
   });
   try {

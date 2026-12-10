@@ -104,7 +104,7 @@ if (import.meta.main) {
     );
   }
   const temporary = await Deno.makeTempDir({
-    dir: scratch,
+    dir: await Deno.realPath(scratch),
     prefix: "crr-cfc-controls-",
   });
   try {
