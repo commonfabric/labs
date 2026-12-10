@@ -18,6 +18,7 @@ import {
 } from "commonfabric";
 import FabriChatRoom from "../fabrichat/room.tsx";
 import { ensureFileStore } from "../fabrifile/store.tsx";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
 import {
   admitPanel,
@@ -45,11 +46,7 @@ import type {
   PrivatePanel,
   ViewerState,
 } from "./schemas.tsx";
-import {
-  addParticipant,
-  joinAsViewer,
-  rosterProfiles,
-} from "./participants.tsx";
+import { addParticipant, rosterProfiles } from "./participants.tsx";
 
 type State = {
   panels: Writable<Writable<Panel>[]>;

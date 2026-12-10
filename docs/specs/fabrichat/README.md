@@ -307,8 +307,11 @@ design, as below.
 - **A room keeps its own participants.** A room in a space of its own keeps
   the space's participants through `addParticipant`, the roster's one writer
   (`patterns/system/loom/participants.tsx`): the manager that creates or
-  accepts the room adds its user, from an event that follows. As a stop-gap, a
-  member whose manager has done neither is not on the roster, and is shown
+  accepts the room adds its user, from an event that follows. A member whose
+  manager has done neither, or who was listed before their profile resolved,
+  is not on the roster until they send the room's `joinAsViewer`
+  (`patterns/system/social-space/join-as-viewer.ts`), which lists the sender's
+  own profile, as every social space's root does; until then, they are shown
   among the participants only once they write, as an author. A room in an
   existing social space lists that space's participants, then those who
   joined the room itself.
