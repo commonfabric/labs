@@ -109,7 +109,7 @@ import type {
 import type { EntityId } from "../create-ref.ts";
 import type { NormalizedFullLink } from "../link-types.ts";
 import { RAW_META_WRITE } from "../meta-seam.ts";
-import type { SpaceHolders, SpaceHostRegistration } from "../space-host.ts";
+import type { OwnerSpaceHosts, SpaceHostRegistration } from "../space-host.ts";
 import type { BaseMemoryAddress } from "../traverse.ts";
 import type { MergeableOpDelta } from "./mergeable-ops.ts";
 import type {
@@ -1049,12 +1049,11 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
   installForeignScopedReadGrant?(grant: ForeignScopedReadGrant): void;
 
   /**
-   * Installs the spaces the served space's owner records as held by their
-   * own toolshed, each read at its holder from then on or refused with its
-   * reason (serving-loop.md §2, "A space held by the owner's own toolshed").
-   * Optional: only a serving manager dials a holder.
+   * Installs the spaces the served space's owner's own toolshed hosts, each
+   * read there from then on (serving-loop.md §2, "A space hosted by the
+   * owner's own toolshed"). Optional: only a serving manager dials one.
    */
-  installSpaceHolders?(holders: SpaceHolders): void;
+  installOwnerSpaceHosts?(hosts: OwnerSpaceHosts): void;
 
   /**
    * Generation of the currently in-flight load for an entity key, or

@@ -40,7 +40,7 @@ import type {
   ServingWorkerInit,
 } from "./serving-port-protocol.ts";
 import { servingRuntimeFactory } from "./serving-runtime.ts";
-import { parseHolderOrigins } from "./space-holders.ts";
+import { parseSpaceHostOrigins } from "./owner-space-hosts.ts";
 import { watchHeapLimit } from "./serving-thread.ts";
 import { holdTeardownConnection } from "./thread-teardown.ts";
 
@@ -144,11 +144,11 @@ export function serveFromPort(
     const moduleCompiler = init.compileOnHost === true
       ? plane.compiler
       : ownCompiler;
-    const holderOrigins = parseHolderOrigins(init.holderOrigins?.join(","));
-    if (holderOrigins !== undefined && "refused" in holderOrigins) {
+    const spaceHostOrigins = parseSpaceHostOrigins(init.spaceHostOrigins);
+    if (spaceHostOrigins !== undefined && "refused" in spaceHostOrigins) {
       throw new Error(
-        `the serving worker's holder origins are refused: ` +
-          holderOrigins.refused,
+        `the serving worker's space host origins are refused: ` +
+          spaceHostOrigins.refused,
       );
     }
     const host = new ExecutorHost({
@@ -174,9 +174,9 @@ export function serveFromPort(
       ...(init.ensureSpaceRoots === undefined
         ? {}
         : { ensureSpaceRoots: init.ensureSpaceRoots }),
-      ...(holderOrigins === undefined
+      ...(spaceHostOrigins === undefined
         ? {}
-        : { holderOrigins: holderOrigins.origins }),
+        : { spaceHostOrigins: spaceHostOrigins.origins }),
       ...(init.route === undefined ? {} : {
         route: webSocketRoute(
           new URL(init.route),

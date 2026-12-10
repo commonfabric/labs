@@ -25,9 +25,9 @@ import {
 } from "@commonfabric/runner/executor/routed-plane";
 import { servingLoopDiagnostics } from "@commonfabric/runner/executor/serving-loop-diagnostics";
 import {
-  type HolderOrigins,
-  parseHolderOrigins,
-} from "@commonfabric/runner/executor/space-holders";
+  parseSpaceHostOrigins,
+  type SpaceHostOrigins,
+} from "@commonfabric/runner/executor/owner-space-hosts";
 import {
   DEFAULT_CURRENCY_EPOCH,
   DEFAULT_FLUSH_DEADLINE_MS,
@@ -742,7 +742,7 @@ export function startServerExecutionHost(options: {
       webSocketRoute(memoryUrl, options.identity, toolshedClientBuild()),
     );
   }
-  const holderOrigins = holderOriginsFromEnv(envGet, memoryUrl);
+  const spaceHostOrigins = spaceHostOriginsFromEnv(envGet, memoryUrl);
   const fileStore = options.store?.protocol === "file:";
   // One set of compile workers for every serving runtime of this process,
   // and one cache for every process on the host.
@@ -790,7 +790,7 @@ export function startServerExecutionHost(options: {
       // The toolshed exposes the collector at startup (`startServer()`).
       collectBeforeEnding: garbageCollectorExposed(),
       ...(memoryUrl === undefined ? {} : { route: memoryUrl }),
-      ...(holderOrigins === undefined ? {} : { holderOrigins }),
+      ...(spaceHostOrigins === undefined ? {} : { spaceHostOrigins }),
       moduleCompiler,
       ...(compile.compileCacheDir === undefined
         ? {}
@@ -832,7 +832,7 @@ export function startServerExecutionHost(options: {
           toolshedClientBuild(),
         ),
       }),
-      ...(holderOrigins === undefined ? {} : { holderOrigins }),
+      ...(spaceHostOrigins === undefined ? {} : { spaceHostOrigins }),
       // The serving runtimes' own flags: the environment's, with the ones
       // every serving runtime forces on top. `/api/meta` publishes those same
       // forced flags below.
@@ -884,38 +884,40 @@ export function startServerExecutionHost(options: {
 }
 
 /**
- * The origins at which `SERVER_EXECUTION_HOLDER_ORIGINS` lets a space's owner
- * record their own toolshed as holding some of their spaces (serving-loop.md
- * §2, "A space held by the owner's own toolshed"), or `undefined` where it
+ * The origins at which `SERVER_EXECUTION_SPACE_HOST_ORIGINS` lets a space's
+ * owner's site table place their spaces on their own toolshed (serving-loop.md
+ * §2, "A space hosted by the owner's own toolshed"), or `undefined` where it
  * lists none. The value is a comma-separated list of HTTP or HTTPS origins,
  * each exact or with a first label of `*`.
  *
  * @throws Error When the value lists something other than such origins, or
- * when owner routing has no `memoryUrl` to route through: a recorded space's
- * writes are refused on the route, so a loop without one is not started.
+ * when owner routing has no `memoryUrl` to route through: an owner-hosted
+ * space's writes are refused on the route, so a loop without one is not started.
  */
-export function holderOriginsFromEnv(
+export function spaceHostOriginsFromEnv(
   envGet: EnvReader,
   memoryUrl: URL | undefined,
-): HolderOrigins | undefined {
-  const parsed = parseHolderOrigins(envGet("SERVER_EXECUTION_HOLDER_ORIGINS"));
+): SpaceHostOrigins | undefined {
+  const parsed = parseSpaceHostOrigins(
+    envGet("SERVER_EXECUTION_SPACE_HOST_ORIGINS"),
+  );
   if (parsed === undefined) return undefined;
   if ("refused" in parsed) {
     throw new Error(
-      `SERVER_EXECUTION_HOLDER_ORIGINS is refused: ${parsed.refused}`,
+      `SERVER_EXECUTION_SPACE_HOST_ORIGINS is refused: ${parsed.refused}`,
     );
   }
   if (memoryUrl === undefined) {
     throw new Error(
-      "SERVER_EXECUTION_HOLDER_ORIGINS needs owner routing with a memory " +
+      "SERVER_EXECUTION_SPACE_HOST_ORIGINS needs owner routing with a memory " +
         "endpoint (SERVER_EXECUTION_OWNER_ROUTING on and MEMORY_URL set)",
     );
   }
   console.log(
-    "Server-execution v2: a space's owner may record their own toolshed as " +
-      "holding some of their spaces, at " +
+    "Server-execution v2: a space's owner's site table may place their " +
+      "spaces on their own toolshed, at " +
       parsed.origins.configured.join(", ") +
-      " (SERVER_EXECUTION_HOLDER_ORIGINS)",
+      " (SERVER_EXECUTION_SPACE_HOST_ORIGINS)",
   );
   return parsed.origins;
 }

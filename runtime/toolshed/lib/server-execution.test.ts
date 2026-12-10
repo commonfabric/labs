@@ -12,7 +12,6 @@ import {
   DEFAULT_SERVING_WORKER_HEAP_LIMIT_MB,
   DEFAULT_SPARE_SERVING_WORKERS,
   ensureSpaceRootsFromEnv,
-  holderOriginsFromEnv,
   MIN_SERVING_WORKER_HEAP_LIMIT_MB,
   ownerRoutingFromEnv,
   serverExecutionPolicyFromEnv,
@@ -20,6 +19,7 @@ import {
   serverExecutionWorkerFromEnv,
   servingCompileFromEnv,
   servingWorkerPoolFromEnv,
+  spaceHostOriginsFromEnv,
   startServerExecutionHost,
   stopServerExecutionHost,
 } from "@/lib/server-execution.ts";
@@ -880,14 +880,14 @@ describe("startServerExecutionHost with the store read-through on", () => {
   });
 });
 
-describe("holderOriginsFromEnv()", () => {
+describe("spaceHostOriginsFromEnv()", () => {
   const memoryUrl = new URL("http://localhost:8000");
 
   it("returns `undefined` when the setting is unset or blank", () => {
-    expect(holderOriginsFromEnv(envOf({}), memoryUrl)).toBeUndefined();
+    expect(spaceHostOriginsFromEnv(envOf({}), memoryUrl)).toBeUndefined();
     expect(
-      holderOriginsFromEnv(
-        envOf({ SERVER_EXECUTION_HOLDER_ORIGINS: " " }),
+      spaceHostOriginsFromEnv(
+        envOf({ SERVER_EXECUTION_SPACE_HOST_ORIGINS: " " }),
         memoryUrl,
       ),
     ).toBeUndefined();
@@ -895,9 +895,9 @@ describe("holderOriginsFromEnv()", () => {
 
   it("returns the listed origins, allowing those and no other", () => {
     using _log = stub(console, "log");
-    const origins = holderOriginsFromEnv(
+    const origins = spaceHostOriginsFromEnv(
       envOf({
-        SERVER_EXECUTION_HOLDER_ORIGINS:
+        SERVER_EXECUTION_SPACE_HOST_ORIGINS:
           "https://*.hosts.example, http://10.0.0.5:8000",
       }),
       memoryUrl,
@@ -914,17 +914,19 @@ describe("holderOriginsFromEnv()", () => {
 
   it("throws for a value that lists something other than an origin", () => {
     expect(() =>
-      holderOriginsFromEnv(
-        envOf({ SERVER_EXECUTION_HOLDER_ORIGINS: "holder.example" }),
+      spaceHostOriginsFromEnv(
+        envOf({ SERVER_EXECUTION_SPACE_HOST_ORIGINS: "alice.toolshed.example" }),
         memoryUrl,
       )
-    ).toThrow(/SERVER_EXECUTION_HOLDER_ORIGINS is refused/);
+    ).toThrow(/SERVER_EXECUTION_SPACE_HOST_ORIGINS is refused/);
   });
 
   it("throws when owner routing has no memory endpoint to route through", () => {
     expect(() =>
-      holderOriginsFromEnv(
-        envOf({ SERVER_EXECUTION_HOLDER_ORIGINS: "https://holder.example" }),
+      spaceHostOriginsFromEnv(
+        envOf({
+          SERVER_EXECUTION_SPACE_HOST_ORIGINS: "https://alice.toolshed.example",
+        }),
         undefined,
       )
     ).toThrow(/needs owner routing/);

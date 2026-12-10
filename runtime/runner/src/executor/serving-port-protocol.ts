@@ -162,11 +162,11 @@ export type ServingWorkerInit = {
   readonly route: string | undefined;
 
   /**
-   * The origins the worker's host lets a space's owner record as holding
-   * some of their spaces (`ExecutorHostOptions.holderOrigins`), as configured;
-   * absent, none.
+   * The origins at which the worker's host lets a space's owner's site table
+   * place their spaces on their own toolshed
+   * (`ExecutorHostOptions.spaceHostOrigins`), as configured; absent, none.
    */
-  readonly holderOrigins?: readonly string[];
+  readonly spaceHostOrigins?: readonly string[];
 
   /**
    * Whether the worker's serving runtimes compile on the server's thread,

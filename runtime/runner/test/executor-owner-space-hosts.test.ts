@@ -1,11 +1,11 @@
 /**
- * Spaces held by an owner's own toolshed (serving-loop.md §2, "A space held
- * by the owner's own toolshed"). The deployment and the owner's toolshed are
- * two memory servers over store directories of their own. The owner's
- * toolshed counts the deployment's service identity as a peer that only
- * reads. The deployment serves a space of Alice's, whose serving runtime
- * reads the record in Alice's home and reads her recorded space at its
- * holder.
+ * Spaces hosted by an owner's own toolshed (serving-loop.md §2, "A space
+ * hosted by the owner's own toolshed"). The deployment and the owner's
+ * toolshed are two memory servers over store directories of their own. The
+ * owner's toolshed counts the deployment's service identity as a peer that
+ * only reads. The deployment serves a space of Alice's, whose serving runtime
+ * reads the site table in Alice's home and reads the space it places on her
+ * toolshed there.
  */
 
 import { expect } from "@std/expect";
@@ -21,6 +21,11 @@ import {
 import { applyCommit, read as readDoc } from "@commonfabric/memory/v2/engine";
 import { resolveSpaceStoreUrl } from "@commonfabric/memory/v2/storage-path";
 import { cfLink, table } from "@commonfabric/memory/sqlite/schema";
+import {
+  type SiteTable,
+  siteTableCause,
+  siteTableSchema,
+} from "@commonfabric/home-schemas";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { Runtime } from "../src/runtime.ts";
 import type { MemorySpace } from "../src/storage/interface.ts";
@@ -37,12 +42,12 @@ import {
 } from "../src/executor/routed-plane.ts";
 import { servedRequestHandler } from "../src/executor/served-requests.ts";
 import {
-  heldSpaceWriteRefusal,
-  type HolderOrigins,
-  parseHolderOrigins,
-  refusingHeldSpaces,
-  spaceHoldersFromRecord,
-} from "../src/executor/space-holders.ts";
+  ownerHostedWriteRefusal,
+  ownerSpaceHostsFromSiteTable,
+  parseSpaceHostOrigins,
+  refusingOwnerHostedSpaces,
+  type SpaceHostOrigins,
+} from "../src/executor/owner-space-hosts.ts";
 import { stampWaveRunContext } from "../src/executor/wave.ts";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
 import { ArrivalLog } from "./support/serving-waits.ts";
@@ -64,29 +69,33 @@ import {
 // fire at once.
 useRealClock();
 
-const serviceSigner = await Identity.fromPassphrase("space holders service");
-const holderSigner = await Identity.fromPassphrase("space holders holder");
-const aliceSigner = await Identity.fromPassphrase("space holders alice");
-const bobSigner = await Identity.fromPassphrase("space holders bob");
-const servedSigner = await Identity.fromPassphrase("space holders served");
-const heldSigner = await Identity.fromPassphrase("space holders held");
+const serviceSigner = await Identity.fromPassphrase(
+  "owner space hosts service",
+);
+const aliceToolshedSigner = await Identity.fromPassphrase(
+  "owner space hosts alice toolshed",
+);
+const aliceSigner = await Identity.fromPassphrase("owner space hosts alice");
+const bobSigner = await Identity.fromPassphrase("owner space hosts bob");
+const servedSigner = await Identity.fromPassphrase("owner space hosts served");
+const hostedSigner = await Identity.fromPassphrase("owner space hosts hosted");
 const alice = aliceSigner.did() as MemorySpace;
 const bob = bobSigner.did() as MemorySpace;
 /** Alice's space the deployment serves. */
 const servedSpace = servedSigner.did() as MemorySpace;
 /** Alice's space her own toolshed holds. */
-const heldSpace = heldSigner.did() as MemorySpace;
+const hostedSpace = hostedSigner.did() as MemorySpace;
 
-/** Where the tests' holder is, as a record names it. */
-const HOLDER_ORIGIN = "https://holder.example:8443";
+/** Where Alice's own toolshed is, as her site table names it. */
+const HOST_ORIGIN = "https://alice.toolshed.example:8443";
 
 /** An allowed origin whose server relays to Bob's own toolshed. */
 const RELAY_ORIGIN = "https://relay.example:8443";
 
-const NOTE_ID = "of:space-holders-note";
+const NOTE_ID = "of:owner-space-hosts-note";
 
 const DB: SqliteDbRef = {
-  id: "of:space-holders-db",
+  id: "of:owner-space-hosts-db",
   tables: {
     notes: table({
       id: "integer primary key",
@@ -97,60 +106,65 @@ const DB: SqliteDbRef = {
 };
 
 /** The origins `value` lists, which the test expects it to. */
-const originsOf = (value: string): HolderOrigins => {
-  const parsed = parseHolderOrigins(value);
+const originsOf = (value: string): SpaceHostOrigins => {
+  const parsed = parseSpaceHostOrigins(value);
   if (parsed === undefined || "refused" in parsed) {
     throw new Error(`expected origins in ${value}`);
   }
   return parsed.origins;
 };
 
-describe("space-holders", () => {
+describe("owner-space-hosts", () => {
   //
   // The allowed origins
   //
 
-  describe("parseHolderOrigins()", () => {
+  describe("parseSpaceHostOrigins()", () => {
     it("returns `undefined` for an absent or blank value", () => {
-      expect(parseHolderOrigins(undefined)).toBeUndefined();
-      expect(parseHolderOrigins(" , ")).toBeUndefined();
+      expect(parseSpaceHostOrigins(undefined)).toBeUndefined();
+      expect(parseSpaceHostOrigins(" , ")).toBeUndefined();
     });
 
     it("returns the reason for an entry that is not an HTTP or HTTPS origin", () => {
-      expect(parseHolderOrigins("https://ok.example, wss://x.example"))
+      expect(parseSpaceHostOrigins("https://ok.example, wss://x.example"))
         .toEqual({
           refused: expect.stringContaining("wss://x.example"),
         });
-      expect(parseHolderOrigins("https://x.example/path")).toEqual({
+      expect(parseSpaceHostOrigins("https://x.example/path")).toEqual({
         refused: expect.stringContaining("path"),
       });
     });
 
     it("returns the reason for a `*` that is not a whole first label", () => {
-      expect(parseHolderOrigins("https://a.*.example")).toEqual({
+      expect(parseSpaceHostOrigins("https://a.*.example")).toEqual({
         refused: expect.stringContaining("first label"),
       });
-      expect(parseHolderOrigins("https://x*.example")).toEqual({
+      expect(parseSpaceHostOrigins("https://x*.example")).toEqual({
         refused: expect.stringContaining("first label"),
       });
     });
 
     it("allows an exact origin, and no other scheme, host or port", () => {
-      const origins = originsOf("https://holder.example:8443");
+      const origins = originsOf("https://alice.toolshed.example:8443");
 
-      expect(origins.allows(new URL("https://holder.example:8443"))).toBe(
-        true,
-      );
-      expect(origins.allows(new URL("http://holder.example:8443"))).toBe(
+      expect(origins.allows(new URL("https://alice.toolshed.example:8443")))
+        .toBe(
+          true,
+        );
+      expect(origins.allows(new URL("http://alice.toolshed.example:8443")))
+        .toBe(
+          false,
+        );
+      expect(origins.allows(new URL("https://alice.toolshed.example"))).toBe(
         false,
       );
-      expect(origins.allows(new URL("https://holder.example"))).toBe(false);
       expect(origins.allows(new URL("https://other.example:8443"))).toBe(
         false,
       );
-      expect(origins.allows(new URL("https://a.holder.example:8443"))).toBe(
-        false,
-      );
+      expect(origins.allows(new URL("https://a.alice.toolshed.example:8443")))
+        .toBe(
+          false,
+        );
     });
 
     it("allows every host under a `*.` suffix, and not the suffix itself or a lookalike", () => {
@@ -167,71 +181,75 @@ describe("space-holders", () => {
   });
 
   //
-  // The record
+  // The site table
   //
 
-  describe("spaceHoldersFromRecord()", () => {
-    const origins = originsOf(HOLDER_ORIGIN);
+  describe("ownerSpaceHostsFromSiteTable()", () => {
+    const origins = originsOf(HOST_ORIGIN);
 
-    it("returns each recorded space at its holder where the origin is allowed", () => {
-      const holders = spaceHoldersFromRecord(
-        {
-          [heldSpace]: { address: HOLDER_ORIGIN, futureField: 1 },
-        },
+    it("returns each space at its recorded origin where that origin is allowed, with the owner as the identity it answers as", () => {
+      const hosts = ownerSpaceHostsFromSiteTable(
+        [{ did: hostedSpace, host: HOST_ORIGIN, source: "local-source-sync" }],
         alice,
         origins,
       );
 
-      expect([...holders]).toEqual([[heldSpace, {
-        address: new URL(HOLDER_ORIGIN),
+      expect([...hosts]).toEqual([[hostedSpace, {
+        address: new URL(HOST_ORIGIN),
         audience: alice,
       }]]);
     });
 
-    it("returns a refusal for a space at an origin the deployment does not allow", () => {
-      const holders = spaceHoldersFromRecord(
-        {
-          [heldSpace]: { address: "https://elsewhere.example" },
-        },
+    it("returns no space whose last row names an origin the deployment does not allow", () => {
+      const hosts = ownerSpaceHostsFromSiteTable(
+        [
+          { did: hostedSpace, host: HOST_ORIGIN },
+          { did: hostedSpace, host: "https://deployment.example" },
+        ],
         alice,
         origins,
       );
 
-      expect(holders.get(heldSpace)).toEqual({
-        refused: expect.stringContaining("not an origin this deployment"),
-      });
+      expect(hosts.size).toBe(0);
     });
 
-    it("returns a refusal for a malformed entry, and ignores a key that is no DID", () => {
-      const holders = spaceHoldersFromRecord(
-        {
-          [heldSpace]: { address: `${HOLDER_ORIGIN}/api` },
-          "not-a-did": { address: HOLDER_ORIGIN },
-        },
+    it("returns the space at the last row's origin, passing over rows that name no origin", () => {
+      const hosts = ownerSpaceHostsFromSiteTable(
+        [
+          { did: hostedSpace, host: "https://deployment.example" },
+          { did: hostedSpace, host: HOST_ORIGIN },
+          { did: hostedSpace, host: `${HOST_ORIGIN}/api` },
+          { did: "not-a-did", host: HOST_ORIGIN },
+        ],
         alice,
         origins,
       );
 
-      expect([...holders.keys()]).toEqual([heldSpace]);
-      expect(holders.get(heldSpace)).toHaveProperty("refused");
+      expect([...hosts.keys()]).toEqual([hostedSpace]);
     });
 
-    it("returns no holders for a record that is not an object", () => {
-      expect(spaceHoldersFromRecord(undefined, alice, origins).size).toBe(0);
-      expect(spaceHoldersFromRecord([HOLDER_ORIGIN], alice, origins).size)
+    it("returns no spaces for a table that is not an array", () => {
+      expect(ownerSpaceHostsFromSiteTable(undefined, alice, origins).size)
         .toBe(0);
+      expect(
+        ownerSpaceHostsFromSiteTable(
+          { [hostedSpace]: HOST_ORIGIN },
+          alice,
+          origins,
+        ).size,
+      ).toBe(0);
     });
   });
 
   //
-  // Writes into a recorded space
+  // Writes into an owner-hosted space
   //
 
-  describe("refusingHeldSpaces()", () => {
-    const holders = spaceHoldersFromRecord(
-      { [heldSpace]: { address: HOLDER_ORIGIN } },
+  describe("refusingOwnerHostedSpaces()", () => {
+    const hosts = ownerSpaceHostsFromSiteTable(
+      [{ did: hostedSpace, host: HOST_ORIGIN }],
       alice,
-      originsOf(HOLDER_ORIGIN),
+      originsOf(HOST_ORIGIN),
     );
     const sent: string[] = [];
     const scope: RoutedScope = {
@@ -258,15 +276,15 @@ describe("space-holders", () => {
       sent.length = 0;
     });
 
-    it("refuses an append, a commit, an access-list change and a watch in a recorded space as its owner would, sending none", async () => {
-      const refusing = refusingHeldSpaces(scope, holders);
+    it("refuses an append, a commit, an access-list change and a watch in an owner-hosted space as its owner would, sending none", async () => {
+      const refusing = refusingOwnerHostedSpaces(scope, hosts);
 
       for (
         const call of [
-          () => refusing.append(heldSpace, {} as never),
-          () => refusing.commit(heldSpace, {} as never),
-          () => refusing.acl(heldSpace, {} as never),
-          () => refusing.watchDocument(heldSpace, NOTE_ID, () => {}),
+          () => refusing.append(hostedSpace, {} as never),
+          () => refusing.commit(hostedSpace, {} as never),
+          () => refusing.acl(hostedSpace, {} as never),
+          () => refusing.watchDocument(hostedSpace, NOTE_ID, () => {}),
         ]
       ) {
         const thrown = await (call() as Promise<unknown>).then(
@@ -279,7 +297,7 @@ describe("space-holders", () => {
     });
 
     it("sends an append, a commit, an access-list change and a watch in any other space", async () => {
-      const refusing = refusingHeldSpaces(scope, holders);
+      const refusing = refusingOwnerHostedSpaces(scope, hosts);
 
       await refusing.append(servedSpace, {} as never);
       await refusing.commit(servedSpace, {} as never);
@@ -294,10 +312,12 @@ describe("space-holders", () => {
       ]);
     });
 
-    it("returns a write refusal for a recorded space alone", () => {
-      expect(heldSpaceWriteRefusal(holders, heldSpace)).toContain("only reads");
-      expect(heldSpaceWriteRefusal(holders, servedSpace)).toBeUndefined();
-      expect(heldSpaceWriteRefusal(undefined, heldSpace)).toBeUndefined();
+    it("returns a write refusal for an owner-hosted space alone", () => {
+      expect(ownerHostedWriteRefusal(hosts, hostedSpace)).toContain(
+        "only reads",
+      );
+      expect(ownerHostedWriteRefusal(hosts, servedSpace)).toBeUndefined();
+      expect(ownerHostedWriteRefusal(undefined, hostedSpace)).toBeUndefined();
     });
   });
 
@@ -309,7 +329,7 @@ describe("space-holders", () => {
     let roots: string[];
     let deploymentStore: URL;
     let deployment: MemoryV2Server.Server;
-    let holder: MemoryV2Server.Server;
+    let aliceToolshed: MemoryV2Server.Server;
     /** Bob's own toolshed, which answers as Bob. */
     let bobToolshed: MemoryV2Server.Server;
     let hosts: ExecutorHost[];
@@ -319,19 +339,19 @@ describe("space-holders", () => {
     let servingRuntime: Runtime | undefined;
     let activations: ArrivalLog<string>;
     let waveCycles: ArrivalLog<void>;
-    /** Each origin a serving runtime dialed for a recorded space. */
+    /** Each origin a serving runtime dialed for an owner-hosted space. */
     let dialed: string[];
     let releaseServerExecution: () => void;
 
-    /** The transport to the holder at `address`: the test's holder at
-     * {@link HOLDER_ORIGIN}, and a real WebSocket anywhere else. */
-    const holderTransport = (
+    /** The transport to the toolshed at `address`: Alice's toolshed at
+     * {@link HOST_ORIGIN}, and a real WebSocket anywhere else. */
+    const spaceHostTransport = (
       address: URL,
       space: MemorySpace,
     ): MemoryClient.Transport => {
       dialed.push(address.origin);
-      return address.origin === HOLDER_ORIGIN
-        ? MemoryClient.loopback(holder, { inProcess: false })
+      return address.origin === HOST_ORIGIN
+        ? MemoryClient.loopback(aliceToolshed, { inProcess: false })
         : address.origin === RELAY_ORIGIN
         ? MemoryClient.loopback(bobToolshed, { inProcess: false })
         : new WebSocketTransport(
@@ -339,7 +359,7 @@ describe("space-holders", () => {
         );
     };
 
-    /** A host on the deployment allowing `allowed` as holder origins. */
+    /** A host on the deployment allowing `allowed` as space host origins. */
     const newHost = (allowed: string): ExecutorHost => {
       const host = new ExecutorHost({
         server: deployment,
@@ -348,13 +368,13 @@ describe("space-holders", () => {
             MemoryClient.loopback(deployment, { inProcess: false }),
           sessionOpenAuth: testPrincipalSessionOpenAuthFactory(serviceSigner),
         },
-        holderOrigins: originsOf(allowed),
+        spaceHostOrigins: originsOf(allowed),
         serviceIdentity: serviceSigner.did(),
         createRuntime: (space, context) => {
           const manager = LoopbackStorageManager.connect(deployment, {
             as: serviceSigner,
             servingHomeSpace: space,
-            holderTransport,
+            spaceHostTransport,
             ...(context.foreignScopedReadGrant === undefined
               ? {}
               : { foreignScopedReadGrant: context.foreignScopedReadGrant }),
@@ -409,8 +429,8 @@ describe("space-holders", () => {
       });
     };
 
-    /** The id of `home`'s space cell, the document holding its record. */
-    const spaceCellId = (home: MemorySpace): string => {
+    /** The id of `home`'s site table document. */
+    const siteTableId = (home: MemorySpace): string => {
       const manager = EmulatedStorageManager.connectTo(deployment, {
         as: aliceSigner,
       });
@@ -420,22 +440,19 @@ describe("space-holders", () => {
         storageManager: manager,
       });
       runtimes.push(runtime);
-      return runtime.getSpaceCell(home).getAsNormalizedFullLink().id;
+      return runtime.getCell(home, siteTableCause(home), siteTableSchema)
+        .getAsNormalizedFullLink().id;
     };
 
-    /** Creates `home` on the deployment, owned by its own DID, with `record`
-     * as its space cell's `spaceHolders`. */
+    /** Creates `home` on the deployment, owned by its own DID, with `rows`
+     * as its site table. */
     const createHome = async (
       home: MemorySpace,
-      record: Record<string, unknown>,
+      rows: SiteTable,
     ): Promise<void> => {
       await commitDirect(deployment, home, home, [
         { op: "set", id: `of:${home}`, value: { value: { [home]: "OWNER" } } },
-        {
-          op: "set",
-          id: spaceCellId(home),
-          value: { value: { spaceHolders: record } },
-        },
+        { op: "set", id: siteTableId(home), value: { value: rows } },
       ]);
     };
 
@@ -454,7 +471,7 @@ describe("space-holders", () => {
       runtimes.push(runtime);
       const demand = runtime.getCell<{ n: number }>(
         servedSpace,
-        "space-holders-demand",
+        "owner-space-hosts-demand",
         undefined,
       );
       const cancel = demand.sink(() => {});
@@ -464,9 +481,9 @@ describe("space-holders", () => {
     };
     let cleanups: (() => void)[];
 
-    /** Reads the note in the held space through `runtime`. */
+    /** Reads the note in the hosted space through `runtime`. */
     const readNote = async (runtime: Runtime): Promise<unknown> => {
-      const cell = runtime.getCellFromEntityId<string>(heldSpace, NOTE_ID);
+      const cell = runtime.getCellFromEntityId<string>(hostedSpace, NOTE_ID);
       await cell.sync();
       await runtime.storageManager.synced();
       return cell.get();
@@ -489,7 +506,7 @@ describe("space-holders", () => {
         requireExplicitAcl: true,
         acl: {
           mode: "enforce",
-          delegatingDids: [holderSigner.did()],
+          delegatingDids: [aliceToolshedSigner.did()],
           isDelegatingPeer: (principal) =>
             principal === serviceSigner.did() && "reads",
         },
@@ -512,9 +529,9 @@ describe("space-holders", () => {
     beforeEach(async () => {
       releaseServerExecution = acquireServerExecutionEnabler();
       roots = [
-        await Deno.makeTempDir({ prefix: "space-holders-deployment-" }),
-        await Deno.makeTempDir({ prefix: "space-holders-holder-" }),
-        await Deno.makeTempDir({ prefix: "space-holders-bob-" }),
+        await Deno.makeTempDir({ prefix: "owner-space-hosts-deployment-" }),
+        await Deno.makeTempDir({ prefix: "owner-space-hosts-alice-" }),
+        await Deno.makeTempDir({ prefix: "owner-space-hosts-bob-" }),
       ];
       deploymentStore = toFileUrl(`${roots[0]}/`);
       deployment = new MemoryV2Server.Server({
@@ -529,7 +546,7 @@ describe("space-holders", () => {
         servedRequestHandler({ server: deployment }),
       );
       // Alice's own toolshed, which answers as Alice.
-      holder = newToolshed(roots[1], alice);
+      aliceToolshed = newToolshed(roots[1], alice);
       bobToolshed = newToolshed(roots[2], bob);
       hosts = [];
       managers = [];
@@ -541,12 +558,12 @@ describe("space-holders", () => {
       waveCycles = new ArrivalLog();
       dialed = [];
 
-      // The held space on Alice's toolshed: her note, and a row of her
+      // The hosted space on Alice's toolshed: her note, and a row of her
       // database.
       const genesis = await mountOver(
-        MemoryClient.loopback(holder),
-        heldSpace,
-        heldSigner,
+        MemoryClient.loopback(aliceToolshed),
+        hostedSpace,
+        hostedSigner,
       );
       clients.push(genesis.client);
       await genesis.session.transact({
@@ -554,13 +571,13 @@ describe("space-holders", () => {
         reads: { confirmed: [], pending: [] },
         operations: [{
           op: "set",
-          id: `of:${heldSpace}`,
+          id: `of:${hostedSpace}`,
           value: { value: { [alice]: "OWNER" } },
         }],
       });
       const owner = await mountOver(
-        MemoryClient.loopback(holder),
-        heldSpace,
+        MemoryClient.loopback(aliceToolshed),
+        hostedSpace,
         aliceSigner,
       );
       clients.push(owner.client);
@@ -593,44 +610,44 @@ describe("space-holders", () => {
       for (const manager of managers) await manager.close();
       for (const client of clients) await client.close();
       await deployment.close();
-      await holder.close();
+      await aliceToolshed.close();
       await bobToolshed.close();
       for (const root of roots) await Deno.remove(root, { recursive: true });
       releaseServerExecution();
     });
 
-    it("throws for a host given holder origins and no route", () => {
+    it("throws for a host given space host origins and no route", () => {
       expect(() =>
         new ExecutorHost({
           server: deployment,
-          holderOrigins: originsOf(HOLDER_ORIGIN),
+          spaceHostOrigins: originsOf(HOST_ORIGIN),
           serviceIdentity: serviceSigner.did(),
           createRuntime: () => Promise.reject(new Error("not reached")),
         })
       ).toThrow(/needs a route/);
     });
 
-    it("reads a cell and runs a SQLite query in the owner's recorded space at its holder, and creates no store for it on the deployment", async () => {
-      await createHome(alice, { [heldSpace]: { address: HOLDER_ORIGIN } });
-      newHost(HOLDER_ORIGIN);
+    it("reads a cell and runs a SQLite query in a space at the owner's own toolshed, and creates no store for it on the deployment", async () => {
+      await createHome(alice, [{ did: hostedSpace, host: HOST_ORIGIN }]);
+      newHost(HOST_ORIGIN);
       const serving = await activateServed();
 
       expect(await readNote(serving)).toBe("alice's note");
-      const answered = await serving.storageManager.open(heldSpace)
+      const answered = await serving.storageManager.open(hostedSpace)
         .sqliteQuery!(DB, "SELECT body FROM notes", [], { principal: alice });
 
       expect(answered).toEqual({ rows: [{ body: "alice's row" }] });
-      expect(dialed).toContain(HOLDER_ORIGIN);
-      expect(await hasStore(deploymentStore, heldSpace)).toBe(false);
+      expect(dialed).toContain(HOST_ORIGIN);
+      expect(await hasStore(deploymentStore, hostedSpace)).toBe(false);
     });
 
-    it("signs no session open for a holder answering as anyone but the space's owner, and reads nothing there", async () => {
-      // Bob's space on Bob's own toolshed, and Alice's record naming it at an
+    it("signs no session open for a toolshed answering as anyone but the space's owner, and reads nothing there", async () => {
+      // Bob's space on Bob's own toolshed, and Alice's site table placing it at an
       // allowed origin whose server relays to that toolshed.
       const genesis = await mountOver(
         MemoryClient.loopback(bobToolshed),
-        heldSpace,
-        heldSigner,
+        hostedSpace,
+        hostedSigner,
       );
       clients.push(genesis.client);
       await genesis.session.transact({
@@ -639,14 +656,14 @@ describe("space-holders", () => {
         operations: [
           {
             op: "set",
-            id: `of:${heldSpace}`,
+            id: `of:${hostedSpace}`,
             value: { value: { [bob]: "OWNER" } },
           },
         ],
       });
       const owner = await mountOver(
         MemoryClient.loopback(bobToolshed),
-        heldSpace,
+        hostedSpace,
         bobSigner,
       );
       clients.push(owner.client);
@@ -657,11 +674,11 @@ describe("space-holders", () => {
           { op: "set", id: NOTE_ID, value: { value: "bob's note" } },
         ],
       });
-      await createHome(alice, { [heldSpace]: { address: RELAY_ORIGIN } });
-      newHost(`${HOLDER_ORIGIN}, ${RELAY_ORIGIN}`);
+      await createHome(alice, [{ did: hostedSpace, host: RELAY_ORIGIN }]);
+      newHost(`${HOST_ORIGIN}, ${RELAY_ORIGIN}`);
       const serving = await activateServed();
 
-      const query = serving.storageManager.open(heldSpace).sqliteQuery!(
+      const query = serving.storageManager.open(hostedSpace).sqliteQuery!(
         DB,
         "SELECT body FROM notes",
         [],
@@ -674,7 +691,7 @@ describe("space-holders", () => {
       expect(dialed).toEqual([RELAY_ORIGIN]);
     });
 
-    it("reads no record in a space that owns itself, whose own space cell its members may write", async () => {
+    it("reads no site table in a space that owns itself, whose own site table its members may write", async () => {
       await commitDirect(deployment, servedSpace, servedSpace, [{
         op: "set",
         id: `of:${servedSpace}`,
@@ -682,53 +699,47 @@ describe("space-holders", () => {
       }]);
       await commitDirect(deployment, servedSpace, alice, [{
         op: "set",
-        id: spaceCellId(servedSpace),
-        value: {
-          value: { spaceHolders: { [heldSpace]: { address: HOLDER_ORIGIN } } },
-        },
+        id: siteTableId(servedSpace),
+        value: { value: [{ did: hostedSpace, host: HOST_ORIGIN }] },
       }]);
-      newHost(HOLDER_ORIGIN);
+      newHost(HOST_ORIGIN);
       const serving = await activateServed();
 
       expect(await readNote(serving)).toBeUndefined();
       expect(dialed).toEqual([]);
     });
 
-    it("dials no holder for a space only another user's home records", async () => {
-      await createHome(alice, {});
-      await createHome(bob, { [heldSpace]: { address: HOLDER_ORIGIN } });
-      newHost(HOLDER_ORIGIN);
+    it("dials no toolshed for a space only another user's site table places there", async () => {
+      await createHome(alice, []);
+      await createHome(bob, [{ did: hostedSpace, host: HOST_ORIGIN }]);
+      newHost(HOST_ORIGIN);
       const serving = await activateServed();
 
       expect(await readNote(serving)).toBeUndefined();
       expect(dialed).toEqual([]);
     });
 
-    it("refuses a recorded space at an origin the deployment does not allow, dialing nothing, and creates no store for it", async () => {
-      await createHome(alice, { [heldSpace]: { address: HOLDER_ORIGIN } });
+    it("reads a space whose site table row names an origin the deployment does not allow through the route, dialing nothing", async () => {
+      await createHome(alice, [{ did: hostedSpace, host: HOST_ORIGIN }]);
       newHost("https://only-this.example");
       const serving = await activateServed();
 
-      const query = serving.storageManager.open(heldSpace).sqliteQuery!(
-        DB,
-        "SELECT body FROM notes",
-        [],
-        { principal: alice },
-      );
+      const answered = await serving.storageManager.open(hostedSpace)
+        .sqliteQuery!(DB, "SELECT body FROM notes", [], { principal: alice });
 
-      await expect(query).rejects.toThrow(/not an origin this deployment/);
+      // The deployment, which has none of Alice's rows, answered.
+      expect(answered).toEqual({ rows: [] });
       expect(dialed).toEqual([]);
-      expect(await hasStore(deploymentStore, heldSpace)).toBe(false);
     });
 
-    it("fails a SQLite query with the reason when the holder cannot be reached", async () => {
+    it("fails a SQLite query with the reason when the owner's toolshed cannot be reached", async () => {
       // Port 9 on the loopback address has no listener.
       const unreachable = "http://127.0.0.1:9";
-      await createHome(alice, { [heldSpace]: { address: unreachable } });
+      await createHome(alice, [{ did: hostedSpace, host: unreachable }]);
       newHost(unreachable);
       const serving = await activateServed();
 
-      const query = serving.storageManager.open(heldSpace).sqliteQuery!(
+      const query = serving.storageManager.open(hostedSpace).sqliteQuery!(
         DB,
         "SELECT body FROM notes",
         [],
@@ -737,23 +748,23 @@ describe("space-holders", () => {
 
       await expect(query).rejects.toThrow(/ECONNREFUSED|connection/i);
       expect(dialed).toEqual([unreachable]);
-      expect(await hasStore(deploymentStore, heldSpace)).toBe(false);
+      expect(await hasStore(deploymentStore, hostedSpace)).toBe(false);
     });
 
-    it("refuses a served write into the recorded space, which changes nothing at the holder and creates no store on the deployment", async () => {
-      await createHome(alice, { [heldSpace]: { address: HOLDER_ORIGIN } });
-      newHost(HOLDER_ORIGIN);
+    it("refuses a served write into a space at the owner's own toolshed, which changes nothing there and creates no store on the deployment", async () => {
+      await createHome(alice, [{ did: hostedSpace, host: HOST_ORIGIN }]);
+      newHost(HOST_ORIGIN);
       const serving = await activateServed();
-      const note = serving.getCellFromEntityId<string>(heldSpace, NOTE_ID);
+      const note = serving.getCellFromEntityId<string>(hostedSpace, NOTE_ID);
       await note.sync();
 
       const tx = serving.edit();
       stampWaveRunContext(tx, {
-        actionId: "space-holders-handler",
+        actionId: "owner-space-hosts-handler",
         kind: "event-handler",
-        eventId: "e-space-holders",
-        acting: { user: alice, session: "sess-space-holders" },
-        capabilityRef: "event-consequence:e-space-holders",
+        eventId: "e-owner-space-hosts",
+        acting: { user: alice, session: "sess-owner-space-hosts" },
+        capabilityRef: "event-consequence:e-owner-space-hosts",
       });
       note.withTx(tx).set("overwritten");
       const settled = await tx.commit().settled;
@@ -762,36 +773,38 @@ describe("space-holders", () => {
         "holds no structural write grant",
       );
       expect(
-        readDoc(await holder.engineForSpace(heldSpace), { id: NOTE_ID })
+        readDoc(await aliceToolshed.engineForSpace(hostedSpace), {
+          id: NOTE_ID,
+        })
           ?.value,
       ).toBe("alice's note");
-      expect(await hasStore(deploymentStore, heldSpace)).toBe(false);
+      expect(await hasStore(deploymentStore, hostedSpace)).toBe(false);
     });
 
-    it("refuses a served write into the recorded space where the deployment holds a store of the same space that grants it", async () => {
-      // A store of the held space on the deployment, granting Alice WRITE,
+    it("refuses a served write into a space at the owner's own toolshed where the deployment keeps a store of the same space that grants it", async () => {
+      // A store of the hosted space on the deployment, granting Alice WRITE,
       // which the wave's own grant check admits a write into.
-      await commitDirect(deployment, heldSpace, heldSpace, [
+      await commitDirect(deployment, hostedSpace, hostedSpace, [
         {
           op: "set",
-          id: `of:${heldSpace}`,
+          id: `of:${hostedSpace}`,
           value: { value: { [alice]: "OWNER" } },
         },
         { op: "set", id: NOTE_ID, value: { value: "a stray note" } },
       ]);
-      await createHome(alice, { [heldSpace]: { address: HOLDER_ORIGIN } });
-      newHost(HOLDER_ORIGIN);
+      await createHome(alice, [{ did: hostedSpace, host: HOST_ORIGIN }]);
+      newHost(HOST_ORIGIN);
       const serving = await activateServed();
-      const note = serving.getCellFromEntityId<string>(heldSpace, NOTE_ID);
+      const note = serving.getCellFromEntityId<string>(hostedSpace, NOTE_ID);
       await note.sync();
 
       const tx = serving.edit();
       stampWaveRunContext(tx, {
-        actionId: "space-holders-stray-handler",
+        actionId: "owner-space-hosts-stray-handler",
         kind: "event-handler",
-        eventId: "e-space-holders-stray",
-        acting: { user: alice, session: "sess-space-holders" },
-        capabilityRef: "event-consequence:e-space-holders-stray",
+        eventId: "e-owner-space-hosts-stray",
+        acting: { user: alice, session: "sess-owner-space-hosts" },
+        capabilityRef: "event-consequence:e-owner-space-hosts-stray",
       });
       note.withTx(tx).set("overwritten");
       const settled = await tx.commit().settled;
@@ -801,11 +814,13 @@ describe("space-holders", () => {
 
       expect(settled.error).toBeUndefined();
       expect(
-        readDoc(await deployment.engineForSpace(heldSpace), { id: NOTE_ID })
+        readDoc(await deployment.engineForSpace(hostedSpace), { id: NOTE_ID })
           ?.value,
       ).toBe("a stray note");
       expect(
-        readDoc(await holder.engineForSpace(heldSpace), { id: NOTE_ID })
+        readDoc(await aliceToolshed.engineForSpace(hostedSpace), {
+          id: NOTE_ID,
+        })
           ?.value,
       ).toBe("alice's note");
     });
