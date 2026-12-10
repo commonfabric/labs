@@ -1595,6 +1595,86 @@ describe("cli piece parsing", () => {
     expect(requests[2]).not.toHaveProperty("expectedPattern");
   });
 
+  it("setPiecePattern() refuses a stale pin on a serving deployment through the memory session, writing nothing", async () => {
+    // The session below stands in for a server that honors the pin as the
+    // served verb does, so what reaches it is the lifecycle client's real
+    // wire body, not the arguments of a stand-in for the client.
+    const current = { identity: "B".repeat(43), symbol: "default" };
+    const bodies: Record<string, unknown>[] = [];
+    let written = 0;
+    const runtime = {
+      experimental: { serverExecution: true },
+      storageManager: {
+        serverFlags: () => Promise.resolve({}),
+        runPatternLifecycle: (
+          _space: unknown,
+          verb: string,
+          body: Record<string, unknown>,
+        ) => {
+          expect(verb).toBe("setsrc");
+          bodies.push(body);
+          const pinned = body.expectedPattern as typeof current | undefined;
+          if (
+            pinned !== undefined &&
+            (pinned.identity !== current.identity ||
+              pinned.symbol !== current.symbol)
+          ) {
+            return Promise.reject(
+              Object.assign(new Error("The piece is on another pattern."), {
+                name: "PatternLifecycleRefusal",
+                code: "source-moved",
+              }),
+            );
+          }
+          written++;
+          return Promise.resolve({
+            pieceId: PIECE,
+            pattern: { identity: "C".repeat(43), symbol: "default" },
+            revisionId: "revision-2",
+            seq: 12,
+            detachedOrigin: null,
+          });
+        },
+      },
+    };
+    const deps = {
+      loadPieces: () =>
+        Promise.resolve({
+          runtime,
+          getSpace: () => SPACE_DID,
+          getPieceCell: () => Promise.resolve({}),
+          getResult: () => ({}),
+        } as any),
+      resolvePieceAddress: () => Promise.resolve(PIECE),
+      getPinnedProgramFromFile: () =>
+        Promise.resolve({ main: "/main.tsx", files: [] } as any),
+      pullServed: () => Promise.resolve(),
+    };
+    const config = {
+      apiUrl: API_URL,
+      space: SPACE,
+      identity: ID,
+      piece: PIECE,
+    };
+    const entry = { mainPath: "/main.tsx" };
+    const stale = { identity: "A".repeat(43), symbol: "default" };
+
+    await expect(
+      setPiecePattern(config, entry, { expectedPattern: stale }, deps),
+    ).rejects.toThrow(PieceSourceChangedError);
+    expect(bodies[0].expectedPattern).toEqual(stale);
+    expect(written).toBe(0);
+
+    const receipt = await setPiecePattern(
+      config,
+      entry,
+      { expectedPattern: current },
+      deps,
+    );
+    expect(receipt.revisionId).toBe("revision-2");
+    expect(written).toBe(1);
+  });
+
   it("setPiecePattern() sends the origin to a serving deployment, and fails over a receipt that records none", async () => {
     const requests: unknown[] = [];
     let recordsOrigin = true;
