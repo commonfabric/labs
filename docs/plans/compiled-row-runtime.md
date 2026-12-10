@@ -202,7 +202,7 @@ Most of how a pattern reads stays as it is:
 - a sub-pattern is applied per row by mapping over rows;
 - state has one of the three scopes: space, user, or session.
 
-Three rules decide what the surface looks like.
+Four rules decide what the surface looks like.
 
 **Use what JavaScript and TypeScript already have.** Types declare things: a
 row type is an interface, a field typed as another row type is a reference to
@@ -234,6 +234,18 @@ reference it was given, or by finding it among rows it may read. "At most one
 rating per taster per flavor" is kept by the handler that looks before it
 writes, which is safe because a space's handlers run one at a time. The
 compiler turns that lookup into an index.
+
+**Every value has a static type.** The language is strictly typed, so that a
+function can later be compiled to WebAssembly or machine code and not only
+interpreted. The compiler can lay out every value a function touches.
+`number` is a JavaScript number. A 64-bit integer is a `bigint` with a stated
+bound, and a decimal is a library type with explicit rounding, so each numeric
+type has one representation and a mixed operation needs a conversion. `any`, a
+type the checker cannot resolve, and an unchecked cast are compile errors. A
+value from outside is decoded against a type where it enters, or kept as an
+opaque value that holds no reference and that no query selects on. An absent
+row, a field that holds no value, and a field left out of an update are three
+different things, and the types keep them apart.
 
 An invented example shows the shape. A bakery asks its tasters which flavors
 to make. Each taster rates each flavor at most once, and rating a flavor the
@@ -294,9 +306,14 @@ export default pattern<Input>(({ title, flavors, ratings }, { viewer }) => {
 `FlavorCard` is a sub-pattern applied to each row of the window, and it may
 keep session state of its own. Nothing in the example builds a key, and
 `r.flavor === flavor` compares two references. The only names that are not
-JavaScript or TypeScript are `Statement`, `issuer`, and `remove`. Whether a
-handler writes by assignment, as here, or through a handle's methods is for
-the survey to settle.
+JavaScript or TypeScript are `Statement`, `issuer`, and `remove`.
+
+A handler that holds a row writes a field through the row, as `mine.mark =
+mark` does here and as `state.count += 1` would for a pattern's own count.
+Assigning to a binding that was destructured from a row would change a copy,
+so it is a compile error. A handler that was passed one field of a row, and
+not the row, holds a reference to that field and writes through the
+reference's `set`. Both forms are the same write to one field of one row.
 
 What a pattern may use inside these functions is a defined language: records,
 arrays, optional values, strings and numbers through a pinned library,
@@ -320,7 +337,9 @@ evaluates the pattern body once and emits a content-addressed _plan_:
 
 - **Relations**: the record types and collections the pattern owns, each with a
   schema, a scope, declared labels, indexes, and permanent field identifiers.
-- **Inputs**: typed parameters, each a value or a reference with stated rights.
+- **Inputs**: typed parameters, each a value, a reference, or a query that
+  takes parameters. For each reference the plan states the fields it reads
+  and the fields it writes.
 - **Operators**: scan, lookup by reference, map, filter, join, group and
   aggregate, sort and window, union, and per-row application of a sub-plan.
 - **Functions**: the bodies of pure functions and handlers in a small typed
@@ -337,8 +356,10 @@ evaluates the pattern body once and emits a content-addressed _plan_:
 
 A `.map()` over a collection with a sub-pattern is one operator applied to all
 rows, so the number of operators in a running pattern depends on its source
-and not on its data. Instantiating a pattern writes rows. It compiles and
-evaluates nothing, and a plan is loaded once per process by its hash.
+and not on its data. [State owned by a row](#state-owned-by-a-row) says where
+that sub-pattern's state is kept. Instantiating a pattern writes rows. It
+compiles and evaluates nothing, and a plan is loaded once per process by its
+hash.
 
 A pure function has no clock, no entropy, no I/O, and no state outside its
 arguments. It may use loops, recursion, and mutation of values it created, all
@@ -394,6 +415,13 @@ The executor is part of the engine that holds the rows, so evaluating an
 operator crosses no boundary. A host enters the core once per message,
 gesture, commit, or frame, and never once per row.
 
+Compiling a function to WebAssembly or to machine code, in place of
+interpreting its IR, is one more optimization under the same rule, and the
+static types are what make it possible. The IR stays the contract, and the
+interpreter stays the default and the oracle. A compiled function is admitted
+when a measurement shows that interpreting the function, and not entering the
+engine or moving rows, is where the time goes.
+
 Four tests hold the compiler, the executor, and every optimization to the
 reference:
 
@@ -435,16 +463,124 @@ Holding a reference to an entity does not grant a list of everything that
 refers to it. A private statement stays in its issuer's partition and appears
 only in the issuer's own joined view.
 
-A reference names one entity or collection and carries rights. It cannot be
-made from a string, a number, or a hash. A natural key, such as a topic
-number, becomes a reference only through a directory relation that someone
-owns. Entity identifiers are derived at commit from a per-space secret, the
-creating event, the allocation site, and a logical key, so they are stable
-across a retry and cannot be guessed.
+A reference names one entity, collection, or field. It cannot be made from a
+string, a number, or a hash. A natural key, such as a topic number, becomes a
+reference only through a directory relation that someone owns. Entity
+identifiers are derived at commit from a per-space secret, the creating event,
+the allocation site, and a logical key, so they are stable across a retry and
+cannot be guessed.
+
+A reference designates and grants nothing. Whether its holder may read what
+it names is decided by the holder's access and clearance. Whether the holder
+may write is decided as
+[Writing through a reference](#writing-through-a-reference) describes.
 
 Relations keep the three scopes that
 [scoped cell instances](../specs/scoped-cell-instances.md) define. Session
 rows are held by the client and are not written to the server's durable store.
+
+### State owned by a row
+
+A sub-pattern applied to each row of a collection is one plan, and not one
+instance per row. Its state is one relation with a column that references the
+row it belongs to, in the scope the sub-pattern declares. A row of that
+relation is written the first time a handler writes it, and a missing row
+reads as the declared defaults, so a collection whose rows have no local state
+stores nothing for them. The sub-pattern's handlers take the owning row as an
+argument the runtime supplies, and an event names the verb and the row. Its
+derived values are columns of a join between the collection and the state
+relation, evaluated for the rows in the window. Removing the owning row
+removes its state, through the inverse index on the reference column.
+
+An element of a derived collection has no stored row of its own. Its identity
+is derived from the stored rows it came from: the input row for a filter, a
+map, or a sort, the pair of rows for a join, and the grouping value for a
+group. State owned by such an element is keyed by that identity and by the
+place in the source where the sub-pattern is applied. Where the compiler
+cannot trace an element to stored rows, the element has no stable identity,
+and applying a sub-pattern with state to it is a compile error.
+
+A collection can hold instances of different patterns, as a Home holds
+pieces. It is a collection of references to instances. A reader states the
+interface it needs from each, such as a name and a view, and any plan that
+exports that interface can be listed, including one installed after the
+reader was written. A read groups the references by plan and evaluates each
+plan once over its instances, so its cost grows with the number of distinct
+plans and not with the number of rows.
+
+### Where a value comes from
+
+A reader states the shape it wants and nothing about where the values are
+kept. A field of that shape may be stored in the row, computed by the pattern
+that owns it, or kept somewhere else and referred to. The engine knows which,
+for each column, before it reads any row:
+
+| Indirection | When it is known | Cost at a read |
+| --- | --- | --- |
+| A pattern returns a record built from its inputs, its stored fields, and its derived values | When the pattern is compiled. The output is a view whose columns each have a stated source. | None. The reader's query is merged with the view's definition. |
+| An input is wired to another instance's output, by the pattern that instantiates it or by a person who links the two | When the instance is created or relinked. There is one binding row per input per instance. | One lookup per instance, kept with the instance |
+| A field holds a reference that a handler wrote | From the owner's types. The column is a reference column and names its target relation. | One batched index lookup per hop, for all rows in the window |
+| One row's stored field is redirected after the fact | From the _override relation_: a sparse relation of row, field, and source, with a mark per column that says whether any override exists | Nothing for a column with no override. One more lookup per window for a column that has one. |
+
+When a reader's plan is bound to a source, the engine builds the query from
+the reader's shape and the source's columns. A reader therefore declares no
+field as possibly redirected, and a column with no redirect is read as a
+plain column. The first override on a column replans the queries bound to it
+and rebuilds the views maintained over it, once.
+
+A reference can sit only where a type says one may, and a value kept as
+opaque holds none.
+
+The number of hops a read takes is fixed by the reader's shape. A recursive
+shape, such as a thread of replies, is read level by level with one batched
+lookup per level, and stops at rows it has already visited. It needs a window
+where a flat list of the same size would, and a stated depth or a mirror
+where its levels are on different servers.
+
+An input can also be a query that takes parameters: a function from
+parameters to rows of an agreed shape, which another pattern supplies. Passing
+one passes a reference to an exported view together with the values it
+captured. The reader's call is merged into the reader's own query and
+evaluated where the rows are, with the parameters and the fields the reader
+asked for, so the source's indexes serve it. Two providers that store their
+rows differently satisfy the same input.
+
+When a binding is made, the engine checks the source's exported shape against
+the reader's: field identifiers, types, which fields are optional, and
+whether a row-set read may skip withheld rows. A source that refuses a read,
+and a binding with no source, are reported to the reader as a refusal and
+never as an empty collection.
+
+### Writing through a reference
+
+Holding a reference gives no permission to write, and passing one passes
+none. A plan declares, for each reference it takes as input, the fields it
+writes: an input typed as writable, or a write in a handler's body. The plan
+verifier checks that the declaration covers the body. A pattern may pass
+another a reference that it only reads itself, and the recipient may declare
+that it writes through it.
+
+Each write is decided at commit by integrity. The write's integrity is that
+of the acting principal, the handler's plan, the values that flowed into what
+is written, and the supplier of the reference it is written through. It has
+to satisfy requirements that can be stated in three places:
+
+| Where | Stated by | What it requires |
+| --- | --- | --- |
+| The field | The schema of the pattern that owns it | What any write to the field must carry |
+| The reference | Whoever passes it | What a write through this reference must carry, in addition. A reference passed for reading only states a requirement its recipient cannot meet. |
+| The input | The recipient's plan | What the supplier of a reference must carry before the recipient writes through it |
+
+Counting the supplier's integrity keeps code that is trusted to write from
+lending that trust to an untrusted supplier's choice of target. It applies
+whether or not the recipient states a requirement on its input. The
+requirement on the input lets the same condition be checked when the input is
+bound, before any event.
+
+A requirement that depends only on the plan and on the class of principal is
+evaluated when the input is bound, so a view can disable an action that would
+always be refused. One that depends on a row's own label is evaluated at
+commit, by the memoized check in [Labels](#labels).
 
 ### Store
 
@@ -592,6 +728,14 @@ components the specification distinguishes in §8.12.8 have separate places in
 the row header: declared, derived, link-carried, and existence. Joins and
 checks are memoized by identifier, and a memo entry is keyed on the policy and
 grant positions it was computed at, so a revocation invalidates it.
+
+A field whose declared label differs from its row's keeps its own label
+identifier. A projection carries the labels of the fields it returns. The
+labels of whatever decided which rows appear and in what order (predicates,
+join keys, order keys, and the references followed) go to the existence
+component of each output row. A viewer who may read an order's flavor and not
+its delivery note can therefore read a list of flavors, unless the note
+decided which orders are listed or how they are sorted.
 
 Label identifiers are local to a space. The dictionary that maps them to their
 atoms is stored in the space's database, and a row that crosses to another
@@ -965,6 +1109,8 @@ items are, or may be, semantic gaps. None is assumed in Phase 0.
 | A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, and what a commit must verify again, has to be stated. |
 | A cross-space subscription as a flow to the source | The source learns that the reader is interested, and when |
 | Guest frames as opaque functions | An output label equal to the join of everything delivered so far |
+| A requirement stated on a reference, and the supplier's integrity counted in a write through it | Both change which writes are admitted. Whether the link-carried component of §8.12.8 already covers them has to be checked. |
+| Membership and order labels kept apart from value labels in a projection | A list of public fields, taken from rows that also hold confidential fields, is released only if the existence component carries everything that decided membership and order |
 
 ## Phase 0: the experiment that decides
 
@@ -1009,8 +1155,12 @@ work or a target requires it.
       transformer reports, for every reactive callback and handler that
       `deno task cfcheck` compiles, each construct that falls outside the
       language. The result is the language's definition and the size of the
-      rewrite: how many patterns change, and by how much. It needs no engine
-      and starts at once.
+      rewrite: how many patterns change, and by how much. It also counts, in
+      existing patterns, the fields redirected after the fact that their
+      owner's types do not declare as references, the handlers that write a
+      field they were passed and not its row, and the sub-patterns with state
+      that are applied to a derived collection. It needs no engine and starts
+      at once.
 - [ ] **One vote.** A cast and a recast in Lunch Poll, with the keyed vote,
       the tally and its labels, and three viewers in browsers. This covers the
       four shared-edit targets. The paired-worlds test starts here, with a
@@ -1019,7 +1169,8 @@ work or a target requires it.
       that asserts on it.
 - [ ] **A room.** Opening a FabriChat room and sending a message, at 30 and
       120 messages. Message rows own state and embed sub-patterns, which is
-      the hardest case for per-row sub-plans. This covers the cold-open target
+      the hardest case for per-row sub-plans, and one message is of a pattern
+      the room's plan does not name. This covers the cold-open target
       and the first-load options in
       [Views and the first screen](#views-and-the-first-screen).
 - [ ] **A Home.** First-time creation and a cold open, which cover
@@ -1163,6 +1314,16 @@ Each phase ends in something that runs and is measured against the targets.
 
 - **Per-row sub-plans with their own state and handlers** are the hardest
   case for the plan format, and Phase 0 includes them for that reason.
+- **State owned by an element of a derived collection.** Its identity is
+  derived from the stored rows the element came from. How many existing
+  patterns apply a sub-pattern with state to a collection the compiler cannot
+  trace is not known until the survey runs.
+- **The first override on a column.** It replans the queries bound to the
+  column and rebuilds the views maintained over it. On a large relation that
+  rebuild may not fit a write target, and it is not measured.
+- **Three places for an integrity requirement.** A refusal has to tell an
+  author which requirement a write did not meet, without revealing a label
+  the author may not read.
 - **The 95th percentile on one sequencer.** A handler queued behind another on
   the same space, or behind another space on the same thread, spends the whole
   budget, and the server targets leave less than a millisecond of it. Fuel
