@@ -2140,7 +2140,10 @@ export class PatternSetupPostCommitError extends Error {
 
 /** Options which constrain and annotate an atomic pattern setup. */
 export interface RunSyncedOptions {
-  /** Pattern pointer which must still be current inside the transaction. */
+  /**
+   * Pattern pointer which must still be current inside the transaction; a
+   * setup that finds another throws {@link PIECE_SOURCE_MOVED}.
+   */
   expectedPatternIdentity?: { identity: string; symbol: string };
   /** Invariant over the argument stored before setup changes it. */
   validateCurrentArgument?: (argumentCell: Cell<unknown>) => void;
@@ -11109,9 +11112,7 @@ export class Runner {
         current === undefined ||
         patternIdentityKey(current) !== patternIdentityKey(expected)
       ) {
-        throw new Error(
-          "piece pattern changed while the source update was compiling",
-        );
+        throw new Error(PIECE_SOURCE_MOVED);
       }
     };
     if (givenTx) {
@@ -19381,7 +19382,10 @@ export function normalizePieceSourceOrigin(
 /**
  * What a source transition throws when the piece is no longer on the state
  * the transition was prepared against — checked before the write and again
- * inside the transaction that commits it.
+ * inside the transaction that commits it — and what a setup throws when the
+ * piece is no longer on the pattern its `expectedPatternIdentity` names. Both
+ * are the same fact to a caller: something else moved the piece's source
+ * after this write read it.
  *
  * Exported because a caller that pinned an expected reference has to tell
  * this apart from an operational failure, and matching on a copy of the text

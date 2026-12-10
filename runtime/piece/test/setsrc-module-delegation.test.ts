@@ -25,6 +25,7 @@ import {
   sourceDocKey,
 } from "../../runner/src/compilation-cache/cell-cache.ts";
 import { rawMetaWriteAuthorization } from "../../runner/src/meta-seam.ts";
+import { PieceSourceChangedError } from "../src/ops/piece-controller.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 
 const signer = await Identity.fromPassphrase("setsrc module delegation");
@@ -758,6 +759,44 @@ export default pattern<{seed?: ${seedType}}>(() => {
       expect(getPatternIdentityRef(piece.getCell())?.identity).toBe(v2a);
       expect(recordedMember(piece)).toEqual(member);
       expect(member?.identity).toBe(v2a);
+    });
+
+    it("throws `PieceSourceChangedError` for a pinned update another runtime's update moved the piece under", async () => {
+      // As above, with the held update pinned to v1, the pattern it read: the
+      // pointer's guard inside the commit is what refuses it, and a pinned
+      // caller is owed the same refusal its pin check would have given.
+      const piece = await pieces.create(authorizedWriterProgram("v1"), {
+        input: {},
+      });
+      const v1 = getPatternIdentityRef(piece.getCell())!;
+      const other = await observerPieces.get(piece.id, false);
+      const entered = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      const prepare = observer.patternManager.prepareSourceUpdate.bind(
+        observer.patternManager,
+      );
+      using _held = stub(
+        observer.patternManager,
+        "prepareSourceUpdate",
+        async (...args) => {
+          const prepared = await prepare(...args);
+          entered.resolve();
+          await released.promise;
+          return prepared;
+        },
+      );
+      const racing = other.setPattern(authorizedWriterProgram("v2b"), {
+        expectedPattern: v1,
+      });
+      await entered.promise;
+      await piece.setPattern(authorizedWriterProgram("v2a"));
+      const v2a = getPatternIdentityRef(piece.getCell())!.identity;
+      released.resolve();
+
+      await expect(racing).rejects.toThrow(PieceSourceChangedError);
+      await observerPieces.synced();
+      await pieces.synced();
+      expect(getPatternIdentityRef(piece.getCell())?.identity).toBe(v2a);
     });
 
     it("keeps the recorded grant of a module an update leaves unchanged", async () => {

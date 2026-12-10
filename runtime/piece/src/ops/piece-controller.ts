@@ -4574,13 +4574,7 @@ export class PieceController<T = unknown> {
           ) as Cell<T>;
         } catch (error) {
           if (error instanceof Error) {
-            if (
-              error.message.includes(
-                "piece pattern changed while the source update was compiling",
-              )
-            ) {
-              continue;
-            }
+            if (error.message.includes(PIECE_SOURCE_MOVED)) continue;
             // Link-schema checking happens before the runner transaction so it
             // can inspect the caller's exact envelopes. If that check raced a
             // source update, retry against the durable winner instead of
