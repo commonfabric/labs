@@ -161,6 +161,43 @@ export const appendOrdinary = handler<void, { rows: OrdinaryRow[] }>(
   },
 );
 
+interface NullableDefaultRow {
+  title: Default<string | null, "untitled">;
+  nullOnly: null;
+}
+
+export const appendNullableDefault = handler<
+  void,
+  { rows: NullableDefaultRow[] }
+>(
+  (_, { rows }) => {
+    rows.push({ nullOnly: null });
+    rows.insertBefore({ title: null, nullOnly: null }, rows[0]);
+    // @ts-expect-error A null-only field has no default marker.
+    rows.push({});
+  },
+);
+
+const nullableDefault = pattern<NullableDefaultRow, { title: string | null }>(
+  ({ title }) => ({ title }),
+);
+export const omittedNullableDefault = nullableDefault({ nullOnly: null });
+export const explicitNullableDefault = nullableDefault({
+  title: null,
+  nullOnly: null,
+});
+// @ts-expect-error Only the defaulted field can be omitted.
+export const missingNullOnlyField = nullableDefault({});
+
+export const writeEmptyValue = handler<
+  void,
+  { title: PerSession<Writable<string | undefined>> }
+>(
+  (_, { title }) => {
+    title.set(undefined);
+  },
+);
+
 interface Output {
   rate: Verb<{ flavor: Flavor; mark: boolean }>;
   [UI]: JSX.Element;

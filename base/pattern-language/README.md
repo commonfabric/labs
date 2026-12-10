@@ -6,6 +6,12 @@ handle symbol resolution, reference provenance, default and scope semantics, and
 policy enforcement. The package uses the policy definitions in
 `@commonfabric/api/cfc-authoring`.
 
+The compiled-row specification uses `undefined` for an empty field (LANG-17) and
+leaves `null` open. The declarations preserve nullable types while the L.3
+checker owns which resolved field types and field-reference wrappers are
+admitted. The TypeScript creation input can omit a defaulted field whose type
+has a non-null member.
+
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
 annotated body. The `pattern<Input>(body)` spelling can type-check a standalone

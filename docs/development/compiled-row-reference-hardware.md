@@ -67,14 +67,21 @@ ordinary functional readback.
 
 ```sh
 deno run -A runtime/memory/scripts/compiled-row-sync-probe.ts arm /path/to/scratch
-deno run -A runtime/memory/scripts/compiled-row-sync-probe.ts verify /path/from/ack/probe.sqlite MARKER_FROM_ACK
+deno run -A runtime/memory/scripts/compiled-row-sync-probe.ts verify /path/to/recovery/probe.sqlite MARKER_FROM_ACK
 ```
 
-The verifier reads the database without changing its contents. Keep the database
-and WAL together for recovery. A missing marker, marker mismatch, or integrity
-error fails verification. Associate its output with the supervisor's
-acknowledgement and power-loss record. The probe and verifier do not control or
-detect power loss.
+After a power cut, preserve the recovered database and any adjacent `-wal` file
+together before another process opens them. Verify copies of those files in a
+private, writable recovery directory, using the original filenames. Omit the
+volatile `-shm` file. SQLite can reconstruct its WAL index there even though the
+verifier opens the database read-only. The database and WAL in the original
+evidence remain untouched.
+[SQLite read-only WAL recovery](https://sqlite.org/wal.html#readonly)
+
+A missing marker, marker mismatch, or integrity error fails verification.
+Associate the verifier's output with the supervisor's acknowledgement and
+power-loss record. An error opening a recovery copy is an incomplete check. The
+probe and verifier do not control or detect power loss.
 
 ## Candidate status
 

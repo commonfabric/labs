@@ -123,7 +123,7 @@ lists. The notes column records prerequisites and explains shared ownership.
 | T-LANG-16 | M11.1, M11.7 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | L.3, M8.2 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-PLAN-23 | M1.1 | |
-| T-CORE-14 | Deferred | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
+| T-CORE-14 | M1.4 | The reference interpreter package stewards this requirement. The first package that adds a compiled function must add T-CORE-14 with that function, before turning the path on. No planned milestone introduces a compiled function. |
 | T-SERVER-12 | M3.6 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 | |
 | T-LABEL-18 | M3.4, M5.1 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |

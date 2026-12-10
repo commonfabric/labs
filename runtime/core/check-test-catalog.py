@@ -140,18 +140,11 @@ def assigned_tests(plan_dir, errors):
         if not row:
             errors.append(f"Invalid assignment row: {line}")
             continue
-        tests, owners, notes = (field.strip() for field in row.groups())
+        tests, owners, _ = (field.strip() for field in row.groups())
         if not ASSIGNMENT_TESTS.fullmatch(tests):
             errors.append(f"Invalid test IDs in assignment: {tests}")
             continue
         ids = set(test_ids(tests))
-        if (
-            owners == "Deferred"
-            and ids == {"T-CORE-14"}
-            and notes.startswith("The package that first adds a compiled function.")
-        ):
-            assignments.update(ids)
-            continue
         if not ASSIGNMENT_OWNERS.fullmatch(owners):
             errors.append(f"Invalid work packages in assignment of {tests}: {owners}")
             continue
