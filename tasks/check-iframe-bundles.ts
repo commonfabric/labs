@@ -71,7 +71,18 @@ export async function runBundleCheck(
       });
       continue;
     }
-    const built = await bundleIframeGuest(source, { frozen: !write });
+    let built: Uint8Array;
+    try {
+      built = await bundleIframeGuest(source, { frozen: !write });
+    } catch (error) {
+      // A source that does not build is reported with the build's own
+      // diagnostics, and the walk goes on to the remaining bundles.
+      problems.push({
+        bundle,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
     if (sameBytes(built, await Deno.readFile(bundle))) continue;
     if (write) {
       await Deno.writeFile(bundle, built);

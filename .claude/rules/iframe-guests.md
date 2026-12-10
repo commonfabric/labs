@@ -29,5 +29,7 @@ names React's JSX factory in pragmas at its top, because the JSX settings the
 build reads from the repository's configuration are the pattern runtime's.
 
 A `guest.ts` that no `guest.js` sits beside, such as a module a guest imports
-from a subdirectory, is not built on its own and is not checked.
+from a subdirectory, is not built as a bundle of its own. It is inlined into
+the bundle of the guest that imports it, so a change to it makes that
+`guest.js` stale, and the gate reports that bundle.
 `docs/development/automated-gates.md` has the rest of what the gate reads.

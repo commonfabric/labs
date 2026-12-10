@@ -177,6 +177,27 @@ describe("check-iframe-bundles", () => {
       });
     });
 
+    it("names a bundle whose source does not build, with the build's diagnostics, and checks the rest", async () => {
+      await withBundledTree(async ({ dir, guest, bundle }) => {
+        const broken = join(dir, "examples", "iframe-broken");
+        await Deno.mkdir(broken);
+        await Deno.writeTextFile(join(broken, "guest.ts"), "const = ;\n");
+        await Deno.writeTextFile(join(broken, "guest.js"), "");
+        await Deno.writeTextFile(guest, `document.title = "changed";\n`);
+
+        const { examined, problems } = await runBundleCheck(dir, false);
+
+        expect(examined).toBe(2);
+        expect(problems.map((problem) => problem.bundle)).toEqual([
+          join(broken, "guest.js"),
+          bundle,
+        ]);
+        expect(problems[0].detail).toContain(
+          `Could not bundle ${join(broken, "guest.ts")}`,
+        );
+      });
+    });
+
     it("rebuilds a stale bundle given `write`, after which the check passes", async () => {
       await withBundledTree(async ({ dir, guest, bundle }) => {
         await Deno.writeTextFile(

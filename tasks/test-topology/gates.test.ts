@@ -181,6 +181,8 @@ describe("the repository's gate suites", () => {
     // guest's own modules into its bundle.
     expect(reached("base/data-model/src/codec-json/JsonCodecEngine.ts"))
       .toEqual(["check-commonfabric-types", "check-iframe-bundles"]);
+    expect(reached("base/iframe-sandbox/deno.jsonc"))
+      .toEqual(["check-iframe-bundles"]);
     expect(reached("patterns/showcase/iframe-signal-atlas/model.ts"))
       .toEqual(["check-iframe-bundles", "check-pattern-tiers"]);
     // The compiler a pattern's numbering is built by reaches the gate

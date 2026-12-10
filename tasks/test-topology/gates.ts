@@ -106,6 +106,18 @@ export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [
   "patterns/showcase/iframe-signal-atlas/",
 ];
 
+/** The workspace packages whose sources the guest bundles inline. */
+const IFRAME_BUNDLE_PACKAGES: readonly string[] = [
+  "base/bytes",
+  "base/collections",
+  "base/content-hash",
+  "base/data-model",
+  "base/iframe-sandbox",
+  "base/js-values",
+  "base/platform",
+  "base/text",
+];
+
 /** The gates that read nothing but the working tree. */
 export const WORKING_TREE_GATES: readonly Gate[] = [
   {
@@ -289,20 +301,19 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     // What a guest bundle inlines: the iframe patterns holding one, the
     // module of another pattern one of them imports, the sources of the
     // workspace packages the bundles draw on, and the lockfile pinning
-    // the rest. The bundler is Deno's own, so the pin on Deno's version
-    // reaches the gate too. `gates.test.ts` holds the patterns listed here
-    // to the directories holding a bundle.
+    // the rest. The manifests decide what each import resolves to, and
+    // the bundler is Deno's own, so the pin on Deno's version reaches the
+    // gate too. `gates.test.ts` holds the patterns listed here to the
+    // directories holding a bundle.
     reachedBy: [
       ...IFRAME_BUNDLE_PATTERNS,
       "patterns/apps/shared-note/participant-name.ts",
-      "base/bytes/src/",
-      "base/collections/src/",
-      "base/content-hash/src/",
-      "base/data-model/src/",
-      "base/iframe-sandbox/src/",
-      "base/js-values/src/",
-      "base/platform/src/",
-      "base/text/src/",
+      "patterns/deno.jsonc",
+      ...IFRAME_BUNDLE_PACKAGES.flatMap((member) => [
+        `${member}/deno.jsonc`,
+        `${member}/src/`,
+      ]),
+      "deno.jsonc",
       "deno.lock",
       "mise.toml",
       "tasks/check-iframe-bundles.ts",
