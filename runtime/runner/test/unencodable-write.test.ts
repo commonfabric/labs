@@ -71,20 +71,25 @@ describe("unencodable-write", () => {
 
   describe("a transaction", () => {
     const refused = {
-      "a record key past the limit": () => ({ [overlongKey]: 1 }),
-      "a registered symbol whose key is past the limit": () => ({
-        s: Symbol.for("s".repeat(1025)),
-      }),
+      "a record key past the limit": {
+        value: () => ({ [overlongKey]: 1 }),
+        kind: "record-key-too-long",
+      },
+      "a registered symbol whose key is past the limit": {
+        value: () => ({ s: Symbol.for("s".repeat(1025)) }),
+        kind: "no-codec",
+      },
     };
 
-    for (const [what, value] of Object.entries(refused)) {
-      it(`settles with an \`UnencodableValueError\` for a write holding ${what}`, async () => {
+    for (const [what, { value, kind }] of Object.entries(refused)) {
+      it(`settles with an \`UnencodableValueError\` whose \`code\` is the refusal's kind for a write holding ${what}`, async () => {
         const tx = runtime.edit();
         runtime.getCell<unknown>(space, "refused", undefined, tx).set(value());
 
         const { error } = await tx.commit().settled;
 
         expect(error?.name).toBe("UnencodableValueError");
+        expect((error as { code?: unknown } | undefined)?.code).toBe(kind);
       });
     }
 
