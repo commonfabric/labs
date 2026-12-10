@@ -229,7 +229,10 @@ describe("space-holders", () => {
         sent.push(`acl ${space}`);
         return Promise.resolve({});
       },
-      watchDocument: () => Promise.resolve(() => {}),
+      watchDocument: (space) => {
+        sent.push(`watch ${space}`);
+        return Promise.resolve(() => {});
+      },
       dispose: () => {},
     };
 
@@ -237,7 +240,7 @@ describe("space-holders", () => {
       sent.length = 0;
     });
 
-    it("refuses an append, a commit and an access-list change into a recorded space as its owner would, sending none", () => {
+    it("refuses an append, a commit, an access-list change and a watch in a recorded space as its owner would, sending none", async () => {
       const refusing = refusingHeldSpaces(scope, holders);
 
       for (
@@ -245,30 +248,31 @@ describe("space-holders", () => {
           () => refusing.append(heldSpace, {} as never),
           () => refusing.commit(heldSpace, {} as never),
           () => refusing.acl(heldSpace, {} as never),
+          () => refusing.watchDocument(heldSpace, NOTE_ID, () => {}),
         ]
       ) {
-        let thrown: unknown;
-        try {
-          call();
-        } catch (error) {
-          thrown = error;
-        }
+        const thrown = await (call() as Promise<unknown>).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
         expect(isServedRefusal(thrown, "refused")).toBe(true);
       }
       expect(sent).toEqual([]);
     });
 
-    it("sends an append, a commit and an access-list change into any other space", async () => {
+    it("sends an append, a commit, an access-list change and a watch in any other space", async () => {
       const refusing = refusingHeldSpaces(scope, holders);
 
       await refusing.append(servedSpace, {} as never);
       await refusing.commit(servedSpace, {} as never);
       await refusing.acl(servedSpace, {} as never);
+      await refusing.watchDocument(servedSpace, NOTE_ID, () => {});
 
       expect(sent).toEqual([
         `append ${servedSpace}`,
         `commit ${servedSpace}`,
         `acl ${servedSpace}`,
+        `watch ${servedSpace}`,
       ]);
     });
 
@@ -626,7 +630,7 @@ describe("space-holders", () => {
         { principal: alice },
       );
 
-      await expect(query).rejects.toThrow();
+      await expect(query).rejects.toThrow(/ECONNREFUSED|connection/i);
       expect(dialed).toEqual([unreachable]);
       expect(await hasStore(deploymentStore, heldSpace)).toBe(false);
     });
@@ -649,7 +653,9 @@ describe("space-holders", () => {
       note.withTx(tx).set("overwritten");
       const settled = await tx.commit().settled;
 
-      expect(settled.error).toBeDefined();
+      expect(settled.error?.message).toContain(
+        "holds no structural write grant",
+      );
       expect(
         readDoc(await holder.engineForSpace(heldSpace), { id: NOTE_ID })
           ?.value,

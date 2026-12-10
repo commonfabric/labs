@@ -189,7 +189,7 @@ const lifecycleRefusal = (code: string, message: string): Error => {
  * A `ServedRequestRefusal` raised before a request is sent, shaped as the
  * server's own refusal arrives: `.code` names the reason.
  */
-const servedRefusal = (code: string, message: string): Error => {
+export const servedRefusal = (code: string, message: string): Error => {
   const error = new Error(message);
   error.name = "ServedRequestRefusal";
   return Object.assign(error, { code });

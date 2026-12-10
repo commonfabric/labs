@@ -13,6 +13,7 @@
 import type { JSONSchema } from "@commonfabric/api";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import type { MemorySpace } from "@commonfabric/memory/interface";
+import { servedRefusal } from "@commonfabric/memory/v2/client";
 import type { Runtime } from "../runtime.ts";
 import {
   readHttpOrigin,
@@ -163,38 +164,28 @@ export function heldSpaceWriteRefusal(
 }
 
 /**
- * `scope` with every append, commit and access-list change into a space
- * `holders` names refused as its owner refuses one ({@link isServedRefusal}
- * with code `refused`), so the outbox and the wave treat it as the
- * deterministic refusal it is. Watches are passed through.
+ * `scope` with every append, commit, access-list change and watch in a space
+ * `holders` names refused as its owner refuses one (`isServedRefusal()` with
+ * code `refused`), so the outbox and the wave treat it as the deterministic
+ * refusal it is. A watch would open a session in the space through the
+ * route, which reads it from the deployment rather than its holder.
  */
 export function refusingHeldSpaces(
   scope: RoutedScope,
   holders: SpaceHolders,
 ): RoutedScope {
-  const refuse = (space: MemorySpace): void => {
+  const refused = (space: MemorySpace): Promise<never> | undefined => {
     const refusal = heldSpaceWriteRefusal(holders, space);
-    if (refusal === undefined) return;
-    throw Object.assign(new Error(refusal), {
-      name: "ServedRequestRefusal",
-      code: "refused",
-    });
+    return refusal === undefined
+      ? undefined
+      : Promise.reject(servedRefusal("refused", refusal));
   };
   return {
-    append: (space, entry) => {
-      refuse(space);
-      return scope.append(space, entry);
-    },
-    commit: (space, batch) => {
-      refuse(space);
-      return scope.commit(space, batch);
-    },
-    acl: (space, change) => {
-      refuse(space);
-      return scope.acl(space, change);
-    },
+    append: (space, entry) => refused(space) ?? scope.append(space, entry),
+    commit: (space, batch) => refused(space) ?? scope.commit(space, batch),
+    acl: (space, change) => refused(space) ?? scope.acl(space, change),
     watchDocument: (space, id, onChange) =>
-      scope.watchDocument(space, id, onChange),
+      refused(space) ?? scope.watchDocument(space, id, onChange),
     dispose: () => scope.dispose(),
   };
 }
