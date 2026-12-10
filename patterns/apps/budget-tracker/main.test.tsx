@@ -3,7 +3,8 @@
  *
  * Writes expenses and budgets into the cells the composed tracker owns and
  * reads the data view's summary back after each change: totals, the
- * per-category breakdown, and each category's budget status.
+ * per-category breakdown, and each category's budget status, a category
+ * longer than storage allows a record key included.
  * `expense-form.test.tsx` drives the form's streams and controls.
  *
  * Run: deno task cf test patterns/apps/budget-tracker/main.test.tsx --verbose
@@ -37,6 +38,9 @@ function statusBackground(ui: unknown, text: string): unknown {
     "background",
   );
 }
+
+/** A category longer than the 1,024 code points storage allows a record key. */
+const LONG_CATEGORY = "c".repeat(1025);
 
 export default pattern(() => {
   const expenses = new Writable<Expense[]>([]);
@@ -108,6 +112,22 @@ export default pattern(() => {
       !hasText(ui, "(50%)");
   });
 
+  const action_record_long_category = action(() =>
+    expenses.push({
+      description: "Ledger",
+      amount: 5,
+      category: LONG_CATEGORY,
+      date: "2026-11-03",
+    })
+  );
+  const assert_long_category_totaled = assert(() => {
+    const ui = readValue(tracker[UI]);
+    return tracker.expenses.length === 3 &&
+      hasText(ui, "$47.50") &&
+      hasText(ui, `${LONG_CATEGORY}: $5.00`) &&
+      hasText(ui, "Food: $40.00");
+  });
+
   return {
     [TESTS]: [
       { assertion: assert_names_itself },
@@ -120,6 +140,8 @@ export default pattern(() => {
       { assertion: assert_food_within_budget },
       { action: action_drop_budgets },
       { assertion: assert_no_budget_status },
+      { action: action_record_long_category },
+      { assertion: assert_long_category_totaled },
     ],
     tracker,
   };
