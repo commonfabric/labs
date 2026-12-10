@@ -311,19 +311,18 @@ design, as below.
   manager has done neither, or who was listed before their profile resolved,
   is not on the roster until they send the room's `joinAsViewer`
   (`patterns/system/social-space/join-as-viewer.ts`), which lists the sender's
-  own profile, as every social space's root does; until then, they are shown
-  among the participants only once they write, as an author. A room in an
-  existing social space lists that space's participants, then those who
-  joined the room itself.
+  own profile, as every social space's root does. A room in an existing
+  social space lists that space's participants, then those who joined the
+  room itself.
 - **Principals.** A handler learns the principal it acts for
   (`currentPrincipal()`), so the manager refuses a direct room with the user
   themself and leaves them out of a group's other members. The manager takes
-  principals as typed. A room offers a direct chat with each participant
-  whose profile attests a principal (`principalOf()`), except the viewer, by
-  sending that principal to the `openDirect` of the viewer's manager, found
-  with `#chatManager`. `accept` takes a direct room's counterpart from the
-  label on its `about.record`, and refuses one the event names otherwise (see
-  [writers and labels](#writers-and-labels)).
+  principals as typed. A room offers a direct chat with each of its members
+  who has a profile, except the viewer, by naming that profile to the
+  `openDirect` of the viewer's manager, found with `#chatManager`, which reads
+  whose it is (`profileOwnerOf()`). `accept` takes a direct room's
+  counterpart from the label on its `about.record`, and refuses one the event
+  names otherwise (see [writers and labels](#writers-and-labels)).
 - **A direct room is labeled by its counterpart's principal.** The manager's
   rendering labels a direct room with no title `With` and its counterpart's
   principal, shortened by `shortDid()`, rather than by the counterpart's
