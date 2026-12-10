@@ -56,10 +56,9 @@ type OptionalCreationFields<Row> = {
     : never;
 }[keyof Row];
 
-type NewRow<Row> =
-  & Omit<Row, keyof Statement | OptionalCreationFields<Row>>
-  & Partial<Pick<Row, Exclude<OptionalCreationFields<Row>, keyof Statement>>>
-  & (Row extends Statement ? { readonly issuer?: never } : unknown);
+type NewRow<Row> = Row extends Statement
+  ? PatternInput<Omit<Row, keyof Statement>> & { readonly issuer?: never }
+  : PatternInput<Row>;
 
 /** Ordered stored rows, with insertion and removal by row identity in handlers. */
 export type Collection<Row extends object> = Array<Row> & {

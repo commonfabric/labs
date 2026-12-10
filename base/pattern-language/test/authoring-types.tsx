@@ -143,6 +143,24 @@ const rate = handler<
   title.set(1);
 });
 
+interface OrdinaryRow {
+  issuer: string;
+  name: string;
+}
+
+export const appendOrdinary = handler<void, { rows: OrdinaryRow[] }>(
+  (_, { rows }) => {
+    const row = { issuer: "authoring field", name: "ordinary row" };
+    rows.push(row);
+    // @ts-expect-error An ordinary row's issuer remains a required field.
+    rows.push({ name: "missing issuer" });
+    const anchor = rows[0];
+    rows.insertBefore(row, anchor);
+    // @ts-expect-error Insertion also requires an ordinary row's issuer.
+    rows.insertBefore({ name: "missing issuer" }, anchor);
+  },
+);
+
 interface Output {
   rate: Verb<{ flavor: Flavor; mark: boolean }>;
   [UI]: JSX.Element;
