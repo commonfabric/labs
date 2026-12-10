@@ -30,6 +30,107 @@ const first = (page, title) =>
     (title) => document.querySelector(".option h3")?.textContent === title,
     title,
   );
+const eventMatches = (request, action) =>
+  new URL(request.url()).pathname === "/api/event" &&
+  request.method() === "POST" && request.postDataJSON().action === action;
+
+async function joinConfirmed(page, name) {
+  await page.getByLabel("Your name").fill(name);
+  const [response] = await Promise.all([
+    page.waitForResponse((response) =>
+      eventMatches(response.request(), "join")
+    ),
+    btn(page, "Join").press("Space"),
+  ]);
+  assert.equal(response.status(), 200);
+  const receipt = await response.json();
+  assert.equal(receipt.ok, true);
+  await page.getByRole("status").filter({ hasText: /^Saved$/ }).waitFor();
+  await page.waitForFunction((revision) => {
+    const view = document.querySelector("#content");
+    return view.dataset.viewSource === "authoritative" &&
+      Number(view.dataset.revision) >= revision &&
+      !view.querySelector('[aria-label="Like Salad"]').disabled;
+  }, receipt.revision);
+}
+
+async function heldCast(page, label, color) {
+  // A held write can replace its button before a locator click finishes.
+  const [request] = await Promise.all([
+    page.waitForRequest((request) => {
+      if (!eventMatches(request, "cast")) return false;
+      const { args } = request.postDataJSON();
+      return args.optionId === "salad" && args.color === color;
+    }),
+    btn(page, label).press("Space"),
+  ]);
+  return request.postDataJSON().id;
+}
+
+function observeScopedFrames() {
+  globalThis.scopedFrames = [];
+  const BrowserEventSource = globalThis.EventSource;
+  globalThis.EventSource = class extends BrowserEventSource {
+    constructor(url, options) {
+      super(url, options);
+      if (new URL(url, location.href).pathname === "/api/subscribe") {
+        globalThis.lastScopedSource = this;
+        this.addEventListener("message", ({ data }) => {
+          globalThis.scopedFrames.push(JSON.parse(data));
+        });
+      }
+    }
+  };
+}
+
+async function verifySharedProfileBootstrap(browser) {
+  const context = await browser.newContext();
+  const first = await context.newPage();
+  const second = await context.newPage();
+  first.setDefaultTimeout(8000);
+  second.setDefaultTimeout(8000);
+  let requests = 0;
+  let release;
+  const hold = new Promise((resolve) => {
+    release = resolve;
+  });
+  await context.addInitScript(observeScopedFrames);
+  await context.route("**/api/session", async (route) => {
+    requests++;
+    if (requests === 1) await hold;
+    return route.continue();
+  });
+  try {
+    await Promise.all([
+      first.waitForRequest("**/api/session"),
+      first.goto(url),
+    ]);
+    await second.goto(url);
+    await second.waitForFunction(async () => {
+      const { pending } = await navigator.locks.query();
+      return pending.some(({ name }) => name === "commonfabric-row-session");
+    });
+    assert.equal(requests, 1);
+    release();
+    await Promise.all([first, second].map(scoped));
+    assert.equal(requests, 2);
+    const [firstFeed, secondFeed] = await Promise.all(
+      [first, second].map(frames),
+    );
+    const cookieActor = await first.evaluate(async () =>
+      (await (await fetch("/api/session")).json()).actor.id
+    );
+    assert.equal(firstFeed[0].prediction.actor.id, cookieActor);
+    assert.equal(secondFeed[0].prediction.actor.id, cookieActor);
+    console.log(
+      "Concurrent first tabs share one session actor and scoped identity",
+    );
+  } finally {
+    release();
+    await context.close();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_PATH,
@@ -45,21 +146,7 @@ const first = (page, title) =>
     const [a, b, c] = pages;
     const viewRequests = new Map(pages.map((page) => [page, []]));
     for (const page of pages) {
-      await page.addInitScript(() => {
-        globalThis.scopedFrames = [];
-        const BrowserEventSource = globalThis.EventSource;
-        globalThis.EventSource = class extends BrowserEventSource {
-          constructor(url, options) {
-            super(url, options);
-            if (new URL(url, location.href).pathname === "/api/subscribe") {
-              globalThis.lastScopedSource = this;
-              this.addEventListener("message", ({ data }) => {
-                globalThis.scopedFrames.push(JSON.parse(data));
-              });
-            }
-          }
-        };
-      });
+      await page.addInitScript(observeScopedFrames);
       page.on("request", (request) => {
         if (new URL(request.url()).pathname === "/api/view") {
           viewRequests.get(page).push(request.url());
@@ -69,6 +156,7 @@ const first = (page, title) =>
       page.on("pageerror", (error) => failures.push(error.toString()));
     }
     await Promise.all(pages.map((p) => p.goto(url)));
+    await Promise.all(pages.map(scoped));
     const ids = await Promise.all(
       pages.map((p) =>
         p.evaluate(() =>
@@ -77,12 +165,14 @@ const first = (page, title) =>
       ),
     );
     assert.equal(new Set(ids).size, 3);
-    await Promise.all(pages.map(scoped));
+    for (const [index, page] of pages.entries()) {
+      const initial = (await frames(page))[0];
+      assert.equal(initial.kind, "snapshot");
+      assert.equal(initial.prediction.actor.id, ids[index]);
+    }
     const observerReads = pages.map((page) => viewRequests.get(page).length);
     console.log("Three distinct browser actors");
-    await a.getByLabel("Your name").fill("Rina");
-    await btn(a, "Join").click();
-    await a.getByLabel("Your name").waitFor({ state: "hidden" });
+    await joinConfirmed(a, "Rina");
     let releaseCast;
     const holdCast = new Promise((resolve) => {
       releaseCast = resolve;
@@ -91,13 +181,12 @@ const first = (page, title) =>
     await a.route("**/api/event", async (route) => {
       const event = route.request().postDataJSON();
       if (event.action === "cast") {
-        committedCastId = event.id;
         await holdCast;
       }
       return route.continue();
     });
     try {
-      await btn(a, "Like Salad").click();
+      committedCastId = await heldCast(a, "Like Salad", "green");
       await source(a, "prediction");
       await first(a, "Salad");
       const wasm = Number(
@@ -137,8 +226,9 @@ const first = (page, title) =>
     });
     let refusalStatus;
     await a.route("**/api/event", async (route) => {
-      await holdRefusal;
       const event = route.request().postDataJSON();
+      if (event.action !== "cast") return route.continue();
+      await holdRefusal;
       // Reuse a committed receipt with different input to get a real server refusal.
       const response = await route.fetch({
         postData: { ...event, id: committedCastId },
@@ -147,7 +237,7 @@ const first = (page, title) =>
       await route.fulfill({ response });
     });
     try {
-      await btn(a, "Rule out Salad").click();
+      await heldCast(a, "Rule out Salad", "red");
       await source(a, "prediction");
       await first(a, "Noodles");
       await matchesTally(a, "salad", "1 ruled out");
@@ -191,8 +281,7 @@ const first = (page, title) =>
     });
     await btn(a, "Neutral Salad").click();
     await btn(a, "Retry").waitFor();
-    await b.getByLabel("Your name").fill("Ben");
-    await btn(b, "Join").click();
+    await joinConfirmed(b, "Ben");
     await btn(b, "Like Noodles").click();
     await matchesTally(a, "noodles", "1 liked");
     await btn(a, "Retry").click();
@@ -362,6 +451,7 @@ const first = (page, title) =>
       "Hosts without scoped subscriptions still load via the legacy feed",
     );
     assert.deepEqual(failures, []);
+    await verifySharedProfileBootstrap(browser);
   } finally {
     await browser.close();
   }

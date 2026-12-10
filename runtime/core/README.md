@@ -13,7 +13,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --locked --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
 cargo build --workspace --locked
 cargo test --workspace --locked
-cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --test evaluation
+cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
 node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 bash check-wasm-size.sh
@@ -62,6 +62,14 @@ with `gzip -n -9`. Measure the delivered bytes when evaluating the first-screen
 budget.
 
 ## Evaluator
+
+The native host can prepare a verified snapshot for repeated reads by admitted
+actors of one role. The engine evaluates proven actor-independent top-level
+fields once when every source table allows all admitted readers. Each caller
+evaluates the remaining fields against their own identity. The prepared read
+owns its plan and snapshot. The
+[host's read policy](server/README.md#sharing-a-read-at-one-revision) describes
+which spaces can reuse it.
 
 The engine accepts a trusted plan, one workload snapshot, and the actor that the
 host has authenticated and authorized for that workload. The host supplies the

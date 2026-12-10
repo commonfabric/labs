@@ -810,10 +810,18 @@ function route() {
   }
 }
 
+function openSession() {
+  const read = () => request("/api/session");
+  // First visits in this profile share the session cookie across tabs.
+  return navigator.locks
+    ? navigator.locks.request("commonfabric-row-session", read)
+    : read();
+}
+
 addEventListener("hashchange", route);
 route();
 try {
-  ({ actor } = await request("/api/session"));
+  ({ actor } = await openSession());
   subscribe(workload, instance);
   if (instance) readRoomLabel();
 } catch (error) {

@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Sharing the Lunch Poll tally across readers](development/2026-12-10-compiled-row-shared-reads.md) — 2026-12-10, evaluator and SQLite counts, actor boundaries, and matched local browser results.
 - [Shipping scoped view changes to three browsers](development/2026-12-10-compiled-row-view-subscriptions.md) — 2026-12-10, snapshot and delta delivery, reconnect behavior, byte counts and remaining M3.5 work.
 - [Batching votes on the compiled row fork](development/2026-12-10-compiled-row-batch-trial.md) — 2026-12-10, queue ordering, rollback, vote meaning, and browser checks on the interactive service.
 - [Four playable workloads on the compiled row engine](development/2026-12-10-compiled-row-playable-workloads.md) — 2026-12-10, implementation decisions, browser and restart results, and gaps against the milestone gates.

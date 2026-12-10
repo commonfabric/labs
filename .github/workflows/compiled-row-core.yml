@@ -56,7 +56,7 @@ jobs:
 
       - name: 🧪 Test and build WebAssembly
         run: |
-          cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --test evaluation
+          cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
           node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           bash check-wasm-size.sh

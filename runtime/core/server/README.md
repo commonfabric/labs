@@ -71,5 +71,17 @@ The writer signals subscribers to the changed space after commit. A subscriber
 reads its authorized view, compares it with its previous output, and releases a
 change on a 16 ms frame clock. Slow subscribers can skip intermediate revisions
 and receive the change from their last delivered state. An unchanged projection
-emits no message. The server recomputes the projection per subscription. The
-older `/api/changes` endpoint serves clients that refresh on a change notice.
+emits no message. Each subscription receives its own projection and can reuse
+the shared fields described below. The older `/api/changes` endpoint serves
+clients that refresh on a change notice.
+
+## Sharing a read at one revision
+
+For a shared workspace whose plan exposes every table to admitted readers, the
+host keeps one prepared read at its current committed revision. The compiled
+plan identifies top-level fields independent of the actor and request. For Lunch
+Poll these include the tally and ranking. Each actor separately evaluates their
+own marks. The engine binds the prepared snapshot to one plan and role. Home,
+personal chat instances, and plans with restricted row reads follow the
+per-actor read path. A changed commit drops the old shared read. A replay or
+no-op retains it. Reopening the store clears all prepared reads.

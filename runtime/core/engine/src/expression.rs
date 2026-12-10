@@ -52,6 +52,48 @@ pub(super) enum Expr {
     Add(Box<Self>, Box<Self>),
 }
 
+impl Expr {
+    /// Checks whether an expression uses only its input rows and constants.
+    pub(super) fn independent(&self) -> bool {
+        match self {
+            Self::Actor | Self::EventId | Self::Arg(_) => false,
+            // The compiler binds each item to an enclosing map whose source is
+            // checked along with its mapped expression.
+            Self::Literal(_) | Self::Item(_) => true,
+            Self::Array(items) | Self::Key(items) => items.iter().all(Self::independent),
+            Self::Object(fields) => fields.iter().all(|(_, value)| value.independent()),
+            Self::Get {
+                key,
+                table: _,
+                field: _,
+            } => key.independent(),
+            Self::Rows { table: _, query } => {
+                let Query {
+                    filters,
+                    columns: _,
+                    project: _,
+                    limit: _,
+                } = query;
+                filters.iter().all(|(_, filter)| filter.independent())
+            }
+            Self::Count(value) | Self::Trim(value) | Self::Not(value) => value.independent(),
+            Self::Aggregate {
+                source,
+                field: _,
+                kind: _,
+            }
+            | Self::Sort { source, columns: _ } => source.independent(),
+            Self::Map { source, value } => source.independent() && value.independent(),
+            Self::If { test, yes, no } => {
+                test.independent() && yes.independent() && no.independent()
+            }
+            Self::Eq(left, right) | Self::Add(left, right) => {
+                left.independent() && right.independent()
+            }
+        }
+    }
+}
+
 pub(super) enum Aggregate {
     GroupCount,
     Max,

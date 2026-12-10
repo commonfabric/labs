@@ -9,6 +9,9 @@ use serde_json::{Map, Value, json};
 
 mod expression;
 use expression::{Expr, compile as compile_expr, eval};
+mod prepared_view;
+pub use prepared_view::PreparedView;
+use prepared_view::evaluate_view;
 
 type Tables = BTreeMap<String, Table>;
 type Row = Map<String, Value>;
@@ -16,7 +19,7 @@ type Snapshot = BTreeMap<String, BTreeMap<String, Row>>;
 type TouchedRows = BTreeMap<(String, String), Option<Row>>;
 type Result<T> = std::result::Result<T, Failure>;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct Failure {
     code: &'static str,
     message: String,
@@ -182,6 +185,7 @@ pub struct CompiledPlan {
     initial: Snapshot,
     events: BTreeMap<String, Vec<Mutation>>,
     view: Expr,
+    shared_fields: Vec<usize>,
 }
 
 impl CompiledPlan {
@@ -230,6 +234,14 @@ impl CompiledPlan {
         }
         validate_snapshot(&tables, &initial, "invalid_plan")?;
         let view = compile_expr(&tables, view)?;
+        let shared_fields = match &view {
+            Expr::Object(fields) => fields
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, expr))| expr.independent().then_some(index))
+                .collect(),
+            _ => Vec::new(),
+        };
         let events = events
             .into_iter()
             .map(|(event, mutations)| Ok((event, compile_steps(&tables, mutations)?)))
@@ -239,6 +251,7 @@ impl CompiledPlan {
             initial,
             events,
             view,
+            shared_fields,
         })
     }
 }
@@ -561,7 +574,7 @@ impl CompiledPlan {
             id,
             item: None,
         };
-        let view = eval(&context, &self.view)?;
+        let view = evaluate_view(&context, &self.view, None)?;
         let patches: Vec<_> = touched
             .into_iter()
             .filter_map(|((table, key), previous)| {

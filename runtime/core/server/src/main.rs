@@ -347,14 +347,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             (mime, Bytes::from(std::fs::read(client.join(file))?)),
         );
     }
-    let browser_target = core.join("target/wasm32-unknown-unknown");
-    let wasm = std::fs::read(browser_target.join("wasm-release/commonfabric_core_wasm.wasm"))
-        .or_else(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                std::fs::read(browser_target.join("release/commonfabric_core_wasm.wasm"))
-            }
-            _ => Err(error),
-        })?;
+    let wasm = std::fs::read(
+        core.join("target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"),
+    )?;
     assets.insert(
         "/core.wasm".to_owned(),
         ("application/wasm", Bytes::from(wasm)),

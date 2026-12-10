@@ -5,15 +5,18 @@ mod batch_log;
 mod batch_tests;
 #[cfg(test)]
 mod lunch_batch_tests;
+#[cfg(test)]
+mod shared_view_tests;
 use batch_log::BatchLog;
 
-use commonfabric_core_engine::CompiledPlan;
+use commonfabric_core_engine::{CompiledPlan, PreparedView};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -21,7 +24,7 @@ use crate::{Failure, Result, sequencer::Admission};
 
 pub(crate) struct Program {
     pub(crate) plan: Value,
-    compiled: CompiledPlan,
+    compiled: Arc<CompiledPlan>,
     digest: String,
     private_space: bool,
     predict: bool,
@@ -38,7 +41,7 @@ impl Program {
         let predict = predict && compiled.all_rows_visible();
         Ok(Self {
             plan,
-            compiled,
+            compiled: Arc::new(compiled),
             digest,
             private_space,
             predict,
@@ -50,7 +53,10 @@ fn hash(input: &[u8]) -> String {
     format!("{:x}", Sha256::digest(input))
 }
 
+type SharedViews = BTreeMap<String, (i64, PreparedView)>;
+
 pub(crate) struct Store {
+    shared_views: SharedViews,
     db: Connection,
     path: PathBuf,
     pub(crate) needs_reopen: bool,
@@ -74,6 +80,7 @@ impl Store {
     pub(crate) fn open(path: &Path, programs: BTreeMap<String, Program>) -> Result<Self> {
         Ok(Self {
             db: Self::connection(path)?,
+            shared_views: SharedViews::new(),
             path: path.into(),
             needs_reopen: false,
             programs,
@@ -82,6 +89,7 @@ impl Store {
 
     pub(crate) fn reopen(&mut self) -> Result<()> {
         self.db = Self::connection(&self.path)?;
+        self.shared_views.clear();
         self.needs_reopen = false;
         Ok(())
     }
@@ -156,26 +164,21 @@ impl Store {
         actor: &str,
         instance: Option<Uuid>,
     ) -> Result<(Change, Turn)> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.db.transaction()?;
         let scope = instance_scope(&tx, &self.programs, name, actor, instance)?;
-        let turn = read_view(&tx, &self.programs, name, actor, scope.as_deref())?;
-        let scope = scope.unwrap_or_else(|| {
-            if self.programs[name].private_space {
-                actor.into()
-            } else {
-                String::new()
-            }
-        });
-        tx.commit()?;
-        Ok((
-            Change {
-                workload: name.to_owned(),
-                scope,
-            },
-            turn,
-        ))
+        let result = read_view(
+            &tx,
+            &self.programs,
+            name,
+            actor,
+            scope.as_deref(),
+            Some(&mut self.shared_views),
+        )?;
+        if let Err(error) = tx.commit() {
+            self.shared_views.remove(name);
+            return Err(error.into());
+        }
+        Ok(result)
     }
 
     /// Process one space's arrivals in order. A store failure rolls back
@@ -209,6 +212,13 @@ impl Store {
             }
         }
         log.commit(tx)?;
+        if let Some(change) = outcomes
+            .iter()
+            .find_map(|outcome| outcome.as_ref().ok()?.change.as_ref())
+            && change.scope.is_empty()
+        {
+            self.shared_views.remove(&change.workload);
+        }
         Ok(outcomes)
     }
 }
@@ -237,7 +247,7 @@ fn instance_scope(
     if name != "fabrichat" {
         return Err(Failure::new(404, "Unknown instance"));
     }
-    let directory = read_view(tx, programs, "home", actor, None)?;
+    let (_, directory) = read_view(tx, programs, "home", actor, None, None)?;
     let key = id.to_string();
     let present = directory.reply["view"]["privateRooms"]
         .as_array()
@@ -257,27 +267,52 @@ fn read_view(
     name: &str,
     actor: &str,
     instance: Option<&str>,
-) -> Result<Turn> {
+    cache: Option<&mut SharedViews>,
+) -> Result<(Change, Turn)> {
     let program = programs
         .get(name)
         .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
     let scope = instance.unwrap_or(if program.private_space { actor } else { "" });
     let revision = open_space(tx, name, scope, program)?;
     let context = json!({"id":actor,"role":"writer"});
-    let output = program
-        .compiled
-        .evaluate(json!({"op":"read","snapshot":snapshot(tx,name,scope)?,"actor":context}));
+    let shared = cache.filter(|_| scope.is_empty() && program.compiled.all_rows_visible());
+    let mut output = if let Some(cache) = shared {
+        if let Some((saved, prepared)) = cache.get(name)
+            && *saved == revision
+        {
+            prepared.read(actor, "writer", program.predict)
+        } else {
+            // A revision identifies immutable inputs while this connection holds the transaction.
+            let prepared = program
+                .compiled
+                .prepare_view(snapshot(tx, name, scope)?, "writer")
+                .map_err(Failure::internal)?;
+            let output = prepared.read(actor, "writer", program.predict);
+            cache.insert(name.into(), (revision, prepared));
+            output
+        }
+    } else {
+        program
+            .compiled
+            .evaluate(json!({"op":"read","snapshot":snapshot(tx,name,scope)?,"actor":context}))
+    };
     require_success(&output)?;
-    let mut reply = json!({"ok":true,"revision":revision,"view":output["view"],"actor":context});
-    // Only a plan whose full prediction inputs are public may send them to a worker.
+    let mut reply =
+        json!({"ok":true,"revision":revision,"view":output["view"].take(),"actor":context});
     if program.predict {
-        reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"]});
+        reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"].take()});
     }
-    Ok(Turn {
-        reply,
-        status: 200,
-        change: None,
-    })
+    Ok((
+        Change {
+            workload: name.into(),
+            scope: scope.into(),
+        },
+        Turn {
+            reply,
+            status: 200,
+            change: None,
+        },
+    ))
 }
 
 fn apply_event(
