@@ -34,6 +34,7 @@ import {
   pullServed,
   type SavedPieceSource,
   savePiecePattern,
+  type SavePiecePatternDependencies,
 } from "../lib/piece.ts";
 import { withEnv } from "./utils.ts";
 
@@ -292,6 +293,8 @@ describe("piece-library", () => {
         revisionId: string | null;
       } = SNAPSHOT,
       jsonOutput?: boolean,
+      output: Pick<SavePiecePatternDependencies, "printOut" | "printError"> =
+        {},
     ): Promise<SavedPieceSource> {
       const pieces = {
         get: () =>
@@ -310,7 +313,7 @@ describe("piece-library", () => {
           ...(jsonOutput === undefined ? {} : { jsonOutput }),
         },
         directory,
-        { loadPieces: () => Promise.resolve(pieces as never) },
+        { loadPieces: () => Promise.resolve(pieces as never), ...output },
       );
     }
 
@@ -341,10 +344,8 @@ describe("piece-library", () => {
     });
 
     it("writes the data-file warning to stderr under `jsonOutput`, leaving stdout to the caller", async () => {
-      const errors: unknown[][] = [];
-      using _error = stub(console, "error", (...args: unknown[]) => {
-        errors.push(args);
-      });
+      const out: string[] = [];
+      const errors: string[] = [];
 
       await save(
         {
@@ -357,11 +358,15 @@ describe("piece-library", () => {
         },
         SNAPSHOT,
         true,
+        {
+          printOut: (message) => out.push(message),
+          printError: (message) => errors.push(message),
+        },
       );
 
-      expect(printed).toEqual([]);
+      expect(out).toEqual([]);
       expect(errors).toHaveLength(1);
-      expect(String(errors[0][0])).toContain("--datafile ./data/notes.txt");
+      expect(errors[0]).toContain("--datafile ./data/notes.txt");
     });
 
     it("throws for a piece that holds no pattern source, and writes nothing", async () => {

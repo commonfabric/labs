@@ -2944,6 +2944,15 @@ export interface SavedPieceSource {
   origin?: string;
 }
 
+/** What {@link savePiecePattern} resolves through, and where it writes prose. */
+export interface SavePiecePatternDependencies extends PieceResolutionDeps {
+  /** Where prose goes when stdout is not the machine surface; `console.log`. */
+  printOut?: (message: string) => void;
+
+  /** Where prose goes under `jsonOutput`; `console.error`. */
+  printError?: (message: string) => void;
+}
+
 /**
  * Writes the source of the pattern the piece runs under `outPath`, and
  * returns the source state it was read at. The state is read once and the
@@ -2956,7 +2965,7 @@ export interface SavedPieceSource {
 export async function savePiecePattern(
   config: PieceConfig,
   outPath: string,
-  deps: PieceResolutionDeps = {},
+  deps: SavePiecePatternDependencies = {},
 ): Promise<SavedPieceSource> {
   await ensureDir(outPath);
   const pieces = await (deps.loadPieces ?? loadPieces)(config);
@@ -2990,7 +2999,8 @@ export async function savePiecePattern(
   const warning = undeclaredDataFileWarning(program);
   // Under `jsonOutput` stdout is the machine surface, so prose goes beside it.
   if (warning !== undefined) {
-    (config.jsonOutput ? console.error : console.log)(warning);
+    if (config.jsonOutput) (deps.printError ?? console.error)(warning);
+    else (deps.printOut ?? console.log)(warning);
   }
   return {
     piece: piece.id,
