@@ -86,6 +86,9 @@ counts a compiled plan has to match.
 - **Rules.** What is recognized is decided by the type and the method's
   symbol. Anything not recognized is correct as a recomputed function, and
   the compiler reports a recompute whose input it cannot bound.
+  `searchText` and `nearest` lower to `TextSearch` and `Nearest` over an
+  index the plan declares, a `slice` of either to a window, and the plan's
+  interface names each call site's cost (SEARCH-22, SEARCH-26).
 
 ### M7.4 Handlers
 

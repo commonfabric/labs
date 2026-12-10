@@ -1,0 +1,529 @@
+# Search
+
+Module 15 of [the compiled row runtime](README.md). It says how a pattern
+finds rows by the words in their text and by what their text means:
+full-text search ranked by relevance, and nearest neighbors among embedding
+vectors. Both are kept in the space's SQLite file, the first through
+SQLite's FTS5 and the second through the sqlite-vec extension. Review it
+with knowledge of search ranking, SQLite, and the embedding services.
+
+## Scope
+
+This module covers the functions an author calls to search, what each
+returns, how the store indexes text and vectors, how a search is answered
+for one viewer, how an embedding is requested and kept, and how the two
+extensions are built into the core.
+
+It leaves to other modules:
+
+- the request, the outbox, the response relation, budgets, and payers that
+  an embedding uses, to [Effects and agents](10-effects-and-agents.md);
+- windows, demand, invalidation, and sharing across viewers, which a search
+  result follows like any other view, to
+  [Queries, views, and rules](07-queries-views-and-rules.md);
+- every label decision, to [Labels and policy](08-labels-and-policy.md);
+- the tables, the transaction, and retention, to
+  [Store and commit](06-store-and-commit.md);
+- the targets a search is held to, to
+  [Targets and measurement](01-targets-and-measurement.md#search-targets).
+
+## Design
+
+Search is part of the engine (D21). A search is a derived value. It has a
+meaning as plain JavaScript, given by a reference implementation in the
+authoring package, and the store's indexes are a faster way to get the same
+answer (LANG-2, VIEW-8). Nothing an
+author writes names an index, a tokenizer setting, a candidate count, or an
+extension (LANG-7).
+
+### What an author writes
+
+```tsx
+// Shown for illustration only.
+interface Recipe { name: string; method: string }
+
+interface Input {
+  recipes: PerSpace<Recipe[]>;
+  query: PerSession<string>;
+}
+
+export default pattern<Input>(({ recipes, query }) => {
+  // By words: the recipes that hold every word of the query, best first.
+  const byWords = searchText(recipes, query, {
+    fields: (r) => [r.name, r.method],
+    weights: [2, 1],
+  }).slice(0, 20);
+
+  // By meaning: the recipes whose method is closest to the query.
+  const asked = embed({ sink: "embedder", text: query });
+  const byMeaning = nearest(
+    recipes,
+    (r) => embed({ sink: "embedder", text: r.method }).result,
+    asked.result,
+  ).slice(0, 20);
+
+  return {
+    [UI]: (
+      <section>
+        <cf-input $value={query} />
+        <ol>{byWords.map((hit) => <li>{hit.row.name}</li>)}</ol>
+        <ol>{byMeaning.map((hit) => <li>{hit.row.name}</li>)}</ol>
+      </section>
+    ),
+  };
+});
+```
+
+`searchText`, `embed`, `nearest`, and the `Vector` type are added names.
+JavaScript has nothing for either job: a relevance score needs statistics
+over the whole collection, and a nearest-neighbor search over a large
+collection needs an index to be affordable (LANG-1). The spellings are
+placeholders that
+[the language survey](02-pattern-language.md#the-language-survey) settles.
+
+- **SEARCH-1.** `searchText(rows, query, options)` returns the rows that
+  match the query, each as a record of the row, its score, and the spans
+  that matched. The options are:
+
+  | Option | Meaning | Default |
+  | --- | --- | --- |
+  | `fields` | A function from a row to a list of strings, each a stored field of the row or a string computed from that row alone | Required |
+  | `weights` | One positive number per field | 1 for each field |
+  | `match` | `"all"`: a row matches when each query term is in one of its fields. `"any"`: when one is. | `"all"` |
+  | `prefix` | The last query term also matches every token that begins with it, for a search that runs as a person types | `false` |
+
+- **SEARCH-2.** `nearest(rows, key, target, options)` returns the rows whose
+  key is a vector, each as a record of the row and its distance from the
+  target. A row whose key is `undefined`, such as a row whose embedding is
+  pending or failed, is left out. A target that is `undefined` gives an
+  empty result. The one option is the metric, `"cosine"` or `"euclidean"`,
+  and the default is `"cosine"`.
+- **SEARCH-3.** A text search is ordered by score, highest first, and a
+  nearest search by distance, smallest first. Each then follows VIEW-2: the
+  order the input had, and last the row identifier. Two evaluations over the
+  same rows return the same sequence. A result's identity is its row's
+  (DATA-41), so a list of results keeps each row's state through a change
+  of order.
+- **SEARCH-4.** A `slice` of either result is a window (LANG-48). Its cursor
+  is the score or the distance, the position in the input, and the row
+  identifier, and paging forward uses it (VIEW-16).
+- **SEARCH-5.** Each function has a reference implementation in TypeScript
+  in `base/pattern-language/`. The plain-evaluation harness runs it over
+  arrays of the rows the viewer may read (LANG-5), and what it returns is
+  the meaning. The engine returns the same rows, order, scores, distances,
+  spans, labels, and refusals.
+- **SEARCH-6.** A `Vector` holds 32-bit floating-point components. Its type
+  names where it came from: `Vector<"embedder">` is a vector from that sink,
+  and `toVector(numbers)` gives a `Vector<"numbers">` whose components are
+  the numbers rounded to 32 bits. Comparing vectors of two types is a
+  compile error. A vector is a value: it can be a stored field, a key, and
+  an argument, and its components are not read by index. A component that
+  is not finite is a fault where the vector is made.
+
+### Tokens
+
+- **SEARCH-7.** There is one tokenizer, in the operation library, built
+  from the pinned Unicode data (CORE-90). It normalizes a text to NFD,
+  removes combining marks, and applies full case folding. A token is then a
+  maximal run of letters and numbers, except that each character of a
+  script written without spaces between words (Han, Hiragana, Katakana,
+  Thai, Lao, Khmer, and Myanmar, as the tokenizer's table lists them) is a
+  token of its own. Every other character separates tokens. There is no
+  stemming and no list of words left out.
+- **SEARCH-8.** The tokenizer reports, for each token, its start and end in
+  the original text in UTF-16 code units, which is how a JavaScript string
+  is indexed (LANG-75). A span in a result is one such range in one field.
+- **SEARCH-9.** The same tokenizer is used for the index, for the query, and
+  by the reference implementation. The core registers it with FTS5 through
+  FTS5's tokenizer interface, so the index holds no token that the
+  tokenizer did not produce. The reference implementation and the operation
+  library pass one shared file of vectors.
+- **SEARCH-10.** A query has no syntax. It is tokenized like any text, and
+  no character in it is an operator, a column filter, a quotation, or a
+  wildcard. The store builds the FTS5 match expression from the tokens,
+  each written as a quoted string, and never passes a person's text to FTS5
+  as an expression. A query with no tokens matches no row.
+
+### Ranking
+
+The score is BM25 summed over fields. For the rows `rows` holds as the
+viewer reads them:
+
+```text
+N           the number of rows
+len(r, f)   the number of tokens in field f of row r
+avg(f)      the sum of len(r, f) over the rows, divided by N
+tf(r, f, t) how many tokens of field f of row r are t, or with `prefix`
+            and t the last term, begin with t
+n(t)        the number of rows with tf(r, f, t) > 0 in some field f
+idf(t)      ln(1 + (N - n(t) + 0.5) / (n(t) + 0.5))
+
+score(r) = sum over the distinct query terms t, in query order, of
+           idf(t) * sum over the fields f, in field order, of
+             w(f) * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avg(f)))
+
+with k1 = 1.2 and b = 0.75
+```
+
+- **SEARCH-11.** The score is computed in 64-bit floating point, with the
+  operation library's `ln` (CORE-93) and the sums in the order the formula
+  states, so the engine, both builds, and the reference give the same bits.
+  A field whose average length is zero adds nothing. The parameters are
+  constants of the language and not options.
+- **SEARCH-12.** The statistics `N`, `avg`, and `n` are those of the rows
+  the viewer may read, as LANG-2 says. The store keeps them per
+  _contribution class_, which for a search is the row's existence label
+  joined with the labels of the searched fields (VIEW-26), and a viewer's
+  statistics are the sums over the classes the viewer may read. Each is a
+  count or a sum, so the result equals the reference's. No count from a
+  class the viewer may not read enters a score.
+- **SEARCH-13.** Every row that the statistics count decides the score of
+  every result, so the order and each score carry the join of the
+  contribution classes of the counted rows, as an aggregate does (VIEW-28,
+  LABEL-42), and each result row's existence label carries it (VIEW-4). A
+  search is a row-set read: strict or `skip` as LABEL-39 to LABEL-43 say. A
+  strict search over a collection in which a searched field of a row whose
+  existence the viewer may know is withheld is refused.
+
+### The text index
+
+```sql
+-- One text index: a collection, and the fields of one call site.
+CREATE VIRTUAL TABLE search_7d10 USING fts5(
+  f_1, f_2,               -- the searched fields, in call-site order
+  content = '',           -- the index holds no copy of the text
+  contentless_delete = 1, -- a row is removed by its number alone
+  detail = 'full',        -- positions, so each token's count is known
+  tokenize = 'core'       -- the tokenizer the core registers
+);
+
+-- FTS5 numbers rows. This maps a number to a row identifier.
+CREATE TABLE search_rows (
+  n INTEGER PRIMARY KEY, relation INTEGER NOT NULL, id BLOB NOT NULL,
+  UNIQUE (relation, id)
+);
+
+-- Row count and token count per index, contribution class, and field.
+CREATE TABLE search_stats (
+  idx INTEGER NOT NULL, conf INTEGER NOT NULL, field INTEGER NOT NULL,
+  n_rows INTEGER NOT NULL, n_tokens INTEGER NOT NULL,
+  PRIMARY KEY (idx, conf, field)
+) WITHOUT ROWID;
+```
+
+- **SEARCH-14.** The plan declares a text index for each call site of
+  `searchText`, by its collection and its fields, as it declares any other
+  index (STORE-6). An author declares none (LANG-7). A field computed from
+  the row is held in a per-row derived relation (VIEW-19), and the index
+  reads it there.
+- **SEARCH-38.** The collection a search is given is a stored collection or
+  a collection input. A search over a collection the query computes, such
+  as a filtered one, runs on the recomputing evaluator and is named in the
+  plan's interface (VIEW-11): the statistics of a filtered collection are
+  not those of the index, and a nearest window over one would have to test
+  rows in distance order until it is full (VIEW-17). An author who needs a
+  search within a group stores the group as its own collection.
+- **SEARCH-15.** Each token is stored qualified by its contribution class.
+  The store hands FTS5 each field's text after a fixed-length header that
+  names the class, and the tokenizer reads the header and emits every token
+  of that text with the class in front. The list of rows for a token in one
+  class therefore holds only rows of that class, and a viewer's search reads
+  the lists of its readable classes and no entry of any other (STORE-6).
+- **SEARCH-16.** The text index, `search_rows`, and `search_stats` are
+  written in the batch's transaction (STORE-26), from the rows the batch
+  changed. The work is proportional to the tokens of the changed fields,
+  and not to the size of the index.
+- **SEARCH-17.** The text index is a function of the stored rows and is not
+  logged. A test rebuilds it from the rows and compares, after every event
+  of a generated sequence that includes a crash, a removal, an undo, and a
+  plan upgrade (VIEW-22). A call site that a plan upgrade adds to a
+  populated space has its index filled in bounded transactions off the
+  commit path, and until it is complete its searches run on the recomputing
+  evaluator (VIEW-23).
+- **SEARCH-18.** The text index has FTS5's `secure-delete` option set, so
+  removing a row removes its entries from the index's pages. With the
+  incremental vacuum of STORE-64, once retention has removed the last row
+  version and the last log record that hold a value, no page of the
+  database file holds a token of it.
+
+### Answering a text search
+
+- **SEARCH-19.** For one viewer, the store reads, in each readable class
+  that holds rows of the index, the lists of rows for the query's tokens.
+  It reads them as a match of any of the tokens, so that `n(t)` is counted
+  for each term, and the core drops the rows that `match: "all"` excludes.
+  An auxiliary function the store registers with FTS5 returns each row's
+  count of each token per field, and the core computes every score. SQL
+  chooses rows and computes no score (STORE-5).
+- **SEARCH-20.** The core scores every matching row of the readable classes
+  and keeps the window by a heap. The work is proportional to the entries
+  of the query's tokens in those classes, and does not grow with rows of
+  other classes or with rows that hold none of the tokens. A method that
+  stops before scoring every match is admitted only with a test against
+  this one.
+- **SEARCH-21.** A maintained text search is computed again when a commit
+  changes the index in a class the view reads, because a change to the
+  statistics changes every score. There is no incremental form (D11). A
+  commit that writes no searched field and no row of the collection does
+  not touch the view (VIEW-35). Viewers who read the same classes share one
+  result ([sharing across viewers](07-queries-views-and-rules.md#sharing-across-viewers)).
+- **SEARCH-22.** The plan's interface names each `searchText` call site
+  with its collection and the cost of SEARCH-20, and the compiler reports
+  it to the author (VIEW-11).
+
+### Vectors
+
+```sql
+-- One vector index: a collection, and the key of one call site.
+CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
+  conf INTEGER PARTITION KEY,                   -- the contribution class
+  v    FLOAT[768] DISTANCE_METRIC = cosine      -- the key, as stored
+);
+```
+
+- **SEARCH-23.** Distances are defined in 64-bit floating point. Each
+  component is widened from 32 bits. Every sum over components is kept as
+  eight partial sums, component `i` added to partial `i % 8` in order, and
+  the partials are then added as `((p0 + p1) + (p2 + p3)) + ((p4 + p5) +
+  (p6 + p7))`. The order is fixed so that the result is the same in both
+  builds and in the reference, and it has eight sums so that the scan can
+  use the processor's vector instructions. No multiply is fused with an
+  add. The cosine distance is `1 - dot(a, b) / (sqrt(dot(a, a)) *
+  sqrt(dot(b, b)))`, and the Euclidean distance is the square root of the
+  sum of squared differences. A vector whose norm is zero has no cosine
+  distance, so its row is left out of a cosine search, and a zero target
+  gives an empty result. A row whose vector has another type or another
+  dimension than the target's is left out.
+- **SEARCH-24.** The plan declares a vector index for each call site of
+  `nearest`, by its collection and its key. The key is held in a per-row
+  derived relation (VIEW-19), and the index is a `vec0` table of the
+  sqlite-vec extension with the row's contribution class as its partition
+  key. Its contribution class is the row's existence label joined with the
+  key's label. It is written in the batch's transaction when a key changes,
+  and SEARCH-17 applies to it as to a text index.
+- **SEARCH-25.** When the relation is loaded, its keys are in the memory
+  image, and the core scans the keys of the viewer's readable classes with
+  the arithmetic of SEARCH-23. When it is not, sqlite-vec's search in each
+  readable class supplies candidates in its own 32-bit arithmetic. The core
+  computes each candidate's distance again by SEARCH-23 and asks for more
+  candidates until the next one's sqlite-vec distance exceeds the window's
+  last distance by more than a bound on the difference between the two
+  arithmetics. The bound is derived from the dimension, and the derivation
+  is stated in the store's source. Either way the result is exact.
+- **SEARCH-26.** A search is exact. There is no approximate index, whose
+  result would depend on the order rows were added. The work of a search is
+  proportional to the vectors in the viewer's readable classes times the
+  dimension. The plan's interface names each `nearest` call site with that
+  cost (VIEW-11).
+- **SEARCH-27.** A maintained nearest window admits a new or changed row
+  when its distance is below the window's last. A row that leaves the
+  window is replaced by searching again, with no kept set of candidates
+  (VIEW-15). A changed target searches again.
+- **SEARCH-28.** A distance carries the labels of the row's key and of the
+  target, and the window follows VIEW-4. A distance depends on no other row,
+  so a nearest search has no statistics.
+- **SEARCH-29.** Before the store removes a row from a vector index, it
+  overwrites the row's vector with zeros, so the vector's bytes do not stay
+  in a chunk of the table. SEARCH-18's guarantee about the file holds for
+  vectors as for tokens.
+
+### Embeddings
+
+- **SEARCH-30.** `embed({ sink, text })` is a request from a derived value
+  ([Effects and agents](10-effects-and-agents.md#requests-from-derived-values)).
+  Its sink is declared repeatable, and its response type is
+  `Vector<sink>`. The sink's binding names the model and the dimension, and
+  both are part of the request's digest, so binding the sink to another
+  model requests new embeddings and no vector from one model is compared
+  with a vector from another.
+- **SEARCH-31.** The per-row derived relation that holds a call site's keys
+  is kept at every commit (VIEW-20), so it is a consumer of each row's
+  embedding request (EFFECT-19). A row's embedding is therefore requested
+  when the row's text is written and not when someone first searches. The
+  requests of many rows are one firing (EFFECT-28), are coalesced
+  (EFFECT-26), are within the call site's budget (EFFECT-29), and are
+  charged to the configured payer (EFFECT-53). Until a row's response is
+  `ok`, the row is left out of the search (SEARCH-2).
+- **SEARCH-32.** The label of the text has to flow to the sink's ceiling
+  (EFFECT-23). A row whose text does not is never sent, its embedding reads
+  as an error that says so, and the row is left out. A vector carries the
+  label of its request and the sink's response label
+  ([sinks](10-effects-and-agents.md#sinks)). The query's embedding is a
+  request in the viewer's label class, and a query typed in a
+  `PerSession` field is kept in that person's partition (EFFECT-22).
+- **SEARCH-33.** A response holds its vector once, in `blobs` when it is
+  larger than STORE-76's threshold, and the vector index holds a copy, as
+  any index holds its key. A 768-dimension vector is 3 KiB, so an embedded
+  row costs about 6 KiB beyond its own fields.
+
+### The build
+
+- **SEARCH-34.** FTS5 is compiled into the pinned SQLite. sqlite-vec is
+  compiled from its pinned source into the same binary, and the store
+  registers it, the tokenizer, and the auxiliary function on each
+  connection it opens. Loading an extension from a file is compiled out.
+  The versions of SQLite and of sqlite-vec are part of the execution
+  profile (CORE-3, CORE-63).
+- **SEARCH-35.** Both extensions are in the server build only (STORE-69).
+  The browser build has neither, and a search reaches a client as the rows
+  of a window. A pending event does not change a search result: the hole
+  keeps its confirmed value until the frame arrives (CLIENT-49).
+- **SEARCH-36.** An index whose format version differs from the pinned
+  extension's is rebuilt from the rows, as SEARCH-17 rebuilds a new one. A
+  change of either pinned version runs the extension's own tests and this
+  module's tests before it merges.
+
+### Across spaces
+
+- **SEARCH-37.** A search over collections of several spaces gives the
+  reference's result over their union. A nearest search merges each
+  space's exact result. A text search sums each space's statistics for the
+  viewer's readable classes before any row is scored, so each space
+  returns its statistics with its matching rows' counts
+  ([Across spaces and servers](12-across-spaces-and-servers.md)).
+
+## Failure modes this design rules out
+
+No ledger records a search, so the failures below are the ones a search
+design is known to risk, and the evidence column is empty.
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A relevance score counts rows the viewer may not read, so adding a hidden row changes what the viewer sees | SEARCH-12, SEARCH-15 | T-SEARCH-3 | None recorded |
+| A search reads index entries of a class withheld from the viewer, and its time shows how many there are | SEARCH-15, SEARCH-20 | T-SEARCH-3, T-SEARCH-10 | None recorded |
+| The index splits text one way and the query or the reference another, so a word that is there is not found | SEARCH-7, SEARCH-9 | T-SEARCH-1, T-SEARCH-2 | None recorded |
+| A person's query is passed to FTS5 as an expression, so a quotation mark is an error and a column name reads another field | SEARCH-10 | T-SEARCH-4 | None recorded |
+| The index drifts from the rows after a crash, an undo, or an upgrade | SEARCH-16, SEARCH-17 | T-SEARCH-5 | None recorded |
+| Removed text or a removed vector stays readable in the database file | SEARCH-18, SEARCH-29 | T-SEARCH-6 | None recorded |
+| An approximate index returns different neighbors depending on the order rows were added, and no test can say which answer is right | SEARCH-26 | T-SEARCH-1 | None recorded |
+| Two arithmetics rank two close vectors differently, so the server and the reference disagree at the edge of a window | SEARCH-23, SEARCH-25 | T-SEARCH-7 | None recorded |
+| Vectors from two models are compared after a sink is bound to another model | SEARCH-6, SEARCH-30 | T-SEARCH-8 | None recorded |
+| Embeddings are requested again each time a view opens, or only when someone searches | SEARCH-31, EFFECT-24 | T-SEARCH-9 | None recorded |
+| A text is sent to an embedding service that may not receive it | SEARCH-32, EFFECT-23 | T-SEARCH-9 | None recorded |
+| An extension is loaded from a file at run time | SEARCH-34 | T-SEARCH-12 | None recorded |
+
+## Tests
+
+- **T-SEARCH-1. Reference agreement.** For generated collections, label
+  sets, queries, and options, and for viewers who may read different
+  classes, both functions return what the reference implementation returns
+  over the viewer's rows: rows, order, scores, distances, spans, labels, and
+  refusals. The cases include an empty query, a query of one character, a
+  prefix query, `match: "any"`, weights, empty fields, equal scores, a
+  removed row, and a row that moved in its collection.
+- **T-SEARCH-2. Tokenizer vectors.** The operation library and the
+  reference implementation pass one file of vectors that covers case
+  folding that changes length, combining marks, each script of SEARCH-7,
+  characters outside the basic plane, unpaired surrogates, and spans in
+  UTF-16 code units.
+- **T-SEARCH-3. Hidden rows change nothing.** Two worlds differ only in
+  rows of classes the viewer may not read, in any number and with any text.
+  The viewer's results, scores, and labels are the same in both, and so
+  are the counts of entries and rows read (the paired-worlds test,
+  VERIFY-4 to VERIFY-6).
+- **T-SEARCH-4. A query has no syntax.** Queries that hold quotation marks,
+  asterisks, parentheses, a caret, `NEAR`, `AND`, `OR`, `NOT`, and a
+  field's name followed by a colon return the reference's result, and no
+  query produces an FTS5 error.
+- **T-SEARCH-5. Indexes equal a rebuild.** After each event of a generated
+  sequence that includes a crash, a removal, an undo, and a plan upgrade,
+  each text index, its statistics, and each vector index equal a rebuild
+  from the rows: every token's rows, and every row's vector.
+- **T-SEARCH-6. Nothing stays in the file.** A row with a distinctive token
+  and a distinctive vector is written and removed, retention passes it,
+  and the incremental vacuum and a checkpoint run. Neither the database
+  file nor its write-ahead log holds the token's bytes or the vector's
+  bytes.
+- **T-SEARCH-7. Close vectors.** Vectors built so that 32-bit and 64-bit
+  arithmetic rank them differently at the window's last place give the
+  reference's order on the loaded path and through sqlite-vec.
+- **T-SEARCH-8. Another model.** Binding the embedding sink to another
+  model requests new embeddings. Until they arrive the rows are left out,
+  and the connector's record shows no request was answered from the old
+  model's vectors.
+- **T-SEARCH-9. Embeddings when rows are written.** Writing 1,000 rows
+  enqueues their requests in one firing and within the budget, with no
+  viewer present. Changing a row's text requests again, and opening a view
+  requests nothing. A row whose text is above the sink's ceiling reads as
+  an error, is left out, and the connector records nothing for it.
+- **T-SEARCH-10. Counts of work.** The entries read by a text search are
+  the same when the withheld classes hold no rows and when they hold
+  100,000. The vectors read by a nearest search are those of the readable
+  classes. A commit to an unrelated relation computes no search again.
+- **T-SEARCH-11. A pending event.** A pending event that adds a matching
+  row leaves the search's hole at its confirmed value, and the row appears
+  where the server placed it when the frame arrives.
+- **T-SEARCH-12. The build.** In the server binary, `load_extension` is not
+  a function, and the execution profile names the versions of SQLite and
+  of sqlite-vec.
+- **T-SEARCH-13. Labels of a search.** A text search's scores carry the
+  join of the counted classes, a strict search with a withheld searched
+  field is refused, and a `skip` search writes its audit record.
+- **T-SEARCH-14. Across spaces.** A text search and a nearest search over
+  collections in two spaces return the reference's result over the union.
+
+## Interfaces to other modules
+
+- [Pattern language](02-pattern-language.md) lists the added names and the
+  `Vector` type.
+- [Compiler and plan](03-compiler-and-plan.md) lowers each call site to a
+  window over a text index or a vector index, declares the index, and names
+  the call site's cost in the plan's interface.
+- [Core execution](04-core-execution.md) holds the tokenizer and the
+  distance arithmetic in the operation library.
+- [Store and commit](06-store-and-commit.md) holds the tables, writes them
+  in the batch's transaction, and applies retention.
+- [Queries, views, and rules](07-queries-views-and-rules.md) defines the
+  window, the contribution class, invalidation, and sharing.
+- [Labels and policy](08-labels-and-policy.md) decides the labels of
+  scores, distances, and embeddings, and the modes of a row-set read.
+- [Client and rendering](09-client-and-rendering.md) shows a search's
+  window and does not predict it.
+- [Effects and agents](10-effects-and-agents.md) issues embedding requests
+  and keeps their responses.
+- [Across spaces and servers](12-across-spaces-and-servers.md) carries a
+  search's statistics and rows between spaces.
+
+## Rulings needed
+
+This module states no rule of its own. It depends on the row "a request
+issued by a derived value" in
+[Rulings needed](08-labels-and-policy.md#rulings-needed), for embeddings.
+
+## Open questions
+
+- **Words in other languages.** There is no stemming, so "baking" does not
+  find "bake". Whether a field can declare a language whose stemmer the
+  tokenizer applies, and how the reference implementation would match it,
+  is not decided.
+- **Scripts written without spaces.** One token per character finds every
+  word but ranks loosely. Pairs of characters, or a dictionary, are the
+  alternatives.
+- **Collections larger than an exact search allows.** SEARCH-26 has no
+  approximate index. An approximate index would need a definition of its
+  result that the recomputation test can check, or a declared tolerance
+  that the reference understands.
+- **The cost of a maintained text search.** SEARCH-21 computes a text
+  search again at each commit that changes a readable class. Whether
+  statistics may be taken at a coarser position, such as once per time
+  bucket, changes what the search means, and LANG-2 would have to say so.
+- **The label of a score.** SEARCH-13 gives a score the join of every
+  counted row. Whether a pattern may show the order without the score, at a
+  lower label, would need a ruling.
+- **Ranking by words and by meaning together.** An author can combine the
+  two results in plain JavaScript, for example by reciprocal rank. Whether
+  that form needs a window of its own is not decided.
+- **A text search across servers.** SEARCH-37 needs every space's
+  statistics before any row is scored, which is a second round trip unless
+  each space returns its counts for every matching row at once.
+- **Where the embedding model runs.** A model in the server's process sends
+  no text outside it. A connector to a service is simpler. The choice is
+  the owner's.
+- **sqlite-vec's maturity.** sqlite-vec has not reached version 1.0, and
+  its documentation advises against many small partitions, which many small
+  contribution classes would make. If the floor of M0 shows either to be a
+  problem, the vectors are stored as values in an ordinary table and the
+  core scans them, which SEARCH-25 already defines for a loaded relation.
+- **Storing a vector twice.** SEARCH-33 keeps a vector in the response and
+  in the index. Whether the response can refer to the index's copy is not
+  decided.

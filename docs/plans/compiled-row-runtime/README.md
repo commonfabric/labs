@@ -38,7 +38,8 @@ milestones 0 to 6.
       paired-worlds test starts here.
 - [ ] [M4 Views and demand](m4-views-and-demand.md). Incremental operators
       where a count requires them, parked and cold views, the change index,
-      the board workload, and the server read targets.
+      text and vector search, the board and search workloads, and the server
+      read targets.
 - [ ] [M5 Rows that own state, and composition](m5-rows-and-composition.md).
       Sub-patterns per row, collections of instances, bindings and overrides,
       the room and Home workloads, and the choice of first screen.
@@ -61,7 +62,8 @@ milestones 0 to 6.
 - [ ] [M8 The client](m8-client.md). Templates from JSX, bindings for the
       existing components, pending events, and trusted actions.
 - [ ] [M9 Effects and agents](m9-effects-and-agents.md). Sinks, requests
-      issued by derived values, streaming, dialogs, and the agent harness.
+      issued by derived values, embeddings for search, streaming, dialogs,
+      and the agent harness.
 - [ ] [M10 Two servers](m10-two-servers.md). Mirrors and leases, remote
       stages, the freshness fence, and revocation.
 - [ ] [M11 Lifecycle and the rewrite of the patterns](m11-lifecycle-and-rewrite.md).

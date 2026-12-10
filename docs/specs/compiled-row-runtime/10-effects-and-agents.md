@@ -482,6 +482,8 @@ receives. None is a function in the engine's process.
   messages to holes and hosts confirmations.
 - [Server host](11-server-host.md) runs the dispatcher, holds credentials,
   and relays streams.
+- [Search](15-search.md) requests embeddings as derived values, and its
+  vector index is a consumer of each row's request.
 
 ## Rulings needed
 

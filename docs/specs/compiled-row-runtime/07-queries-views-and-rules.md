@@ -54,6 +54,8 @@ labels, and an existence label.
 | Sort and window | The input in a stated order, restricted to a window |
 | Union | The rows of both inputs |
 | Apply | For each input row, the columns of a sub-pattern's plan joined to the row (DATA-39) |
+| Text search | The input rows that match a query's words, each with its score, in order of score ([Search](15-search.md)) |
+| Nearest | The input rows that have a vector, each with its distance from a target, in order of distance ([Search](15-search.md)) |
 
 - **VIEW-1.** An output row's identity is derived from the stored rows it
   came from, as DATA-41 says. An operator emits the same row whatever order
@@ -717,6 +719,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   the part of a query that another space or server holds.
 - [Verification](14-verification.md) owns the recomputation test that
   T-VIEW-1 instantiates.
+- [Search](15-search.md) defines the text search and nearest operators,
+  their indexes, and why a maintained text search has no incremental form.
 
 ## Open questions
 

@@ -60,15 +60,19 @@ needs L.3, and L.9 needs L.8.
 
 - [ ] **Goal.** `base/pattern-language/` exports the types and functions an
       author imports: the pattern and handler functions, the scope and
-      default wrappers, statements, field references, and the policy types.
-      They are declarations only.
+      default wrappers, statements, field references, the policy types, and
+      the search functions with the `Vector` type. They are declarations
+      only, except the search functions, which are the reference
+      implementations that define a search's result
+      ([SEARCH-5](../../specs/compiled-row-runtime/15-search.md#what-an-author-writes)).
 - **Read first.** Pattern language: declarations by type, policy in types.
   [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#policy-representation).
 - **Files owned.** `base/pattern-language/`.
 - **Tests.** Type-level tests: "either of two tasters, until Friday" is
   expressible as one clause with two alternatives and a separate expiry;
   authorship, represented principal, and authorized writer are three
-  distinct types; an integrity requirement carries typed parameters.
+  distinct types; an integrity requirement carries typed parameters. The
+  search functions pass the tokenizer and distance vectors of L.6.
 - **Done when.** The package is a workspace member, and L.1's sources import
   only from it.
 
@@ -143,7 +147,9 @@ needs L.3, and L.9 needs L.8.
   ([CORE-79](../../specs/compiled-row-runtime/04-core-execution.md#the-operation-library)).
 - **Tests.** The generator is deterministic. The vectors include strings
   with characters outside the basic plane, unpaired surrogates, numbers at
-  the edges of exact integers, negative zero, and not-a-number.
+  the edges of exact integers, negative zero, and not-a-number. The search
+  tokenizer's and the distance arithmetic's vectors are generated from the
+  reference implementations of L.2, and cover what T-SEARCH-2 lists.
 - **Done when.** The operation library of
   [M1](m1-core-foundations.md) can be tested against them in both builds.
 
