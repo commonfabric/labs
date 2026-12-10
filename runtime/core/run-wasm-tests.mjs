@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run Cargo's browser-target Rust test executable with Node's WebAssembly host.
+/** Runs Cargo’s browser-target Rust test executable in Node’s WebAssembly host. */
 
 // The Cargo runner executes in Node and imports its built-in filesystem module.
 // deno-lint-ignore no-external-import
