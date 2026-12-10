@@ -23,7 +23,11 @@
  */
 
 import type { FabricValue } from "@/interface.ts";
-import { ProblematicStateError, ProblematicValue } from "@/codec-common";
+import {
+  ProblematicStateError,
+  ProblematicValue,
+  UnencodableValueError,
+} from "@/codec-common";
 import { JsonCodecEngine } from "@/codec-json";
 import {
   FabricError,
@@ -1265,8 +1269,8 @@ export function fvj1ConformanceFixtureText(
 
 /**
  * Returns what encoding `value` with this package's default JSON codec does.
- * A refusal is a throw of a plain `Error` or a `ProblematicStateError`, which
- * are what the codec refuses with.
+ * A refusal is a throw of an `UnencodableValueError`, which is what the codec
+ * refuses with.
  *
  * @throws What the codec throws, when it is anything else: a `TypeError`,
  *   say, is a fault in the codec rather than an answer from it.
@@ -1275,12 +1279,9 @@ export function fvj1EncodeOutcomeOf(value: FabricValue): Fvj1Outcome {
   try {
     return { text: jsonFromFabricValue(value) };
   } catch (e) {
-    return refusalOrRethrow(
-      e,
-      (e instanceof Error && e.constructor === Error) ||
-        e instanceof ProblematicStateError,
-      { refused: "unencodable" },
-    );
+    return refusalOrRethrow(e, e instanceof UnencodableValueError, {
+      refused: "unencodable",
+    });
   }
 }
 
