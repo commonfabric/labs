@@ -2775,7 +2775,15 @@ export const piece = targetOptions(
   .arguments("<outpath:string>")
   .action(savePiecePatternFromCommand)
   /* piece setsrc */
-  .command("setsrc", "Update the pattern source for the given piece.")
+  .command(
+    "setsrc",
+    cliText(`Update the pattern source for the given piece.
+
+--expect makes the update conditional on the pattern a caller read ('cf piece
+inspect --pattern-identity --json' reports it): a piece on another pattern,
+when the update reads it or when it commits, is refused, writing nothing, with
+exit status 3.`),
+  )
   .usage(`${pieceUsage} <main>`)
   .example(
     cliText(`cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} ./main.tsx`),
@@ -2788,6 +2796,12 @@ export const piece = targetOptions(
   .example(
     cliText(`cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --check ./main.tsx`),
     `Check whether ./main.tsx can replace the source for "${EX_PIECE}" without writing.`,
+  )
+  .example(
+    cliText(
+      `cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --expect <identity>#default ./main.tsx`,
+    ),
+    `Update the source only while "${EX_PIECE}" runs that pattern.`,
   )
   .option("-c,--cell, --piece <cell:string>", PIECE_OPTION_HELP)
   .option(
@@ -2825,6 +2839,10 @@ export const piece = targetOptions(
   .option("--version-origin <origin:string>", VERSION_ORIGIN_HELP)
   .option("--version-description <text:string>", VERSION_DESCRIPTION_HELP)
   .option("--built-from <patternId:string>", BUILT_FROM_HELP)
+  .option(
+    "--expect <pattern:string>",
+    "Update only while the piece runs this pattern, as <identity>#<symbol>.",
+  )
   .option(
     "--check",
     "Report whether the source could replace the piece's current one, without issuing storage writes. Exits non-zero when it could not.",
@@ -3725,6 +3743,12 @@ export interface PieceCLIOptions {
 
   /** `setsrc`: the origin the piece follows from then on. */
   origin?: string;
+
+  /**
+   * `setsrc` and `follow`: the pattern the piece must still run, as
+   * `<identity>#<symbol>`.
+   */
+  expect?: string;
 
   /** `setsrc` and `new`: `false` under `--no-index-version`. */
   indexVersion?: boolean;
@@ -5955,6 +5979,7 @@ export interface SetPieceSourceCommandDependencies {
 export interface ApplyPieceSourceCommandDependencies {
   setPieceSourceFromCommand?: typeof setPieceSourceFromCommand;
   render?: (message: string) => void;
+  printError?: (message: string) => void;
   warn?: (message: string) => void;
   hint?: (message: string) => void;
   /** Exit-status seam for a committed source whose running refresh failed. */
@@ -5973,7 +5998,8 @@ export interface CheckPieceSourceCommandDependencies {
 }
 
 /**
- * Run the `piece setsrc --check` preflight. Applies nothing.
+ * Run the `piece setsrc --check` preflight. Applies nothing. A piece off the
+ * `--expect` pin is refused with the exit status the update would end with.
  *
  * Deliberately parses the same options `setsrc` does, so the check is aimed at
  * the piece and entry the apply would have used — a preflight against a
@@ -5993,10 +6019,24 @@ export async function checkPieceSourceFromCommand(
   summary: string;
 }> {
   const config = parsePieceOptions(options);
-  const report = await (deps.checkPiecePattern ?? checkPiecePattern)(
-    config,
-    localPatternEntry(mainPath, options),
-  );
+  let report: PatternCompatibilityReport;
+  try {
+    report = await (deps.checkPiecePattern ?? checkPiecePattern)(
+      config,
+      localPatternEntry(mainPath, options),
+      options.expect === undefined
+        ? {}
+        : { expectedPattern: parsePatternPin(options.expect) },
+    );
+  } catch (error) {
+    if (!(error instanceof PieceSourceChangedError)) throw error;
+    // The refusal the update would give, with the update's exit status.
+    (deps.exit?.printError ?? console.error)(
+      `${mainPath} cannot replace the source for piece ${config.piece}: ` +
+        error.message,
+    );
+    return (deps.exit?.exit ?? Deno.exit)(PIN_REFUSED_EXIT_CODE);
+  }
   if (!report.compatible) {
     // A refusal is a data condition — this source and this piece's stored
     // state don't fit — not an arg-parse failure, so it reports like the
@@ -6037,6 +6077,9 @@ export async function setPieceSourceFromCommand(
     {
       dangerouslyAllowIncompatibleSchema:
         options.dangerouslyAllowIncompatibleSchema,
+      ...(options.expect === undefined
+        ? {}
+        : { expectedPattern: parsePatternPin(options.expect) }),
       ...(options.origin === undefined ? {} : { origin: options.origin }),
       ...(deps.onDeployed === undefined ? {} : { onDeployed: deps.onDeployed }),
     },
@@ -6048,15 +6091,15 @@ export async function setPieceSourceFromCommand(
 export interface FollowPieceSourceCLIOptions extends PieceCLIOptions {
   quiet?: boolean;
 
-  /** The pattern the piece must still run, as `<identity>#<symbol>`. */
-  expect?: string;
-
   /** The revision the piece's source log must still end at, or `none`. */
   expectRevision?: string;
 }
 
-/** Exit status of a follow refused because the piece is off a pin. */
-export const FOLLOW_PIN_REFUSED_EXIT_CODE = 3;
+/**
+ * Exit status of a `follow` or `setsrc` refused because the piece is off a
+ * pin: nothing was written, and a script can tell that from a failure.
+ */
+export const PIN_REFUSED_EXIT_CODE = 3;
 
 /** Injectable effects for {@link followPieceSourceAction}. */
 export interface FollowPieceSourceCommandDependencies {
@@ -6110,7 +6153,7 @@ export async function followPieceSourceAction(
     (deps.printError ?? console.error)(
       `${config.piece} was not pointed at ${trimmed}: ${error.message}`,
     );
-    setExitCode(FOLLOW_PIN_REFUSED_EXIT_CODE);
+    setExitCode(PIN_REFUSED_EXIT_CODE);
     return;
   }
   if (result.status === "incompatible") {
@@ -6189,7 +6232,12 @@ export function parseRevisionPin(spec: string): string | null {
   return revision === "none" ? null : revision;
 }
 
-/** Applies `piece setsrc` and renders the receipt returned by the commit. */
+/**
+ * Applies `piece setsrc` and renders the receipt returned by the commit. A
+ * piece off the `--expect` pin ends the command with
+ * {@link PIN_REFUSED_EXIT_CODE} and one line on stderr, having written
+ * nothing.
+ */
 export async function applyPieceSourceCommandAction(
   options: PieceCLIOptions,
   mainPath: string,
@@ -6204,9 +6252,25 @@ export async function applyPieceSourceCommandAction(
     deps.warn ?? note,
     versionFactsOf(options),
   );
-  const { config, update } = await (
-    deps.setPieceSourceFromCommand ?? setPieceSourceFromCommand
-  )(options, mainPath, { onDeployed: version.onDeployed });
+  const setExitCode = deps.setExitCode ?? ((code: number) => {
+    Deno.exitCode = code;
+  });
+  let applied: Awaited<ReturnType<typeof setPieceSourceFromCommand>>;
+  try {
+    applied = await (
+      deps.setPieceSourceFromCommand ?? setPieceSourceFromCommand
+    )(options, mainPath, { onDeployed: version.onDeployed });
+  } catch (error) {
+    if (!(error instanceof PieceSourceChangedError)) throw error;
+    // A refusal the caller asked for rather than a failure, as `follow`'s.
+    (deps.printError ?? console.error)(
+      `${parsePieceOptions(options).piece} was not set to ${mainPath}: ` +
+        error.message,
+    );
+    setExitCode(PIN_REFUSED_EXIT_CODE);
+    return;
+  }
+  const { config, update } = applied;
   (deps.render ?? render)(setsrcSuccessLine(config, update));
   await version.settle();
   const refreshWarning = setsrcRefreshWarning(update);
@@ -6220,9 +6284,7 @@ export async function applyPieceSourceCommandAction(
 The source commit is durable, but this deploy is not healthy until the piece
 starts. The command exits non-zero so scripts cannot mistake the receipt for a
 successful refresh.`));
-    (deps.setExitCode ?? ((code: number) => {
-      Deno.exitCode = code;
-    }))(1);
+    setExitCode(1);
     return;
   }
   (deps.hint ?? hint)(cliText(`NEXT STEPS:

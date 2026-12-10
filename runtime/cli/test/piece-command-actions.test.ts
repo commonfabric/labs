@@ -14,7 +14,11 @@ import { createSession, Identity } from "@commonfabric/identity";
 import { pieceId } from "@commonfabric/piece";
 import type { DID } from "@commonfabric/identity/did";
 import { PieceController, PiecesController } from "@commonfabric/piece/ops";
-import { Runtime, type RuntimeProgram } from "@commonfabric/runner";
+import {
+  getPieceSourceSnapshot,
+  Runtime,
+  type RuntimeProgram,
+} from "@commonfabric/runner";
 import {
   EmulatedStorageManager,
   newLoopbackServer,
@@ -28,10 +32,12 @@ import {
 
 import {
   applyPieceInputFromCommand,
+  checkPieceSourceFromCommand,
   linkPiecesFromCommand,
   listPieceVerbsFromCommand,
   mapSpaceFromCommand,
   type PieceCommandDependencies,
+  PIN_REFUSED_EXIT_CODE,
   removePieceFromCommand,
   renderPieceFromCommand,
   savePiecePatternFromCommand,
@@ -42,6 +48,7 @@ import {
   untilInterrupted,
   viewPieceFromCommand,
 } from "../commands/piece.ts";
+import { checkPiecePattern } from "../lib/piece.ts";
 import { resetWriteReceipts } from "../lib/write-receipt.ts";
 
 const signer = await Identity.fromPassphrase("piece-command-actions");
@@ -194,8 +201,57 @@ describe("piece-command-actions", () => {
         expect(await Deno.readTextFile(join(outDir, "main.tsx"))).toBe(
           CARD.files[0].contents,
         );
+        expect(rendered).toEqual([]);
       } finally {
         await Deno.remove(outDir, { recursive: true });
+      }
+    });
+  });
+
+  describe("checkPieceSourceFromCommand()", () => {
+    it("ends with exit status 3 for a piece off the `expect` pin, and reports a piece on it", async () => {
+      const card = await create(CARD, { title: "Checked" });
+      const { identity, symbol } = getPieceSourceSnapshot(card.getCell())!
+        .pattern;
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      const printed: string[] = [];
+      const codes: number[] = [];
+      class ExitSentinel extends Error {}
+      const checkDeps = {
+        checkPiecePattern: (
+          ...[config, entry, options]: Parameters<typeof checkPiecePattern>
+        ) => checkPiecePattern(config, entry, options, deps),
+        exit: {
+          printError: (message: string) => printed.push(message),
+          exit: (code: number): never => {
+            codes.push(code);
+            throw new ExitSentinel();
+          },
+        },
+      };
+      try {
+        await expect(checkPieceSourceFromCommand(
+          { ...target(card.id), expect: `${"Z".repeat(43)}#${symbol}` },
+          mainPath,
+          checkDeps,
+        )).rejects.toThrow(ExitSentinel);
+        expect(codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+        expect(printed).toEqual([
+          `${mainPath} cannot replace the source for piece ${card.id}: ` +
+          `The piece is on ${identity}#${symbol}, not the ` +
+          `${"Z".repeat(43)}#${symbol} this check was given.`,
+        ]);
+
+        const { report } = await checkPieceSourceFromCommand(
+          { ...target(card.id), expect: `${identity}#${symbol}` },
+          mainPath,
+          checkDeps,
+        );
+        expect(report.compatible).toBe(true);
+      } finally {
+        await Deno.remove(directory, { recursive: true });
       }
     });
   });

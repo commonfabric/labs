@@ -11,10 +11,10 @@ import { ValidationError } from "@cliffy/command";
 import { PieceSourceChangedError } from "@commonfabric/piece/ops";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
-  FOLLOW_PIN_REFUSED_EXIT_CODE,
   followPieceSourceAction,
   parsePatternPin,
   parseRevisionPin,
+  PIN_REFUSED_EXIT_CODE,
 } from "../commands/piece.ts";
 import { followPieceSource, type PieceConfig } from "../lib/piece.ts";
 import {
@@ -619,8 +619,8 @@ describe("cf piece follow", () => {
           setExitCode: (code) => codes.push(code),
         },
       );
-      expect(codes).toEqual([FOLLOW_PIN_REFUSED_EXIT_CODE]);
-      expect(FOLLOW_PIN_REFUSED_EXIT_CODE).toBe(3);
+      expect(codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+      expect(PIN_REFUSED_EXIT_CODE).toBe(3);
       expect(rendered).toEqual([]);
       expect(errors).toEqual([
         "of:profile was not pointed at system:system/fabrichat/room.tsx: " +

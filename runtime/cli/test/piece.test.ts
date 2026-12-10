@@ -7,13 +7,18 @@ import { FabricError } from "@commonfabric/data-model/fabric-instances";
 import { FabricHash } from "@commonfabric/data-model/fabric-primitives";
 import { Identity } from "@commonfabric/identity";
 import { pieceId, SlugResolutionError } from "@commonfabric/piece";
-import { PieceController, PiecesController } from "@commonfabric/piece/ops";
+import {
+  PieceController,
+  PiecesController,
+  PieceSourceChangedError,
+} from "@commonfabric/piece/ops";
 import {
   type Cell,
   getCellOrThrow,
   isCell,
   isCellResult,
   type JSONSchema,
+  PIECE_SOURCE_MOVED,
   Runtime,
 } from "@commonfabric/runner";
 import {
@@ -41,6 +46,7 @@ import {
   piece,
   type PieceCellCommandDependencies,
   pieceDataCommand,
+  PIN_REFUSED_EXIT_CODE,
   readCallTarget,
   readTargetPositionals,
   setCellValueFromCommand,
@@ -1530,6 +1536,63 @@ describe("cli piece parsing", () => {
       status: "failed",
       warning: "the piece never settled",
     });
+  });
+
+  it("setPiecePattern() sends the pin to a serving deployment, and throws `PieceSourceChangedError` for its `source-moved` refusal", async () => {
+    const requests: unknown[] = [];
+    const answer: { refusal?: Error } = {};
+    const deps = {
+      loadPieces: () =>
+        Promise.resolve({
+          runtime: { experimental: { serverExecution: true } },
+          getSpace: () => SPACE_DID,
+          getPieceCell: () => Promise.resolve({}),
+          getResult: () => ({}),
+        } as any),
+      resolvePieceAddress: () => Promise.resolve(PIECE),
+      getPinnedProgramFromFile: () =>
+        Promise.resolve({ main: "/main.tsx", files: [] } as any),
+      pullServed: () => Promise.resolve(),
+      setPieceSourceOnServer: (_config: unknown, input: unknown) => {
+        requests.push(input);
+        return answer.refusal === undefined
+          ? Promise.resolve({
+            pieceId: PIECE,
+            pattern: { identity: "B".repeat(43), symbol: "default" },
+            revisionId: "revision-2",
+            seq: 12,
+            detachedOrigin: null,
+          })
+          : Promise.reject(answer.refusal);
+      },
+    };
+    const config = {
+      apiUrl: API_URL,
+      space: SPACE,
+      identity: ID,
+      piece: PIECE,
+    };
+    const entry = { mainPath: "/main.tsx" };
+    const pinned = { identity: "A".repeat(43), symbol: "default" };
+
+    await setPiecePattern(config, entry, { expectedPattern: pinned }, deps);
+    expect(requests[0]).toMatchObject({ expectedPattern: pinned });
+
+    answer.refusal = new ServedLifecycleError(
+      "source-moved",
+      "The piece moved.",
+    );
+    await expect(
+      setPiecePattern(config, entry, { expectedPattern: pinned }, deps),
+    ).rejects.toThrow(PieceSourceChangedError);
+    // Unpinned, a lost race is a failure rather than a refusal asked for, as
+    // it is in process.
+    const unpinned = await setPiecePattern(config, entry, {}, deps).then(
+      () => undefined,
+      (error) => error,
+    );
+    expect(unpinned).toBeInstanceOf(ServedLifecycleError);
+    expect(requests[2]).not.toHaveProperty("expectedPattern");
   });
 
   it("setPiecePattern() sends the origin to a serving deployment, and fails over a receipt that records none", async () => {
@@ -3355,6 +3418,94 @@ describe("cli piece parsing", () => {
     });
   });
 
+  it("forwards `--expect` to the update as the pattern it is pinned to", async () => {
+    let forwarded: unknown;
+    await setPieceSourceFromCommand(
+      {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: "/tmp/test.key",
+        cell: PIECE,
+        expect: `cf:module/${"A".repeat(43)}#default`,
+      },
+      "/repo/pattern.tsx",
+      {
+        setPiecePattern: (_config, _entry, options) => {
+          forwarded = options;
+          return Promise.resolve({
+            status: "committed" as const,
+            ref: { identity: "B".repeat(43), symbol: "default" },
+            revisionId: "revision-2",
+            detachedOrigin: null,
+            space: SPACE_DID,
+            seq: 12,
+            refresh: { status: "completed" as const },
+          });
+        },
+      },
+    );
+
+    expect(forwarded).toEqual({
+      dangerouslyAllowIncompatibleSchema: undefined,
+      expectedPattern: { identity: "A".repeat(43), symbol: "default" },
+    });
+  });
+
+  it("throws a `ValidationError` for an `--expect` with no symbol, before updating", async () => {
+    let updated = false;
+    await expect(setPieceSourceFromCommand(
+      {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: "/tmp/test.key",
+        cell: PIECE,
+        expect: "A".repeat(43),
+      },
+      "/repo/pattern.tsx",
+      {
+        setPiecePattern: () => {
+          updated = true;
+          return Promise.reject(new Error("not applied"));
+        },
+      },
+    )).rejects.toThrow(ValidationError);
+    expect(updated).toBe(false);
+  });
+
+  it("ends a setsrc off its pin with exit status 3 and one line on stderr, rendering nothing", async () => {
+    const rendered: string[] = [];
+    const errors: string[] = [];
+    const hinted: string[] = [];
+    const exitCodes: number[] = [];
+
+    await applyPieceSourceCommandAction(
+      {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: "/tmp/test.key",
+        cell: PIECE,
+        expect: `${"A".repeat(43)}#default`,
+      },
+      "/repo/pattern.tsx",
+      {
+        setPieceSourceFromCommand: () =>
+          Promise.reject(new PieceSourceChangedError("The piece moved.")),
+        render: (message) => rendered.push(message),
+        printError: (message) => errors.push(message),
+        hint: (message) => hinted.push(message),
+        setExitCode: (code) => exitCodes.push(code),
+      },
+    );
+
+    expect(exitCodes).toEqual([PIN_REFUSED_EXIT_CODE]);
+    expect(PIN_REFUSED_EXIT_CODE).toBe(3);
+    expect(errors).toEqual([
+      `${PIECE} was not set to /repo/pattern.tsx: The piece moved.`,
+    ]);
+    expect(rendered).toEqual([]);
+    expect(hinted).toEqual([]);
+  });
+
   it("prints the committed pattern pointer and revision in the setsrc success line", () => {
     expect(setsrcSuccessLine(
       {
@@ -3616,16 +3767,9 @@ describe("cli piece parsing", () => {
       },
       "/repo/pattern.tsx",
       {
-        setPiecePattern: () =>
-          Promise.reject(
-            new Error(
-              "piece pattern changed while the source update was compiling",
-            ),
-          ),
+        setPiecePattern: () => Promise.reject(new Error(PIECE_SOURCE_MOVED)),
       },
-    )).rejects.toThrow(
-      "piece pattern changed while the source update was compiling",
-    );
+    )).rejects.toThrow(PIECE_SOURCE_MOVED);
   });
 
   it("aims the setsrc preflight at the same piece and entry the apply would use", async () => {
@@ -3709,6 +3853,47 @@ describe("cli piece parsing", () => {
     expect(exitCode).toBe(1);
     expect(printed.join("\n")).toContain("cannot replace the source");
     expect(printed.join("\n")).toContain("result narrowed: label");
+  });
+
+  it("ends a setsrc preflight off its pin with exit status 3, passing the pin to the check", async () => {
+    const printed: string[] = [];
+    let exitCode: number | undefined;
+    let pinned: unknown;
+    class ExitSentinel extends Error {}
+    await expect(checkPieceSourceFromCommand(
+      {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: "/tmp/test.key",
+        cell: PIECE,
+        expect: `${"A".repeat(43)}#default`,
+      },
+      "/repo/pattern.tsx",
+      {
+        checkPiecePattern: (_config, _entry, options) => {
+          pinned = options;
+          return Promise.reject(
+            new PieceSourceChangedError("The piece moved."),
+          );
+        },
+        exit: {
+          printError: (message) => printed.push(message),
+          exit: (code) => {
+            exitCode = code;
+            throw new ExitSentinel();
+          },
+        },
+      },
+    )).rejects.toThrow(ExitSentinel);
+
+    expect(pinned).toEqual({
+      expectedPattern: { identity: "A".repeat(43), symbol: "default" },
+    });
+    expect(exitCode).toBe(PIN_REFUSED_EXIT_CODE);
+    expect(printed).toEqual([
+      `/repo/pattern.tsx cannot replace the source for piece ${PIECE}: ` +
+      "The piece moved.",
+    ]);
   });
 
   it("lists pattern provenance and isolates unreadable pieces", async () => {
@@ -5645,6 +5830,15 @@ describe("cli piece parsing", () => {
       repository,
       dangerouslyAllowIncompatibleSchema: true,
     });
+
+    const pinned = { identity: "B".repeat(43), symbol: "default" };
+    await setPiecePattern(
+      pieceConfig,
+      entry,
+      { expectedPattern: pinned },
+      deps,
+    );
+    expect(setPatternOptions).toEqual({ repository, expectedPattern: pinned });
   });
 
   it("resolves the piece and pinned program before checking compatibility", async () => {
@@ -5666,6 +5860,7 @@ describe("cli piece parsing", () => {
     const result = await checkPiecePattern(
       { apiUrl: API_URL, space: SPACE, identity: ID, piece: "notes" },
       entry,
+      {},
       {
         loadPieces: () =>
           Promise.resolve({

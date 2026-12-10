@@ -58,6 +58,7 @@ import {
   type PatternUpdateReceipt,
   PieceController,
   PieceInputPathError,
+  piecePatternPointer,
   type PiecePatternRef,
   PiecesController,
   type PieceSourceActionResult,
@@ -297,6 +298,14 @@ export interface PieceConfig extends SpaceConfig {
 
 export interface SetPiecePatternOptions {
   dangerouslyAllowIncompatibleSchema?: boolean;
+
+  /**
+   * The pattern the piece must still run for the update to land, refused as
+   * `PieceSourceChangedError` otherwise. Checked inside the transaction that
+   * commits the update, so a write landing between the caller's read and this
+   * one is refused rather than written over.
+   */
+  expectedPattern?: { identity: string; symbol: string };
 
   /**
    * The origin the piece follows from then on, recorded with the revision;
@@ -2442,7 +2451,8 @@ async function resolveSlugSourceCell(
  * source and commits the update, and this connection then asks the server for
  * the piece's result, which is what makes the new source run, and reports that
  * outcome in the receipt's `refresh`, since the commit is durable whatever the
- * refresh did.
+ * refresh did. A piece that moved off the update's pin comes back as it does
+ * from a client-side update, as `PieceSourceChangedError`.
  */
 async function updateOnServer(
   config: PieceConfig,
@@ -2455,20 +2465,37 @@ async function updateOnServer(
   deps: PieceOperationDependencies,
 ): Promise<PatternUpdateReceipt> {
   const served = servedScope(scope);
-  const receipt = await (deps.setPieceSourceOnServer ??
-    setPieceSourceOnServer)(lifecycleClient(pieces), {
-      space: pieces.getSpace(),
-      piece: pieceId,
-      ...(served === undefined ? {} : { scope: served }),
-      program,
-      ...(entry.repository === undefined
-        ? {}
-        : { repository: entry.repository }),
-      ...(options.dangerouslyAllowIncompatibleSchema
-        ? { dangerouslyAllowIncompatibleSchema: true }
-        : {}),
-      ...(options.origin === undefined ? {} : { origin: options.origin }),
-    });
+  let receipt: Awaited<ReturnType<typeof setPieceSourceOnServer>>;
+  try {
+    receipt = await (deps.setPieceSourceOnServer ??
+      setPieceSourceOnServer)(lifecycleClient(pieces), {
+        space: pieces.getSpace(),
+        piece: pieceId,
+        ...(served === undefined ? {} : { scope: served }),
+        program,
+        ...(entry.repository === undefined
+          ? {}
+          : { repository: entry.repository }),
+        ...(options.dangerouslyAllowIncompatibleSchema
+          ? { dangerouslyAllowIncompatibleSchema: true }
+          : {}),
+        ...(options.expectedPattern === undefined
+          ? {}
+          : { expectedPattern: options.expectedPattern }),
+        ...(options.origin === undefined ? {} : { origin: options.origin }),
+      });
+  } catch (error) {
+    // Pinned only, as `pinnedSourceMoved` decides in process: an unpinned
+    // update that lost a race is a failure, not a refusal the caller asked
+    // for.
+    if (
+      options.expectedPattern !== undefined &&
+      error instanceof ServedLifecycleError && error.code === "source-moved"
+    ) {
+      throw new PieceSourceChangedError(error.message);
+    }
+    throw error;
+  }
   noteWroteTo(config.space);
   // A server from before `setsrc` took an origin drops the field and
   // detaches the piece, and its receipt names no origin.
@@ -2712,7 +2739,9 @@ async function followOnServer(
  * addressed at a scope, and nothing changes the source in this process.
  *
  * @throws ServedLifecycleError (`scope-unsupported`) for a piece addressed
- * at a scope on a serving deployment whose verbs do not take one.
+ * at a scope on a serving deployment whose verbs do not take one;
+ * `PieceSourceChangedError` when the piece is off `options.expectedPattern`
+ * when this update reads it or when it commits.
  */
 export async function setPiecePattern(
   config: PieceConfig,
@@ -2758,6 +2787,9 @@ export async function setPiecePattern(
     ...(options.dangerouslyAllowIncompatibleSchema
       ? { dangerouslyAllowIncompatibleSchema: true }
       : {}),
+    ...(options.expectedPattern === undefined
+      ? {}
+      : { expectedPattern: options.expectedPattern }),
     ...(options.origin === undefined ? {} : { origin: options.origin }),
   });
   noteWroteTo(config.space);
@@ -2775,11 +2807,17 @@ export async function setPiecePattern(
  *
  * Same shape as `setPiecePattern` up to the point of the swap, so the verdict
  * is about the source the user would actually apply — including its resolved
- * imports and pinned program — rather than an approximation of it.
+ * imports and pinned program — rather than an approximation of it. With
+ * `options.expectedPattern` it also refuses a piece off that pin, as the
+ * update would; the update checks the pin again when it commits.
+ *
+ * @throws PieceSourceChangedError when the piece is off
+ * `options.expectedPattern`.
  */
 export async function checkPiecePattern(
   config: PieceConfig,
   entry: EntryConfig,
+  options: Pick<SetPiecePatternOptions, "expectedPattern"> = {},
   deps: PieceOperationDependencies = {},
 ): Promise<PatternCompatibilityReport> {
   const pieces = await (deps.loadPieces ?? loadPieces)(config);
@@ -2796,6 +2834,21 @@ export async function checkPiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
+  const pinned = options.expectedPattern;
+  if (pinned !== undefined) {
+    const current = piecePatternPointer(pieces.runtime, piece.getCell());
+    if (
+      current?.identity !== pinned.identity || current.symbol !== pinned.symbol
+    ) {
+      throw new PieceSourceChangedError(
+        `The piece is on ${
+          current === undefined
+            ? "no pattern"
+            : `${current.identity}#${current.symbol}`
+        }, not the ${pinned.identity}#${pinned.symbol} this check was given.`,
+      );
+    }
+  }
   return await piece.checkPattern(program);
 }
 
