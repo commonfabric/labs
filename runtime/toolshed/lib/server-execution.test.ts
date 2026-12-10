@@ -915,7 +915,9 @@ describe("spaceHostOriginsFromEnv()", () => {
   it("throws for a value that lists something other than an origin", () => {
     expect(() =>
       spaceHostOriginsFromEnv(
-        envOf({ SERVER_EXECUTION_SPACE_HOST_ORIGINS: "alice.toolshed.example" }),
+        envOf({
+          SERVER_EXECUTION_SPACE_HOST_ORIGINS: "alice.toolshed.example",
+        }),
         memoryUrl,
       )
     ).toThrow(/SERVER_EXECUTION_SPACE_HOST_ORIGINS is refused/);
