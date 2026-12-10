@@ -46,6 +46,7 @@ import {
   mergeObjects,
   mergeSchemaDefaults,
   PatternSetupPostCommitError,
+  PIECE_SOURCE_MOVED,
   type PieceSourceTransition,
   preparePieceSourceTransitionBaseline,
   schemaAcceptsOpaqueCellValue,
@@ -3378,9 +3379,7 @@ describe("setup/start", () => {
             symbol: "default",
           },
         },
-      )).rejects.toThrow(
-        /pattern changed while the source update was compiling/,
-      );
+      )).rejects.toThrow(PIECE_SOURCE_MOVED);
 
       await runtime.runSynced(
         resultCell.withTx(boundTx),
