@@ -5418,6 +5418,12 @@ export class Server {
       (requirement === "READ"
         ? session.actingPrincipal ?? session.principal
         : session.principal);
+    // A chain's root resolves the requirement, but the session's own
+    // principal is asked too: a peer the host has since made read-only
+    // writes nothing under a grant it was handed while it was delegating.
+    if (requirement !== "READ" && this.#isReadOnlyPeer(session.principal)) {
+      return readOnlyPeerRefusal(session.principal!);
+    }
     return this.#authorizeMessageWithEngine(
       engine,
       space,
@@ -8975,12 +8981,17 @@ export class Server {
           const routedDeny = session.routedAuthority?.() === false
             ? toError("SessionRevokedError", "Routed memory authority ended")
             : null;
-          const deny = routedDeny ?? this.#authorizeCommitWithEngine(
-            engine,
-            message.space,
-            session.capabilityPrincipal ?? session.principal,
-            message.commit,
-          );
+          // The session's own principal is asked as well as a chain's root,
+          // so a peer the host has since made read-only commits nothing.
+          const deny = routedDeny ??
+            (this.#isReadOnlyPeer(session.principal)
+              ? readOnlyPeerRefusal(session.principal!)
+              : this.#authorizeCommitWithEngine(
+                engine,
+                message.space,
+                session.capabilityPrincipal ?? session.principal,
+                message.commit,
+              ));
           if (deny) {
             return respondTypedError<Engine.AppliedCommit>(
               message.requestId,

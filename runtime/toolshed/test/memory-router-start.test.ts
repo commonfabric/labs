@@ -229,6 +229,16 @@ describe("MemoryRouterPolicy", () => {
         expect(policy.listsToolshed(peer)).toBe(true);
       });
 
+      it("returns `false` for a toolshed listed twice when either entry says `delegating: false`", () => {
+        list([identity.did(), peer, { did: peer, delegating: false }]);
+        const withheldSecond = configured();
+        list([identity.did(), { did: peer, delegating: false }, peer]);
+        const withheldFirst = configured();
+
+        expect(withheldSecond.listsToolshed(peer)).toBe(false);
+        expect(withheldFirst.listsToolshed(peer)).toBe(false);
+      });
+
       it("throws when the directory's `unlisted` rule places spaces on a toolshed listed `delegating: false`", () => {
         const on = (index: number) =>
           Object.fromEntries([...BASE58_ALPHABET].map((c) => [c, index]));
