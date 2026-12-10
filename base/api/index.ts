@@ -2682,13 +2682,14 @@ export interface BuiltInCompileAndRunState<T> {
 // same unstripped `R`.)
 
 /**
- * The reserved output fields the runtime reads off a pattern's result, each
+ * The reserved output fields of a pattern's result, each
  * typed so a value of the wrong shape under a reserved key is a compile error.
  * `[NAME]` and `[TYPE]` label the piece; `[UI]`, `[TILE_UI]` and `[CHIP_UI]`
  * are its renderings; `[FS]` is its filesystem projection; `[VIEWS]` holds the
  * named groups it offers a host to draw natively; `[SUGGESTIONS]` holds the
  * cards it offers, one `Suggestion` cell each; `[ACTIVITY]` holds what its
- * members did, one `Activity` row each. Those are each
+ * members did, one `Activity` row each. The runtime only reserves and types
+ * those last two; reading them is a host's. Those are each
  * `FactoryInput`-wrapped, so a reactive value (a `computed()`, a cell) is
  * accepted alongside a plain one. `[TESTS]` is the exception: it holds a
  * `TestStep[]` written out at build time, not a reactive value, so it is not

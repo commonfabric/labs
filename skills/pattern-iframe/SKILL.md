@@ -58,10 +58,11 @@ What the guides cannot leave to judgment:
   guest subscribes to it alongside the request's other state. The example is in
   `docs/common/ai/iframe-pattern-guide.md`; reporting and confidentiality
   semantics are in `docs/common/capabilities/agent.md`.
-- `[FS]` is returned from `main.tsx`, a `computed` over the state and never the
-  guest's DOM: a `text/markdown` projection whose `content` is what the page
-  shows now and whose `frontmatter.title` is the pattern's name.
-  `patterns/examples/iframe-verb-list/` returns one;
+- Where the pattern's result is a document, a list, a schedule or a board (not a
+  game or a 3D scene), `[FS]` is returned from `main.tsx`, a `computed` over the
+  state and never the guest's DOM: a `text/markdown` projection whose `content`
+  is what the page shows now and whose `frontmatter.title` is the pattern's
+  name. `patterns/examples/iframe-verb-list/` returns one;
   `docs/common/concepts/pattern.md` lists the key and
   `docs/specs/fuse-filesystem/8-fs-projections.md` its shapes.
 - One joint initial `pull()` barrier owns readiness for every resource an action

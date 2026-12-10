@@ -319,8 +319,9 @@ validation, or migration failure.
 its author was asked otherwise, and ends with how to check a pattern against
 it. Report here what categories 13, 16 and 17 do not already cover, so one
 defect is one finding. Grade a default by what the page says its absence costs
-and who is left unable to reach the pattern. A default the request set aside,
-or whose stated condition does not hold, is not a finding; say which.
+and who is left unable to reach the pattern. A default the request or the host's
+build instructions set aside, or whose stated condition does not hold, is not a
+finding; say which.
 
 ## Output Format
 

@@ -35,8 +35,8 @@ the pattern does or what it holds, and open that.
 ## For agents
 
 - **Every move a person can make is a verb.** A verb is a top-level
-  `Stream<Event>` on the result, named for the move, made by binding a
-  `handler()`
+  `Stream<Event>` on the result, named for the move: an `action()`, or a bound
+  `handler()` where the move takes an event or is shared
   ([`handler.md`](../concepts/handler.md#exporting-handlers-as-streams)). The
   page's own controls send the same verb, so the page and an agent cannot
   disagree about what a move does. A move reachable only through a click is one
@@ -53,8 +53,10 @@ the pattern does or what it holds, and open that.
 ## For the host
 
 A host is whatever places the pattern in front of people, such as a loom. The
-runtime reserves and types the two keys below and reads neither; a host may
-([`pattern.md`](../concepts/pattern.md#input-and-output-types)).
+runtime reserves and types the two keys below and reads neither. They are
+there for a host to read
+([`pattern.md`](../concepts/pattern.md#input-and-output-types)), and which
+hosts read them is each host's to document.
 
 - **Offer the open moves under `[SUGGESTIONS]`.** A card is a move worth
   putting in front of someone now, usually with an act that sends one of the
@@ -71,7 +73,9 @@ runtime reserves and types the two keys below and reads neither; a host may
   `patterns/apps/shared-note/main.tsx` types and writes such rows.
 - **A pattern that stands alone is `<name>/main.tsx`, and every input has a
   default.** That is how it comes to be offered to someone choosing what to
-  place. A file only other patterns build from is named for what it is. The
+  place: an entry with a required input and no default is kept as a part,
+  whatever it is named. A file only other patterns build from is named for what
+  it is. The
   `pattern-dev` skill (`skills/pattern-dev/SKILL.md`) says who reads the name
   and how to override it.
 
