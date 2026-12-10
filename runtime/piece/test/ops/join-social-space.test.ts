@@ -820,6 +820,73 @@ describe("join-social-space", () => {
       expect(await recorded(joinerHome, "registered")).toEqual([]);
     });
 
+    it("lists nothing, sends nothing and throws nothing for a room or a Loom the visitor cannot read", async () => {
+      const room = await socialSpace("fabrichat-room", "Lunch", false);
+      const loom = await socialSpace("loom", "Lunch", false);
+      const joinerHome = await home();
+
+      const visits = [
+        await joinVisitedSpaceOf(runtime, joinerHome, joiner.did(), room),
+        await joinVisitedSpaceOf(runtime, joinerHome, joiner.did(), loom),
+      ];
+
+      expect(await recorded(joinerHome, "registered")).toEqual([]);
+      expect(await recorded(joinerHome, "accepted")).toEqual([]);
+      expect(await recorded(joinerHome, "joined")).toEqual([]);
+      expect(visits).toEqual([0, 1].map(() => ({
+        joined: { decision: "recipient-access-refused" },
+        decision: "recipient-access-refused",
+      })));
+    });
+
+    it("opens no space for a visit to a space Home's catalog lists, beyond the visited one the chat manager's room is vetted in", async () => {
+      const others = [
+        await socialSpace("fabrichat-room"),
+        await socialSpace("loom"),
+        await socialSpace("fabrichat-room"),
+      ];
+      const space = await socialSpace("fabrichat-room");
+      // A Home lists the visited space and the others, then is visited.
+      const visitListed = async (joinerHome: Cell<unknown>) => {
+        for (const listed of [...others, space]) {
+          sendEvent(joinerHome.key("registerSharedSpace" as never), {
+            space: listed,
+            host: HOST,
+            kind: "fabrichat-room",
+          });
+        }
+        await runtime.idle();
+        const before = new Set(runtime.storageManager.openedSpaces?.());
+        const visit = await joinVisitedSpaceOf(
+          runtime,
+          joinerHome,
+          joiner.did(),
+          space,
+        );
+        await runtime.idle();
+        return {
+          visit,
+          opened: (runtime.storageManager.openedSpaces?.() ?? []).filter(
+            (each) => !before.has(each),
+          ),
+        };
+      };
+
+      // With no chat manager to tell, a visit reads only Home's catalog
+      // entry; with one, the room it declares is vetted in the visited space.
+      const unmanaged = await visitListed(await home("none"));
+      const joinerHome = await home();
+      const managed = await visitListed(joinerHome);
+
+      expect(unmanaged).toEqual({
+        visit: { decision: "no-chat-manager" },
+        opened: [],
+      });
+      expect(managed).toEqual({ visit: { decision: "sent" }, opened: [space] });
+      expect(await recorded(joinerHome, "accepted")).toEqual([]);
+      expect(await recorded(joinerHome, "joined")).toEqual([{ space }]);
+    });
+
     it("opens no space Home's catalog lists besides the one visited", async () => {
       const others = [
         await socialSpace("fabrichat-room"),
