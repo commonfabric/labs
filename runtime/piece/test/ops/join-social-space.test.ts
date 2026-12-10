@@ -775,9 +775,12 @@ describe("join-social-space", () => {
         space,
       );
 
-      expect(await recorded(joinerHome, "registered")).toEqual([
-        expect.objectContaining({ space, kind: "fabrichat-room" }),
-      ]);
+      expect(
+        (await recorded(joinerHome, "registered")).map(({ space, kind }) => ({
+          space,
+          kind,
+        })),
+      ).toEqual([{ space, kind: "fabrichat-room" }]);
       expect(await recorded(joinerHome, "accepted")).toEqual([
         { space, keepArchived: false },
       ]);
@@ -846,9 +849,9 @@ describe("join-social-space", () => {
 
       expect(listed).toBeGreaterThan(unvisited);
       expect(revisited).toBe(listed);
-      expect(await recorded(joinerHome, "registered")).toEqual([
-        expect.objectContaining({ space }),
-      ]);
+      expect(
+        (await recorded(joinerHome, "registered")).map((each) => each.space),
+      ).toEqual([space]);
       expect((await chatsOf(manager)).memberships).toEqual([
         { space, state: "saved" },
       ]);
