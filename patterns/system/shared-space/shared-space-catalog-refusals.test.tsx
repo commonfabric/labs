@@ -53,7 +53,8 @@ interface Outcome {
  * whatever the caller sent, well formed or not, since what is under test is
  * how each operation refuses what it cannot accept. `broken` runs it against
  * a catalog that holds a malformed entry, `stored` against one holding a
- * receipt whose key is past the bound on a new one, and `profiles` hands a
+ * receipt whose key is longer in code units than in code points, and
+ * `profiles` hands a
  * registration a recorder whose records are malformed.
  */
 const attempt = handler<
@@ -121,13 +122,14 @@ const outcomeOf = (
 export default pattern(() => {
   // Offer IDs well within their own 320-character bound, each control character
   // of which escapes to six characters in the key `[SENDER, id]` makes. The
-  // first makes a key of 1,024 UTF-16 code units, the most a new receipt or
-  // notice mark is filed under, and the second one of 1,025.
+  // first makes a key of 1,024 code points, the most a receipt or notice mark
+  // is filed under, and the second one of 1,025.
   const idAtKeyBound = "\u0001".repeat(165) + "abcd";
   const idPastKeyBound = "\u0001".repeat(165) + "abcde";
-  // An ID whose key is 1,026 code units but 978 code points, since each emoji
-  // is two units, which storage holds as a record key.
-  const idStorablePastKeyBound = "\u0001".repeat(150) +
+  // An ID whose key is 1,026 UTF-16 code units but 978 code points, since each
+  // emoji is two units, so it is within the bound, which counts code points as
+  // storage does.
+  const idWideKey = "\u0001".repeat(150) +
     "\u{1F600}".repeat(48);
 
   const catalog = new Writable<SharedSpaceCatalogStorage>({
@@ -196,9 +198,9 @@ export default pattern(() => {
       },
     },
     offers: {
-      [JSON.stringify([SENDER, idStorablePastKeyBound])]: {
+      [JSON.stringify([SENDER, idWideKey])]: {
         from: SENDER,
-        id: idStorablePastKeyBound,
+        id: idWideKey,
         space: ROOM,
         host: HOST,
         kind: "loom",
@@ -387,8 +389,9 @@ export default pattern(() => {
       Object.keys(notices).length === 1;
   });
 
-  // A registration or a notice mark whose key is longer than the bound is
-  // refused before anything is written, and one whose key is at it is filed.
+  // A registration or a notice mark whose key has more code points than the
+  // bound is refused before anything is written, and one whose key is at it,
+  // or within it in code points while past it in code units, is filed.
   const action_offer_key_bound = action(() => {
     run.send({
       label: "offer-key-past-bound",
@@ -413,43 +416,57 @@ export default pattern(() => {
       op: "notice",
       input: { from: SENDER, id: idAtKeyBound, sharedAt: 7 },
     });
+    run.send({
+      label: "offer-key-wide",
+      op: "register",
+      input: { ...registration, offer: { from: SENDER, id: idWideKey } },
+    });
+    run.send({
+      label: "notice-key-wide",
+      op: "notice",
+      input: { from: SENDER, id: idWideKey, sharedAt: 7 },
+    });
   });
   const assert_offer_key_bound = assert(() => {
     const atBound = JSON.stringify([SENDER, idAtKeyBound]);
     const pastBound = JSON.stringify([SENDER, idPastKeyBound]);
+    const wide = JSON.stringify([SENDER, idWideKey]);
     const { offers, notices } = catalog.get();
-    return atBound.length === 1024 && pastBound.length === 1025 &&
+    return [...atBound].length === 1024 && [...pastBound].length === 1025 &&
+      wide.length === 1026 && [...wide].length === 978 &&
       outcomeOf(outcomes, "offer-key-past-bound")?.error ===
         "Catalog offer requires a sender DID and stable ID." &&
       outcomeOf(outcomes, "offer-key-at-bound")?.status === "existing" &&
       outcomeOf(outcomes, "notice-key-past-bound")?.error ===
         "Invalid shared-space notice mark." &&
       outcomeOf(outcomes, "notice-key-at-bound")?.status === "marked" &&
-      offers[atBound]?.id === idAtKeyBound &&
-      Object.keys(offers).length === 1 &&
-      notices?.[atBound] === 7 && notices?.[pastBound] === undefined;
+      outcomeOf(outcomes, "offer-key-wide")?.status === "existing" &&
+      outcomeOf(outcomes, "notice-key-wide")?.status === "marked" &&
+      offers[atBound]?.id === idAtKeyBound && offers[wide]?.id === idWideKey &&
+      Object.keys(offers).length === 2 &&
+      notices?.[atBound] === 7 && notices?.[wide] === 7 &&
+      notices?.[pastBound] === undefined;
   });
 
-  // A stored receipt is held to storage's limit on a key, in code points, and
-  // not to the bound on a new one, in code units, whether it is read or its
-  // offer is registered again.
-  const action_replay_stored_key_past_bound = action(() => {
+  // A stored receipt whose key is longer in code units than in code points
+  // reads, and its offer registered again is found there.
+  const action_replay_stored_wide_key = action(() => {
     run.send({
-      label: "offer-key-past-bound-replayed",
+      label: "offer-key-wide-replayed",
       op: "register",
       input: {
         ...registration,
-        offer: { from: SENDER, id: idStorablePastKeyBound },
+        offer: { from: SENDER, id: idWideKey },
       },
       stored: true,
     });
   });
-  const assert_stored_key_past_bound = assert(() => {
-    const key = JSON.stringify([SENDER, idStorablePastKeyBound]);
+  const assert_stored_wide_key = assert(() => {
+    const key = JSON.stringify([SENDER, idWideKey]);
     return key.length === 1026 && [...key].length === 978 &&
       isSharedSpaceCatalog(stored.get()) &&
-      stored.get().offers[key]?.id === idStorablePastKeyBound &&
-      outcomeOf(outcomes, "offer-key-past-bound-replayed")?.status ===
+      stored.get().offers[key]?.id === idWideKey &&
+      outcomeOf(outcomes, "offer-key-wide-replayed")?.status ===
         "existing";
   });
 
@@ -479,8 +496,8 @@ export default pattern(() => {
       { assertion: assert_notice_marks },
       { action: action_offer_key_bound },
       { assertion: assert_offer_key_bound },
-      { action: action_replay_stored_key_past_bound },
-      { assertion: assert_stored_key_past_bound },
+      { action: action_replay_stored_wide_key },
+      { assertion: assert_stored_wide_key },
     ],
   };
 });

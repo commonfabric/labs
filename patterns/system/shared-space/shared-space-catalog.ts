@@ -245,22 +245,21 @@ export interface SharedSpaceProfileRecorder {
 }
 
 /**
- * The longest key, in UTF-16 code units, that a receipt or a notice mark is
- * newly filed under. It equals the data model's limit on a stored record key,
- * which counts code points, and a string has no more code points than code
- * units, so every key within it can be stored. An `id` within its own bound
- * can escape to six times its length in the key, which is what this bounds.
+ * The most code points a key that a receipt or a notice mark is filed under
+ * may have: the data model's limit on a stored record key, counted as it
+ * counts, so a key is within it exactly when storage can hold it. An `id`
+ * within its own bound can escape to six times its length in the key, which
+ * is what this bounds.
  */
-const OFFER_KEY_MAX_LENGTH = 1024;
+const OFFER_KEY_MAX_CODE_POINTS = 1024;
 
 /**
  * Returns the offer identity shared by all collection consumers, the key a
- * receipt and a notice mark are filed under. The key's length is not bounded
- * here, so a key already filed is found whatever its length; a new one is
- * held to {@link OFFER_KEY_MAX_LENGTH} where it is filed.
+ * receipt and a notice mark are filed under.
  *
- * @throws When `from` is not a well-formed DID, or `id` is empty or longer
- *   than 320 characters.
+ * @throws When `from` is not a well-formed DID, `id` is empty or longer than
+ *   320 characters, or the key the two make has more than
+ *   {@link OFFER_KEY_MAX_CODE_POINTS} code points.
  */
 export function sharedSpaceOfferKey(from: string, id: string): string {
   const key = offerKeyOf(from, id);
@@ -314,9 +313,6 @@ export function isSharedSpaceCatalog(
   ) return false;
   const entries = value.entries;
   return Object.entries(value.offers).every(([key, receipt]) => {
-    // A stored key is not held to `OFFER_KEY_MAX_LENGTH`: storage holds it to
-    // its own limit, in code points, which a key longer than that many code
-    // units can be within.
     if (
       !plainObject(receipt) || !validTarget(receipt) ||
       key !== offerKeyOf(receipt.from, receipt.id)
@@ -373,21 +369,16 @@ function readSharedSpaceProfiles(
 
 /**
  * The key a receipt or a notice mark from `from` under `id` is filed under, or
- * `undefined` when `from` is not a well-formed DID or `id` is not an `id` an
- * offer may carry. The key's length is not bounded here.
+ * `undefined` when `from` is not a well-formed DID, `id` is not an `id` an
+ * offer may carry, or the key would have more than
+ * {@link OFFER_KEY_MAX_CODE_POINTS} code points.
  */
 function offerKeyOf(from: unknown, id: unknown): string | undefined {
-  return isWellFormedDID(from) && boundedString(id, 320)
-    ? JSON.stringify([from, id])
-    : undefined;
-}
-
-/**
- * Whether `key` may be filed as a new receipt's or notice mark's key: it is no
- * longer than {@link OFFER_KEY_MAX_LENGTH}.
- */
-function isNewOfferKeyWithinBound(key: string): boolean {
-  return key.length <= OFFER_KEY_MAX_LENGTH;
+  if (!isWellFormedDID(from) || !boundedString(id, 320)) return undefined;
+  const key = JSON.stringify([from, id]);
+  // Iterating a string visits each code point once, a lone surrogate
+  // included, which is how the data model counts a record key.
+  return [...key].length <= OFFER_KEY_MAX_CODE_POINTS ? key : undefined;
 }
 
 /** Whether a value has the record shape a catalog accepts. */
@@ -534,9 +525,8 @@ function membershipAction(
  *
  * @throws When `input` is not a valid registration, when it names a profile
  *   and there is no `recorder`, when `catalog` holds something other than a
- *   valid catalog, when `recorder.records` holds something other than a
- *   record keyed by space, or when it names an offer with no receipt yet whose
- *   key is longer than {@link OFFER_KEY_MAX_LENGTH}.
+ *   valid catalog, or when `recorder.records` holds something other than a
+ *   record keyed by space.
  */
 export function registerSharedSpaceIn(
   catalog: Writable<SharedSpaceCatalogStorage>,
@@ -566,9 +556,6 @@ export function registerSharedSpaceIn(
   }
   const key = offer && sharedSpaceOfferKey(offer.from, offer.id);
   const receipt = key === undefined ? undefined : stored.offers[key];
-  if (key !== undefined && !receipt && !isNewOfferKeyWithinBound(key)) {
-    throw new TypeError("Catalog offer requires a sender DID and stable ID.");
-  }
   if (
     receipt &&
     (receipt.space !== space || receipt.host !== host ||
@@ -893,18 +880,15 @@ export function retitleSharedSpaceIn(
 
 /**
  * Whether `value` is a notice mark {@link markSharedSpaceNoticeIn} takes: a
- * sender DID and an `id` an offer may carry, whose key
- * ({@link sharedSpaceOfferKey}) is no longer than
- * {@link OFFER_KEY_MAX_LENGTH}, whether or not a mark is already filed under
- * it, and a `sharedAt` that is a nonnegative integer. It reads no catalog, so
- * a caller can ask it before marking.
+ * sender DID and an `id` an offer may carry, which together make a key
+ * {@link sharedSpaceOfferKey} returns, and a `sharedAt` that is a nonnegative
+ * integer.
  */
 export function isSharedSpaceNoticeMark(
   value: unknown,
 ): value is SharedSpaceNoticeMark {
-  if (!plainObject(value) || !admissionTime(value.sharedAt)) return false;
-  const key = offerKeyOf(value.from, value.id);
-  return key !== undefined && isNewOfferKeyWithinBound(key);
+  return plainObject(value) && offerKeyOf(value.from, value.id) !== undefined &&
+    admissionTime(value.sharedAt);
 }
 
 /**

@@ -556,11 +556,10 @@ A registration may include a validated `{ from, id }` offer identity. Its
 receipt and the catalog entry commit in the same Home transaction. The key is
 the pair of sender DID and offer ID, as the JSON text of a two-element array.
 Storage holds a record key to 1,024 code points, and an ID of at most 320
-characters can escape to six times that in the key, so a registration that
-would file a new receipt under a key longer than 1,024 UTF-16 code units is
-refused as an invalid offer identity, before anything is written. Neither a
-reader nor a registration replaying an offer whose receipt is already filed
-holds that receipt's key to the bound, only to being the pair's key. The receipt retains the space,
+characters can escape to six times that in the key, so a registration whose
+key would have more than 1,024 code points is refused as an invalid offer
+identity, before anything is written. The bound counts as storage does, so
+every receipt storage holds is within it. The receipt retains the space,
 memory host, and kind; reuse of that key for another target is a conflict. Two
 senders may use the same offer ID independently. Receipts remain when an entry
 is archived, and a new receipt never restores an archived entry.
@@ -580,8 +579,8 @@ The catalog's `notices` records, for each notice that a space changed which
 the person's host has acted on, the `sharedAt` of the last one acted on. It is
 keyed as receipts are, by the pair of the notice's sender DID and its `id`,
 and each value is a nonnegative integer; the catalog holds no `notices` until
-one is marked. A notice whose key is past the bound on a new receipt's key is
-not marked, whether or not a mark is already filed under it. A mark under any other key, or holding any other value, makes
+one is marked. A notice whose key would have more code points than a
+receipt's may is not marked. A mark under any other key, or holding any other value, makes
 the catalog malformed, as a malformed receipt does. A notice is a row of the person's private inbox, and
 [the private inbox](private-inbox.md#a-notice-that-a-room-changed) says which
 the host acts on and how.
