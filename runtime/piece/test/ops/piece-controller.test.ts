@@ -5,6 +5,7 @@ import {
   type Cell,
   getPatternIdentityRef,
   getPieceReconciliation,
+  getPieceSourceSnapshot,
   isLink,
   isStream,
   type JSONSchema,
@@ -443,6 +444,96 @@ describe("piece-controller", () => {
       // into a refusal and hide it.
       const error = new Error("the runtime would not shut down");
       expect(pinnedSourceMoved(error, pinned)).toBe(error);
+    });
+  });
+
+  describe("getSourceSnapshotProgram()", () => {
+    let storageManager: ReturnType<typeof StorageManager.emulate>;
+    let runtime: Runtime;
+    let pieces: PiecesController;
+
+    beforeEach(async () => {
+      storageManager = StorageManager.emulate({ as: signer });
+      runtime = new Runtime({
+        apiUrl: new URL("http://toolshed.test"),
+        storageManager,
+      });
+      const space = await runtime.createSpace();
+      pieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space as never }),
+        runtime,
+      );
+      await pieces.synced();
+    });
+
+    afterEach(async () => {
+      await runtime?.dispose();
+      await storageManager?.close();
+    });
+
+    /** `counterProgram()` under the name `name`, so its identity differs. */
+    function namedCounter(name: string): RuntimeProgram {
+      const program = counterProgram();
+      return {
+        ...program,
+        files: program.files.map((file) => ({
+          ...file,
+          contents: file.contents.replace("'Counter'", `'${name}'`),
+        })),
+      };
+    }
+
+    it("returns the piece's source state and the program of the pattern it names", async () => {
+      const program = namedCounter("First");
+      const piece = await pieces.create(program, { input: {} });
+
+      const { snapshot, program: read } = await piece
+        .getSourceSnapshotProgram();
+
+      expect(snapshot).toEqual(getPieceSourceSnapshot(piece.getCell()));
+      expect(snapshot.pattern).toEqual(getPatternIdentityRef(piece.getCell()));
+      expect(read?.files).toEqual(program.files);
+      expect(read?.mainExport).toBe(snapshot.pattern.symbol);
+    });
+
+    it("returns the state it read and that state's program when a write moves the piece while the program loads", async () => {
+      const first = namedCounter("First");
+      const piece = await pieces.create(first, { input: {} });
+      const before = getPatternIdentityRef(piece.getCell())!;
+      const second = runtime.patternManager.getArtifactEntryRef(
+        await runtime.patternManager.compilePattern(namedCounter("Second"), {
+          space: pieces.getSpace(),
+        }),
+      )!;
+
+      // The state is read before the call's first `await`; the pointer is
+      // moved straight after, before anything the call awaits can resolve.
+      const reading = piece.getSourceSnapshotProgram();
+      const tx = runtime.edit();
+      piece.getCell().withTx(tx).setMetaRaw(
+        "patternIdentity",
+        { ...second },
+        rawMetaWriteAuthorization,
+      );
+      const committed = tx.commit();
+      const { snapshot, program } = await reading;
+      expect((await committed.settled).error).toBeUndefined();
+
+      expect(getPatternIdentityRef(piece.getCell())).toEqual(second);
+      expect(snapshot.pattern).toEqual(before);
+      expect(program?.files).toEqual(first.files);
+    });
+
+    it("throws for a piece that carries no pattern identity", async () => {
+      const cell = runtime.getCell<unknown>(
+        pieces.getSpace(),
+        `no-pattern-${crypto.randomUUID()}`,
+      );
+      const piece = new PieceController(pieces, cell);
+
+      await expect(piece.getSourceSnapshotProgram()).rejects.toThrow(
+        "piece missing pattern identity",
+      );
     });
   });
 
