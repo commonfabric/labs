@@ -66,7 +66,7 @@ M8.7 last.
   changed, and its existing tests still pass.
 - **Tests.** T-CLIENT-20's cases for a text field. A bundle of one bound
   component for the new client holds no file of `runtime-client`,
-  `runner`, or `html`, and is under CLIENT-12's ceiling (T-CLIENT-15).
+  `runner`, or `html`. The ceiling on the whole client is M8.5's test.
 
 ### M8.4 Pending events
 
@@ -87,8 +87,14 @@ M8.7 last.
 - **Read first.** Client and rendering: "The first screen", "The browser
   host".
 - **Files owned.** `runtime/row-client/src/boot/`.
-- **Tests.** The size of the WebAssembly build and its start time are
-  within the module's budget, measured on a cold browser profile.
+- **Tests.** T-CLIENT-15, measured on a cold browser profile. The size of
+  the WebAssembly build and its start time are within the module's budget.
+  The JavaScript the browser loads before the first screen of each
+  workload is under CLIENT-12's ceiling, compressed and not. That is the
+  whole client as shipped: the shell, the browser host, and every kept
+  component the screen's templates bind. The check reads the bytes from
+  the browser's network record and not from a bundle built for the test,
+  and it runs in continuous integration.
 
 ### M8.6 Trusted actions and guest frames
 
@@ -137,6 +143,8 @@ M8.7 last.
 
 - M8.1 passes.
 - Every end-to-end target holds on compiled patterns in browsers.
-- The WebAssembly build is within its size and start budget.
+- The WebAssembly build is within its size and start budget, and the
+  JavaScript loaded before the first screen is under its ceiling
+  (T-CLIENT-15).
 - M8.6 is merged with T-CLIENT-16 passing in a browser, or recorded as
   waiting for its rulings.

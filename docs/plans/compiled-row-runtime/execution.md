@@ -130,6 +130,7 @@ of the specification is named neither by a work package nor here.
 | T-VIEW-21, T-VIEW-23 | M4.1 |
 | T-VIEW-22 | M4.1, with M3.4 for the audit record |
 | T-TGT-13 | M6.6 |
+| T-CLIENT-15 | M8.5, for the WebAssembly build and for the JavaScript of the whole client |
 | T-CLIENT-20 | M8.3 for a text field, M8.5 for the first screen, M8.6 for evidence |
 
 ## Pull requests
