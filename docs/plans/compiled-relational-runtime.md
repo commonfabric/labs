@@ -238,15 +238,31 @@ mark-sweep-compact GC around every phase):
 
 | Subsystem / scale (`K = 50` viewport) | Measured (`@commonfabric/compiled-runtime`) | `main` baseline / budget comparison |
 | --- | --- | --- |
-| Shared `compiled_runtime_core.wasm` binary & steady-state linear memory arena | `126.19 KiB` binary; `1,152 KiB` (`1.125 MiB`) arena; **`0 B` growth** across `10,000` handler calls; `9.38 KiB` V8 wrapper | `< 128 KiB` binary budget; `0` per-call arena leaks |
+| Shared `compiled_runtime_core.wasm` binary & steady-state linear memory arena | `126.56 KiB` (`129,597 B`) binary; `1,152 KiB` (`1.125 MiB`) arena; **`0 B` growth** across `10,000` handler calls; `10.08 KiB` V8 wrapper | `< 128 KiB` binary budget; `0` per-call arena leaks |
 | Client `RebaseableOptimisticClient` (`K = 50` confirmed rows + `4` pending intents) | `8.35 KiB` (`N=100`) → **`5.88 KiB` (`N=1,000`)** → **`5.89 KiB` (`N=10,000`)** | **`O(K)` invariant** (`1 B` delta across `1,000 → 10,000` rows) |
-| Server checkpoint-woken `HOT`/`PARKED` space (`max(4K, 256)` bounded `mat` checkpoint) | **`534.4 KiB` (`N=100`)** → **`473.1 KiB` (`N=1,000`)** → **`533.8 KiB` (`N=10,000`)** (`79.5 KiB` checkpoint) | **`O(K)` invariant** (`~0.52 MiB` server heap at `N = 10,000`) |
-| Server full unpruned `HOT` `mat` (all `N` decoded rows cached in `scan` + `top_k` `Map`s) | `398.4 KiB` (`N=100`) → `1.34 MiB` (`N=1,000`) → `13.19 MiB` (`N=10,000`, `~1.35 KiB`/row) | Dropped to `9.66 KiB` on `parkCold()` and `533.8 KiB` on checkpoint wake |
+| Server checkpoint-woken `HOT`/`PARKED` space (`max(4K, 256)` bounded `mat` checkpoint) | **`578.3 KiB` (`N=100`)** → **`475.4 KiB` (`N=1,000`)** → **`506.5 KiB` (`N=10,000`)** (`79.5 KiB` checkpoint) | **`O(K)` invariant** (`~0.49 MiB` server heap at `N = 10,000`) |
+| Server full unpruned `HOT` `mat` (all `N` decoded rows cached in `scan` + `top_k` `Map`s) | `440.0 KiB` (`N=100`) → `1.35 MiB` (`N=1,000`) → `13.17 MiB` (`N=10,000`, `~1.35 KiB`/row) | Dropped to `10.10 KiB` on `parkCold()` and `506.5 KiB` on checkpoint wake |
 | On-disk SQLite footprint (`.sqlite` + `-wal`, `0` `computed:` / `[UI]` VDOM docs) | `188.0 KiB` (`N=100`) → `1.02 MiB` (`N=1,000`) → **`8.98 MiB` (`N=10,000`, `~941 B`/row)** | vs. `24.7 MB` (`20,039` docs) for `217` topics on `main` |
-| `217`-topic CLI summary survey & `1,000`-row `Cold` one-shot pull | **`20.35 KiB` wire** (`151.7 KiB` V8 payload); `Cold` pull writes **`0` WAL records** (`0` retained `mat`) | **`1,213×` smaller wire** than `24.7 MB` on `main` |
-| `SplitCfcEngine` across `10,000` labeled rows (`16` CNF classes, `32` integrity chains, `800R/200W` cache) | **`300.9 KiB` (`308,152 B`)** total retained V8 heap (**`30.82 B`/row** incl. `80 KB` `Uint32Array` columns) | Replaces `10,000` per-cell un-interned JSON label trees |
-| `LunchPoll` `100`-vote concurrent recast burst (`N = 10,000` votes + `3` active viewers) | `51.80 MiB` pre → `82.04 MiB` peak → **`51.75 MiB` post-GC (`0 B` net leak)**; **`322.4 MiB` process RSS** | vs. **`2.69 GiB` (`2,888 MB`) RSS** on `main` (`8.5×` lower RSS) |
-| `100`-space co-hosted `CoHostedActorPool` (`3,200` summary rows across `100` SQLite spaces) | **`966.2 KiB` total `COLD` (`9.66 KiB`/space, `0` FDs)**; **`5.37 MiB` total `WARM` (`54.9 KiB`/space)** | Supports thousands of parked spaces per worker GB |
+| `217`-topic CLI summary survey & `1,000`-row `Cold` one-shot pull | **`20.35 KiB` wire** (`151.4 KiB` V8 payload); `Cold` pull writes **`0` WAL records** (`0` retained `mat`) | **`1,213×` smaller wire** than `24.7 MB` on `main` |
+| `SplitCfcEngine` across `10,000` labeled rows (`16` CNF classes, `32` integrity chains, boundary ceilings separated) | **`308.3 KiB` (`315,712 B`)** total retained V8 heap (**`31.57 B`/row** incl. `80 KB` `Uint32Array` columns) | Replaces `10,000` per-cell un-interned JSON label trees |
+| `LunchPoll` `100`-vote concurrent recast burst (`N = 10,000` votes + `3` active viewers) | `35.55 MiB` pre → `48.57 MiB` peak → **`35.45 MiB` post-GC (`0 B` net leak)**; **`247.4 MiB` process RSS** | vs. **`2.69 GiB` (`2,888 MB`) RSS** on `main` (`11.1×` lower RSS) |
+| `100`-space co-hosted `CoHostedActorPool` (`3,200` summary rows across `100` SQLite spaces) | **`1,010.0 KiB` total `COLD` (`10.10 KiB`/space, `0` FDs)**; **`5.48 MiB` total `WARM` (`56.1 KiB`/space)** | Supports thousands of parked spaces per worker GB |
+
+#### Measured self-contained pure-`.tsx` application benchmarks (`runFaithfulPatternsBenchmark`, zero host app code)
+
+Measured on Apple M5 Max (`7` warm samples per operation, SQLite WAL on disk,
+`strictWasmIsolation: true`, mechanically enforced by
+`runtime/compiled-runtime/test/purity-gate.test.ts` with zero use-case-specific
+code in `rust/`, `src/`, `demo/server.ts`, or `demo/ui-html.ts`):
+
+| Pure `.tsx` workload (`SpaceHost` + Safe-Rust `.wasm` + `DemandIvmEngine`) | Measured median | Scaling & isolation invariant |
+| --- | --- | --- |
+| Ahead-of-time compile + `.wasm` `PlanVerifier` across all `6` `.tsx` modules (`276.1 KB` source) | **`111.9–137.6 ms` compile**; **`15.2–18.2 ms` verify** | `117` `.wasm`-verified `TypedSsaFunction`s (`15` `profile-home`, `23` `topics`, `5` `topic-detail`, `21` `lunch-poll`, `8` `fabrichat-manager`, `45` `fabrichat-room`), **`0` `LegacyCompartmentNode`s** |
+| `Topics` `K = 50` active board open (`250 → 1,257` synthetic & `4,222 → 5,229` local board) | **`0.241 ms` (`4,222` topics) → `0.156 ms` (`5,229` topics)** (`0.253 → 0.174 ms` synthetic) | Strictly **`O(K)` history-invariant** across `+1,000` older archived topics (`13,161` comments, `3,861` links, `4,529` crossrefs) |
+| `Topics` detail open (`top/45`, `59` comments + `11` links) & `top/42` inbound hub backlinks | **`326–333 µs` detail** (`132–154 µs` cached); **`39.4–46.2 µs` backlinks** | CFC §8.17 `fail` refuses non-`team-eng` viewer on mixed strata; `cleared` filters and emits `SkipAuditRecord` |
+| `Topics` live `.wasm` `submitTopic` (`top/251` / `top/4223` + Thompson NFA `@top/N` mentions + WAL) | **`1.08 ms`** (`250`-topic DB) / **`3.15 ms`** (`4,222`-topic `417 MiB` SQLite WAL) | Unforgeable `callerDid` / `spaceDid` / `nowMs` / `nowIso` `systemBindings` + cross-space `WishedProfiles` check |
+| `Cozy Lunch Poll` single `.wasm` `castVote`, `10×10 = 100` vote burst, & `10,000`-vote civil-day rollover | **`0.431 ms` vote**; **`45.6–59.4 ms` `100`-vote burst** (`0.436–0.529 ms`/vote); **`0.586 ms` `10k` rollover** | **`195×–254×` faster** than `11.6 s` on `main`; 100% `GraphIr` tallying, ranking, winner derivation, and `.wasm` Hinnant `civil_from_days` (**`0` WAL writes** on midnight rollover) |
+| `FabriChat` `K = 50` room open (`N = 100` vs `N = 10,000` msgs) & `ProfileHome` `.uhot` `Inbox` | **`0.325–0.496 ms` @ `10,000` msgs** (vs. `0.455–0.674 ms` @ `100` msgs) | Narrow-waist `topK(50)` + `O(1)` `tupleResolver` before 5-way `leftJoin`; `.wasm` Unicode grapheme + `Extended_Pictographic` single-emoji check |
 
 ```mermaid
 flowchart TD
@@ -1471,11 +1487,35 @@ build should apply from day one:
    - Double-GC heap profiling (`runHeapProfileSlice` under
      `--v8-flags=--expose-gc`) caught that closing only the backing
      `SqliteTupleStore` file descriptor on `parkCold()` leaves any previously
-     materialized `scan` + `top_k` `Map`s alive in V8 heap (`13.19 MiB` at
+     materialized `scan` + `top_k` `Map`s alive in V8 heap (`13.17 MiB` at
      `N = 10,000`). Flushing the `max(4K, 256)`-capped `mat` checkpoint and
      calling `DemandIvmEngine.evictToCold()` + `SplitCfcEngine.clearCaches()`
      inside `SpaceActor.parkCold()` drops `COLD` space retention to
-     **`9.66 KiB`/space** (`966.2 KiB` across `100` co-hosted spaces, `0` open
-     FDs) and ensures subsequent wakes restore only the bounded `256`-row
-     checkpoint (**`533.8 KiB`** total server retained heap at `N = 10,000`,
-     matching `534.4 KiB` at `N = 100`).
+     **`10.10 KiB`/space** (`1,010.0 KiB` across `100` co-hosted spaces, `0`
+     open FDs) and ensures subsequent wakes restore only the bounded `256`-row
+     checkpoint (**`506.5 KiB`** total server retained heap at `N = 10,000`,
+     matching `578.3 KiB` at `N = 100`).
+10. **Sink boundary ceilings must be separated from data confidentiality classes
+    in `ConfClassInterner` to prevent $2^V$ viewer power-set blowup:**
+    - `TrustGate.createDisplayBoundaryProfile(viewerPrincipal)` interns one
+      display sink ceiling per distinct viewer/voter. Joining sink boundary
+      ceilings into the same pairwise closure table as data confidentiality
+      classes materializes $2^V$ subsets across $V$ viewers (`50` Lunch Poll
+      voters) and runs $2^V$ CNF solver calls per handler dispatch. Marking sink
+      ceilings `boundaryCeilingOnly: true` and closing only over
+      `confInterner.dataClassIds` keeps the exported `.wasm` lattice $O(1)$
+      (`<= 4` classes) even with thousands of viewers.
+11. **Lazy `O(1)` `tupleResolver` in `.wasm` view kernels, `WasmArena`
+    pre-verified SSA caching, and mechanical host-purity enforcement:**
+    - View `filter` / `map_project` `.wasm` kernels declaring
+      `declaredReadRelations` (such as point lookups into `Messages`, `Rooms`,
+      or `RoomMembers`) must resolve tuples on demand through
+      `StepError::NeedsTuple` + `tupleResolver` rather than eagerly scanning
+      base tables per row (which turns $10{,}000$-row pulls into $10^8$ tuple
+      serializations), while caching encoded wire bytes on the host and keeping
+      a 16-entry verified `TypedSsaFunction` cache in `WasmArena`.
+    - `runtime/compiled-runtime/test/purity-gate.test.ts` mechanically enforces
+      that `rust/`, `src/`, `demo/server.ts`, and `demo/ui-html.ts` contain zero
+      use-case-specific identifiers so evaluation benchmarks always measure
+      self-contained compiled `.tsx` patterns rather than handwritten host
+      TypeScript.

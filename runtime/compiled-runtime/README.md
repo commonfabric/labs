@@ -64,3 +64,22 @@ Compiled, relational execution substrate for Common Fabric patterns, combining:
   inside `runtime/compiled-runtime/`, listening on `http://127.0.0.1:8788` by
   default) alongside the live TypeScript/JSX -> `PlanBundle` + `.wasm` verifier
   playground and Cold-Load, Federation, and Heap benchmarks.
+
+## Measured Pure-`.tsx` & Validation Benchmarks (Apple M5 Max, Deno 2.9.8)
+
+All six application modules (`patterns/*.tsx`) compile ahead-of-time into `117`
+`.wasm`-verified `TypedSsaFunction`s (`0` `LegacyCompartmentNode`s, `129,597 B`
+/ `126.56 KiB` `compiled_runtime_core.wasm`) and execute 100% through
+`SpaceHost` + `PlanBundleRuntime` + `DemandIvmEngine` with zero
+use-case-specific host code (enforced by `test/purity-gate.test.ts`):
+
+| Workload                                                                             | Measured Median                                                      | Notes & Scaling Invariant                                                               |
+| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| AOT compile + Safe-Rust `.wasm` `PlanVerifier` (all 6 `.tsx` modules)                | `111.9–137.6 ms` compile / `15.2–18.2 ms` verify                     | `276.1 KB` TypeScript/JSX -> `117` verified SSA functions, `0` legacy nodes             |
+| `Topics` `K = 50` active board open (`4,222 -> 5,229` topics) & `top/45` detail      | `0.241 ms -> 0.156 ms` board / `326–333 µs` detail                   | `O(K)` invariant across `+1,000` archived topics (`13,161` comments, `4,529` crossrefs) |
+| `Topics` `top/42` inbound hub backlinks & live `.wasm` `submitTopic` + WAL           | `39.4–46.2 µs` backlinks / `1.08–3.15 ms` submit                     | Thompson NFA `@top/N` extraction inside `.wasm` + CFC §8.17 `SkipAuditRecord`           |
+| `Cozy Lunch Poll` single `castVote`, `10×10 = 100` burst, & `10k` civil-day rollover | `0.431 ms` vote / `45.6–59.4 ms` burst / `0.586 ms` rollover         | `195×–254×` faster than `11.6 s` on `main`; `0` WAL writes on timezone rollover         |
+| `FabriChat` `K = 50` room open (`N = 100` vs `N = 10,000` messages)                  | `0.325–0.496 ms` @ `10k` (vs `0.455–0.674 ms` @ `100`)               | Narrow-waist `topK(50)` + `O(1)` `tupleResolver` before 5-way `leftJoin`                |
+| Cold open @ `50 ms` RTT (`Home` Mode C / `FabriChatRoom` Mode A, `N = 10,000`)       | `52.8 ms` (`Home`, `9.6 KB`) / `115.8 ms` (`Room`, `12.2 KB`)        | `1` HTTP RTT; `rowsVisited(10,000) === rowsVisited(100)`                                |
+| Co-hosted `100`-space warm fan-out & `4`-server `50 ms` WAN `20`-space pull          | `2.71 ms` (`100` spaces) / `50.46 ms` (`4` WAN servers)              | `0.033 ms` (`0`-RTT) leased mirror read; `25.75 ms` (`0.5`-RTT) delta push              |
+| Memory & `.wasm` arena (`--expose-gc`, `N = 10,000`, `K = 50`)                       | `506.5 KiB` woken server / `5.89 KiB` client / `247.4 MiB` burst RSS | `0 B` `.wasm` arena growth across `10,000` calls; `0 B` net retained burst leak         |

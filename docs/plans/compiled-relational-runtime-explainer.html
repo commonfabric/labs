@@ -272,12 +272,12 @@
     <header class="chapter-card p-5 sm:p-7 space-y-4">
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <span class="px-2.5 py-0.5 rounded-full badge-win font-semibold">Unified Architecture Blueprint • Verified Pure-TSX WASM Engine</span>
-        <span class="px-2.5 py-0.5 rounded-full badge-measured font-mono font-semibold">@commonfabric/compiled-runtime • 31 suites / 294 steps + 12 Rust unit tests</span>
+        <span class="px-2.5 py-0.5 rounded-full badge-measured font-mono font-semibold">@commonfabric/compiled-runtime • 33 suites / 310 steps + 12 Rust unit tests</span>
         <span class="font-mono text-[var(--muted-foreground)]">docs/plans/compiled-relational-runtime.md</span>
       </div>
       <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">The Compiled Relational Runtime: Top-to-Bottom Architecture Explainer</h1>
       <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed max-w-4xl">
-        Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. Backed by the working, verified <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> implementation (<code class="font-mono">31</code> Deno test suites / <code class="font-mono">294</code> steps + <code class="font-mono">12</code> Rust unit tests, compiling all <code class="font-mono">6</code> pure untrusted <code class="font-mono">.tsx</code> app modules into <code class="font-mono">55</code> <code class="font-mono">.wasm</code>-verified <code class="font-mono">TypedSsaFunction</code>s and <code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s executed 100% through a pattern-agnostic <code class="font-mono">PlanBundleRuntime</code>) measured on Apple M5 Max under <code class="font-mono">enforce-strict</code> CFC, real WAL <code class="font-mono">fdatasync</code>, and <code class="font-mono">50 ms</code> client and WAN RTTs, this explainer walks every layer—from pure <code class="font-mono">.tsx</code> compilation and the zero-<code class="font-mono">unsafe</code> safe-Rust SSA VM down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, server-driven cold loads, and <code class="font-mono">&lt;TrustedSurface&gt;</code> verification.
+        Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. Backed by the working, verified <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> implementation (<code class="font-mono">33</code> Deno test suites / <code class="font-mono">310</code> steps + <code class="font-mono">12</code> Rust unit tests, compiling all <code class="font-mono">6</code> self-contained untrusted <code class="font-mono">.tsx</code> app modules into <code class="font-mono">117</code> <code class="font-mono">.wasm</code>-verified <code class="font-mono">TypedSsaFunction</code>s and <code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s executed 100% through a pattern-agnostic <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + <code class="font-mono">DemandIvmEngine</code> with zero use-case-specific host code, mechanically enforced by <code class="font-mono">purity-gate.test.ts</code>) measured on Apple M5 Max under <code class="font-mono">enforce-strict</code> CFC, real WAL <code class="font-mono">fdatasync</code>, and <code class="font-mono">50 ms</code> client and WAN RTTs, this explainer walks every layer—from pure <code class="font-mono">.tsx</code> compilation and the zero-<code class="font-mono">unsafe</code> safe-Rust SSA VM down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, server-driven cold loads, and <code class="font-mono">&lt;TrustedSurface&gt;</code> verification.
       </p>
 
       <!-- Proposal Legend Strip -->
@@ -476,25 +476,25 @@
                     <td>Cold open: existing <code class="font-mono">Home</code> or <code class="font-mono">FabriChatRoom</code> (parked, empty cache)</td>
                     <td class="font-mono">4.3 s – 22.8 s</td>
                     <td class="font-mono font-semibold">250 / 500 ms</td>
-                    <td class="text-[var(--success)] font-mono font-bold">Home (N=10k): 51.6 / 51.8 ms (Mode C, 9.6 KB, 323× vs 16.7 s); Room (N=10k, K=50+5): 102.1 / 107.0 ms (12.2 KB Mode A, rowsVisited=50 at 100 &amp; 10k)</td>
+                    <td class="text-[var(--success)] font-mono font-bold">Home (N=10k): 52.8 / 53.5 ms (Mode C, 9.6 KB, 316× vs 16.7 s); Room (N=10k, K=50+5): 115.8 / 120.5 ms (12.2 KB Mode A, rowsVisited=50 at 100 &amp; 10k)</td>
                   </tr>
                   <tr>
                     <td>First-time <code class="font-mono">Home</code> creation + usable onboarding</td>
                     <td class="font-mono">13.6 s – 16.7 s</td>
                     <td class="font-mono font-semibold">500 ms / 1.0 s</td>
-                    <td class="text-[var(--success)] font-mono font-bold">56.6 / 58.3 ms (3 SQLite stores, 1 RTT, 8.8× under 500 ms)</td>
+                    <td class="text-[var(--success)] font-mono font-bold">58.1 / 59.9 ms (3 SQLite stores, 1 RTT, 8.6× under 500 ms)</td>
                   </tr>
                   <tr>
                     <td>Shared CRUD (author gesture → Viewer 2 committed DOM, <code class="font-mono">N=10,000</code>)</td>
                     <td class="font-mono">300 ms – 3+ s</td>
                     <td class="font-mono font-semibold">100 / 250 ms</td>
-                    <td class="text-[var(--success)] font-mono font-bold">51.0 / 51.5 ms (1 RTT, rowsVisited=1 at N=100 &amp; 10k)</td>
+                    <td class="text-[var(--success)] font-mono font-bold">51.7 / 52.2 ms (1 RTT, rowsVisited=1 at N=100 &amp; 10k)</td>
                   </tr>
                   <tr>
                     <td>Local feedback / Durable confirm / 3-viewer convergence</td>
                     <td class="font-mono">150 ms – 11.6 s</td>
                     <td class="font-mono font-semibold">1 frame / 100 / 150 ms</td>
-                    <td class="text-[var(--success)] font-mono font-bold">0.84 ms / 51.0 ms / 50.7 ms</td>
+                    <td class="text-[var(--success)] font-mono font-bold">0.91 ms / 53.8 ms / 51.3 ms</td>
                   </tr>
                 </tbody>
               </table>
@@ -511,25 +511,25 @@
                     <td>Single event compute / durable WAL / 100-event burst (<code class="font-mono">N=10k</code>)</td>
                     <td class="font-mono">14–210 ms / 11.6–28.7 s</td>
                     <td class="font-mono font-semibold">0.2 / 1.5 / 25 ms</td>
-                    <td class="text-[var(--success)] font-mono font-bold">0.076 ms / 0.543 ms / 7.47 ms (&gt;1,500× faster burst vs 11.6 s)</td>
+                    <td class="text-[var(--success)] font-mono font-bold">0.120 ms / 1.25 ms / 11.69 ms (~1,000× faster burst vs 11.6 s)</td>
                   </tr>
                   <tr>
                     <td>Pulls: <code class="font-mono">Maintained</code> K=50 / 217-topic CLI / <code class="font-mono">Parked</code> hit / 50-Δ / <code class="font-mono">COLD</code> wake</td>
                     <td class="font-mono">8 ms – 22.8 s (24.7 MB CLI)</td>
                     <td class="font-mono font-semibold">0.1 / 1.5 / 0.02 / 1.0 / 15 ms</td>
-                    <td class="text-[var(--success)] font-mono font-bold">1.5 µs / 62.5 µs (29.9 KB vs 24.7 MB!) / 0.62 µs / 0.81 ms / 3.12 ms (~7,000× wake vs 22 s)</td>
+                    <td class="text-[var(--success)] font-mono font-bold">4.5 µs / 125.8 µs (29.9 KB vs 24.7 MB!) / 0.92 µs / 0.89 ms / 4.03 ms (~5,600× wake vs 22.8 s)</td>
                   </tr>
                   <tr>
                     <td>Co-hosted cross-space: 2-space join / <code class="font-mono">Rule</code> cascade / 100-space fan-out</td>
                     <td class="font-mono">30–150 ms / 6.3 s</td>
                     <td class="font-mono font-semibold">0.3 / 3.0 / 5.0 ms</td>
-                    <td class="text-[var(--success)] font-mono font-bold">0.059 ms / 0.70 ms / 2.48 ms warm (&gt;1,700× vs 6.3 s) &amp; 40.2 ms (100 COLD SQLite wakes)</td>
+                    <td class="text-[var(--success)] font-mono font-bold">0.065 ms / 0.73 ms / 2.71 ms warm (&gt;1,550× vs 6.3 s) &amp; 47.5 ms (100 COLD SQLite wakes)</td>
                   </tr>
                   <tr>
                     <td>Federated (50 ms WAN): 0-RTT leased / 0.5-RTT push / 20-space pull / fence</td>
                     <td class="font-mono">0.3–3 s / 2–15 s / 5–30 s</td>
                     <td class="font-mono font-semibold">0.5 / 30 / 55 / 55 ms</td>
-                    <td class="text-[var(--success)] font-mono font-bold">0.027 ms / 25.71 ms / 50.41 ms warm (57.47 ms COLD) / 50.24 ms</td>
+                    <td class="text-[var(--success)] font-mono font-bold">0.033 ms / 25.75 ms / 50.46 ms warm (58.07 ms COLD) / 50.21 ms</td>
                   </tr>
                 </tbody>
               </table>
@@ -551,19 +551,19 @@
                   <td>Safe-Rust <code class="font-mono">.wasm</code> Core &amp; SSA VM (<code class="font-mono">WasmCoreEngine</code>)</td>
                   <td class="font-mono">~450 KB JS eval + &gt;2M LOC V8/SES + 230–355 µs crossings</td>
                   <td class="font-mono">&lt;128 KiB .wasm • O(1) arena</td>
-                  <td class="text-[var(--success)] font-mono font-bold">126.32 KiB (129,347 B) .wasm • 1.06 MiB steady linear memory (0 B growth across 10,000 calls) • 9.38 KiB V8 wrapper</td>
+                  <td class="text-[var(--success)] font-mono font-bold">126.56 KiB (129,597 B) .wasm • 1.125 MiB steady linear memory (0 B growth across 10,000 calls) • 10.08 KiB V8 wrapper</td>
                 </tr>
                 <tr>
                   <td>Single-Space Lifecycle (<code class="font-mono">N=100 → 10,000</code>, <code class="font-mono">K=50</code>)</td>
                   <td class="font-mono">24.7 MB (20,039 docs) for 217 topics; persists computed/[UI]</td>
                   <td class="font-mono">O(K) checkpoint-woken • 0 derived docs</td>
-                  <td class="text-[var(--success)] font-mono font-bold">533.8 KiB @ 10k (534.4 KiB @ 100, 473.1 KiB @ 1k) woken heap (vs 13.19 MiB full HOT) • 79.48 KiB mat ckpt • 8.98 MiB SQLite disk (~941 B/row)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">506.5 KiB @ 10k (578.3 KiB @ 100, 475.4 KiB @ 1k) woken heap (vs 13.17 MiB full HOT) • 79.48 KiB mat ckpt • 8.98 MiB SQLite disk (~941 B/row)</td>
                 </tr>
                 <tr>
                   <td>Zero-Retention <code class="font-mono">Cold</code> Pull &amp; <code class="font-mono">217</code>-Topic CLI Survey</td>
                   <td class="font-mono">24.7 MB (20,039 docs) CLI dump; spawns sub-pieces</td>
                   <td class="font-mono">0 WAL writes • 0 retained mat</td>
-                  <td class="text-[var(--success)] font-mono font-bold">0 B retained mat (14.9 KiB transient IC delta / 5×1k pulls) • 20.35 KiB wire / 151.7 KiB heap for 217-topic CLI (1,213× smaller wire!)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">0 B retained mat (21.8 KiB transient IC delta / 5×1k pulls) • 20.35 KiB wire / 151.4 KiB heap for 217-topic CLI (1,213× smaller wire!)</td>
                 </tr>
                 <tr>
                   <td>Client <code class="font-mono">RebaseableOptimisticClient</code> (<code class="font-mono">K=50</code> + 4 pending)</td>
@@ -575,19 +575,19 @@
                   <td>Split Interned CFC (<code class="font-mono">SplitCfcEngine</code>, 10k rows)</td>
                   <td class="font-mono">O(N) JSON atom envelopes + read journals</td>
                   <td class="font-mono">O(|ConfClass| + |IntegRecord|)</td>
-                  <td class="text-[var(--success)] font-mono font-bold">300.9 KiB (308,152 B) total retained heap = 30.82 B/row (16 CNF classes, 32 provenance chains, 80 KB Uint32Arrays)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">308.3 KiB (315,712 B) total retained heap = 31.57 B/row (16 CNF classes, 32 provenance chains, boundary ceilings excluded from closure)</td>
                 </tr>
                 <tr>
                   <td><code class="font-mono">LunchPoll</code> 100-Vote Burst (<code class="font-mono">N=10k</code> + 3 clients)</td>
                   <td class="font-mono">2.69 GiB (2,888 MB) RSS (3 voters × 12 recasts)</td>
                   <td class="font-mono">0 B net retained leak</td>
-                  <td class="text-[var(--success)] font-mono font-bold">51.80 MiB pre → 82.04 MiB peak → 51.75 MiB post-GC (0 B net leak!) • 322.4 MiB RSS (8.5× lower RSS, &gt;50× lower active heap)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">35.55 MiB pre → 48.57 MiB peak → 35.45 MiB post-GC (0 B net leak!) • 247.4 MiB RSS (11.1× lower RSS, &gt;75× lower active heap)</td>
                 </tr>
                 <tr>
                   <td>100-Space <code class="font-mono">CoHostedActorPool</code> (3,200 summary rows)</td>
                   <td class="font-mono">Serial single-worker holding 93 live JS spaces</td>
                   <td class="font-mono">parkCold() → evictToCold()</td>
-                  <td class="text-[var(--success)] font-mono font-bold">966.2 KiB total (9.66 KiB/space) COLD • 5.37 MiB total (54.9 KiB/space) WARM • 10.16 MiB total SQLite disk</td>
+                  <td class="text-[var(--success)] font-mono font-bold">1,010.0 KiB total (10.10 KiB/space) COLD • 5.48 MiB total (56.1 KiB/space) WARM • 10.16 MiB total SQLite disk</td>
                 </tr>
               </tbody>
             </table>
@@ -605,29 +605,29 @@
               </thead>
               <tbody>
                 <tr>
-                  <td>AOT Compile + Safe-Rust <code class="font-mono">.wasm</code> <code class="font-mono">PlanVerifier</code> (all 6 <code class="font-mono">.tsx</code> modules)</td>
-                  <td class="text-[var(--success)] font-mono font-bold">152.0 ms compile • 21.2 ms verify</td>
+                  <td>AOT Compile + Safe-Rust <code class="font-mono">.wasm</code> <code class="font-mono">PlanVerifier</code> (all 6 <code class="font-mono">.tsx</code> modules, 276.1 KB source)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">111.9–137.6 ms compile • 15.2–18.2 ms verify</td>
                   <td class="font-mono">6 self-contained .tsx apps (relations + views + handlers + UiNode JSX) → 117 .wasm functions, 0 LegacyCompartmentNodes</td>
                 </tr>
                 <tr>
-                  <td><code class="font-mono">Topics</code> <code class="font-mono">K=50</code> active board open &amp; <code class="font-mono">top/45</code> heavy living-doc detail (<code class="font-mono">59</code> comments, <code class="font-mono">11</code> links)</td>
-                  <td class="text-[var(--success)] font-mono font-bold">0.785 ms cold / 0.215 ms parked • 699 µs detail</td>
-                  <td class="font-mono">O(K) history invariance verified across +1,000 archived topics • 4,222-topic snapshot preload via seedTuples()</td>
+                  <td><code class="font-mono">Topics</code> <code class="font-mono">K=50</code> active board open (<code class="font-mono">4,222 → 5,229</code> real &amp; <code class="font-mono">250 → 1,257</code> synthetic) &amp; <code class="font-mono">top/45</code> detail</td>
+                  <td class="text-[var(--success)] font-mono font-bold">0.241 ms @ 4,222 → 0.156 ms @ 5,229 • 326–333 µs detail</td>
+                  <td class="font-mono">O(K) history invariance verified across +1,000 archived topics (13,161 comments, 3,861 links, 4,529 crossrefs)</td>
                 </tr>
                 <tr>
                   <td><code class="font-mono">Topics</code> hub backlinks (<code class="font-mono">top/42</code>, §8.17 <code class="font-mono">fail</code> vs <code class="font-mono">cleared</code>) &amp; live <code class="font-mono">.wasm</code> <code class="font-mono">submitTopic</code></td>
-                  <td class="text-[var(--success)] font-mono font-bold">2.26 ms durable .wasm submitTopic + NFA mentions</td>
+                  <td class="text-[var(--success)] font-mono font-bold">39.4–46.2 µs backlinks • 1.08–3.15 ms durable submitTopic</td>
                   <td class="font-mono">Thompson NFA @top/N prose extraction inside .wasm • unforgeable callerDid/nowMs/nowIso systemBindings + WishedProfiles</td>
                 </tr>
                 <tr>
-                  <td><code class="font-mono">Cozy Lunch Poll</code> <code class="font-mono">10×10 = 100</code> <code class="font-mono">.wasm</code> <code class="font-mono">castVote</code> + <code class="font-mono">10k</code>-vote civil-day rollover</td>
-                  <td class="text-[var(--success)] font-mono font-bold">75.8 ms burst (0.730 ms/vote) • 0.622 ms rollover</td>
-                  <td class="font-mono">153× faster than 11.6 s on main • 100% GraphIr tallying/sorting/winner + Hinnant civil_from_days in .wasm (0 WAL writes)</td>
+                  <td><code class="font-mono">Cozy Lunch Poll</code> keyed <code class="font-mono">castVote</code>, <code class="font-mono">10×10 = 100</code> burst, &amp; <code class="font-mono">10k</code>-vote civil-day rollover</td>
+                  <td class="text-[var(--success)] font-mono font-bold">0.431 ms vote • 45.6–59.4 ms burst • 0.586 ms rollover</td>
+                  <td class="font-mono">195×–254× faster than 11.6 s on main • 100% GraphIr tallying/sorting/winner + Hinnant civil_from_days in .wasm (0 WAL writes)</td>
                 </tr>
                 <tr>
-                  <td><code class="font-mono">FabriChat</code> (<code class="font-mono">K=50</code> @ <code class="font-mono">N=10,000</code> msgs) &amp; <code class="font-mono">ProfileHome</code> <code class="font-mono">&lt;TrustedSurface&gt;</code></td>
-                  <td class="text-[var(--success)] font-mono font-bold">0.461 ms open @ 10k (vs 0.600 ms @ 100)</td>
-                  <td class="font-mono">Narrow-waist topK(50) before 5-way leftJoin • .wasm Unicode grapheme + Extended_Pictographic single-emoji check</td>
+                  <td><code class="font-mono">FabriChat</code> (<code class="font-mono">K=50</code> @ <code class="font-mono">N=10,000</code> msgs) &amp; <code class="font-mono">ProfileHome</code> <code class="font-mono">&lt;TrustedSurface&gt;</code> + <code class="font-mono">.uhot</code> <code class="font-mono">Inbox</code></td>
+                  <td class="text-[var(--success)] font-mono font-bold">0.325–0.496 ms open @ 10k (vs 0.455–0.674 ms @ 100)</td>
+                  <td class="font-mono">Narrow-waist topK(50) + O(1) tupleResolver before 5-way leftJoin • .wasm Unicode grapheme + Extended_Pictographic check</td>
                 </tr>
               </tbody>
             </table>
@@ -1420,7 +1420,7 @@ impl LtHash {
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 5 • CONTEXTUAL FLOW CONTROL (LAYERS 1–3)</span>
-              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Measured: 0.198 ms wide commit (~116× vs main) • 300.9 KiB (30.82 B/row) retained heap across 10k labeled rows</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Measured: 0.198 ms wide commit (~116× vs main) • 308.3 KiB (31.57 B/row) retained heap across 10k labeled rows</span>
             </div>
             <h2 id="h-ch5" class="text-lg sm:text-xl font-bold">Split <code class="font-mono">ConfClassId</code> / <code class="font-mono">IntegRecord</code>, Two-Stage <code class="font-mono">TrustGate</code> CNF &amp; Spec-Kernel Correspondence</h2>
           </div>
@@ -1431,7 +1431,7 @@ impl LtHash {
 
           <div class="sub-box p-3.5 space-y-2.5 text-xs" data-code-group="ch5">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="font-semibold">Real Two-Stage <code class="font-mono">SplitCfcEngine</code> &amp; Profile CFC (<code class="font-mono">src/cfc/trust-gate.ts</code>, <code class="font-mono">profile-home.tsx</code>, <code class="font-mono">profile-face.ts</code>)</div>
+              <div class="font-semibold">Real Two-Stage <code class="font-mono">SplitCfcEngine</code> &amp; Profile CFC (<code class="font-mono">src/cfc/trust-gate.ts</code>, <code class="font-mono">patterns/profile-home.tsx</code>, <code class="font-mono">src/runtime/plan-bundle-runtime.ts</code>)</div>
               <div class="code-tabs" role="tablist" aria-label="Chapter 5 CFC code tabs">
                 <button type="button" class="code-tab-btn" role="tab" aria-selected="true" data-tab="ch5-a">A. Stage 1: observeSlot (TrustGate CNF)</button>
                 <button type="button" class="code-tab-btn" role="tab" aria-selected="false" data-tab="ch5-b">B. Stage 2: checkBoundary (Discharges)</button>
@@ -2144,7 +2144,7 @@ for (const doc of input.snapshot) {
               <div class="sub-box p-3"><div class="font-semibold">8. Non-Ratcheting A/B</div><p class="text-[var(--muted-foreground)] mt-0.5">≥5 interleaved A/B pairs; never raise latency ceilings to get green CI—push to compile time or revert.</p></div>
             </div>
             <div class="why-win-box p-3.5 text-xs leading-relaxed">
-              <strong>Phase 0 Gate — PASSED (<code class="font-mono">@commonfabric/compiled-runtime</code>, <code class="font-mono">31</code> test suites / <code class="font-mono">294</code> steps + <code class="font-mono">12</code> Rust unit tests):</strong> Verified 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover + crash drill), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + <code class="font-mono">4,222</code>-topic board + <code class="font-mono">+5,000</code> archived invariance + §8.17 backlinks), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 4-server 50 ms WAN federated join/pull/push/revocation), all <strong>6 pure untrusted <code class="font-mono">.tsx</code> app modules executing 100% inside <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> (<code class="font-mono">55</code> verified SSA functions, <code class="font-mono">0</code> legacy nodes)</strong>, and the <strong>289-file AST lowering census (<code class="font-mono">95.79%</code> direct+SSA, <code class="font-mono">98.91%</code> with handler <code class="font-mono">Date.now()</code>/<code class="font-mono">Math.random()</code> lowering)</strong>.
+              <strong>Phase 0 Gate — PASSED (<code class="font-mono">@commonfabric/compiled-runtime</code>, <code class="font-mono">33</code> test suites / <code class="font-mono">310</code> steps + <code class="font-mono">12</code> Rust unit tests):</strong> Verified 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover + crash drill), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + <code class="font-mono">4,222 → 5,229</code>-topic board invariance + §8.17 backlinks), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 4-server 50 ms WAN federated join/pull/push/revocation), all <strong>6 self-contained untrusted <code class="font-mono">.tsx</code> app modules executing 100% inside <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> (<code class="font-mono">117</code> verified SSA functions, <code class="font-mono">0</code> legacy nodes, <code class="font-mono">0</code> host app code guarded by <code class="font-mono">purity-gate.test.ts</code>)</strong>, and the <strong>289-file AST lowering census (<code class="font-mono">95.79%</code> direct+SSA, <code class="font-mono">98.91%</code> with handler <code class="font-mono">Date.now()</code>/<code class="font-mono">Math.random()</code> lowering)</strong>.
             </div>
           </div>
         </section>
@@ -2158,11 +2158,11 @@ for (const doc of input.snapshot) {
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 11 • EMPIRICAL ATTRIBUTION &amp; CLEAN-SLATE LESSONS</span>
               <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Apple M5 Max • 7 Interleaved Rounds • N = 100 &amp; N = 10,000</span>
             </div>
-            <h2 id="h-ch11" class="text-lg sm:text-xl font-bold">4-Arm Factor Attribution &amp; 14 Clean-Slate Implementation Lessons</h2>
+            <h2 id="h-ch11" class="text-lg sm:text-xl font-bold">4-Arm Factor Attribution &amp; 16 Clean-Slate Implementation Lessons</h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            Running <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> end-to-end across Slices A–D and all six pure <code class="font-mono">.tsx</code> applications isolated both <em>where</em> the speedup comes from (via interleaved 4-arm factor attribution at <code class="font-mono">N = 100</code> and <code class="font-mono">N = 10,000</code>) and <strong>14 concrete implementation lessons</strong> that a clean-slate production build should adopt from day one.
+            Running <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> end-to-end across Slices A–D and all six pure <code class="font-mono">.tsx</code> applications isolated both <em>where</em> the speedup comes from (via interleaved 4-arm factor attribution at <code class="font-mono">N = 100</code> and <code class="font-mono">N = 10,000</code>) and <strong>16 concrete implementation lessons</strong> that a clean-slate production build should adopt from day one.
           </p>
 
           <div class="sub-box p-3.5 space-y-2 overflow-x-auto text-xs">
@@ -2201,7 +2201,7 @@ for (const doc of input.snapshot) {
           </div>
 
           <div class="space-y-2.5">
-            <h3 class="text-sm sm:text-base font-bold">14 Clean-Slate Implementation Lessons (From Slices A–D, Heap Profiling &amp; Pure-TSX WASM Isolation)</h3>
+            <h3 class="text-sm sm:text-base font-bold">16 Clean-Slate Implementation Lessons (From Slices A–D, Heap Profiling &amp; Pure-TSX SpaceHost Isolation)</h3>
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">1. Stop Reactive-Write AST at JSX Events</div>
@@ -2221,7 +2221,7 @@ for (const doc of input.snapshot) {
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">5. SortedMap &amp; Static Faults (&lt;128 KiB .wasm)</div>
-                <p class="text-[var(--muted-foreground)]"><code class="font-mono">HashMap</code>/<code class="font-mono">BTreeMap</code>, <code class="font-mono">format!()</code>, and unconditional <code class="font-mono">#[derive(Debug)]</code> bloat <code class="font-mono">.wasm</code> past <code class="font-mono">190 KiB</code>. <code class="font-mono">SortedMap&lt;K, V&gt;</code>, <code class="font-mono">&amp;'static str</code>/<code class="font-mono">Cow&lt;'static, str&gt;</code> faults, and <code class="font-mono">#[cfg_attr(test, derive(Debug))]</code> hold the full <code class="font-mono">.wasm</code> at <code class="font-mono">126.32 KiB</code>.</p>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">HashMap</code>/<code class="font-mono">BTreeMap</code>, <code class="font-mono">format!()</code>, and unconditional <code class="font-mono">#[derive(Debug)]</code> bloat <code class="font-mono">.wasm</code> past <code class="font-mono">190 KiB</code>. <code class="font-mono">SortedMap&lt;K, V&gt;</code>, <code class="font-mono">&amp;'static str</code>/<code class="font-mono">Cow&lt;'static, str&gt;</code> faults, and <code class="font-mono">#[cfg_attr(test, derive(Debug))]</code> hold the full <code class="font-mono">.wasm</code> (including NFA regex, UTF-8 grapheme segmentation, and verified SSA cache) at <code class="font-mono">126.56 KiB</code> (<code class="font-mono">129,597 B</code>).</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">6. Userland Counters + Opaque of:fid1:... Caps</div>
@@ -2257,7 +2257,15 @@ for (const doc of input.snapshot) {
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">14. Pure .tsx Isolation, NeedsTuple &amp; Magic-Sets</div>
-                <p class="text-[var(--muted-foreground)]">Untrusted <code class="font-mono">.tsx</code> patterns must import a zero-host-execution DSL (<code class="font-mono">pattern-dsl.ts</code>) and run 100% through a pattern-agnostic <code class="font-mono">PlanBundleRuntime</code> (<code class="font-mono">strictWasmIsolation: true</code>), using <code class="font-mono">StepError::NeedsTuple</code> for <code class="font-mono">O(1)</code> <code class="font-mono">.wasm</code> point reads and Magic-Sets key pushdown across terminal <code class="font-mono">left_aspect_join</code> views (checking shared <code class="font-mono">cur</code> then <code class="font-mono">user_cur</code>, cutting <code class="font-mono">4,222</code>-topic backlinks from <code class="font-mono">110 ms → 590 µs</code>).</p>
+                <p class="text-[var(--muted-foreground)]">Untrusted <code class="font-mono">.tsx</code> patterns must import a zero-host-execution DSL (<code class="font-mono">pattern-dsl.ts</code>) and run 100% through a pattern-agnostic <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> (<code class="font-mono">strictWasmIsolation: true</code>), using <code class="font-mono">StepError::NeedsTuple</code> for <code class="font-mono">O(1)</code> <code class="font-mono">.wasm</code> point reads and Magic-Sets key pushdown across terminal <code class="font-mono">left_aspect_join</code> views (cutting <code class="font-mono">4,222</code>-topic hub backlinks to <code class="font-mono">39.4 µs</code>).</p>
+              </div>
+              <div class="sub-box p-3 space-y-1">
+                <div class="font-semibold">15. Sink Boundary Ceilings ≠ Data ConfClasses</div>
+                <p class="text-[var(--muted-foreground)]">Interning per-viewer display sink ceilings (<code class="font-mono">boundaryCeilingOnly: true</code>) into the same closure set as data confidentiality classes materializes <code class="font-mono">2^V</code> pairwise <code class="font-mono">joinConf</code> subsets across <code class="font-mono">V</code> distinct viewers/voters. Separating sink ceilings from <code class="font-mono">dataClassIds</code> keeps lattice closure <code class="font-mono">O(1)</code> (<code class="font-mono">≤ 4</code> classes) for thousands of viewers.</p>
+              </div>
+              <div class="sub-box p-3 space-y-1">
+                <div class="font-semibold">16. Lazy View Kernels, func_cache &amp; Purity Gate</div>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">DemandIvmEngine</code> <code class="font-mono">.wasm</code> view kernels must resolve <code class="font-mono">declaredReadRelations</code> lazily via <code class="font-mono">tupleResolver</code> (never scanning tables per row, avoiding <code class="font-mono">O(N^2)</code> at <code class="font-mono">10k</code> rows), cache pre-verified SSA functions in <code class="font-mono">WasmArena</code>, and enforce zero use-case host code via <code class="font-mono">purity-gate.test.ts</code>.</p>
               </div>
             </div>
           </div>
@@ -2560,25 +2568,25 @@ for (const doc of input.snapshot) {
       `).join("");
 
       const heapStats = {
-        100: { mainMb: 24.7, srvWokenKib: 534.4, srvHotKib: 398.4, ckptKib: 30.85, diskKib: 188.0, cliKib: 8.35 },
-        1000: { mainMb: 247.0, srvWokenKib: 473.1, srvHotKib: 1372.2, ckptKib: 79.23, diskKib: 1044.5, cliKib: 5.88 },
-        10000: { mainMb: 2888.0, srvWokenKib: 533.8, srvHotKib: 13506.6, ckptKib: 79.48, diskKib: 9195.5, cliKib: 5.89 }
+        100: { mainMb: 24.7, srvWokenKib: 578.3, srvHotKib: 440.0, ckptKib: 30.85, diskKib: 188.0, cliKib: 8.35 },
+        1000: { mainMb: 247.0, srvWokenKib: 475.4, srvHotKib: 1377.9, ckptKib: 79.23, diskKib: 1048.0, cliKib: 5.88 },
+        10000: { mainMb: 2888.0, srvWokenKib: 506.5, srvHotKib: 13482.0, ckptKib: 79.48, diskKib: 9192.0, cliKib: 5.89 }
       }[N];
       const fmtKib = (k) => k >= 1024 ? `${(k / 1024).toFixed(2)} MiB` : `${k.toFixed(k < 10 ? 2 : 1)} KiB`;
       const heapLabel = simCat === "federated"
-        ? `100-Space CoHostedActorPool: 966.2 KiB COLD (9.66 KiB/space) • 5.37 MiB WARM (54.9 KiB/space) • 10.16 MiB disk`
+        ? `100-Space CoHostedActorPool: 1,010.0 KiB COLD (10.10 KiB/space) • 5.48 MiB WARM (56.1 KiB/space) • 10.16 MiB disk`
         : simCat === "client"
           ? `Client RebaseableOptimisticClient (K=50+4): ${fmtKib(heapStats.cliKib)} • Shared .wasm arena: 1.125 MiB (0 B growth) • Woken server: ${fmtKib(heapStats.srvWokenKib)}`
           : `Checkpoint-Woken Server Heap: ${fmtKib(heapStats.srvWokenKib)} (vs ${fmtKib(heapStats.srvHotKib)} unpruned HOT) • mat ckpt: ${fmtKib(heapStats.ckptKib)} • SQLite disk: ${fmtKib(heapStats.diskKib)}`;
       const mainHeapLabel = N === 10000 ? "2.69 GiB (2,888 MB) LunchPoll RSS / 24.7 MB 217-topic dump" : N === 1000 ? "~247 MB O(N) sub-piece heap + derived docs" : "24.7 MB (20,039 docs) for 217 topics";
-      const compiledMb = simCat === "federated" ? 5.37 : (heapStats.srvWokenKib + 1152) / 1024;
+      const compiledMb = simCat === "federated" ? 5.48 : (heapStats.srvWokenKib + 1152) / 1024;
       const mainPct = Math.min(100, Math.max(8, (Math.log10(heapStats.mainMb) / Math.log10(2888)) * 100));
       const compPct = Math.min(100, Math.max(3, (Math.log10(Math.max(compiledMb, 0.5)) / Math.log10(2888)) * 100));
 
       document.getElementById("sim-heap").innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="font-semibold">Retained Heap &amp; Memory Footprint (<code class="font-mono">--expose-gc</code>, <code class="font-mono">N = ${N.toLocaleString()}</code>)</div>
-          <span class="px-2 py-0.5 rounded-full badge-measured font-mono font-semibold">O(K) Flat • 0 B Burst Leak (322.4 MiB RSS @ 10k)</span>
+          <span class="px-2 py-0.5 rounded-full badge-measured font-mono font-semibold">O(K) Flat • 0 B Burst Leak (247.4 MiB RSS @ 10k)</span>
         </div>
         <div class="space-y-1.5">
           <div class="flex justify-between gap-2"><span>Current <code class="font-mono">main</code> baseline</span><span class="font-mono text-[var(--error)] font-semibold">${mainHeapLabel}</span></div>
