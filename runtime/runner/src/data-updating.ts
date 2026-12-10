@@ -1089,11 +1089,11 @@ function anchorValueAsEntity(
   // stored one's would, and nothing the write replaces reaches the
   // reference it stores. A writer that sets a list of objects therefore
   // reads nothing of the list it replaces, which is what lets an input
-  // witness hold for it. Without a context, the runtime's own frame, whose
-  // counter restarts with every runtime, keeps judging by the stored
-  // parent: there the index a fresh array's elements keep is what separates
-  // them from what another runtime anchors later. Above what the walk
-  // writes, the stored parent decides either way.
+  // witness hold for it. Without a context, as under the runtime's own
+  // frame, the stored parent keeps deciding: a fresh array's elements keep
+  // their index in the derivation, and a stored one's take ids seeded from
+  // the write (`frameAnchorIds()`). Above what the walk writes, the stored
+  // parent decides either way.
   while (path.length > 0) {
     const parent = { ...link, path: path.slice(0, -1) };
     const written = context === undefined
