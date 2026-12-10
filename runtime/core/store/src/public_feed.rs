@@ -15,6 +15,21 @@ pub enum Error {
     RetryCollision,
 }
 
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "Public rule storage failed: {error}"),
+            Self::Scope => formatter.write_str("Invalid public rule scope"),
+            Self::HopBound => formatter.write_str("Public rule hop bound exceeded"),
+            Self::RetryCollision => {
+                formatter.write_str("Public rule retry disagrees with the retained outcome")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
         Self::Database(error)
@@ -141,32 +156,44 @@ pub fn deliver(
     }
     change.check()?;
     let tx = db.transaction()?;
-    let digest = change.digest();
+    if let Some(outcome) = completed(&tx, change)? {
+        return Ok(outcome);
+    }
+    let outcome = admit(&tx, change)?;
+    record_completion(&tx, change, &outcome)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Retrieves a durable target result by the full retry key and content digest.
+pub fn completed(tx: &Transaction<'_>, change: &Change) -> Result<Option<Vec<u8>>> {
+    change.check()?;
     let retained: Option<(Vec<u8>, Vec<u8>)> = tx.query_row(
         "SELECT digest,outcome FROM row_public_inbox WHERE source=? AND position=? AND ordinal=?",
         params![change.source, change.position, change.ordinal],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
-    if let Some((stored, outcome)) = retained {
-        return if stored == digest {
-            Ok(outcome)
-        } else {
-            Err(Error::RetryCollision)
-        };
+    match retained {
+        Some((stored, _)) if stored != change.digest() => Err(Error::RetryCollision),
+        Some((_, outcome)) => Ok(Some(outcome)),
+        None => Ok(None),
     }
-    let outcome = admit(&tx, change)?;
+}
+
+/// Stores the outcome in the ordinary target admission transaction.
+pub fn record_completion(tx: &Transaction<'_>, change: &Change, outcome: &[u8]) -> Result<()> {
+    change.check()?;
     tx.execute(
         "INSERT INTO row_public_inbox VALUES(?,?,?,?,?)",
         params![
             change.source,
             change.position,
             change.ordinal,
-            digest,
+            change.digest(),
             outcome
         ],
     )?;
-    tx.commit()?;
-    Ok(outcome)
+    Ok(())
 }
 
 /// Records the acknowledged receipt only after the target transaction returns.

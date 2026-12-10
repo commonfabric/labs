@@ -6,6 +6,44 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub(super) fn check_catalog(db: &Connection, seeds: &BTreeMap<String, Program>) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS crr_catalog_scope (
+        workload TEXT PRIMARY KEY, private INTEGER NOT NULL, predict INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID",
+    )?;
+    let mut existing = tx.prepare("SELECT workload FROM crr_catalog_scope")?;
+    for name in existing.query_map([], |row| row.get::<_, String>(0))? {
+        if !seeds.contains_key(&name?) {
+            return Err(Failure::new(
+                409,
+                "A previously configured pattern is missing from the catalog",
+            ));
+        }
+    }
+    drop(existing);
+    for (id, program) in seeds {
+        tx.execute(
+            "INSERT INTO crr_catalog_scope VALUES(?,?,?) ON CONFLICT DO NOTHING",
+            params![id, program.private_space, program.predict],
+        )?;
+        let matches: bool = tx.query_row(
+            "SELECT private=?2 AND predict=?3 FROM crr_catalog_scope WHERE workload=?1",
+            params![id, program.private_space, program.predict],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            return Err(Failure::new(
+                409,
+                "Catalog partition or prediction mode differs from this store",
+            ));
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS crr_installed_patterns(

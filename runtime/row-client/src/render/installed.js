@@ -124,24 +124,47 @@ function verbForm({ name, args }, send) {
   return { node: form, box };
 }
 
-function mountAuthored(content, descriptor, send, fail) {
+function mountAuthored(content, descriptor, send, fail, invokeLocal) {
   const visible = element("section");
   visible.setAttribute("aria-label", "Pattern view");
   content.replaceChildren(visible);
   const verbs = new Map(descriptor.verbs.map(({ name, args }) => [name, args]));
+  const localForms = new Map();
+  const drafts = new Map();
   let state;
   let mounted;
   const host = {
-    permitsAction: () => state.canWrite,
+    permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
     saving: () => state.saving,
     // Authored forms keep native input values until their action is accepted.
-    getDraft: () => undefined,
-    setDraft: () => {},
-    action(verb, supplied, _key, reset) {
+    getDraft: (key, field) => drafts.get(key)?.get(field),
+    setDraft(key, field, value) {
+      if (typeof key !== "string") return;
+      if (value === undefined) {
+        const form = drafts.get(key);
+        form?.delete(field);
+        if (form?.size === 0) drafts.delete(key);
+      } else {
+        if (!drafts.has(key)) drafts.set(key, new Map());
+        drafts.get(key).set(field, value);
+      }
+    },
+    bindLocalForm(verb, reset) {
+      localForms.set(verb, reset);
+      return () => {
+        if (localForms.get(verb) === reset) localForms.delete(verb);
+      };
+    },
+    action(verb, supplied, _key, reset, local, child) {
+      if (local) {
+        invokeLocal?.(verb, supplied, reset);
+        return;
+      }
       const fields = verbs.get(verb);
       if (!fields) return;
       const args = Object.create(null);
       for (const { name, type, required } of fields) {
+        if (name === child?.owner) continue;
         const value = Object.hasOwn(supplied, name)
           ? supplied[name]
           : undefined;
@@ -158,6 +181,9 @@ function mountAuthored(content, descriptor, send, fail) {
           return;
         }
       }
+      if (child) {
+        args.$child = { site: child.site, key: child.key, token: child.token };
+      }
       send(verb, args, reset);
     },
   };
@@ -173,6 +199,9 @@ function mountAuthored(content, descriptor, send, fail) {
           host,
         );}
     },
+    resetLocalForm(verb) {
+      localForms.get(verb)?.();
+    },
     dispose() {
       mounted?.dispose();
       visible.remove();
@@ -180,9 +209,9 @@ function mountAuthored(content, descriptor, send, fail) {
   };
 }
 
-export function mountInstalled(content, descriptor, send, fail) {
+export function mountInstalled(content, descriptor, send, fail, invokeLocal) {
   if (Array.isArray(descriptor.template)) {
-    return mountAuthored(content, descriptor, send, fail);
+    return mountAuthored(content, descriptor, send, fail, invokeLocal);
   }
   const visible = element("section", undefined, "panel");
   visible.setAttribute("aria-label", "Pattern view");

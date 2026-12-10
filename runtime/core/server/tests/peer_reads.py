@@ -29,6 +29,7 @@ class Relay(socketserver.ThreadingTCPServer):
         self.target_port = target_port
         self.opens = 0
         self.bytes_forwarded = 0
+        self.bytes_to_source = 0
         self.tunnels = set()
         self.lock = threading.Lock()
         self.held = threading.Event()
@@ -68,6 +69,8 @@ class Tunnel(socketserver.BaseRequestHandler):
                         with self.server.lock:
                             (upstream if source is self.request else self.request).sendall(data)
                             self.server.bytes_forwarded += len(data)
+                            if source is self.request:
+                                self.server.bytes_to_source += len(data)
             except (OSError, ValueError):
                 return
             finally:
@@ -159,6 +162,13 @@ def measure_pushdown(relay, consumer, key, source_http, prefix, owner, host, mea
     assert counts[0] == counts[1], counts
     print(f"100 vs 10000 source rows: {counts[0]} (source metrics, records, encrypted bytes)")
 
+
+
+def wait_for_source_log(log, marker):
+    deadline = time.monotonic() + 5
+    while marker not in log.read_text():
+        assert time.monotonic() < deadline, marker
+        time.sleep(0.02)
 
 
 def query_at_position(peer, position):
@@ -260,14 +270,27 @@ def check(binary):
                 "SELECT generation,position FROM row_peer_event_basis WHERE event_id=?", (event_id,)
             ).fetchall() == [(1, 2)]
             assert db.execute("SELECT COUNT(*) FROM receipts WHERE event_id=?", (event_id,)).fetchone() == (1,)
+        wait_for_source_log(measured, "row-peer-watch started")
+        bytes_before_push = relay.bytes_to_source
         call(source_http, prefix + "/event", owner, {
             "id": str(uuid.uuid4()), "workload": "topics", "action": "file",
             "args": {"title": "New source position", "body": "Public fixture"},
         })
-        stale = {**framed, "event": {**event, "id": str(uuid.uuid4())}}
-        assert call(mirror[0], fenced_route, mirror[2], stale, status=409)[0] == {"kind": "stale"}
+        wait_for_source_log(measured, "row-peer-watch pushed base=2")
         previous = query_at_position(mirror, 3)
         assert previous["position"] == 3
+        assert relay.bytes_to_source == bytes_before_push, "Mirror changes must arrive unsolicited"
+        stale = {**framed, "event": {**event, "id": str(uuid.uuid4())}}
+        assert call(mirror[0], fenced_route, mirror[2], stale, status=409)[0] == {"kind": "stale"}
+        wait_for_source_log(measured, "row-peer-watch released")
+        assert call(*mirror)[0]["position"] == 3
+        relay.disconnect()
+        call(source_http, prefix + "/event", owner, {
+            "id": str(uuid.uuid4()), "workload": "topics", "action": "file",
+            "args": {"title": "Repair after a dropped stream", "body": "Public fixture"},
+        })
+        repaired = query_at_position(mirror, 4)
+        assert repaired["rows"][0]["7"] == "Repair after a dropped stream"
         grant_file.write_text(json.dumps(grants[1:2]))
         deadline = time.monotonic() + 5
         while True:
@@ -282,12 +305,12 @@ def check(binary):
             assert result == {"kind": "refused"}
             break
         denied_id = str(uuid.uuid4())
-        denied = {**framed, "position": 3, "event": {**event, "id": denied_id}}
+        denied = {**framed, "position": 4, "event": {**event, "id": denied_id}}
         call(mirror[0], fenced_route, mirror[2], denied, status=409)
         with sqlite3.connect(hosts[3] / "desk.sqlite") as db:
             assert db.execute("SELECT COUNT(*) FROM receipts WHERE event_id=?", (denied_id,)).fetchone() == (0,)
             assert db.execute("SELECT COUNT(*) FROM rows WHERE relation='topics'").fetchone() == (1,)
-        assert call(*two)[0]["position"] == 3
+        assert call(*two)[0]["position"] == 4
         # Re-authorize a new viewer statement in a later generation, then
         # ask the live consumer to accept a signed snapshot from the old one.
         grant_file.write_text(json.dumps(grants[1:]))

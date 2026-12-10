@@ -7,7 +7,10 @@ use commonfabric_row_server::public_mirror::{
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use super::{Proof, Response};
 
@@ -162,6 +165,7 @@ impl Confirmed {
 
 pub(super) struct Held {
     pub(super) binding: PublicBinding,
+    pub(super) watch: Arc<()>,
     pub(super) last_used: tokio::time::Instant,
     pub(super) revoked: bool,
     mirror: Mirror,
@@ -172,6 +176,7 @@ impl Held {
         Self {
             mirror: Mirror::new(binding.clone(), key, SKEW),
             binding,
+            watch: Arc::new(()),
             last_used: tokio::time::Instant::now(),
             revoked: false,
         }
@@ -210,10 +215,6 @@ impl Held {
             status: 200,
             result: value,
         })
-    }
-
-    pub(super) fn position(&mut self) -> Option<u64> {
-        Some(self.mirror.read(now()?).ok()?.0.position)
     }
 
     pub(super) fn confirm(&mut self, response: Response, position: u64) -> Option<Confirmed> {

@@ -3773,3 +3773,16 @@ The fixed port supplies the logical origin and cookie name. With
 installation and reports work counts. The default is a loopback HTTP listener
 with operator access disabled. These options belong to the experimental host
 in `runtime/core/server`.
+
+The compiled-row host's `CF_ROW_LOOPBACK_EFFECT_FIXTURE` setting enables a
+named test capability for one loopback endpoint and a dedicated fixture
+database. Its optional `pause_scheduled` field pauses automatic delivery
+while retaining ordinary durable admission. Restart fault tests use the field
+to verify queued work before enabling the worker. Regular fixture runs omit
+it.
+
+
+The local compiled-row host reads its startup artifacts from the catalog selected
+by `CF_ROW_CATALOG`. Its default is the catalog produced by the workspace build.
+The executable's `--catalog-path` prints the selection. On reopen, saved
+partition settings must match the catalog.

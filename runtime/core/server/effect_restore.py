@@ -112,3 +112,26 @@ def reconcile_effects(stage, current, journal, store):
         not matches(staged[key], row, key[1], key[0] in terminal) for key, row in recorded.items()
     ):
         raise ValueError("Staged effect recovery did not match the journal")
+
+
+def reconcile_scheduled_effects(stage, current):
+    name = "crr_scheduled_effect"
+    source_schema = schema(current, name)
+    if source_schema is None:
+        return
+    if not schema(stage, name):
+        stage.execute(source_schema[0])
+        stage.execute("CREATE INDEX IF NOT EXISTS crr_scheduled_pending "
+                      "ON crr_scheduled_effect(ingress) WHERE done=0")
+    columns = "id,workload,plan,endpoint,idempotent,ingress"
+    for record in current.execute(f"SELECT {columns} FROM crr_scheduled_effect"):
+        request = record[0]
+        if stage.execute("SELECT 1 FROM crr_outbox WHERE id=?", (request,)).fetchone() is None:
+            continue
+        stage.execute(f"INSERT INTO crr_scheduled_effect({columns}) VALUES(?,?,?,?,?,?) "
+                      "ON CONFLICT(id) DO NOTHING", record)
+        saved = stage.execute(f"SELECT {columns} FROM crr_scheduled_effect WHERE id=?", (request,)).fetchone()
+        if saved != record:
+            raise ValueError("Restored scheduled effect changed its installed sink")
+    stage.execute("UPDATE crr_scheduled_effect SET done=EXISTS("
+                  "SELECT 1 FROM crr_effect_response r WHERE r.id=crr_scheduled_effect.id)")

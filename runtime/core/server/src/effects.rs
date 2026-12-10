@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -34,6 +34,8 @@ struct Config {
     idempotent: bool,
     #[serde(default)]
     protected_ceiling: bool,
+    #[serde(default)]
+    pause_scheduled: bool,
 }
 
 /// The installed, origin-fixed text effect capability.
@@ -46,6 +48,8 @@ pub(crate) struct Fixture {
     pub(crate) protected: Label,
     gate: Arc<tokio::sync::Mutex<()>>,
     active: Mutex<Option<Active>>,
+    scheduled: Notify,
+    pause_scheduled: bool,
 }
 
 struct Active {
@@ -83,7 +87,13 @@ impl Fixture {
             protected,
             gate: Arc::default(),
             active: Mutex::default(),
+            scheduled: Notify::new(),
+            pause_scheduled: config.pause_scheduled,
         })
+    }
+
+    pub(crate) fn wake_scheduled(&self) {
+        self.scheduled.notify_one();
     }
 
     pub(crate) fn sink(&self) -> db_effects::Sink<'_> {
@@ -119,7 +129,7 @@ fn configured(app: &App) -> Result<Arc<Fixture>> {
         .ok_or_else(|| Failure::new(404, "Effect unavailable"))
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -222,47 +232,19 @@ pub(crate) async fn dispatch(
         }
         db_effects::Dispatch::Send(attempt) => attempt,
     };
-    let (cancel, mut cancelled) = watch::channel(false);
-    *fixture
-        .active
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(Active {
-        id: id.clone(),
-        actor,
-        cancel,
-    });
     let (send, receive) = mpsc::channel(8);
     let publish = attempt.stream_allowed;
     tokio::spawn(async move {
         let _gate = gate;
-        let current = id.clone();
-        let done: Result<()> = async {
-            let stopped = app.with_store(move |store| store.effect_cancelled(&current)).await?;
-            let mut write_started = false;
-            let outcome = if stopped {
-                db_effects::Outcome::Cancelled
-            } else {
-                let observed = tokio::select! {
-                    _ = cancelled.changed() => db_effects::Outcome::Cancelled,
-                    result = tokio::time::timeout(Duration::from_secs(5), connect(&fixture, &attempt, &send, &mut write_started)) =>
-                        result.ok().and_then(std::result::Result::ok).unwrap_or(db_effects::Outcome::Error),
-                };
-                match observed {
-                    db_effects::Outcome::Error | db_effects::Outcome::Cancelled if write_started && !fixture.idempotent =>
-                        db_effects::Outcome::Unknown,
-                    other => other,
-                }
-            };
-            let spec = fixture.clone();
-            let current = id.clone();
-            app.with_store(move |store| store.record_effect(&spec, &current, outcome)).await?;
-            app.with_store(move |store| store.finish_effect(&id)).await
-        }.await;
-        fixture
-            .active
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let done = execute_attempt(
+            &app,
+            &fixture,
+            id,
+            actor,
+            &attempt,
+            publish.then_some(&send),
+        )
+        .await;
         let _ = send
             .send(Ok(Frame::default()
                 .event(if done.is_ok() { "finished" } else { "failed" })
@@ -276,6 +258,93 @@ pub(crate) async fn dispatch(
     }
 }
 
+pub(crate) fn start_scheduled(app: &App) {
+    let Some(fixture) = app.effects.clone().filter(|value| !value.pause_scheduled) else {
+        return;
+    };
+    let app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = drain_scheduled(&app, &fixture).await {
+                eprintln!("Scheduled effect stopped safely: {}", error.message);
+            }
+            fixture.scheduled.notified().await;
+        }
+    });
+}
+
+async fn drain_scheduled(app: &App, fixture: &Arc<Fixture>) -> Result<()> {
+    loop {
+        let _gate = fixture.gate.lock().await;
+        let spec = fixture.clone();
+        let Some(dispatch) = app
+            .with_store(move |store| store.reserve_scheduled(&spec, now()))
+            .await?
+        else {
+            return Ok(());
+        };
+        let id = dispatch.id;
+        match dispatch.outcome {
+            db_effects::Dispatch::Refused => {}
+            db_effects::Dispatch::Finish { .. } => {
+                app.with_store(move |store| store.finish_effect(&id))
+                    .await?;
+            }
+            db_effects::Dispatch::Send(attempt) => {
+                execute_attempt(app, fixture, id, dispatch.actor, &attempt, None).await?;
+            }
+        }
+    }
+}
+
+async fn execute_attempt(
+    app: &App,
+    fixture: &Arc<Fixture>,
+    id: String,
+    actor: String,
+    attempt: &db_effects::Attempt,
+    send: Option<&FrameSender>,
+) -> Result<()> {
+    let (cancel, mut cancelled) = watch::channel(false);
+    *fixture
+        .active
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(Active {
+        id: id.clone(),
+        actor,
+        cancel,
+    });
+    let done = async {
+        let current = id.clone();
+        let stopped = app.with_store(move |store| store.effect_cancelled(&current)).await?;
+        let mut write_started = false;
+        let outcome = if stopped {
+            db_effects::Outcome::Cancelled
+        } else {
+            let observed = tokio::select! {
+                _ = cancelled.changed() => db_effects::Outcome::Cancelled,
+                result = tokio::time::timeout(Duration::from_secs(5), connect(fixture, attempt, send, &mut write_started)) =>
+                    result.ok().and_then(std::result::Result::ok).unwrap_or(db_effects::Outcome::Error),
+            };
+            match observed {
+                db_effects::Outcome::Error | db_effects::Outcome::Cancelled
+                    if write_started && !fixture.idempotent => db_effects::Outcome::Unknown,
+                other => other,
+            }
+        };
+        let spec = fixture.clone();
+        let current = id.clone();
+        app.with_store(move |store| store.record_effect(&spec, &current, outcome)).await?;
+        app.with_store(move |store| store.finish_effect(&id)).await
+    }.await;
+    fixture
+        .active
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
+    done
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Part {
@@ -286,7 +355,7 @@ enum Part {
 async fn connect(
     fixture: &Fixture,
     attempt: &db_effects::Attempt,
-    send: &FrameSender,
+    send: Option<&FrameSender>,
     write_started: &mut bool,
 ) -> std::result::Result<db_effects::Outcome, Box<dyn std::error::Error + Send + Sync>> {
     let mut socket = TcpStream::connect(fixture.endpoint).await?;
@@ -303,7 +372,9 @@ async fn connect(
                     return Ok(db_effects::Outcome::Error);
                 }
                 text.push_str(&chunk);
-                if attempt.stream_allowed {
+                if attempt.stream_allowed
+                    && let Some(send) = send
+                {
                     let _ = send
                         .send(Ok(Frame::default()
                             .event("chunk")

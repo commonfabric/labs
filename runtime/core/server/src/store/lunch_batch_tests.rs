@@ -122,6 +122,7 @@ fn run(
             sender
                 .try_send(Admission {
                     fence: None,
+                    incoming: None,
                     token: Some(token(voter)),
                     event,
                     reply,

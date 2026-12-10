@@ -134,6 +134,13 @@ impl SpaceIdentity {
         encode(cause, |bytes| hash.update(bytes));
         Id(hash.finalize().into_bytes().into())
     }
+
+    /// Checks an opaque identifier against its canonical cause.
+    pub fn verifies(&self, cause: &Cause<'_>, id: &Id) -> bool {
+        let mut hash = self.0.clone();
+        encode(cause, |bytes| hash.update(bytes));
+        hash.verify_slice(id.as_bytes()).is_ok()
+    }
 }
 
 fn encode(cause: &Cause<'_>, mut out: impl FnMut(&[u8])) {

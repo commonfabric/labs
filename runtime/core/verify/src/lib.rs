@@ -63,6 +63,37 @@ impl<'a> VerifiedProgram<'a> {
     }
 }
 
+/// An immutable decoded scalar module and the digest of its canonical bytes.
+pub struct InstalledProgram {
+    program: Program,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum InstallError {
+    Encoding(commonfabric_core_ir::function::codec::Error),
+    Verification(Rejection),
+}
+
+impl InstalledProgram {
+    /// Strictly decodes and verifies once. Entry lookups reuse that verification.
+    pub fn install(bytes: &[u8]) -> Result<Self, InstallError> {
+        use commonfabric_core_ir::function::codec;
+        let program = codec::decode(bytes).map_err(InstallError::Encoding)?;
+        verify_program(&program).map_err(InstallError::Verification)?;
+        let digest = codec::hash(&program).map_err(InstallError::Encoding)?;
+        Ok(Self { program, digest })
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn entry(&self, id: FunctionId) -> Option<VerifiedFunction<'_>> {
+        VerifiedProgram(&self.program.functions).entry(id)
+    }
+}
+
 /// Checks a standalone function, with no callable function table.
 pub fn verify(function: &Function) -> Result<VerifiedFunction<'_>, Rejection> {
     Verifier::new(&[]).function(function)?;

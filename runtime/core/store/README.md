@@ -70,9 +70,12 @@ single-scan gate remain open.
 
 The portable `image::Relation` stores columns in 256-slot chunks. A persistent
 identifier map resolves live rows to slots. Deletion retires a slot. A change
-copies the touched field chunk and its index path, and preserves other chunks
-and immutable values by reference. The same image tests run natively and in
-WebAssembly.
+copies the touched field chunk and its index path, and preserves other chunks by
+reference. Scalar chunks store fixed-width tags and bits, including exact
+integer and floating-point representations. String chunks pack UTF-8 bytes with
+end offsets and separate presence bits. A chunk that needs mixed or structured
+values shares immutable JSON cells by reference. The same image tests run
+natively and in WebAssembly.
 
 The native host keeps the most recently demanded partition image. Full reads and
 handler scans load rows, while keyed cold reads and bounded SQL windows continue
@@ -80,5 +83,5 @@ to use indexes. A batch starts with a private root and publishes it after the
 SQLite commit. The next Lunch Poll recomputation uses this new revision without
 rescanning the row table. A scope change, revision mismatch, offline upgrade or
 reopening discards the cached root. Cold loading and JSON materialization still
-run on the store thread. Typed fixed-width columns, cached reference targets,
+run on the store thread. Typed SQLite storage, cached reference targets,
 concurrent host readers and accounting for allocator overhead remain open.

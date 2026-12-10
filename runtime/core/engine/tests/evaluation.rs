@@ -189,3 +189,35 @@ fn public_exports_require_an_executable_bounded_storage_window() {
         .remove("limit");
     assert!(installed(&plan).public_export_schema("rows").is_none());
 }
+
+#[test]
+fn scheduled_intent_exists_only_after_a_successful_public_handler() {
+    let proposal = json!({"op":"schedule","sink":"loopback","site":"a".repeat(64),"payload":{"$":"arg","name":"text"}});
+    let mut plan = json!({
+        "tables":{"messages":{"fields":{"text":"string"},"read":"all","write":"writer"}},
+        "events":{"send":[proposal.clone(),{"op":"require","test":{"$":"arg","name":"ok"}}]},
+        "view":{"$":"rows","table":"messages"}
+    });
+    let mut turn = request("event", plan.clone(), json!({}), "ada", "writer");
+    turn["event"] = json!("send");
+    turn["args"] = json!({"ok":true,"text":"explicit"});
+    assert_eq!(
+        evaluate(turn.clone())["scheduledEffect"],
+        json!({"site":"a".repeat(64),"payload":"explicit"})
+    );
+    for (okay, text) in [(false, json!("explicit")), (true, json!(15))] {
+        turn["args"] = json!({"ok":okay,"text":text});
+        let refused = evaluate(turn.clone());
+        assert_eq!(refused["ok"], false);
+        assert!(refused.get("scheduledEffect").is_none());
+    }
+    let valid = plan.clone();
+    plan["tables"]["messages"]["read"] = json!("issuer");
+    assert!(CompiledPlan::compile(plan).is_err());
+    let mut plan = valid.clone();
+    plan["events"]["send"] = json!([{"op":"if","test":true,"then":[proposal.clone()],"else":[]}]);
+    assert!(CompiledPlan::compile(plan).is_err());
+    let mut plan = valid;
+    plan["events"]["send"][0]["payload"] = json!({"$":"actor"});
+    assert!(CompiledPlan::compile(plan).is_err());
+}

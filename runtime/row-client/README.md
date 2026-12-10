@@ -58,19 +58,20 @@ generated forms.
 
 ## Templates and Topics search
 
-Lunch Poll and Home declare their screens in the same TSX sources that define
+All four workloads declare their screens in the same TSX sources that define
 their durable behavior. The server returns the verified template descriptor in
-`/api/first`. The browser uses its scalar, conditional, keyed-list, and verb
-bindings without loading the built-in template bundle. The executable plan and
-its stored identity are independent of the display descriptor.
+`/api/first`. The browser uses scalar, conditional, keyed-list, and verb
+bindings without loading the legacy layout bundle. The executable plan and its
+stored identity are independent of the display descriptor.
 
-FabriChat and Topics use the built-in templates while their client behavior is
-being moved to source. FabriChat needs session-local thread selection, nested
-keyed lists selected by the parent row, server-authorized room labels, and a
-reply form with a bound root message ID. Topics needs a source template
-interface for the authorized maintained search feed, transient board selection,
-and older linked topic detail. The browser smoke checks these existing paths
-alongside the authored screens. Existing `cf-*` component bindings remain
+FabriChat and Topics use the fixed, host-provided presentation adapters in
+`src/render/presentation.js`. FabriChat uses the authorized room label and local
+thread selection, and mounts replies for the open thread. Topics uses local
+selection and its existing authenticated public search and older-topic detail
+endpoints. These capabilities are limited to the corresponding built-in catalog
+entries. Installed templates can bind their verified projections and verbs. The
+adapter verifier bounds template nesting. A large open FabriChat thread still
+shows its full authorized reply list. Existing `cf-*` component bindings remain
 separate milestone work.
 
 A fresh profile can open `?role=reader` for a read-only session. Readers can

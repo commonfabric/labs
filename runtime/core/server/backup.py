@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 
-from effect_restore import reconcile_effects
+from effect_restore import reconcile_effects, reconcile_scheduled_effects
 from label_restore import reconcile_labels
 
 
@@ -72,6 +72,29 @@ def preserve_peer_generations(primary, stage):
 
 
 
+def preserve_public_rule_receipts(primary, stage):
+    if primary.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='row_public_inbox'"
+    ).fetchone() is None:
+        return
+    stage.execute("""
+        CREATE TABLE IF NOT EXISTS row_public_inbox (
+            source TEXT NOT NULL, position INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+            digest BLOB NOT NULL, outcome BLOB NOT NULL, PRIMARY KEY(source,position,ordinal)
+        ) STRICT, WITHOUT ROWID
+    """)
+    for source, position, ordinal, digest, outcome in primary.execute("SELECT * FROM row_public_inbox"):
+        key = (source, position, ordinal)
+        staged = stage.execute(
+            "SELECT digest,outcome FROM row_public_inbox WHERE source=? AND position=? AND ordinal=?", key
+        ).fetchone()
+        if staged is not None and staged != (digest, outcome):
+            raise ValueError("Public rule receipt disagrees with the current target")
+        if staged is None:
+            stage.execute("INSERT INTO row_public_inbox VALUES(?,?,?,?,?)", (*key,digest,outcome))
+
+
+
 def restore(snapshot, database, *, binary):
     database = database.resolve(strict=True)
     if os.path.samefile(snapshot, database) or database.stat().st_nlink != 1:
@@ -102,7 +125,9 @@ def restore(snapshot, database, *, binary):
                 with stage:
                     reconcile_labels(stage, dst, journal, store)
                     reconcile_effects(stage, dst, journal, store)
+                    reconcile_scheduled_effects(stage, dst)
                     preserve_peer_generations(dst, stage)
+                    preserve_public_rule_receipts(dst, stage)
                     stage.execute(
                         "UPDATE writer_meta SET generation=?,epoch=?,reserved=? WHERE singleton=1",
                         (generation + 1, epoch, high),

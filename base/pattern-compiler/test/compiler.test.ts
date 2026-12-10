@@ -2,6 +2,7 @@ import { assert, assertEquals } from "@std/assert";
 import { describe, it } from "@commonfabric/test-support/test";
 import { fromFileUrl } from "@std/path";
 import { compilePattern } from "../src/compile.ts";
+import { parseFieldLock } from "../src/field-lock.ts";
 
 const fixture = new URL("./fixtures/public-message-count.ts", import.meta.url);
 
@@ -90,6 +91,45 @@ describe("compilePattern", () => {
     }
   });
 
+  it("emits the locked loopback site only from an explicit public opt-in", async () => {
+    const source = new URL("./fixtures/loopback-effect.ts", import.meta.url);
+    const lock = parseFieldLock(JSON.parse(
+      await Deno.readTextFile(
+        new URL("./fixtures/loopback-effect.lock.json", import.meta.url),
+      ),
+    ));
+    const unlocked = compilePattern(fromFileUrl(source));
+    assert(!unlocked.ok);
+    assertEquals(
+      unlocked.diagnostics[0].message,
+      "Lock the effect site in send before emitting a plan",
+    );
+    const compiled = compilePattern(fromFileUrl(source), lock);
+    assert(compiled.ok, JSON.stringify(compiled));
+    const effect = lock.declarations?.find(({ path }) => path[0] === "effect");
+    assert(effect);
+    assertEquals(compiled.plan.events.send.at(-1), {
+      op: "schedule",
+      sink: "loopback",
+      site: effect.id,
+      payload: { $: "trim", value: { $: "arg", name: "text" } },
+    });
+    await withSource(
+      (text) =>
+        text.replace(
+          "scheduleLoopback(message);",
+          "if (message !== '') scheduleLoopback(message);",
+        ),
+      (path) => {
+        const invalid = compilePattern(path, lock);
+        assert(!invalid.ok);
+        assertEquals(invalid.diagnostics[0].code, "FieldLock");
+        assert(invalid.diagnostics[0].message.includes("top level"));
+      },
+      source,
+    );
+  });
+
   it("preserves issuer-only scope and conditional writes", () => {
     const source = new URL("./fixtures/private-drafts.ts", import.meta.url);
     const result = compilePattern(fromFileUrl(source));
@@ -138,7 +178,7 @@ describe("compilePattern", () => {
 
   it("compiles a pure helper by symbol regardless of its name or placement", async () => {
     const source = new URL(
-      "../../../row-patterns/playable/fabrichat.ts",
+      "../../../row-patterns/playable/fabrichat.tsx",
       import.meta.url,
     );
     const baseline = compilePattern(fromFileUrl(source));
@@ -163,7 +203,7 @@ describe("compilePattern", () => {
 
   it("lowers the named Integer field used to order authored messages", () => {
     const source = new URL(
-      "../../../row-patterns/playable/fabrichat.ts",
+      "../../../row-patterns/playable/fabrichat.tsx",
       import.meta.url,
     );
     const result = compilePattern(fromFileUrl(source));
@@ -179,7 +219,7 @@ describe("compilePattern", () => {
 
   it("rejects inherited properties on a row returned by find", async () => {
     const source = new URL(
-      "../../../row-patterns/playable/fabrichat.ts",
+      "../../../row-patterns/playable/fabrichat.tsx",
       import.meta.url,
     );
     await withSource(
@@ -219,7 +259,7 @@ describe("compilePattern", () => {
 
   it("refuses to re-read an inlined capture after its table changed", async () => {
     const source = new URL(
-      "../../../row-patterns/playable/topics.ts",
+      "../../../row-patterns/playable/topics.tsx",
       import.meta.url,
     );
     await withSource(

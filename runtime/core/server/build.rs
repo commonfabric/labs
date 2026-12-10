@@ -1,4 +1,4 @@
-//! Compiles the authored workload before the server embeds and verifies it.
+//! Packages the default demo catalog as an external compiler artifact.
 
 use std::{env, fs, path::PathBuf, process::Command};
 
@@ -91,6 +91,19 @@ fn main() {
                 .unwrap_or_else(|| panic!("{workload} artifact lacks {key}"));
             fs::write(out_dir.join(filename), output.to_string())
                 .expect("Write the compiler output to OUT_DIR");
+        }
+        if let Some(predecessors) = entry
+            .get_mut("predecessors")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for predecessor in predecessors {
+                let path =
+                    repository.join(predecessor["path"].as_str().expect("Read predecessor path"));
+                println!("cargo:rerun-if-changed={}", path.display());
+                predecessor["artifact"] =
+                    serde_json::from_slice(&fs::read(path).expect("Read retained predecessor"))
+                        .expect("Parse retained predecessor");
+            }
         }
         entry["file"] = source.into();
         entry["artifact"] = artifact;

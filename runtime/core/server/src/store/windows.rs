@@ -139,6 +139,23 @@ mod tests {
     }
 
     #[test]
+    fn bound_export_refuses_a_different_installed_plan_digest() {
+        let temporary = TempDirectory::new();
+        let mut store = board(&temporary.0.join("bound.sqlite"), 50);
+        let digest = store.programs["topics"].digest.clone();
+        assert!(
+            store
+                .public_export("topics", "topics", &digest, "reader", false)
+                .is_ok()
+        );
+        assert!(
+            store
+                .public_export("topics", "topics", "stale-digest", "reader", false)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn indexed_board_window_matches_recomputation_with_constant_statement_steps() {
         let mut costs = Vec::new();
         for size in [100, 1_000, 10_000] {

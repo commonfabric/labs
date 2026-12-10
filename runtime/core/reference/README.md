@@ -30,8 +30,19 @@ input and output validation at the row boundary. Its operands carry empty
 confidentiality labels because the playable engine enforces its own row-level
 permissions and does not yet supply per-value CFC labels to the interpreter.
 
-A canonical plan codec, hash validation, optional and union guards, locals,
-relations, staged effects, and policy verification remain separate work.
+The scalar-function section has canonical bytes independent of JSON plans.
+`function::codec` puts the versioned header and function table first. Lists and
+indexes use minimal unsigned LEB128. Integer constants use ZigZag encoding,
+binary64 constants use eight big-endian bytes with one canonical NaN, and string
+constants use the extended UTF-8 storage format. The decoder refuses overlong
+encodings, invalid UTF-8, truncated sections, and trailing bytes. It preserves
+unpaired surrogates distinctly from the replacement character.
+
+`InstalledProgram::install` decodes and verifies the section once and computes
+its SHA-256 digest. The JSON row-plan adapter uses these immutable installed
+modules for its scalar primitives. Canonical relational-plan sections, plan hash
+validation, optional and union guards, locals, staged effects, and policy
+verification for the portable reference remain open.
 
 Run both builds from `runtime/core`.
 

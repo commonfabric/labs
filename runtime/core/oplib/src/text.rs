@@ -45,6 +45,42 @@ impl Text {
         Self { bytes, ascii }
     }
 
+    /// Decodes the canonical stored representation, preserving unpaired surrogates.
+    pub fn from_index_key(bytes: &[u8]) -> Result<Self, Fault> {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Ok(Self::from(text));
+        }
+        let mut units = Vec::new();
+        let mut remaining = bytes;
+        loop {
+            match std::str::from_utf8(remaining) {
+                Ok(text) => {
+                    units.extend(text.encode_utf16());
+                    break;
+                }
+                Err(invalid) => {
+                    let (prefix, suffix) = remaining.split_at(invalid.valid_up_to());
+                    units.extend(
+                        std::str::from_utf8(prefix)
+                            .map_err(|_| Fault::Syntax)?
+                            .encode_utf16(),
+                    );
+                    let [0xed, middle @ 0xa0..=0xbf, end @ 0x80..=0xbf, rest @ ..] = suffix else {
+                        return Err(Fault::Syntax);
+                    };
+                    units.push(0xd000 | (u16::from(middle & 0x3f) << 6) | u16::from(end & 0x3f));
+                    remaining = rest;
+                }
+            }
+        }
+        let text = Self::from_utf16(&units);
+        if text.index_key() == bytes {
+            Ok(text)
+        } else {
+            Err(Fault::Syntax)
+        }
+    }
+
     /// Returns the storage bytes, which also serve as the binary index key.
     pub fn index_key(&self) -> &[u8] {
         &self.bytes

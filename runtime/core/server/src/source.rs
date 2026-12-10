@@ -70,6 +70,24 @@ pub(crate) fn describe(id: &str, program: &Program) -> Value {
     })
 }
 
+pub(crate) fn navigation(
+    shell: &str,
+    programs: &std::collections::BTreeMap<String, Program>,
+) -> String {
+    use std::fmt::Write;
+    let mut links = String::new();
+    for (id, program) in programs {
+        // Catalog IDs have already passed the slug check. Titles are operator text.
+        write!(
+            &mut links,
+            r##"<a href="#{id}" data-workload="{id}">{}</a>"##,
+            escape(title(id, program))
+        )
+        .expect("write HTML string");
+    }
+    shell.replacen("<!-- startup patterns -->", &links, 1)
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -97,6 +115,7 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
         })
         .await?;
     let title = escape(&title);
+    let file = escape(&file);
     Ok(Html(format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

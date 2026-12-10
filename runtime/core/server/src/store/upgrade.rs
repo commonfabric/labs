@@ -418,7 +418,29 @@ fn check_row_shape_dependencies(
     Ok(())
 }
 
-fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<()> {
+fn owned_delete_only(event: &Value, plan: &Value) -> bool {
+    let Some([instruction]) = event.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    if instruction["op"] != "delete" || instruction.get("when").is_some() {
+        return false;
+    }
+    let Some(table) = instruction["table"].as_str() else {
+        return false;
+    };
+    let key = &instruction["key"];
+    let actor = |value: &Value| value == &json!({"$":"actor"});
+    match plan["tables"][table]["write"].as_str() {
+        Some("self") => actor(key),
+        Some("issuer") if key["$"] == "key" => {
+            matches!(key["parts"].as_array().map(Vec::as_slice), Some([principal, suffix])
+                if actor(principal) && suffix["$"] == "arg" && suffix["name"].is_string())
+        }
+        _ => false,
+    }
+}
+
+fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<Vec<String>> {
     if old.plan["view"] != new.plan["view"]
         || old.predict != new.predict
         || old.private_space != new.private_space
@@ -467,15 +489,35 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
     let mut new_events = new.plan["events"].clone();
     strip_changed_fields(&mut old_events, &from)?;
     strip_changed_fields(&mut new_events, &to)?;
-    if old_events != new_events {
+    let old_events = old_events
+        .as_object()
+        .ok_or_else(|| refused("The installed event interface is invalid"))?;
+    let new_events = new_events
+        .as_object()
+        .ok_or_else(|| refused("The candidate event interface is invalid"))?;
+    if old_events
+        .iter()
+        .any(|(name, event)| new_events.get(name) != Some(event))
+    {
         return Err(refused(
             "The upgrade changes an exported event or allocation site",
         ));
     }
+    let mut added = Vec::new();
+    for (name, event) in new_events {
+        if !old_events.contains_key(name) {
+            if !changes.is_empty() || !owned_delete_only(event, &new.plan) {
+                return Err(refused(
+                    "An added event must only delete one actor-owned row",
+                ));
+            }
+            added.push(name.clone());
+        }
+    }
     if old.plan["initial"] != new.plan["initial"] {
         return Err(refused("The upgrade changes a fixture seed"));
     }
-    Ok(())
+    Ok(added)
 }
 
 pub(super) fn install(db: &Connection) -> Result<()> {
@@ -501,12 +543,22 @@ pub(super) fn install(db: &Connection) -> Result<()> {
 
 impl Artifact {
     pub(crate) fn verified_program(&self, private_space: bool, predict: bool) -> Result<Program> {
+        self.verified_presentation(private_space, predict, None)
+    }
+
+    pub(crate) fn verified_presentation(
+        &self,
+        private_space: bool,
+        predict: bool,
+        trusted: Option<&str>,
+    ) -> Result<Program> {
         let mut program = Program::load(self.plan.clone(), private_space, predict)
             .and_then(|program| program.with_collection_layouts(&self.collections.to_string()))
             .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
             .with_field_lock(&self.field_lock.to_string())?;
         if let Some(display) = &self.display {
-            crate::template::check_display(display, &program.plan)?;
+            program.child_bindings =
+                crate::template::check_display(display, &program.plan, trusted)?;
         }
         program.source = self.source.as_deref().map(Into::into);
         program.display = self.display.clone().unwrap_or_default().into();
@@ -514,7 +566,52 @@ impl Artifact {
     }
 
     fn program(&self, installed: &Program) -> Result<Program> {
-        self.verified_program(installed.private_space, installed.predict)
+        let candidate = self.verified_presentation(
+            installed.private_space,
+            installed.predict,
+            installed.display["template"][0]["presentation"].as_str(),
+        )?;
+        if candidate.child_bindings != installed.child_bindings {
+            return Err(refused("The upgrade changes a child owner binding"));
+        }
+        Ok(candidate)
+    }
+}
+
+impl Program {
+    pub(crate) fn packaged_upgrade(&self) -> Result<Artifact> {
+        Ok(serde_json::from_str(&serialized(self)?)?)
+    }
+
+    pub(crate) fn add_predecessor(&mut self, digest: &str, prior: Program) -> Result<()> {
+        if digest != prior.digest || prior.digest == self.digest {
+            return Err(refused(
+                "A retained plan does not match its predecessor digest",
+            ));
+        }
+        let old = check_lock(
+            prior
+                .field_lock
+                .as_ref()
+                .ok_or_else(|| refused("The predecessor has no field lock"))?,
+            &prior,
+        )?;
+        let new = check_lock(
+            self.field_lock
+                .as_ref()
+                .ok_or_else(|| refused("The current plan has no field lock"))?,
+            self,
+        )?;
+        let changes = compare(&old, &new)?;
+        check_interfaces(&prior, self, &changes)?;
+        if self
+            .predecessors
+            .insert(prior.digest.clone(), prior)
+            .is_some()
+        {
+            return Err(refused("Duplicate retained predecessor digest"));
+        }
+        Ok(())
     }
 }
 
@@ -523,6 +620,8 @@ fn serialized(program: &Program) -> Result<String> {
         "plan": program.plan,
         "collections": program.layout_source,
         "fieldLock": program.field_lock.as_ref().ok_or_else(|| refused("The installed plan has no field lock"))?,
+        "source": program.source.as_deref(),
+        "display": program.display.as_ref(),
     }).to_string())
 }
 
@@ -557,6 +656,23 @@ pub(super) fn restore_programs(
                 ));
             }
             *program = updated;
+        } else if !program.predecessors.is_empty() {
+            let mut select =
+                db.prepare("SELECT DISTINCT plan_hash FROM spaces WHERE workload=?1")?;
+            let digests = select
+                .query_map([workload], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            match digests.as_slice() {
+                [] => {}
+                [digest] if *digest == program.digest => {}
+                [digest] => {
+                    let prior = program.predecessors.get(digest).ok_or_else(|| {
+                        refused("The database requires an unavailable predecessor plan")
+                    })?;
+                    *program = prior.clone();
+                }
+                _ => return Err(refused("A workload has conflicting installed plan digests")),
+            }
         }
     }
     Ok(())
@@ -706,7 +822,7 @@ impl Store {
         let mut next = artifact.program(old)?;
         let next_lock = check_lock(&artifact.field_lock, &next)?;
         let changes = compare(&old_lock, &next_lock)?;
-        check_interfaces(old, &next, &changes)?;
+        let added_events = check_interfaces(old, &next, &changes)?;
         next.windows = old.windows.clone();
         let tx = self
             .db
@@ -722,7 +838,7 @@ impl Store {
                 "The database does not contain one installed plan for this workload",
             ));
         }
-        if !changes.is_empty() {
+        if !changes.is_empty() || !added_events.is_empty() {
             let carries_policy: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
                       OR EXISTS(SELECT 1 FROM crr_view_grant)
@@ -733,7 +849,7 @@ impl Store {
             )?;
             if carries_policy {
                 return Err(refused(
-                    "Field migrations in a labeled database require a verified migration function",
+                    "A labeled database requires a verified migration function",
                 ));
             }
         }
@@ -780,6 +896,7 @@ impl Store {
             "lockRevision": next_lock.revision,
             "instances": instances,
             "rewrittenRows": updated,
+            "addedEvents": added_events,
             "retainedFields": retired,
             "throughBatch": boundary,
         });

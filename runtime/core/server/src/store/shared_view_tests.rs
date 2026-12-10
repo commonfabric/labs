@@ -66,6 +66,7 @@ impl Viewer {
         let (reply, _) = oneshot::channel();
         let admission = Admission {
             fence: None,
+            incoming: None,
             token: Some(self.token.clone()),
             event: Event {
                 id,

@@ -51,3 +51,27 @@ injection, automated dispatch ticks and timing shaping, response verbs, and
 every-step crash qualification remain separate. Requests from derived values,
 including embeddings, still require the ruling listed in
 [Labels and policy](../../../docs/specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+
+## Scheduling from an installed handler
+
+An authored public handler can explicitly call `scheduleLoopback(text)` with one
+site assigned in its field lock. The prototype accepts literal text, handler
+input, and trimming of either. The verifier refuses dynamic sinks, nested
+schedules, and plans with actor-restricted relations. The server restricts
+dispatch to a dedicated fixture database and the configured loopback endpoint.
+
+The handler's ordinary event commit stages its row changes, receipt, and effect
+intent in one SQLite transaction. The receipt returns the opaque effect ID. The
+automatic worker wakes after that transaction commits or on host startup. It
+checks the current writer role, installed plan digest, sink binding, deadline,
+and current ceiling again before reserving a send. The existing authenticated
+status endpoint returns the final outcome. Scheduled effects use durable status
+delivery, while the direct fixture route also offers a live stream.
+
+The fixture tests kill the writer before commit, after durable enqueue, around
+reservation and egress journaling, and around final delivery. The socket test
+also interrupts a sent request. Idempotent sends reuse their key, and an
+ambiguous non-idempotent send reaches an unknown outcome without another send.
+Restore preserves the binding of effects represented in the irreversible
+journal. Dynamic connector credentials, external destinations, private derived
+values, and response-handler integration remain open.

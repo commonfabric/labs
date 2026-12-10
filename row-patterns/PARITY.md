@@ -22,6 +22,11 @@ grants.
 
 ## Original test inventory
 
+The case audits cover [Lunch Poll](LUNCH-POLL-PARITY.md),
+[FabriChat](FABRICHAT-PARITY.md), [Home](HOME-PARITY.md), and
+[Topics](TOPICS-PARITY.md). The [lifecycle audit](LIFECYCLE-PARITY.md) records
+what predecessor selection and atomic migration verify.
+
 Run `deno run --allow-read row-patterns/parity-inventory.ts` from the repository
 root to list the original unit and named browser-test files. The report marks
 the files with a concrete partial counterpart. Every remaining file has no

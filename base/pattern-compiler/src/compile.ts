@@ -1,9 +1,9 @@
 /** Checks authored row workload source without executing it. */
 
 import ts from "typescript";
-import { fromFileUrl } from "@std/path";
+import { dirname, fromFileUrl, join } from "@std/path";
 import type { TemplateNode } from "./template.ts";
-import { permitted, prototype } from "./authoring-modules.ts";
+import { childImport, permitted, prototype } from "./authoring-modules.ts";
 import { type Collections, deriveAppendCollections } from "./collections.ts";
 import { type InputDescriptor, Lowering, type Plan, Refusal } from "./lower.ts";
 import {
@@ -77,6 +77,12 @@ export function compilePattern(
   const sourcePath = ts.sys.resolvePath(path);
   host.resolveModuleNames = (names, containingFile) =>
     names.map((name) => {
+      if (containingFile === sourcePath && childImport.test(name)) {
+        const file = join(dirname(containingFile), name);
+        return host.fileExists(file)
+          ? { resolvedFileName: file, extension: ts.Extension.Tsx }
+          : undefined;
+      }
       const target = permitted.get(name);
       return target &&
           (name !== "./authoring.ts" || containingFile === prototype)

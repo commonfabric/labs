@@ -97,6 +97,12 @@ def check(server, mount):
         assert summary["receipts"] == [{"count": 3, "status": 200}]
         poll = next(row for row in summary["instances"] if row["workload"] == "lunch_poll")
         assert poll["revision"] == committed["revision"] and poll["rows"] == 12
+        standalone = subprocess.check_output(
+            ["deno", "task", "--cwd", "runtime/state-inspector", "inspect",
+             "summary", database, "--json"],
+            text=True,
+        )
+        assert json.loads(standalone) == summary
         assert before == hashlib.sha256(database.read_bytes()).digest()
         spaces = directory / "spaces"
         spaces.mkdir()

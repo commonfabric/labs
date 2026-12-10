@@ -4,15 +4,28 @@
     "title": "Lunch Poll",
     "source": "row-patterns/playable/lunch_poll.tsx",
     "private": false,
-    "predict": true
+    "predict": true,
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/lunch_poll-v2.json",
+        "digest": "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d"
+      }
+    ]
   },
   {
     "id": "fabrichat",
     "title": "FabriChat",
     "private": false,
-    "predict": false
+    "predict": false,
+    "source": "row-patterns/playable/fabrichat.tsx"
   },
-  { "id": "topics", "title": "Topics", "private": false, "predict": false },
+  {
+    "id": "topics",
+    "title": "Topics",
+    "private": false,
+    "predict": false,
+    "source": "row-patterns/playable/topics.tsx"
+  },
   {
     "id": "home",
     "title": "Home",

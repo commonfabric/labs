@@ -62,9 +62,23 @@ export type LocalRowLink = string;
 export declare function template<Model, Verbs, Element>(
   render: (values: Model, verbs: Verbs) => Element,
 ): Element;
+export declare function template<Model, Verbs, Element>(
+  presentation: "fabrichat" | "topics",
+  render: (values: Model, verbs: Verbs) => Element,
+): Element;
 
 /** Binds a template form's named string fields to an exported verb. */
-export declare function submit<Event>(verb: (event: Event) => void): () => void;
+export declare function submit<Event>(
+  verb: (event: Event) => void,
+  bindings?: Partial<Event>,
+): () => void;
+
+/** Applies a row-owned child at a keyed occurrence of a kept projection. */
+export declare function childPattern<Row, Verbs, Element>(
+  verb: string | ((...args: never[]) => unknown),
+  ownerArgument: string,
+  render: (item: Row, verbs: Verbs) => Element,
+): (input: { item: Row; key?: string }) => Element;
 
 /** Schedules the opt-in local fixture connector at the handler's locked site. */
 export declare function scheduleLoopback(payload: string): void;

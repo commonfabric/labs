@@ -17,7 +17,7 @@ import {
 } from "../src/field-lock.ts";
 
 const chat = new URL(
-  "../../../row-patterns/playable/fabrichat.ts",
+  "../../../row-patterns/playable/fabrichat.tsx",
   import.meta.url,
 );
 const lockFile = new URL(
@@ -67,7 +67,7 @@ describe("field lock", () => {
     const baseline = compilePattern(fromFileUrl(chat), lock);
     assert(baseline.ok, JSON.stringify(baseline));
     const source = await Deno.readTextFile(chat);
-    const file = await Deno.makeTempFile({ suffix: ".ts" });
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
     try {
       await Deno.writeTextFile(file, source.replaceAll("sequence", "position"));
       const unlocked = compilePattern(file, lock);

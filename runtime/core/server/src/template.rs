@@ -2,6 +2,7 @@
 
 use crate::{Failure, Result};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 const TAGS: &[&str] = &[
     "a", "article", "button", "div", "form", "h2", "h3", "input", "label", "li", "ol", "option",
@@ -58,13 +59,206 @@ fn local_link(value: &Value) -> bool {
     }
 }
 
+fn projected(name: &str, presentation: &str, row: bool) -> bool {
+    let fields: &[&str] = match (presentation, row) {
+        ("fabrichat", false) => &["room", "hasMessages", "threads", "messageLabel"],
+        ("fabrichat", true) => &["$key", "author", "text", "replyLabel", "opened", "replies"],
+        ("topics", false) => &[
+            "searching",
+            "searchNotice",
+            "topicNotice",
+            "emptyNotice",
+            "hasTopics",
+            "rows",
+            "detail",
+        ],
+        ("topics", true) => &[
+            "$key",
+            "title",
+            "body",
+            "references",
+            "choices",
+            "hasReferences",
+            "canReference",
+            "label",
+            "selected",
+        ],
+        _ => &[],
+    };
+    fields.contains(&name)
+}
+
+fn local_action(
+    presentation: Option<&str>,
+    tag: &str,
+    verb: &str,
+    args: &Map<String, Value>,
+) -> bool {
+    match (presentation, tag, verb) {
+        (Some("fabrichat"), "button", "toggleReply") | (Some("topics"), "button", "openTopic") => {
+            args.len() == 1 && args.contains_key("row")
+        }
+        (Some("topics"), "form", "searchTopics") => only(args, &["query"]),
+        (Some("topics"), "button", "clearTopicSearch") => args.is_empty(),
+        _ => false,
+    }
+}
+
 struct Validator<'a> {
     remaining: usize,
     plan: &'a Value,
     display: &'a Value,
+    presentation: Option<&'a str>,
+    children: BTreeMap<String, ChildBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChildBinding {
+    pub(crate) site: String,
+    pub(crate) collection: String,
+    pub(crate) table: String,
+    pub(crate) owner: String,
+}
+
+fn child_binding(
+    plan: &Value,
+    display: &Value,
+    collection: &str,
+    child: &Value,
+) -> Result<(String, ChildBinding)> {
+    let info = child.as_object().ok_or_else(invalid)?;
+    let identifier = |key| {
+        child[key]
+            .as_str()
+            .filter(|name| safe_name(name))
+            .ok_or_else(invalid)
+    };
+    let site = identifier("site")?;
+    let verb = identifier("verb")?;
+    let owner = identifier("owner")?;
+    let projection = &plan["view"][collection];
+    let table = projection["table"]
+        .as_str()
+        .filter(|name| safe_name(name))
+        .ok_or_else(invalid)?;
+    let [write] = plan["events"][verb]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    let key = serde_json::json!({"$":"arg","name":owner});
+    let signature = display["verbs"][verb]["args"]
+        .as_object()
+        .ok_or_else(invalid)?;
+    if !only(info, &["site", "collection", "verb", "owner"])
+        || child["collection"] != collection
+        || projection["$"] != "rows"
+        || !projection
+            .as_object()
+            .is_some_and(|p| only(p, &["$", "table", "project", "sort"]))
+        || !projection["project"].as_array().is_some_and(|fields| {
+            fields.iter().any(|field| field == "$key")
+                && !fields.iter().any(|field| field == "$childBindings")
+        })
+        || plan["tables"][table]["read"] != "issuer"
+        || plan["tables"][table]["write"] != "issuer"
+        || signature
+            .get(owner)
+            .is_none_or(|arg| arg["type"] != "string" || arg["required"] != true)
+        || write["op"] != "put"
+        || write["table"] != table
+        || write["key"] != key
+        || !write
+            .as_object()
+            .is_some_and(|put| only(put, &["op", "table", "key", "fields"]))
+    {
+        return Err(invalid());
+    }
+    let fields = write["fields"].as_object().ok_or_else(invalid)?;
+    for value in fields.values() {
+        if let Some(expression) = value.as_object() {
+            match value["$"].as_str() {
+                Some("arg")
+                    if only(expression, &["$", "name"])
+                        && value["name"]
+                            .as_str()
+                            .is_some_and(|arg| arg != owner && signature.contains_key(arg)) => {}
+                Some("get")
+                    if only(expression, &["$", "table", "key", "field"])
+                        && value["table"] == table
+                        && value["key"] == key
+                        && value["field"].as_str().is_some_and(|field| {
+                            field != "issuer"
+                                && plan["tables"][table]["fields"].get(field).is_some()
+                        }) => {}
+                _ => return Err(invalid()),
+            }
+        } else if value.is_array() {
+            return Err(invalid());
+        }
+    }
+    Ok((
+        verb.into(),
+        ChildBinding {
+            site: site.into(),
+            collection: collection.into(),
+            table: table.into(),
+            owner: owner.into(),
+        },
+    ))
+}
+
+fn check_child_placement(
+    value: &Value,
+    children: &BTreeMap<String, ChildBinding>,
+    inside: Option<&str>,
+) -> Result<()> {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            check_child_placement(item, children, inside)?;
+        }
+    } else if let Some(object) = value.as_object() {
+        if let Some(child) = object.get("child") {
+            if inside.is_some() {
+                return Err(invalid());
+            }
+            return check_child_placement(&value["item"], children, child["verb"].as_str());
+        }
+        if let Some(action) = object.get("action") {
+            let verb = action["verb"].as_str().ok_or_else(invalid)?;
+            if let Some(owner_verb) = inside {
+                let binding = children.get(owner_verb).ok_or_else(invalid)?;
+                if verb != owner_verb
+                    || action.get("local").is_some()
+                    || action["args"].get(&binding.owner).is_some()
+                    || value["tag"] != "button"
+                {
+                    return Err(invalid());
+                }
+            } else if children.contains_key(verb) {
+                return Err(invalid());
+            }
+        }
+        for field in ["item", "children", "yes", "no"] {
+            if let Some(child) = object.get(field) {
+                check_child_placement(child, children, inside)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Validator<'_> {
+    fn projected(&self, field: &str, row: bool) -> bool {
+        safe_name(field)
+            && self.presentation.map_or_else(
+                || row || self.plan["view"].get(field).is_some(),
+                |presentation| projected(field, presentation, row),
+            )
+    }
+
     fn value(&mut self, value: &Value, depth: usize, row: bool, matching: bool) -> Result<()> {
         if self.remaining == 0 || depth == 24 {
             return Err(invalid());
@@ -73,11 +267,11 @@ impl Validator<'_> {
         if let Some(object) = value.as_object() {
             if object.len() == 1 {
                 if let Some(name) = slot(value) {
-                    if safe_name(name) && (row || self.plan["view"].get(name).is_some()) {
+                    if self.projected(name, row) {
                         return Ok(());
                     }
                 } else if let Some(name) = value["root"].as_str() {
-                    if row && safe_name(name) && self.plan["view"].get(name).is_some() {
+                    if row && self.projected(name, false) {
                         return Ok(());
                     }
                 } else if let Some(name) = value["match"].as_str() {
@@ -128,23 +322,24 @@ impl Validator<'_> {
         Err(invalid())
     }
 
-    fn list(&mut self, value: &Value, depth: usize, row: bool) -> Result<()> {
+    fn list(&mut self, value: &Value, depth: usize, rows: usize) -> Result<()> {
         for node in value.as_array().ok_or_else(invalid)? {
-            self.node(node, depth, row)?;
+            self.node(node, depth, rows)?;
         }
         Ok(())
     }
 
-    fn node(&mut self, node: &Value, depth: usize, row: bool) -> Result<()> {
+    fn node(&mut self, node: &Value, depth: usize, row_depth: usize) -> Result<()> {
         if self.remaining == 0 || depth == 24 {
             return Err(invalid());
         }
         self.remaining -= 1;
+        let row = row_depth > 0;
         let Some(object) = node.as_object() else {
             return self.value(node, depth, row, false);
         };
         if let Some(rows) = object.get("rows") {
-            if row
+            if row_depth >= if self.presentation.is_some() { 3 } else { 1 }
                 || !only(object, &["rows", "key", "item"])
                 || node["key"] != "$key"
                 || slot(rows).is_none()
@@ -152,15 +347,40 @@ impl Validator<'_> {
                 return Err(invalid());
             }
             self.value(rows, depth, row, false)?;
-            return self.node(&node["item"], depth + 1, true);
+            if let Some(child) = node["item"].get("child") {
+                if row
+                    || self.presentation.is_some()
+                    || !node["item"]
+                        .as_object()
+                        .is_some_and(|item| only(item, &["child", "item"]))
+                {
+                    return Err(invalid());
+                }
+                let (verb, binding) = child_binding(
+                    self.plan,
+                    self.display,
+                    slot(rows).ok_or_else(invalid)?,
+                    child,
+                )?;
+                if self
+                    .children
+                    .values()
+                    .any(|existing| existing.site == binding.site)
+                    || self.children.insert(verb, binding).is_some()
+                {
+                    return Err(invalid());
+                }
+                return self.node(&node["item"]["item"], depth + 1, row_depth + 1);
+            }
+            return self.node(&node["item"], depth + 1, row_depth + 1);
         }
         if let Some(test) = object.get("test") {
             if !only(object, &["test", "yes", "no"]) {
                 return Err(invalid());
             }
             self.value(test, depth, row, false)?;
-            self.list(&node["yes"], depth + 1, row)?;
-            return self.list(&node["no"], depth + 1, row);
+            self.list(&node["yes"], depth + 1, row_depth)?;
+            return self.list(&node["no"], depth + 1, row_depth);
         }
         let Some(tag) = node["tag"].as_str() else {
             return self.value(node, depth, row, false);
@@ -202,42 +422,76 @@ impl Validator<'_> {
             let spec = action.as_object().ok_or_else(invalid)?;
             let verb = action["verb"]
                 .as_str()
-                .filter(|verb| safe_name(verb) && self.plan["events"].get(verb).is_some())
+                .filter(|verb| safe_name(verb))
                 .ok_or_else(invalid)?;
             if !matches!(tag, "button" | "form")
                 || (tag == "button" && node["attrs"]["type"] != "button")
-                || !only(spec, &["verb", "args"])
+                || !only(spec, &["verb", "args", "local"])
             {
                 return Err(invalid());
             }
             let args = action["args"].as_object().ok_or_else(invalid)?;
-            let signature = self.display["verbs"][verb]["args"]
-                .as_object()
-                .ok_or_else(invalid)?;
             if args.len() > 32 {
                 return Err(invalid());
             }
-            for (name, value) in args {
-                if !safe_name(name) || !signature.contains_key(name) {
+            if spec.contains_key("local") {
+                if action["local"] != true || !local_action(self.presentation, tag, verb, args) {
                     return Err(invalid());
                 }
+            } else {
+                if self.plan["events"].get(verb).is_none() {
+                    return Err(invalid());
+                }
+                let signature = self.display["verbs"][verb]["args"]
+                    .as_object()
+                    .ok_or_else(invalid)?;
+                if args
+                    .keys()
+                    .any(|name| !safe_name(name) || !signature.contains_key(name))
+                {
+                    return Err(invalid());
+                }
+            }
+            for value in args.values() {
                 self.value(value, depth, row, false)?;
             }
         }
-        self.list(&node["children"], depth + 1, row)
+        self.list(&node["children"], depth + 1, row_depth)
     }
 }
 
-pub(crate) fn check_display(display: &Value, plan: &Value) -> Result<()> {
+pub(crate) fn check_display(
+    display: &Value,
+    plan: &Value,
+    trusted: Option<&str>,
+) -> Result<BTreeMap<String, ChildBinding>> {
     let Some(template) = display.get("template") else {
-        return Ok(());
+        return Ok(BTreeMap::new());
     };
-    Validator {
+    let (template, presentation) = match template.as_array().map(Vec::as_slice) {
+        Some([wrapper]) if wrapper.get("presentation").is_some() => {
+            let name = wrapper["presentation"].as_str().ok_or_else(invalid)?;
+            let fields = wrapper.as_object().ok_or_else(invalid)?;
+            if trusted != Some(name)
+                || !matches!(name, "fabrichat" | "topics")
+                || !only(fields, &["presentation", "children"])
+            {
+                return Err(invalid());
+            }
+            (&wrapper["children"], Some(name))
+        }
+        _ => (template, None),
+    };
+    let mut validator = Validator {
         remaining: 1024,
         plan,
         display,
-    }
-    .list(template, 0, false)
+        presentation,
+        children: BTreeMap::new(),
+    };
+    validator.list(template, 0, 0)?;
+    check_child_placement(template, &validator.children, None)?;
+    Ok(validator.children)
 }
 
 #[cfg(test)]
@@ -254,14 +508,15 @@ mod tests {
             json!({"tag":"p","attrs":{},"children":[{"slot":"missing"}]}),
             json!({"tag":"button","attrs":{"type":"button"},"children":[],"action":{"verb":"missing","args":{}}}),
         ] {
-            assert!(check_display(&json!({"template":[node]}), &plan).is_err());
+            assert!(check_display(&json!({"template":[node]}), &plan, None).is_err());
         }
         assert!(
             check_display(
                 &json!({
                     "template":[{"tag":"p","attrs":{},"children":[{"slot":"count"}]}]
                 }),
-                &plan
+                &plan,
+                None
             )
             .is_ok()
         );
@@ -280,19 +535,82 @@ mod tests {
                 "item":{"tag":"a","attrs":{"href":href},"children":[label]}
             }]})
         };
-        assert!(check_display(&template(href.clone(), label), &plan).is_ok());
-        assert!(check_display(&template(json!({"slot":"$key"}), json!("Link")), &plan).is_err());
-        assert!(check_display(&template(href, json!({"match":"name"})), &plan).is_err());
+        assert!(check_display(&template(href.clone(), label), &plan, None).is_ok());
+        assert!(
+            check_display(
+                &template(json!({"slot":"$key"}), json!("Link")),
+                &plan,
+                None
+            )
+            .is_err()
+        );
+        assert!(check_display(&template(href, json!({"match":"name"})), &plan, None).is_err());
+    }
+
+    #[test]
+    fn presentation_wrappers_and_local_verbs_require_the_matching_builtin() {
+        let plan = json!({"view":{},"events":{}});
+        let draft = json!({"template":[{
+            "presentation":"fabrichat",
+            "children":[{"rows":{"slot":"threads"},"key":"$key","item":{
+                "tag":"button","attrs":{"type":"button"},"children":[{"slot":"replyLabel"}],
+                "action":{"verb":"toggleReply","args":{"row":{"slot":"$key"}},"local":true}
+            }}]
+        }]});
+        assert!(check_display(&draft, &plan, Some("fabrichat")).is_ok());
+        assert!(check_display(&draft, &plan, None).is_err());
+        assert!(check_display(&draft, &plan, Some("topics")).is_err());
+        let mut unknown = draft;
+        unknown["template"][0]["children"][0]["item"]["action"]["verb"] = json!("file");
+        assert!(check_display(&unknown, &plan, Some("fabrichat")).is_err());
     }
 
     #[test]
     fn refuses_unbounded_template_descriptions() {
         let plan = json!({});
-        assert!(check_display(&json!({"template":vec![json!("text");1_025]}), &plan).is_err());
+        assert!(
+            check_display(&json!({"template":vec![json!("text");1_025]}), &plan, None).is_err()
+        );
         let mut nested = json!("label");
         for _ in 0..24 {
             nested = json!({"tag":"div","attrs":{},"children":[nested]});
         }
-        assert!(check_display(&json!({"template":[nested]}), &plan).is_err());
+        assert!(check_display(&json!({"template":[nested]}), &plan, None).is_err());
+    }
+
+    #[test]
+    fn child_verbs_can_only_read_and_write_the_bound_row() {
+        let owner = json!({"$":"arg","name":"owner"});
+        let plan = json!({
+            "view":{"items":{"$":"rows","table":"items","project":["$key","done"]}},
+            "tables":{"items":{"read":"issuer","write":"issuer","fields":{"issuer":"string","done":"boolean"}}},
+            "events":{"complete":[{"op":"put","table":"items","key":owner,
+                "fields":{"done":{"$":"get","table":"items","key":owner,"field":"done"}}}]}
+        });
+        let button = json!({"tag":"button","attrs":{"type":"button"},"children":[],
+            "action":{"verb":"complete","args":{}}});
+        let template = json!({
+            "verbs":{"complete":{"args":{"owner":{"required":true,"type":"string"}}}},
+            "template":[{"rows":{"slot":"items"},"key":"$key","item":{
+                "child":{"site":"Item","collection":"items","verb":"complete","owner":"owner"},
+                "item":button
+            }}]
+        });
+        assert_eq!(
+            check_display(&template, &plan, None).unwrap()["complete"].site,
+            "Item"
+        );
+        let mut other_write = plan.clone();
+        other_write["events"]["complete"][0]["key"] = json!("neighbor");
+        assert!(check_display(&template, &other_write, None).is_err());
+        let mut other_read = plan.clone();
+        other_read["events"]["complete"][0]["fields"]["done"]["key"] = json!("neighbor");
+        assert!(check_display(&template, &other_read, None).is_err());
+        let mut outside = template.clone();
+        outside["template"].as_array_mut().unwrap().push(button);
+        assert!(check_display(&outside, &plan, None).is_err());
+        let mut supplied = template;
+        supplied["template"][0]["item"]["item"]["action"]["args"]["owner"] = json!("neighbor");
+        assert!(check_display(&supplied, &plan, None).is_err());
     }
 }

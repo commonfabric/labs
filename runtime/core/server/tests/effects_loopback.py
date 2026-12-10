@@ -13,10 +13,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backup import backup, connect, restore
+from installed_pattern import ROOT, loader
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -73,11 +75,16 @@ def sink():
 
 
 @contextmanager
-def host(binary, db, server, *, idempotent=True, protected=False, port=0):
+def host(binary, db, server, *, idempotent=True, protected=False, port=0,
+         operator=None, pause_scheduled=False):
     endpoint = "%s:%s" % server.server_address
-    config = {"endpoint": endpoint, "idempotent": idempotent, "protected_ceiling": protected}
+    config = {"endpoint": endpoint, "idempotent": idempotent, "protected_ceiling": protected,
+              "pause_scheduled": pause_scheduled}
+    args = [binary, db, str(port)]
+    if operator is not None:
+        args.extend(["--operator-dir", operator])
     with subprocess.Popen(
-        [binary, db, str(port)], stdout=subprocess.PIPE, text=True,
+        args, stdout=subprocess.PIPE, text=True,
         env={**os.environ, "CF_ROW_LOOPBACK_EFFECT_FIXTURE": json.dumps(config)},
     ) as process:
         try:
@@ -308,6 +315,110 @@ def stopped_restore(binary, root):
                 assert server.calls.empty()
 
 
+def terminal(port, cookie, effect_id):
+    deadline = time.monotonic() + 6
+    while True:
+        result = action(port, effect_path(effect_id), cookie)
+        if result["kind"] != "pending":
+            return result
+        if time.monotonic() >= deadline:
+            raise AssertionError("Scheduled effect did not finish")
+        time.sleep(0.02)
+
+
+def scheduled(binary, root, idempotent):
+    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    lock = fixture.with_suffix(".lock.json")
+    artifact = loader.compile_source(fixture, lock, "Local Loopback Fixture")
+    database = root / ("scheduled-idem.sqlite" if idempotent else "scheduled-once.sqlite")
+    snapshot = root / ("before-idem.sqlite" if idempotent else "before-once.sqlite")
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="row-effect-op-") as path, sink() as server:
+        operator = Path(path)
+        with host(binary, database, server, operator=operator, pause_scheduled=True,
+                  idempotent=idempotent) as (port, process):
+            invalid = json.loads(artifact)
+            invalid["plan"]["events"]["send"][-1]["site"] = "0" * 64
+            try:
+                loader.install(operator, "default", "wrong-site", json.dumps(invalid))
+                raise AssertionError("A mismatched scheduled effect site installed")
+            except ValueError as error:
+                assert "locked exports and sites" in str(error), error
+            installed = loader.install(operator, "default", "loopback-effect", artifact)
+            assert installed["installed"]
+            _, cookie = actor(port)
+            backup(database, snapshot, binary=binary)
+            send = {
+                "id": str(uuid.uuid4()), "workload": "loopback-effect", "action": "send",
+                "args": {"text": "  held  "},
+            }
+            refused = {**send, "id": str(uuid.uuid4()), "args": {"text": " "}}
+            action(port, "/api/event", cookie, refused, status=422)
+            receipt = action(port, "/api/event", cookie, send)
+            effect_id = receipt["effectId"]
+            assert effect_id.startswith("cfrow1:")
+            assert action(port, "/api/event", cookie, send) == receipt
+            assert server.calls.empty()
+            with connect(database, "ro") as db:
+                assert db.execute("SELECT COUNT(*) FROM rows WHERE workload='loopback-effect'").fetchone() == (1,)
+                assert db.execute("SELECT id,done FROM crr_scheduled_effect").fetchone() == (effect_id, 0)
+                assert db.execute("SELECT COUNT(*) FROM crr_effect_attempt").fetchone() == (0,)
+            process.kill()
+            process.wait(timeout=5)
+        with host(binary, database, server, operator=operator,
+                  idempotent=idempotent, port=port) as (_, process):
+            first = server.calls.get(timeout=6)
+            assert first == {"key": effect_id, "text": "held"}, first
+            with connect(database, "ro") as db:
+                assert db.execute("SELECT id FROM crr_effect_attempt").fetchone() == (effect_id,)
+            process.kill()
+            process.wait(timeout=5)
+            server.release.set()
+        with host(binary, database, server, operator=operator,
+                  idempotent=idempotent, port=port):
+            if idempotent:
+                assert server.calls.get(timeout=6) == first
+                assert terminal(port, cookie, effect_id) == {"kind":"text","text":"echo:held"}
+            else:
+                assert terminal(port, cookie, effect_id) == {"kind":"unknown","text":None}
+                assert server.calls.empty()
+            assert action(port, "/api/event", cookie, send) == receipt
+            with connect(database, "ro") as db:
+                assert db.execute("SELECT id,done FROM crr_scheduled_effect").fetchone() == (effect_id, 1)
+                assert db.execute("SELECT COUNT(*) FROM crr_effect_response").fetchone() == (1,)
+            assert len(server.received) == 1
+        restore(snapshot, database, binary=binary)
+        with host(binary, database, server, operator=operator, idempotent=idempotent, port=port):
+            assert terminal(port, cookie, effect_id)["kind"] == ("text" if idempotent else "unknown")
+            with connect(database, "ro") as db:
+                assert db.execute("SELECT id,done FROM crr_scheduled_effect").fetchone() == (effect_id, 1)
+            restored_replay = action(port, "/api/event", cookie, send)
+            assert restored_replay["effectId"] == effect_id
+            assert server.calls.empty()
+
+def scheduled_rechecks(binary, root):
+    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    artifact = loader.compile_source(fixture, fixture.with_suffix(".lock.json"), "Local Loopback Fixture")
+    for constraint in ("viewer-role", "endpoint"):
+        database = root / f"scheduled-{constraint}.sqlite"
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="row-effect-op-") as path, sink() as server, sink() as other:
+            operator = Path(path)
+            with host(binary, database, server, operator=operator, pause_scheduled=True) as (port, _):
+                loader.install(operator, "default", "loopback-effect", artifact)
+                owner, cookie = actor(port)
+                receipt = action(port, "/api/event", cookie, {
+                    "id": str(uuid.uuid4()), "workload": "loopback-effect", "action": "send",
+                    "args": {"text": "Call only under the committed binding"},
+                })
+            if constraint == "viewer-role":
+                with connect(database, "rw") as db:
+                    db.execute("INSERT INTO session_observers VALUES(?)", (owner,))
+                    db.commit()
+            destination = other if constraint == "endpoint" else server
+            with host(binary, database, destination, port=port):
+                assert terminal(port, cookie, receipt["effectId"]) == {"kind":"error","text":None}
+                assert server.calls.empty() and other.calls.empty()
+
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="row-effect-fixture-") as directory:
         root = Path(directory)
@@ -316,7 +427,10 @@ def check(binary):
         stopped_restore(binary, root)
         crash_restore(binary, root, True)
         crash_restore(binary, root, False)
-    print("Passed authenticated loopback effect commit, live chunks, cancellation, rechecks, crash and restore")
+        scheduled(binary, root, True)
+        scheduled(binary, root, False)
+        scheduled_rechecks(binary, root)
+    print("Passed authored and direct loopback commits, live chunks, cancellation, rechecks, crash and restore")
 
 
 if __name__ == "__main__":

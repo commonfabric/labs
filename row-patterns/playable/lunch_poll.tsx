@@ -74,6 +74,7 @@ interface Visible {
 interface Verbs {
   join: Verb<Participant>;
   cast: Verb<Cast>;
+  clearMyVote: Verb<Pick<Cast, "optionId">>;
 }
 
 type Output = Visible & Verbs & { [UI]: unknown };
@@ -118,6 +119,12 @@ const cast = handler<Cast, Poll>(
     } else {
       votes.putKey(key, { optionId: event.optionId, color: event.color });
     }
+  },
+);
+
+const clearMyVote = handler<Pick<Cast, "optionId">, Pick<Poll, "votes">>(
+  (event, { votes }, { issuer }) => {
+    votes.deleteKey(compositeKey(issuer, event.optionId));
   },
 );
 
@@ -167,6 +174,7 @@ export default pattern<Poll, Output>((
   ),
   join: join({ roster }),
   cast: cast({ options, roster, votes }),
+  clearMyVote: clearMyVote({ votes }),
   [UI]: template((view: Visible, verbs: Verbs) => (
     <div className="stack">
       {view.joined ? null : (
@@ -246,6 +254,45 @@ export default pattern<Poll, Output>((
                 >
                   Rule out
                 </button>
+                {view.ownVotes.some((v) =>
+                  v.optionId === item.$key && v.color === "green"
+                ) && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    data-readonly="disabled"
+                    aria-label="Clear my green vote"
+                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}
+                  >
+                    Clear my vote
+                  </button>
+                )}
+                {view.ownVotes.some((v) =>
+                  v.optionId === item.$key && v.color === "yellow"
+                ) && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    data-readonly="disabled"
+                    aria-label="Clear my yellow vote"
+                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}
+                  >
+                    Clear my vote
+                  </button>
+                )}
+                {view.ownVotes.some((v) =>
+                  v.optionId === item.$key && v.color === "red"
+                ) && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    data-readonly="disabled"
+                    aria-label="Clear my red vote"
+                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}
+                  >
+                    Clear my vote
+                  </button>
+                )}
               </div>
             </li>
           ))}

@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+commonfabric-core-oplib = { path = "../oplib" }
 hmac = "0.12"
 sha2 = "0.10"
 

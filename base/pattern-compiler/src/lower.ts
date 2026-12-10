@@ -206,6 +206,14 @@ export class Lowering {
             this.#helpers.set(this.#symbol(declaration.name), helper);
             continue;
           }
+          if (
+            ts.isCallExpression(declaration.initializer) &&
+            this.#intrinsic(
+              declaration.initializer.expression,
+              "childPattern",
+              prototype,
+            )
+          ) continue;
           const call = this.#call(declaration.initializer, "handler");
           handlers.set(
             this.#symbol(declaration.name),
@@ -331,7 +339,8 @@ export class Lowering {
         projectedTypes,
         this.#checker,
         this.verbInputs,
-        (node, name) => this.#intrinsic(node, name, prototype),
+        (node, name) =>
+          this.#intrinsic(node, name, name === "Kept" ? authoring : prototype),
         (node) => this.#symbol(node),
         refuse,
       );

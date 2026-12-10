@@ -21,10 +21,15 @@ export type TemplateNode =
     tag: string;
     attrs: Record<string, Value>;
     children: TemplateNode[];
-    action?: { verb: string; args: Record<string, Value> };
+    action?: { verb: string; args: Record<string, Value>; local?: true };
     field?: string;
   }
   | { rows: { slot: string }; key: "$key"; item: TemplateNode }
+  | { presentation: "fabrichat" | "topics"; children: TemplateNode[] }
+  | {
+    child: { site: string; collection: string; verb: string; owner: string };
+    item: TemplateNode;
+  }
   | { test: Value; yes: TemplateNode[]; no: TemplateNode[] };
 
 function localLink(value: Value): boolean {
@@ -36,6 +41,30 @@ function localLink(value: Value): boolean {
 }
 
 type Input = { type: string; required: boolean };
+
+const textInput = { type: "string", required: true };
+const presentations = {
+  fabrichat: {
+    fields: ["room", "hasMessages", "threads", "messageLabel"],
+    actions: { toggleReply: { args: { row: textInput } } },
+  },
+  topics: {
+    fields: [
+      "searching",
+      "searchNotice",
+      "topicNotice",
+      "emptyNotice",
+      "hasTopics",
+      "rows",
+      "detail",
+    ],
+    actions: {
+      searchTopics: { args: { query: textInput } },
+      clearTopicSearch: { args: {} },
+      openTopic: { args: { row: textInput } },
+    },
+  },
+};
 
 const allowedTags = new Set([
   "a",
@@ -72,11 +101,26 @@ export function lowerTemplate(
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
-    !intrinsic(input.expression, "template") || input.arguments.length !== 1
+    !intrinsic(input.expression, "template") ||
+    (input.arguments.length !== 1 && input.arguments.length !== 2)
   ) {
     return refuse(input, "Use template with one authored JSX callback");
   }
-  const callback = input.arguments[0];
+  const kind = input.arguments.length === 2 ? input.arguments[0] : undefined;
+  if (
+    kind && (!ts.isStringLiteral(kind) ||
+      (kind.text !== "fabrichat" && kind.text !== "topics"))
+  ) {
+    return refuse(kind, "Use a supported built-in presentation adapter");
+  }
+  const presentation = kind
+    ? (kind as ts.StringLiteral).text as keyof typeof presentations
+    : undefined;
+  const adapter = presentation ? presentations[presentation] : undefined;
+  const local: Record<string, { args: Record<string, Input> }> =
+    adapter?.actions ?? {};
+  const actions = { ...verbs, ...local };
+  const callback = input.arguments.at(-1)!;
   if (
     !ts.isArrowFunction(callback) || ts.isBlock(callback.body) ||
     callback.parameters.length !== 2 ||
@@ -95,7 +139,11 @@ export function lowerTemplate(
       property,
       callback.parameters[0],
     );
-    if (!actual || !checker.isTypeAssignableTo(actual, declared)) {
+    if (
+      adapter
+        ? !adapter.fields.includes(property.getName())
+        : !actual || !checker.isTypeAssignableTo(actual, declared)
+    ) {
       return refuse(
         callback.parameters[0],
         "Template values must match the exported projection types",
@@ -105,7 +153,12 @@ export function lowerTemplate(
   const model = symbol(callback.parameters[0].name);
   const boundVerbs = symbol(callback.parameters[1].name);
 
-  type Scope = { current: ts.Symbol; index?: ts.Symbol; candidate?: ts.Symbol };
+  type Scope = {
+    current: ts.Symbol;
+    index?: ts.Symbol;
+    candidate?: ts.Symbol;
+    child?: { verbs: ts.Symbol; name: string; owner: string };
+  };
 
   function scalar(expression: ts.Expression, scope: Scope): Value {
     if (ts.isParenthesizedExpression(expression)) {
@@ -223,7 +276,7 @@ export function lowerTemplate(
     const parent = symbol(expression.expression);
     const name = expression.name.text;
     if (parent === model) {
-      if (!outputs.has(name)) {
+      if (adapter ? !adapter.fields.includes(name) : !outputs.has(name)) {
         return refuse(expression, "Bind an exported output field");
       }
       return scope.current === model ? { slot: name } : { root: name };
@@ -236,25 +289,141 @@ export function lowerTemplate(
     );
   }
 
-  function verb(expression: ts.Expression): string {
+  function verb(expression: ts.Expression, scope: Scope): string {
     if (
       !ts.isPropertyAccessExpression(expression) ||
       !ts.isIdentifier(expression.expression) ||
-      symbol(expression.expression) !== boundVerbs ||
-      !Object.hasOwn(verbs, expression.name.text)
+      symbol(expression.expression) !== (scope.child?.verbs ?? boundVerbs) ||
+      (scope.child && expression.name.text !== scope.child.name) ||
+      !Object.hasOwn(actions, expression.name.text)
     ) {
       return refuse(expression, "Bind a declared exported verb");
     }
     return expression.name.text;
   }
 
+  function childNode(
+    opening: ts.JsxSelfClosingElement,
+    scope: Scope,
+    collection: string,
+  ): TemplateNode {
+    const name = opening.tagName;
+    if (!ts.isIdentifier(name) || adapter || scope.child) {
+      return refuse(opening, "Apply a child pattern directly to one kept row");
+    }
+    const declaration = symbol(name).valueDeclaration;
+    const call = declaration && ts.isVariableDeclaration(declaration)
+      ? declaration.initializer
+      : undefined;
+    if (
+      !call || !ts.isCallExpression(call) ||
+      !ts.isIdentifier(call.expression) ||
+      !intrinsic(call.expression, "childPattern") || call.arguments.length !== 3
+    ) return refuse(opening, "Use a declared childPattern component");
+    const [action, owner, render] = call.arguments;
+    if (
+      !ts.isStringLiteral(action) || !ts.isStringLiteral(owner) ||
+      !Object.hasOwn(verbs, action.text) ||
+      verbs[action.text].args[owner.text]?.type !== "string" ||
+      !ts.isArrowFunction(render) || ts.isBlock(render.body) ||
+      render.parameters.length !== 2 ||
+      !ts.isIdentifier(render.parameters[0].name) ||
+      !ts.isIdentifier(render.parameters[1].name)
+    ) {
+      return refuse(
+        call,
+        "Bind one exported child verb with a string owner key",
+      );
+    }
+    const property = checker.getPropertyOfType(parameters, collection);
+    if (
+      !property?.declarations?.some((part) =>
+        ts.isPropertySignature(part) && part.type &&
+        ts.isTypeReferenceNode(part.type) &&
+        ts.isIdentifier(part.type.typeName) &&
+        intrinsic(part.type.typeName, "Kept")
+      )
+    ) {
+      return refuse(
+        opening,
+        "The child's projected collection must be declared Kept",
+      );
+    }
+    const bindings = new Set<string>();
+    for (const attribute of opening.attributes.properties) {
+      if (!ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name)) {
+        return refuse(attribute, "Bind the current kept item explicitly");
+      }
+      const binding = attribute.name.text;
+      const value = attribute.initializer &&
+        ts.isJsxExpression(attribute.initializer) &&
+        attribute.initializer.expression;
+      if (
+        !value || bindings.has(binding) ||
+        !(binding === "key" && ts.isPropertyAccessExpression(value) &&
+            value.name.text === "$key" && ts.isIdentifier(value.expression) &&
+            symbol(value.expression) === scope.current ||
+          binding === "item" && ts.isIdentifier(value) &&
+            symbol(value) === scope.current)
+      ) {
+        return refuse(
+          attribute,
+          "The child key and binding must come from the current row",
+        );
+      }
+      bindings.add(binding);
+    }
+    if (bindings.size !== 2) {
+      return refuse(opening, "Supply the kept item and its key");
+    }
+    return {
+      child: {
+        site: name.text,
+        collection,
+        verb: action.text,
+        owner: owner.text,
+      },
+      item: node(render.body, {
+        current: symbol(render.parameters[0].name),
+        child: {
+          verbs: symbol(render.parameters[1].name),
+          name: action.text,
+          owner: owner.text,
+        },
+      }),
+    };
+  }
+
+  function bind(
+    expression: ts.Expression,
+    name: string,
+    scope: Scope,
+  ): Record<string, Value> {
+    if (!ts.isObjectLiteralExpression(expression)) {
+      return refuse(expression, "Bind declared action arguments by name");
+    }
+    const args: Record<string, Value> = Object.create(null);
+    for (const property of expression.properties) {
+      if (
+        !ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name) ||
+        !Object.hasOwn(actions[name].args, property.name.text) ||
+        Object.hasOwn(args, property.name.text)
+      ) {
+        return refuse(property, "Use a distinct declared action argument name");
+      }
+      args[property.name.text] = scalar(property.initializer, scope);
+    }
+    return args;
+  }
+
   function node(
     expression: ts.Expression,
     scope: Scope,
     item = false,
+    collection?: string,
   ): TemplateNode {
     if (ts.isParenthesizedExpression(expression)) {
-      return node(expression.expression, scope, item);
+      return node(expression.expression, scope, item, collection);
     }
     if (
       !ts.isJsxElement(expression) && !ts.isJsxSelfClosingElement(expression)
@@ -265,6 +434,12 @@ export function lowerTemplate(
       ? expression.openingElement
       : expression;
     if (
+      item && collection && ts.isJsxSelfClosingElement(opening) &&
+      ts.isIdentifier(opening.tagName) && !allowedTags.has(opening.tagName.text)
+    ) {
+      return childNode(opening, scope, collection);
+    }
+    if (
       !ts.isIdentifier(opening.tagName) ||
       !allowedTags.has(opening.tagName.text)
     ) {
@@ -272,7 +447,9 @@ export function lowerTemplate(
     }
     const tag = opening.tagName.text;
     const attrs = Object.create(null) as Record<string, Value>;
-    let action: { verb: string; args: Record<string, Value> } | undefined;
+    let action:
+      | { verb: string; args: Record<string, Value>; local?: true }
+      | undefined;
     let key = false;
     for (const attribute of opening.attributes.properties) {
       if (!ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name)) {
@@ -315,43 +492,48 @@ export function lowerTemplate(
             "A button click calls one exported verb with named scalar arguments",
           );
         }
-        const name = verb(value.body.expression);
-        const args = Object.create(null) as Record<string, Value>;
-        for (const property of value.body.arguments[0].properties) {
-          if (
-            !ts.isPropertyAssignment(property) ||
-            !ts.isIdentifier(property.name) ||
-            !Object.hasOwn(verbs[name].args, property.name.text) ||
-            Object.hasOwn(args, property.name.text)
-          ) {
-            return refuse(
-              property,
-              "Use a distinct declared verb argument name",
-            );
-          }
-          args[property.name.text] = scalar(property.initializer, scope);
+        const name = verb(value.body.expression, scope);
+        const args = bind(value.body.arguments[0], name, scope);
+        if (scope.child && Object.hasOwn(args, scope.child.owner)) {
+          return refuse(
+            attribute,
+            "The child owner is provided by the runtime",
+          );
         }
         if (
-          Object.entries(verbs[name].args).some(([field, input]) =>
-            input.required && !Object.hasOwn(args, field)
+          Object.entries(actions[name].args).some(([field, input]) =>
+            input.required && field !== scope.child?.owner &&
+            !Object.hasOwn(args, field)
           )
         ) {
           return refuse(attribute, "Supply all required verb arguments");
         }
-        action = { verb: name, args };
+        action = {
+          verb: name,
+          args,
+          ...(Object.hasOwn(local, name) ? { local: true } : {}),
+        };
       } else if (name === "onSubmit") {
         if (
           action || tag !== "form" || !value || !ts.isCallExpression(value) ||
           !ts.isIdentifier(value.expression) ||
           !intrinsic(value.expression, "submit") ||
-          value.arguments.length !== 1
+          (value.arguments.length !== 1 && value.arguments.length !== 2)
         ) {
           return refuse(
             attribute,
             "Bind a form using submit with one exported verb",
           );
         }
-        action = { verb: verb(value.arguments[0]), args: {} };
+        if (scope.child) {
+          return refuse(attribute, "This child binding supports keyed buttons");
+        }
+        const name = verb(value.arguments[0], scope);
+        action = {
+          verb: name,
+          args: value.arguments[1] ? bind(value.arguments[1], name, scope) : {},
+          ...(Object.hasOwn(local, name) ? { local: true } : {}),
+        };
       } else {
         if (!allowedAttribute.test(name) || Object.hasOwn(attrs, name)) {
           return refuse(
@@ -427,7 +609,8 @@ export function lowerTemplate(
           const rows = scalar(hole.expression.expression, scope);
           const mapper = hole.arguments[0];
           if (
-            scope.current !== model || !rows || typeof rows !== "object" ||
+            (scope.child || !adapter && scope.current !== model) || !rows ||
+            typeof rows !== "object" ||
             !("slot" in rows) ||
             !ts.isArrowFunction(mapper) ||
             (mapper.parameters.length !== 1 &&
@@ -445,12 +628,17 @@ export function lowerTemplate(
           children.push({
             rows,
             key: "$key",
-            item: node(mapper.body, {
-              current: symbol(mapper.parameters[0].name),
-              ...(mapper.parameters[1]
-                ? { index: symbol(mapper.parameters[1].name) }
-                : {}),
-            }, true),
+            item: node(
+              mapper.body,
+              {
+                current: symbol(mapper.parameters[0].name),
+                ...(mapper.parameters[1]
+                  ? { index: symbol(mapper.parameters[1].name) }
+                  : {}),
+              },
+              true,
+              rows.slot,
+            ),
           });
         } else {
           children.push(scalar(hole, scope));
@@ -477,14 +665,17 @@ export function lowerTemplate(
       ...(action ? { action } : {}),
     };
     if (tag === "form" && action) {
-      const inputs = verbs[action.verb].args;
-      const found = new Set<string>();
+      const inputs = actions[action.verb].args;
+      const found = new Set(Object.keys(action.args));
       const formFields = (children: TemplateNode[]): void => {
         for (const child of children) {
           if (!child || typeof child !== "object" || !("tag" in child)) {
             continue;
           }
-          if (child.tag === "input" || child.tag === "textarea") {
+          if (
+            child.tag === "input" || child.tag === "textarea" ||
+            child.tag === "select"
+          ) {
             const field = child.attrs.name;
             if (
               typeof field !== "string" || found.has(field) ||
@@ -498,7 +689,7 @@ export function lowerTemplate(
               );
             }
             found.add(field);
-            child.field = field;
+            if (child.tag !== "select") child.field = field;
           }
           formFields(child.children);
         }
@@ -514,5 +705,6 @@ export function lowerTemplate(
     }
     return result;
   }
-  return [node(callback.body, { current: model })];
+  const children = [node(callback.body, { current: model })];
+  return presentation ? [{ presentation, children }] : children;
 }

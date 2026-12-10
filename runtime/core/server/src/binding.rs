@@ -133,6 +133,24 @@ impl Spec {
 pub(crate) struct Selection(pub(crate) u32, pub(crate) Value, pub(crate) Vec<u32>);
 
 impl Binding {
+    pub(super) fn observe_source_commits(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.source.observe_commits()
+    }
+
+    pub(super) async fn source_changed(
+        &self,
+        commits: &mut tokio::sync::broadcast::Receiver<String>,
+    ) -> bool {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match commits.recv().await {
+                Ok(workload) if workload == self.workload => return true,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return false,
+            }
+        }
+    }
+
     pub(super) fn source_name(&self) -> &str {
         &self.source_name
     }
@@ -194,7 +212,9 @@ impl Binding {
                 }
                 predicate = Some((name,value));
             }
-            let (generation, position, data) = db.public_export(&self.workload,&self.export,viewer,measure)?;
+            let (generation, position, data) = db.public_export(
+                &self.workload, &self.export, &self.plan_digest, viewer, measure,
+            )?;
             let rows = data.as_array().ok_or_else(|| Failure::new(500,"Invalid exported rows"))?;
             let mut mapped = Vec::new();
             for row in rows {

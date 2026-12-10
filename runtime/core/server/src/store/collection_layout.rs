@@ -370,6 +370,7 @@ mod tests {
             .unwrap();
             let send = |root| Admission {
                 fence: None,
+                incoming: None,
                 token: Some(token.clone()),
                 event: Event {
                     id: Uuid::new_v4(),

@@ -15,3 +15,5 @@ export const permitted = new Map([
   [prototypeImport, prototype],
   ["./authoring.ts", authoring],
 ]);
+
+export const childImport = /^\.\/[a-zA-Z0-9_-]+\.child\.tsx$/;

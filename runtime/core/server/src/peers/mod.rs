@@ -88,7 +88,7 @@ struct FencedAction {
     action: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     version: u8,
@@ -99,6 +99,14 @@ struct Request {
     confirm_position: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mirror_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    watch: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    version: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,7 +119,7 @@ struct Response {
 
 enum ReadKind {
     Direct,
-    Mirror(Option<u64>),
+    Mirror,
     Confirm(u64),
 }
 
@@ -297,6 +305,10 @@ impl Peers {
                 while let Ok(Ok(request)) =
                     timeout(Duration::from_secs(60), receive::<Request>(&mut tls)).await
                 {
+                    if request.watch {
+                        state.watch_source(&peer, request, tls).await;
+                        return;
+                    }
                     let response = state.answer(&peer, request, &mut offered).await;
                     let Ok(data) = response.frame() else {
                         return;
@@ -309,6 +321,84 @@ impl Peers {
                     }
                 }
             });
+        }
+    }
+
+    async fn watch_source(
+        &self,
+        peer: &str,
+        mut request: Request,
+        mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    ) {
+        let binding = self
+            .exports
+            .get(&(peer.to_owned(), request.proof.export.clone()));
+        let allowed = request.version == 1
+            && request.mirror
+            && request.confirm_position.is_none()
+            && request
+                .proof
+                .verify(peer, &self.did, &request.proof.export)
+                .is_some();
+        let Some((binding, true)) = binding.filter(|_| allowed) else {
+            let _ = timeout(
+                DEADLINE,
+                send(
+                    &mut stream,
+                    &Response {
+                        version: 1,
+                        status: 403,
+                        result: json!({"kind":"refused"}),
+                    },
+                ),
+            )
+            .await;
+            return;
+        };
+        let mut changed = binding.observe_source_commits();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let release = receive::<Release>(&mut reader);
+        tokio::pin!(release);
+        let mut offered = None;
+        loop {
+            let response = self.answer(peer, request.clone(), &mut offered).await;
+            let Ok(frame) = response.frame() else { return };
+            if !matches!(
+                timeout(DEADLINE, write_frame(&mut writer, &frame)).await,
+                Ok(Ok(()))
+            ) || response.status != 200
+            {
+                return;
+            }
+            if self.measure_exports && request.mirror_since.is_none() {
+                eprintln!("row-peer-watch started");
+            }
+            if self.measure_exports
+                && let Some(delta) = response.result["lease"]["claims"]["update"].get("delta")
+            {
+                eprintln!("row-peer-watch pushed base={}", delta["base"]);
+            }
+            request.mirror_since = response.result["lease"]["claims"]["basis"]["position"].as_u64();
+            if request.mirror_since.is_none() {
+                return;
+            }
+            tokio::select! {
+                release = &mut release => {
+                    if release.is_ok_and(|release| release.version == 1) {
+                        if self.measure_exports {
+                            eprintln!("row-peer-watch released");
+                        }
+                        let _ = timeout(DEADLINE, send(&mut writer, &Response {
+                            version: 1, status: 200, result: json!({"kind":"released"}),
+                        })).await;
+                    }
+                    return;
+                }
+                still_open = binding.source_changed(&mut changed) => {
+                    if !still_open { return; }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
         }
     }
 
@@ -438,9 +528,7 @@ impl Peers {
             {
                 return Ok(response);
             }
-            let (response, key) = self
-                .request(link, proof.clone(), ReadKind::Mirror(None))
-                .await?;
+            let (response, key) = self.request(link, proof.clone(), ReadKind::Mirror).await?;
             if response.result.get("lease").is_none() {
                 return Ok(response);
             }
@@ -450,12 +538,12 @@ impl Peers {
             let response = held
                 .read()
                 .ok_or_else(|| Failure::new(503, "Source lease unavailable"))?;
-            let refresh = !held.revoked;
+            let refresh = (!held.revoked).then(|| held.watch.clone());
             *cached = Some(held);
-            if refresh {
+            if let Some(watch) = refresh {
                 let state = self.clone();
                 let target = (space.to_owned(), name.to_owned());
-                tokio::spawn(async move { state.refresh(target, scope, proof).await });
+                tokio::spawn(async move { state.refresh(target, scope, proof, watch).await });
             }
             return Ok(response);
         }
@@ -469,45 +557,98 @@ impl Peers {
         target: (String, String),
         scope: commonfabric_row_server::public_mirror::PublicBinding,
         proof: Proof,
+        watch: Arc<()>,
     ) {
         let link = &self.imports[&target];
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let known_position = {
-                let mut cached = link.mirror.lock().await;
-                let Some(held) = cached.as_mut().filter(|held| held.binding == scope) else {
-                    return;
-                };
-                if held.revoked {
-                    return;
-                }
-                if held.last_used.elapsed() >= Duration::from_secs(3)
-                    || live_mirror::now().is_none_or(|now| now >= proof.expires())
-                {
-                    held.release();
-                    *cached = None;
-                    return;
-                }
-                held.position()
-            };
-            let response = self
-                .request(link, proof.clone(), ReadKind::Mirror(known_position))
-                .await;
-
-            let mut cached = link.mirror.lock().await;
-            let Some(held) = cached.as_mut().filter(|held| held.binding == scope) else {
+        while self.active_watch(link, &scope, &proof, &watch).await {
+            if self
+                .watch_consumer(link, &scope, &proof, &watch)
+                .await
+                .is_ok()
+            {
                 return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn active_watch(
+        &self,
+        link: &Link,
+        scope: &commonfabric_row_server::public_mirror::PublicBinding,
+        proof: &Proof,
+        watch: &Arc<()>,
+    ) -> bool {
+        let mut cached = link.mirror.lock().await;
+        let Some(held) = cached
+            .as_mut()
+            .filter(|held| &held.binding == scope && Arc::ptr_eq(&held.watch, watch))
+        else {
+            return false;
+        };
+        if held.revoked {
+            return false;
+        }
+        if held.last_used.elapsed() >= Duration::from_secs(3)
+            || proof
+                .verify(&self.did, &link.config.source_did, &link.config.handle)
+                .is_none()
+        {
+            held.release();
+            *cached = None;
+            return false;
+        }
+        true
+    }
+
+    async fn watch_consumer(
+        &self,
+        link: &Link,
+        scope: &commonfabric_row_server::public_mirror::PublicBinding,
+        proof: &Proof,
+        watch: &Arc<()>,
+    ) -> io::Result<()> {
+        let mut stream = timeout(DEADLINE, self.connect(link)).await??;
+        let request = Request {
+            version: 1,
+            proof: proof.clone(),
+            mirror: true,
+            confirm_position: None,
+            mirror_since: None,
+            watch: true,
+        };
+        timeout(DEADLINE, send(&mut stream, &request)).await??;
+        loop {
+            let response: Response = timeout(DEADLINE, receive(&mut stream)).await??;
+            if !self.active_watch(link, scope, proof, watch).await {
+                return release_watch(&mut stream).await;
+            }
+            let mut cached = link.mirror.lock().await;
+            let Some(held) = cached
+                .as_mut()
+                .filter(|held| &held.binding == scope && Arc::ptr_eq(&held.watch, watch))
+            else {
+                drop(cached);
+                return release_watch(&mut stream).await;
             };
-            if let Ok((response, _)) = response {
-                if response.result.get("lease").is_some() {
-                    if held.receive(response).is_none() {
-                        held.release();
-                    }
-                } else if response.status != 200 {
-                    held.release();
-                }
+            if response.version != 1 || held.receive(response).is_none() {
+                held.release();
+                return Err(io::Error::other("Invalid signed mirror update"));
+            }
+            if held.revoked {
+                return Ok(());
             }
         }
+    }
+
+    async fn connect(&self, link: &Link) -> io::Result<TlsStream<TcpStream>> {
+        let tcp = TcpStream::connect(link.config.address).await?;
+        let socket = self.connector.connect(link.tls_name.clone(), tcp).await?;
+        if did(&certificate_key(socket.get_ref().1.peer_certificates())?) != link.config.source_did
+        {
+            return Err(io::Error::other("Unexpected peer identity"));
+        }
+        Ok(socket)
     }
 
     async fn request(
@@ -516,10 +657,10 @@ impl Peers {
         proof: Proof,
         kind: ReadKind,
     ) -> Result<(Response, VerifyingKey)> {
-        let (mirror, confirm_position, mirror_since) = match kind {
-            ReadKind::Direct => (false, None, None),
-            ReadKind::Mirror(since) => (true, None, since),
-            ReadKind::Confirm(position) => (true, Some(position), None),
+        let (mirror, confirm_position) = match kind {
+            ReadKind::Direct => (false, None),
+            ReadKind::Mirror => (true, None),
+            ReadKind::Confirm(position) => (true, Some(position)),
         };
         let mut cached = link.socket.lock().await;
         let existing = cached.take();
@@ -529,22 +670,17 @@ impl Peers {
                 proof: proof.clone(),
                 mirror,
                 confirm_position,
-                mirror_since,
+                mirror_since: None,
+                watch: false,
             };
             if let Some(mut socket) = existing
                 && let Ok(response) = exchange(&mut socket, &request).await
             {
                 return Ok((response, socket));
             }
-            let tcp = TcpStream::connect(link.config.address).await?;
-            let mut socket = self.connector.connect(link.tls_name.clone(), tcp).await?;
-            if did(&certificate_key(socket.get_ref().1.peer_certificates())?)
-                != link.config.source_did
-            {
-                return Err(io::Error::other("Unexpected peer identity"));
-            }
+            let mut socket = self.connect(link).await?;
             let response = exchange(&mut socket, &request).await?;
-            Ok((response, socket))
+            Ok::<_, io::Error>((response, socket))
         })
         .await;
         match result {
@@ -661,6 +797,22 @@ pub(crate) async fn fenced_event(
         .await?;
     let status = axum::http::StatusCode::from_u16(turn.status).map_err(Failure::internal)?;
     Ok((status, Json(turn.reply)))
+}
+
+async fn release_watch(stream: &mut TlsStream<TcpStream>) -> io::Result<()> {
+    timeout(DEADLINE, async {
+        send(stream, &Release { version: 1 }).await?;
+        loop {
+            let reply: Response = receive(stream).await?;
+            if reply.version != 1 {
+                return Err(io::Error::other("Unsupported peer response"));
+            }
+            if reply.result["kind"] == "released" {
+                return Ok(());
+            }
+        }
+    })
+    .await?
 }
 
 async fn exchange(socket: &mut TlsStream<TcpStream>, request: &Request) -> io::Result<Response> {

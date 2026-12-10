@@ -59,9 +59,9 @@ the canonical plan digests used by existing SQLite stores.
 
 | Source                                                   | Behavior                                                            |
 | -------------------------------------------------------- | ------------------------------------------------------------------- |
-| [FabriChat](../../row-patterns/playable/fabrichat.ts)    | Issuer-stamped sends and flat thread replies, ordered messages      |
+| [FabriChat](../../row-patterns/playable/fabrichat.tsx)   | Issuer-stamped sends and flat thread replies, ordered messages      |
 | [Home](../../row-patterns/playable/home.tsx)             | Actor-scoped profiles, activated room and personal room listing     |
-| [Topics](../../row-patterns/playable/topics.ts)          | Consecutive numbering, windowed board, author-controlled references |
+| [Topics](../../row-patterns/playable/topics.tsx)         | Consecutive numbering, windowed board, author-controlled references |
 | [Lunch Poll](../../row-patterns/playable/lunch_poll.tsx) | Membership, three-color votes, own marks, and ranking               |
 
 The local compatibility types describe existing storage keys and indexed row
@@ -135,6 +135,24 @@ they do not run an authored JavaScript callback in the browser.
 [Shared checklist](../../row-patterns/samples/checklist.tsx) uses a generated
 text form and item actions.
 [Lunch Poll](../../row-patterns/playable/lunch_poll.tsx) also uses keyed rank
-positions, the viewer's own mark, and conditional join controls. Compiling
-authored templates for nested thread selection, local draft state, and route
-transitions still needs language and renderer support.
+positions, the viewer's own mark, and conditional join controls.
+[Home](../../row-patterns/playable/home.tsx) binds personal profile fields and
+local links to General or personal rooms.
+[FabriChat](../../row-patterns/playable/fabrichat.tsx) and
+[Topics](../../row-patterns/playable/topics.tsx) use their built-in presentation
+adapters for thread and topic selection, drafts, and authorized search results.
+The server accepts each adapter only for its matching built-in. These retained
+browser projections supply bounded presentation values to the compiled template.
+
+### Local effect fixture
+
+The prototype `scheduleLoopback(payload)` intrinsic targets the local loopback
+fixture connector. It is available in a public handler with a locked effect site
+and takes a string literal or a declared string event argument, optionally
+trimmed. The compiler rejects nested scheduling, actor-scoped relations, and
+multiple indistinguishable sites in one verb. The emitted schedule records the
+stable site ID from the pattern lock. Connector setup and dispatch remain host
+operations.
+
+The [loopback fixture](test/fixtures/loopback-effect.ts) schedules delivery
+after validating a message and writing its public row.

@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 import importlib.util
 import http.client
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,9 +20,10 @@ spec.loader.exec_module(loader)
 
 
 @contextmanager
-def host(binary, database, operator, port):
+def host(binary, database, operator, port, *, catalog=None):
     with subprocess.Popen([binary, database, str(port), "--operator-dir", operator],
-                          stdout=subprocess.PIPE, text=True) as proc:
+                          stdout=subprocess.PIPE, text=True,
+                          env={**os.environ, **({"CF_ROW_CATALOG": str(catalog)} if catalog else {})}) as proc:
         try:
             line = proc.stdout.readline()
             assert line.startswith("Compiled row server listening on "), line
@@ -60,6 +62,16 @@ def check(binary, browser):
                     raise AssertionError("Invalid installation succeeded")
                 except ValueError:
                     pass
+            copied = json.loads(artifact)
+            copied["display"]["template"] = call(
+                port, "/api/descriptor?workload=fabrichat"
+            )[0]["template"]
+            assert copied["display"]["template"][0]["presentation"] == "fabrichat"
+            try:
+                loader.install(operator, "default", "untrusted-adapter", json.dumps(copied))
+                raise AssertionError("A generic installed pattern acquired a built-in presentation")
+            except ValueError as error:
+                assert "unsupported or unbounded bindings" in str(error)
             with closing(http.client.HTTPConnection("127.0.0.1",port)) as public:
                 public.request("POST","/spaces/default/install/checklist",body=artifact,
                                headers={"Content-Type":"application/json"})

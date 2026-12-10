@@ -125,9 +125,14 @@ function compileElement(template) {
     const element = prototype.content.firstChild.cloneNode(false);
     const properties = new Map();
     let scope = initial;
+    const draftKey = () =>
+      host.permitsAction ? read(attrs["data-draft-key"], scope) : scope.formKey;
     let composing = false;
     let previousDefault;
     let previousDraft;
+    const releaseForm = tag === "form" && action?.local
+      ? host.bindLocalForm?.(action.verb, () => element.reset())
+      : undefined;
     if (field) {
       element.addEventListener("compositionstart", () => {
         composing = true;
@@ -138,12 +143,22 @@ function compileElement(template) {
         composing = false;
         const form = element.form;
         if (form) delete form.dataset.composing;
-        host.setDraft(scope.formKey, field, element.value);
+        host.setDraft(draftKey(), field, element.value);
         if (host.permitsAction) update(scope);
       });
       element.addEventListener("input", () => {
-        host.setDraft(scope.formKey, field, element.value);
+        host.setDraft(draftKey(), field, element.value);
       });
+      if (tag === "textarea" && attrs["data-enter-submit"] === "") {
+        element.addEventListener("keydown", (event) => {
+          if (
+            event.key !== "Enter" || event.shiftKey || event.altKey ||
+            event.ctrlKey || event.metaKey || event.isComposing || composing
+          ) return;
+          event.preventDefault();
+          element.form?.requestSubmit();
+        });
+      }
     }
     if (action) {
       if (tag === "form" && host.permitsAction) {
@@ -157,7 +172,7 @@ function compileElement(template) {
         }
         if (
           ((tag === "form" || host.permitsAction) && host.saving()) ||
-          host.permitsAction?.() === false
+          host.permitsAction?.(action.local === true) === false
         ) return;
         const args = Object.fromEntries(
           Object.entries(action.args ?? {}).map((
@@ -172,8 +187,18 @@ function compileElement(template) {
           args,
           tag === "form" ? scope.formKey : undefined,
           tag === "form" && host.permitsAction
-            ? () => element.reset()
+            ? () => {
+              for (
+                const field of element.querySelectorAll(
+                  "[data-draft-key][name]",
+                )
+              ) {
+                host.setDraft(field.dataset.draftKey, field.name, undefined);
+              }
+              element.reset();
+            }
             : undefined,
+          action.local === true,
         );
       });
     }
@@ -190,7 +215,7 @@ function compileElement(template) {
         Boolean(host.permitsAction && composing),
       );
       if (action && host.permitsAction) {
-        const writable = host.permitsAction();
+        const writable = host.permitsAction(action.local === true);
         element.hidden = !writable && attrs["data-readonly"] !== "disabled";
         if (tag === "form") element.inert = !writable || host.saving();
         else {
@@ -199,9 +224,9 @@ function compileElement(template) {
             host.saving();
         }
       }
-      if (field && !composing && !host.permitsAction) {
+      if (field && !composing && draftKey() !== undefined) {
         const fallback = scope.defaults?.[field] ?? "";
-        const draft = host.getDraft(scope.formKey, field);
+        const draft = host.getDraft(draftKey(), field);
         if (draft !== previousDraft || fallback !== previousDefault) {
           const value = draft ?? fallback;
           if (element.value !== value) element.value = value;
@@ -217,7 +242,11 @@ function compileElement(template) {
       first: element,
       last: element,
       update,
-      dispose: () => element.remove(),
+      dispose() {
+        releaseForm?.();
+        for (const child of childMounts) child.dispose();
+        element.remove();
+      },
     };
   };
 }
@@ -353,6 +382,36 @@ function compileScope({ model, item }) {
   };
 }
 
+function compileChild({ child, item }) {
+  const mount = compile(item);
+  return (parent, before, initial, host) => {
+    let scope = initial;
+    const token = () => own(scope.$childBindings, child.site);
+    const element = mount(parent, before, initial, {
+      ...host,
+      permitsAction: () =>
+        typeof token() === "string" && host.permitsAction?.(false),
+      action(verb, args, key, reset) {
+        if (verb === child.verb && typeof token() === "string") {
+          host.action(verb, args, key, reset, false, {
+            site: child.site,
+            key: scope.$key,
+            token: token(),
+            owner: child.owner,
+          });
+        }
+      },
+    });
+    return {
+      ...element,
+      update(next) {
+        scope = next;
+        element.update(next);
+      },
+    };
+  };
+}
+
 function compile(template) {
   if (
     !template || typeof template !== "object" || isBinding(template)
@@ -367,6 +426,8 @@ function compile(template) {
       ? compileRegion(template)
       : Object.hasOwn(template, "model")
       ? compileScope(template)
+      : Object.hasOwn(template, "child")
+      ? compileChild(template)
       : compileElement(template);
     factories.set(template, mount);
   }

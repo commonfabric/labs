@@ -73,6 +73,21 @@ pub(crate) fn lookup(db: &Connection, cookie: Option<&str>) -> Result<Option<Ses
         .optional()?)
 }
 
+pub(crate) fn lookup_actor(db: &Connection, actor: &str) -> Result<Option<Session>> {
+    let role: Option<bool> = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_observers WHERE actor=sessions.actor)
+         FROM sessions WHERE actor=?1",
+            [actor],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(role.map(|reader| Session {
+        id: actor.to_owned(),
+        role: if reader { Role::Reader } else { Role::Writer },
+    }))
+}
+
 pub(crate) fn register(db: &Connection, role: Role) -> Result<(Session, String)> {
     let id = Uuid::new_v4().to_string();
     let cookie = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());

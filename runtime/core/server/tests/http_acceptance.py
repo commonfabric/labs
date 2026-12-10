@@ -173,6 +173,10 @@ def check(binary):
             assert {room["$key"] for room in home["privateRooms"]} == {r1, r2}
             assert b.view("home")["privateRooms"] == []
             assert b.view("home")["profile"] is None
+            b.event("home", "activateRoom", {"roomId": "general"})
+            b.event("home", "activateRoom", {"roomId": r1}, status=422)
+            assert b.view("home")["activeRoom"] == "general"
+            assert a.view("home")["activeRoom"] == r1
             b.view("fabrichat", instance=r1, status=404)
             b.event("fabrichat", "send", {"text": "Refused"}, instance=r1, status=404)
             send_id = str(uuid.uuid4())

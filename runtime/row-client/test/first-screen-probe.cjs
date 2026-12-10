@@ -7,12 +7,15 @@ assert.ok(address, "A disposable row server port is required");
 const origin = "http://127.0.0.1:" + address;
 const screens = [
   ["lunch_poll", "Ranked lunch options", true],
-  ["fabrichat", "General"],
+  ["fabrichat", "General", true, true],
   ["home", "Your profile", true],
-  ["topics", "Board"],
+  ["topics", "Board", true, true],
 ];
 
-async function firstScreen(browser, [workload, heading, authored = false]) {
+async function firstScreen(
+  browser,
+  [workload, heading, authored, adapter = false],
+) {
   const context = await browser.newContext();
   try {
     const page = await context.newPage();
@@ -63,6 +66,10 @@ async function firstScreen(browser, [workload, heading, authored = false]) {
     await page.goto(origin + "?plan=" + workload);
     await page.getByRole("heading", { name: heading, exact: true }).waitFor();
     const first = await page.evaluate(() => globalThis.firstTemplateFrame);
+    assert.equal(
+      await page.locator("#content").getAttribute("data-template"),
+      authored ? "authored" : "built-in",
+    );
     const javascript = [];
     for (
       const [requestId, { path, type, encodedBytes, startedAt }] of requests
@@ -89,6 +96,10 @@ async function firstScreen(browser, [workload, heading, authored = false]) {
       javascript.some(({ path }) => path === "/src/render/workloads.js"),
       !authored,
     );
+    assert.equal(
+      javascript.some(({ path }) => path === "/src/render/presentation.js"),
+      adapter,
+    );
     const api = [...requests.values()].filter(({ path, startedAt }) =>
       path.startsWith("/api/") && startedAt <= first.epoch
     ).map(({ path }) => path);
@@ -96,6 +107,7 @@ async function firstScreen(browser, [workload, heading, authored = false]) {
     return {
       workload,
       authored,
+      adapter,
       firstFrameMs: first.elapsed,
       endpoint:
         "First authoritative template layout inside requestAnimationFrame",

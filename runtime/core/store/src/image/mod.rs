@@ -1,13 +1,14 @@
 //! Immutable roots of loaded relations. Unchanged field chunks survive a batch by reference.
 
+mod chunk;
+use chunk::Chunk;
 use rpds::RedBlackTreeMapSync;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
 /// Number of row slots covered by a column chunk.
 pub const CHUNK_ROWS: usize = 256;
-type Chunk = Arc<[Option<Arc<Value>>; CHUNK_ROWS]>;
-type Column = RedBlackTreeMapSync<usize, Chunk>;
+type Column = RedBlackTreeMapSync<usize, Arc<Chunk>>;
 
 /// Slots stay stable for the lifetime of one loaded relation.
 #[derive(Clone, Default)]
@@ -24,18 +25,18 @@ impl Relation {
     }
 
     /// Returns a field by slot, including an explicit JSON null.
-    pub fn field(&self, slot: usize, field: &str) -> Option<&Value> {
-        self.fields.get(field)?.get(&(slot / CHUNK_ROWS))?[slot % CHUNK_ROWS].as_deref()
+    pub fn field(&self, slot: usize, field: &str) -> Option<Value> {
+        self.fields
+            .get(field)?
+            .get(&(slot / CHUNK_ROWS))?
+            .read(slot % CHUNK_ROWS)
     }
 
     /// Materializes a row at the boundary of an evaluator that accepts JSON.
     pub fn row(&self, slot: usize) -> Map<String, Value> {
         self.fields
             .iter()
-            .filter_map(|(field, _)| {
-                self.field(slot, field)
-                    .map(|value| (field.clone(), value.clone()))
-            })
+            .filter_map(|(field, _)| self.field(slot, field).map(|value| (field.clone(), value)))
             .collect()
     }
 
@@ -72,24 +73,24 @@ impl Relation {
         }
         if let Some(row) = row {
             for (name, value) in row {
-                if self.field(slot, name) != Some(value) {
-                    self.set(slot, name, Some(Arc::new(value.clone())));
+                if self.field(slot, name).as_ref() != Some(value) {
+                    self.set(slot, name, Some(value));
                 }
             }
         }
     }
 
-    fn set(&mut self, slot: usize, field: &str, value: Option<Arc<Value>>) {
+    fn set(&mut self, slot: usize, field: &str, value: Option<&Value>) {
         if !self.fields.contains_key(field) {
             self.fields.insert_mut(field.to_owned(), Column::new_sync());
         }
         let column = self.fields.get_mut(field).expect("installed field");
         let index = slot / CHUNK_ROWS;
         if !column.contains_key(&index) {
-            column.insert_mut(index, Arc::new(std::array::from_fn(|_| None)));
+            column.insert_mut(index, Arc::new(Chunk::new(value)));
         }
         let chunk = column.get_mut(&index).expect("installed chunk");
-        Arc::make_mut(chunk)[slot % CHUNK_ROWS] = value;
+        Arc::make_mut(chunk).write(slot % CHUNK_ROWS, value);
     }
 }
 
@@ -113,8 +114,8 @@ mod tests {
                 snapshot.fields.get(field).unwrap().get(&index).unwrap()
             ));
         }
-        assert_eq!(snapshot.field(before, "name"), Some(&json!(3)));
-        assert_eq!(image.field(before, "name"), Some(&json!("changed")));
+        assert_eq!(snapshot.field(before, "name"), Some(json!(3)));
+        assert_eq!(image.field(before, "name"), Some(json!("changed")));
         image.write("3", None);
         image.write("3", json!({"nullable":null}).as_object());
         assert_eq!(image.slot("3"), Some(600));
@@ -159,10 +160,10 @@ mod tests {
         let (committed, resume) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             let slot = reader.slot("one").unwrap();
-            assert_eq!(reader.field(slot, "a"), Some(&json!(1)));
+            assert_eq!(reader.field(slot, "a"), Some(json!(1)));
             started.send(()).unwrap();
             resume.recv().unwrap();
-            assert_eq!(reader.field(slot, "b"), Some(&json!(1)));
+            assert_eq!(reader.field(slot, "b"), Some(json!(1)));
         });
         wait.recv().unwrap();
         writer.write("one", json!({"a":2,"b":2}).as_object());

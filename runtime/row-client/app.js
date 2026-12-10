@@ -40,6 +40,13 @@ let installed;
 let catalogRequest;
 let legacyTemplates;
 
+const startupPatterns = new Set(
+  Array.from(
+    document.querySelectorAll('nav[aria-label="Workspace"] [data-workload]'),
+    (link) => link.dataset.workload,
+  ),
+);
+
 const builtIn = (name) => Object.hasOwn(pages, name);
 const validPatternId = (id) =>
   typeof id === "string" && /^[a-z0-9_-]{1,64}$/.test(id);
@@ -65,15 +72,16 @@ function highlightRoute() {
 catalogDetails.addEventListener("toggle", async () => {
   if (!catalogDetails.open) return;
   try {
-    const links = (await catalog()).filter(({ id }) => !builtIn(id)).map(
-      ({ id, title }) => {
-        const link = document.createElement("a");
-        link.href = "#" + id;
-        link.dataset.workload = id;
-        link.textContent = title;
-        return link;
-      },
-    );
+    const links = (await catalog()).filter(({ id }) => !startupPatterns.has(id))
+      .map(
+        ({ id, title }) => {
+          const link = document.createElement("a");
+          link.href = "#" + id;
+          link.dataset.workload = id;
+          link.textContent = title;
+          return link;
+        },
+      );
     catalogNav.replaceChildren(
       ...(links.length ? links : ["No additional patterns installed."]),
     );
@@ -511,7 +519,10 @@ function clearTopicSearch() {
   state.search = undefined;
   drafts.delete("topic-search");
   selectedTopic = undefined;
-  if (workload === "topics") render();
+  if (workload === "topics") {
+    mounted?.resetLocalForm?.("searchTopics");
+    render();
+  }
 }
 
 function searchTopics(query, resume = false) {
@@ -621,6 +632,24 @@ const templateHost = {
   },
 };
 
+function invokePresentationAction(verb, args) {
+  if (!record(workload, instance).fresh) return;
+  if (
+    workload === "fabrichat" && verb === "toggleReply" &&
+    typeof args.row === "string"
+  ) {
+    templateHost.action(verb, args);
+  } else if (workload === "topics") {
+    if (verb === "searchTopics" && typeof args.query === "string") {
+      searchTopics(args.query);
+    } else if (verb === "clearTopicSearch") {
+      clearTopicSearch();
+    } else if (verb === "openTopic" && typeof args.row === "string") {
+      void openTopic(args.row);
+    }
+  }
+}
+
 function render() {
   const state = record(workload, instance);
   if (!state.view) return;
@@ -666,10 +695,21 @@ function render() {
     mounted ??= installed.mount(
       content,
       installed.descriptor,
-      (verb, args, reset) => mutate(verb, args, undefined, reset),
+      (verb, args, reset) =>
+        mutate(verb, args, undefined, () => {
+          reset?.();
+          if (workload === "topics" && verb === "file") clearTopicSearch();
+        }),
       (message) => showNotice(message, true),
+      installed.presentation ? invokePresentationAction : undefined,
     );
-    mounted.update({ view, canWrite: context.canWrite, saving });
+    mounted.update({
+      view: installed.presentation
+        ? installed.presentation(view, context)
+        : view,
+      canWrite: context.canWrite,
+      saving,
+    });
     content.dataset.template = Array.isArray(installed.descriptor.template)
       ? "authored"
       : "generated";
@@ -703,11 +743,47 @@ function heading(title, description = "") {
   document.querySelector("#description").textContent = description;
 }
 
+async function openInstalled(generation) {
+  try {
+    const available = await catalog();
+    if (generation !== routeGeneration) return;
+    if (available.length) {
+      location.replace("#" + available[0].id);
+      return;
+    }
+    heading("Workspace");
+    status("Connected");
+    document.querySelector("#pattern-source").hidden = true;
+    content.removeAttribute("aria-busy");
+    const text = document.createElement("p");
+    text.textContent = "No patterns installed.";
+    const refresh = document.createElement("button");
+    refresh.type = "button";
+    refresh.textContent = "Refresh";
+    refresh.onclick = route;
+    content.replaceChildren(text, refresh);
+  } catch (error) {
+    if (generation === routeGeneration) showNotice(error.message, true);
+  }
+}
+
 function route() {
   const [hash, search] = location.hash.slice(1).split("?", 2);
   const query = new URLSearchParams(location.search);
   const requested = hash || query.get("plan");
-  workload = validPatternId(requested) ? requested : "lunch_poll";
+  const preferred = startupPatterns.has("lunch_poll")
+    ? "lunch_poll"
+    : startupPatterns.values().next().value;
+  workload = validPatternId(requested) ? requested : preferred;
+  if (!workload) {
+    clearTemplate();
+    closeTopicSearch();
+    subscription?.events?.close();
+    subscription = undefined;
+    void openInstalled(++routeGeneration);
+    return;
+  }
+  document.querySelector("#pattern-source").hidden = false;
   installed = undefined;
   document.getElementById("pattern-source").href = "./source/" + workload;
   instance = workload === "fabrichat"
@@ -763,10 +839,26 @@ async function prepareRenderer(name, descriptor, current) {
     if (!builtIn(name)) heading(display.title ?? name, display.description);
     const rendererKey = JSON.stringify(display);
     if (installed?.key === rendererKey) return;
+    const wrapper = display.template?.[0];
+    let presentation;
+    if (wrapper?.presentation) {
+      if (
+        wrapper.presentation !== name || !["fabrichat", "topics"].includes(name)
+      ) {
+        throw new Error("This presentation adapter is unavailable.");
+      }
+      // deno-lint-ignore cf-imports/no-inline-module-import -- Only authoring adapters that need host projections load them.
+      const { authoredModels } = await import("./src/render/presentation.js");
+      if (!current()) return;
+      presentation = authoredModels[name];
+    }
     installed = {
-      descriptor: display,
+      descriptor: presentation
+        ? { ...display, template: wrapper.children }
+        : display,
       mount: mountInstalled,
       key: rendererKey,
+      presentation,
     };
     clearTemplate();
   } else if (!legacyTemplates) {

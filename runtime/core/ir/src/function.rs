@@ -1,5 +1,7 @@
 //! Portable types for the scalar, structured pure-function subset.
 
+pub mod codec;
+
 /// Static types supported by these function bodies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Type {

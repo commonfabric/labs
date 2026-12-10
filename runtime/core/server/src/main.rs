@@ -9,6 +9,7 @@ mod effects;
 mod inspector;
 mod operator;
 mod peers;
+mod rules;
 mod sequencer;
 mod session_role;
 mod source;
@@ -455,6 +456,14 @@ async fn plan(State(app): State<App>, Path(file): Path<String>) -> Result<Json<V
     .await
 }
 
+// The implementation record changes independently of the running executable.
+async fn implementation_status() -> Result<Response> {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../row-client/implementation.html");
+    let body = tokio::fs::read(path).await.map_err(Failure::internal)?;
+    Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response())
+}
+
 async fn asset(State(app): State<App>, request: Request) -> Result<Response> {
     let key = request.uri().path();
     let (mime, body) = app
@@ -497,6 +506,12 @@ async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result
     Ok(response)
 }
 
+fn catalog_path() -> PathBuf {
+    env::var_os("CF_ROW_CATALOG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("OUT_DIR")).join("demo-catalog.json"))
+}
+
 fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn std::error::Error>> {
     #[derive(Deserialize)]
     struct Demo {
@@ -505,15 +520,49 @@ fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn st
         predict: bool,
         file: String,
         artifact: store::upgrade::Artifact,
+        #[serde(default)]
+        predecessors: Vec<Predecessor>,
     }
-    let catalog: Vec<Demo> =
-        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/demo-catalog.json")))?;
+    #[derive(Deserialize)]
+    struct Predecessor {
+        digest: String,
+        artifact: store::upgrade::Artifact,
+    }
+    let path = catalog_path();
+    let catalog: Vec<Demo> = serde_json::from_slice(&std::fs::read(&path).map_err(|error| {
+        format!(
+            "Cannot read compiled pattern catalog {}: {error}",
+            path.display()
+        )
+    })?)?;
     let mut programs = BTreeMap::new();
     for entry in catalog {
+        if entry.id.is_empty()
+            || entry.id.len() > 64
+            || !entry
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+        {
+            return Err("Invalid catalog pattern identifier".into());
+        }
         let mut program = entry
             .artifact
-            .verified_program(entry.private, entry.predict)
+            .verified_presentation(entry.private, entry.predict, Some(&entry.id))
             .map_err(|failure| failure.message)?;
+        if !program.prediction_safe() {
+            return Err("Prediction requires a fully visible row snapshot".into());
+        }
+        for predecessor in entry.predecessors {
+            let mut historical = predecessor
+                .artifact
+                .verified_presentation(entry.private, entry.predict, Some(&entry.id))
+                .map_err(|failure| failure.message)?;
+            historical.source_file = Some(entry.file.clone());
+            program
+                .add_predecessor(&predecessor.digest, historical)
+                .map_err(|failure| failure.message)?;
+        }
         program.source_file = Some(entry.file);
         if programs.insert(entry.id, program).is_some() {
             return Err("Duplicate demo pattern ID".into());
@@ -525,6 +574,13 @@ fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn st
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--catalog-path")) {
+        if env::args_os().len() != 2 {
+            return Err("Unexpected argument".into());
+        }
+        println!("{}", catalog_path().display());
+        return Ok(());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-database")) {
         let mut paths = env::args_os().skip(2);
         let path = paths.next().ok_or("Pass an existing database file")?;
@@ -560,7 +616,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         args.next();
         let database = PathBuf::from(args.next().ok_or("Pass an existing database file")?);
         let workload = args.next().ok_or("Pass a workload ID")?;
-        let source = args.next().ok_or("Pass a compiled workload artifact")?;
+        let source = args.next();
         let defaults = args
             .next()
             .map(std::fs::read)
@@ -569,10 +625,18 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .transpose()?
             .unwrap_or_default();
         if args.next().is_some() || !database.is_file() {
-            return Err("Usage: commonfabric-row-server --upgrade-workload DATABASE WORKLOAD ARTIFACT [DEFAULTS]".into());
+            return Err("Usage: commonfabric-row-server --upgrade-workload DATABASE WORKLOAD [ARTIFACT [DEFAULTS]]".into());
         }
-        let artifact = serde_json::from_slice(&std::fs::read(source)?)?;
-        let mut store = Store::open(&database, load_workloads()?).map_err(|error| error.message)?;
+        let programs = load_workloads()?;
+        let artifact = match source {
+            Some(source) => serde_json::from_slice(&std::fs::read(source)?)?,
+            None => programs
+                .get(&workload)
+                .ok_or("Unknown packaged workload")?
+                .packaged_upgrade()
+                .map_err(|error| error.message)?,
+        };
+        let mut store = Store::open(&database, programs).map_err(|error| error.message)?;
         let report = store
             .upgrade_workload(&workload, artifact, defaults)
             .map_err(|error| error.message)?;
@@ -626,7 +690,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let client = core.join("../row-client");
     let mut assets = BTreeMap::new();
     for (route, file, mime) in [
-        ("/", "index.html", "text/html; charset=utf-8"),
         ("/app.js", "app.js", "text/javascript"),
         (
             "/src/render/template.js",
@@ -636,6 +699,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         (
             "/src/render/workloads.js",
             "src/render/workloads.js",
+            "text/javascript",
+        ),
+        (
+            "/src/render/presentation.js",
+            "src/render/presentation.js",
             "text/javascript",
         ),
         (
@@ -651,6 +719,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             (mime, Bytes::from(std::fs::read(client.join(file))?)),
         );
     }
+    let shell = std::fs::read_to_string(client.join("index.html"))?;
+    assets.insert(
+        "/".into(),
+        (
+            "text/html; charset=utf-8",
+            Bytes::from(source::navigation(&shell, &programs)),
+        ),
+    );
     let wasm = std::fs::read(
         core.join("target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"),
     )?;
@@ -697,10 +773,17 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .spaces
             .into_iter()
             .map(|name| {
-                let space = Arc::new(directory::Space::parked(
-                    file.join(format!("{name}.sqlite")),
-                    programs.clone(),
-                ));
+                let space = Arc::new(
+                    directory::Space::parked(file.join(format!("{name}.sqlite")), programs.clone())
+                        .with_rules(
+                            manifest
+                                .rules
+                                .iter()
+                                .filter(|rule| rule.source == name)
+                                .cloned()
+                                .collect(),
+                        ),
+                );
                 (name, space)
             })
             .collect();
@@ -719,7 +802,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         let peers = peers::Peers::start(&file, &consumers).await?;
         let mut root = Router::new();
-        let mut operators = BTreeMap::new();
+        let mut apps = BTreeMap::new();
         for (name, space) in &entries {
             let mut app = make_app(
                 space.clone(),
@@ -729,13 +812,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             app.peers = peers.clone();
             app.space_name = name.clone();
             app.bindings = Arc::new(consumers.remove(name).unwrap_or_default());
-            if operator_dir.is_some() {
-                operators.insert(name.clone(), app.clone());
+            if operator_dir.is_some() || !manifest.rules.is_empty() {
+                apps.insert(name.clone(), app.clone());
             }
             root = root.nest(&format!("/spaces/{name}/"), routes(app));
         }
+        rules::start(&apps, &manifest.rules).map_err(|error| error.message)?;
         if let Some(dir) = &operator_dir {
-            operator::start(dir, operators)?;
+            operator::start(dir, apps)?;
         }
         let entries = entries.into_values().collect();
         tokio::spawn(directory::sweep(
@@ -744,9 +828,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ));
         root
     } else {
-        let db = Arc::new(directory::Space::parked(file, programs));
+        let db = Arc::new(directory::Space::parked_with_effects(
+            file,
+            programs,
+            fixture.clone(),
+        ));
         db.with(|_| Ok(())).map_err(|e| e.message)?;
         let app = make_app(db, format!("cf_row_session_{port}"), "/".into());
+        effects::start_scheduled(&app);
         if let Some(dir) = &operator_dir {
             operator::start(dir, [("default".to_owned(), app.clone())].into())?;
         }
@@ -786,6 +875,7 @@ fn routes(app: App) -> Router {
         .route("/api/changes", get(changes))
         .route("/api/subscribe", get(subscription::subscribe))
         .route("/plans/{file}", get(plan))
+        .route("/implementation", get(implementation_status))
         .route("/source/{name}", get(source::show))
         .route("/api/catalog", get(source::catalog))
         .route("/api/descriptor", get(source::descriptor))

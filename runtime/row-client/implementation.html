@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Compiled row runtime · Implementation status</title>
+    <style>
+    :root {
+      color-scheme: light;
+      --ink: #20352e;
+      --green: #174d3e;
+      --muted: #4c6359;
+      --line: #cbd5c9;
+      --paper: #fbfaf5;
+      --wash: #e8eee4;
+      --amber: #794214;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    html {
+      scroll-behavior: smooth;
+    }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.55 system-ui,sans-serif;
+    }
+    main,
+    header > div,
+    footer {
+      max-width: 66rem;
+      margin: auto;
+      padding: 1.4rem clamp(1.1rem,4vw,3rem);
+    }
+    header {
+      background: #173c32;
+      color: white;
+    }
+    header a {
+      color: #daecda;
+    }
+    header p {
+      max-width: 48rem;
+      margin: .3rem 0 1rem;
+    }
+    h1,
+    h2 {
+      font-family: Georgia,serif;
+      font-weight: normal;
+      line-height: 1.15;
+    }
+    h1 {
+      font-size: clamp(2.4rem,6vw,4.2rem);
+      margin: .65rem 0;
+    }
+    h2 {
+      font-size: 2rem;
+      margin: 1.5rem 0 .8rem;
+    }
+    h3 {
+      font-size: 1.08rem;
+      margin: 0;
+    }
+    p {
+      margin: .35rem 0 .7rem;
+    }
+    a {
+      color: var(--green);
+      text-underline-offset: .18em;
+    }
+    a:focus-visible,
+    summary:focus-visible {
+      outline: 3px solid #ae562b;
+      outline-offset: 4px;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .45rem 1.2rem;
+    }
+    section {
+      scroll-margin-top: 1rem;
+    }
+    time,
+    .meta {
+      font-size: .88rem;
+    }
+    ul {
+      padding-left: 1.2rem;
+      margin-top: .4rem;
+    }
+    li {
+      margin: .4rem 0;
+    }
+    details {
+      border-top: 1px solid var(--line);
+      padding: .8rem 0;
+    }
+    details:last-child {
+      border-bottom: 1px solid var(--line);
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 650;
+      line-height: 1.75;
+    }
+    summary span {
+      display: inline-block;
+      min-width: 5rem;
+      color: var(--muted);
+      font: 600 .87rem/1.5 ui-monospace,monospace;
+    }
+    details p {
+      max-width: 54rem;
+    }
+    .story {
+      font-family: Georgia,serif;
+      font-size: 1.18rem;
+    }
+    .gap {
+      color: var(--amber);
+    }
+    .play {
+      display: grid;
+      grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr));
+      gap: 1rem;
+    }
+    .play article {
+      border-left: 3px solid #86a494;
+      padding: 0 .9rem;
+    }
+    .panel {
+      background: var(--wash);
+      padding: .55rem 1rem;
+      border-radius: .4rem;
+    }
+    footer {
+      color: var(--muted);
+      padding-bottom: 3rem;
+    }
+    @media (prefers-reduced-motion:reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+    }
+    @media print {
+      details::details-content {
+        display: contents;
+      }
+      header {
+        background: white;
+        color: black;
+      }
+      a {
+        color: inherit;
+      }
+    }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+<a href="/">← Demo workspace</a><h1>Compiled row runtime</h1>
+<p>Implementation status for proposal #10481. Four workloads run on the new engine, and two more patterns were installed while the server was running.</p>
+<nav aria-label="On this page">
+<a href="#try">Try it now</a>
+<a href="#milestones">Milestones</a>
+<a href="#decisions">Decisions &amp; substantial skips</a></nav></div>
+    </header>
+    <main>
+      <p
+        class="meta">Evidence reviewed <time datetime="2026-12-10">December 10, 2026</time> · Local implementation fork · Production cutover pending</p>
+      <section id="try">
+        <h2>Try it now</h2>
+        <div class="play">
+          <article>
+            <h3>
+              <a href="/#lunch_poll">Lunch Poll</a>
+            </h3>
+            <p>Join, cast a vote, then change or clear your own mark. Open a second browser profile to watch its tally update.</p>
+            <a href="/source/lunch_poll">View source</a>
+          </article>
+          <article>
+            <h3>
+              <a href="/#fabrichat">FabriChat</a>
+            </h3>
+            <p>Send a message, open its thread and reply.</p>
+            <a href="/source/fabrichat">View source</a>
+          </article>
+          <article>
+            <h3>
+              <a href="/#topics">Topics</a>
+            </h3>
+            <p>File a topic, find an older one and add a public reference.</p>
+            <a href="/source/topics">View source</a>
+          </article>
+          <article>
+            <h3>
+              <a href="/#home">Home</a>
+            </h3>
+            <p>Save your profile, create a personal room and open its chat.</p>
+            <a href="/source/home">View source</a>
+          </article>
+          <article>
+            <h3>
+              <a href="/#checklist">Checklist</a>
+            </h3>
+            <p>Add an item and check it. This pattern was compiled and installed separately.</p>
+            <a href="/source/checklist">View source</a>
+          </article>
+          <article>
+            <h3><a href="/#owned-items">Owned items</a></h3>
+            <p>Add two items, reorder them, then complete one. The button stays bound to the item you clicked.</p>
+            <a href="/source/owned-items">View source</a>
+          </article>
+        </div>
+      </section>
+      <section id="milestones">
+        <h2>Milestones</h2>
+        <p>Open a milestone for its user story, the evidence on this fork, and what still has to land. Milestone order describes dependencies. Work on later slices continues while earlier gates are open.</p>
+        <details
+          id="m0">
+          <summary><span>M0</span> Measure the baseline</summary>
+          <p
+            class="story">I can compare the cost of the same read and write under two storage layouts.</p>
+          <p><strong>Verified.</strong> Matched local trials cover four workloads. A 10,000-topic first read took 0.138 ms median with the index and 8.855 ms with document IDs.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> Gate A remains open. The durable write target was missed locally. Reference hardware, stable-media evidence and budget sign-off are outstanding.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m0-controls-and-floors.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m1">
+          <summary><span>M1</span> Run the same program twice</summary>
+          <p
+            class="story">As an author, I can check that my calculation agrees in the browser and on the server.</p>
+          <p><strong>Verified.</strong> Native and Wasm agree byte for byte on 91 cases. The operation suite covers 517 of 787 vectors.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> The remaining operations, full resource bounds and formal correspondence are open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m1-core-foundations.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m2">
+          <summary><span>M2</span> Keep committed changes</summary>
+          <p
+            class="story">I can retry a vote after losing the response and still count it once.</p>
+          <p><strong>Verified.</strong> SQLite stores changes and receipts together. Readers can hold an older image across a commit. Native tests cover fixed-width scalars, packed UTF-8 strings and mixed fields.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> Typed SQLite fields, asynchronous loading, cached reference targets, memory limits and stable-media qualification remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m2-store-and-commit.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m3">
+          <summary><span>M3</span> Cast a vote with friends</summary>
+          <p
+            class="story">I can join Lunch Poll, vote, change my mind and watch two other browsers converge.</p>
+          <p><strong>Verified.</strong> Three Chromium profiles exercised 300 casts and 300 recasts through a 50 ms relay. Local feedback p95 was 9.1 ms on a cast.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> The trial uses local roles. Production information-flow rules, rollover, host controls and full original-pattern parity remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m3-one-vote.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m4">
+          <summary><span>M4</span> Find an older topic</summary>
+          <p
+            class="story">I can search beyond the latest 50 cards and see a new match arrive while I read.</p>
+          <p><strong>Verified.</strong> Scoped text search and maintained results work. A disposable 50,000-topic run found all 30 older markers.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> Maintained vector results, general incremental views and their behavior under changing access rules remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m4-views-and-demand.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m5" open>
+          <summary><span>M5</span> Give each item its own action</summary>
+          <p
+            class="story">I want an Item pattern to receive one row, show its own button and keep acting on that row after a reorder.</p>
+          <p><strong>Verified.</strong> Owned items passes each kept row into an Item component. Its Complete button stays bound to that row across a reorder. Chromium verified that another actor or a substituted row could not use the binding.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> The child currently binds a verb whose handler is declared in its parent module. An independently imported child with its own handler, nested child lifetimes and shared-room membership remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m5-rows-and-composition.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m6">
+          <summary><span>M6</span> Wake a space on demand</summary>
+          <p
+            class="story">I can revisit a parked space and recover its own state.</p>
+          <p><strong>Verified.</strong> A 100-space test exercised concurrent wake, replay, restart and isolation. Typed public projections cross local spaces. A public rule delivered one durable event to a second space across a crash and restore.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> General rule lowering, protected references and fairness at the target load remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m6-many-spaces.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="language">
+          <summary><span>Language</span> Check a pattern before it runs</summary>
+          <p
+            class="story">I want a diagnostic that points to the expression my pattern cannot safely use.</p>
+          <p><strong>Verified.</strong> The restricted authoring language checks source shapes and emits diagnostics. Original tests have been inventoried across the four workloads.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> Broad language support, the full static flow checker and trials with other authors are open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/language-lane.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m7">
+          <summary><span>M7</span> Load another pattern</summary>
+          <p
+            class="story">I can compile a separate Checklist and add it to a running host without rebuilding the server.</p>
+          <p><strong>Verified.</strong> The operator installed a fifth pattern from source and a field lock. Its verified plan, source and data survived restart.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> The compiler accepts a restricted TypeScript subset. Room and search services still have workload-specific host code.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m7-compiler.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m8">
+          <summary><span>M8</span> Render an authored screen</summary>
+          <p
+            class="story">I can open pattern source, find the button I clicked and see which verb it calls.</p>
+          <p><strong>Verified.</strong> All four workload screens passed Chromium checks using authored TSX. Checklist uses the same renderer. Lunch predicts votes in Wasm.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> General JSX components, full offline event replay and the complete worker protocol remain open. Chat and Topics still use specialized adapters.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m8-client.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m9">
+          <summary><span>M9</span> Finish an external request once</summary>
+          <p
+            class="story">When a handler schedules work and the host restarts, I can see whether it finished or its outcome is unknown.</p>
+          <p><strong>Verified.</strong> A loopback connector test exercises automatic dispatch, cancellation and recovery. An ambiguous non-idempotent send records an unknown outcome.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> This is an opt-in fixture. General sink policy, effects from derived values, agent tools, real providers and dialogs remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m9-effects-and-agents.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m10">
+          <summary><span>M10</span> See a change from another server</summary>
+          <p
+            class="story">I can follow a public remote view, receive updates and have a stale write refused.</p>
+          <p><strong>Verified.</strong> Four hosts on delayed mutual-TLS connections exercised signed public updates, revocation, stream release, reconnect and fenced writes.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> Private mirrors require a flow-policy ruling. General remote scheduling and cross-server performance qualification remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m10-two-servers.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m11">
+          <summary><span>M11</span> Keep my data during an upgrade</summary>
+          <p
+            class="story">I can upgrade a compatible pattern and reopen my existing items and saved votes.</p>
+          <p><strong>Verified.</strong> A stopped-space upgrade covered 100,000 rows. The demo upgraded Lunch to add Clear my vote, with zero rows rewritten. All 26 rows, four sessions and 16 receipts matched the backup before reopening.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> Same-space online migration, branches, undo, production carry choices and full parity with the original workloads remain open.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m11-lifecycle-and-rewrite.md">Milestone acceptance criteria</a>
+        </details>
+        <details
+          id="m12">
+          <summary><span>M12</span> Decide whether to switch</summary>
+          <p
+            class="story">As an operator, I can compare a migrated copy in private and choose whether to promote it or resume the original.</p>
+          <p><strong>Verified.</strong> Both decisions ran on disposable fixtures. On decline the old engine accepted another commit. On promotion the source archive stayed byte-identical.</p>
+          <p
+            class="gap"><strong>Remaining.</strong> Deployment drain, comparison for every real member and space, owner acceptance and production retirement are outside gates.</p>
+          <a
+            href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m12-cutover.md">Milestone acceptance criteria</a>
+        </details>
+      </section>
+      <section id="decisions">
+        <h2>Decisions &amp; substantial skips</h2>
+        <ul>
+          <li><strong>Continued past Gate A.</strong> The local measurements exposed a durable-write target miss. The compiler and client work proceeded in parallel so users could try the system. Qualifying hardware, stable media and owner review are still required.</li>
+          <li><strong>Built narrow workload slices.</strong> Lunch uses local session identities. Chat covers public and personal rooms. Topics covers public references and search. Home covers profile and room actions. Each original has additional behavior and authority rules.</li>
+          <li><strong>Moved pattern loading forward.</strong> Baking the demos into the build made it hard to tell whether another author could use the engine. A private operator socket now accepts independently compiled patterns. Chat and Topics retain specialized services.</li>
+          <li><strong>Limited authority while policy is unresolved.</strong> Cross-host trials use public projections and connector trials use loopback. Protected mirrors, general sink authorization and private-data carry need approved semantics.</li>
+          <li><strong>Rehearsed cutover on copies.</strong> The owner selects real data and patterns, accepts the comparison and authorizes the production switch and retirement.</li>
+        </ul>
+      </section>
+      <section>
+        <h2>Evidence &amp; decision log</h2>
+        <nav
+          aria-label="Supporting records">
+<a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR</a>
+<a href="https://github.com/commonfabric/labs/pull/10481">Original proposal</a>
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/row-patterns/PARITY.md">Workload parity</a>
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/performance/2026-12-10-compiled-row-matched-storage.md">Measured storage</a>
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-live-install.md">Live installation</a>
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-recovery-and-cutover.md">Recovery and cutover</a></nav>
+      </section>
+    </main>
+    <footer>Refresh this page for the latest implementation record.</footer>
+  </body>
+</html>

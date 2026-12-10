@@ -23,6 +23,7 @@ pub(crate) struct Admission {
     pub(crate) token: Option<String>,
     pub(crate) event: Event,
     pub(crate) fence: Option<crate::peers::live_mirror::Confirmed>,
+    pub(crate) incoming: Option<commonfabric_core_store::public_feed::Change>,
     pub(crate) reply: oneshot::Sender<Result<Turn>>,
 }
 
@@ -60,7 +61,16 @@ impl Sequencer {
                 let joined = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     drain(batch, &changes, |batch, count| {
-                        store.with(|s| submit_prefix(s, batch, count))
+                        let outcome = store.with(|s| submit_prefix(s, batch, count));
+                        if let Ok(turns) = &outcome {
+                            for change in turns
+                                .iter()
+                                .filter_map(|turn| turn.as_ref().ok()?.change.as_ref())
+                            {
+                                store.publish_durable_change(change);
+                            }
+                        }
+                        outcome
                     });
                 })
                 .await;
@@ -81,7 +91,7 @@ impl Sequencer {
     }
 
     pub(crate) async fn submit(&self, token: Option<String>, event: Event) -> Result<Turn> {
-        self.enqueue(token, event, None).await
+        self.enqueue(token, event, None, None).await
     }
 
     pub(crate) async fn submit_fenced(
@@ -90,7 +100,15 @@ impl Sequencer {
         event: Event,
         fence: crate::peers::live_mirror::Confirmed,
     ) -> Result<Turn> {
-        self.enqueue(token, event, Some(fence)).await
+        self.enqueue(token, event, Some(fence), None).await
+    }
+
+    pub(crate) async fn submit_public_rule(
+        &self,
+        event: Event,
+        incoming: commonfabric_core_store::public_feed::Change,
+    ) -> Result<Turn> {
+        self.enqueue(None, event, None, Some(incoming)).await
     }
 
     async fn enqueue(
@@ -98,6 +116,7 @@ impl Sequencer {
         token: Option<String>,
         event: Event,
         fence: Option<crate::peers::live_mirror::Confirmed>,
+        incoming: Option<commonfabric_core_store::public_feed::Change>,
     ) -> Result<Turn> {
         let (reply, receive) = oneshot::channel();
         self.sender
@@ -105,6 +124,7 @@ impl Sequencer {
                 token,
                 event,
                 fence,
+                incoming,
                 reply,
             })
             .map_err(|_| {

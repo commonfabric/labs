@@ -68,12 +68,12 @@ async function heldCast(page, label, color) {
   return request.postDataJSON().id;
 }
 
-async function committedCast(writer, label, viewers, tally) {
+async function committedCast(writer, label, viewers, tally, action = "cast") {
   const [response] = await Promise.all([
     writer.waitForResponse((response) =>
-      eventMatches(response.request(), "cast")
+      eventMatches(response.request(), action)
     ),
-    btn(writer, label).press("Space"),
+    (typeof label === "string" ? btn(writer, label) : label).press("Space"),
   ]);
   assert.equal(response.status(), 200);
   const receipt = await response.json();
@@ -535,12 +535,26 @@ async function verifyOfflineRoleChange(browser) {
       pages,
       "0 liked · 1 neutral · 2 ruled out",
     );
-    await committedCast(
-      a,
-      "Rule out Tacos",
-      pages,
-      "0 liked · 1 neutral · 1 ruled out",
-    );
+    const ownClear = a.locator("[data-option=tacos]").getByRole("button", {
+      name: "Clear my red vote",
+    });
+    if (process.env.ROW_ALLOW_LEGACY_LUNCH === "1" && !await ownClear.count()) {
+      await committedCast(
+        a,
+        "Rule out Tacos",
+        pages,
+        "0 liked · 1 neutral · 1 ruled out",
+      );
+    } else {
+      await committedCast(
+        a,
+        ownClear,
+        pages,
+        "0 liked · 1 neutral · 1 ruled out",
+        "clearMyVote",
+      );
+      assert.equal(await ownClear.count(), 0);
+    }
     assert.equal(
       await btn(a, "Rule out Tacos").getAttribute("aria-pressed"),
       "false",
@@ -550,17 +564,57 @@ async function verifyOfflineRoleChange(browser) {
     );
     await Promise.all(pages.map((p) => open(p, "fabrichat")));
     await Promise.all(pages.map(scoped));
+    for (const page of pages) {
+      assert.equal(
+        await page.locator("#content").getAttribute("data-template"),
+        "authored",
+      );
+    }
     const chatReads = viewRequests.get(c).length;
     const chatFrameOffset = (await frames(c)).length;
-    await a.getByLabel("Message General").fill("Lunch at twelve?");
-    await btn(a, "Send message").click();
+    const message = a.getByLabel("Message General");
+    await message.fill("Text with another line");
+    await message.press("Shift+Enter");
+    assert.equal(await message.inputValue(), "Text with another line\n");
+    await message.fill("   ");
+    const [refusedMessage] = await Promise.all([
+      a.waitForResponse((response) => eventMatches(response.request(), "send")),
+      message.press("Enter"),
+    ]);
+    assert.equal(refusedMessage.status(), 422);
+    await a.waitForFunction(() =>
+      document.querySelector("#content textarea")?.value === "   " &&
+      document.querySelector("#content button[type=submit]")?.disabled === false
+    );
+    await message.fill("Lunch at twelve?");
+    await message.press("Enter");
     await Promise.all(
       pages.map((p) =>
         p.getByText("Lunch at twelve?", { exact: true }).waitFor()
       ),
     );
+    const localReplyRequests = [];
+    const observeReply = (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname.endsWith("/api/event")
+      ) {
+        localReplyRequests.push(request);
+      }
+    };
+    b.on("request", observeReply);
     await btn(b, "Reply").click();
+    await b.getByLabel("Your reply").waitFor();
+    b.off("request", observeReply);
+    assert.equal(localReplyRequests.length, 0);
     await b.getByLabel("Your reply").fill("Yes, see you there.");
+    await btn(b, "Reply").click();
+    await b.getByLabel("Your reply").waitFor({ state: "detached" });
+    await btn(b, "Reply").click();
+    assert.equal(
+      await b.getByLabel("Your reply").inputValue(),
+      "Yes, see you there.",
+    );
     await btn(b, "Send reply").click();
     await btn(c, "1 reply").click();
     await c.getByText("Yes, see you there.", { exact: true }).waitFor();
@@ -670,6 +724,9 @@ async function verifyOfflineRoleChange(browser) {
       "Home profile/room private, private Chat works for owner and is denied to outsider",
     );
     await Promise.all(pages.map((p) => open(p, "topics")));
+    for (const page of pages) {
+      await page.locator('#content[data-template="authored"]').waitFor();
+    }
     await a.getByLabel("Title", { exact: true }).fill("Lunch venue shortlist");
     await a.getByLabel("Description").fill(
       "Collect suggestions before Friday.",

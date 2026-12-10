@@ -16,6 +16,8 @@ pub(crate) struct Manifest {
     pub spaces: Vec<String>,
     #[serde(default)]
     pub bindings: Vec<crate::binding::Spec>,
+    #[serde(default)]
+    pub rules: Vec<crate::rules::Rule>,
     #[serde(default = "default_idle_seconds")]
     pub idle_seconds: u64,
 }
@@ -47,6 +49,15 @@ impl Manifest {
                 return Err("Directory space names must be unique lowercase slugs".into());
             }
         }
+        let mut rules = std::collections::BTreeSet::new();
+        if manifest.rules.len() > 256
+            || !manifest.rules.iter().all(|rule| {
+                rule.validate(&manifest.spaces)
+                    && rule.digest().is_ok_and(|digest| rules.insert(digest))
+            })
+        {
+            return Err("Invalid or duplicate public rule".into());
+        }
         Ok(manifest)
     }
 }
@@ -67,6 +78,9 @@ struct Slot {
 pub(crate) struct Space {
     path: PathBuf,
     programs: Arc<BTreeMap<String, Program>>,
+    effect_fixture: Option<Arc<crate::effects::Fixture>>,
+    rules: Arc<[crate::rules::Rule]>,
+    changes: tokio::sync::broadcast::Sender<String>,
     slot: Mutex<Slot>,
 }
 
@@ -76,9 +90,20 @@ impl Space {
     }
 
     pub(crate) fn parked(path: PathBuf, programs: Arc<BTreeMap<String, Program>>) -> Self {
+        Self::parked_with_effects(path, programs, None)
+    }
+
+    pub(crate) fn parked_with_effects(
+        path: PathBuf,
+        programs: Arc<BTreeMap<String, Program>>,
+        effect_fixture: Option<Arc<crate::effects::Fixture>>,
+    ) -> Self {
         Self {
             path,
             programs,
+            effect_fixture,
+            rules: Arc::new([]),
+            changes: tokio::sync::broadcast::channel(64).0,
             slot: Mutex::new(Slot {
                 open: None,
                 touched: Instant::now(),
@@ -86,10 +111,28 @@ impl Space {
         }
     }
 
+    pub(crate) fn with_rules(mut self, rules: Vec<crate::rules::Rule>) -> Self {
+        self.rules = rules.into();
+        self
+    }
+
+    pub(crate) fn observe_commits(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn publish_durable_change(&self, change: &crate::store::Change) {
+        if change.scope.is_empty() {
+            let _ = self.changes.send(change.workload.clone());
+        }
+    }
+
     pub(crate) fn with<T>(&self, run: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         if slot.open.is_none() {
-            slot.open = Some(Store::open(&self.path, (*self.programs).clone())?);
+            let mut store = Store::open(&self.path, (*self.programs).clone())?;
+            store.configure_effects(self.effect_fixture.clone());
+            store.configure_rules(self.rules.clone());
+            slot.open = Some(store);
         }
         let result = with_open_store(slot.open.as_mut().expect("opened the space"), run);
         slot.touched = Instant::now();

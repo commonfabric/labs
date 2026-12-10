@@ -30,13 +30,23 @@ port with the same database to reopen the data. Each space records its plan
 digest. If you change its plan, use a different trial database or implement a
 migration for that space.
 
-The build compiles the four
-[authored row workloads](../../../row-patterns/README.md). The server verifies
-their plans at startup. A single writer drains up to 128 queued events at once.
-It batches consecutive events for the same space in one SQLite transaction. An
-idle writer starts the first event immediately. The input queue holds up to
-1,024 events. If it is full, the server returns HTTP 503 and the browser can
-retry the same event ID.
+The build packages the four
+[authored row workloads](../../../row-patterns/README.md) in a separate JSON
+catalog. Run the executable with `--catalog-path` to print the selected file.
+Set `CF_ROW_CATALOG` to an independent catalog before starting the same
+executable, or give it a file containing `[]` to start with an empty workspace.
+Each entry carries the source, verified plan, display descriptor and startup
+partition policy. A changed or missing persisted partition policy is refused on
+reopen. The private operator socket can add a pattern after startup.
+
+Open **Implementation status** in the workspace sidebar for the fork's milestone
+tracker. The `/implementation` page reads the maintained HTML on each request,
+so refreshing it shows the latest user stories, evidence and outstanding gates.
+
+A single writer drains up to 128 queued events at once. It batches consecutive
+events for the same space in one SQLite transaction. An idle writer starts the
+first event immediately. The input queue holds up to 1,024 events. If it is
+full, the server returns HTTP 503 and the browser can retry the same event ID.
 
 The transaction stores changed rows, new replay receipts, and one batch record
 containing the ordered ingress identifiers and the prior value of each touched
@@ -172,11 +182,12 @@ remote stages remain open.
 
 An export with `mirror: true` and a matching import whose `mirror_source` names
 the source space can serve local reads from a signed public mirror. The consumer
-polls on its persistent mTLS link while the projection has an active reader. The
-source answers with a signed snapshot, changed rows, an unchanged heartbeat, or
-a revocation. A fresh read uses the local lease. The lease expires
-conservatively under the skew allowance, and a signed revocation removes the
-rows on receipt.
+holds a dedicated mTLS watch while the projection has an active reader. A
+durable change to the exported workload wakes the source and pushes signed
+edits. The source uses heartbeats to renew the lease and recheck the grant. A
+reconnect repairs from a signed snapshot. The lease expires conservatively under
+the skew allowance, and a signed revocation removes the rows on receipt. The
+idle consumer releases the watch and the source acknowledges it.
 
 An import can also name a `fenced_event` with `workload` and `action`. The route
 `POST /api/remote/{name}/event` accepts a viewer proof, the observed `position`,
@@ -186,10 +197,42 @@ records the authorized source generation and position in the same SQLite
 transaction as the event receipt. Backup restore preserves the highest verified
 generation for each source and resource.
 
-The SQLite public-feed prototype replays a public event through target admission
-after reopen and retains its exact outcome. Rule scheduling, unsolicited push
-with release acknowledgment, private mirrors, and authority spending remain
-open.
+### Public two-commit rules
+
+A directory manifest can supply a `rules` array for the same-host public
+fixture. Each rule names separate `source` and `target` spaces, their bound
+`source_actor` and `target_actor` session IDs, and both workload and action
+names with `source_` and `target_` prefixes. The `fields` map names target
+arguments and the explicit public scalar source arguments that supply them. This
+is an operator-owned fixture mapping between local principals.
+
+A source event that changes rows stages its rule delivery in its own
+transaction. After commit, the target uses its ordinary sequencer and current
+writer admission. Its SQLite transaction stores the outcome under the full
+source retry key before the source acknowledges it. Restart redelivers pending
+events, and restore preserves the target's retained outcomes. A cycle stops at
+eight hops with a retained outcome. The [live rule test](tests/public_rules.py)
+exercises lock refusal, restart, restore, and the hop bound. Cross-server
+writes, label and integrity translation, and authority spending remain open.
+
+## Upgrade Lunch Poll from v2 to v3
+
+A database holding the v2 Lunch Poll plan opens with that retained plan. A new
+database starts with v3 and its separate **Clear my vote** control. For an
+existing database, stop its server and rehearse the packaged upgrade against a
+copy:
+
+```sh
+runtime/core/target/debug/commonfabric-row-server   --upgrade-workload rehearsal.sqlite lunch_poll
+```
+
+The command verifies the predecessor digest and stable field identities. It adds
+the actor-owned clear verb across all Lunch Poll instances in the target
+database without rewriting rows. It retains previous receipts, so replaying a
+committed cast after clearing a mark does not cast again. The compiled
+[Lunch Poll upgrade acceptance](tests/lunch_poll_upgrade.py) exercises both
+versions, cross-actor ownership, replay and restart. The target database must be
+off line during cutover.
 
 ## Upgrade a stored workload
 
@@ -213,9 +256,12 @@ next server start loads the installed version from the database.
 
 The command requires exclusive writer ownership of the target database. Separate
 databases can continue accepting writes. Existing views, event contracts,
-allocation sites, collections, and access rules must remain compatible. A field
-rewrite in a database carrying label or grant records is refused. A refusal or
-write failure leaves the installed plan and rows intact.
+allocation sites, collections, and access rules must remain compatible. An
+upgrade can add a single-row delete verb keyed to its actor and an event
+argument in an unlabeled database. The upgrade report lists the added events.
+Existing event bodies stay protected. A field rewrite in a database carrying
+label or grant records is refused. A refusal or write failure leaves the
+installed plan and rows intact.
 
 ## Installing an authored pattern while the host runs
 

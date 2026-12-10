@@ -64,7 +64,7 @@ jobs:
         with:
           cache: "false"
 
-      - name: Prepare SQLite for the original-space rehearsal
+      - name: 🔧 Prepare SQLite for the original-space rehearsal
         working-directory: .
         run: deno task initialize-db
 
@@ -113,12 +113,14 @@ jobs:
       - name: 🧪 Verify interactive workloads and restart
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
+          python3 -B server/tests/lunch_poll_upgrade.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/rehearsal.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/cutover.py target/debug/commonfabric-row-server
           python3 -B server/tests/template_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/tool_adapters.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
+          python3 -B server/tests/public_rules.py target/debug/commonfabric-row-server
           python3 -B server/tests/peer_reads.py target/debug/commonfabric-row-server
           python3 -B server/tests/many_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/legacy_store.py target/debug/commonfabric-row-server
@@ -133,6 +135,7 @@ jobs:
         run: |
           npm ci --prefix ../row-client/test --no-audit --no-fund
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
+          python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           scratch=$(mktemp -d)
           target/debug/commonfabric-row-server "$scratch/runtime.sqlite" 17367 >"$scratch/server.log" 2>&1 &

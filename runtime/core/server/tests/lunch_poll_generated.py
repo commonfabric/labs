@@ -184,6 +184,26 @@ def run(binary, seed):
             verify_viewers(actors, viewers, roster, history)
 
 
+def check_roster_identity(binary):
+    with tempfile.TemporaryDirectory(prefix="row-poll-roster-") as root:
+        database = Path(root) / "poll.sqlite"
+        with running_server(binary, database) as port:
+            first, second, outsider = [Actor(port) for _ in range(3)]
+            for user in (first, second):
+                user.event("lunch_poll", "join", {"name": "Alex"})
+            first.event("lunch_poll", "join", {"name": "Replacement"})
+            first.event("lunch_poll", "cast", {"optionId": "tacos", "color": "red"})
+            second.event("lunch_poll", "cast", {"optionId": "tacos", "color": "yellow"})
+            for user in (first, second, outsider):
+                result = user.view("lunch_poll")
+                assert result["participants"] == [{"name": "Alex"}, {"name": "Alex"}]
+                assert result["tallies"]["red"] == [{"key": "tacos", "count": 1}]
+                assert result["tallies"]["yellow"] == [{"key": "tacos", "count": 1}]
+            assert first.view("lunch_poll")["ownVotes"] == [{"optionId": "tacos", "color": "red"}]
+            assert second.view("lunch_poll")["ownVotes"] == [{"optionId": "tacos", "color": "yellow"}]
+            assert outsider.view("lunch_poll")["ownVotes"] == []
+
+
 if __name__ == "__main__":
     core = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -195,6 +215,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         run(args.executable.resolve(), args.seed)
+        check_roster_identity(args.executable.resolve())
     except Exception as error:
         error.add_note(f"Generated Lunch Poll seed: {args.seed}")
         raise

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/lunch_poll",
-  "revision": 2,
+  "revision": 3,
   "relations": [
     {
       "id": "709caf62ca87afb4a3c202e3d2706059c91b3056c23cbdeb6129764b10e38bf7",
@@ -135,6 +135,13 @@
         "write",
         "join",
         "roster"
+      ]
+    },
+    {
+      "id": "f54118ea87aa50533f2e93608a9a3401121aeb517e305851529fb580414963b6",
+      "path": [
+        "verb",
+        "clearMyVote"
       ]
     }
   ]

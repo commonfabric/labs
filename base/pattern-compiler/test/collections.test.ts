@@ -9,7 +9,7 @@ const fixture = new URL("../../../row-patterns/playable/", import.meta.url);
 describe("deriveAppendCollections", () => {
   it("derives stored message order from source without changing the plan", () => {
     const compiled = compilePattern(
-      fromFileUrl(new URL("fabrichat.ts", fixture)),
+      fromFileUrl(new URL("fabrichat.tsx", fixture)),
     );
     assert(compiled.ok, JSON.stringify(compiled));
     assertEquals(deriveAppendCollections(compiled.plan), {
@@ -28,7 +28,7 @@ describe("deriveAppendCollections", () => {
   });
 
   it("keeps mutable vote rows and numbered topics outside the append contract", () => {
-    for (const file of ["lunch_poll.tsx", "topics.ts", "home.tsx"]) {
+    for (const file of ["lunch_poll.tsx", "topics.tsx", "home.tsx"]) {
       const compiled = compilePattern(fromFileUrl(new URL(file, fixture)));
       assert(compiled.ok, JSON.stringify(compiled));
       assertEquals(deriveAppendCollections(compiled.plan), {});

@@ -137,6 +137,7 @@ fn submit(store: &mut Store, token: &str, action: &str, args: Value) -> u16 {
     store
         .submit(&[Admission {
             fence: None,
+            incoming: None,
             token: Some(token.to_owned()),
             event: Event {
                 id: Uuid::new_v4(),

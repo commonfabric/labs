@@ -10,11 +10,12 @@ mod image;
 mod ingress;
 mod installed;
 mod peer_generation;
+mod public_rules;
 mod topics_search;
 pub(crate) use topics_search::TopicSearch;
 pub(crate) mod upgrade;
 mod windows;
-use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity};
+use commonfabric_core_ir::identity::{Cause, Derivation, Id, IdentityKey, SiteId, SpaceIdentity};
 use ingress::Writer;
 #[cfg(test)]
 mod batch_tests;
@@ -29,6 +30,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -48,15 +50,21 @@ pub(crate) struct Program {
     pub(crate) source_file: Option<String>,
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
+    child_bindings: BTreeMap<String, crate::template::ChildBinding>,
     private_space: bool,
     predict: bool,
     windows: Option<Vec<windows::WindowRead>>,
     layouts: BTreeMap<String, collection_layout::Layout>,
     layout_source: Value,
     field_lock: Option<Value>,
+    predecessors: BTreeMap<String, Program>,
 }
 
 impl Program {
+    pub(crate) fn prediction_safe(&self) -> bool {
+        !self.predict || self.compiled.all_rows_visible()
+    }
+
     pub(crate) fn export_schema(&self, field: &str) -> Option<BTreeMap<String, &'static str>> {
         if self.private_space {
             return None;
@@ -83,7 +91,10 @@ impl Program {
     ) -> std::result::Result<Self, String> {
         let digest = hash(plan.to_string().as_bytes());
         let compiled = CompiledPlan::compile(plan.clone())?;
-        let predict = predict && compiled.all_rows_visible();
+        if private_space && compiled.has_scheduled_effects() {
+            return Err("Scheduled effects require a public fixture workload".into());
+        }
+        let predict = predict && compiled.all_rows_visible() && !compiled.has_scheduled_effects();
         Ok(Self {
             plan,
             compiled: Arc::new(compiled),
@@ -94,9 +105,11 @@ impl Program {
             layouts: BTreeMap::new(),
             layout_source: json!({}),
             field_lock: None,
+            predecessors: BTreeMap::new(),
             source_file: None,
             source: None,
             display: Arc::default(),
+            child_bindings: BTreeMap::new(),
         })
     }
 }
@@ -110,6 +123,8 @@ type SharedViews = BTreeMap<String, (i64, PreparedView)>;
 pub(crate) struct Store {
     shared_views: SharedViews,
     image: image::PartitionImage,
+    effect_fixture: Option<Arc<crate::effects::Fixture>>,
+    rules: Arc<[crate::rules::Rule]>,
     db: Connection,
     writer: Writer,
     path: PathBuf,
@@ -158,6 +173,7 @@ impl Store {
         let lock = Writer::lock(&path)?;
         let mut db = Self::connection(&path)?;
         let writer = Writer::open(lock, &path, &mut db)?;
+        installed::check_catalog(&db, &programs)?;
         installed::restore(&db, &mut programs)?;
         upgrade::restore_programs(&db, &mut programs)?;
         if let Some(program) = programs.get("topics") {
@@ -173,10 +189,20 @@ impl Store {
             writer,
             shared_views: SharedViews::new(),
             image: Default::default(),
+            effect_fixture: None,
+            rules: Arc::new([]),
             path,
             needs_reopen: false,
             programs,
         })
+    }
+
+    pub(crate) fn configure_effects(&mut self, fixture: Option<Arc<crate::effects::Fixture>>) {
+        self.effect_fixture = fixture;
+    }
+
+    pub(crate) fn configure_rules(&mut self, rules: Arc<[crate::rules::Rule]>) {
+        self.rules = rules;
     }
 
     pub(crate) fn checkpoint(&self) -> Result<()> {
@@ -202,13 +228,14 @@ impl Store {
         &mut self,
         workload: &str,
         field: &str,
+        expected_digest: &str,
         viewer: &str,
         measure: bool,
     ) -> Result<(i64, i64, Value)> {
         let program = self
             .programs
             .get(workload)
-            .filter(|p| !p.private_space)
+            .filter(|p| !p.private_space && p.digest == expected_digest)
             .ok_or_else(|| Failure::new(404, "Unavailable export"))?;
         let window = program
             .windows
@@ -377,8 +404,10 @@ impl Store {
         session_role::install(&db)?;
         upgrade::install(&db)?;
         peer_generation::install(&db)?;
+        public_rules::install(&db)?;
         commonfabric_core_store::labels::install_schema(&db).map_err(Failure::internal)?;
         commonfabric_core_store::effects::install_schema(&db).map_err(Failure::internal)?;
+        effects::install_scheduled(&db)?;
         collection_layout::install_schema(&db)?;
         Ok(db)
     }
@@ -470,7 +499,11 @@ impl Store {
         let actors = batch
             .iter()
             .map(|entry| {
-                self.principal(entry.token.as_deref()).map(|session| {
+                let session = match &entry.incoming {
+                    Some(delivery) => crate::session_role::lookup_actor(&self.db, &delivery.actor),
+                    None => self.principal(entry.token.as_deref()),
+                };
+                session.map(|session| {
                     let actor =
                         session.ok_or_else(|| Failure::new(401, "Open a local session first"))?;
                     actor.require_writer()?;
@@ -478,7 +511,11 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let admitted = actors.iter().filter(|actor| actor.is_ok()).count();
+        let admitted = actors
+            .iter()
+            .zip(batch)
+            .filter(|(actor, entry)| actor.is_ok() || entry.incoming.is_some())
+            .count();
         if admitted == 0 {
             return Ok(actors
                 .into_iter()
@@ -493,6 +530,12 @@ impl Store {
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut log = BatchLog::with_image(self.image.clone());
         for (admission, actor) in batch.iter().zip(actors) {
+            if let Some(delivery) = &admission.incoming
+                && let Some(retained) = public_rules::retained(&tx, delivery)?
+            {
+                outcomes.push(Ok(retained));
+                continue;
+            }
             let event = &admission.event;
             let outcome = actor.and_then(|actor| {
                 let scope =
@@ -505,6 +548,14 @@ impl Store {
                     .as_ref()
                     .map(|(scope, _)| scope.as_str())
                     .unwrap_or(if program.private_space { &actor.id } else { "" });
+                if admission.incoming.is_some()
+                    && (!scope.is_empty() || !public_rules::is_public(program))
+                {
+                    return Err(Failure::new(
+                        403,
+                        "Public rule target requires a public workload",
+                    ));
+                }
                 if let Some(fence) = &admission.fence {
                     if event.instance.is_some()
                         || program.private_space
@@ -522,10 +573,18 @@ impl Store {
                     scope,
                     &actor,
                     admission,
-                    &mut log,
-                    &mut self.writer,
+                    CommitResources {
+                        log: &mut log,
+                        writer: &mut self.writer,
+                        fixture: self.effect_fixture.as_deref(),
+                        rules: &self.rules,
+                    },
                 )
             });
+            let outcome = match &admission.incoming {
+                Some(delivery) => Ok(public_rules::retain(&tx, delivery, outcome)?),
+                None => outcome,
+            };
             match outcome {
                 Err(error) if error.status.is_server_error() || admission.fence.is_some() => {
                     return Err(error);
@@ -534,6 +593,14 @@ impl Store {
             }
         }
         self.image = log.commit(tx)?;
+        if let Some(fixture) = &self.effect_fixture
+            && outcomes.iter().any(|turn| {
+                turn.as_ref()
+                    .is_ok_and(|turn| turn.reply["effectId"].is_string())
+            })
+        {
+            fixture.wake_scheduled();
+        }
         if let Some(change) = outcomes
             .iter()
             .find_map(|outcome| outcome.as_ref().ok()?.change.as_ref())
@@ -621,6 +688,7 @@ fn read_view(
     };
     require_success(&output)?;
     let mut view = output["view"].take();
+    attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
         topics_search::reference_titles(tx, &mut view)?;
     }
@@ -641,14 +709,136 @@ fn read_view(
     ))
 }
 
+struct CommitResources<'a> {
+    log: &'a mut BatchLog,
+    writer: &'a mut Writer,
+    fixture: Option<&'a crate::effects::Fixture>,
+    rules: &'a [crate::rules::Rule],
+}
+
+fn child_site(binding: &crate::template::ChildBinding, action: &str) -> SiteId {
+    let mut hash = Sha256::new();
+    hash.update(b"cf-fixture-child-binding/v1\0");
+    hash.update(binding.site.as_bytes());
+    hash.update([0]);
+    hash.update(action.as_bytes());
+    SiteId(hash.finalize().into())
+}
+
+fn child_cause_key(actor: &Session, key: &str) -> Vec<u16> {
+    json!([actor.id, key]).to_string().encode_utf16().collect()
+}
+
+fn attach_child_bindings(
+    tx: &Transaction<'_>,
+    name: &str,
+    scope: &str,
+    actor: &Session,
+    program: &Program,
+    view: &mut Value,
+) -> Result<()> {
+    if actor.role != Role::Writer || program.child_bindings.is_empty() {
+        return Ok(());
+    }
+    let Some(secret) = stored_space_secret(tx, name, scope)? else {
+        return Ok(());
+    };
+    let mint = SpaceIdentity::new(&secret);
+    for (action, binding) in &program.child_bindings {
+        let site = child_site(binding, action);
+        for row in view[&binding.collection]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            let key = row["$key"]
+                .as_str()
+                .ok_or_else(|| Failure::internal("Missing child row key"))?;
+            let key = child_cause_key(actor, key);
+            let token = mint.mint(&Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::String(&key)),
+            });
+            row["$childBindings"][&binding.site] = json!(token.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn bind_child_args<'a>(
+    tx: &Transaction<'_>,
+    program: &Program,
+    name: &str,
+    scope: &str,
+    actor: &Session,
+    event: &'a crate::Event,
+) -> Result<Cow<'a, Map<String, Value>>> {
+    let args = event
+        .args
+        .as_object()
+        .ok_or_else(|| Failure::new(400, "Event arguments must be an object"))?;
+    let Some(binding) = program.child_bindings.get(&event.action) else {
+        return Ok(Cow::Borrowed(args));
+    };
+    let refused = || Failure::new(403, "Child owner binding refused");
+    let target = args
+        .get("$child")
+        .and_then(Value::as_object)
+        .ok_or_else(refused)?;
+    let key = target
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty() && key.len() <= 512)
+        .ok_or_else(refused)?;
+    if actor.role != Role::Writer
+        || target.len() != 3
+        || target.get("site").and_then(Value::as_str) != Some(binding.site.as_str())
+        || args.contains_key(&binding.owner)
+    {
+        return Err(refused());
+    }
+    let token: Id = target
+        .get("token")
+        .and_then(Value::as_str)
+        .and_then(|token| token.parse().ok())
+        .ok_or_else(refused)?;
+    let secret = stored_space_secret(tx, name, scope)?.ok_or_else(refused)?;
+    let cause_key = child_cause_key(actor, key);
+    if !SpaceIdentity::new(&secret).verifies(
+        &Cause::Derived {
+            site: child_site(binding, &event.action),
+            from: Derivation::Group(IdentityKey::String(&cause_key)),
+        },
+        &token,
+    ) {
+        return Err(refused());
+    }
+    let permitted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rows WHERE workload=? AND scope=? AND relation=? AND row_key=? AND json_extract(body,'$.issuer')=?)",
+        params![name,scope,binding.table,key,actor.id],
+        |row| row.get(0),
+    )?;
+    if !permitted {
+        return Err(refused());
+    }
+    let mut bound = args.clone();
+    bound.remove("$child");
+    bound.insert(binding.owner.clone(), Value::String(key.to_owned()));
+    Ok(Cow::Owned(bound))
+}
+
 fn apply_event(
     tx: &Transaction<'_>,
     program: &Program,
     scope: &str,
     actor: &Session,
     admission: &Admission,
-    log: &mut BatchLog,
-    writer: &mut Writer,
+    CommitResources {
+        log,
+        writer,
+        fixture,
+        rules,
+    }: CommitResources<'_>,
 ) -> Result<Turn> {
     let event = &admission.event;
     let name = event.workload.as_str();
@@ -679,14 +869,11 @@ fn apply_event(
             change: None,
         });
     }
+    let args = bind_child_args(tx, program, name, scope, actor, event)?;
     let ingress = writer.take();
     #[cfg(test)]
     crash_tests::point("assigned");
     let allocation = allocation_id(tx, name, scope, &event.action, ingress)?;
-    let args = event
-        .args
-        .as_object()
-        .ok_or_else(|| Failure::new(400, "Event arguments must be an object"))?;
     log.image.get_mut().at(name, scope, revision);
     let output = program.compiled.event_on(
         &event_source::EventSource {
@@ -699,10 +886,35 @@ fn apply_event(
         &actor.id,
         actor.role.wire(),
         &event.action,
-        args,
+        &args,
         &allocation,
     );
-    let (reply, status, changed) = if output["ok"] == true {
+    let mut effect_id = None;
+    let mut output = output;
+    if let Some(intent) = output
+        .as_object_mut()
+        .and_then(|reply| reply.remove("scheduledEffect"))
+    {
+        let scheduled = serde_json::from_value(intent)?;
+        if let Some(fixture) = fixture.filter(|_| scope.is_empty() && !program.private_space) {
+            effect_id = Some(effects::stage_scheduled(
+                tx,
+                fixture,
+                effects::ScheduledContext {
+                    program,
+                    event,
+                    actor,
+                    ingress,
+                },
+                scheduled,
+            )?);
+            #[cfg(test)]
+            crash_tests::point("effect_staged");
+        } else {
+            output = json!({"ok":false,"error":{"code":"refused","message":"Scheduled effect unavailable"}});
+        }
+    }
+    let (mut reply, status, changed) = if output["ok"] == true {
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
         if name == "topics" && scope.is_empty() && topics_search::supported(program) {
             topics_search::apply(tx, &output["patches"])?;
@@ -732,6 +944,19 @@ fn apply_event(
             false,
         )
     };
+    if changed && scope.is_empty() && !rules.is_empty() && public_rules::is_public(program) {
+        public_rules::stage(
+            tx,
+            rules,
+            event,
+            actor,
+            ingress,
+            admission.incoming.as_ref().map_or(0, |event| event.hops),
+        )?;
+    }
+    if let Some(effect_id) = effect_id {
+        reply["effectId"] = json!(effect_id);
+    }
     tx.execute(
         "INSERT INTO receipts(workload,scope,actor,action,event_id,request,status,response,ingress) VALUES (?,?,?,?,?,?,?,?,?)",
         params![
@@ -763,21 +988,18 @@ fn apply_event(
 
 // Fixture IR has one event allocation site per verb. Compiled multi-site
 // handlers supply their lock's site ID and their own per-site ordinal.
-fn allocation_id(
-    tx: &Transaction<'_>,
-    name: &str,
-    scope: &str,
-    action: &str,
-    ingress: u64,
-) -> Result<String> {
-    let stored: Option<[u8; 32]> = tx
+fn stored_space_secret(tx: &Transaction<'_>, name: &str, scope: &str) -> Result<Option<[u8; 32]>> {
+    Ok(tx
         .query_row(
             "SELECT secret FROM space_mints WHERE workload=? AND scope=?",
             params![name, scope],
             |r| r.get(0),
         )
-        .optional()?;
-    let secret = if let Some(secret) = stored {
+        .optional()?)
+}
+
+fn space_identity(tx: &Transaction<'_>, name: &str, scope: &str) -> Result<SpaceIdentity> {
+    let secret = if let Some(secret) = stored_space_secret(tx, name, scope)? {
         secret
     } else {
         let mut secret = [0; 32];
@@ -788,6 +1010,17 @@ fn allocation_id(
         )?;
         secret
     };
+    Ok(SpaceIdentity::new(&secret))
+}
+
+fn allocation_id(
+    tx: &Transaction<'_>,
+    name: &str,
+    scope: &str,
+    action: &str,
+    ingress: u64,
+) -> Result<String> {
+    let mint = space_identity(tx, name, scope)?;
     let site = SiteId(
         Sha256::digest(serde_json::to_vec(&(
             "cf-fixture-event-site/v1",
@@ -796,7 +1029,7 @@ fn allocation_id(
         ))?)
         .into(),
     );
-    Ok(SpaceIdentity::new(&secret)
+    Ok(mint
         .mint(&Cause::Created {
             ingress,
             site,
@@ -898,7 +1131,7 @@ fn apply(
 }
 
 #[test]
-fn compiled_workloads_keep_existing_store_digests() {
+fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
         (
             crate::FABRICHAT_PLAN,
@@ -917,7 +1150,7 @@ fn compiled_workloads_keep_existing_store_digests() {
         ),
         (
             crate::LUNCH_POLL_PLAN,
-            "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d",
+            "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0",
             false,
         ),
     ] {
