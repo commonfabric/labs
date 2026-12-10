@@ -244,12 +244,29 @@ export interface SharedSpaceProfileRecorder {
   standing: (profile: string) => SharedSpaceProfileStanding;
 }
 
-/** Returns the offer identity shared by all collection consumers. */
+/**
+ * The longest key, in UTF-16 code units, that a receipt or a notice mark is
+ * newly filed under. It equals the data model's limit on a stored record key,
+ * which counts code points, and a string has no more code points than code
+ * units, so every key within it can be stored. An `id` within its own bound
+ * can escape to six times its length in the key, which is what this bounds.
+ */
+const OFFER_KEY_MAX_LENGTH = 1024;
+
+/**
+ * Returns the offer identity shared by all collection consumers, the key a
+ * receipt and a notice mark are filed under.
+ *
+ * @throws When `from` is not a well-formed DID, `id` is empty or longer than
+ *   320 characters, or the key the two make is longer than
+ *   {@link OFFER_KEY_MAX_LENGTH}.
+ */
 export function sharedSpaceOfferKey(from: string, id: string): string {
-  if (!isWellFormedDID(from) || !boundedString(id, 320)) {
+  const key = newOfferKeyOf(from, id);
+  if (key === undefined) {
     throw new TypeError("Catalog offer requires a sender DID and stable ID.");
   }
-  return JSON.stringify([from, id]);
+  return key;
 }
 
 /**
@@ -296,10 +313,12 @@ export function isSharedSpaceCatalog(
   ) return false;
   const entries = value.entries;
   return Object.entries(value.offers).every(([key, receipt]) => {
+    // A stored key is not held to `OFFER_KEY_MAX_LENGTH`: storage holds it to
+    // its own limit, in code points, which a key longer than that many code
+    // units can be within.
     if (
       !plainObject(receipt) || !validTarget(receipt) ||
-      !isWellFormedDID(receipt.from) || !boundedString(receipt.id, 320) ||
-      key !== sharedSpaceOfferKey(receipt.from, receipt.id)
+      key !== offerKeyOf(receipt.from, receipt.id)
     ) return false;
     const entry = entries[receipt.space as string];
     return plainObject(entry) && entry.host === receipt.host &&
@@ -349,6 +368,30 @@ function readSharedSpaceProfiles(
     );
   }
   return value;
+}
+
+/**
+ * The key a receipt or a notice mark from `from` under `id` is filed under, or
+ * `undefined` when `from` is not a well-formed DID or `id` is not an `id` an
+ * offer may carry. The key's length is not bounded here; see
+ * {@link newOfferKeyOf}.
+ */
+function offerKeyOf(from: unknown, id: unknown): string | undefined {
+  return isWellFormedDID(from) && boundedString(id, 320)
+    ? JSON.stringify([from, id])
+    : undefined;
+}
+
+/**
+ * Like {@link offerKeyOf}, except that it also returns `undefined` for a key
+ * longer than {@link OFFER_KEY_MAX_LENGTH}, which is no key to file a new
+ * receipt or notice mark under.
+ */
+function newOfferKeyOf(from: unknown, id: unknown): string | undefined {
+  const key = offerKeyOf(from, id);
+  return key !== undefined && key.length <= OFFER_KEY_MAX_LENGTH
+    ? key
+    : undefined;
 }
 
 /** Whether a value has the record shape a catalog accepts. */
@@ -850,14 +893,16 @@ export function retitleSharedSpaceIn(
 
 /**
  * Whether `value` is a notice mark {@link markSharedSpaceNoticeIn} takes: a
- * sender DID, an `id` an offer may carry, and a `sharedAt` that is a
- * nonnegative integer.
+ * sender DID and an `id` an offer may carry, which together make a key
+ * {@link sharedSpaceOfferKey} returns, and a `sharedAt` that is a nonnegative
+ * integer.
  */
 export function isSharedSpaceNoticeMark(
   value: unknown,
 ): value is SharedSpaceNoticeMark {
-  return plainObject(value) && isWellFormedDID(value.from) &&
-    boundedString(value.id, 320) && admissionTime(value.sharedAt);
+  return plainObject(value) &&
+    newOfferKeyOf(value.from, value.id) !== undefined &&
+    admissionTime(value.sharedAt);
 }
 
 /**

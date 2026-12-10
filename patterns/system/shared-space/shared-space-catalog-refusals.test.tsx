@@ -9,6 +9,7 @@ import {
 
 import {
   changeSharedSpaceMembershipIn,
+  isSharedSpaceCatalog,
   markSharedSpaceDeletedIn,
   markSharedSpaceNoticeIn,
   registerSharedSpaceIn,
@@ -29,7 +30,6 @@ const HOST = "https://room.example";
 // so no next revision fits.
 const EXHAUSTED_REVISION =
   "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999:evk:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
 /** Which catalog operation an attempt runs. */
 type Operation =
   | "register"
@@ -115,6 +115,17 @@ const outcomeOf = (
 ): Outcome | undefined => outcomes.get()[label];
 
 export default pattern(() => {
+  // Offer IDs well within their own 320-character bound, each control character
+  // of which escapes to six characters in the key `[SENDER, id]` makes. The
+  // first makes a key of 1,024 UTF-16 code units, the most a new receipt or
+  // notice mark is filed under, and the second one of 1,025.
+  const idAtKeyBound = "\u0001".repeat(165) + "abcd";
+  const idPastKeyBound = "\u0001".repeat(165) + "abcde";
+  // An ID whose key is 1,026 code units but 978 code points, since each emoji
+  // is two units, which storage holds as a record key.
+  const idStorablePastKeyBound = "\u0001".repeat(150) +
+    "\u{1F600}".repeat(48);
+
   const catalog = new Writable<SharedSpaceCatalogStorage>({
     entries: {
       [ROOM]: {
@@ -169,6 +180,26 @@ export default pattern(() => {
       },
     },
     offers: {},
+  });
+  const stored = new Writable<SharedSpaceCatalogStorage>({
+    entries: {
+      [ROOM]: {
+        space: ROOM,
+        host: HOST,
+        kind: "loom",
+        state: "saved",
+        revision: "1:room",
+      },
+    },
+    offers: {
+      [JSON.stringify([SENDER, idStorablePastKeyBound])]: {
+        from: SENDER,
+        id: idStorablePastKeyBound,
+        space: ROOM,
+        host: HOST,
+        kind: "loom",
+      },
+    },
   });
   // Records keyed by space are an object; a list is not.
   const records = new Writable<SharedSpaceProfileStorage>([]);
@@ -346,6 +377,58 @@ export default pattern(() => {
       Object.keys(notices).length === 1;
   });
 
+  // A registration or a notice mark whose key is longer than the bound is
+  // refused before anything is written, and one whose key is at it is filed.
+  const action_offer_key_bound = action(() => {
+    run.send({
+      label: "offer-key-past-bound",
+      op: "register",
+      input: {
+        ...registration,
+        offer: { from: SENDER, id: idPastKeyBound },
+      },
+    });
+    run.send({
+      label: "offer-key-at-bound",
+      op: "register",
+      input: { ...registration, offer: { from: SENDER, id: idAtKeyBound } },
+    });
+    run.send({
+      label: "notice-key-past-bound",
+      op: "notice",
+      input: { from: SENDER, id: idPastKeyBound, sharedAt: 7 },
+    });
+    run.send({
+      label: "notice-key-at-bound",
+      op: "notice",
+      input: { from: SENDER, id: idAtKeyBound, sharedAt: 7 },
+    });
+  });
+  const assert_offer_key_bound = assert(() => {
+    const atBound = JSON.stringify([SENDER, idAtKeyBound]);
+    const pastBound = JSON.stringify([SENDER, idPastKeyBound]);
+    const { offers, notices } = catalog.get();
+    return atBound.length === 1024 && pastBound.length === 1025 &&
+      outcomeOf(outcomes, "offer-key-past-bound")?.error ===
+        "Catalog offer requires a sender DID and stable ID." &&
+      outcomeOf(outcomes, "offer-key-at-bound")?.status === "existing" &&
+      outcomeOf(outcomes, "notice-key-past-bound")?.error ===
+        "Invalid shared-space notice mark." &&
+      outcomeOf(outcomes, "notice-key-at-bound")?.status === "marked" &&
+      offers[atBound]?.id === idAtKeyBound &&
+      Object.keys(offers).length === 1 &&
+      notices?.[atBound] === 7 && notices?.[pastBound] === undefined;
+  });
+
+  // A stored receipt is held to storage's limit on a key, in code points, and
+  // not to the bound on a new one, in code units.
+  const assert_stored_key_past_bound_reads = assert(() => {
+    const key = JSON.stringify([SENDER, idStorablePastKeyBound]);
+    return key.length === 1026 && [...key].length === 978 &&
+      isSharedSpaceCatalog(stored.get()) &&
+      stored.get().offers[key]?.id === idStorablePastKeyBound;
+  });
+
   // None of the refusals wrote anything.
   const assert_catalog_unchanged = assert(() => {
     const entries = catalog.get().entries;
@@ -370,6 +453,9 @@ export default pattern(() => {
       { assertion: assert_catalog_unchanged },
       { action: action_notice_marks },
       { assertion: assert_notice_marks },
+      { action: action_offer_key_bound },
+      { assertion: assert_offer_key_bound },
+      { assertion: assert_stored_key_past_bound_reads },
     ],
   };
 });
