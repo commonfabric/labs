@@ -1164,7 +1164,10 @@ such a space at that toolshed, and writes nothing into it.
   its members may write, reads none. A table that cannot be read fails the
   tenure, as any failed activation does, rather than sending the space's reads
   through the route. A change to the table takes effect at the space's next
-  tenure.
+  tenure: a tenure that read a space at the owner's own toolshed keeps no
+  runtime across an idle park, and one that finds a newly placed space already
+  opened by a runtime it took up fails its activation. A row placing the
+  owner's home itself is passed over, since the table is read there first.
 - **What the deployment allows.** `SERVER_EXECUTION_SPACE_HOST_ORIGINS` lists
   the origins at which the serving loop reads a space, each exact or with a
   first label of `*`; unset, no table is read. A space whose deciding row names
