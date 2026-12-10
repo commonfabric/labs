@@ -567,7 +567,8 @@ part of the execution profile.
 Four tests hold the compiler, the executor, and every optimization to the
 reference. They are the four of the six tests in
 [Verification](14-verification.md) that concern the core alone.
-Verification owns their harnesses and lists what each must cover. All four use one differential harness.
+Verification owns their harnesses and lists what each must cover. All four
+use one differential harness.
 
 **The differential harness.** It generates typed functions of the
 representation, runs each in the reference interpreter and in the executor
