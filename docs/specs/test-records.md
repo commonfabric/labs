@@ -9,7 +9,9 @@ guide](../development/test-records.md) says how to use it, and
 repository joins it. [The plan this system came
 from](../history/plans/test-run-telemetry.md) is archived, and carries the
 reasoning that shaped what follows. The shared implementation is
-`base/test-support/src/records/`.
+`base/test-support/src/records/`, and the continuous-integration machinery that
+gathers, relays, compacts, and reads records is the workspace package
+`@commonfabric/ci` (`base/ci`).
 
 ## Identity
 
@@ -343,14 +345,14 @@ since it reads what every lane produced, so it records no test; what it writes
 are measurements, like a lane's, rather than records of a check. Each figure is
 a record named `ci-lane coverage group <group>` or `ci-lane coverage set
 <suite>/<member>` whose `durationMs` holds a count of uncovered lines, and a run
-whose pattern compile cache was not restored also carries `ci-lane coverage
-cold`. Only a push writes them, and `Status` ships them beside its gates'
-records under the artifact suffix `coverage` (`COVERAGE_ARTIFACT`), which the
-shipping action uploads as `test-records-coverage-a<attempt>`, so that a reader
-finds a day's figures by listing for the objects the relay names after it. A
-reader of figures takes them from a push to the default branch alone.
-`coverageRecords` and `coverageFiguresOf` in
-`@commonfabric/test-support/records` write and read them.
+in which some lane opened a capability that reported its coverage incomparable
+also carries `ci-lane coverage cold`. Only a push writes them, and `Status`
+ships them beside its gates' records under the artifact suffix `coverage`
+(`COVERAGE_ARTIFACT`), which the shipping action uploads as
+`test-records-coverage-a<attempt>`, so that a reader finds a day's figures by
+listing for the objects the relay names after it. A reader of figures takes them
+from a push to the default branch alone. `coverageRecords` and
+`coverageFiguresOf` in `@commonfabric/test-support/records` write and read them.
 
 A consumer that builds anything per test excludes them first: pass
 rates, durations, a run's verdict per test, the sixty-second list, and
@@ -412,7 +414,10 @@ says what they are and how a reader recognizes one.
 ## The store
 
 The store is the `cf-ci-metadata` bucket's `<repo>/test-records/` dataset
-area, managed by the infra repository's `tofu/test-records` root:
+area, managed by the infra repository's `tofu/test-records` root, where `<repo>`
+is the key of the repository's name, `commonfabric/<repo>`. Every repository of
+the organization builds its store this way (`commonfabricStore()` in
+`base/ci/src/record-store.ts`), so no two of them share an area:
 
 ```
 <repo>/test-records/submissions/ci/v1/<yyyy>/<mm>/<dd>/run-<runId>-<artifact>.ndjson
@@ -605,18 +610,18 @@ account.
 
 In `deno.yml` the recording jobs are the lanes of the `tests` job. Each lane
 ships one artifact, `test-records-tests-<lane>-a<attempt>`, and its shipping
-step names no variant. The lane runner (`tasks/ci-lane.ts`) gathers each batch's
-records and its tests' results into the lane's spool as the batch finishes,
-marking each with its suite's variant. A lane that opens a test file for some of
-its tests registers the rest as ignored, through the skip list it hands the
-file's process, whose results mark those skips as listed, and ships no record of
-them: each is another lane's share, or one the plan did not select, and the
-lane's skip says nothing about the test itself. A skip a test registers for
-itself is recorded, and so is one a configuration declares, by the lane the plan
-gave that test to. Each suite declares in the topology what its tests' results
-are recorded as, so the lane knows without the workflow saying. A lane that ran
-default and non-default batches therefore ships records the job-wide inputs
-could not have described. `Status` ships one more artifact,
+step names no variant. The lane runner (`base/ci/src/ci-lane.ts`) gathers each
+batch's records and its tests' results into the lane's spool as the batch
+finishes, marking each with its suite's variant. A lane that opens a test file
+for some of its tests registers the rest as ignored, through the skip list it
+hands the file's process, whose results mark those skips as listed, and ships no
+record of them: each is another lane's share, or one the plan did not select,
+and the lane's skip says nothing about the test itself. A skip a test registers
+for itself is recorded, and so is one a configuration declares, by the lane the
+plan gave that test to. Each suite declares in the topology what its tests'
+results are recorded as, so the lane knows without the workflow saying. A lane
+that ran default and non-default batches therefore ships records the job-wide
+inputs could not have described. `Status` ships one more artifact,
 `test-records-coverage-a<attempt>`, from every run: the record of each coverage
 gate it judged, and from a push the coverage measurements it writes as well. The
 artifact holds `records.ndjson` — always written, zero records or not — and
@@ -643,18 +648,20 @@ The relay workflow follows the completion of every workflow that records
 tests — success, failure, cancellation, and timeout alike — and follows
 no workflow that "Recording" above leaves recording nothing. The relay
 ships a same-repository run unconditionally, since only write access creates
-one, and a fork run only when the run's actor — read from the trusted
-payload — is on the team member list (`TEST_RECORDS_MEMBER_ACTOR_IDS`,
-an infra-managed variable of numeric actor ids): team members work from
-personal forks, so this keeps the team's own fork data while the
-public, immutable store accepts nothing authored by anyone else. A fork
-run by an unlisted actor, a fork run with no readable actor, and any
-fork run under an empty or missing list ship nothing. A run is a fork run
-when the payload names both repositories and they differ, and when the
-payload names fewer than both, so a run this relay cannot place is gated
-as a fork and carries the flag that keeps it out of a consumer's
-baselines. For runs that do ship, the relay composes each artifact's
-context (run identity and
+one, and a fork run only when both the account that owns the fork and the
+run's actor — each read from the trusted payload — are on the team member
+list (`TEST_RECORDS_MEMBER_ACTOR_IDS`, an infra-managed variable of numeric
+account ids): team members work from personal forks, so this keeps the
+team's own fork data while the public, immutable store accepts nothing
+authored by anyone else. The fork's owner is what decides whose code the
+run executed: a member who updates a non-member's pull request branch is
+that run's actor, and the run still ships nothing. A fork run whose owner
+or actor is unlisted or unreadable, and any fork run under an empty or
+missing list, ship nothing. A run is a fork run when the payload names
+both repositories and they differ, and when the payload names fewer than
+both, so a run this relay cannot place is gated as a fork and carries
+the flag that keeps it out of a consumer's baselines. For runs that do
+ship, the relay composes each artifact's context (run identity and
 provenance from the trusted event payload; the checked-out commit, job
 display name, shuffle seed, and machine facts from the artifact's own
 `job.json`, which the payload does not carry) and creates one object per
@@ -709,7 +716,7 @@ which the full run on the default branch catches.
 
 Every test completes within 60 seconds in CI, not counting setup; most
 take milliseconds. Anything that cannot is a container to split into the
-tests it actually contains. `tasks/test-records-report.ts` lists the
+tests it actually contains. `tasks/ci.ts records-report` lists the
 identities over the rule from their passing executions, and its `--gate`
 flag is the ratchet, advisory until the list is short enough to enforce.
 A window the report could not read in full is neither a pass nor a

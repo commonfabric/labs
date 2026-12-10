@@ -16,14 +16,17 @@ import {
   type ServerExecutionOnSkip,
   type ServerExecutionSuite,
 } from "../server-execution-on-skips.ts";
-import { serverExecutionCiLane } from "../server-execution-ci.ts";
-import { taskEnvironment } from "./deno-task.ts";
+import {
+  type ServerExecutionCiLane,
+  serverExecutionCiLane,
+} from "../server-execution-ci.ts";
+import { filesIn, taskEnvironment } from "./deno-task.ts";
 import {
   type FilePart,
   fileSuite,
   type Suite,
   unavailableFrom,
-} from "./suite.ts";
+} from "@commonfabric/ci/suite";
 
 /** The packages the suite spans, and what each one's tests need. */
 const PACKAGES: ReadonlyArray<
@@ -38,29 +41,6 @@ const PACKAGES: ReadonlyArray<
   { scope: "shell", packageDir: "runtime/shell", headless: true },
 ];
 
-/** Test files directly inside a package's integration directory. */
-async function integrationFiles(
-  root: string,
-  packageDir: string,
-): Promise<string[]> {
-  const found: string[] = [];
-  try {
-    for await (
-      const entry of Deno.readDir(`${root}/${packageDir}/integration`)
-    ) {
-      if (entry.isFile && entry.name.endsWith(".test.ts")) {
-        found.push(`${packageDir}/integration/${entry.name}`);
-      }
-    }
-  } catch (error) {
-    // A directory the tree does not hold contributes nothing, which is
-    // what a package without integration tests looks like. Anything else
-    // would silently take tests out of the topology, so it is raised.
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-  return found.sort();
-}
-
 /** The default suite, its explicit opposite, and the deployed-topology gate. */
 export async function loadPackageIntegrationSuites(
   root: string,
@@ -68,43 +48,34 @@ export async function loadPackageIntegrationSuites(
   skips: Record<ServerExecutionSuite, readonly ServerExecutionOnSkip[]> =
     SERVER_EXECUTION_ON_SKIPS,
 ): Promise<Suite[]> {
-  const defaults: FilePart[] = [];
-  const opposites: FilePart[] = [];
+  const packages = await Promise.all(
+    PACKAGES.map(async ({ scope, packageDir, headless }) => ({
+      packageDir,
+      records: { kind: "integration", scope },
+      files: await filesIn(root, `${packageDir}/integration`),
+      // The environment the package's own `integration` task sets, so the
+      // suite a lane runs and the suite somebody runs by hand are the same
+      // run. `HEADLESS` is not part of it: the task leaves the browser
+      // visible and CI hides it.
+      env: {
+        ...await taskEnvironment(`${root}/${packageDir}`, "integration"),
+        ...(headless ? { HEADLESS: "1" } : {}),
+      },
+      on: unavailableFrom(skips[scope], packageDir),
+    })),
+  );
+  const partsFor = (lane: ServerExecutionCiLane): FilePart[] =>
+    packages.map(({ env, files, on, ...part }) => ({
+      ...part,
+      flags: ["-A"],
+      env: { ...env, ...lane.environment },
+      files: lane.enabled
+        ? files.filter((file) => !on.excluded.has(file))
+        : files,
+      unavailable: lane.enabled ? on.unavailable : [],
+    }));
   const defaultLane = serverExecutionCiLane("default", defaultEnabled);
   const oppositeLane = serverExecutionCiLane("opposite", defaultEnabled);
-  for (const { scope, packageDir, headless } of PACKAGES) {
-    const files = await integrationFiles(root, packageDir);
-    const records = { kind: "integration", scope };
-    // The environment the package's own `integration` task sets, so the
-    // suite a lane runs and the suite somebody runs by hand are the same
-    // run. `HEADLESS` is not part of it: the task leaves the browser
-    // visible and CI hides it.
-    const env: Record<string, string> = {
-      ...await taskEnvironment(`${root}/${packageDir}`, "integration"),
-      ...(headless ? { HEADLESS: "1" } : {}),
-    };
-    const on = unavailableFrom(skips[scope], packageDir);
-    defaults.push({
-      packageDir,
-      flags: ["-A"],
-      env: { ...env, ...defaultLane.environment },
-      records,
-      files: defaultLane.enabled
-        ? files.filter((file) => !on.excluded.has(file))
-        : files,
-      unavailable: defaultLane.enabled ? on.unavailable : [],
-    });
-    opposites.push({
-      packageDir,
-      flags: ["-A"],
-      env: { ...env, ...oppositeLane.environment },
-      records,
-      files: oppositeLane.enabled
-        ? files.filter((file) => !on.excluded.has(file))
-        : files,
-      unavailable: oppositeLane.enabled ? on.unavailable : [],
-    });
-  }
   const harnessPostureGate =
     "runtime/cf-harness/integration/fabric-session-posture-gate.test.ts";
   const deployedTopology = fileSuite({
@@ -115,9 +86,8 @@ export async function loadPackageIntegrationSuites(
         packageDir: "runtime/cf-harness",
         flags: ["-A"],
         records: { kind: "integration", scope: "cf-harness" },
-        files: (await integrationFiles(root, "runtime/cf-harness")).filter(
-          (file) => file === harnessPostureGate,
-        ),
+        files: (await filesIn(root, "runtime/cf-harness/integration"))
+          .filter((file) => file === harnessPostureGate),
       },
     ],
   });
@@ -128,13 +98,13 @@ export async function loadPackageIntegrationSuites(
       // tests drive a browser at it, and the shell is a bundle inside
       // the binary.
       needs: ["deno", "toolshed-baked", "browser"],
-      parts: defaults,
+      parts: partsFor(defaultLane),
     }),
     fileSuite({
       id: "package-integration-opposite",
       variant: oppositeLane.recordVariant,
       needs: ["deno", "toolshed-baked-opposite", "browser"],
-      parts: opposites,
+      parts: partsFor(oppositeLane),
     }),
     deployedTopology,
   ];

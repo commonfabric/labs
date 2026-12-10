@@ -10,7 +10,7 @@
  * and it is here beside the record schema so that a reader outside the
  * lane's own package can.
  *
- * `tasks/lane-measurement.ts` composes the lane's own names, and
+ * `base/ci/src/lane-measurement.ts` composes the lane's own names, and
  * {@link coverageRecords} the coverage ones.
  */
 

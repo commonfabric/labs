@@ -72,9 +72,9 @@ export const PATTERN_COVERAGE_MULTI_RUNTIME_TEST_NAME =
 /**
  * A test name a pattern-coverage record carries on its own `TN:` line: the
  * default, or the default followed by a hyphen and the path that collected
- * it. The coverage readers in `tasks/lcov.ts` recognize the instrumentation's
- * records by it, and score them differently from the records Deno's coverage
- * writes.
+ * it. `isPatternCoverageTestName()` in `tasks/coverage-paths.ts` recognizes
+ * the instrumentation's records by it for the coverage readers, which score
+ * them differently from the records Deno's coverage writes.
  */
 export type PatternCoverageTestName =
   | typeof PATTERN_COVERAGE_TEST_NAME

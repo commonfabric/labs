@@ -9,11 +9,8 @@
 import { dirname, join, resolve } from "@std/path";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import {
-  type CapabilityId,
-  type Exec,
-  openCapabilities,
-} from "../../tasks/ci-capabilities.ts";
+import { CAPABILITIES } from "../../tasks/ci-capabilities.ts";
+import { type Exec, openCapabilities } from "@commonfabric/ci/capabilities";
 import {
   assertServerExecutionCiPosture,
   SERVER_EXECUTION_POSTURE_VARIABLES,
@@ -36,7 +33,7 @@ await Deno.mkdir(runDir);
 const store = join(runDir, "store");
 await Deno.mkdir(store);
 const lane = serverExecutionCiLane(role);
-const capability: CapabilityId = role === "default"
+const capability = role === "default"
   ? "toolshed-baked"
   : "toolshed-baked-opposite";
 /**
@@ -233,7 +230,7 @@ try {
     dryRun: false,
     workDir: runDir,
     exec,
-  });
+  }, CAPABILITIES);
   const endpoint = opened.envFor([capability]);
   const meta = await readJson(`${endpoint.API_URL}/api/meta`);
   const before = await readJson(`${endpoint.API_URL}/api/health/stats`);

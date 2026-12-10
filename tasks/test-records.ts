@@ -38,15 +38,15 @@ import {
   SHUFFLE_SEED_VARIABLE,
 } from "@commonfabric/test-support/shuffle";
 import {
-  localSubmissionsPrefix,
+  LABS_STORE,
   movedKeyPath,
   parsePersonalKeyFile,
   type PersonalKeyFile,
   REPO,
-  storeBucket,
 } from "./test-records-config.ts";
 
-function warn(message: string): void {
+/** Writes a warning about recording to the console. */
+function warnOnConsole(message: string): void {
   console.warn(`test records: ${message}`);
 }
 
@@ -166,12 +166,14 @@ export function readPersonalKey(
   try {
     text = readKeyFile(path);
   } catch (error) {
-    warn(`cannot read ${RECORDS_KEY_FILE_VARIABLE} at ${path}: ${error}`);
+    warnOnConsole(
+      `cannot read ${RECORDS_KEY_FILE_VARIABLE} at ${path}: ${error}`,
+    );
     return undefined;
   }
   const key = parsePersonalKeyFile(text);
   if (key === undefined) {
-    warn(`${path} is not a personal test-records key file`);
+    warnOnConsole(`${path} is not a personal test-records key file`);
   }
   return key;
 }
@@ -204,7 +206,7 @@ export async function startRunRecording(
   if (key === undefined) return { mode: "off" };
   const spoolRoot = defaultSpoolRoot(env);
   if (spoolRoot === undefined) {
-    warn("no spool root: neither XDG_CACHE_HOME nor HOME is set");
+    warnOnConsole("no spool root: neither XDG_CACHE_HOME nor HOME is set");
     return { mode: "off" };
   }
   try {
@@ -212,30 +214,44 @@ export async function startRunRecording(
     const spool = await createRunSpool(spoolRoot, context);
     return { mode: "own", spool, context, key, spoolRoot };
   } catch (error) {
-    warn(`cannot create a spool under ${spoolRoot}: ${error}`);
+    warnOnConsole(`cannot create a spool under ${spoolRoot}: ${error}`);
     return { mode: "off" };
   }
 }
 
-/** Injectable transport, so tests ship to a stub instead of the store. */
-export interface ShipTransport {
+/**
+ * Injectable transport and warnings, so tests ship to a stub instead of the
+ * store and read what was warned.
+ */
+export interface ShipDeps {
   mintToken?: (key: PersonalKeyFile) => Promise<string>;
   fetchImpl?: typeof fetch;
+
+  /** Where warnings go; the console, prefixed, where not given. */
+  warn?: (message: string) => void;
 }
 
 /**
  * Ships one spool: gathers its fragments, uploads one gzipped object under
- * the key holder's own prefix, and deletes the directory. Returns true
- * when the spool was shipped (or was already in the store) and deleted.
- * One attempt; failure leaves the spool for a later sweep.
+ * the key holder's own prefix in `LABS_STORE`, and deletes the directory.
+ * Returns true when the spool was shipped (or was already in the store)
+ * and deleted. One attempt; failure leaves the spool for a later sweep.
+ * The spool root is shared by every repository a person runs tests in, so
+ * a spool stamped with another repository's name is left, silently, for
+ * that repository's own sweep, and false returned.
  */
 export async function shipSpool(
   dir: string,
   key: PersonalKeyFile,
-  env: Environment = Deno.env.get,
-  transport: ShipTransport = {},
+  deps: ShipDeps = {},
 ): Promise<boolean> {
   const contents = await readSpool(dir);
+  // A spool with no readable context names no repository, and is reported
+  // by whichever sweep reaches it.
+  if (contents.context !== undefined && contents.context.repo !== REPO) {
+    return false;
+  }
+  const warn = deps.warn ?? warnOnConsole;
   for (const warning of contents.warnings) warn(warning);
   if (contents.context === undefined) {
     warn(`spool ${dir} has no readable context; leaving it in place`);
@@ -244,22 +260,19 @@ export async function shipSpool(
   try {
     const body = buildObjectBody(contents.context, contents.records);
     const gzipped = await gzipText(body);
-    const token = await (transport.mintToken?.(key) ??
+    const token = await (deps.mintToken?.(key) ??
       tokenFromKey(key, STORE_WRITE_SCOPE));
-    const name = `${localSubmissionsPrefix(key.cf_username, env)}/` +
-      localObjectName(contents.context);
-    const createOptions: Parameters<typeof createObject>[0] = {
-      bucket: storeBucket(env),
+    const name = `${LABS_STORE.records}/submissions/local/` +
+      `${key.cf_username}/${localObjectName(contents.context)}`;
+    const result = await createObject({
+      bucket: LABS_STORE.bucket,
       name,
       body: gzipped,
       token,
       contentType: "application/x-ndjson",
       contentEncoding: "gzip",
-    };
-    if (transport.fetchImpl !== undefined) {
-      createOptions.fetch = transport.fetchImpl;
-    }
-    const result = await createObject(createOptions);
+      fetch: deps.fetchImpl,
+    });
     if (result === "exists") {
       warn(`${name} was already in the store; treating it as shipped`);
     }
@@ -282,15 +295,15 @@ export async function sweepSpools(
   root: string,
   key: PersonalKeyFile,
   ownDir: string | undefined,
-  env: Environment = Deno.env.get,
-  transport: ShipTransport = {},
+  deps: ShipDeps = {},
 ): Promise<void> {
+  const warn = deps.warn ?? warnOnConsole;
   for (const dir of await listSpools(root)) {
     if (dir === ownDir) continue;
     const adopted = await tryAdoptSpool(dir);
     if (adopted === undefined) continue;
     try {
-      await shipSpool(dir, key, env, transport);
+      await shipSpool(dir, key, deps);
     } finally {
       adopted.close();
     }
@@ -317,12 +330,11 @@ export async function sweepSpools(
  */
 export async function finishRunRecording(
   recording: RunRecording,
-  env: Environment = Deno.env.get,
-  transport: ShipTransport = {},
+  deps: ShipDeps = {},
 ): Promise<void> {
   if (recording.mode !== "own") return;
   try {
-    await shipSpool(recording.spool.dir, recording.key, env, transport);
+    await shipSpool(recording.spool.dir, recording.key, deps);
   } finally {
     recording.spool.close();
   }
@@ -330,8 +342,7 @@ export async function finishRunRecording(
     recording.spoolRoot,
     recording.key,
     recording.spool.dir,
-    env,
-    transport,
+    deps,
   );
 }
 

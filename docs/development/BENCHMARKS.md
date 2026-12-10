@@ -114,7 +114,7 @@ neither the calibration's position nor any other file's can be arranged from
 here.
 
 Benchmark results are not gated, and neither is CI wall time. The counts CI
-gates on include the measured-set coverage gate (`tasks/coverage-gate.ts`, a step
+gates on include the measured-set coverage gate (`tasks/ci.ts coverage-gate`, a step
 of `Status`), the read limits of the headless lunch-poll render fixtures
 ([below](#headless-render-read-limits), tests of the `pattern-unit` suite), and
 the limit on how many documents one Topics topic's row in its board's

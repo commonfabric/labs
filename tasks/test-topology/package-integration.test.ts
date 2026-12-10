@@ -6,7 +6,7 @@ import type {
   ServerExecutionSuite,
 } from "../server-execution-on-skips.ts";
 import { loadPackageIntegrationSuites } from "./package-integration.ts";
-import { type Suite, unavailableUnits } from "./suite.ts";
+import { type Suite, unavailableUnits } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const root = dirname(dirname(dirname(fromFileUrl(import.meta.url))));

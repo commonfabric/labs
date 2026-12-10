@@ -128,7 +128,7 @@ export async function runRecorded(
     });
     writer?.close();
   }
-  await finishRunRecording(recording, env);
+  await finishRunRecording(recording);
   return code;
 }
 

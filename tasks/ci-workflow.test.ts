@@ -21,16 +21,10 @@ import {
   measuredSetOfReport,
   parseLaneArgs,
   profileRoot,
-} from "./ci-lane.ts";
+} from "@commonfabric/ci/lane";
 import { ORDER_JOB_NAME } from "./test-order-tomorrow.ts";
-import { measuredSetDirectory } from "./test-topology/coverage-gates.ts";
-import {
-  FULL_LANE_BOUND_SECONDS,
-  FULL_LANES_MAX,
-  LANE_BOUND_SECONDS,
-  LANES_MAX,
-  RERUN_BUDGET_SECONDS,
-} from "./test-selection/policy.ts";
+import { measuredSetDirectory } from "@commonfabric/ci/coverage-gates";
+import { LABS_DIALS } from "./ci-repository.ts";
 
 function jobBlock(workflow: string, jobId: string): string {
   const jobsStart = workflow.indexOf("jobs:\n");
@@ -215,8 +209,8 @@ test("the test-selection publisher installs only what it runs", async () => {
   );
   assertEquals(
     namedStep(publisher, "📦 Cache publisher dependencies").run,
-    "deno cache --frozen tasks/test-selection-publish.ts " +
-      "tasks/step-summary.ts",
+    "deno cache --frozen tasks/ci-repository.ts " +
+      "base/ci/src/test-selection-publish.ts base/ci/src/step-summary.ts",
   );
 });
 
@@ -309,8 +303,8 @@ test("the first CI wave leaves runner capacity for another run", async () => {
       `${githubParallelRunnerLimit}-runner limit`,
   );
   assert(
-    LANES_MAX <= githubParallelRunnerLimit / 2,
-    `a pull request may take ${LANES_MAX} lanes, more than half of GitHub's ` +
+    LABS_DIALS.LANES_MAX <= githubParallelRunnerLimit / 2,
+    `a pull request may take ${LABS_DIALS.LANES_MAX} lanes, more than half of GitHub's ` +
       `${githubParallelRunnerLimit}-runner limit`,
   );
   const parallel = ci.jobs.tests!.strategy?.["max-parallel"];
@@ -320,8 +314,11 @@ test("the first CI wave leaves runner capacity for another run", async () => {
     `the test matrix may use ${parallel} runners at once, which leaves ` +
       `less than a third of GitHub's runner capacity for anything else`,
   );
-  assert(FULL_LANES_MAX > parallel);
-  assert(FULL_LANES_MAX <= 256, "a job matrix may contain at most 256 jobs");
+  assert(LABS_DIALS.FULL_LANES_MAX > parallel);
+  assert(
+    LABS_DIALS.FULL_LANES_MAX <= 256,
+    "a job matrix may contain at most 256 jobs",
+  );
 });
 
 test("every step we name carries a phase marker", async () => {
@@ -417,8 +414,8 @@ test("a lane's step is bounded above what a lane is packed to finish inside", as
   const minutes = namedStep(job, "🧪 Run the lane")["timeout-minutes"];
   assert(typeof minutes === "number", "the lane step has no timeout-minutes");
   const packed = Math.max(
-    LANE_BOUND_SECONDS,
-    FULL_LANE_BOUND_SECONDS + RERUN_BUDGET_SECONDS,
+    LABS_DIALS.LANE_BOUND_SECONDS,
+    LABS_DIALS.FULL_LANE_BOUND_SECONDS + LABS_DIALS.RERUN_BUDGET_SECONDS,
   );
   assert(
     minutes * 60 > packed,
@@ -666,13 +663,14 @@ test("a lane runs the lane runner and holds the token alone", async () => {
     const plan = namedStep(job, "🗺️ Plan the lane");
     assertStringIncludes(
       plan.run ?? "",
-      "\ndeno run -A tasks/ci-lane.ts $LANE_ARGS --dry-run\n",
+      "\ndeno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --dry-run\n",
     );
     // The lane replaces the step's shell, so the signal GitHub stops the
     // step with reaches the lane, which passes it on to its tests.
     assertStringIncludes(
       lane.run ?? "",
-      "\nexec deno run -A tasks/ci-lane.ts $LANE_ARGS --described\n",
+      "\nexec deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS " +
+        "--described\n",
     );
     const steps = job.steps ?? [];
     assert(steps.indexOf(plan) < steps.indexOf(lane));
@@ -761,7 +759,7 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
     assertStepCode(full, 0, `a ${event} run's count fails`);
     assertEquals(
       full.stderr,
-      "run\n-A\ntasks/ci-lane.ts\n--lane-count\n--full\n",
+      "run\n-A\n--unstable-lazy-dynamic-imports\ntasks/ci.ts\nlane\n--lane-count\n--full\n",
     );
     assertEquals(
       full.output,
@@ -780,7 +778,7 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   assertStepCode(change, 0, "a pull request's count fails");
   assertEquals(
     change.stderr,
-    "run\n-A\ntasks/ci-lane.ts\n--lane-count\n--base\norigin/main\n" +
+    "run\n-A\n--unstable-lazy-dynamic-imports\ntasks/ci.ts\nlane\n--lane-count\n--base\norigin/main\n" +
       "--label\nci: 2.5x\n--label\na label with spaces\n",
   );
   assertEquals(
@@ -795,7 +793,7 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   assertStepCode(unlabelled, 0, "an unlabelled pull request's count fails");
   assertEquals(
     unlabelled.stderr,
-    "run\n-A\ntasks/ci-lane.ts\n--lane-count\n--base\norigin/main\n",
+    "run\n-A\n--unstable-lazy-dynamic-imports\ntasks/ci.ts\nlane\n--lane-count\n--base\norigin/main\n",
   );
 
   // Labels that cannot be read fail the step rather than reading as none.
@@ -942,7 +940,7 @@ test("a lane uploads what Status and a reader of a failure need", async () => {
   );
   assertStringIncludes(
     namedStep(status, "📊 Report the run's coverage").run ?? "",
-    `tasks/coverage-report.ts --reports ${download.with?.path}`,
+    `tasks/ci.ts coverage-report --reports ${download.with?.path}`,
   );
 
   // A lane that failed, or that excused a failure, keeps its working
@@ -1142,7 +1140,9 @@ test("Status judges the coverage gates of every run", async () => {
   const pullRequest = [
     "run",
     "-A",
-    "tasks/coverage-gate.ts",
+    "--unstable-lazy-dynamic-imports",
+    "tasks/ci.ts",
+    "coverage-gate",
     "--body",
     "ACCEPT_COVERAGE_DEBT: runtime/memory +1 lines",
     "--comment",
@@ -1194,7 +1194,9 @@ test("Status judges the coverage gates of every run", async () => {
     [
       "run",
       "-A",
-      "tasks/coverage-gate.ts",
+      "--unstable-lazy-dynamic-imports",
+      "tasks/ci.ts",
+      "coverage-gate",
       "--default-branch",
       "--body",
       "ACCEPT_COVERAGE_DEBT: runtime/memory +1 lines",
@@ -1220,7 +1222,9 @@ test("Status judges the coverage gates of every run", async () => {
     [
       "run",
       "-A",
-      "tasks/coverage-gate.ts",
+      "--unstable-lazy-dynamic-imports",
+      "tasks/ci.ts",
+      "coverage-gate",
       "--default-branch",
       "--body",
       "",
@@ -1671,6 +1675,60 @@ test("Deploy steps call the bastion wrapper the way it accepts", async () => {
 
   // Rapids uses its candidate receiver; this wrapper deploys production.
   assertEquals(callers, ["deploy-production.yml"]);
+});
+
+test("the relay downloads every test-records artifact into a directory named after it", async () => {
+  // The download action puts each of several artifacts in a directory named
+  // after it, and a lone artifact's files in the path it is given. The relay
+  // ships one directory per artifact under the directory's name, so a lone
+  // artifact is given a path ending in its own name.
+  const relay = (await parsedWorkflow("test-records-relay.yml")).jobs.relay;
+  const resolve = namedStep(relay, "🔍 Resolve the run to ship");
+  const download = namedStep(relay, "📥 Download test-records artifacts");
+  assertEquals(download.with?.pattern, "test-records-*");
+  assertEquals(
+    download.with?.path,
+    "test-records-artifacts/${{ steps.run.outputs.lone }}",
+  );
+  assertEquals(download.with?.["merge-multiple"], false);
+  assert(resolve.run, "the resolve step runs no script");
+
+  // The stand-in answers with what the listing's own filter leaves, which
+  // is every artifact whose name begins `test-records-`.
+  assertStringIncludes(
+    resolve.run!,
+    `--jq '.artifacts[].name | select(startswith("test-records-"))'`,
+  );
+  const resolved = (names: readonly string[]) =>
+    runStep(resolve.run!, { DISPATCH_RUN_ID: "", EVENT_RUN_ID: "42" }, {
+      gh: `printf '${names.map((name) => `${name}\\n`).join("")}'`,
+    });
+
+  const lone = await resolved(["test-records-tests-1-a1"]);
+  assertStepCode(lone, 0, "the resolve step failed over one artifact");
+  assertEquals(
+    lone.output,
+    "id=42\nartifact-count=1\nlone=test-records-tests-1-a1\n",
+  );
+
+  const several = await resolved([
+    "test-records-tests-1-a1",
+    "test-records-tests-2-a1",
+  ]);
+  assertStepCode(several, 0, "the resolve step failed over two artifacts");
+  assertEquals(several.output, "id=42\nartifact-count=2\n");
+
+  const none = await resolved([]);
+  assertStepCode(none, 0, "the resolve step failed over no artifact");
+  assertEquals(none.output, "id=42\nartifact-count=0\n");
+
+  // A listing that fails is not a run with no artifacts.
+  const unlisted = await runStep(resolve.run, {
+    DISPATCH_RUN_ID: "",
+    EVENT_RUN_ID: "42",
+  }, { gh: "exit 1" });
+  assertStepFailed(unlisted, "the resolve step passed a failed listing");
+  assertEquals(unlisted.output.includes("artifact-count"), false);
 });
 
 test("every test-records artifact name is store-safe and unique", async () => {

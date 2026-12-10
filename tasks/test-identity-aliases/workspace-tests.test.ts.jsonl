@@ -9,3 +9,5 @@
 {"date":"2026-11-22","from":{"k":"unit","s":"tasks","n":"testPackage appends the recording arguments after the report path"},"to":{"k":"unit","s":"tasks","n":"testPackage appends the recording arguments to the member's task"}}
 {"date":"2026-11-22","from":{"k":"unit","s":"tasks","n":"runTests records nothing and hands members recording off for a caller that did not ask"},"to":{"k":"unit","s":"tasks","n":"runTests records nothing into the spool it inherited for a caller that did not ask"}}
 {"date":"2026-11-22","from":{"k":"unit","s":"tasks","n":"runTests records into the spool and hands it to members for a caller that asked"},"to":{"k":"unit","s":"tasks","n":"runTests records into the spool for a caller that asked, handing each member a spool of its own"}}
+{"date":"2026-12-09","from":{"k":"unit","s":"tasks","n":"memberTestTask accepts a directory path as well as a URL"},"to":{"k":"unit","s":"tasks","n":"leafTask accepts a directory path as well as a URL"}}
+{"date":"2026-12-09","from":{"k":"unit","s":"tasks","n":"memberTestTask reads deno.json ahead of deno.jsonc"},"to":{"k":"unit","s":"tasks","n":"leafTask reads deno.json ahead of deno.jsonc"}}

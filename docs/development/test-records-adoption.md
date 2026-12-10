@@ -14,6 +14,10 @@ and leans on everything shared.
   areas. The infra repository's `tofu/test-records` root manages the
   areas, one pair per reporting repository. They are public even for a
   private repository, so its test names and file paths become public too.
+  A repository names its store in its `Repository` value, and
+  `commonfabricStore()` in `@commonfabric/ci/record-store`, the shared store
+  of the organization, gives `commonfabric/<repo>` its areas, so no two
+  repositories of the organization are handed one area.
 - **The record schema and library**:
   `@commonfabric/test-support/records` in this repository — the identity
   with three required parts and an optional variant, the NDJSON line codecs
@@ -23,15 +27,22 @@ and leans on everything shared.
   (`v1` in object paths) is shared across repositories.
 - **Personal keys**: scoped to people, not repositories. The minting
   workflow here creates a person's
-  `<repo>/test-records/submissions/local/<username>/` folder in the area
-  of every repository that `REPORTING_REPOSITORIES` in
-  `tasks/test-records-config.ts` lists, at the moment it mints. A key
-  minted before a repository joined that list has no folder in its area,
-  and its holder runs `deno task test-records-key setup --rotate` to get
-  one that does. The lease janitor counts pull-request activity in every
-  repository on the same list.
-- **The compactor and reports**: reader-side and repository-agnostic; they
-  take a dataset prefix.
+  `<repo>/test-records/submissions/local/<username>/` folder in the records
+  area, as `commonfabricStore()` derives it, of every repository that
+  `REPORTING_REPOSITORIES` in `tasks/test-records-config.ts` lists, at the
+  moment it mints. A key minted before a repository joined that list has
+  no folder in its area, and its holder runs
+  `deno task test-records-key setup --rotate` to get one that does. The
+  lease janitor counts pull-request activity in every repository on the
+  same list.
+- **The continuous-integration machinery**: the workspace package
+  `@commonfabric/ci` (`base/ci`) in this repository holds the relay, the
+  compactor, the records report, and, for a repository that declares a test
+  topology, the lanes, the coverage gate, and the test-selection publisher.
+  None of it is particular to a repository. A repository describes itself
+  with one `Repository` value (`@commonfabric/ci/repository`), or the part
+  of one an entry point reads; this repository's is `LABS` in
+  `tasks/ci-repository.ts`.
 
 ## What the adopting repository adds
 
@@ -42,20 +53,23 @@ and leans on everything shared.
    if it has them. Applying creates the dataset folders, one keyless
    identity for each of those workflow files, each pinned to that file on
    the default branch with create-only access to its own folder, and the
-   repository's Actions variables. That root's README, under "Adding a
-   repository", lists the variables. The identities exist before the
-   workflow files do, and nothing can use one until its file is on the
+   repository's Actions variables naming those identities. That root's
+   README, under "Adding a repository", lists the variables. None of them
+   names a store: the store is the repository's `Repository.store`, which
+   `commonfabricStore()` builds from its name. The identities exist before
+   the workflow files do, and nothing can use one until its file is on the
    default branch.
 2. **Its place in the key tooling here.** Append the repository to
-   `REPORTING_REPOSITORIES`, and add it to the `repositories` of the
-   janitor workflow's GitHub App token, which a test holds to that list.
-   The repository's name after the organization must be its area name in
-   infra. The janitor searches each repository on its own, and a search of
-   a repository its token cannot read fails, which leaves alone every key
-   holder with no activity elsewhere. A private repository
-   therefore needs that token. Land this after the infra apply: until then
-   the broker cannot grant anything on the new area's folders, so every
-   mint fails.
+   `REPORTING_REPOSITORIES`, which puts its records area in the minting
+   workflow's folder list, `DATASET_PREFIXES`, and add it to the
+   `repositories` of the janitor workflow's GitHub App token, which a test
+   holds to that list. The repository's name after the organization must
+   be its area name in infra. The janitor searches each repository on its
+   own, and a search of a repository its token cannot read fails, which
+   leaves alone every key holder with no activity elsewhere. A private
+   repository therefore needs that token. Land this after the infra apply:
+   until then the broker cannot grant anything on the new area's folders,
+   so every mint fails.
 3. **A canonical `repo` constant.** The context line carries the canonical
    repository name as a constant owned by the adopting repository's
    tooling — never derived from git remotes, which clones and forks get
@@ -64,12 +78,17 @@ and leans on everything shared.
    run tests, holding `id-token: write`, authenticating against the
    repository's own provider, downloading every `test-records-*` artifact
    of the triggering run, and shipping one object per artifact with
-   deterministic names. Copy `.github/workflows/test-records-relay.yml`
-   and `tasks/test-records-relay.ts`; the only repository-specific parts
-   are the constants and the watched workflow names. The relay, publisher,
-   and compactor hold write access to the store, so run them only on
-   runners that take one job each and are then discarded: GitHub's hosted
-   runners, or a self-hosted fleet built that way.
+   deterministic names. Copy `.github/workflows/test-records-relay.yml`,
+   and an entry point like the `records-relay` tool of `tasks/ci.ts`,
+   which hands `main` from `@commonfabric/ci/records-relay` the
+   repository's `RecordsRepository` value: its name, store, and alias
+   directory, the part of its `Repository` the relay reads. The tool holds
+   the store's write credentials, so it loads that subset alone and nothing
+   of the repository's topology. The only repository-specific parts are
+   that value and the watched workflow names. The relay, publisher, and
+   compactor hold write access to the store, so run them only on runners
+   that take one job each and are then discarded: GitHub's hosted runners,
+   or a self-hosted fleet built that way.
 5. **An identity table.** For each test surface: its kind, its scope, what
    its runner reports as the name, and any non-default configuration that
    needs a separate variant. Keep the default configuration unmarked. Hold

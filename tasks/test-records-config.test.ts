@@ -1,13 +1,20 @@
 import { expect } from "@std/expect";
+import { fromFileUrl, join } from "@std/path";
 
 import {
-  ciSubmissionsPrefix,
-  localSubmissionsPrefix,
+  ALIAS_DIRECTORY,
+  CI_WORKFLOW,
+  DATASET_PREFIXES,
+  LABS_STORE,
   parsePersonalKeyFile,
-  storeBucket,
-  storePrefix,
+  REPO,
+  REPORTING_REPOSITORIES,
 } from "./test-records-config.ts";
+import { ALIAS_FILE_SUFFIX } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
+
+/** The root of this checkout. */
+const ROOT = fromFileUrl(new URL("..", import.meta.url));
 
 const KEY = {
   client_email: "test-records-gh-octocat@proj.iam.gserviceaccount.com",
@@ -16,35 +23,58 @@ const KEY = {
 };
 
 describe("test-records-config", () => {
-  describe("storeBucket()", () => {
-    it("returns the environment override when set", () => {
-      expect(storeBucket(() => "other-bucket")).toBe("other-bucket");
-    });
-
-    it("returns the infra default otherwise", () => {
-      expect(storeBucket(() => undefined)).toBe("cf-ci-metadata");
+  describe("REPO", () => {
+    it("names this repository", () => {
+      expect(REPO).toBe("commonfabric/labs");
     });
   });
 
-  describe("storePrefix()", () => {
-    it("returns the labs dataset prefix by default", () => {
-      expect(storePrefix(() => undefined)).toBe("labs/test-records");
+  describe("LABS_STORE", () => {
+    it("keeps both areas in the infra-managed bucket", () => {
+      expect(LABS_STORE).toEqual({
+        bucket: "cf-ci-metadata",
+        records: "labs/test-records",
+        selection: "labs/test-selection",
+      });
     });
   });
 
-  describe("ciSubmissionsPrefix()", () => {
-    it("returns the relay-owned submissions folder", () => {
-      expect(ciSubmissionsPrefix(() => undefined)).toBe(
-        "labs/test-records/submissions/ci",
+  describe("DATASET_PREFIXES", () => {
+    it("submits records only where a minted key can write", () => {
+      expect(DATASET_PREFIXES).toContain(LABS_STORE.records);
+      expect(DATASET_PREFIXES).not.toContain(LABS_STORE.selection);
+    });
+
+    it("holds the records area of each reporting repository", () => {
+      expect(REPORTING_REPOSITORIES).toContain(REPO);
+      expect(DATASET_PREFIXES).toEqual(
+        REPORTING_REPOSITORIES.map((name) =>
+          `${name.slice("commonfabric/".length)}/test-records`
+        ),
+      );
+      expect(DATASET_PREFIXES).toContain("cfs/test-records");
+      expect(DATASET_PREFIXES).not.toContain("cfs/test-selection");
+    });
+  });
+
+  describe("ALIAS_DIRECTORY", () => {
+    it("names a directory of this checkout holding alias files", async () => {
+      const names: string[] = [];
+      for await (const entry of Deno.readDir(join(ROOT, ALIAS_DIRECTORY))) {
+        names.push(entry.name);
+      }
+      expect(names.some((name) => name.endsWith(ALIAS_FILE_SUFFIX))).toBe(
+        true,
       );
     });
   });
 
-  describe("localSubmissionsPrefix()", () => {
-    it("returns the person's own submissions folder", () => {
-      expect(localSubmissionsPrefix("octocat", () => undefined)).toBe(
-        "labs/test-records/submissions/local/octocat",
+  describe("CI_WORKFLOW", () => {
+    it("names a workflow this checkout holds that runs the lanes", async () => {
+      const text = await Deno.readTextFile(
+        join(ROOT, ".github/workflows", CI_WORKFLOW),
       );
+      expect(text).toContain("tasks/ci.ts lane");
     });
   });
 

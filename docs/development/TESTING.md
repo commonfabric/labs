@@ -33,7 +33,7 @@ covers trees no package's own check reaches.
 
 The root `deno task test`, `deno task integration`, a `deno task test-gap` that
 runs tests, and every continuous-integration lane end with a block headed `test summary`, built
-by `tasks/test-summary.ts`. A passing run's block is one line of counts. A
+by `base/ci/src/test-summary.ts`. A passing run's block is one line of counts. A
 failing run's block gives, for each of its first twenty failing tests, its name,
 its file, a command that runs it again where its kind of test has one, and the
 first lines of its error, and counts the rest. For a command that failed without
@@ -175,7 +175,7 @@ after five minutes. A pull request's lane is packed to finish inside
 bound as well as failing. Selection measures what a test costs only from runs
 that passed, so the failure leaves the test's charge where it was. [Test
 selection](test-selection.md) has the packing rules;
-`tasks/test-selection/policy.ts` has the numbers.
+`LABS_DIALS` in `tasks/ci-repository.ts` has the numbers.
 
 A page and a value are not equally easy to find missing. A page a test never
 navigated announces itself: the wait's diagnostics say `document URL:

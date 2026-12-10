@@ -40,7 +40,7 @@ async function listItems(
     bucket: string;
     prefix: string;
     matchGlob?: string;
-    fetch?: typeof fetch;
+    fetch?: typeof fetch | undefined;
   },
   fields: string,
 ): Promise<{ name: string; size?: string; timeCreated?: string }[]> {
@@ -97,7 +97,7 @@ async function listItems(
 export async function listObjectTimes(options: {
   bucket: string;
   prefix: string;
-  fetch?: typeof fetch;
+  fetch?: typeof fetch | undefined;
 }): Promise<TimedObject[]> {
   return (await listItems(options, "name,timeCreated")).map((item) => {
     const createdAt = item.timeCreated;
@@ -129,7 +129,7 @@ export async function listObjects(options: {
   bucket: string;
   prefix: string;
   matchGlob?: string;
-  fetch?: typeof fetch;
+  fetch?: typeof fetch | undefined;
 }): Promise<string[]> {
   return (await listItems(options, "name")).map((item) => item.name);
 }
@@ -145,7 +145,7 @@ export async function listObjects(options: {
 export async function listObjectSizes(options: {
   bucket: string;
   prefix: string;
-  fetch?: typeof fetch;
+  fetch?: typeof fetch | undefined;
 }): Promise<ListedObject[]> {
   return (await listItems(options, "name,size")).map((item) => {
     const size = Number(item.size);
@@ -219,7 +219,7 @@ export function objectUrl(bucket: string, objectName: string): string {
 export async function readObject(options: {
   bucket: string;
   objectName: string;
-  fetch?: typeof fetch;
+  fetch?: typeof fetch | undefined;
 }): Promise<StoredReport> {
   const doFetch = options.fetch ?? fetch;
   const res = await doFetch(objectUrl(options.bucket, options.objectName));

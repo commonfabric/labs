@@ -78,7 +78,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: deno run --allow-net --allow-env --allow-read tasks/post-coverage-comment.ts
+        run: >-
+          deno run --unstable-lazy-dynamic-imports --allow-net --allow-env --allow-read
+          tasks/ci.ts coverage-comment
 
   post-main-report:
     name: "Post Run Report"
@@ -117,9 +119,6 @@ jobs:
       - name: 💬 Post the run report
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
-          TEST_RECORDS_PREFIX: ${{ vars.TEST_RECORDS_PREFIX }}
-          TEST_SELECTION_PREFIX: ${{ vars.TEST_SELECTION_PREFIX }}
         run: >-
-          deno run --allow-net --allow-env --allow-read --allow-write
-          --allow-run=git,unzip,deno tasks/post-main-report.ts
+          deno run --unstable-lazy-dynamic-imports --allow-net --allow-env --allow-read
+          --allow-write --allow-run=git,unzip,deno tasks/ci.ts main-report

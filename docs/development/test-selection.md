@@ -39,6 +39,31 @@ checked-out commit was made. Where the commit's date cannot be read and no
 moment is named, the mode stops and says so, because the manifest the lanes
 testing that commit would read is then unknown.
 
+## Where the machinery lives
+
+The machinery this guide describes is the workspace package
+`@commonfabric/ci`, under `base/ci`, and nothing in it is particular to one
+repository. A repository describes itself to it with one `Repository` value
+(`base/ci/src/repository.ts`): its name, the workflow whose runs hold its
+lanes, its dials, its test-identity alias directory, its topology, its
+capabilities, the members and source files its coverage is measured over,
+and what the drift guard holds the topology against. Each entry point is
+handed that whole value. The value carries the repository's record store too;
+`commonfabricStore()` in `base/ci/src/record-store.ts` is the shared store of
+the `commonfabric` organization, which gives `commonfabric/<key>` the areas
+`<key>/test-records` and `<key>/test-selection` of the `cf-ci-metadata`
+bucket, and this repository's store is built with it.
+
+This repository is one consumer. Its value is `LABS` in
+`tasks/ci-repository.ts`, whose dials are `LABS_DIALS` there. Its coverage
+exclusions are `EXCLUDED_FROM_COVERAGE_GATE` in `tasks/test-topology/unit.ts`,
+its coverage source rules are `LABS.coverage.sources`, whose path rules are
+in `tasks/coverage-paths.ts`, and its
+capabilities are in `tasks/ci-capabilities.ts`. The tools this guide runs,
+such as `deno task ci lane` and `deno task ci coverage-gate`, are entries of
+`tasks/ci.ts`, which hands `LABS` to the package; the code they run is under
+`base/ci/src`.
+
 ## The modes
 
 ### `explain <identity>`
@@ -71,8 +96,8 @@ so asking about a renamed test under either name finds the joined history.
 ### `dials`
 
 Every number that decides what selection does or reports, with the unit its
-value counts, whether it is chosen or derived, and which way you would move
-it.
+value counts, whether it is chosen, derived, or fixed for every repository,
+and which way you would move it.
 [Every dial](#every-dial) lists them.
 
 ### `coverage`
@@ -125,7 +150,7 @@ change touches, and the lane script's own dry run is the one that includes
 those:
 
 ```
-deno run -A tasks/ci-lane.ts --lane 3 --dry-run --base <ref>
+deno task ci lane --lane 3 --dry-run --base <ref>
 ```
 
 The count is of this tree rather than of the manifest, because those are
@@ -165,13 +190,13 @@ job matrix has to exist before any lane starts. So one job asks, for a
 change:
 
 ```
-deno run -A tasks/ci-lane.ts --lane-count --base <ref> [--label <name>]...
+deno task ci lane --lane-count --base <ref> [--label <name>]...
 ```
 
 and for the run on the default branch:
 
 ```
-deno run -A tasks/ci-lane.ts --lane-count --full
+deno task ci lane --lane-count --full
 ```
 
 It answers on its standard output with one line of JSON and nothing else:
@@ -254,23 +279,23 @@ lane it leaves shortest, so the lanes run past their budget instead.
 
 ## How continuous integration runs the lanes
 
-`.github/workflows/deno.yml` runs every test through `tasks/ci-lane.ts` and
+`.github/workflows/deno.yml` runs every test through `tasks/ci.ts lane` and
 names no suite. Adding a test, a kind of test, or a configuration of existing
 tests is a change to the topology, `tasks/test-topology.ts`, and never to the
 workflow. A run's lanes come from two jobs.
 
 - **`plan`** runs first in every run. On a pull request it checks out the
   whole history, since the change is the diff against the merge base, and
-  runs `tasks/ci-lane.ts --lane-count --base origin/<base>` with a `--label`
+  runs `tasks/ci.ts lane --lane-count --base origin/<base>` with a `--label`
   for each label the pull request carries. On a push to the default branch,
   and on a run `.github/workflows/test-order-tomorrow.yml` calls, it runs
-  `tasks/ci-lane.ts --lane-count --full`. It writes the count as its `of`
+  `tasks/ci.ts lane --lane-count --full`. It writes the count as its `of`
   output, the list of lane numbers from one to that count as its `lanes`
   output, and the lanes' arguments as its `args` output. A label the count
   cannot read fails it, and with it the run.
 - **`tests`** runs every lane, once `plan` has succeeded. It takes its matrix
   from `lanes`. Each of its jobs is named `Tests (N/M)`, where `M` is `of`.
-  Each runs `deno run -A tasks/ci-lane.ts --lane N --of M` with `plan`'s
+  Each runs `deno task ci lane --lane N --of M` with `plan`'s
   `args`. A lane packs the same plan from the manifest and the tree as every
   other lane of its run, and runs its own share of it.
 - Each job of `tests` mounts its checkout a second time, at
@@ -362,19 +387,23 @@ A pull request's labels say how much it runs:
   the mandatory work and nothing chosen by score, in the fewest lanes that
   hold it, which is one lane where nothing is mandatory. `ci: 1x` is the
   same as no label.
-- `ci: full` runs everything. It is the value of `FULL_RUN_LABEL` in
-  `tasks/test-selection/policy.ts`. The lanes run every test as the run on
-  the default branch does, so a test too flaky for a change runs as many
-  times as its share asks for and its failures do not fail the pull
-  request. A change that fixes such a test therefore gets no gating run of
-  it under the label; without the label, the change reaching the test makes
-  it mandatory and gating.
+- `ci: full` runs everything. It is `FULL_RUN_LABEL` in
+  `base/ci/src/test-selection/policy.ts`. The lanes run every test as the run
+  on the default branch does, so a test too flaky for a change runs as many
+  times as its share asks for and its failures do not fail the pull request. A
+  change that fixes such a test therefore gets no gating run of it under the
+  label; without the label, the change reaching the test makes it mandatory
+  and gating.
 
 Every label beginning `ci:`, however it is spelled or capitalized, must be
 one of these, and a pull request may carry only one of them. A label such as
 `ci: 2`, `CI: 2x` or `ci: fast`, or two such labels even where they agree,
 fails `plan` with an error naming them, before any lane starts. Labels
-outside that namespace are ignored. The scale the count settled on is among
+outside that namespace are ignored. The `ci:` namespace holds these run-size
+labels alone, in every repository the package serves: a repository adds no
+other `ci:` label. A need such as "run this lane when that file changes" or
+"always run this suite" is expressed in the topology, as a suite, a variant, or
+a `reachedBy` declaration, not as a label. The scale the count settled on is among
 the arguments it hands the lanes, which each lane's job log shows as
 `LANE_ARGS`.
 
@@ -405,10 +434,11 @@ The cores come from the lane step: the lane step runs with `ulimit -c unlimited`
 and puts cores under `$RUNNER_TEMP/ci-lane-cores`. `lane-coverage-tests-<lane>`
 holds `coverage/`: each report at
 `lcov/sets/<suite>/<member>/coverage.lcov`, where a `/` in the member's path is
-written `__`, the file saying whether the compile cache was restored, and the
-markers beside the reports of measured sets the lane saw fail. In the full run
-it also holds the authored-pattern reports under
-`lcov/pattern-runtime/<suite>`. The raw profiles the reports are converted
+written `__`, the `coverage-incomparable.txt` file where a capability the lane
+opened said its coverage cannot be compared with other runs', and the markers
+beside the reports of measured sets the lane saw fail. In the full run it also
+holds the reports a suite's runner writes itself, such as the authored-pattern
+reports, under `lcov/unscored/<suite>`. The raw profiles the reports are converted
 from stay behind in `coverage-raw/`, outside the uploaded directory, because
 the upload walks every directory under its path.
 `test-records-tests-<lane>-a<attempt>` holds its test records.
@@ -441,7 +471,7 @@ failed, and not in a run that was cancelled. It reads what every lane uploaded:
    merged, and where it cannot, it warns and accepts no rise. Where `tests` did
    not succeed, it passes `--tests-failed`, and the gates report rather than
    gate.
-3. On a push, it measures the run's coverage with `tasks/coverage-report.ts`.
+3. On a push, it measures the run's coverage with `tasks/ci.ts coverage-report`.
    It ships the gates' records, and on a push the measurements beside them, to
    the record store.
 4. It fails unless every job it waited for succeeded or was skipped, and
@@ -500,7 +530,7 @@ It works in three steps.
    suite maps a change onto are mandatory in the lanes already.
 2. **What the pull request runs.** The plan is the one the lanes of a pull
    request with no `ci:` label would pack, from `planOver` in
-   `tasks/ci-lane.ts`, against the manifest the checked-out commit
+   `base/ci/src/ci-lane.ts`, against the manifest the checked-out commit
    resolves. Every test that plan runs is taken away. A unit whose every
    test is in the plan is counted as covered, and one whose plan runs some
    of its tests keeps only the rest, except that a unit its suite runs whole
@@ -544,12 +574,12 @@ whose capability shares the checkout with its owner's own servers, as the
 local development stack does, is not run here, and the run lists its units
 apart.
 
-Each batch is judged by `judgeBatch` in `tasks/ci-lane.ts`, as a pull
+Each batch is judged by `judgeBatch` in `base/ci/src/ci-lane.ts`, as a pull
 request's lane judges it, with the tests a flake rate excuses on the default
 branch excused here too. Such a test is one the manifest holds back from pull
 requests as too flaky to judge a change by, so the run lists its failure apart
 and does not fail for it, unless the same pass has no record of tests it was
-asked to run. A run that runs tests ends with the block `tasks/test-summary.ts` builds,
+asked to run. A run that runs tests ends with the block `base/ci/src/test-summary.ts` builds,
 as a lane's does. After it come anything the run could not clean up, the failures a
 flake rate excused, and the units left out, each with why. The run's
 directory, holding the servers' logs and stores and the runners' reports, is
@@ -612,10 +642,10 @@ gate that has caught rises scores higher, and is chosen more often.
 Run it yourself the way `Status` does:
 
 ```
-deno run -A tasks/coverage-gate.ts --base origin/main --reports <directory> \
+deno task ci coverage-gate --base origin/main --reports <directory> \
   [--full | --scale <n>] [--of <lanes>] [--body <description>] \
   [--tests-failed] [--comment <file> --pr <number>]
-deno run -A tasks/coverage-gate.ts --full --default-branch [--of <lanes>] \
+deno task ci coverage-gate --full --default-branch [--of <lanes>] \
   --reports <directory> [--body <description>] [--tests-failed]
 ```
 
@@ -652,7 +682,7 @@ those sets without comparing them. `Status` checks out with `fetch-depth: 0`, an
 `resolved` where it passed. `Status` uploads it as the `coverage-comment`
 artifact, because a fork's pull request gets a read-only token there, and
 `.github/workflows/pull-request-comments.yml` runs
-`tasks/post-coverage-comment.ts` from the base repository's context to post it.
+`tasks/ci.ts coverage-comment` from the base repository's context to post it.
 A pull request has at most one coverage comment, the one carrying the marker the
 body opens with. A `regressed` payload posts it or rewrites it. A `resolved`
 payload rewrites an existing one into a collapsed note saying the gate passes,
@@ -709,11 +739,11 @@ merged, so a rise that pull request accepted is not recorded as a failure. It
 measures every set, which is where the baselines come from, and merges every
 report into the repository-wide figure the dashboard tile shows. That figure is
 a trend and fails nothing. `Status` measures both on a push with
-`tasks/coverage-report.ts`, over a directory holding the lanes' uploaded
+`tasks/ci.ts coverage-report`, over a directory holding the lanes' uploaded
 coverage:
 
 ```
-CF_TEST_RECORDS_DIR=<spool> deno run -A tasks/coverage-report.ts \
+CF_TEST_RECORDS_DIR=<spool> deno task ci coverage-report \
   --reports <directory>
 ```
 
@@ -728,11 +758,13 @@ its context names, and keeps them for
 [Coverage figures in the store](COVERAGE.md#coverage-figures-in-the-record-store)
 says how each reader finds them.
 
-The measurements also say whether the run's compile byte cache was cold, read
-from the record each lane that opened the cache leaves beside its
-coverage, so that the dashboard can leave a cold run out of its trend.
-[Compile cache state and cold runs](COVERAGE.md#compile-cache-state-and-cold-runs)
-says why a cold run's figure differs.
+The measurements also carry a `cold` mark where any lane left a
+`coverage-incomparable.txt` beside its coverage, which a lane does where a
+capability it opened reported that the coverage measured under it cannot be
+compared with that of a run that found it as most runs do. The dashboard leaves
+such a run out of its trend. [Incomparable coverage and cold
+runs](COVERAGE.md#incomparable-coverage-and-cold-runs) says which capability
+reports it here, and why its run's figure differs.
 
 One set can come out of that with no baseline. A lane that saw a unit of
 a measured set fail writes a marker beside that set's report, and the
@@ -744,11 +776,17 @@ the number is short by whatever the failing test would have reached.
 
 ## Every dial
 
-`tasks/test-selection/policy.ts` defines every one of these, and nothing
-else defines any of them. `dials` prints the same content as the table
-below, and `tasks/test-selection/policy.test.ts` holds the two to each
-other: a dial added, removed, or reworded in `policy.ts` without the
-matching edit here fails `deno task test`.
+`base/ci/src/test-selection/policy.ts` defines every one of these, with the
+unit each counts and the reason to move it, and nothing else defines any of
+them. It gives none of them a value. The machinery reads each value from the
+`dials` of the `Repository` value its entry point hands it, so every
+repository supplies its own. The **Default** column holds this repository's,
+`LABS_DIALS` in `tasks/ci-repository.ts`, and the coverage exclusion row
+counts the members `EXCLUDED_FROM_COVERAGE_GATE` names. `dials` prints the
+same content as the table below, and `tasks/labs-dials.test.ts` holds the two
+to each other: a dial added, removed, or reworded in `policy.ts`, or a value
+changed in `LABS_DIALS`, without the matching edit here fails
+`deno task test`.
 
 The **Units** column says what each number counts. Several of the dials
 are bare fractions that do not mean the same thing, and the table holds
@@ -759,15 +797,19 @@ keeps them from being compared to each other.
 
 The **Set by** column separates two kinds. A **chosen** value is a
 decision somebody made, and editing it is how the decision changes. A
-**derived** value is computed from other dials and has no expression of
-its own to edit: each lane budget is its run's bound less the prologue and
-the safety margin, so a budget that does not fit inside its own bound
-cannot be written down. The distinction matters because the two look
-identical in a source file, and somebody who tries to tune a derived value
-is editing a line that is not there. A chosen value may be written as a
-multiple of a derived one, as `DISCRETIONARY_SECONDS` is of
-`LANE_BUDGET_SECONDS`; the multiple is then the decision, and the table
-shows what it comes to.
+**derived** value is computed from other dials by `deriveDials` and has
+no expression of its own to edit: each lane budget is its run's bound less
+the prologue and the safety margin, so a budget that does not fit inside
+its own bound cannot be written down. The chosen ones are the fields of
+`ChosenDials`, which is what a `Repository` holds and all `deriveDials`
+takes, so a derived value cannot be set by hand. Each entry point derives
+the dials once, and `deriveDials` refuses a set the code reading them
+cannot use: a dial that is not a finite number, a count of lanes or
+executions that is not a whole number, or a broken relation between dials,
+such as an execution count anchored below the flake rate that stops a test
+being picked. A chosen value may be written as a multiple of a derived one,
+as `DISCRETIONARY_SECONDS` is of `LANE_BUDGET_SECONDS`; the multiple is then
+the decision, and the table shows what it comes to.
 
 More numbers come from measurement, and they are not in the table
 because they are not in `policy.ts`: `setupCost` for each capability, for
@@ -782,16 +824,16 @@ measurement to look at rather than a setting to fix.
 
 | Dial | Default | Units | Set by | Why you would move it, and which way |
 | --- | --- | --- | --- | --- |
-| `LANE_BOUND_SECONDS` | 300 | seconds | chosen | Up when more should fit in a lane; down when five minutes is longer than anybody will wait for a first answer. It sets what a lane packs against, not the workflow's step timeout, which only stops a lane that hangs. |
+| `LANE_BOUND_SECONDS` | 300 | seconds | chosen | Up when more should fit in a lane; down when it is longer than anybody will wait for a first answer. It sets what a lane packs against, not the workflow's step timeout, which only stops a lane that hangs. |
 | `LANE_PROLOGUE_SECONDS` | 40 | seconds | chosen | Up when checkout, setup, and cache restore take longer than this and eat into the safety margin; down when they take less. Nothing measures it. |
 | `LANE_SAFETY_SECONDS` | 30 | seconds | chosen | Up when lanes overrun their bound on slow runners; down when they finish early every time and the headroom is buying nothing. |
 | `LANE_BUDGET_SECONDS` | 230 | seconds | derived | Nothing edits this. It is the bound less the prologue and the safety margin, so a budget that does not fit inside its own bound cannot be written down. |
 | `FULL_LANE_BOUND_SECONDS` | 1800 | seconds | chosen | Up when the run on `main` uses more jobs than it needs; down when `main` takes too long to say something broke. |
 | `FULL_LANE_BUDGET_SECONDS` | 1730 | seconds | derived | Nothing edits this. It is the full run's bound less the same prologue and safety margin a pull request's lane pays, since a lane of either run is the same job doing the same setup on the same runner. |
-| `DISCRETIONARY_SECONDS` | 1725 | seconds | chosen | Up when regressions reach the default branch past pull requests that did not run the test chosen by score that would have caught them; down when pull requests take more lanes than runner minutes allow. It is written as seven and a half lanes' budget, so a change with nothing mandatory takes eight lanes however the lane budget moves. The label `ci: <n>x` multiplies it by n for one pull request. |
+| `DISCRETIONARY_SECONDS` | 1725 | seconds | chosen | Up when regressions reach the default branch past pull requests that did not run the test chosen by score that would have caught them; down when pull requests take more lanes than runner minutes allow. The label `ci: <n>x` multiplies it by n for one pull request. |
 | `LANES_MAX` | 30 | lanes | chosen | The most lanes a run other than the full run takes. Up when the lane-count job says such a run needs more lanes than this, and the organization's runner limit has room; down when one run crowds out the runs behind it. A pull request needing more lanes than this takes this many, and then runs fewer tests chosen by score, and its mandatory work may put its lanes past their budget. |
-| `FULL_LANES_MAX` | 256 | lanes | chosen | The full run may use up to GitHub's job-matrix limit. Concurrency per run is limited by the workflow's `max-parallel`, independently of how many lanes the work needs. |
-| `FULL_RUN_LABEL` | ci: full | a label | chosen | Not a quantity. Change it only if the label collides with one the repository already uses for something else. |
+| `FULL_LANES_MAX` | 256 | lanes | chosen | The most lanes the full run takes, which GitHub's job-matrix limit caps. Up when the full run's lanes run past their budget for want of more of them; down when it takes more jobs than are worth running. Concurrency per run is limited by the workflow's `max-parallel`, independently of how many lanes the work needs. |
+| `FULL_RUN_LABEL` | ci: full | a label | fixed | Not a quantity, and not a repository's to move: every repository's pull requests ask for the full run with the same label. |
 | `UNMEASURED_COST_SECONDS` | 1 | seconds | chosen | Up when a lane holding new tests runs long; down when it finishes early. It is reached for only by a suite with no measured unit at all, since a suite that has any charges an unmeasured one the larger of its units' mean and their ninetieth percentile. |
 | `VALUE_FLOOR` | 0.05 | score | chosen | Up when the cheap tail is not being swept up; down when it crowds out tests with a record of new real test failures. |
 | `WEIGHT_PROVEN` | 0.55 | share of the score | chosen | Up when a record of new real test failures should count for more. The three weights are shares of one score, so what this gains the other two lose. |
@@ -807,7 +849,7 @@ measurement to look at rather than a setting to fix.
 | `ENVIRONMENTAL_MIN_SOURCES` | 5 | sources | chosen | How many distinct sources a failure must span inside `NEW_REAL_TEST_FAILURE_BREADTH_WINDOW_DAYS` before it reads as the environment. Up when a genuinely broad regression is written off; down when a broken runner's failures still count as new real test failures. |
 | `MASS_FAILURE_MIN_IDENTITIES` | 50 | identities | chosen | How many identities one run must newly break before none of those failures is a new real test failure. Up when a breakage that reached many tests still escaped the pull requests that ran some of them; down when one broken run still credits a new real test failure to a whole suite. |
 | `CHURN_HALF_LIFE_DAYS` | 14 | days | chosen | Up when recent trouble should stay relevant for longer; down when a problem already fixed keeps its tests selected for weeks afterwards. |
-| `CHURN_WINDOW_DAYS` | 60 | days | chosen | How far back the decayed counts are read. Past this the weight is under one part in sixteen, so moving it is a performance decision rather than a policy one. |
+| `CHURN_WINDOW_DAYS` | 60 | days | chosen | How far back the decayed counts are read. Four half-lives leave a day under one part in sixteen of its weight, so past that moving it is a performance decision rather than a policy one. |
 | `FLAKE_HALF_LIFE_RUNS` | 200 | runs | chosen | How many runs without disagreeing halve what a disagreement counts for. It is also how much evidence the share is measured over, so far below one over `FLAKE_EXCLUSION_RATE` the share swings about on too little: up when it does; down when a test that has plainly settled is still judged by what it did. |
 | `FLAKE_WINDOW_DAYS` | 60 | days | chosen | How far back the counts are read at all. The weight decays by runs rather than by days, so this bounds what is remembered rather than marking where the weight has faded: a test that runs rarely can still be carrying weight when its days fall off the end. |
 | `COST_WINDOW_DAYS` | 7 | days | chosen | Up when cost estimates are noisy; down when durations drift with the code or the runner image faster than the estimate follows. |
@@ -831,7 +873,7 @@ measurement to look at rather than a setting to fix.
 | `RERUN_BUDGET_SECONDS` | 300 | seconds | chosen | What one lane of the full run may spend rerunning its failures. Up when failures go without reruns for want of it; down when a broken `main` holds every lane this much longer than it needs. |
 | `COVERAGE_COMMENT_LINES` | 25 | lines | chosen | Up when coverage comments are too noisy; down when debt is climbing unnoticed. |
 | `LOCAL_COVERAGE_MAX_SECONDS` | 30 | seconds | chosen | Up when too many sets are reported as expensive for the report to be worth reading; down when one is quietly eating a lane. Nothing is excluded either way; it only decides what the summary mentions. |
-| `EXCLUDED_FROM_COVERAGE_GATE` | 8 | workspace members | chosen | Not a quantity. A line comes off when a package fits the run's budget or gains a Deno-only half, which gives it a measured set. A line goes on when a package's own tests stop being what covers it. |
+| `EXCLUDED_FROM_COVERAGE_GATE` | 8 | workspace members | chosen | Not a quantity. A member comes off when it gains a measured set, as when its tests come to fit the run's budget. A member goes on when its own tests stop being what covers it. |
 | `LOCAL_COVERAGE_BASELINE_DAYS` | 7 | days | chosen | Up when branches based further back are being reported for want of a baseline they contain; down when the manifest carries more history than anybody reads. |
 | `NEW_REAL_TEST_FAILURE_BREADTH_WINDOW_DAYS` | 2 | days | chosen | Up when a broken runner's failures are being counted as new real test failures; down when genuine breadth is being written off as environmental. |
 | `SAME_COMMIT_REACH_DAYS` | 2 | days | chosen | How far back the fold remembers a commit's outcomes, so that a rerun landing in a later batch than the run it repeats is still read as the test disagreeing with itself. Up when reruns land far enough behind that their disagreement is being counted as a new real test failure; down when the fold's memory is the thing that will not fit. It costs the number of identities that have failed times the number of commits, so it is the dial to check first when a run runs out of memory. |
@@ -1032,7 +1074,8 @@ reach: an object folded for an earlier day would be folded after the days that
 follow it, where the rules that decide whether a failure is a new real test
 failure read the runs in the order they happened. An object that arrives late
 for the day before is folded after what the last run read of today, out of order
-by at most that one day. A bootstrap reads sixty. The dispatch carries a days
+by at most that one day. A bootstrap reads sixty, the longest window any
+counter the fold keeps reaches back. The dispatch carries a days
 input naming a window of its own, and it applies in either mode: an incremental
 run widens to it, and never narrows below the last day its aggregate read; a
 bootstrap over a shorter stretch of history is a matter of giving it.
@@ -1167,7 +1210,7 @@ named by one waits until `main` records the test again.
 
 A lane, and the coverage gate, apply the checkout's own alias lines to the
 manifest they read, as of the day the manifest was generated
-(`manifestUnderAliases` in `tasks/test-selection/manifest.ts`). A manifest
+(`manifestUnderAliases` in `base/ci/src/test-selection/manifest.ts`). A manifest
 published before a line landed names what the line renames by the old name, so
 without this a change that renames tests would plan them as tests with no
 history until the next manifest. The same lines rename the files a manifest's
@@ -1212,11 +1255,11 @@ gh run list --repo commonfabric/labs \
 gh run view RUN_ID --repo commonfabric/labs --log
 deno run --allow-net --allow-env - <<'TS'
 import { listObjectTimes } from "@commonfabric/test-support/records";
-import { storeBucket } from "./tasks/test-records-config.ts";
-import { manifestPrefix } from "./tasks/test-selection/store.ts";
+import { LABS_STORE as store } from "./tasks/test-records-config.ts";
+import { manifestPrefix } from "@commonfabric/ci/selection/store";
 
-const prefix = `${manifestPrefix()}/`;
-const objects = await listObjectTimes({ bucket: storeBucket(), prefix });
+const prefix = `${manifestPrefix(store)}/`;
+const objects = await listObjectTimes({ bucket: store.bucket, prefix });
 for (const object of objects) console.log(object.createdAt, object.name);
 console.log(`${objects.length} objects under ${prefix}`);
 TS
@@ -1342,8 +1385,7 @@ onto.
 To run it by hand against the store without creating anything:
 
 ```bash
-deno run --allow-read --allow-env --allow-net --allow-write --allow-run=git \
-  tasks/test-selection-publish.ts --days 1 --dry-run --out /tmp/selection
+deno task ci publish --days 1 --dry-run --out /tmp/selection
 ```
 
 That writes the manifest and the aggregate as plain JSON where you can
@@ -1465,8 +1507,7 @@ carries:
 test selection: no suite claims 3295 identities the aggregate still
 carries, so no lane can be asked to run one. Each has run inside the
 window a state keeps counters for, or a configuration declares its unit
-unavailable. What puts an identity here, and what takes it out again, is
-in docs/development/test-selection.md.
+unavailable.
 test selection: those 3295 were recorded by 12 surface(s): unit:utils 742,
 unit:runtime-client 509, unit:ts-transformers 379,
 unit:schema-generator 314, unit:js-compiler 153, and 7 more
@@ -1650,7 +1691,7 @@ its own executions, which is above what the test usually takes, so a lane's
 tests are usually charged more than they take.
 
 A run charges each suite the fit for how it runs that suite's batches:
-`pricedForRun` in `tasks/test-selection/census.ts` charges the coverage-on fit
+`pricedForRun` in `base/ci/src/test-selection/census.ts` charges the coverage-on fit
 for every suite of the full run, and for the suites of the sets the coverage
 gate scores on a pull request, and the other fit for the rest. Where no lane has
 run a suite that way yet, the run charges the other fit. Charging a run without
@@ -1676,8 +1717,7 @@ model says so rather than publishing the empty map in silence:
 ```
 test selection: no suite has a measured cost in the last 7 day(s), so a
 lane is charged nothing for holding one or for opening its units, and a
-lane packed against this manifest overruns. See
-docs/development/test-selection.md.
+lane packed against this manifest overruns.
 ```
 
 Four different things end there. One of them the run can tell you
@@ -1756,8 +1796,8 @@ resolves, without the prefix.
 ```
 test selection: workspace-unit/runtime/glaze costs 41s with coverage
 on, past LOCAL_COVERAGE_MAX_SECONDS of 30s. Its member's tests could be
-split, the run could carry the cost, or the member could go on
-EXCLUDED_FROM_COVERAGE_GATE.
+split, the run could carry the cost, or the member could join the
+repository's coverage exclusions.
 ```
 
 A set past `LOCAL_COVERAGE_MAX_SECONDS` makes every pull request that chooses
@@ -1768,17 +1808,18 @@ set that no number of lanes up to `LANES_MAX` holds gets a line saying it costs
 "more with coverage on than the 30 lanes of 3m50s a pull request may take
 hold", and no plan for a pull request can choose its gate. Nothing is done about
 either automatically: which of the three to do is a decision about the
-repository.
+repository. This repository's coverage exclusions are
+`EXCLUDED_FROM_COVERAGE_GATE` in `tasks/test-topology/unit.ts`.
 
 ```
-test selection: runtime/donut is on EXCLUDED_FROM_COVERAGE_GATE for its
-size, and its tests now cost 13m32s with coverage on across 4 lane(s),
-inside the 30 lanes of 3m50s a pull request may take, so its line can come
-off.
+test selection: runtime/donut is among the repository's coverage
+exclusions for its size, and its tests now cost 13m32s with coverage on
+across 4 lane(s), inside the 30 lanes of 3m50s a pull request may take, so
+its line can come off.
 ```
 
 Each entry on `EXCLUDED_FROM_COVERAGE_GATE` carries a kind in
-`tasks/test-selection/policy.ts`: `size` for a member whose set is past what the
+`tasks/test-topology/unit.ts`: `size` for a member whose set is past what the
 whole run holds, and `source` for a member whose own Deno-only tests are not
 what should measure it, or that has none. An entry of kind `size`, and only such
 an entry, comes off once its tests fit the whole run, and the line says when
@@ -1985,7 +2026,7 @@ catches them. When that happens, the change that caused it is told,
 without anybody going looking.
 
 `.github/workflows/pull-request-comments.yml` runs
-`tasks/post-main-report.ts` in the base-repository context with a write
+`tasks/ci.ts main-report` in the base-repository context with a write
 token. It follows the test workflow, because a `workflow_run` payload
 describes the run it names and not the run that triggered it: a follower
 of the relay would read the default branch and its tip whichever run's
@@ -2203,7 +2244,7 @@ anything else matches nothing. Every unit in it has to be one its suite
 writes no skip list for, and one of the suite's own units.
 
 The packer places each such unit as one choice. `plan()` in
-`tasks/test-selection/plan.ts` merges the unit's tests into one choice
+`base/ci/src/test-selection/plan.ts` merges the unit's tests into one choice
 before it packs. That choice costs what all the tests cost together, and
 it is held back when any of them is. The plan it writes lists the tests
 again in place of the merged choice. The merge exists only inside
@@ -2347,7 +2388,7 @@ of the identity being the reported name:
   had one is worth the line.
 
 Until a run records it, a new test file is charged what
-[`standIn`](../../tasks/test-selection/census.ts) works out from the
+[`standIn`](../../base/ci/src/test-selection/census.ts) works out from the
 measured units of the suite around it: the larger of their mean and their
 ninetieth percentile. That is deliberately above what most units of a
 suite cost, since a lane packed under what its work takes is one that runs past
@@ -2381,8 +2422,12 @@ registered. It reads every file the repository holds for one named the way
 directory, and fails on any that no suite accounts for, or that two suites
 of the same variant claim. A file that looks like a test and is not one,
 such as a project a test drives as a fixture, is listed in
-`NOT_A_TEST_SURFACE` in `tasks/check-test-topology.ts` with the reason, and
-an entry the tree no longer holds fails. A unit the run's records never
+`NOT_A_TEST_SURFACE` in `tasks/ci-repository.ts` with the reason, and
+an entry the tree no longer holds fails. It also fails every identity the
+repository's `recordedByHand()` names, which is a step recording outside the
+lanes; this repository's is `workflowRecords` in `tasks/ci-repository.ts`,
+which reads each step under `.github` that wraps a command in
+`deno task run-recorded`. A unit the run's records never
 reached is reported rather than failed. Every run for a pull request or a
 push runs the check in `Status` against that run's records. A run another
 workflow calls has no `Status` job and runs no check.

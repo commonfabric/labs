@@ -20,7 +20,6 @@
 
 import { walk } from "@std/fs";
 import * as path from "@std/path";
-import type { CapabilityId } from "../ci-capabilities.ts";
 import {
   claimsIdentity,
   fileSuite,
@@ -28,7 +27,7 @@ import {
   type Location,
   type Suite,
   type UnitRequest,
-} from "./suite.ts";
+} from "@commonfabric/ci/suite";
 
 /** Where the scripts live, repository-relative. */
 const CLI_DIR = "runtime/cli/integration";
@@ -77,7 +76,7 @@ function stepsIn(body: string): string[] {
 /** What a suite over one sectioned script is built from. */
 interface SectionSuiteOptions {
   id: string;
-  needs: readonly CapabilityId[];
+  needs: readonly string[];
 
   /** The script, which is also what its records are named for. */
   script: string;

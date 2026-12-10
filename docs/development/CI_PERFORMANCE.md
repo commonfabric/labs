@@ -2,12 +2,13 @@
 
 This repo tracks GitHub Actions wall time so CI optimization work is driven by
 trend data, not one-off slow runs. Use this policy to decide whether CI's test
-runs need changing, and which dial in `tasks/test-selection/policy.ts` to move.
+runs need changing, and which dial in `LABS_DIALS` (`tasks/ci-repository.ts`)
+to move.
 
 ## Current Posture
 
 CI runs every test through lanes. `.github/workflows/deno.yml` names no suite.
-Each job of its `tests` matrix is a lane and runs `tasks/ci-lane.ts`, which
+Each job of its `tests` matrix is a lane and runs `tasks/ci.ts lane`, which
 reads the test topology, packs the work into lanes by what each test has cost
 before, and runs its own share. A job ahead of the lanes counts how many a run
 needs. A pull request runs the work its change makes mandatory and a target of
@@ -22,7 +23,7 @@ Nobody assigns tests to lanes by hand. How the work
 divides among lanes is arithmetic over costs the record store measures on every
 run, and a test that gets slower moves the packing on the next publish with
 nothing edited. What governs a lane's wall time is a small set of dials in
-`tasks/test-selection/policy.ts`, which [every
+`LABS_DIALS`, which [every
 dial](test-selection.md#every-dial) lists with the reason to move each:
 
 - `DISCRETIONARY_SECONDS`, the seconds of tests chosen by score a pull request
@@ -315,11 +316,12 @@ enumerates those inputs, so nothing in the workflow has to be changed to match.
 That module's own source is in the list, so changing how the fingerprint is
 computed moves it too.
 
-Each lane records whether it found the cache restored:
-`writeCompileCacheState()` in `tasks/ci-lane.ts` writes `cold` or `warm` beside
-the lane's coverage reports, and
-[COVERAGE.md](COVERAGE.md#compile-cache-state-and-cold-runs) says what reads it
-and why a cold run's coverage differs.
+Each lane records whether it found the cache restored: the `compile-cache`
+capability in `tasks/ci-capabilities.ts` reports its coverage incomparable when
+it found no cache, and the lane writes that into `coverage-incomparable.txt`
+beside its coverage reports.
+[COVERAGE.md](COVERAGE.md#incomparable-coverage-and-cold-runs) says what reads
+it and why a cold run's coverage differs.
 
 What the workflow is held to is where the value comes from. "a lane keeps each
 binary under an exact key and its compile cache by compiler" in

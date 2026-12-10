@@ -1,0 +1,5 @@
+{"date":"2026-12-08","from":{"k":"unit","s":"tasks","n":"duration() > keeps a zero between two units that are not"},"to":{"k":"unit","s":"ci","n":"duration() > keeps a zero between two units that are not"}}
+{"date":"2026-12-08","from":{"k":"unit","s":"tasks","n":"duration() > leaves out the units at either end that are zero"},"to":{"k":"unit","s":"ci","n":"duration() > leaves out the units at either end that are zero"}}
+{"date":"2026-12-08","from":{"k":"unit","s":"tasks","n":"duration() > returns a tenth of a second under ten seconds"},"to":{"k":"unit","s":"ci","n":"duration() > returns a tenth of a second under ten seconds"}}
+{"date":"2026-12-08","from":{"k":"unit","s":"tasks","n":"duration() > returns minutes and seconds past a minute"},"to":{"k":"unit","s":"ci","n":"duration() > returns minutes and seconds past a minute"}}
+{"date":"2026-12-08","from":{"k":"unit","s":"tasks","n":"duration() > returns whole seconds from ten seconds to a minute"},"to":{"k":"unit","s":"ci","n":"duration() > returns whole seconds from ten seconds to a minute"}}

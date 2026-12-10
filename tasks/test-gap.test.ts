@@ -10,19 +10,21 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { CAPABILITIES, type LabsCapability } from "./ci-capabilities.ts";
 import {
-  CAPABILITIES,
   type Capability,
-  type CapabilityId,
   openCapabilities,
-} from "./ci-capabilities.ts";
-import { LaneStop } from "./ci-lane.ts";
-import { pricedForRun } from "./test-selection/census.ts";
-import type { Manifest, ManifestEntry } from "./test-selection/manifest.ts";
-import type { Plan } from "./test-selection/plan.ts";
-import { sampleEntry, sampleManifest } from "./test-selection/testing.ts";
-import { testTitle } from "./test-summary.ts";
-import type { Suite } from "./test-topology.ts";
+} from "@commonfabric/ci/capabilities";
+import { LaneStop } from "@commonfabric/ci/lane";
+import { pricedForRun } from "@commonfabric/ci/selection/census";
+import type {
+  Manifest,
+  ManifestEntry,
+} from "@commonfabric/ci/selection/manifest";
+import type { Plan } from "@commonfabric/ci/selection/plan";
+import { sampleEntry, sampleManifest } from "@commonfabric/ci/for-testing-only";
+import { testTitle } from "@commonfabric/ci/test-summary";
+import type { Suite } from "@commonfabric/ci/suite";
 import {
   afterSummaryLines,
   describeGap,
@@ -42,6 +44,7 @@ import {
   unitsReached,
   workstationRegistry,
 } from "./test-gap.ts";
+import { LABS } from "./ci-repository.ts";
 
 /** The repository this file is in. */
 const REPOSITORY = dirname(dirname(fromFileUrl(import.meta.url)));
@@ -142,6 +145,7 @@ function gapOver(manifest: Manifest, units: readonly string[]): Gap {
     ci: running([]),
     reached: new Map(units.map((unit) => [`bakery\t${unit}`, 1])),
     budgetSeconds: 600,
+    registry: CAPABILITIES,
   });
 }
 
@@ -347,25 +351,28 @@ describe("test-gap", () => {
 
   describe("setupCosts()", () => {
     it("returns what opening a capability costs, and what building its binary costs where it builds one", () => {
-      const costs = setupCosts(sampleManifest({
-        entries: [
-          sampleEntry(test("build-binary toolshed"), {
-            suite: "binaries-opposite",
-            unit: "toolshed",
-            cost: 90,
-          }),
-          sampleEntry(test("build-binary cf"), {
-            suite: "binaries",
-            unit: "cf",
-            cost: 70,
-          }),
-        ],
-        calibration: {
-          setupCost: { "toolshed-baked-opposite": 20, toolshed: 5 },
-          suites: {},
-          prologue: 0,
-        },
-      }));
+      const costs = setupCosts(
+        sampleManifest({
+          entries: [
+            sampleEntry(test("build-binary toolshed"), {
+              suite: "binaries-opposite",
+              unit: "toolshed",
+              cost: 90,
+            }),
+            sampleEntry(test("build-binary cf"), {
+              suite: "binaries",
+              unit: "cf",
+              cost: 70,
+            }),
+          ],
+          calibration: {
+            setupCost: { "toolshed-baked-opposite": 20, toolshed: 5 },
+            suites: {},
+            prologue: 0,
+          },
+        }),
+        CAPABILITIES,
+      );
       expect(costs.get("toolshed-baked-opposite")).toBe(110);
       expect(costs.get("toolshed-baked")).toBe(0);
       expect(costs.get("toolshed")).toBe(5);
@@ -491,7 +498,14 @@ describe("test-gap", () => {
       ["bakery\tfar.test.ts", 3],
     ]);
     const gap = (budgetSeconds: number, ci = running([sharedRun])) =>
-      gapOf({ manifest, suites: [bakery({})], ci, reached, budgetSeconds });
+      gapOf({
+        manifest,
+        suites: [bakery({})],
+        ci,
+        reached,
+        budgetSeconds,
+        registry: CAPABILITIES,
+      });
 
     it("returns the tests of reached units the pull request does not run", () => {
       const units = gap(600).chosen;
@@ -519,6 +533,7 @@ describe("test-gap", () => {
         ci: running([sharedRun]),
         reached,
         budgetSeconds: 600,
+        registry: CAPABILITIES,
       });
       expect(result.covered).toBe(1);
       expect(result.chosen.map((unit) => unit.unit)).not.toContain(
@@ -543,6 +558,7 @@ describe("test-gap", () => {
           ["bakery\tnear.test.ts", 1],
         ]),
         budgetSeconds: 10,
+        registry: CAPABILITIES,
       });
       expect(result.over.map((unit) => unit.unit)).toEqual(["costly.test.ts"]);
       expect(result.chosen.map((unit) => unit.unit)).toEqual(["near.test.ts"]);
@@ -556,6 +572,7 @@ describe("test-gap", () => {
         ci: running([]),
         reached: new Map([["bakery\tnear.test.ts", 1]]),
         budgetSeconds: 600,
+        registry: CAPABILITIES,
       });
       expect(result.apart.map(({ unit }) => unit.unit)).toEqual([
         "near.test.ts",
@@ -580,6 +597,7 @@ describe("test-gap", () => {
           ["bakery\tnear.test.ts", 1],
         ]),
         budgetSeconds: 10,
+        registry: CAPABILITIES,
         lacking: new Map([["fuse", "no FUSE"]]),
       });
       expect(result.apart.map(({ unit, reason }) => [unit.unit, reason]))
@@ -602,6 +620,7 @@ describe("test-gap", () => {
         ci: running([]),
         reached: new Map([["bakery\tnear.test.ts", 1]]),
         budgetSeconds: 600,
+        registry: CAPABILITIES,
       });
       expect(result.projectedSeconds).toBeCloseTo(20 + near.cost);
     });
@@ -609,7 +628,7 @@ describe("test-gap", () => {
 
   describe("machineLacks()", () => {
     /** A capability `id` whose `missing` says `reason`. */
-    function lacking(id: CapabilityId, reason?: string): Capability {
+    function lacking(id: string, reason?: string): Capability {
       return {
         id,
         description: id,
@@ -621,7 +640,7 @@ describe("test-gap", () => {
 
     it("returns what each capability says the machine lacks, and nothing for the rest", async () => {
       const seen: string[] = [];
-      const registry = new Map<CapabilityId, Capability>([
+      const registry = new Map<string, Capability>([
         ["fuse", lacking("fuse", "no FUSE")],
         ["jq", lacking("jq")],
         ["cf", {
@@ -705,7 +724,7 @@ describe("test-gap", () => {
       outcomes: Record<string, Outcome>,
       suite = bakery(units, outcomes, []),
       stop = new LaneStop(),
-      registry: ReadonlyMap<CapabilityId, Capability> = CAPABILITIES,
+      registry: ReadonlyMap<string, Capability> = CAPABILITIES,
     ): Promise<GapRun> {
       const manifest = sampleManifest({
         entries: [passing, failing, flaky, beside],
@@ -723,6 +742,7 @@ describe("test-gap", () => {
         spool,
         stop,
         registry,
+        rerun: LABS.rerunCommand(REPOSITORY),
       });
     }
 
@@ -763,7 +783,7 @@ describe("test-gap", () => {
      * throw where it is opened.
      */
     function preparing() {
-      const registry = new Map<CapabilityId, Capability>(CAPABILITIES);
+      const registry = new Map<string, Capability>(CAPABILITIES);
       for (const [id, capability] of CAPABILITIES) {
         if (capability.preparesRunner !== true) continue;
         registry.set(id, {
@@ -872,7 +892,7 @@ describe("test-gap", () => {
         seen: { from?: string; there: boolean }[],
         failure?: Error,
       ) {
-        const registry = new Map<CapabilityId, Capability>(CAPABILITIES);
+        const registry = new Map<string, LabsCapability>(CAPABILITIES);
         registry.set("toolshed-baked", {
           id: "toolshed-baked",
           description: "a stand-in that builds nothing",
@@ -895,7 +915,7 @@ describe("test-gap", () => {
       /** Runs `good.test.ts` from `root`, through `registry`. */
       function runFrom(
         root: string,
-        registry: ReadonlyMap<CapabilityId, Capability>,
+        registry: ReadonlyMap<string, Capability>,
       ): Promise<GapRun> {
         const suite = bakery(units, {}, ["toolshed-baked"]);
         const manifest = sampleManifest({ entries: [passing] });
@@ -911,6 +931,7 @@ describe("test-gap", () => {
           spool,
           stop: new LaneStop(),
           registry,
+          rerun: LABS.rerunCommand(root),
         });
       }
 
@@ -1008,8 +1029,8 @@ describe("test-gap", () => {
 
     describe("a run whose capability cannot be closed", () => {
       /** `CAPABILITIES` with `cf` opening alone and failing to close. */
-      function stuck(): Map<CapabilityId, Capability> {
-        const registry = new Map<CapabilityId, Capability>(CAPABILITIES);
+      function stuck(): Map<string, Capability> {
+        const registry = new Map<string, Capability>(CAPABILITIES);
         registry.set("cf", {
           id: "cf",
           description: "a stand-in that cannot be closed",
@@ -1237,6 +1258,9 @@ describe("test-gap", () => {
         "apart.test.ts": "",
       });
       await Deno.writeTextFile(join(root, "lib.ts"), "export const x = 2;\n");
+      // A tree without an alias directory is refused rather than read as
+      // one without renames. An empty one is nothing git reports as changed.
+      await Deno.mkdir(join(root, LABS.aliases), { recursive: true });
       spool = await Deno.makeTempDir({ prefix: "test-gap-spool-" });
       printed = [];
       console.log = (line: string) => printed.push(line);
@@ -1258,7 +1282,10 @@ describe("test-gap", () => {
           Promise.resolve({
             manifest: sampleManifest({ entries: [reachedTest, apartTest] }),
           }),
-        topology: () => Promise.resolve([bakery(units, outcomes, [])]),
+        repository: {
+          ...LABS,
+          topology: () => Promise.resolve([bakery(units, outcomes, [])]),
+        },
         recording: () => Promise.resolve({ mode: "join", dir: spool }),
         stop: () => new LaneStop(),
       });
@@ -1342,8 +1369,11 @@ describe("test-gap", () => {
               }],
             }),
           }),
-        topology: () =>
-          Promise.resolve([bakery(units, { "reached > runs": "fail" }, [])]),
+        repository: {
+          ...LABS,
+          topology: () =>
+            Promise.resolve([bakery(units, { "reached > runs": "fail" }, [])]),
+        },
         recording: () => Promise.resolve({ mode: "join", dir: spool }),
         stop: () => new LaneStop(),
       });
@@ -1363,7 +1393,10 @@ describe("test-gap", () => {
         main(["--base", "base"], root, {
           manifest: () =>
             Promise.resolve({ unreachable: true, absent: "refused" }),
-          topology: () => Promise.resolve([bakery(units)]),
+          repository: {
+            ...LABS,
+            topology: () => Promise.resolve([bakery(units)]),
+          },
           recording: () => Promise.resolve({ mode: "off" }),
           stop: () => new LaneStop(),
         }),
