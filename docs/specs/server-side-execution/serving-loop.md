@@ -1211,6 +1211,46 @@ such a space at that toolshed, and writes nothing into it.
   registry of space hosts is the end state, and replaces only how the origin
   is found.
 
+### A space at a host the launch names
+
+A process's own key may own spaces another server holds: a person's own
+toolshed runs under that person's key, and the deployment the person also uses
+holds their home. The toolshed's route is its own memory, which does not hold
+the home, so a served piece reading the home through it would read an empty
+one, and a write would make a copy of the home on the toolshed.
+
+- **Where the space lives.** `SERVER_EXECUTION_SPACE_HOSTS` names such spaces,
+  each a space's DID, `=`, and an HTTP or HTTPS origin; unset, it names none.
+  The operator sets it when the process starts, as it sets the route, since
+  the process's own key already speaks for these spaces. Every serving
+  runtime's storage manager seeds its `spaceHostMap` with them
+  ([pattern-imports](../pattern-imports/README.md), "Cross-host references").
+  The setting requires owner routing.
+- **Reads.** Every session the serving runtime opens in such a space, other
+  than in the space it serves, dials that host, and is an ordinary
+  authenticated session signed by the process's own key, with no `actingAs`.
+  That binding is admitted only for the host's delegating class (OW31,
+  [protocol.md](protocol.md)), and a person's toolshed is in no other
+  server's class (memory-v2 [04-protocol.md §4.3.13](../memory-v2/04-protocol.md)).
+  The host's own access list decides what the key reads. The first dial is
+  made once.
+- **The tenure fails rather than read an empty space.** At the start of each
+  tenure, before anything runs, the serving runtime opens each such space at
+  its host. One that refuses the process's key, or cannot be reached, fails
+  the tenure, as any failed activation does.
+- **No writes, no store.** The tenure's routed scope refuses every foreign
+  wave batch, event append, access-list change and watch in such a space, as
+  an owner's `refused` answer, before it leaves the process. A served write
+  crosses only from the host's delegating class
+  ([04-protocol.md §4.3.12](../memory-v2/04-protocol.md)), and no session in
+  such a space reaches the route, so the process makes no copy of it, and a
+  stale copy it kept from before is written no more.
+- **What this does not do.** It is right only where the process's key owns
+  the spaces it names, as a person's own toolshed's does; on a deployment
+  serving many people the sessions would read as the service identity. It
+  writes nothing into such a space, and names no host for the space the
+  process serves.
+
 ## 3. The loop, normatively
 
 State per SpaceServer: `W` = watermark, the highest space seq whose
