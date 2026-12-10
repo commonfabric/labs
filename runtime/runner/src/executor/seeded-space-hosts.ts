@@ -62,12 +62,12 @@ export function parseSeededSpaceHosts(
  * copy of the space is made on this process's store.
  */
 export function seededSpaceWriteRefusal(
-  hosts: SeededSpaceHosts,
+  hosts: ReadonlyMap<MemorySpace, string>,
   space: MemorySpace,
 ): string | undefined {
-  return hosts[space] !== undefined
-    ? `space ${space} is held at ${hosts[space]}, which a serving runtime ` +
-      "only reads"
+  const host = hosts.get(space);
+  return host !== undefined
+    ? `space ${space} is held at ${host}, which a serving runtime only reads`
     : undefined;
 }
 
@@ -79,7 +79,7 @@ export function seededSpaceWriteRefusal(
  */
 export function refusingSeededSpaces(
   scope: RoutedScope,
-  hosts: SeededSpaceHosts,
+  hosts: ReadonlyMap<MemorySpace, string>,
 ): RoutedScope {
   return refusingSpaces(
     scope,

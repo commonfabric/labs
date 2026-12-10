@@ -307,8 +307,9 @@ class LoopbackSessionFactory implements SessionFactory {
     // A routed session dials the owner over the network, with the handshake
     // attempts the routed plane gives its own sessions; a session at an
     // owner's own toolshed, or at a host the launch names, dials it once, so
-    // one that cannot be reached fails the open with its reason. `signal` aborts once the provider has no more use for
-    // the session, which ends the dial.
+    // one that cannot be reached fails the open with its reason. `signal`
+    // aborts once the provider has no more use for the session, which ends
+    // the dial.
     const host = this.#hostFor(space);
     this.#opened.add(space);
     const client = await MemoryClient.connect({

@@ -94,12 +94,6 @@ describe("ServingWorkerPool", () => {
       );
     });
 
-    it("throws for `spaceHostMap` given without a route", () => {
-      expect(() =>
-        start({ spaceHostMap: { [alpha]: "https://estuary.example" } })
-      ).toThrow("needs a route");
-    });
-
     it("starts each worker's host with the spaces at a host the launch names", async () => {
       const started = start({
         spareWorkers: 1,

@@ -126,7 +126,6 @@ describe("a person's own toolshed whose home another server holds", () => {
         sessionOpenAuth: testPrincipalSessionOpenAuthFactory(signer),
       },
       serviceIdentity: signer.did(),
-      spaceHostMap: { [alice]: DEPLOYMENT_ORIGIN },
       createRuntime: (space, context) => {
         const manager = LoopbackStorageManager.connect(toolshed, {
           as: signer,
@@ -136,9 +135,7 @@ describe("a person's own toolshed whose home another server holds", () => {
             return MemoryClient.loopback(deployment, { inProcess: false });
           },
           ...(context.route === undefined ? {} : { route: context.route }),
-          ...(context.spaceHostMap === undefined
-            ? {}
-            : { spaceHostMap: context.spaceHostMap }),
+          spaceHostMap: { [alice]: DEPLOYMENT_ORIGIN },
         });
         const runtime = new Runtime({
           apiUrl: new URL(import.meta.url),

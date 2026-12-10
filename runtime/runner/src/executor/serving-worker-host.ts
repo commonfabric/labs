@@ -190,7 +190,8 @@ export type ServingWorkerPoolOptions = {
 
   /**
    * The spaces at a host the launch names, each with that host
-   * (`ExecutorHostOptions.spaceHostMap`), which each worker's host is given.
+   * (`ServingRuntimeFactoryOptions.spaceHostMap`), which each worker's
+   * serving runtimes are built with.
    */
   spaceHostMap?: SeededSpaceHosts;
 
@@ -640,12 +641,6 @@ export class ServingWorkerPool {
       throw new Error(
         "a serving worker pool given space host origins needs a route to " +
           "each space's owner, as each worker's host does",
-      );
-    }
-    if (options.spaceHostMap !== undefined && options.route === undefined) {
-      throw new Error(
-        "a serving worker pool given space hosts needs a route to each " +
-          "space's owner, as each worker's host does",
       );
     }
     if (options.heapLimitMb !== undefined) {

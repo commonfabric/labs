@@ -170,7 +170,7 @@ export type ServingWorkerInit = {
 
   /**
    * The spaces at a host the launch names, each with that host
-   * (`ExecutorHostOptions.spaceHostMap`); absent, none.
+   * (`ServingRuntimeFactoryOptions.spaceHostMap`); absent, none.
    */
   readonly spaceHostMap?: Readonly<Record<string, string>>;
 

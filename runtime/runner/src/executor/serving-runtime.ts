@@ -7,6 +7,7 @@
  * host with it serves its spaces the way a deployment does.
  */
 
+import type { SeededSpaceHosts } from "./seeded-space-hosts.ts";
 import type { MemorySpace, Signer } from "@commonfabric/memory/interface";
 import type { ClientBuild } from "@commonfabric/memory/v2/client-info";
 import {
@@ -50,6 +51,14 @@ export type ServingRuntimeFactoryOptions = {
 
   /** Signs the serving sessions' `session.open`; the host's service identity. */
   identity: Signer;
+
+  /**
+   * The spaces at a host the launch names, each with that host
+   * (`SERVER_EXECUTION_SPACE_HOSTS`), which every serving runtime's storage
+   * manager seeds its `spaceHostMap` with (serving-loop.md §2, "A space at a
+   * host the launch names").
+   */
+  spaceHostMap?: SeededSpaceHosts;
 
   /** The patterns and compile base, the serving runtimes' `apiUrl`. */
   apiUrl: URL;
@@ -139,9 +148,9 @@ export function servingRuntimeFactory(
         ? {}
         : { foreignScopedReadGrant: context.foreignScopedReadGrant }),
       ...(context.route === undefined ? {} : { route: context.route }),
-      ...(context.spaceHostMap === undefined
+      ...(options.spaceHostMap === undefined
         ? {}
-        : { spaceHostMap: context.spaceHostMap }),
+        : { spaceHostMap: options.spaceHostMap }),
     });
     // Installed ahead of the runtime, so no read this factory could ever
     // perform reaches the session.

@@ -1232,8 +1232,8 @@ one, and a write would make a copy of the home on the toolshed.
   That binding is admitted only for the host's delegating class (OW31,
   [protocol.md](protocol.md)), and a person's toolshed is in no other
   server's class (memory-v2 [04-protocol.md §4.3.13](../memory-v2/04-protocol.md)).
-  The host's own access list decides what the key reads. The first dial is
-  made once.
+  The host's own access list decides what the key reads. A host that cannot
+  be reached is not dialed again; the tenure fails, as below.
 - **The tenure fails rather than read an empty space.** At the start of each
   tenure, before anything runs, the serving runtime opens each such space at
   its host. One that refuses the process's key, or cannot be reached, fails
@@ -1249,7 +1249,8 @@ one, and a write would make a copy of the home on the toolshed.
   the spaces it names, as a person's own toolshed's does; on a deployment
   serving many people the sessions would read as the service identity. It
   writes nothing into such a space, and names no host for the space the
-  process serves.
+  process serves. A registry of space hosts, once the route has one, replaces
+  this setting.
 
 ## 3. The loop, normatively
 

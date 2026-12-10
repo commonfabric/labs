@@ -839,7 +839,6 @@ export function startServerExecutionHost(options: {
         ),
       }),
       ...(spaceHostOrigins === undefined ? {} : { spaceHostOrigins }),
-      ...(spaceHostMap === undefined ? {} : { spaceHostMap }),
       // The serving runtimes' own flags: the environment's, with the ones
       // every serving runtime forces on top. `/api/meta` publishes those same
       // forced flags below.
@@ -849,6 +848,7 @@ export function startServerExecutionHost(options: {
         identity: options.identity,
         apiUrl: options.apiUrl,
         ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        ...(spaceHostMap === undefined ? {} : { spaceHostMap }),
         experimental,
         // One cache for every process on the host. A space's root pattern
         // compiles into that space's own storage closure, which a fresh space

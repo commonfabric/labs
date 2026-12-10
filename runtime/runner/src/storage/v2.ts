@@ -3549,6 +3549,15 @@ export class StorageManager implements IStorageManager {
   }
 
   /** @inheritDoc */
+  spaceHostSeeds(): ReadonlyMap<MemorySpace, string> {
+    const seeds = new Map<MemorySpace, string>();
+    for (const [space, host] of Object.entries(this.#seedHosts)) {
+      if (space.startsWith("did:")) seeds.set(`did:${space.slice(4)}`, host);
+    }
+    return seeds;
+  }
+
+  /** @inheritDoc */
   spaceAccessError(space: MemorySpace): Error | undefined {
     return this.#spaceAccessErrors.get(space);
   }
