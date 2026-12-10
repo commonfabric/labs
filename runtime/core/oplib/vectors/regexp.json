@@ -1,0 +1,525 @@
+{
+  "format": 1,
+  "family": "regexp",
+  "cases": [
+    {
+      "operation": "test",
+      "inputs": [
+        "^(?<letter>[a-z])(.?)$",
+        "iu",
+        "A𝄞"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "^(?<letter>[a-z])(.?)$",
+        "iu",
+        "A𝄞"
+      ],
+      "output": {
+        "match": [
+          "A𝄞",
+          "A",
+          "𝄞"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "letter": "A"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "^(?<letter>[a-z])(.?)$",
+        "iu",
+        "A𝄞"
+      ],
+      "output": {
+        "match": [
+          "A𝄞",
+          "A",
+          "𝄞"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "letter": "A"
+        }
+      }
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "^(?<letter>[a-z])(.?)$",
+        "iu",
+        "A𝄞"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "^(?<letter>[a-z])(.?)$",
+        "iu",
+        "A𝄞"
+      ],
+      "output": [
+        "",
+        "A",
+        "𝄞",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "^(?<letter>[a-z])(.?)$",
+        "iu",
+        "A𝄞",
+        "<$&>"
+      ],
+      "output": "<A𝄞>"
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO"
+      ],
+      "output": {
+        "match": [
+          "o"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO"
+      ],
+      "output": [
+        "o",
+        "n",
+        "e"
+      ]
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO"
+      ],
+      "output": [
+        "",
+        "",
+        "",
+        " TWO"
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO",
+        "<$&>"
+      ],
+      "output": "<o><n><e> TWO"
+    },
+    {
+      "operation": "replaceAll",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO",
+        "<$&>"
+      ],
+      "output": "<o><n><e> TWO"
+    },
+    {
+      "operation": "matchAll",
+      "inputs": [
+        "[a-z]+?",
+        "g",
+        "one TWO"
+      ],
+      "output": [
+        {
+          "match": [
+            "o"
+          ],
+          "index": {
+            "f64": "0000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        },
+        {
+          "match": [
+            "n"
+          ],
+          "index": {
+            "f64": "3ff0000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        },
+        {
+          "match": [
+            "e"
+          ],
+          "index": {
+            "f64": "4000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        }
+      ]
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "^.$",
+        "msu",
+        "a\n𝄞\nb"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "^.$",
+        "msu",
+        "a\n𝄞\nb"
+      ],
+      "output": {
+        "match": [
+          "a"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "^.$",
+        "msu",
+        "a\n𝄞\nb"
+      ],
+      "output": {
+        "match": [
+          "a"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "^.$",
+        "msu",
+        "a\n𝄞\nb"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "^.$",
+        "msu",
+        "a\n𝄞\nb"
+      ],
+      "output": [
+        "",
+        "\n",
+        "\n",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "^.$",
+        "msu",
+        "a\n𝄞\nb",
+        "<$&>"
+      ],
+      "output": "<a>\n𝄞\nb"
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "\\bcat\\b",
+        "",
+        "scatter cat"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "\\bcat\\b",
+        "",
+        "scatter cat"
+      ],
+      "output": {
+        "match": [
+          "cat"
+        ],
+        "index": {
+          "f64": "4020000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "\\bcat\\b",
+        "",
+        "scatter cat"
+      ],
+      "output": {
+        "match": [
+          "cat"
+        ],
+        "index": {
+          "f64": "4020000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "\\bcat\\b",
+        "",
+        "scatter cat"
+      ],
+      "output": {
+        "f64": "4020000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "\\bcat\\b",
+        "",
+        "scatter cat"
+      ],
+      "output": [
+        "scatter ",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "\\bcat\\b",
+        "",
+        "scatter cat",
+        "<$&>"
+      ],
+      "output": "scatter <cat>"
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "(ab|a)b",
+        "",
+        "ab"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "(ab|a)b",
+        "",
+        "ab"
+      ],
+      "output": {
+        "match": [
+          "ab",
+          "a"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "(ab|a)b",
+        "",
+        "ab"
+      ],
+      "output": {
+        "match": [
+          "ab",
+          "a"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "(ab|a)b",
+        "",
+        "ab"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "(ab|a)b",
+        "",
+        "ab"
+      ],
+      "output": [
+        "",
+        "a",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "(ab|a)b",
+        "",
+        "ab",
+        "<$&>"
+      ],
+      "output": "<ab>"
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "^x",
+        "",
+        "ax"
+      ],
+      "output": false
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "^x",
+        "",
+        "ax"
+      ],
+      "output": null
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "^x",
+        "",
+        "ax"
+      ],
+      "output": null
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "^x",
+        "",
+        "ax"
+      ],
+      "output": {
+        "f64": "bff0000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "^x",
+        "",
+        "ax"
+      ],
+      "output": [
+        "ax"
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "^x",
+        "",
+        "ax",
+        "<$&>"
+      ],
+      "output": "ax"
+    }
+  ]
+}
