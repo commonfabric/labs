@@ -1235,16 +1235,20 @@ one, and a write would make a copy of the home on the toolshed.
   [protocol.md](protocol.md)), and a person's toolshed is in no other
   server's class (memory-v2 [04-protocol.md §4.3.13](../memory-v2/04-protocol.md)).
   The host's own access list decides what the key reads. A host that cannot
-  be reached is not dialed again; the tenure fails, as below. A scoped read
+  be reached is not dialed again by that session. A scoped read
   there is refused, since this process holds no access list of the space to
   resolve its grant on, and an instance that read such a space is stale when
   its space activates again, since its head is not in this process's store.
-- **The tenure fails rather than read an empty space.** At the start of each
-  tenure, before anything runs, the serving runtime opens each such space at
-  its host. One that refuses the process's key, or cannot be reached, fails
-  the tenure, as any failed activation does. A runtime kept from an earlier
-  tenure asks the host again. A process does not serve such a space itself:
-  its activation fails rather than serve a copy of its own.
+- **A failed host fails the load, not the tenure.** A host that refuses the
+  process's key, or cannot be reached, fails each load of a document there
+  with that reason (`documentLoad()`), which a wish into the space reports as
+  its error, so a pattern that finds the person's data through a wish can say
+  that it cannot be reached. A document the reached host does not hold loads
+  as absent. The tenure runs either way, and pieces that read no such space
+  are unaffected. A cell read that waits on no load stays absent, as in a
+  space at the owner's own toolshed. A runtime kept from an earlier tenure
+  asks a host that failed it again. A process does not serve such a space
+  itself: its activation fails rather than serve a copy of its own.
 - **No writes, no store.** The tenure's routed scope refuses every foreign
   wave batch, event append, access-list change and watch in such a space, as
   an owner's `refused` answer, before it leaves the process. A served write

@@ -21,6 +21,12 @@ import { applyCommit, read as readDoc } from "@commonfabric/memory/v2/engine";
 import { resolveSpaceStoreUrl } from "@commonfabric/memory/v2/storage-path";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { Runtime } from "../src/runtime.ts";
+import { DocumentLoadError, loadDocument } from "../src/document-readiness.ts";
+import {
+  storageAddressForHost,
+  toSpaceWebSocketAddress,
+  WebSocketTransport,
+} from "../src/storage/v2-remote-session.ts";
 import type { MemorySpace } from "../src/storage/interface.ts";
 import {
   ExecutorHost,
@@ -83,6 +89,8 @@ describe("a person's own toolshed whose home another server holds", () => {
   let waveCycles: ArrivalLog<void>;
   /** Each origin a serving runtime dialed for a space at a named host. */
   let dialed: string[];
+  /** Whether the deployment cannot be reached. */
+  let unreachable: boolean;
   let releaseServerExecution: () => void;
 
   const commitDirect = async (
@@ -134,9 +142,17 @@ describe("a person's own toolshed whose home another server holds", () => {
       const manager = LoopbackStorageManager.connect(toolshed, {
         as: signer,
         servingHomeSpace: space,
-        spaceHostTransport: (address) => {
+        spaceHostTransport: (address, hosted) => {
           dialed.push(address.origin);
-          return MemoryClient.loopback(deployment, { inProcess: false });
+          // Port 9 on the loopback address has no listener.
+          return unreachable
+            ? new WebSocketTransport(
+              toSpaceWebSocketAddress(
+                storageAddressForHost(new URL("http://127.0.0.1:9")),
+                hosted,
+              ),
+            )
+            : MemoryClient.loopback(deployment, { inProcess: false });
         },
         ...(context.route === undefined ? {} : { route: context.route }),
         spaceHostMap: { [alice]: DEPLOYMENT_ORIGIN },
@@ -225,6 +241,7 @@ describe("a person's own toolshed whose home another server holds", () => {
     activations = new ArrivalLog();
     waveCycles = new ArrivalLog();
     dialed = [];
+    unreachable = false;
 
     // Alice's home, on the deployment alone, with a note in it.
     await commitDirect(deployment, alice, alice, [
@@ -269,37 +286,48 @@ describe("a person's own toolshed whose home another server holds", () => {
     });
   });
 
-  it("fails the tenure where the home's host refuses the toolshed's key, rather than showing an empty home", async () => {
+  it("fails a load from the home where its host refuses the toolshed's key, with the reason, rather than reading an empty home", async () => {
     // Bob's toolshed, whose launch names Alice's home, which grants Bob
     // nothing.
     host = newHost(bobSigner);
-    const manager = EmulatedStorageManager.connectTo(toolshed, {
-      as: viewerSigner,
-    });
-    managers.push(manager);
-    const runtime = new Runtime({
-      apiUrl: new URL(import.meta.url),
-      storageManager: manager,
-    });
-    runtimes.push(runtime);
-    cleanups.push(
-      runtime.getCell<{ n: number }>(
-        servedSpace,
-        "home-elsewhere-demand",
-        undefined,
-      ).sink(() => {}),
-    );
-    await activations.reached(1);
+    const serving = await activateServed();
 
-    expect({
-      outcome: activations.entries[0],
-      dialed: [...new Set(dialed)],
-      homeStoreOnToolshed: await hasStore(toolshedStore, alice),
-    }).toEqual({
-      outcome: "failed",
-      dialed: [DEPLOYMENT_ORIGIN],
-      homeStoreOnToolshed: false,
-    });
+    const failure = await loadDocument(
+      serving,
+      serving.getCellFromEntityId<string>(alice, NOTE_ID),
+    ).then(() => "loaded", (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(DocumentLoadError);
+    expect(String(failure instanceof Error ? failure.cause : "")).toContain(
+      "lacks READ",
+    );
+    expect(await hasStore(toolshedStore, alice)).toBe(false);
+  });
+
+  it("fails a load from the home where its host cannot be reached, and still serves the space", async () => {
+    unreachable = true;
+    host = newHost();
+    const serving = await activateServed();
+
+    const failure = await loadDocument(
+      serving,
+      serving.getCellFromEntityId<string>(alice, NOTE_ID),
+    ).then(() => "loaded", (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(DocumentLoadError);
+    expect(await hasStore(toolshedStore, alice)).toBe(false);
+  });
+
+  it("reads a document the reached home does not hold as absent", async () => {
+    host = newHost();
+    const serving = await activateServed();
+
+    expect(
+      await loadDocument(
+        serving,
+        serving.getCellFromEntityId<string>(alice, "of:home-elsewhere-none"),
+      ),
+    ).toBe(false);
   });
 
   it("refuses a served write into the home, which changes nothing at the deployment and makes no copy on the toolshed", async () => {

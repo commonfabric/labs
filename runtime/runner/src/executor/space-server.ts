@@ -2204,7 +2204,7 @@ export class SpaceServer implements TransactionSealDestination {
     if (this.#ownerHosts !== undefined) {
       runtime.storageManager.installOwnerSpaceHosts?.(this.#ownerHosts);
     }
-    const seeds = await this.#openSeededSpaces(runtime);
+    const seeds = await this.#seededSpaces(runtime);
     // MINOR-2: fold from where this runtime's demand-root counters stand —
     // 0 on a fresh runtime, and wherever the last tenure folded them to on
     // one retained across an idle park.
@@ -2537,7 +2537,7 @@ export class SpaceServer implements TransactionSealDestination {
   #ownerHosts: OwnerSpaceHosts | undefined;
 
   /** The spaces at a host the launch names, each with that host, once the
-   * tenure's runtime is built (`#openSeededSpaces`). */
+   * tenure's runtime is built (`#seededSpaces`). */
   #seeds: ReadonlyMap<MemorySpace, string> = new Map();
 
   #foreignEngineFor(space: MemorySpace): Engine.Engine {
@@ -2579,13 +2579,16 @@ export class SpaceServer implements TransactionSealDestination {
   }
 
   /**
-   * Opens each space at a host the launch names (`spaceHostSeeds()`) at that
-   * host, and fails the tenure where one refuses this runtime's key or
-   * cannot be reached: the launch says the space is there, so a tenure that
-   * read it as absent would show its pieces an empty space. Fails as well
-   * without a route, through which alone such a space's writes are refused.
+   * The spaces at a host the launch names (`spaceHostSeeds()`), once the
+   * tenure may read them. Fails the tenure of such a space itself, which
+   * this process does not serve from a copy of its own, and a tenure without
+   * a route, through which alone such a space's writes are refused. A host
+   * that refuses this runtime's key, or cannot be reached, fails no tenure:
+   * each load of a document there fails with that reason
+   * (`documentLoad()`), which a wish reports as its error. A runtime kept
+   * from an earlier tenure asks a host that failed it again.
    */
-  async #openSeededSpaces(
+  async #seededSpaces(
     runtime: Runtime,
   ): Promise<ReadonlyMap<MemorySpace, string>> {
     const seeds = runtime.storageManager.spaceHostSeeds?.() ??
@@ -2605,21 +2608,12 @@ export class SpaceServer implements TransactionSealDestination {
           '"A space at a host the launch names")',
       );
     }
-    for (const [space, host] of seeds) {
-      // A runtime kept from an earlier tenure still holds that tenure's
-      // refusal; this tenure asks the host again.
-      if (runtime.storageManager.spaceAccessError?.(space) !== undefined) {
+    for (const space of seeds.keys()) {
+      if (
+        runtime.storageManager.spaceAccessError?.(space) !== undefined ||
+        runtime.storageManager.spaceSessionError?.(space) !== undefined
+      ) {
         await runtime.storageManager.retrySpaceAccess?.(space);
-      }
-      await runtime.storageManager.awaitSpaceAnswer?.(space);
-      const refusal = runtime.storageManager.spaceAccessError?.(space);
-      if (refusal !== undefined) {
-        throw new Error(
-          `space ${space} at ${host} refused this runtime's key; the ` +
-            "launch names that host for it, so the tenure does not run " +
-            "without it",
-          { cause: refusal },
-        );
       }
     }
     return seeds;
