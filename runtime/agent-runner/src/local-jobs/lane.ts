@@ -15,9 +15,10 @@
  * when a job is enqueued, and when a job ends.
  */
 
-import { join } from "@std/path";
+import { basename, dirname, join, resolve } from "@std/path";
 
 import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
+import type { CfHarnessHostMountConfig } from "@commonfabric/cf-harness/host-mounts";
 import { BROWSING_MAIN_TOOL_IDS } from "@commonfabric/cf-harness/contracts/tool-descriptor";
 import { isBrowsingTask } from "@commonfabric/cf-harness/browsing/browsing-task";
 import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
@@ -43,9 +44,12 @@ import {
 import { LocalJobBrowserHost } from "./browser-host.ts";
 import type { LocalJobProfile, LocalJobProfiles } from "./profiles.ts";
 import {
+  hostPathsOverlap,
   type LocalJobFabric,
   localJobForeignSpaces,
   narrowLocalJobProfile,
+  OUTBOX_MOUNT_NAME,
+  OUTBOX_SANDBOX_PATH,
 } from "./profiles.ts";
 import {
   LOCAL_JOB_TERMINAL_STATES,
@@ -448,7 +452,10 @@ export const localJobSpecOf = async (
     ...(profile.webFetchRecords !== undefined
       ? { webFetchRecordPath: join(profile.webFetchRecords, `${job.id}.jsonl`) }
       : {}),
-    hostMounts: profile.hostMounts,
+    hostMounts: profile.outboxes === undefined ? profile.hostMounts : [
+      ...profile.hostMounts ?? [],
+      await outboxOf(profile.outboxes, job.id),
+    ],
     fabric: fabric && {
       host: fabric.host,
       space: fabric.space,
@@ -463,6 +470,63 @@ export const localJobSpecOf = async (
       ? { patternIndexOrigin: profile.patternIndexOrigin }
       : {}),
   };
+};
+
+/**
+ * Where the absolute `path` leads, or, when it is not there yet, where it
+ * will be made: the nearest folder above it that is there, resolved, with
+ * the rest of `path` below it.
+ */
+const realPathToBe = async (path: string): Promise<string> => {
+  try {
+    return await Deno.realPath(path);
+  } catch (error) {
+    const parent = dirname(path);
+    if (!(error instanceof Deno.errors.NotFound) || parent === path) {
+      throw error;
+    }
+    return join(await realPathToBe(parent), basename(path));
+  }
+};
+
+/** The name of a job's folder in a profile's outboxes: the job's id. */
+const JOB_FOLDER =
+  /^job-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The writable mount of `jobId`'s folder in `outboxes`, which this makes.
+ * Only the host's own user may open it. Anything already there, a link among
+ * them, is refused: a job's folder is new.
+ */
+const outboxOf = async (
+  outboxes: string,
+  jobId: string,
+): Promise<CfHarnessHostMountConfig> => {
+  const hostPath = join(outboxes, jobId);
+  await Deno.mkdir(hostPath, { mode: 0o700 });
+  return {
+    name: OUTBOX_MOUNT_NAME,
+    hostPath,
+    sandboxPath: OUTBOX_SANDBOX_PATH,
+    mode: "writable",
+  };
+};
+
+/**
+ * Removes `path` and all in it, following no link. A job can take the write
+ * access from a folder it made, so each folder is given back to its owner
+ * before what is in it goes. No process of the job is left to swap a folder
+ * for a link between the check and the use: it runs only once the job's
+ * sandbox is gone, at its end or before any job starts.
+ */
+const removeTree = async (path: string): Promise<void> => {
+  if ((await Deno.lstat(path)).isDirectory) {
+    await Deno.chmod(path, 0o700);
+    for await (const { name } of Deno.readDir(path)) {
+      await removeTree(join(path, name));
+    }
+  }
+  await Deno.remove(path);
 };
 
 /**
@@ -689,6 +753,26 @@ export class LocalJobLane {
       this.#report(() =>
         `agent runner: ${recovered.length} local job(s) were cut off and end interrupted (${RUNNER_RESTARTED})`
       );
+    }
+    // No job runs now, so no outbox is in use: each a job left goes, and one
+    // that will not is reported, as at a job's end, so no job can keep the
+    // lane from starting. A folder that holds the runs would lose them, and
+    // the jobs would see their own run roots.
+    const outboxes = new Set(
+      [...this.#options.profiles.values()].flatMap((profile) =>
+        profile.outboxes ?? []
+      ),
+    );
+    const work = await realPathToBe(resolve(this.#options.workRoot));
+    for (const folder of outboxes) {
+      if (hostPathsOverlap(folder, work)) {
+        throw new Error(
+          `The outboxes ${folder} and the work root ${work} overlap.`,
+        );
+      }
+      for await (const { name } of Deno.readDir(folder)) {
+        if (JOB_FOLDER.test(name)) await this.#removeOutbox(name, folder);
+      }
     }
     this.kick();
   }
@@ -978,6 +1062,7 @@ export class LocalJobLane {
     // A run the lane's own stop aborted stays `running`, to be ended
     // `interrupted` when the runner next starts.
     if (this.#stopping && signal.aborted) return;
+    await this.#removeOutbox(job.id, narrowed.profile.outboxes);
     store.finish(job.id, {
       state: result.outcome,
       recordedRun: result.recordedRun,
@@ -1105,6 +1190,28 @@ export class LocalJobLane {
       ),
     ]);
     return { earlierPrompts };
+  }
+
+  /**
+   * Removes job `id`'s outbox from `outboxes`, when it names them: the folder
+   * lasts as long as the job. A folder that will not go is reported, and the
+   * job ends as it would have.
+   */
+  async #removeOutbox(
+    id: string,
+    outboxes: string | undefined,
+  ): Promise<void> {
+    if (outboxes === undefined) return;
+    try {
+      await removeTree(join(outboxes, id));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      this.#report(() =>
+        `agent runner: the outbox of local job ${id} was not removed: ${
+          describeFailure(error)
+        }`
+      );
+    }
   }
 
   /**

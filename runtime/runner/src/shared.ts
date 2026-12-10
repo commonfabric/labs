@@ -43,6 +43,7 @@ export {
   type WebhookCellLinkRefPayload,
 } from "./sigil-types.ts";
 export {
+  ACTIVITY,
   CHIP_UI,
   FRAMEWORK_RESULT_KEYS,
   type JSONObject,

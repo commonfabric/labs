@@ -10,6 +10,7 @@ const COMMON_FABRIC_KEY_NAMES = [
   "FS",
   "VIEWS",
   "SUGGESTIONS",
+  "ACTIVITY",
 ] as const;
 const COMMON_FABRIC_KEY_NAME_SET: ReadonlySet<string> = new Set(
   COMMON_FABRIC_KEY_NAMES,

@@ -31,7 +31,7 @@ testability.
 
 ## Read First
 
-- The reads mandated by pattern-dev:
+- The reads mandated by pattern-dev: `docs/common/ai/pattern-defaults.md`,
   `docs/common/ai/pattern-development-guide.md` (especially the SES authoring
   limits and escape-hatch guidance), `docs/common/concepts/reactivity.md`, and
   `docs/common/patterns/new-cells.md`

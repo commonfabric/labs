@@ -72,6 +72,14 @@ export interface PlanDeps {
    * compiles to.
    */
   experimental: object;
+
+  /**
+   * Hears each entry's failure as the plan records it. The plan keeps only
+   * the error's message, which can leave the cause unfindable: an error
+   * thrown while the sandbox is set up names the property it failed on, but
+   * not how it got there.
+   */
+  reportFailure?: (path: string, error: unknown) => void;
 }
 
 /** Whether a path names a TypeScript module that may be an entry. */
@@ -298,6 +306,7 @@ export const planRepo = async (
       if (!isEntrySource(source)) continue;
       entry = await planEntry(path, source, root, options, deps);
     } catch (error) {
+      deps.reportFailure?.(path, error);
       entry = { path, status: "failed", reason: reasonOf(error) };
     }
     // Recorded whatever became of the entry, so a moved file that fails or
