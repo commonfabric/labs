@@ -3,7 +3,8 @@
  *
  * Writes expenses and budgets into the cells the composed tracker owns and
  * reads the data view's summary back after each change: totals, the
- * per-category breakdown, and each category's budget status.
+ * per-category breakdown, and each category's budget status, a category
+ * longer than storage allows a record key included.
  * `expense-form.test.tsx` drives the form's streams and controls.
  *
  * Run: deno task cf test patterns/apps/budget-tracker/main.test.tsx --verbose
