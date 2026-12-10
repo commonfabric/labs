@@ -44,7 +44,8 @@ depends on a ruling is built before the ruling exists.
 | `runtime/piece`, the serving loop in `runtime/toolshed` | Replaced by the server host ([11](11-server-host.md)) |
 | `patterns/` | Rewritten in the new language, each against the tests of its original |
 | The CFC specification in `commonfabric/specs` | Kept, and the authority |
-| `runtime/ui`: the `cf-*` components | Kept, and bound to templates through handles |
+| `runtime/ui`: the `cf-*` components | Kept, and bound to templates through handles. Most of its source files import `runtime-client`, `runner`, or `html` today. Before any component is bound it is moved onto an interface of handles and services that imports none of them, and the components that exist only to show cells are retired ([09](09-client-and-rendering.md)). |
+| `runtime/shell`, `runtime/lib-shell`, `runtime/navigation` | Kept as the application around the engine. The shell loads the WebAssembly build, signs gesture evidence, and draws confirmation surfaces ([09](09-client-and-rendering.md)). Its views import the replaced packages today and are moved onto the browser host. |
 | `base/identity`: principals, keys, signatures | Kept as the format. The core verifies the same signatures. |
 | Language-model, blob, and connector services | Kept, and reached as connectors ([10](10-effects-and-agents.md)) |
 | `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol ([13](13-lifecycle-and-migration.md)) |

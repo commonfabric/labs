@@ -58,10 +58,20 @@ labels, and an existence label.
 - **VIEW-1.** An output row's identity is derived from the stored rows it
   came from, as DATA-41 says. An operator emits the same row whatever order
   its input changes arrived in. Distinct emits one canonical row per value
-  that depends on nothing but the value.
+  that depends on nothing but the value. Where the witnesses of a value
+  have different labels, distinct keeps a partial per contribution class,
+  as an aggregate does, and a viewer's row is combined from the classes
+  the viewer may read (VIEW-28).
 - **VIEW-2.** Every ordered output has a total order: the stated order
-  keys, each in its type's order, and then the row identifier (CORE-91).
-  Two evaluations of one query over the same rows return the same sequence.
+  keys, each in its type's order, then the order the input had, and last
+  the row identifier (CORE-91). The order the input had is the occurrence
+  order of a stored collection, or the order of the operator below. A sort
+  is therefore stable, as a JavaScript sort is: two rows whose keys compare
+  equal stay in the order they were in, and moving an occurrence changes
+  which of them comes first. A relation with no order of its own is ordered
+  by row identifier. A window, a cursor, and an index that serves a sorted
+  window each carry the whole of this key. Two evaluations of one query
+  over the same rows return the same sequence.
 - **VIEW-3.** A left join's output states, for each row, whether a match
   existed. That mark is separate from a matched row whose fields hold no
   value (DATA-7).
@@ -73,7 +83,11 @@ labels, and an existence label.
   through a lookup by key. The lookup is part of the query's plan, is
   answered from the memory image or an index when the function asks, and is
   an input of the view like any other. No relation is copied or scanned
-  ahead of a function that might read it.
+  ahead of a function that might read it. The compiler lowers a keyed
+  lookup inside a filter or a map to a lookup or a join edge of the query,
+  so a write to the relation that is looked up finds the outer rows it
+  affects through the inverse index and scans nothing. A lookup the
+  compiler cannot lower makes the query one that VIEW-11 names.
 - **VIEW-6.** A statement is a row of a relation. Queries over statements,
   including a reader's rule for which issuers it accepts, run through these
   operators and through no second query path.
@@ -100,7 +114,11 @@ nothing more.
 - **VIEW-10.** A read that is asked for once runs the query as one pass,
   over the memory image if the relation is loaded and through an index if it
   is not. It registers no subscription, writes nothing durable, and keeps no
-  state after it returns.
+  state after it returns. One kind of read is the exception: a `skip` read
+  that drops a withheld contributor owes an audit record (LABEL-84). That
+  record is an event on the space's queue, the result is returned only
+  after the record is durable, and such a read is measured against the
+  target for a durable event and not against a read target.
 - **VIEW-11.** A query whose work grows with a relation's size, and that no
   index or derived relation bounds, is named in the plan's interface with
   the relation it scans. The compiler reports it to the author
@@ -113,7 +131,7 @@ same:
 | Rewrite | Condition |
 | --- | --- |
 | Take a window before a map | The order key is a stored or derived column, and the map computes each row from that row alone |
-| Take a window before a lookup or a left join | The join returns at most one row per left row, which a reference column's type shows, and no order key or predicate reads the joined row |
+| Take a window before a lookup or a left join | The join returns at most one row per left row, which a reference column's type shows, no order key or predicate reads the joined row, and the whole order key of VIEW-2, the input's order included, exists below the join |
 | Move a filter below a map or a join | The predicate reads only columns that exist below |
 | Turn a filter into a key range of an index | The predicate is an equality or a range on a prefix of a declared index |
 | Merge a reader's query into the view it reads | The view is a pattern's output whose columns each have a stated source (DATA-46) |
@@ -133,9 +151,16 @@ the order, its end, or a cursor: the order key and identifier of a row.
 - **VIEW-14.** A window over a stored column is a seek in a full index on
   label class, order key, and row identifier: the SQLite index when the
   relation is not loaded (STORE-6), the ordered index of the memory image
-  when it is (STORE-39). A viewer's window merges one seek per label class
-  the viewer may read, so its work is the window's count times the number of
-  classes and does not grow with rows the viewer may not read.
+  when it is (STORE-39). The class that leads the index is the index's
+  visibility class (STORE-73), which covers the row's existence, the
+  labels of the key's fields, and a reference's link label. A viewer's
+  window merges, through a heap, one seek per visibility class that the
+  viewer may read and that holds rows in that index, by the counts the
+  store keeps. Its work is the window's count times the logarithm of those
+  classes, and does not grow with rows the viewer may not read or with
+  classes that are empty. A window that holds fewer rows than its count
+  registers the open end of its range, so a row that arrives past its last
+  row is matched (VIEW-35).
 - **VIEW-15.** No bounded set of candidates stands in for the full order. A
   view's own state for a window is its cursor and the rows it last returned.
   A row that leaves the window is replaced by the next row in the index.
@@ -162,18 +187,21 @@ no handler wrote. It is the only durable state a view has.
 CREATE TABLE derived_9c01 (
   grp   BLOB    NOT NULL,  -- the grouping value, key-encoded
   conf  INTEGER NOT NULL,  -- the contribution class
-  integ INTEGER NOT NULL,  -- integrity of the partial result
+  integ INTEGER NOT NULL,  -- integrity record of these contributors
   n     INTEGER NOT NULL,  -- contributing rows
   v_1   BLOB    NOT NULL,  -- the partial aggregate, key-encoded
-  PRIMARY KEY (grp, conf)
+  PRIMARY KEY (grp, conf, integ)
 ) WITHOUT ROWID;
 CREATE INDEX derived_9c01_x1 ON derived_9c01 (conf, v_1, grp);
 ```
 
 There are two kinds. A _grouped_ derived relation has one row per grouping
-value and contribution class and holds partial aggregates. A _per-row_
-derived relation has one row per source row and holds a computed order key
-or a computed predicate, with the source row's labels.
+value, contribution class, and integrity record of the contributors, and
+holds partial aggregates. Integrity is part of the key because a meet
+cannot be undone: when the one contributor of lower integrity is removed,
+its partial goes, and the result has the integrity of the rest again. A
+_per-row_ derived relation has one row per source row and holds a computed
+order key or a computed predicate, with the source row's labels.
 
 - **VIEW-19.** The plan declares each derived relation: its source query,
   its key, its values, and its indexes. The compiler declares one where a
@@ -225,10 +253,13 @@ or a computed predicate, with the source row's labels.
   and value over the source relation, and store nothing.
 - **VIEW-30.** A window ordered by an aggregate reads the derived relation's
   index when each group's contributors are of one class. Where groups mix
-  classes, a viewer's totals are combined over the groups in memory, with
-  work proportional to the number of groups and classes, and kept per viewer
-  class while a consumer exists. The combination is over all groups and is
-  exact.
+  classes and the aggregate is monotone (a count, a sum of values that are
+  not negative, a minimum, or a maximum), the viewer's window is found by
+  walking each readable class's index in order and stopping when no group
+  not yet seen can enter the window. Its work is bounded by the window and
+  the classes and not by the number of groups, and it is exact. For an
+  aggregate that is not monotone the totals are combined over all groups,
+  and VIEW-11 names the query in the plan's interface.
 
 ### A view's inputs
 
@@ -447,6 +478,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   current state, and the number of times it fires for several changes is not
   part of its meaning. A matching change that commits while a firing of the
   same rule for the same key is still waiting to run adds no second firing.
+  Because the number of firings depends on how changes were batched, the
+  handler of a latest-state rule has to give the same state however often
+  it runs: the compiler refuses one that reads a field it writes, or that
+  creates a row on each firing, and an author who needs to count uses the
+  mode that fires for each occurrence.
 - **VIEW-65.** A firing is an event. It is written, without an outcome, in
   the transaction of the commit that caused it (STORE-19), so a crash
   between that commit and the firing neither loses it nor repeats it. It
@@ -538,6 +574,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
 | A rule reported as halted fires again, and a rule's writes and removals skip the checks a handler's writes pass | VIEW-67, VIEW-75 | T-VIEW-15 | C-139 |
+| A sorted window breaks a tie by row identifier where JavaScript's stable sort keeps the input's order, so the author sees another row | VIEW-2 | T-VIEW-21 | D-007 |
+| A one-shot read is said to write nothing durable, and a `skip` read owes a durable audit record | VIEW-10 | T-VIEW-22 | D-008 |
+| A window led by confidentiality alone walks rows whose existence is withheld, a mixed-class ranking reads every group, a partial keeps one integrity that a removal cannot restore, and a lookup inside a filter forces a scan | VIEW-14, VIEW-30, the key of a grouped derived relation, VIEW-5 | T-STORE-24, T-VIEW-23 | D-022 |
+| A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
 
 ## Tests
 
@@ -638,6 +678,23 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   edge with no write. A row with an expiry leaves every maintained window
   and every parked view that holds it at its expiry. Two viewers in
   different time zones do not share a binding.
+
+- **T-VIEW-21. Stable order.** A collection in the order [b, a] whose two
+  rows have equal scores is sorted by score and windowed to one row. The
+  result is b, as in plain JavaScript. After a is moved before b the result
+  is a. Both hold with each rewrite on and off, for a window taken before a
+  join, and for a cursor that resumes between the two.
+- **T-VIEW-22. Audit of a one-shot skip.** A one-shot `skip` read that drops
+  a contributor is followed at once by a kill and a restart. Its audit
+  record is present. A one-shot read that drops nothing wrote nothing.
+- **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000
+  groups whose contributors are of two classes reads a number of derived
+  rows proportional to 50 for a count, on a first read and for a new viewer
+  class. A group gains one contributor of lower integrity and loses it
+  again, and its integrity equals what recomputation gives. A write to a
+  relation that a filter looks up changes the outer rows it affects and
+  scans no relation. A latest-state rule whose handler reads a field it
+  writes fails to compile.
 
 ## Interfaces to other modules
 

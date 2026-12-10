@@ -579,7 +579,7 @@ implementation plan sets out.
 | A rewritten pattern lets a person act who could not act in the original | LANG-78 | T-LANG-16 | B-131 |
 | Two sub-patterns cannot share one writable field | LANG-16, LANG-59 | T-LANG-12 | B-132 |
 | A member is stored as the text of an identifier or as a copy of a name, because a row has no type for a principal, and a serializer turns a principal or a reference into text | LANG-81, and the `JSON` row of the standard library table | T-LANG-17 | D-028 |
-| Controls sit in a list that is sorted by the value they change, so a card moves under the pointer when a vote lands | The bakery example keeps the ranked list apart from the cards | T-LANG-17 | D-029 |
+| Controls sit in a list that is sorted by the value they change, so a card moves under the pointer when a vote is counted | The bakery example keeps the ranked list apart from the cards | T-LANG-17 | D-029 |
 | A derived value is specified as plain JavaScript over the rows a viewer may read, which drops withheld contributors everywhere and compares strings by code unit | LANG-2 | T-LANG-2 | D-026 |
 
 ## Tests

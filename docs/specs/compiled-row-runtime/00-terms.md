@@ -228,8 +228,9 @@ defined once, here or in the module that owns it, and the module is named.
 - **Freshness fence.** A check, before a commit, that remote state the commit
   relies on has not changed.
 - **Contract.** What an exported view promises a reader: its fields by
-  permanent identifier, their types, its parameters, its order, and its row
-  mode. It is checked when a binding is made.
+  name and type, its parameters, its order, and its row mode. It is checked
+  when a binding is made, and the binding then holds which permanent field
+  identifier of the source each of the reader's fields was matched to.
 - **Directory.** The server's record of its spaces, with what is needed to
   decide whether to wake a parked one ([11](11-server-host.md)).
 

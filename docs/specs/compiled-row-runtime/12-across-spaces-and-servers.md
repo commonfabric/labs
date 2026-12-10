@@ -224,8 +224,11 @@ fields may carry.
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
   consumer's plan expects fails the binding.
-- **XSPACE-38.** A field is matched by its identifier. It is never taken by
-  its position, and a missing field is never filled from another one.
+- **XSPACE-38.** When a binding is made, fields are matched by exported
+  name and type as [DATA-34](05-data-model.md) says, and the binding stores
+  the match. After that a field is matched by its identifier. It is never
+  taken by its position, and a missing field is never filled from another
+  one.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.

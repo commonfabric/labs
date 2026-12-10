@@ -73,13 +73,23 @@ dedicated worker.
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
-  carries the field's value in and out under the component's existing
-  debounce and input-method rules. A value that arrives from the core does
-  not replace text a person is composing.
+  carries the field's value in and out under the component's debounce. A
+  value that arrives from the core does not replace text a person is
+  composing. The binding of a text field is required to do three things,
+  and where a kept component does not, the component is changed. It
+  neither submits nor replaces text while an input-method composition is in
+  progress. It shows a value that arrives from the core, a reset to the
+  empty string included, when the component's property already holds that
+  value and only the inner field differs. It delivers one event for one
+  gesture, for a component that today sends both its own event and a native
+  one.
 - **CLIENT-12.** The size of the WebAssembly build on the wire, and the time
   from fetching it to its first entry, are budgets. CORE-17 enforces the size
   as a ceiling in continuous integration, and the ceiling is not raised to
-  make a change pass. The build is loaded with the shell, compiled while it
+  make a change pass. The JavaScript a client loads before its first screen,
+  the kept components included, has a ceiling in bytes of its own,
+  compressed and not, enforced the same way. The build is loaded with the
+  shell, compiled while it
   streams, and cached under its hash. Fault codes are static identifiers, and
   the build carries no formatting code for faults or for debugging output.
 - **CLIENT-13.** Any page that ships with the runtime, a demonstration
@@ -290,9 +300,16 @@ the only source of confirmed state.
   stored copy of the rows it once produced.
 - **CLIENT-46.** A row a prediction creates has a provisional identifier
   that is local to the session, because a client cannot mint the identifier
-  the server will (DATA-19). A later event names such a row as "allocation
-  _n_ of client event _e_". The outcome of _e_ lists the identifiers the
-  server minted, in allocation order, and the core rekeys the row.
+  the server will (DATA-19). A later event names such a row by its cause
+  within client event _e_: the allocation site and the ordinal at that
+  site (DATA-17). The outcome of _e_ lists the identifiers the server
+  minted, each with its site and ordinal, and the core rekeys the rows
+  whose causes match. The server's run can allocate differently from the
+  prediction, because another commit changed what the handler read. A
+  later event that names a predicted allocation the outcome does not hold
+  is refused, with a reason that says so, and is never applied to another
+  row. A row the server created and the client did not predict arrives in
+  the frame.
 - **CLIENT-47.** The server runs one session's events for one space in the
   order the client sent them. A dependency that names a client event the
   server has no record of is refused at once. When an event is refused, each
@@ -363,7 +380,19 @@ require.
   server evaluates the per-user stage, and the session stage with the
   defaults of a new session, to produce it. The host can apply it before the
   worker has started. When the core has installed the plans and the rows it
-  takes over, and its first change list for unchanged state is empty.
+  takes over, and its first change list for unchanged state is empty. A
+  `subscribe` says whether the client needs this change list. A client
+  whose worker is already running does not ask for it, so a move from one
+  space to another inside a running application carries rows only.
+- **CLIENT-79.** The HTTP response that carries a first screen is issued
+  for a session the server has already authenticated, and the request
+  names that session. The response states the session's generation and
+  positions and its place in the session's sequence of messages
+  (CLIENT-14). The identifiers and the label dictionary entries it carries
+  are recorded for the session as a `frame`'s are (CLIENT-18, CLIENT-20).
+  A `frame` that arrives on the socket before the response is applied
+  after it or dropped by its number, so a race between the two never moves
+  the client to an earlier state.
 - **CLIENT-60.** A value from another space that the first screen shows is
   read with the rows of the first screen as its parameters. Author badges
   for a window of 50 messages are read for the authors of those 50 rows. The
@@ -425,16 +454,26 @@ recomputing the disclosure set is a row in
 - **CLIENT-65.** Evidence of a gesture is produced by the shell's own
   surface, outside every pattern's elements, and is signed with the session
   principal's key. The signature covers the plan hash, the template hash, the
-  action node, the positions the surface was drawn at, the digest of the
-  disclosed values, the values the person entered, a nonce the server issued,
-  and the time of the gesture.
+  action node, the session's handles for the instance and the owning row
+  the action belongs to, the positions the surface was drawn at, the digest
+  of the disclosed values, the values the person entered, a nonce the
+  server issued, and the time of the gesture.
+- **CLIENT-80.** When the server issues a nonce for a review, it records
+  with the nonce the instance, the owning row, the template hash, the
+  action node, and the positions of the review. When it verifies evidence
+  it takes the instance and the row from that record and from nowhere
+  else, and refuses evidence whose signed handles differ from the record.
+  Two items of a list that show the same values share a plan, a template,
+  and an action node, and evidence of a gesture on one does not authorize
+  the action on the other.
 - **CLIENT-66.** The server verifies the signature and each covered field. It
   does not construct evidence, and no field has a default. An action with no
   evidence is refused (LABEL-25).
 - **CLIENT-67.** The server builds the action's arguments from the template's
   declared bindings and its own rows. It accepts a client's value only for a
-  hole the template declares as a person's input. It reads no binding, and no
-  pointer to a row, from the evidence.
+  hole the template declares as a person's input. It reads no binding from
+  the evidence, and takes the row the action applies to from the nonce's
+  record (CLIENT-80) and not from the event that carries the evidence.
 - **CLIENT-68.** The positions in the evidence are not later than the
   space's current positions.
 - **CLIENT-69.** The nonce is consumed in the transaction that commits the
@@ -531,6 +570,10 @@ express.
 | Scope is not carried through rendering: a draft leaks between tabs, or a preference does not follow its user | CLIENT-40, CLIENT-52 to CLIENT-55, DATA-26 | T-CLIENT-13 | B-134 |
 | An action is accepted on what one screen shows, while another person's screen never shows its result | T-CLIENT-6 as an acceptance rule | T-CLIENT-6 | B-112, B-160 |
 | A trusted surface is described as covering a compromised operating system | The stated boundary in "Trusted actions" | Review | A-051 |
+| A later edit is applied to another row, because the server allocated rows the client did not predict and the outcome lists identifiers by position | CLIENT-46 | T-CLIENT-5 | D-003 |
+| Evidence of a gesture on one item of a list authorizes the same action on another item that shows the same values | CLIENT-65, CLIENT-80 | T-CLIENT-20 | D-023 |
+| The kept components import today's runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
+| A first screen over HTTP races a frame on the socket and moves the client back, and every move between spaces carries a filled change list the running client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
 
 ## Tests
 
@@ -565,7 +608,12 @@ process, with the registered `cf-*` components.
 - **T-CLIENT-5. Provisional identity.** A gesture creates a row and a second
   gesture edits it before the outcome. After the outcome the row has the
   server's identifier, the element is the same DOM node, and the edit
-  applied.
+  applied. A handler creates a row at one site only under a condition and
+  always creates a row at a second site. The client predicts only the
+  second and queues an edit of it, and another commit makes the condition
+  true before the server runs the handler. The edit applies to the row of
+  the second site. With a prediction of a row the server does not create,
+  the edit is refused and changes no row.
 - **T-CLIENT-6. Two browsers.** In two separate browser sessions, one person
   adds another to a new room. The second person's open screen shows the room
   without a refresh. Every action in a workload's acceptance test names what
@@ -610,7 +658,10 @@ process, with the registered `cf-*` components.
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.
 - **T-CLIENT-15. Size and start.** The check fails when the WebAssembly
-  build's compressed size or its time to first entry exceeds its budget.
+  build's compressed size or its time to first entry exceeds its budget, or
+  when the JavaScript loaded before the first screen exceeds its ceiling.
+  A component bundled for the client pulls in no package of today's
+  runtime.
   T-CORE-16 holds the size.
 - **T-CLIENT-16. Guest frames.** A guest that tries to fetch a URL is blocked
   by the browser. After a confidential value is delivered to a guest, a
@@ -627,6 +678,16 @@ process, with the registered `cf-*` components.
   its dependents and is not sent again. A `plan-changed` outcome loads the
   new plan in one request, mounts the changed views again, and leaves the
   refused action unapplied with a message to the person.
+
+- **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
+  cards in one list show the same amount. Evidence signed for a gesture on
+  the first is sent with an event that names the second, and is refused.
+  A text field does not submit on Enter during an input-method
+  composition, shows the empty string after a reset when its property was
+  already empty, and sends one event for one tap. A frame that arrives
+  before the HTTP response of the first screen leaves the client at the
+  later state. A subscription from a running worker receives no filled
+  change list.
 
 ## Interfaces to other modules
 

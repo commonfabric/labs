@@ -13,7 +13,8 @@ pending-event work can start after Gate A.
 
 ## Work packages
 
-M8.1 first. M8.2 to M8.6 own different modules and run at the same time.
+M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
+the same time. M8.3 needs M8.8.
 M8.7 last.
 
 ### M8.1 Tests in browsers
@@ -58,7 +59,12 @@ M8.7 last.
 - **Files owned.** `runtime/row-client/src/bindings/`. Changes to
   components in `runtime/ui/` are limited to what the binding needs.
 - **Rules.** The list of components and what each needed is recorded, so
-  M11 knows the size of the rest.
+  M11 knows the size of the rest. A text field's binding meets the three
+  requirements of CLIENT-11: no submit and no replacement during an
+  input-method composition, a reset that reaches the inner field, and one
+  event for one gesture. Where a component does not, the component is
+  changed, and its existing tests still pass.
+- **Tests.** T-CLIENT-20's cases for a text field.
 
 ### M8.4 Pending events
 
@@ -99,6 +105,25 @@ M8.7 last.
   is blocked by the browser. After a confidential value is delivered to a
   guest, a message from it to a less restricted destination is refused. A
   guest that sends events faster than the cap is held to the cap.
+
+### M8.8 The UI package and the shell without the replaced packages
+
+- [ ] **Goal.** `runtime/ui` and the shell's views build with no import of
+      `runtime-client`, `runner`, or `html`.
+- **Read first.** The overview's table of what is replaced and what is
+  kept. Client and rendering: CLIENT-9 to CLIENT-12.
+- **Files owned.** A new interface package in `base/` that names a handle
+  for a value, a handle for an event, and the services a component asks
+  its host for, and imports nothing from `runtime/`. The import lines of
+  `runtime/ui/src/` and `runtime/shell/src/`.
+- **Rules.** Today's renderer provides the interface from cells, and the
+  new client provides it from the core, so a component has one source and
+  both runtimes use it until M12. A component that exists only to show a
+  cell or a piece is listed for removal and is not moved. Nothing here
+  changes what a component does under today's runtime.
+- **Done when.** A check fails on an import of a replaced package from
+  either tree, and a bundle of one bound component for the new client
+  holds no file of today's runtime and is under CLIENT-12's ceiling.
 
 ### M8.7 The figures
 
