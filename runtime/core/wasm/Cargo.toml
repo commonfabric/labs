@@ -1,0 +1,8 @@
+[package]
+name = "commonfabric-core-wasm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]

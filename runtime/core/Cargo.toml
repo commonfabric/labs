@@ -1,0 +1,9 @@
+[workspace]
+members = ["wasm"]
+resolver = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = "symbols"

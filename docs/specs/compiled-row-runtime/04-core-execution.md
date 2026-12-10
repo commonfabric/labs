@@ -135,9 +135,10 @@ browser (D1). Both builds are held to one result for one input.
   [Client and rendering](09-client-and-rendering.md) sets as part of the
   first screen's budget. Continuous integration fails a change that exceeds
   it. The ceiling is not raised to make a change pass. It is a number that
-  is set, with the owner's agreement, before the first crate of the core
-  is written, from the bytes the cold-open target leaves for the build. It
-  is not the size the first build happens to have.
+  is set, with the owner's agreement, before any crate implements core
+  behavior, from the bytes the cold-open target leaves for the build. M0
+  exercises the size check on an empty crate using a provisional ceiling.
+  The empty build's size supplies no estimate of the cold-open budget.
 - **CORE-18.** Continuous integration produces the WebAssembly build and
   compares it, byte for byte, with the committed one.
 - **CORE-19.** The two builds make the same observations on one recorded
