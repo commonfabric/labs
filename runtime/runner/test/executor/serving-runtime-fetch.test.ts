@@ -47,3 +47,34 @@ describe("servingRuntimeFactory fetch", () => {
     }
   });
 });
+
+describe("servingRuntimeFactory spaceHostMap", () => {
+  it("refuses a space host the launch setting would refuse, and takes one it would take", async () => {
+    // The runtime signs its sessions at such a host with its own key, so a
+    // caller that hands the factory a map directly is held to the same rules
+    // as `SERVER_EXECUTION_SPACE_HOSTS`.
+    const service = await Identity.fromPassphrase("serving-runtime-hosts");
+    const space = (await Identity.fromPassphrase("held elsewhere")).did();
+    const server = newLoopbackServer({ subscriptionRefreshDelayMs: 0 });
+    const apiUrl = new URL("https://public.example/");
+    const make = (spaceHostMap: Record<string, string>) =>
+      servingRuntimeFactory({
+        server,
+        identity: service,
+        apiUrl,
+        spaceHostMap,
+      });
+    try {
+      expect(() => make({ [space]: "http://far.example" })).toThrow(
+        "an HTTP host must be on this machine",
+      );
+      expect(() => make({ "not a did": "https://far.example" })).toThrow(
+        "not a space's DID",
+      );
+      expect(() => make({ [space]: "https://far.example" })).not.toThrow();
+      expect(() => make({})).not.toThrow();
+    } finally {
+      await server.close();
+    }
+  });
+});

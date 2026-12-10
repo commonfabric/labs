@@ -426,11 +426,13 @@ export class LoopbackStorageManager extends StorageManager {
   }
 
   /**
-   * Loopback sessions are in-process — there is no per-space host to
-   * resolve, so a site-table host hint can never take effect. Refuse
-   * honestly (as the emulated loopback manager does) rather than accept
-   * a registration that resets the provisional replica while every new
-   * session still uses the co-hosted server.
+   * A host registered while the runtime runs, such as a site-table hint,
+   * can never take effect: but for a space `spaceHostMap` seeded at a host
+   * when the manager was made, or one its owner's own toolshed hosts, a
+   * session here is in-process, with no per-space host to resolve. Refuse
+   * honestly (as the emulated loopback manager does) rather than accept a
+   * registration that resets the provisional replica while every new
+   * session to the space still uses the same server as before.
    */
   override registerSpaceHostDetailed(): SpaceHostRegistration {
     return { accepted: false, reason: "no-remote-resolution" };

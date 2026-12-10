@@ -14,8 +14,7 @@
 import type { MemorySpace } from "@commonfabric/memory/interface";
 import { isWellFormedDID } from "@commonfabric/identity/did";
 import { protectedOnItsWay, readHttpOrigin } from "../space-host.ts";
-import { refusingSpaces } from "./owner-space-hosts.ts";
-import type { RoutedScope } from "./routed-plane.ts";
+import { refusingSpaces, type RoutedScope } from "./routed-plane.ts";
 
 /** Each space at a host the launch names, with that host's origin. */
 export type SeededSpaceHosts = Readonly<Record<string, string>>;

@@ -608,3 +608,29 @@ export class RoutedPlane {
     this.#closing.add(closing);
   }
 }
+
+/**
+ * `scope` with every append, commit, access-list change and watch in a space
+ * for which `refusal` gives a reason refused with that reason, as a served
+ * refusal (`isServedRefusal()` with code `refused`), so the outbox and the
+ * wave treat it as a deterministic one.
+ */
+export function refusingSpaces(
+  scope: RoutedScope,
+  refusal: (space: MemorySpace) => string | undefined,
+): RoutedScope {
+  const refused = (space: MemorySpace): Promise<never> | undefined => {
+    const reason = refusal(space);
+    return reason === undefined
+      ? undefined
+      : Promise.reject(MemoryClient.servedRefusal("refused", reason));
+  };
+  return {
+    append: (space, entry) => refused(space) ?? scope.append(space, entry),
+    commit: (space, batch) => refused(space) ?? scope.commit(space, batch),
+    acl: (space, change) => refused(space) ?? scope.acl(space, change),
+    watchDocument: (space, id, onChange) =>
+      refused(space) ?? scope.watchDocument(space, id, onChange),
+    dispose: () => scope.dispose(),
+  };
+}

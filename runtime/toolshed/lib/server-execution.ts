@@ -5,7 +5,9 @@
 // store — wired to the co-hosted memory server: the admission-side observer (plane b) activates spaces, lease
 // writes ride the direct engine plane (plane c), and the serving
 // runtimes' storage sessions are in-process loopback connections with the
-// SAME signed session-open production clients present (plane a). OFF,
+// SAME signed session-open production clients present (plane a), but for a
+// space whose host `SERVER_EXECUTION_SPACE_HOSTS` or its owner's host record
+// names, whose sessions go to that host. OFF,
 // whether selected by the default or an explicit override, nothing here
 // runs, and `indexed-collection-host.ts` keeps the spaces' indexed
 // collections current instead.
@@ -933,7 +935,7 @@ export function spaceHostOriginsFromEnv(
  * The spaces `SERVER_EXECUTION_SPACE_HOSTS` names at a host of their own
  * (serving-loop.md §2, "A space at a host the launch names"), or `undefined`
  * where it names none. The value is a comma-separated list of entries, each a
- * space's DID, `=`, and an HTTP or HTTPS origin.
+ * space's DID, `=`, and an HTTPS origin, or an HTTP origin on this machine.
  *
  * @throws Error When an entry is not one, or when owner routing has no
  * `memoryUrl` to route through: such a space's writes are refused on the

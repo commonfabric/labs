@@ -12,14 +12,13 @@
 
 import { siteTableCause, siteTableSchema } from "@commonfabric/home-schemas";
 import type { MemorySpace } from "@commonfabric/memory/interface";
-import { servedRefusal } from "@commonfabric/memory/v2/client";
 import type { Runtime } from "../runtime.ts";
 import {
   type OwnerSpaceHost,
   type OwnerSpaceHosts,
   readHttpOrigin,
 } from "../space-host.ts";
-import type { RoutedScope } from "./routed-plane.ts";
+import { refusingSpaces, type RoutedScope } from "./routed-plane.ts";
 
 export type { OwnerSpaceHost, OwnerSpaceHosts } from "../space-host.ts";
 
@@ -171,29 +170,4 @@ export function refusingOwnerHostedSpaces(
     scope,
     (space) => ownerHostedWriteRefusal(hosts, space),
   );
-}
-
-/**
- * `scope` with every append, commit, access-list change and watch in a space
- * for which `refusal` gives a reason refused with that reason, as its owner
- * refuses one (`isServedRefusal()` with code `refused`).
- */
-export function refusingSpaces(
-  scope: RoutedScope,
-  refusal: (space: MemorySpace) => string | undefined,
-): RoutedScope {
-  const refused = (space: MemorySpace): Promise<never> | undefined => {
-    const reason = refusal(space);
-    return reason === undefined
-      ? undefined
-      : Promise.reject(servedRefusal("refused", reason));
-  };
-  return {
-    append: (space, entry) => refused(space) ?? scope.append(space, entry),
-    commit: (space, batch) => refused(space) ?? scope.commit(space, batch),
-    acl: (space, change) => refused(space) ?? scope.acl(space, change),
-    watchDocument: (space, id, onChange) =>
-      refused(space) ?? scope.watchDocument(space, id, onChange),
-    dispose: () => scope.dispose(),
-  };
 }

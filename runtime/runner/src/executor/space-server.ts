@@ -2613,7 +2613,15 @@ export class SpaceServer implements TransactionSealDestination {
         runtime.storageManager.spaceAccessError?.(space) !== undefined ||
         runtime.storageManager.spaceSessionError?.(space) !== undefined
       ) {
-        await runtime.storageManager.retrySpaceAccess?.(space);
+        try {
+          await runtime.storageManager.retrySpaceAccess?.(space);
+        } catch (error) {
+          logger.warn("seeded-space-access-retry-failed", () => [
+            `space ${space} at its host: asking again failed; each load ` +
+            "from it reports that reason:",
+            error,
+          ]);
+        }
       }
     }
     return seeds;
