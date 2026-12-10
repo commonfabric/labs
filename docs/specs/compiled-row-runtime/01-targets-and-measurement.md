@@ -334,8 +334,10 @@ this module, recorded at one commit before any engine figure is reported.
 
 - **TGT-15.** Every end-to-end target has a control, taken through
   [the multi-runtime harness](../../../patterns/integration/multi-runtime-harness.ts)
-  with an injected 50 ms round trip, enforced access control, a file-backed
-  store, and a parked start.
+  with an injected 50 ms round trip, enforced access control and a
+  file-backed store. A cold open starts parked (TGT-33). A shared edit
+  starts with all three viewers already showing the selected content.
+  First-time creation starts without the content being created.
 - **TGT-16.** Every server target has a control for each operation today's
   runtime has a counterpart for. The record lists the operations it has no
   counterpart for.

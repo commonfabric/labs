@@ -39,7 +39,8 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   sample stays outside the cold-open control.
 - **Out of scope.** Changing what today's runtime does.
 - **Done when.** One existing integration scenario passes with all four
-  conditions on.
+  conditions on, including evidence of production parking after the space's
+  patterns have run. A process restart alone leaves this package open.
 
 ### M0.2 Each control ends where its target ends
 
@@ -49,9 +50,12 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       [The vote-burst benchmark](../../../patterns/integration/lunch-poll-vote-burst.bench.ts)
       is the starting point for the vote and is not itself the control: it
       drives worker clients with no browser and ends when the vote rows
-      arrive. The control runs ten voters and ten options with server
-      execution on, each viewer in its own browser, and its timer stops
-      when the last browser's rendered page shows the correct winner.
+      arrive. Set up ten voters and ten options with server execution on.
+      For the one-vote workload, keep three viewers in distinct browsers.
+      Time a cast and a recast separately, from the author's gesture to local
+      feedback, the second viewer's committed result, durable confirmation
+      at the author, and the last viewer's rendered winner.
+      The 100-concurrent-event server burst has a separate settlement endpoint.
 - **Read first.** TGT-2, TGT-3, TGT-6, TGT-17, the "Workloads" table.
 - **Files owned.** The benchmark files under `patterns/integration/` for
   Lunch Poll, FabriChat, Home, and Topics.
