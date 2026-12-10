@@ -19,6 +19,7 @@ import {
   serverExecutionWorkerFromEnv,
   servingCompileFromEnv,
   servingWorkerPoolFromEnv,
+  spaceHostMapFromEnv,
   spaceHostOriginsFromEnv,
   startServerExecutionHost,
   stopServerExecutionHost,
@@ -928,6 +929,62 @@ describe("spaceHostOriginsFromEnv()", () => {
       spaceHostOriginsFromEnv(
         envOf({
           SERVER_EXECUTION_SPACE_HOST_ORIGINS: "https://alice.toolshed.example",
+        }),
+        undefined,
+      )
+    ).toThrow(/needs owner routing/);
+  });
+});
+
+describe("spaceHostMapFromEnv()", () => {
+  const memoryUrl = new URL("http://localhost:8000");
+  const home = "did:key:z6MkhomeOfTheToolshedsPerson";
+
+  it("returns `undefined` when the setting is unset or blank", () => {
+    expect(spaceHostMapFromEnv(envOf({}), memoryUrl)).toBeUndefined();
+    expect(
+      spaceHostMapFromEnv(
+        envOf({ SERVER_EXECUTION_SPACE_HOSTS: " " }),
+        memoryUrl,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("returns each named space with its host's origin", () => {
+    using _log = stub(console, "log");
+    expect(
+      spaceHostMapFromEnv(
+        envOf({
+          SERVER_EXECUTION_SPACE_HOSTS: `${home}=https://estuary.example/`,
+        }),
+        memoryUrl,
+      ),
+    ).toEqual({ [home]: "https://estuary.example" });
+  });
+
+  it("throws for an entry that is not a space's DID, `=` and an origin", () => {
+    for (
+      const value of [
+        "https://estuary.example",
+        `${home}=estuary.example`,
+        `${home}=https://estuary.example/api`,
+        `${home}=https://a.example,${home}=https://b.example`,
+      ]
+    ) {
+      expect(() =>
+        spaceHostMapFromEnv(
+          envOf({ SERVER_EXECUTION_SPACE_HOSTS: value }),
+          memoryUrl,
+        )
+      ).toThrow(/SERVER_EXECUTION_SPACE_HOSTS is refused/);
+    }
+  });
+
+  it("throws when owner routing has no memory endpoint to route through", () => {
+    expect(() =>
+      spaceHostMapFromEnv(
+        envOf({
+          SERVER_EXECUTION_SPACE_HOSTS: `${home}=https://estuary.example`,
         }),
         undefined,
       )
