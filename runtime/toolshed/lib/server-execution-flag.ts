@@ -13,6 +13,7 @@ import {
   type EnvReader,
   experimentalOptionsWithFollowedPosture,
 } from "@commonfabric/runner";
+import { isCanonicalEd25519DID } from "@commonfabric/identity";
 import { SERVER_EXECUTION_DEFAULT_ENABLED } from "@commonfabric/memory/v2/server-execution-default";
 
 /** Whether THIS toolshed process runs the server-execution v2 posture:
@@ -67,6 +68,14 @@ export function serverExecutionEnabledFromEnv(envGet: EnvReader): boolean {
  *   directory is read on each decision, so the class follows it. A process
  *   with no directory has no peers to name, and its class is its own
  *   identity alone, which covers a deployment whose processes share one.
+ * - A person's own toolshed names its peers itself: `delegating`, the
+ *   operator's `MEMORY_DELEGATING_DIDS`, is then the whole of its peers, the
+ *   directory's toolsheds are not, and `isDelegatingPeer` answers
+ *   `"reads"` for each, so those peers read as each space's owner and
+ *   change nothing (04-protocol.md §4.3.13). The footing is the person's
+ *   choice of the provider those identities serve for, not a directory. The list needs the flag, and may
+ *   name neither the process identity, which is already of the class, nor
+ *   a service DID, which would hold OWNER everywhere.
  *
  * If the operator ALSO listed the process identity in
  * `MEMORY_SERVICE_DIDS`, verbatim wins — it is then an OWNER-class
@@ -80,10 +89,12 @@ export function memoryAclPrincipalsFor(options: {
   serverExecution: boolean;
   /** Whether the deployment's directory lists a DID as a toolshed's identity. */
   listsPeer?: (did: string) => boolean;
+  /** The operator's `MEMORY_DELEGATING_DIDS`: a person's toolshed's peers. */
+  delegating?: readonly string[];
 }): {
   serviceDids: readonly string[];
   delegatingDids: readonly string[];
-  isDelegatingPeer?: (did: string) => boolean;
+  isDelegatingPeer?: (did: string) => boolean | "reads";
 } {
   const serviceDids = [...options.configured];
   if (
@@ -92,9 +103,46 @@ export function memoryAclPrincipalsFor(options: {
   ) {
     serviceDids.push(options.processIdentityDid);
   }
+  const delegatingDids = options.serverExecution
+    ? [options.processIdentityDid]
+    : [];
+  const peers = new Set(options.delegating ?? []);
+  if (peers.size > 0) {
+    if (!options.serverExecution) {
+      throw new Error(
+        "MEMORY_DELEGATING_DIDS requires server execution: a delegating " +
+          "peer reads named instances, which only server execution admits",
+      );
+    }
+    for (const did of peers) {
+      if (!isCanonicalEd25519DID(did)) {
+        throw new Error(
+          `MEMORY_DELEGATING_DIDS lists ${did}, which is not an Ed25519 DID`,
+        );
+      }
+      if (did === options.processIdentityDid) {
+        throw new Error(
+          "MEMORY_DELEGATING_DIDS lists this process's own identity, which " +
+            "is already of the delegating class",
+        );
+      }
+      if (serviceDids.includes(did)) {
+        throw new Error(
+          `MEMORY_DELEGATING_DIDS and MEMORY_SERVICE_DIDS both list ${did}: ` +
+            "a delegating peer only reads, and a service DID holds OWNER on " +
+            "every space",
+        );
+      }
+    }
+    return {
+      serviceDids,
+      delegatingDids,
+      isDelegatingPeer: (did) => peers.has(did) && "reads",
+    };
+  }
   return {
     serviceDids,
-    delegatingDids: options.serverExecution ? [options.processIdentityDid] : [],
+    delegatingDids,
     ...(options.serverExecution && options.listsPeer !== undefined
       ? { isDelegatingPeer: options.listsPeer }
       : {}),
