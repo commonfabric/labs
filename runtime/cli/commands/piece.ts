@@ -115,6 +115,7 @@ import {
   type PieceEntry,
   pieceIdOnlyPathRefusal,
   PieceResultProjectionError,
+  type PieceSourceUpdate,
   PieceVerbReadError,
   recreateSpaceRootPattern,
   releaseCellConfidentialityByIntent,
@@ -6254,10 +6255,7 @@ export function parseRevisionPin(spec: string): string | null {
  * The receipt `piece setsrc --json` prints, named as
  * `cf piece inspect --pattern-identity --json` names a piece's source pin.
  */
-export function setsrcReceiptJson(
-  config: PieceConfig,
-  update: PatternUpdateReceipt,
-): {
+export function setsrcReceiptJson(update: PieceSourceUpdate): {
   piece: string;
   patternIdentity: string;
   symbol: string;
@@ -6266,7 +6264,7 @@ export function setsrcReceiptJson(
   origin?: string;
 } {
   return {
-    piece: config.piece,
+    piece: update.pieceId,
     patternIdentity: update.ref.identity,
     symbol: update.ref.symbol,
     revisionId: update.revisionId,
@@ -6316,7 +6314,7 @@ export async function applyPieceSourceCommandAction(
   const { config, update } = applied;
   (deps.render ?? render)(
     options.json
-      ? safeStringify(setsrcReceiptJson(config, update))
+      ? safeStringify(setsrcReceiptJson(update))
       : setsrcSuccessLine(config, update),
   );
   await version.settle();

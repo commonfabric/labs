@@ -1503,6 +1503,7 @@ describe("cli piece parsing", () => {
     const receipt = await setPiecePattern(config, entry, {}, deps);
     expect(receipt).toEqual({
       status: "committed",
+      pieceId: PIECE,
       ref: { identity: "B".repeat(43), symbol: "default" },
       space: SPACE_DID,
       seq: 12,
@@ -3450,6 +3451,7 @@ describe("cli piece parsing", () => {
     let forwarded: unknown;
     const applied = {
       status: "committed" as const,
+      pieceId: PIECE,
       ref: { identity: "B".repeat(43), symbol: "default" },
       revisionId: "revision-2",
       detachedOrigin: null,
@@ -3514,6 +3516,7 @@ describe("cli piece parsing", () => {
           forwarded = options;
           return Promise.resolve({
             status: "committed" as const,
+            pieceId: PIECE,
             ref: { identity: "B".repeat(43), symbol: "default" },
             revisionId: "revision-2",
             detachedOrigin: null,
@@ -3586,50 +3589,67 @@ describe("cli piece parsing", () => {
     expect(hinted).toEqual([]);
   });
 
-  it("renders the setsrc receipt as JSON under `json`", async () => {
-    const rendered: string[] = [];
-    const exitCodes: number[] = [];
+  describe("setsrc `json` receipt", () => {
+    /**
+     * Applies an update addressed as `my-notes` that committed to `PIECE`,
+     * with `refresh`, under `json`; returns what went to stdout and the exit
+     * codes set.
+     */
+    async function applyAsJson(
+      refresh: { status: "completed" } | { status: "failed"; warning: string },
+    ): Promise<{ rendered: string[]; exitCodes: number[] }> {
+      const rendered: string[] = [];
+      const exitCodes: number[] = [];
+      await applyPieceSourceCommandAction(
+        {
+          apiUrl: API_URL,
+          space: SPACE,
+          identity: "/tmp/test.key",
+          cell: "my-notes",
+          json: true,
+        },
+        "/repo/pattern.tsx",
+        {
+          setPieceSourceFromCommand: (options) =>
+            Promise.resolve({
+              config: parsePieceOptions(options),
+              update: {
+                status: "committed" as const,
+                pieceId: PIECE,
+                ref: { identity: "B".repeat(43), symbol: "default" },
+                revisionId: "revision-2",
+                detachedOrigin: null,
+                origin: "system:origin.tsx",
+                space: SPACE_DID,
+                seq: 12,
+                refresh,
+              },
+            }),
+          render: (message) => rendered.push(message),
+          warn: () => {},
+          hint: () => {},
+          setExitCode: (code) => exitCodes.push(code),
+        },
+      );
+      return { rendered, exitCodes };
+    }
 
-    await applyPieceSourceCommandAction(
-      {
-        apiUrl: API_URL,
-        space: SPACE,
-        identity: "/tmp/test.key",
-        cell: PIECE,
-        json: true,
-      },
-      "/repo/pattern.tsx",
-      {
-        setPieceSourceFromCommand: (options) =>
-          Promise.resolve({
-            config: parsePieceOptions(options),
-            update: {
-              status: "committed" as const,
-              ref: { identity: "B".repeat(43), symbol: "default" },
-              revisionId: "revision-2",
-              detachedOrigin: null,
-              origin: "system:origin.tsx",
-              space: SPACE_DID,
-              seq: 12,
-              refresh: { status: "completed" as const },
-            },
-          }),
-        render: (message) => rendered.push(message),
-        hint: () => {},
-        setExitCode: (code) => exitCodes.push(code),
-      },
-    );
+    it("renders the receipt as JSON, naming the piece by the id the update changed", async () => {
+      const { rendered, exitCodes } = await applyAsJson({
+        status: "completed",
+      });
 
-    expect(rendered).toHaveLength(1);
-    expect(JSON.parse(rendered[0])).toEqual({
-      piece: PIECE,
-      patternIdentity: "B".repeat(43),
-      symbol: "default",
-      revisionId: "revision-2",
-      seq: 12,
-      origin: "system:origin.tsx",
+      expect(rendered).toHaveLength(1);
+      expect(JSON.parse(rendered[0])).toEqual({
+        piece: PIECE,
+        patternIdentity: "B".repeat(43),
+        symbol: "default",
+        revisionId: "revision-2",
+        seq: 12,
+        origin: "system:origin.tsx",
+      });
+      expect(exitCodes).toEqual([]);
     });
-    expect(exitCodes).toEqual([]);
   });
 
   it("prints the committed pattern pointer and revision in the setsrc success line", () => {
@@ -3684,6 +3704,7 @@ describe("cli piece parsing", () => {
   it("renders the setsrc transaction receipt returned by the apply", async () => {
     const applied = {
       status: "committed" as const,
+      pieceId: PIECE,
       ref: { identity: "B".repeat(43), symbol: "default" },
       revisionId: "revision-2",
       detachedOrigin: null,
@@ -3737,6 +3758,7 @@ describe("cli piece parsing", () => {
     // lets an automation mistake the source commit for a healthy deploy.
     const update = {
       status: "committed" as const,
+      pieceId: PIECE,
       ref: { identity: "B".repeat(43), symbol: "default" },
       revisionId: "revision-2",
       detachedOrigin: null,
@@ -3828,6 +3850,7 @@ describe("cli piece parsing", () => {
               },
               update: {
                 status: "committed" as const,
+                pieceId: PIECE,
                 ref: { identity: "B".repeat(43), symbol: "default" },
                 revisionId: "revision-2",
                 detachedOrigin: null,

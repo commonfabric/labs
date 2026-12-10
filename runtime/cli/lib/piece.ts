@@ -2731,6 +2731,12 @@ async function followOnServer(
   };
 }
 
+/** A source update's setup transaction receipt, and the piece it changed. */
+export type PieceSourceUpdate = PatternUpdateReceipt & {
+  /** The id of the piece the update changed, the address it was given resolved. */
+  pieceId: string;
+};
+
 /**
  * Replaces the piece's source and returns its setup transaction receipt.
  * The update detaches the piece unless `options.origin` names the origin it
@@ -2740,15 +2746,16 @@ async function followOnServer(
  *
  * @throws ServedLifecycleError (`scope-unsupported`) for a piece addressed
  * at a scope on a serving deployment whose verbs do not take one;
- * `PieceSourceChangedError` when the piece is off `options.expectedPattern`
- * when this update reads it or when it commits.
+ * `PieceSourceChangedError` under `options.expectedPattern` when the piece is
+ * off that pattern when this update reads it, or another write changes its
+ * source before the update commits.
  */
 export async function setPiecePattern(
   config: PieceConfig,
   entry: EntryConfig,
   options: SetPiecePatternOptions = {},
   deps: PieceOperationDependencies = {},
-): Promise<PatternUpdateReceipt> {
+): Promise<PieceSourceUpdate> {
   const pieces = await (deps.loadPieces ?? loadPieces)(config);
   const resolvedConfig = await resolvePieceConfigWithPieces(
     config,
@@ -2774,7 +2781,7 @@ export async function setPiecePattern(
       program,
       patternId: () => Promise.resolve(patternId),
     });
-    return served;
+    return { ...served, pieceId: resolvedConfig.piece };
   }
   const piece = await pieces.get(
     resolvedConfig.piece,
@@ -2799,7 +2806,7 @@ export async function setPiecePattern(
     program,
     patternId: () => Promise.resolve(patternId),
   });
-  return receipt;
+  return { ...receipt, pieceId: piece.id };
 }
 
 /**
