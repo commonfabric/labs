@@ -29,6 +29,11 @@ export const VIEWS = "$VIEWS";
 // may rank and draw beside the piece. A row is its own cell so that the cell
 // is the card's identity; `Suggestion` in `@commonfabric/api` is its shape.
 export const SUGGESTIONS = "$SUGGESTIONS";
+// What members did in a pattern: a list of rows a host may tell the space's
+// other members about. A row holds the pattern's words for the act and when
+// it happened, never who acted; `Activity` in `@commonfabric/api` is its
+// shape.
+export const ACTIVITY = "$ACTIVITY";
 // The reserved key a test pattern addresses its test steps under; the test
 // runner reads `[TESTS]` off the pattern output.
 export const TESTS = "$TESTS";
@@ -36,10 +41,10 @@ export const TESTS = "$TESTS";
 /**
  * Every reserved key the framework puts on a pattern result: the type marker,
  * the display name, the rendering variants, the filesystem view, the test
- * steps, the offered views, and the offered suggestions. A reader that describes only the computed
- * fields excuses these by name instead of failing on them, and a pattern that
- * declares one of them at the root of its own result is describing a value it
- * produced.
+ * steps, the offered views, the offered suggestions, and the reported
+ * activity. A reader that describes only the computed fields excuses these by
+ * name instead of failing on them, and a pattern that declares one of them at
+ * the root of its own result is describing a value it produced.
  */
 export const FRAMEWORK_RESULT_KEYS = [
   TYPE,
@@ -51,4 +56,5 @@ export const FRAMEWORK_RESULT_KEYS = [
   TESTS,
   VIEWS,
   SUGGESTIONS,
+  ACTIVITY,
 ] as const;
