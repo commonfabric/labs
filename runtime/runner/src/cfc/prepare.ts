@@ -89,9 +89,10 @@ import {
   lookupSchemaDocument,
   registerSchemaDocument,
 } from "../schema-registry.ts";
-import { storedLabelMapEntries } from "./label-documents.ts";
+import { storedLabelMapEntries, storedLabelTree } from "./label-documents.ts";
 import {
   readStoredCfcMetadata,
+  readStoredTreeLabels,
   StoredCfcMetadataError,
   type StoredCfcTarget,
 } from "./metadata.ts";
@@ -280,6 +281,7 @@ import {
   type CfcLabelMetadataObservation,
   type CfcLabelView,
   type CfcMetadata,
+  type CfcTxState,
   type IFCLabel,
   type ImplementationIdentity,
   type LabelMapEntry,
@@ -16322,7 +16324,7 @@ export function* prepareBoundaryCommitSteps(
         )
       );
     let metadata: CfcMetadata = {
-      version: state.contentAddressedLabels ? 2 : 1,
+      version: selectedEnvelopeVersion(state),
       schemaHash: envelopeRoot?.rootHash ?? schemaAndHash.taggedHashString,
       labelMap: {
         version: 1,
@@ -16355,21 +16357,22 @@ export function* prepareBoundaryCommitSteps(
     // nothing to ensure.
     //
     // Two exceptions to the skip, each in one direction and each rewriting
-    // a document at most once, on its next persist. A version-1 envelope
-    // whose labels are unchanged is rewritten in version 2 when the flag
-    // selects it, which is how a store migrates; a stored version 2 is left
-    // alone by a writer selecting version 1, so writers on either setting
-    // sharing a document do not rewrite it at each other (SC-11). And an
-    // envelope that does not say where its stamps sit is rewritten once
-    // this one can say it, which is how a stamp at a reference slot comes
-    // to count as an input witness (`CfcStampPlacement`).
+    // a document at most once per version, on its next persist. An envelope
+    // whose labels are unchanged is rewritten where the writer selects a
+    // later version than the stored one, which is how a store migrates; a
+    // stored envelope of a later version is left alone, so writers on
+    // different settings sharing a document do not rewrite it at each other
+    // (SC-11). And an envelope that does not say where its stamps sit is
+    // rewritten once this one can say it, which is how a stamp at a
+    // reference slot comes to count as an input witness
+    // (`CfcStampPlacement`).
     const migrates = existing !== undefined &&
-      ((existing.version === 1 && metadata.version === 2) ||
+      (existing.version < metadata.version ||
         (existing.stampPlacement !== "committed" &&
           metadata.stampPlacement === "committed"));
     // A preserved runtime output does not carry the migration: its waiver
-    // holds only while nothing about the envelope changes, and a version-1
-    // envelope spells the same labels as its version-2 rewrite. Refusing
+    // holds only while nothing about the envelope changes, and an envelope
+    // spells the same labels as its rewrite in a later version. Refusing
     // here instead would refuse every re-run of the initializer, since a
     // refused commit never migrates the envelope; the document migrates on
     // its next authorized write.
@@ -16518,7 +16521,9 @@ export function* prepareBoundaryCommitSteps(
       }
       if (keepsStoredSchema) {
         // The stored spelling is kept whole, its envelope version included;
-        // a version-1 store migrates on its next authorized write.
+        // a store of an earlier version migrates on its next authorized
+        // write. `writeStoredCfcEnvelope` says which version a stored
+        // version 3 is written in.
         metadata = {
           ...metadata,
           version: existing.version,
@@ -16599,11 +16604,24 @@ export function* prepareBoundaryCommitSteps(
 }
 
 /**
+ * The envelope version commit preparation writes for a document whose labels
+ * it derived: version 1 with `contentAddressedLabels` off, and otherwise
+ * version 3 with `labelTableEnvelopes` on and version 2 with it off.
+ */
+const selectedEnvelopeVersion = (
+  state: Readonly<CfcTxState>,
+): CfcMetadata["version"] => {
+  if (!state.contentAddressedLabels) return 1;
+  return state.labelTableEnvelopes ? 3 : 2;
+};
+
+/**
  * Writes `metadata` as the envelope stored at the reserved `["cfc"]` member of
- * `target`, in the stored spelling of its `version`: version 1, or version 2
- * for any other. Metadata resolved from a version-3 envelope is written in
- * version 2, which holds the same labels, inline or by reference, as a list
- * of entries. The schema document
+ * `target`, in the stored spelling of its `version`. Version 3 is written
+ * only by a transaction with `labelTableEnvelopes` on: one with it off writes
+ * version-3 metadata, which it holds where it resolved a stored version-3
+ * envelope and kept that version, in version 2, which holds the same labels,
+ * inline or by reference, as a list of entries. The schema document
  * `metadata.schemaHash` names must already be in place or staged. Called
  * inside the runtime's privileged persistence scope: the write is the
  * runtime's own bookkeeping, and from outside that scope it is recorded as an
@@ -16625,7 +16643,8 @@ export const writeStoredCfcEnvelope = (
   // enforces); the staging dedupes per transaction and elides documents the
   // space's server already holds.
   // The stored label map holds the payload entries and the document-rooted
-  // ones in one list; readers decode them apart again.
+  // ones together, in one list or as the rows of one tree; readers decode
+  // them apart again.
   const storedEntries = [
     ...metadata.labelMap.entries,
     ...(metadata.labelMap.documentEntries ?? []),
@@ -16633,29 +16652,45 @@ export const writeStoredCfcEnvelope = (
   const stampPlacement = metadata.stampPlacement === undefined
     ? {}
     : { stampPlacement: metadata.stampPlacement };
-  const storedEnvelope: StoredCfcMetadata = metadata.version !== 1
-    ? {
-      version: 2,
-      schemaHash: metadata.schemaHash,
-      labelMap: {
-        version: 1,
-        entries: storedLabelMapEntries(
-          storedEntries,
-          (content) =>
-            tx.stageContentAddressedDocument(
-              space,
-              content as unknown as FabricValue,
-            ),
-        ),
-      },
-      ...stampPlacement,
-    }
-    : {
+  const stage = (content: IFCLabel): string =>
+    tx.stageContentAddressedDocument(
+      space,
+      content as unknown as FabricValue,
+    );
+  let storedEnvelope: StoredCfcMetadata;
+  if (metadata.version === 1) {
+    storedEnvelope = {
       version: 1,
       schemaHash: metadata.schemaHash,
       labelMap: { version: 1, entries: storedEntries },
       ...stampPlacement,
     };
+  } else if (
+    metadata.version === 3 && tx.getCfcState().labelTableEnvelopes
+  ) {
+    storedEnvelope = {
+      version: 3,
+      schemaHash: metadata.schemaHash,
+      // Read as the persist read the envelope it derived these labels
+      // against, so the names kept are the ones that envelope holds.
+      labelMap: storedLabelTree(
+        storedEntries,
+        stage,
+        readStoredTreeLabels(tx, target, { meta: INTERNAL_VERIFIER_META }),
+      ),
+      ...stampPlacement,
+    };
+  } else {
+    storedEnvelope = {
+      version: 2,
+      schemaHash: metadata.schemaHash,
+      labelMap: {
+        version: 1,
+        entries: storedLabelMapEntries(storedEntries, stage),
+      },
+      ...stampPlacement,
+    };
+  }
   tx.writeOrThrow({
     space,
     id,

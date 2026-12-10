@@ -291,14 +291,26 @@ form:
 A tree may hold a label no row names, and a node with no members. A
 reader reads the rows it has.
 
-The runtime's persist path writes versions 1 and 2. It leaves a stored
-version-3 envelope as it is when a write derives the same schema and labels
-and does not add `stampPlacement: "committed"` to it. A write that changes
-either, or adds that member, writes the version its flag selects. The store's
-labeling of the anchors an edit moves rewrites an envelope in the version
-it holds, so a version-3 envelope it adds a label to stays a tree, in
-which every label that was there keeps its name. A build that predates
-version 3 fails closed on one, as on any version it does not know.
+The runtime's persist path writes version 3 where the
+`cfcLabelTableEnvelopes` flag is on and it would otherwise write version 2.
+With the flag on it also rewrites a stored envelope of an earlier version
+in version 3 on the document's next persist, though its labels are
+unchanged, so a store moves to the tree form one document at a time. The
+tree it writes holds a stored label once for the entries whose labels have
+equal canonical content. A label the stored tree holds keeps the name it
+has there, and no name the stored tree holds is given to another label, so
+a persist never changes which label a stored name stands for.
+
+With the flag off, which is the default, the persist path writes versions 1
+and 2. It leaves a stored version-3 envelope as it is when a write derives
+the same schema and labels and does not add `stampPlacement: "committed"`
+to it. A write that changes either, or adds that member, writes the version
+`cfcContentAddressedLabels` selects.
+
+The store's labeling of the anchors an edit moves rewrites an envelope in
+the version it holds, so a version-3 envelope it adds a label to stays a
+tree, in which every label that was there keeps its name. A build that
+predates version 3 fails closed on one, as on any version it does not know.
 
 ## What each consumer owes the rule
 

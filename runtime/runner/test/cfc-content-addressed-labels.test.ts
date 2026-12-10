@@ -22,6 +22,7 @@ import {
   referencedCfcLabelDocumentHashes,
   registerCfcLabelDocument,
   storedLabelMapEntries,
+  storedLabelTree,
 } from "../src/cfc/label-documents.ts";
 import { cfcLabelViewForDereference } from "../src/cfc/label-view-state.ts";
 import type { IFCLabel } from "../src/cfc/label-view-core.ts";
@@ -183,14 +184,16 @@ const replicaOf = (runtime: Runtime): Replica =>
 
 /**
  * One declared-schema write to `name` in a transaction whose envelope
- * version the caller chooses; resolves with the staged `cid:` ids, whether
- * the envelope was written, and the stored envelope after the commit.
+ * version the caller chooses, version 3 with `labelTable` and otherwise
+ * version 1 or 2; resolves with the staged `cid:` ids, whether the envelope
+ * was written, and the stored envelope after the commit.
  */
 const declaredWrite = async (
   runtime: Runtime,
   name: string,
   value: { secret: string; note: string },
   contentAddressed: boolean,
+  labelTable = false,
 ): Promise<{
   id: string;
   cidWrites: string[];
@@ -199,6 +202,7 @@ const declaredWrite = async (
 }> => {
   const tx = runtime.edit();
   tx.setCfcContentAddressedLabels(contentAddressed);
+  tx.setCfcLabelTableEnvelopes(labelTable);
   const cell = runtime.getCell(space, name, DECLARED_SCHEMA, tx);
   cell.set(value);
   tx.prepareCfc();
@@ -1442,6 +1446,440 @@ describe("CFC content-addressed labels", () => {
           })).toBe(true);
         });
       }
+    });
+
+    describe("storedLabelTree()", () => {
+      /** Stages nothing, recording the content it is handed. */
+      const stagerOf = () => {
+        const staged: IFCLabel[] = [];
+        const stage = (content: IFCLabel): string => {
+          staged.push(content);
+          return `cid:${cfcLabelDocumentHash(content)}`;
+        };
+        return { stage, staged };
+      };
+
+      // Two labels whose content hashes share their first 8 characters and
+      // differ in the ninth, found by hashing labels of this shape until two
+      // agreed.
+      const twin: IFCLabel = { confidentiality: ["collision-9045197"] };
+      const otherTwin: IFCLabel = { confidentiality: ["collision-31026853"] };
+
+      it("returns the tree of the entries `storedLabelMapEntries()` returns", () => {
+        const { stored } = storedForm(FIXTURE_METADATA);
+        const tree = storedLabelTree(FIXTURE_ENTRIES, stagerOf().stage);
+
+        expect(tree).toEqual(treeForm(stored).labelMap as typeof tree);
+        expect(
+          storedCfcMetadataEntries({
+            version: 3,
+            schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
+            labelMap: tree,
+          }),
+        ).toEqual(storedCfcMetadataEntries(treeForm(stored)));
+      });
+
+      it("stages a label above the inline limit once for the entries that hold the same object", () => {
+        const { stage, staged } = stagerOf();
+        const tree = storedLabelTree(FIXTURE_ENTRIES, stage);
+
+        // Eight entries hold six labels, two of them twice.
+        expect(staged).toHaveLength(FIXTURE_LABELS.length);
+        expect(Object.keys(tree.labels)).toHaveLength(FIXTURE_LABELS.length);
+        expect(
+          storedCfcMetadataEntries({
+            version: 3,
+            schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
+            labelMap: tree,
+          }),
+        ).toHaveLength(FIXTURE_ENTRIES.length);
+      });
+
+      it("holds labels of the same content under one name, and stages one of them", () => {
+        const short = (): IFCLabel => ({ confidentiality: ["short"] });
+        const long = (): IFCLabel => ({ confidentiality: [...LONG_ATOMS] });
+        const other: IFCLabel = { confidentiality: ["other"] };
+        const reference = {
+          $ref: `cid:${cfcLabelDocumentHash({ confidentiality: LONG_ATOMS })}`,
+        };
+        const { stage, staged } = stagerOf();
+
+        const tree = storedLabelTree([
+          { path: ["a"], label: short() },
+          { path: ["b"], label: long() },
+          { path: ["c"], label: short() },
+          { path: ["d"], label: long() },
+          { path: ["e"], label: other },
+        ], stage);
+
+        expect(staged).toEqual([{ confidentiality: LONG_ATOMS }]);
+        expect(tree.labels).toEqual({
+          [nameOf(short())]: short(),
+          [nameOf(reference)]: reference,
+          [nameOf(other)]: other,
+        });
+        expect(tree.rows).toEqual({
+          ".a": { k0: nameOf(short()) },
+          ".b": { k0: nameOf(reference) },
+          ".c": { k0: nameOf(short()) },
+          ".d": { k0: nameOf(reference) },
+          ".e": { k0: nameOf(other) },
+        });
+      });
+
+      it("names the second of two labels whose content hashes share their first 8 characters by 16", () => {
+        expect(nameOf(twin)).toBe(nameOf(otherTwin));
+
+        const tree = storedLabelTree([
+          { path: ["a"], label: twin },
+          { path: ["b"], label: otherTwin },
+        ], stagerOf().stage);
+
+        expect(tree.labels).toEqual({
+          [nameOf(twin)]: twin,
+          [labelHash(otherTwin).slice(0, 16)]: otherTwin,
+        });
+      });
+
+      it("keeps the name a label has in the held labels, whatever its length", () => {
+        const short: IFCLabel = { confidentiality: ["short"] };
+        const longName = labelHash(short).slice(0, 16);
+
+        const tree = storedLabelTree(
+          [{ path: ["a"], label: short }, { path: ["b"], label: twin }],
+          stagerOf().stage,
+          { [longName]: { confidentiality: ["short"] } },
+        );
+
+        expect(tree.labels).toEqual({
+          [longName]: short,
+          [nameOf(twin)]: twin,
+        });
+        expect(tree.rows).toEqual({
+          ".a": { k0: longName },
+          ".b": { k0: nameOf(twin) },
+        });
+      });
+
+      it("gives no name of the held labels to another label, though the tree does not hold the label it names", () => {
+        const tree = storedLabelTree(
+          [{ path: ["a"], label: otherTwin }],
+          stagerOf().stage,
+          { [nameOf(twin)]: twin },
+        );
+
+        expect(tree.labels).toEqual({
+          [labelHash(otherTwin).slice(0, 16)]: otherTwin,
+        });
+      });
+    });
+
+    describe("written by the persist path", () => {
+      const VALUE = { secret: "classified", note: "n" };
+      const LONG_LABEL_DOCUMENT = `cid:${
+        cfcLabelDocumentHash({ confidentiality: LONG_ATOMS })
+      }`;
+
+      it("stores version 3, which holds the entries a version-2 write stores", async () => {
+        await withRuntime(async (runtime) => {
+          const list = await declaredWrite(runtime, "list-form", VALUE, true);
+          const tree = await declaredWrite(
+            runtime,
+            "tree-form",
+            VALUE,
+            true,
+            true,
+          );
+
+          expect(list.stored?.version).toBe(2);
+          expect(tree.stored?.version).toBe(3);
+          expect(tree.envelopeWritten).toBe(true);
+          expect(storedCfcMetadataEntries(tree.stored!)).toEqual(
+            storedCfcMetadataEntries(list.stored!),
+          );
+          // The label above the inline limit is a reference in both, to the
+          // document the first write staged.
+          const references = storedCfcMetadataEntries(tree.stored!)
+            .map((entry) => entry.label)
+            .filter(isCfcLabelReference);
+          expect(references.length).toBeGreaterThan(0);
+          for (const reference of references) {
+            expect(list.cidWrites).toContain(reference.$ref);
+          }
+
+          await runtime.storageManager.synced();
+          const tx = runtime.edit();
+          const resolved = readStoredCfcMetadata(tx, { space, id: tree.id });
+          expect(resolved?.version).toBe(3);
+          expect(resolved?.labelMap).toEqual(
+            readStoredCfcMetadata(tx, { space, id: list.id })?.labelMap,
+          );
+          tx.abort();
+        });
+      });
+
+      it("stages the label document a version-3 envelope references", async () => {
+        await withRuntime(async (runtime) => {
+          const tree = await declaredWrite(
+            runtime,
+            "tree-stages",
+            VALUE,
+            true,
+            true,
+          );
+
+          expect(tree.cidWrites).toContain(LONG_LABEL_DOCUMENT);
+        });
+      });
+
+      it("stores version 1 where content-addressed labels are off", async () => {
+        await withRuntime(async (runtime) => {
+          const written = await declaredWrite(
+            runtime,
+            "tree-off",
+            VALUE,
+            false,
+            true,
+          );
+
+          expect(written.stored?.version).toBe(1);
+          expect(written.cidWrites).not.toContain(LONG_LABEL_DOCUMENT);
+        });
+      });
+
+      it("rewrites a stored version-2 envelope in version 3 on the next persist of the same labels", async () => {
+        await withRuntime(async (runtime) => {
+          const first = await declaredWrite(runtime, "migrates", VALUE, true);
+          expect(first.stored?.version).toBe(2);
+          await runtime.storageManager.synced();
+
+          const second = await declaredWrite(
+            runtime,
+            "migrates",
+            { ...VALUE, secret: "updated" },
+            true,
+            true,
+          );
+
+          expect(second.envelopeWritten).toBe(true);
+          expect(second.stored?.version).toBe(3);
+          expect(storedCfcMetadataEntries(second.stored!)).toEqual(
+            storedCfcMetadataEntries(first.stored!),
+          );
+        });
+      });
+
+      it("writes no envelope over a stored version 3 that holds the same labels", async () => {
+        await withRuntime(async (runtime) => {
+          const first = await declaredWrite(
+            runtime,
+            "tree-kept",
+            VALUE,
+            true,
+            true,
+          );
+          await runtime.storageManager.synced();
+
+          const second = await declaredWrite(
+            runtime,
+            "tree-kept",
+            { ...VALUE, secret: "updated" },
+            true,
+            true,
+          );
+
+          expect(second.envelopeWritten).toBe(false);
+          expect(second.cidWrites).toEqual([]);
+          expect(second.stored).toEqual(first.stored);
+        });
+      });
+
+      describe("the names of its labels", () => {
+        // Two labels whose content hashes share their first 8 characters
+        // and differ in the ninth, found by hashing labels of this shape
+        // until two agreed.
+        const TWIN = "collision-9045197";
+        const OTHER_TWIN = "collision-31026853";
+
+        /**
+         * One version-3 write to `name` of a document whose every field in
+         * `atoms` is declared confidential to the one atom given for it;
+         * resolves with the label map stored after the commit.
+         */
+        const writeLabeled = async (
+          runtime: Runtime,
+          name: string,
+          atoms: Record<string, string>,
+        ) => {
+          const tx = runtime.edit();
+          tx.setCfcContentAddressedLabels(true);
+          tx.setCfcLabelTableEnvelopes(true);
+          const cell = runtime.getCell(space, name, {
+            type: "object",
+            properties: Object.fromEntries(
+              Object.entries(atoms).map(([field, atom]) => [field, {
+                type: "string",
+                ifc: { confidentiality: [atom] },
+              }]),
+            ),
+          } as JSONSchema, tx);
+          cell.set(
+            Object.fromEntries(Object.keys(atoms).map((field) => [field, "v"])),
+          );
+          tx.prepareCfc();
+          expect((await tx.commit().settled).ok).toBeDefined();
+          await runtime.storageManager.synced();
+          const stored = replicaOf(runtime).getDocument(
+            cell.getAsNormalizedFullLink().id,
+          )?.cfc;
+          if (stored?.version !== 3) throw new Error("no version-3 envelope");
+          return stored.labelMap;
+        };
+        const labelOf = (atom: string): IFCLabel => ({
+          confidentiality: [atom],
+        });
+
+        it("are the first 8 characters of each label's content hash, which the store admits", async () => {
+          await withRuntime(async (runtime) => {
+            const tree = await declaredWrite(
+              runtime,
+              "tree-names",
+              VALUE,
+              true,
+              true,
+            );
+
+            if (tree.stored?.version !== 3) throw new Error("not version 3");
+            const labels = tree.stored.labelMap.labels;
+            expect(Object.keys(labels).length).toBeGreaterThan(1);
+            for (const [name, label] of Object.entries(labels)) {
+              expect(name).toBe(nameOf(label));
+            }
+          });
+        });
+
+        it("are 8 and 16 characters for two labels whose content hashes share their first 8, which the store admits", async () => {
+          await withRuntime(async (runtime) => {
+            const tree = await writeLabeled(runtime, "tree-twins", {
+              a: TWIN,
+              b: OTHER_TWIN,
+            });
+
+            expect(tree.labels).toEqual({
+              [nameOf(labelOf(TWIN))]: labelOf(TWIN),
+              [labelHash(labelOf(OTHER_TWIN)).slice(0, 16)]: labelOf(
+                OTHER_TWIN,
+              ),
+            });
+          });
+        });
+
+        it("stay with the labels a stored version-3 envelope holds when a write adds a label", async () => {
+          await withRuntime(async (runtime) => {
+            const first = await writeLabeled(runtime, "tree-keeps", {
+              a: "kept",
+            });
+            const second = await writeLabeled(runtime, "tree-keeps", {
+              a: "kept",
+              b: "added",
+            });
+
+            expect(second.labels).toEqual({
+              ...first.labels,
+              [nameOf(labelOf("added"))]: labelOf("added"),
+            });
+          });
+        });
+
+        it("are 16 characters for a label whose first 8 the stored envelope gives to a label the write leaves out", async () => {
+          // The stored tree holds the first twin under a name no row holds,
+          // which a reader reads past. The store refuses a commit that puts
+          // another label under a name the stored map holds, so the second
+          // twin takes the longer name.
+
+          await withRuntime(async (runtime) => {
+            const first = await writeLabeled(runtime, "tree-rebinds", {
+              b: "kept",
+            });
+            const id = parseLink(
+              runtime.getCell(space, "tree-rebinds").getAsLink(),
+            ).id! as URI;
+            const stored = replicaOf(runtime).getDocument(id)?.cfc;
+            const seed = runtime.edit();
+            seedStoredEnvelope(
+              seed,
+              { space, scope: "space", id, path: ["cfc"] },
+              {
+                ...stored,
+                labelMap: {
+                  ...first,
+                  labels: {
+                    ...first.labels,
+                    [nameOf(labelOf(TWIN))]: labelOf(TWIN),
+                  },
+                },
+              } as never,
+            );
+            expect((await seed.commit().settled).ok).toBeDefined();
+            await runtime.storageManager.synced();
+
+            const second = await writeLabeled(runtime, "tree-rebinds", {
+              b: "kept",
+              a: OTHER_TWIN,
+            });
+
+            expect(second.labels).toEqual({
+              ...first.labels,
+              [labelHash(labelOf(OTHER_TWIN)).slice(0, 16)]: labelOf(
+                OTHER_TWIN,
+              ),
+            });
+          });
+        });
+      });
+
+      it("stores version 3 in a transaction of a runtime whose `cfcLabelTableEnvelopes` flag is on", async () => {
+        const runtime = new Runtime({
+          apiUrl: new URL(import.meta.url),
+          storageManager: StorageManager.emulate({ as: signer }),
+          cfcContentAddressedLabels: true,
+          experimental: { cfcLabelTableEnvelopes: true },
+        });
+        try {
+          const tx = runtime.edit();
+          const cell = runtime.getCell(space, "flag-on", DECLARED_SCHEMA, tx);
+          cell.set(VALUE);
+          tx.prepareCfc();
+          expect((await tx.commit().settled).ok).toBeDefined();
+
+          expect(
+            replicaOf(runtime).getDocument(cell.getAsNormalizedFullLink().id)
+              ?.cfc?.version,
+          ).toBe(3);
+        } finally {
+          await runtime.dispose();
+        }
+      });
+
+      it("stores version 2 in a transaction of a runtime that leaves the flag unset", async () => {
+        await withRuntime(async (runtime) => {
+          const tx = runtime.edit();
+          const cell = runtime.getCell(
+            space,
+            "flag-unset",
+            DECLARED_SCHEMA,
+            tx,
+          );
+          cell.set(VALUE);
+          tx.prepareCfc();
+          expect((await tx.commit().settled).ok).toBeDefined();
+
+          expect(
+            replicaOf(runtime).getDocument(cell.getAsNormalizedFullLink().id)
+              ?.cfc?.version,
+          ).toBe(2);
+        });
+      });
     });
 
     describe("in a store", () => {

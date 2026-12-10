@@ -81,6 +81,10 @@ export const EXPERIMENTAL_ENV_VARS = {
   // opt out with an explicit "false". Whatever it says, a release is honored
   // only over a store that enforces space access lists.
   cfcPatternReclassification: "EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION",
+  // Version-3 envelopes are default-off; env-reachable so a process can opt
+  // in with an explicit "true" once every build reading its spaces reads
+  // version 3.
+  cfcLabelTableEnvelopes: "EXPERIMENTAL_CFC_LABEL_TABLE_ENVELOPES",
   // Instance naming is default-off, and reachable programmatically only: one
   // process naming instances binds a parent's children to other documents
   // than the rest of its space does, so no environment may turn it on before
@@ -211,6 +215,11 @@ export const EXPERIMENTAL_FLAG_AUTHORITY = {
   // who may read it, so it is the deployment's decision as the record it
   // reads is.
   cfcPatternReclassification: "server",
+  // Decides the envelope version a persist stores, which every other reader
+  // of the deployment's spaces has to read, so it is the deployment's
+  // decision. The versions hold the same entries, so a client on the other
+  // setting stores a document its peers read alike.
+  cfcLabelTableEnvelopes: "server",
   // Decides the identity a compiled pattern gives a `const`-bound child, so
   // two runtimes on different values bind one parent's children to
   // different documents.

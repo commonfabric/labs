@@ -271,6 +271,39 @@ const readStoredEnvelope = (
     }, policy),
   );
 
+/**
+ * The labels the version-3 envelope stored for `target` holds, by name, or
+ * `undefined` where the document stores no version-3 envelope this build
+ * reads. A writer of a version-3 envelope hands them to the tree writer, so
+ * that each label the stored tree holds keeps its name and no name of the
+ * stored tree is given to another label.
+ *
+ * It returns `undefined` for a stored value it cannot interpret, where
+ * {@link readStoredCfcMetadata} throws: a writer that replaces an envelope
+ * no reader reads has no stored name to keep.
+ */
+export const readStoredTreeLabels = (
+  tx: IExtendedStorageTransaction,
+  target: StoredCfcTarget,
+  policy: StoredCfcReadPolicy,
+):
+  | Extract<StoredCfcMetadata, { version: 3 }>["labelMap"]["labels"]
+  | undefined => {
+  const value = tx.readOrThrow({
+    space: target.space,
+    id: target.id as URI,
+    scope: normalizeCellScope(target.scope),
+    type: target.type ?? "application/json",
+    path: ["cfc"],
+  }, policy);
+  if (!isObjectNotArray(value)) return undefined;
+  // The persist that calls this has read the same envelope, so the check of
+  // a stored one is found done.
+  const stored = interpretedEnvelopes.get(value) ??
+    (isCfcMetadata(value) ? value : undefined);
+  return stored?.version === 3 ? stored.labelMap.labels : undefined;
+};
+
 // Resolved entries by the identity of the stored `labelMap` they came
 // from. Content addressing makes a resolution permanent for the bytes it
 // was computed from — every referenced label verified against its id — so
