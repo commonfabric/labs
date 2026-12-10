@@ -1,0 +1,495 @@
+# Effects and agents
+
+Module 10 of [the compiled row runtime](README.md). It says how a pattern
+reaches anything outside the engine: a fetch, a language model, a mail
+server, a blob store, an agent. It covers sinks and connectors, the outbox, a
+request that a derived value issues, streams to displays, and dialogs and
+agents. Review it with knowledge of the language-model features, the
+connectors, and the agent harness.
+
+## Scope
+
+An _effect_ is anything a sink does because a pattern asked. This module
+fixes how a request leaves, how its response returns, and what `fetch`,
+`generateObject`, `llmDialog`, and `agent` compile to.
+
+It leaves to other modules:
+
+- the surface an author writes, to [Pattern language](02-pattern-language.md);
+- rules, their triggers, and their budgets, to
+  [Queries, views, and rules](07-queries-views-and-rules.md);
+- the `outbox` table and the commit, to
+  [Store and commit](06-store-and-commit.md);
+- every label decision, to [Labels and policy](08-labels-and-policy.md). The
+  questions this module raises for the specification are rows in its
+  [Rulings needed](08-labels-and-policy.md#rulings-needed);
+- the dispatcher's process and its threads, to
+  [Server host](11-server-host.md).
+
+## Design
+
+### Sinks
+
+A _sink_ is a named destination outside the engine. A _connector_ is the
+code that reaches it: it holds a credential or waits on a network. Connectors
+are outside the core. The language-model service
+([provider boundary](../../features/llm-provider-boundary.md)), the fetch
+service ([request deadlines](../../features/fetch-request-deadlines.md)), and
+the blob service are connectors.
+
+A sink's declaration holds:
+
+| Property | Meaning |
+| --- | --- |
+| Name and connector | Which connector handles a request |
+| Request and response types | What the core encodes and decodes at the boundary |
+| Ceiling | The most confidential label a request to this sink may carry |
+| Response label | The integrity and the confidentiality a response carries, beyond what the request carried |
+| Repeatable | Whether issuing a request again changes nothing outside |
+| Idempotency | Whether the sink honors an idempotency key |
+| Budget class and deadline | What a request is charged to, and when it is abandoned |
+
+- **EFFECT-1.** A plan declares each sink it uses by name and types. Which
+  concrete sink a name is bound to in a space is a binding that the
+  installing principal makes, and it is a row like any other binding.
+- **EFFECT-2.** A sink's ceiling is a property of the sink, checked at the
+  boundary. It is not interned as a label class (LABEL-8).
+- **EFFECT-3.** The core holds no credential. The server host adds the
+  credential to a request after the commit that enqueued it is durable.
+- **EFFECT-4.** A response is decoded against the sink's response type where
+  it enters. A response that does not decode is a response of kind `error`.
+  No value of the declared type exists for it.
+- **EFFECT-5.** A check at a sink that cannot parse what it checks refuses.
+- **EFFECT-6.** The only way a function reaches a sink is an effect node the
+  plan declares. The compiler infers each function's effects through the
+  helpers it calls, and the plan verifier checks that the declared effects
+  cover every body. A view or a pure function that reaches a write or a
+  non-repeatable sink is a compile error at the call.
+- **EFFECT-7.** The plan's interface lists, for each sink, which fields can
+  flow into a request to it. A person who installs a pattern can read that
+  list before installing.
+
+### The outbox
+
+An effect request is a row, and its response is a later input. A request
+leaves only from committed state.
+
+A request holds its sink, its payload and the payload's digest, the label of
+the payload, the principal it is issued for, an idempotency key, an expiry,
+and its state.
+
+- **EFFECT-8.** A handler enqueues a request by writing a row to `outbox` in
+  the transaction that commits its other writes. A refused event enqueues
+  nothing.
+- **EFFECT-9.** The payload's label includes the handler's branch label
+  (LABEL-30). The commit check compares it with the sink's ceiling, and a
+  request above the ceiling refuses the event.
+- **EFFECT-10.** The idempotency key is minted by the recipe of DATA-17 from
+  the event's ingress identifier, the site, and the ordinal. An event
+  delivered again produces the same request with the same key.
+- **EFFECT-11.** A request is sent in six steps, each durable before the
+  next:
+
+  1. **Commit.** The request row is durable with the batch that wrote it.
+  2. **Verify again.** At dispatch the dispatcher checks, against current
+     state, that the payload matches its digest, that the payload's label
+     still flows to the sink's ceiling, that the principal's authority and
+     grants still hold, and that the request has not expired or been
+     canceled.
+  3. **Reserve.** An attempt record is written and synced. It binds the
+     endpoint, the payload digest, the authorization, and the idempotency
+     key.
+  4. **Send.** The server host adds the credential and passes the request to
+     the connector.
+  5. **Record.** A create-only egress record is committed: what was sent,
+     where, and how it ended. The record can understate and never overstate,
+     as §8.10.7 requires.
+  6. **Clear and deliver.** The outbox row is cleared and the response enters
+     the space as an event.
+
+- **EFFECT-12.** The state of an attempt is in the database and nowhere else.
+  A dispatcher that starts over the same database continues from what the
+  database says:
+
+  | Found at start | Action |
+  | --- | --- |
+  | A request with no attempt reserved | Dispatch from step 2 |
+  | An attempt reserved, no egress record, the sink honors idempotency keys | Send again with the same key |
+  | An attempt reserved, no egress record, the sink does not | Fence the request. It is not sent again. It is shown to the space's owner for reconciliation, and its response is of kind `unknown`. |
+  | An egress record, the outbox row not cleared | Clear and deliver |
+
+- **EFFECT-13.** A connector that fails or throws is an outcome. It is
+  recorded for the attempt, and the sink's retry policy decides whether a new
+  attempt is reserved.
+- **EFFECT-14.** A response's event has an ingress identifier derived from
+  the request's identifier, so a response delivered twice is one input.
+- **EFFECT-15.** A response carries the sink's declared integrity and never
+  the pattern's. Its confidentiality is at least the request's.
+- **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
+  Canceling a reserved attempt signals the connector and does not change what
+  the egress record says was sent.
+- **EFFECT-17.** A request to a sink leaves on a tick. A sink that can
+  receive, in one wave, data whose label does not flow to it is given a fixed
+  delay, as LABEL-55 states.
+- **EFFECT-18.** Handlers do not wait. A handler that needs a response ends
+  after it enqueues the request, and the response's event runs another
+  handler. Work that would be a long loop in a handler is a sequence of
+  events.
+
+### Requests from derived values
+
+An author writes a fetch or a generation as an expression, and reads its
+result like any other value:
+
+```tsx
+// Shown for illustration only.
+const blurb = generateObject<Blurb>({
+  sink: "writer",
+  prompt: `Describe the ${flavor.name} loaf in one sentence.`,
+});
+
+return <p>{blurb.pending ? "Writing..." : blurb.result?.text}</p>;
+```
+
+It reads as a reactive node. It compiles to three ordinary parts of a plan,
+and the engine has no node kind for it.
+
+1. **A request value.** A derived value: the sink and a typed payload,
+   computed by the operators of any other derived value. Its canonical
+   encoding has a digest.
+2. **A rule.** Its trigger is: the request value has a consumer, and no
+   response row exists for its key. Its handler writes a response row in
+   state `pending` and enqueues the outbox request, in one commit.
+3. **A response relation.** One row per key, holding a state (`pending`,
+   `ok`, `error`, or `unknown`), the value or the error, and when it settled.
+   The expression's value is a left join of the request with this relation.
+
+The key of a response row is the instance, the call site, the digest, the
+label class of the request, and the freshness bucket where the call site
+declares one.
+
+- **EFFECT-19.** A request is issued only while its value has a consumer: a
+  subscriber, a rule, or another view with a consumer, as
+  [Queries, views, and rules](07-queries-views-and-rules.md) defines demand.
+  A value nothing reads issues nothing.
+- **EFFECT-20.** A request value with a consumer and no response row reads
+  as pending. The author's expression never observes the difference between
+  "not yet issued" and "issued and waiting".
+- **EFFECT-21.** A sink used in a derived value is declared repeatable (D14).
+  The compiler rejects a derived value that requests from any other sink,
+  and the plan verifier rejects a plan that does. An effect that changes the
+  outside world is enqueued by a handler: from a person's event, or from a
+  rule with a sponsor.
+- **EFFECT-22.** A request value is computed per label class, like any view.
+  Two label classes that compute the same payload hold separate response
+  rows. A request whose existence is confidential to one person is kept in
+  that person's partition (LABEL-44).
+- **EFFECT-23.** The request's label has to flow to the sink's ceiling. A
+  request that does not is not issued, and its value reads as an error that
+  says so.
+- **EFFECT-24.** The response row is an input. It is logged, it is not
+  recomputed, and reading it again issues nothing. Opening a view a second
+  time does not repeat a generation.
+- **EFFECT-25.** When a request value changes, its digest changes and the
+  value reads the row for the new digest. A request for the old digest with
+  no attempt reserved is canceled. A reserved one completes, and its row
+  stays for a later reader of that digest.
+- **EFFECT-26.** The rule coalesces: within one interval per call site it
+  fires once, for the digest that is current at the end of the interval. A
+  request that changes with every keystroke is issued once the person
+  pauses.
+- **EFFECT-27.** A call site can declare a freshness interval. The key then
+  includes the time divided by the interval, and that bucket is an input of
+  the view. When the bucket changes while the value has a consumer, the rule
+  fires again. With no declared interval a response is reused until it is
+  removed by retention.
+- **EFFECT-28.** A request applied per row, as in a `map` over a list, is
+  one rule over the collection of request values. One firing enqueues the
+  requests of every row that lacks a response, in one commit. No instance and
+  no commit is created per row.
+- **EFFECT-29.** The rule has a budget per call site and label class: fuel,
+  requests per interval, and what the sink charges. A request over budget is
+  not issued, and its value reads as an error that says so.
+- **EFFECT-30.** A response row removed by retention is issued again on the
+  next demand. This is safe because the sink is repeatable.
+
+The rule's commit is a durable write that a read caused, and the sink learns
+that someone looked, and when. Both are the row "a request issued by a
+derived value" in
+[Rulings needed](08-labels-and-policy.md#rulings-needed), and nothing in this
+section is built before that ruling.
+
+### Streaming
+
+A connector can return a response in parts, as a language model returns
+tokens.
+
+- **EFFECT-31.** Parts go from the connector to the server host and from
+  there to the sessions that hold a hole bound to the response, in `stream`
+  messages. No part is committed, no handler runs, and no rule fires. Pattern
+  code reads the response as pending until it settles.
+- **EFFECT-32.** The settled response is one input and one commit.
+- **EFFECT-33.** A session receives parts only if its viewer is cleared for
+  the response's label, which is known when the request is issued. The check
+  runs when the session's hole is mounted and again whenever the space's
+  policy or grant position advances.
+- **EFFECT-34.** Parts are for display only. A handler, a rule, and a derived
+  value cannot read them. The host shows them as text. It does not interpret
+  them as markup or load anything they name.
+- **EFFECT-35.** The server host keeps the parts of an unsettled response in
+  memory, so a session that mounts the hole late receives what has arrived so
+  far. A server restart loses them. The request is then reconciled by
+  EFFECT-12, and viewers see pending.
+- **EFFECT-36.** The client applies parts once per frame.
+
+### Dialogs and agents
+
+A dialog and an agent are patterns in the standard library, written in the
+pattern language and compiled like any other. The engine has no node kind
+for either. An author applies one and reads its outputs, so it looks and acts
+like a reactive node:
+
+```tsx
+// Shown for illustration only.
+const helper = llmDialog({ sink: "assistant", system, tools: { addOrder } });
+
+return (
+  <section>
+    {helper.messages.map((m) => <Bubble {...m} />)}
+    <cf-message-input onSubmit={helper.addMessage} />
+  </section>
+);
+```
+
+A dialog is three things:
+
+- **A messages relation**, owned by the instance. A row is a person's
+  message, the model's message, a tool call, or a tool result, with a state.
+- **A verb**, `addMessage`, whose handler appends a person's message.
+- **A rule.** Its trigger is: the last message is a person's or a tool
+  result, and no turn is pending. Its handler enqueues a request to the
+  model's sink, with a payload built by a pure function over the messages.
+  The response's handler appends the model's message and its tool calls.
+
+- **EFFECT-37.** A turn is issued by a rule's handler, in answer to an
+  event, and never by a derived value. A model's sink need not be repeatable.
+- **EFFECT-38.** A dialog's state is rows. A turn in flight when the server
+  stops is completed once after it starts, by EFFECT-12, with no state held
+  in memory.
+- **EFFECT-39.** An agent is a dialog whose rule continues while the model
+  returns tool calls. Each step is one event. The rule stops at a step
+  budget, at a hop limit, at an error, and when its `stop` verb is called.
+- **EFFECT-40.** The model's response carries the sink's integrity, and its
+  confidentiality is at least that of everything in the prompt. What
+  integrity a model's output has, given what its prompt held, is the
+  specification's to state. This module needs only that it is a label like
+  any other.
+- **EFFECT-41.** A model's output is data. It is decoded against the declared
+  type, and it never becomes a reference (DATA-8). The prompt gives each row
+  the model may name a short handle from a table that belongs to the turn. A
+  tool call that names a handle outside that table is refused.
+- **EFFECT-42.** Each dialog has a budget: turns, steps per turn, and what
+  the sink charges.
+
+### Tools
+
+A tool is something an instance already exports: a verb, to act, or a view,
+to read. The compiler writes each one's description for the model from its
+declared input and result types.
+
+- **EFFECT-43.** A tool call in a model's response becomes an event to the
+  verb. Its ingress identifier is derived from the response's event and the
+  call's ordinal, so a response delivered twice runs each tool once.
+- **EFFECT-44.** What a model may write is decided by integrity, as
+  [writes through a reference](08-labels-and-policy.md#writes-through-a-reference)
+  defines. The write's integrity includes the model's output, as a value
+  that flowed into the write and as the supplier of the reference it is
+  written through. A field that requires a person's authorship refuses the
+  write. A field whose requirement the model's output meets accepts it. A
+  list of permitted tools narrows what the model is offered and grants
+  nothing.
+- **EFFECT-45.** Where a policy requires a person's confirmation, the tool
+  call is stored as a proposal. A person's gesture commits it, as a
+  [trusted action](09-client-and-rendering.md#trusted-actions) where the
+  policy asks for one, and the write then carries that person's integrity.
+- **EFFECT-46.** A tool that reads evaluates a view as the dialog's
+  principal, under a ceiling the dialog declares. The result is a message
+  row, and its label joins the conversation's. A later request to the model
+  has to flow to the sink's ceiling under EFFECT-9. One that does not is
+  refused, and the dialog shows the refusal.
+- **EFFECT-47.** A tool that changes the outside world is a verb whose
+  handler enqueues a request to a sink that is not repeatable. It leaves once
+  through the outbox.
+
+### The agent harness
+
+An agent that runs outside the engine, under
+[the agent harness](../agent-harness/README.md), is a principal with a
+session. It calls verbs and reads views through the protocol a browser uses,
+and the server treats its events as it treats any session's.
+
+- **EFFECT-48.** A pattern starts a harness task by a request to the
+  harness's sink. That sink is not repeatable, so the request comes from a
+  handler.
+- **EFFECT-49.** What the agent writes arrives as events from its own
+  session, with its own principal and integrity. The harness's enforcement of
+  what the agent may observe stays as its specification states.
+
+### Results that are large
+
+- **EFFECT-50.** A response that is large, such as a generated image, is
+  stored by the blob connector. The response row holds a content-addressed
+  reference, a type, and a size. The bytes are not in the row.
+- **EFFECT-51.** A client fetches the bytes from the blob service under the
+  label of the row that references them.
+- **EFFECT-52.** A generation is repeatable and costly, so its response row
+  is kept by default. A reopened view, a retried event, and a restarted
+  server each find the row and issue nothing.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A request is sent with a payload whose label exceeds what the destination may receive | EFFECT-2, EFFECT-9, step 2 of EFFECT-11 | T-EFFECT-1 | C-104 |
+| An attempt in flight is marked in memory only, so a new dispatcher over the same store sends it again | EFFECT-11, EFFECT-12 | T-EFFECT-2 | C-104, A-239 |
+| A transport that throws leaves a request stuck, with no record | EFFECT-13 | T-EFFECT-3 | C-104 |
+| A send of unknown outcome to a sink without idempotency is repeated | EFFECT-12 | T-EFFECT-2 | A-149, A-239 |
+| Requests are enqueued and no dispatcher ever runs | T-EFFECT-17 as an acceptance rule | T-EFFECT-17 | C-104, C-166 |
+| A test's name claims revoked-authority coverage that its body does not have | T-EFFECT-4 states its cases | T-EFFECT-4 | C-104 |
+| A function reaches a write or a sink through a helper, and nothing reports it | EFFECT-6 | T-EFFECT-7 | B-113 |
+| No judgment exists, before a pattern runs, of which data can reach which sink | EFFECT-7 | T-EFFECT-7 | B-053 |
+| A reactive computation performs a durable write or starts outside work with no initiating event, no retry rule, and no durable result | EFFECT-21, EFFECT-24, EFFECT-37, EFFECT-52 | T-EFFECT-5, T-EFFECT-15 | B-114 |
+| A generation runs again each time a view is opened or an event is retried | EFFECT-10, EFFECT-24, EFFECT-52 | T-EFFECT-5, T-EFFECT-15 | B-114 |
+| A long loop in a handler holds the space's sequencer | EFFECT-18, EFFECT-39 | T-EFFECT-12 | A-344 |
+| A stream's clearance is checked when a viewer subscribes and never again | EFFECT-33 | T-EFFECT-10 | C-166 |
+| Streaming is specified against a model of a stream, with no connector, no network, and no frame | T-EFFECT-10, T-EFFECT-17 | T-EFFECT-10 | C-166 |
+| The timing of a request reveals data that does not flow to its sink | EFFECT-17, LABEL-55 | T-EFFECT-8 | A-115 |
+| A sink's ceiling per viewer is interned with data classes, and classes multiply with every set of viewers | EFFECT-2, LABEL-8 | T-LABEL-15 | A-019 |
+| A value with no parsable destination is admitted to a sink | EFFECT-5 | T-EFFECT-1 | C-161 |
+| A response from outside is used with no check of its type | EFFECT-4 | T-EFFECT-14 | B-002 |
+| A sink response, a row per message, or a commit per token is stored as derived state | EFFECT-31, EFFECT-32 | T-EFFECT-10 | A-034 |
+
+## Tests
+
+A connector in these tests is a process on a socket that records what it
+receives. None is a function in the engine's process.
+
+- **T-EFFECT-1. Ceilings.** A request above its sink's ceiling refuses its
+  event. A request that was within the ceiling at commit, and is above it
+  after a label tightens before dispatch, is not sent. A request whose
+  destination cannot be parsed is not sent. The connector records nothing in
+  each case.
+- **T-EFFECT-2. Crash at each step.** The server is killed after each of the
+  six steps of EFFECT-11, and a new process is started over the same
+  database. A sink that honors idempotency keys records one logical request.
+  A sink that does not is sent nothing more, the request is fenced, and its
+  response is `unknown`.
+- **T-EFFECT-3. A failing connector.** A connector that throws, one that
+  times out, and one that closes its socket: each attempt has a recorded
+  outcome, retries follow the sink's policy, and no request is left without a
+  state in the database.
+- **T-EFFECT-4. Authority at dispatch.** Between commit and dispatch: a
+  grant is revoked, the principal loses its role, the request is canceled,
+  and the request expires. In each of the four cases nothing is sent and the
+  response is an error.
+- **T-EFFECT-5. Demand.** With no consumer, zero requests. A consumer
+  appears: one request. A second consumer of the same label class: still
+  one. A consumer of another label class: a second request. The consumer
+  leaves before an attempt is reserved: the request is canceled. The view is
+  opened again after the response: zero requests.
+- **T-EFFECT-6. A request that changes quickly.** Twenty changes to a request
+  value in one second issue the number of requests the coalescing interval
+  allows. The value never shows a response for a digest other than the
+  current one.
+- **T-EFFECT-7. Effects in the wrong place.** A derived value that requests
+  from a sink not declared repeatable fails to compile, and a plan built by
+  hand with that shape is rejected by the verifier. A view that reaches a
+  write through two helpers fails to compile at the call. The interface of a
+  compiled pattern lists each sink with the fields that reach it.
+- **T-EFFECT-8. Paired worlds at a sink.** Two states that differ only in
+  data that does not flow to a sink: the connector records the same requests
+  at the same ticks.
+- **T-EFFECT-9. Per row.** A generation applied to each of 50 rows issues 50
+  requests from one rule firing and one commit, and creates no instance.
+- **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
+  binding counts zero commits and no handler runs. A viewer who is not
+  cleared receives no part. A grant revoked during the stream stops delivery
+  to that viewer. A session that mounts the hole late receives the parts so
+  far. A part that contains markup is shown as text.
+- **T-EFFECT-11. A dialog.** `addMessage` issues one model request. A server
+  restart during the turn completes the turn once. A tool call that names a
+  handle outside the turn's table is refused. In one turn, a tool call that
+  writes a field requiring a person's authorship is refused and one that
+  writes a field the model's output satisfies is accepted. A proposal
+  confirmed by a person's gesture commits with that person's integrity.
+- **T-EFFECT-12. An agent's bounds.** An agent whose model always returns a
+  tool call stops at its step budget. `stop` ends it between steps. Other
+  events to the space commit between its steps.
+- **T-EFFECT-13. A tool that reads.** After a tool reads a row whose label
+  does not flow to the model's sink, the next request to the model is
+  refused, and the dialog shows the refusal.
+- **T-EFFECT-14. Decoding.** A response that does not match the declared
+  type yields a response of kind `error` and no value of that type.
+- **T-EFFECT-15. Once.** A generated image: the view is closed and reopened
+  during generation, the event that started it is delivered again, and the
+  server restarts. The connector records one generation, and the row holds a
+  reference and no bytes.
+- **T-EFFECT-16. Freshness and budget.** With a declared interval, a bucket
+  change with a consumer issues one request, and without a consumer issues
+  none. A call site over its budget issues nothing and reads as an error.
+- **T-EFFECT-17. End to end.** For each connector the product ships, one
+  request goes from a pattern's source through the compiler, the commit, the
+  dispatcher, the connector's process, and back to a hole on a screen in a
+  browser.
+
+## Interfaces to other modules
+
+- [Pattern language](02-pattern-language.md) defines the expressions an
+  author writes for a fetch, a generation, a dialog, and an agent.
+- [Compiler and plan](03-compiler-and-plan.md) emits the three parts of a
+  derived request, the effect declarations, and each tool's description.
+- [Core execution](04-core-execution.md) verifies that declared effects
+  cover bodies and accepts responses through `deliver`.
+- [Data model](05-data-model.md) gives the recipe for request and response
+  identity.
+- [Store and commit](06-store-and-commit.md) owns the `outbox` table, attempt
+  records, egress records, and the ingress identifiers of responses.
+- [Queries, views, and rules](07-queries-views-and-rules.md) defines demand,
+  rules, coalescing, and budgets.
+- [Labels and policy](08-labels-and-policy.md) checks ceilings, labels
+  responses, and decides what a model's output may write.
+- [Client and rendering](09-client-and-rendering.md) carries `stream`
+  messages to holes and hosts confirmations.
+- [Server host](11-server-host.md) runs the dispatcher, holds credentials,
+  and relays streams.
+
+## Rulings needed
+
+This module states no rule of its own. It depends on these rows of
+[Rulings needed](08-labels-and-policy.md#rulings-needed): a request issued by
+a derived value, a rule's event carrying its trigger's label, and writes
+through a reference with the supplier's integrity counted.
+
+## Open questions
+
+- **Who pays for a request that demand triggers.** The rule needs a
+  principal and a budget. The candidates are the principal that installed
+  the instance, the viewer whose demand fired the rule, and a budget the
+  space's owner sets per sink. The owner decides.
+- **The write a read causes.** A viewer's demand produces a commit in the
+  space. Whether that commit is in the space's partition or the viewer's, and
+  what label it carries, waits for the ruling.
+- **What the sink learns.** A sink sees that a request was made and when.
+  For a request per viewer it may also learn who looked. The ruling says
+  whether issuing on demand is acceptable for every repeatable sink or only
+  for sinks a policy names.
+- **The freshness bucket.** Whether buckets are aligned across call sites or
+  offset per call site changes how many requests leave at a boundary, and
+  what their timing reveals.
+- **The coalescing interval** has no default yet.
+- **Retention of response rows**, and what a space pays to keep them.
+- **Parts lost at a restart.** EFFECT-35 shows pending after a restart.
+  Whether a connector can resume a stream is per connector.
+- **Binding a sink.** EFFECT-1 makes the binding a row. What a person sees
+  when a pattern asks for a sink the space has not bound is a product
+  decision.

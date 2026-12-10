@@ -1,0 +1,733 @@
+# Compiler and plan
+
+Module 03 of [the compiled row runtime](README.md). It says how pattern
+source becomes a plan: the compiler's stages, every section of a plan, the
+representation of function bodies, how a plan is identified, what the
+compiler reports, and how the compiler is run over the existing patterns.
+Review it with knowledge of compilers and of the TypeScript compiler's API.
+
+## Scope
+
+The compiler is a TypeScript program in `base/pattern-compiler/`. It runs at
+build time and is not trusted (D16). What it accepts is defined by
+[Pattern language](02-pattern-language.md). What it emits is checked, before
+anything runs it, by the plan verifier in
+[Core execution](04-core-execution.md), which also defines the meaning of
+the function representation through the reference interpreter. This module
+defines the format the two agree on.
+
+What a relation, a reference, and an instance are is in
+[Data model](05-data-model.md). What each operator means and how a query is
+reordered is in [Queries, views, and rules](07-queries-views-and-rules.md).
+What a policy means is in [Labels and policy](08-labels-and-policy.md). What
+a template means on screen is in
+[Client and rendering](09-client-and-rendering.md).
+
+## Design
+
+### Stages
+
+The compiler takes a pattern's modules and its _lock_, and emits one plan
+and a list of diagnostics.
+
+| Stage | What it does | What it can report |
+| --- | --- | --- |
+| 1. Type-check | Runs the TypeScript type checker over the pattern's modules against the authoring types | TypeScript's own errors |
+| 2. Check | Walks every executable body and every declaration, and tests each construct against the language | Every construct outside the language, with its location and a typed rewrite |
+| 3. Resolve | Resolves every call and every special function by the checker's symbols, closes the call graph, converts closures to functions with explicit captures, and infers each function's effects through its helpers | Unresolved calls, captures that change, effects where none are allowed |
+| 4. Lower | Turns declarations into relations and policies, derived values into operators, bodies into the function representation, and JSX into templates | Shapes that have no operator are lowered to the recomputing form, with a cost notice |
+| 5. Derive | Computes each function's declared reads, writes, and effects, each view's inputs, each element's identity, and each label derivation | Untraceable identities, flows that are refused statically |
+| 6. Emit | Encodes the plan canonically and computes its hash | Nothing |
+
+- **PLAN-1.** A stage that reports an error emits no plan. There is no
+  partial plan, no plan with a part left out, and no mode that loads a plan
+  with errors.
+- **PLAN-2.** The compiler reads a pattern's body symbolically. It never
+  runs pattern code, at build time or later.
+- **PLAN-3.** The output is a function of the source modules and the lock.
+  Two runs on two machines, in two directories, give the same bytes.
+- **PLAN-4.** Every name the compiler acts on is a symbol the type checker
+  resolved in its lexical scope. The compiler holds no table of names, and
+  no behavior follows from the spelling of a helper, a type, a relation, or
+  a field, or from the order of declarations.
+- **PLAN-5.** The set of operations that write is defined once, in the
+  authoring types, as the methods of collections, rows, and field
+  references that the standard library table marks as writes. The checker,
+  the effect inference, the lowering, and the census read that one
+  definition.
+- **PLAN-6.** An analysis the compiler performs is consumed by a check or by
+  the plan. An analysis whose result nothing reads is removed.
+- **PLAN-7.** The plan the compiler emits passes the plan verifier. A plan
+  the verifier rejects is a defect in the compiler, and the compiler's test
+  suite runs the verifier on everything it emits.
+
+### The lock
+
+Identifiers that have to stay the same while source changes are kept in a
+_lock_: a file beside the pattern's source, committed with it.
+
+- **PLAN-8.** The lock records the pattern's _lineage_, which is the
+  sequence of plans compiled from one pattern as it changes, and within it
+  an identifier for each relation, each field, each allocation site, each
+  site that applies a sub-pattern, and each exported output, verb, and
+  query.
+- **PLAN-9.** A declaration that is new to the lock gets an identifier
+  derived from the lineage and the declaration's path within the pattern's
+  modules. From then on the lock gives the declaration its identifier, and
+  the path does not. Renaming a field with the lock updated keeps the
+  field's identifier.
+- **PLAN-10.** An identifier that has been in a lock is never given to
+  another declaration. A removed field's identifier stays in the lock as
+  retired.
+- **PLAN-11.** A compile that would change the lock fails unless it is asked
+  to update the lock, and the change to the lock is then part of the
+  reviewed change. A compiler change that would renumber an unchanged
+  pattern fails the same check.
+- **PLAN-12.** A site is identified by the declaration that contains it and
+  its ordinal among the sites of that declaration, and never by a line or a
+  column. Adding a comment or reformatting changes no site.
+
+What a change to the lock does to stored rows is decided by
+[Lifecycle and migration](13-lifecycle-and-migration.md).
+
+### The plan
+
+A plan is one value with these sections. Every section is read by the core,
+and each has a test that runs a plan using it from source to result.
+
+```rust
+struct Plan {
+    header: Header,
+    types: Vec<TypeDef>,
+    relations: Vec<Relation>,
+    inputs: Vec<Input>,
+    queries: Vec<Query>,
+    constants: Vec<Constant>,
+    functions: Vec<Function>,
+    handlers: Vec<Handler>,
+    rules: Vec<Rule>,
+    effects: Vec<EffectNode>,
+    templates: Vec<Template>,
+    sub_plans: Vec<SubPlanUse>,
+    policies: Vec<Policy>,
+    labels: Vec<LabelDerivation>,
+    interface: Interface,
+    debug: Option<DebugInfo>, // outside the hash
+}
+```
+
+| Section | Holds | Read by |
+| --- | --- | --- |
+| Header | The format version, the language version, the execution profile, and the lineage | The loader, which refuses a version or a profile it does not implement |
+| Types | Every row type, record, union, and function signature the plan uses, each once | The verifier, for every edge |
+| Relations | For each row type the pattern owns: its identifier, its kind (record or statement), its scope, its fields, its owner column if it is state owned by a row, its declared policies, whether a row-set read may skip, and the indexes the queries ask for | The store, the verifier |
+| Inputs | For each input: its type, its kind (value, reference, or query), and for a reference the fields the plan reads and the fields it writes through it | Binding, the write check |
+| Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
+| Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
+| Functions | Bodies in the function representation | The reference interpreter, the executor |
+| Handlers | For each handler: its function, its event and result types, its state references, whether it is an exported verb, and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
+| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, and its budget | The rule engine |
+| Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
+| Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings | The client, and the server when it fills a first frame |
+| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
+| Policies | The portable policy representation of every declaration | The kernel |
+| Label derivations | For each operator output column, each element's existence, each handler write, each effect request, and each function result: an expression over the labels of its inputs | The verifier, the executor |
+| Interface | What the plan exports and what it costs | Binding, installation, the gates |
+| Debug | Source locations, names, and the compiler's version | Diagnostics only |
+
+- **PLAN-13.** The header states a format version and the _execution
+  profile_ the plan was compiled for, by its hash. The profile is what
+  [Core execution](04-core-execution.md) defines: the fuel cost table, the
+  limits of a run, the Unicode data version, the time-zone data version,
+  the source of mathematical functions, and the regular-expression dialect.
+  The core refuses to install a plan whose format or profile it does not
+  implement.
+- **PLAN-14.** Every edge between operators, every exported output, every
+  query parameter, and every handler argument carries its type from the
+  types section. A row type names its fields by field identifier, with each
+  field's type and whether it may hold no value. The verifier can therefore
+  check a whole plan, and not one function at a time.
+- **PLAN-15.** A function reads and writes a field by its field identifier.
+  The plan holds no storage position. The store maps identifiers to
+  positions for the stored version of each row
+  ([Store and commit](06-store-and-commit.md)).
+- **PLAN-16.** A convention the core depends on, such as which field of a
+  statement is its subject, is a declared property of the relation. The
+  core never finds a field by its name or by its position.
+- **PLAN-17.** There is one representation of a view, the template, and the
+  server and the client both read it.
+- **PLAN-18.** Every event binding in a template names a handler that is in
+  the plan, with arguments whose types match the handler's event type. A
+  binding to a handler that is not in the plan is a compile error.
+- **PLAN-19.** A plan refers to another plan only by hash, in a sub-plan
+  use. Installing a plan installs the plans it uses. The same sub-plan used
+  at two sites is stored once.
+
+#### Queries
+
+A query is a directed acyclic graph of operators with typed parameters and
+one typed output.
+
+```rust
+struct Query {
+    params: Vec<Param>,          // each supplied by the caller or the core
+    nodes: Vec<Operator>,        // in dependency order
+    output: NodeId,
+    viewer_dependent: bool,
+    inputs: Vec<ViewInput>,      // everything the result depends on
+    identity: ElementIdentity,   // which stored rows an element comes from
+    row_set_mode: RowSetMode,    // strict, or skip where the relation allows
+}
+
+enum Operator {
+    Scan { relation: RelationId },
+    Input { input: InputId },                    // a bound collection or query
+    Lookup { from: NodeId, field: FieldId },     // by reference
+    Filter { from: NodeId, pred: FunctionId },
+    Map { from: NodeId, f: FunctionId },
+    Join { left: NodeId, right: NodeId, on: JoinKeys, kind: JoinKind },
+    Group { from: NodeId, key: FunctionId, aggregates: Vec<Aggregate> },
+    Window { from: NodeId, order: Vec<OrderKey>, offset: Param, count: Param },
+    Union { of: Vec<NodeId> },
+    PerRow { from: NodeId, sub_plan: SubPlanUseId },
+    Apply { of: Vec<NodeId>, f: FunctionId },    // the recomputing form
+}
+```
+
+- **PLAN-20.** The compiler emits operators in the order the source states.
+  It reorders nothing. Reordering is done by the core, under the conditions
+  [Queries, views, and rules](07-queries-views-and-rules.md) gives, so that
+  it is inside what the recomputation test checks. A plan may ask for a
+  query to be maintained incrementally. The verifier accepts the request
+  only for a composition that module admits, and any other query is
+  recomputed.
+- **PLAN-21.** A query parameter is supplied by the caller, or it is
+  _bound by the core_: the viewer, the current date, a time bucket of a
+  stated period, or the owning row of a sub-pattern applied per row. A
+  caller cannot supply a parameter that the core binds.
+- **PLAN-22.** A left join's output type records whether a match existed,
+  apart from the matched row's fields.
+- **PLAN-23.** An order is a list of keys, each a field or a derived column
+  with a direction, followed by row identity as the last key. An order is
+  therefore total.
+- **PLAN-24.** `Apply` passes its input collections to a pure function as
+  arrays. It is the form of every derived value that has no other operator,
+  and it is always correct. The compiler attaches a cost notice to it when
+  an input has no bound.
+- **PLAN-25.** A query's `inputs` list every relation any of its operators
+  or functions reads, directly, through a reference field, or through a
+  binding, with the parameters the core binds: the viewer, the date, and a
+  time bucket. The verifier checks the list against the functions' declared
+  reads.
+- **PLAN-26.** A query's `identity` says, for each element of its output,
+  which stored rows the element came from: the input row for a filter, a
+  map, or a window, the pair for a join, and the grouping value for a group.
+  A query that feeds a `PerRow` with state and has no such trace is a
+  compile error ([Data model](05-data-model.md#state-owned-by-a-row)).
+- **PLAN-27.** A read that asks to skip withheld rows over a relation whose
+  type does not allow it is a compile error. The compiler checks every
+  relation the read reaches, on either side of a join, whatever the
+  relation's kind.
+
+#### Lowering derived values
+
+The compiler recognizes these shapes. A shape it does not recognize becomes
+an `Apply`.
+
+| Source shape | Operator |
+| --- | --- |
+| `rows.filter(p)` | `Filter`. Where `p` compares a field with a parameter or a captured value, the core can serve it from an index. |
+| `rows.map(f)` | `Map` |
+| `rows.find(p)` | `Filter`, then a `Window` of one in the collection's order. The result may be absent. |
+| `rows.some(p)`, `rows.every(p)`, `rows.includes(x)` | `Group` with an existence aggregate |
+| `rows.length`, `rows.filter(p).length` | `Group` with a count |
+| A count, a sum, a minimum, or a maximum of a filtered collection inside a `map` over another collection, where the filter compares a field with the outer row | `Group` on that field, left-joined to the outer collection, with the aggregate's value for an empty group |
+| `rows.reduce((sum, r) => sum + r.n, zero)` over `bigint` or decimal | `Group` with a sum. A sum of `number` is an `Apply`, because adding and removing floating-point terms does not give the value a fresh sum gives. |
+| `rows.toSorted(compare).slice(a, b)`, where `compare` compares fields in turn | `Window` |
+| `rows.slice(a, b)` | `Window` in the collection's order |
+| `row.field.other`, where `field` is a reference | `Lookup` |
+| `outer.flatMap((o) => inner.filter((i) => i.key === o.key))`, and a `find` on equality inside a `map` | `Join` |
+| `[...a, ...b]`, `a.concat(b)` | `Union` |
+| `rows.map((row) => <Sub ... />)`, and a pattern applied inside `map` | `PerRow` |
+| A call of an input typed as a function from parameters to rows | `Input`, with the arguments as its parameters |
+
+- **PLAN-28.** A recognized shape and its `Apply` form give the same value
+  for every input. The compiler's tests run both on generated rows and
+  compare them.
+- **PLAN-29.** A derived value that reads the viewer is a query with the
+  viewer as a bound parameter and is marked `viewer_dependent`. The part of
+  it that does not read the viewer is a separate query, so the core can
+  share that part across viewers.
+
+### The function representation
+
+A function body is carried in a typed form with structured control flow.
+Its meaning is the reference interpreter's
+([Core execution](04-core-execution.md)).
+
+```rust
+struct Function {
+    kind: FunctionKind,       // Pure, or Handler
+    params: Vec<TypeId>,
+    result: TypeId,
+    locals: Vec<TypeId>,      // mutable, each with one type
+    body: Block,
+    reads: Vec<FieldUse>,     // relation and field
+    writes: Vec<FieldUse>,
+    creates: Vec<RelationId>,
+    removes: Vec<RelationId>,
+    effects: Vec<EffectNodeId>,
+    sends: Vec<HandlerRef>,
+    context: ContextUse,      // which context values a handler reads
+    calls: Vec<FunctionId>,
+}
+
+enum Type {
+    Bool, Number, Int, Decimal { scale: u8 }, String, Bytes,
+    Principal, Time, Date, Opaque, Unit,
+    Enum(Vec<String>),                 // a union of string literals
+    Record(Vec<(FieldName, TypeId)>),
+    Array(TypeId),
+    Optional(TypeId),
+    Union(Vec<(Tag, TypeId)>),
+    Row(RowTypeId),                    // a reference to a row
+    FieldRef(RowTypeId, FieldId),
+    Collection(RowTypeId),
+    QueryRef(SignatureId),
+    Map(TypeId, TypeId), Set(TypeId),  // local to one function
+}
+```
+
+- **PLAN-30.** Every instruction that produces a value produces one value,
+  with one static type, and that value is never redefined. A value that
+  differs by path is a parameter of the block where the paths meet, and the
+  parameter has a type. This is the only way two paths give one value.
+- **PLAN-31.** Every block, `if`, `switch`, and loop states the types of
+  the values that enter it and the types of the values it gives. A branch
+  states its target, and its arguments have the target's types. A function
+  is therefore verified in one forward pass, with no fixed point.
+- **PLAN-32.** Control flow is structured: a block, a two-armed `if`, a
+  `switch` on an enum or a union tag, a loop, a branch to an enclosing block
+  or loop, a return, and a fault. There is no jump to an arbitrary
+  instruction. Every construct of the source that chooses a path lowers to
+  one of these: `if`, the conditional operator, `&&`, `||`, `??`, optional
+  chaining, `switch`, every loop, `break`, `continue`, an early `return`,
+  and `throw`.
+- **PLAN-33.** A local is a mutable slot with one type. It is read and
+  written by `local.get` and `local.set`, and the verifier checks that it is
+  assigned on every path before it is read. Locals carry the variables a
+  source function reassigns.
+- **PLAN-34.** A record, a string, and an array received as an argument or
+  read from a row are immutable values. An array, a `Map`, or a `Set` that a
+  function creates is mutable inside that run. Returning it, writing it to a
+  row, or passing it to a call that keeps it copies its contents, so nothing
+  mutable outlives the run that created it or is shared between two runs.
+- **PLAN-35.** The representation has no function values. A closure in the
+  source becomes a function with its captured values as leading parameters.
+  A call names its target by index, and the plan's call graph is in the
+  functions' `calls`.
+- **PLAN-36.** No instruction turns a string, a number, or bytes into a
+  reference. A reference enters a function as a parameter, as the result of
+  reading a row or a query, or as the result of creating a row.
+- **PLAN-37.** A `Pure` function contains no instruction that writes,
+  creates, removes, sends, enqueues, or reads the context. The viewer, the
+  date, and a time bucket reach a pure function as arguments, from the
+  bound parameters of the query that calls it. A `Handler` function may
+  contain every instruction.
+- **PLAN-38.** Each numeric type has its own instructions. No instruction
+  takes operands of two numeric types. A conversion is its own instruction,
+  and one that can lose information states what it does: fault, round by a
+  stated rule, or saturate.
+
+The instructions, by group:
+
+| Group | Instructions |
+| --- | --- |
+| Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
+| Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
+| Booleans | `not`, and comparison. `&&` and `||` are control flow. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression is named by its index in the constants section. |
+| Records | `record.new`, `record.get`, `record.with` |
+| Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
+| Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
+| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.set`, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
+| References | `ref.eq`. `row.get(row, field)` and `row.exists(row)` read through a row reference. `field.get(ref)` reads through a field reference. |
+| Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
+| Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
+| Events and effects | `send(handler, event)`, `enqueue(effect, request)` |
+| Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
+| Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `local.get`, `local.set`, `call(function, args)` |
+
+- **PLAN-39.** `fault(reason)` ends the run with the fault "failed
+  assertion", which is one of the fixed faults that
+  [Core execution](04-core-execution.md) lists. It is what `throw` lowers
+  to. The reason is a string value and is an observation with a label.
+- **PLAN-40.** An `if`, a `switch`, or a loop may carry a _narrowing
+  list_: every value and local that any of its arms assigns. It is a request
+  to end the branch's contribution to the branch label where the construct
+  ends, and the verifier accepts it only when the list is complete on every
+  path (LABEL-31). A construct with no list keeps the reference rule.
+- **PLAN-41.** A handler's reads see the state its predecessors in the batch
+  left, with its own writes applied. Its writes, the identifiers it mints,
+  the order keys it takes, the events it sends, and the effects it enqueues
+  are staged, and they take effect together when the run ends without a
+  fault. A fault discards all of them.
+- **PLAN-42.** A run is not suspended and resumed. A function is entered
+  once and runs to its result or its fault inside the core, and rows it
+  needs that are not in memory are loaded inside the same entry. No state of
+  a run has to be kept across a return to the host.
+- **PLAN-43.** Fuel is charged at fixed points: on entering a block, for the
+  instructions in it up to the next control instruction; on each iteration
+  of a loop; on each call; and inside a library operation or a query, by the
+  bytes or rows it processes. The cost of each instruction is a table in the
+  execution profile. A run with the same inputs is charged the same fuel in
+  both builds.
+- **PLAN-44.** Recursion is permitted and is bounded by fuel and by a call
+  depth in the execution profile.
+
+### Label derivations and declared effects
+
+- **PLAN-45.** For each function the compiler emits, and the verifier
+  checks, the fields it reads and writes, the relations it creates rows in
+  and removes rows from, the effects it enqueues, the handlers it sends to,
+  and the context values it reads. Each is the union over the function's
+  body and the functions it calls.
+- **PLAN-46.** For a handler, the declared writes through each input
+  reference are the writes the plan states for that input
+  ([Labels and policy](08-labels-and-policy.md#writes-through-a-reference)).
+- **PLAN-47.** A label derivation is an expression over labels:
+
+  ```rust
+  enum LabelExpr {
+      Declared(PolicyId),          // a declared policy
+      Param(u32),                  // the label of an argument
+      Field(RelationId, FieldId),  // the label of a field that is read
+      Existence(RelationId),       // the label of whether a row exists
+      Context(ContextValue),
+      Join(Vec<LabelExpr>),
+      Dynamic,                     // computed by the reference rule
+  }
+  ```
+
+- **PLAN-48.** For a query, the derivation of each output column is kept
+  apart from the derivation of each element's existence and order. The
+  second joins the labels of every predicate, join key, order key, and
+  reference followed
+  ([Labels and policy](08-labels-and-policy.md#projections)).
+- **PLAN-49.** A derivation the compiler cannot state exactly is `Dynamic`.
+  The compiler never emits a derivation narrower than the join of what the
+  function reads in order to pass a check. Whether a static derivation is
+  accepted is the verifier's decision and not the compiler's.
+- **PLAN-50.** Every declaration of policy in the source reaches the
+  policies section as the portable policy representation, with every atom
+  parameter, every alternative of a clause, and each of authorship,
+  represented principal, and authorized writers as its own entry. A
+  declaration the compiler cannot carry exactly is an error.
+
+### The interface
+
+The interface is what another plan, a binding, or an installation needs to
+know about a plan without reading its body.
+
+- **PLAN-51.** The interface lists each exported output with its row type
+  and its label derivation, each exported query with its parameters, each
+  verb with its event type, its result type, its declared effects, and the
+  requirements a caller has to meet, and each minimum interface the plan
+  provides.
+- **PLAN-52.** For each exported query and each verb, the interface states
+  counts of work: whether its work grows with the rows returned, with the
+  changes since the last read, or with the size of a relation; the number of
+  reference hops; the number of other spaces it reads; and the number of
+  sequential round trips a client needs before its first result, which is
+  one.
+- **PLAN-53.** A count that grows with the size of a relation appears in the
+  interface, so a gate can refuse a plan that has one on a path with a
+  target.
+- **PLAN-54.** Two versions of a plan are compared by their interfaces.
+  Whether an upgrade keeps the promises of the earlier version is computed
+  from the two, as
+  [Designing verbs so they can change](../../plans/verb-evolution.md) asks.
+
+### Plan identity
+
+- **PLAN-55.** A plan has one canonical encoding, specified with the `ir`
+  crate and independent of any compiler: sections in a fixed order, lists in
+  the order this module gives them meaning, maps sorted by key bytes, each
+  integer in one minimal form, each `Number` constant as its bits, and
+  strings as UTF-8 with no normalization. A decoder refuses bytes that are
+  not canonical.
+- **PLAN-56.** A plan's identity is the SHA-256 hash of the canonical
+  encoding of every section except `debug`. It covers what executes, the
+  policies, the interface, the format version, and the execution profile.
+- **PLAN-57.** The hash does not cover a file name, a file path, a
+  diagnostic, a comment, a source location, or the compiler's version. The
+  same source compiled under two paths has one hash.
+- **PLAN-58.** The core computes the hash of a plan when it installs the
+  plan and whenever it loads it from a store. It uses a plan only under the
+  hash it computed. A hash that arrives with a plan is a claim and is
+  compared, never trusted.
+- **PLAN-59.** Nothing in a plan is called signed unless it carries a
+  signature that something verifies. Trust in a plan is a statement by a
+  principal over the plan's hash, and it is evaluated by the kernel.
+- **PLAN-60.** Debug information is a separate section with its own hash,
+  linked to the plan by the plan's hash. A plan runs the same with it and
+  without it.
+
+### Diagnostics
+
+A diagnostic is an error or a notice. An error stops the build. A notice
+reports a cost and does not.
+
+| Class | Reported when | Kind |
+| --- | --- | --- |
+| Outside the language | A statement, an expression, a declaration, or a JSX form is not in the language | Error |
+| Unsupported method | A standard-library member is not in the table | Error |
+| Unresolved type | A type is `any`, is not resolved, or is asserted without proof | Error |
+| Unresolved name | A call, an identifier, a field, a component, or an event target does not resolve | Error |
+| Unresolved policy | A policy value does not resolve to a constant, or cannot be carried exactly | Error |
+| Mixed numbers | An operation has operands of two numeric types | Error |
+| Ambiguous absence | A field that may hold no value is read through a row that may not exist | Error |
+| Write to a copy | An assignment to a binding destructured from a row | Error |
+| Built identity | A reference would be made from data, or `issuer` or an identifier is assigned | Error |
+| Effect in a derived value | A derived value, directly or through a helper, writes, sends, or enqueues an effect that is not repeatable | Error |
+| Clock or randomness | `Date.now`, `Math.random`, or a timer anywhere; the event's time read in a derived value | Error |
+| Changing capture | A closure captures a variable assigned after the closure is created | Error |
+| Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
+| Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
+| Refused flow | A flow whose two labels are both static is not allowed | Error |
+| Lock change | The compile would change the lock | Error, unless asked to update |
+| Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
+| No index | A filter or an order has no index to serve it | Notice |
+
+- **PLAN-61.** Every path through the compiler's lowering ends in an emitted
+  node or in an error with a location. No path returns a placeholder: not
+  an empty string, not a null constant, not a default operand, not the left
+  operand of an operator it does not know, not a guessed field position,
+  not a different target, and not a fixed value for the time.
+- **PLAN-62.** The lowering is written so that the TypeScript compiler
+  checks this: each switch over syntax kinds is exhaustive, and its default
+  arm has the type of an error.
+- **PLAN-63.** An error names the construct, gives the file, line, and
+  column, and where one exists gives the typed rewrite that is in the
+  language.
+- **PLAN-64.** A notice is recorded in the plan's interface as a count of
+  work, so it is visible to whoever installs the plan and not only to
+  whoever compiled it.
+- **PLAN-65.** A JSX attribute, a JSX child, and an event binding are held
+  to the same rule as a function body. A style object, an event other than
+  a click, and a handler with a block body are each lowered completely or
+  are errors.
+- **PLAN-66.** There is no node that stands for code the compiler could not
+  lower, and no option of the core that loads a plan with such a node.
+
+### The checker
+
+Stage 2 is also a program of its own, the _checker_. It needs no engine and
+is the first part of the compiler to exist.
+
+- **PLAN-67.** The checker and the compiler's stage 2 are the same code. A
+  module the checker accepts is a module whose every body the lowering
+  accepts.
+- **PLAN-68.** The checker reports every construct outside the language in
+  one run, each with its location, its class, and its typed rewrite.
+- **PLAN-69.** The checker's result for a module is accepted or rejected as
+  a whole. A module is accepted when every body reachable from its pattern
+  is accepted. Counts per function are reported beside the count of whole
+  modules and never in its place.
+- **PLAN-70.** A test of the checker compares its verdict with the result of
+  compiling and running the same input. No test pins a verdict on input the
+  lowering cannot compile.
+
+### The census
+
+The census is the checker, and where a module is accepted the whole
+compiler, run over every pattern that `deno task cfcheck` compiles.
+
+- **PLAN-71.** The census has no classifier of its own. Its figures are
+  counts of the compiler's own results.
+- **PLAN-72.** The census counts each executable body exactly once,
+  including a handler or a derived value declared inside a pattern
+  function. A test asserts the total against an independent count of the
+  bodies in a fixture.
+- **PLAN-73.** The census fails when it is given no files, and its report
+  states which directories it read.
+- **PLAN-74.** The census reports, per module: accepted or rejected; each
+  rejected construct by class; keys built from strings; lists encoded in
+  strings; handlers that take identity, time, or clearance from an event;
+  fields redirected after the fact that their owner's types do not declare
+  as references; handlers that write a field they were passed; sub-patterns
+  with state applied to a derived collection; and standard-library members
+  used and not supported.
+- **PLAN-75.** For each accepted module the census runs the plan verifier
+  and the plain-evaluation test, so "accepted" means the plan runs and
+  agrees with its source.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A construct the compiler does not know becomes a null, an empty string, or nothing, and the compile reports no error | PLAN-1, PLAN-61, PLAN-62 | T-PLAN-1, T-PLAN-2 | C-019, C-020, C-031 |
+| An unknown field on a row is given a storage position by hashing its name | PLAN-15, PLAN-61 | T-PLAN-1 | C-021 |
+| An unknown operator returns its left operand, and a call on an unknown receiver is applied to another relation | PLAN-61 | T-PLAN-1 | C-022, C-023 |
+| A clock read with no binding becomes a fixed constant | PLAN-61, the "Clock or randomness" diagnostic | T-PLAN-1, T-LANG-15 | C-024, A-002 |
+| JSX values and event attributes the compiler does not know are dropped, and an imported component becomes an empty element | PLAN-18, PLAN-65 | T-PLAN-9 | C-025, B-111 |
+| An object literal evaluates to its last property, and a helper with an early return becomes a null | PLAN-32, PLAN-61 | T-PLAN-1 | C-026, C-027 |
+| An existing pattern compiles with no diagnostics into a plan with no handlers, and its buttons name handlers that do not exist | PLAN-1, PLAN-18, PLAN-75 | T-PLAN-2, T-PLAN-9 | C-028, C-029 |
+| A partly implemented input form emits functions with nothing that uses them | PLAN-1, PLAN-67 | T-PLAN-2 | C-030 |
+| A fallback node stands for code that nothing executes, and whether a plan runs depends on a mode | PLAN-66 | T-PLAN-2 | C-032, B-032, A-086, A-087 |
+| The compiler's check for writes in derived values misses some write methods, so it passes a plan the verifier refuses | PLAN-5, PLAN-7 | T-PLAN-8 | C-033, B-034, A-001 |
+| A coverage figure comes from a second classifier that never calls the compiler | PLAN-67, PLAN-71, PLAN-75 | T-PLAN-12 | C-034, C-035, B-037, B-136, A-093 |
+| The census resolves names through a per-file table, classifies a write by its method name, reports 100 percent for no input, and skips nested bodies | PLAN-4, PLAN-5, PLAN-72, PLAN-73 | T-PLAN-12 | B-035, B-036, B-038, B-039 |
+| Compiler tests check the shape of the output and never run it | PLAN-28, PLAN-70, PLAN-75 | T-PLAN-2, T-PLAN-3 | C-036 |
+| Constructs outside the language have almost no tests | PLAN-61 | T-PLAN-1 | C-037 |
+| "No application knowledge in the engine" is tested by a list of forbidden words | PLAN-4 | T-PLAN-4, T-PLAN-11 | C-038, A-022 |
+| The compiler supports what the example patterns use and nothing else | PLAN-28 | T-PLAN-1, T-PLAN-11 | C-039 |
+| The plan's hash covers a file name and diagnostics, is canonical only for one compiler, and is never recomputed | PLAN-55 to PLAN-58 | T-PLAN-5, T-PLAN-6 | C-040, C-063 |
+| A plan called signed carries no signature | PLAN-59 | T-PLAN-6 | C-040, A-071 |
+| A plan has no format version, and its execution profile is a placeholder | PLAN-13 | T-PLAN-6 | C-041, A-095 |
+| The check on skipping withheld rows looks at one kind of relation, or at the wrong side of a join | PLAN-27 | T-PLAN-7 | C-042, A-003 |
+| The compiler computes an analysis that nothing reads, and derives no output label | PLAN-6, PLAN-47, PLAN-48 | T-PLAN-10 | C-043 |
+| A projection runs on every row before a window keeps fifty | PLAN-20, and the reordering in [Queries, views, and rules](07-queries-views-and-rules.md) | T-PLAN-3 | C-044 |
+| A plan section is emitted and nothing reads it | The plan's table of sections | T-PLAN-14 | C-045 |
+| A construct that chooses a path on a confidential value is lowered without the branch being recorded | PLAN-32, and the branch label in [Labels and policy](08-labels-and-policy.md#labels-inside-a-function) | T-PLAN-13 | B-028 |
+| A policy given through a constant the compiler cannot resolve is left out | PLAN-50, the "Unresolved policy" diagnostic | T-PLAN-10 | B-029 |
+| A mixed integer and floating-point operation has an operand replaced by zero | PLAN-38, PLAN-61 | T-PLAN-1 | B-030 |
+| A pattern's own type alias, a helper's name, a relation's name, or the first integer field selects compiler behavior | PLAN-4, PLAN-16 | T-PLAN-4 | B-031, B-033, C-140 |
+| Three policy wrappers become one flag, and others are treated as transparent | PLAN-50 | T-PLAN-10 | B-056, B-057, B-055 |
+| The verifier can check only one function, because the plan carries no row types across edges | PLAN-14, PLAN-15 | T-PLAN-8 | B-048, C-047 |
+| The representation is called single-assignment and redefines registers, so a value keeps an old label across an arm that did not assign it | PLAN-30, PLAN-33 | T-PLAN-13 | C-048, B-049 |
+| The representation does not say what a suspended read or a retry preserves | PLAN-41, PLAN-42 | T-PLAN-15 | B-049 |
+| An effect reached through a helper is not declared | PLAN-45 | T-PLAN-8 | B-113 |
+| A view has two encodings, and its readers disagree about which is used | PLAN-17 | T-PLAN-9 | C-156 |
+| A field's meaning changes when a declaration moves, or a compiler change renumbers a pattern | PLAN-8 to PLAN-12 | T-PLAN-16 | A-193 |
+| A cost that grows with a relation is accepted without anyone seeing it | PLAN-24, PLAN-52, PLAN-53, PLAN-64 | T-PLAN-17 | A-062, A-076 |
+| A language restriction is adopted that gives the runtime no static knowledge | PLAN-45, PLAN-25, PLAN-26 | T-PLAN-8 | A-029 |
+
+## Tests
+
+- **T-PLAN-1. Every construct lowers or is an error.** For each syntax kind
+  of TypeScript and JSX, and each member of the standard-library types,
+  there is a fixture. The fixture compiles and passes plain evaluation, or
+  it fails with an error of the stated class at the stated location. A
+  generator of well-typed programs runs the same test on programs nobody
+  wrote. The fixtures include an array literal, element access, a `switch`,
+  a `try`, a closure, an unknown method, an object literal, a helper with an
+  early return, `1 + 0.5`, and a mixed `number` and `bigint` sum.
+- **T-PLAN-2. The corpus.** Every pattern `deno task cfcheck` compiles is
+  given to the compiler. Each is rejected with errors, or its plan passes
+  the verifier and plain evaluation. No pattern compiles to a plan that
+  does not run.
+- **T-PLAN-3. Shapes equal recomputation.** For each row of the lowering
+  table, the recognized operator and the `Apply` form of the same source
+  give the same rows, order, and labels on generated collections.
+- **T-PLAN-4. Renaming and reordering.** Renaming every helper, type alias,
+  row type, and field (with the lock updated), and reordering every
+  declaration, gives a plan with the same behavior on a generated sequence
+  of events. Giving a pattern's own type the spelling of a policy type
+  changes nothing.
+- **T-PLAN-5. Determinism.** The same source and lock compiled in two
+  directories on two machines give identical bytes. Adding a comment or
+  moving the file gives the same hash. Changing one instruction gives
+  another.
+- **T-PLAN-6. Identity at load.** A plan whose bytes were changed after
+  hashing, a plan with a non-canonical encoding, a plan with an unknown
+  format version, and a plan with an unknown execution profile are each
+  refused at installation. A plan runs the same with and without its debug
+  section.
+- **T-PLAN-7. Skipping.** A read that skips over a relation that forbids it
+  fails to compile when the relation is a record, when it is a statement,
+  and when it is on either side of a join.
+- **T-PLAN-8. The verifier agrees.** Every plan the compiler emits in these
+  tests passes the plan verifier. For each declared read, write, creation,
+  effect, and send, a fixture that reaches it only through two levels of
+  helper declares it. A fixture with a write in a derived value fails in
+  the compiler, with each write method in turn.
+- **T-PLAN-9. Views.** An unresolved component, an unsupported event
+  attribute, a handler with a block body, and a style object each compile
+  completely or fail with an error. Every event binding in every emitted
+  template names a handler in the plan. The server's first frame and the
+  client's rendering of one template show the same elements.
+- **T-PLAN-10. Policy and labels.** For each CFC authoring type, a fixture
+  compiles to the expected canonical policy. A policy through an unresolved
+  constant fails. Each query's membership derivation includes the labels of
+  its predicates, join keys, and order keys.
+- **T-PLAN-11. A pattern from outside.** A set of patterns written by a
+  tester from this specification alone, with no knowledge of the compiler's
+  source, compiles and passes plain evaluation, or fails with errors the
+  specification predicts. Changing only a ranking term in a pattern's
+  source, with the same stored rows and the same core, changes the order
+  the view returns.
+- **T-PLAN-12. The census.** On a fixture with a known number of bodies,
+  including nested ones, the census counts each once. On no files it fails.
+  Its counts equal the counts of the compiler's results on the same files.
+- **T-PLAN-13. Branches.** For each construct of PLAN-32, a handler that
+  chooses a path on a field the caller may not read, and then writes,
+  returns, or faults, passes the paired-worlds test. A local assigned in
+  only one arm of such a branch passes it as well.
+- **T-PLAN-14. Sections.** For each section of the plan, a pattern that uses
+  it is compiled, installed, and run to a result that depends on the
+  section.
+- **T-PLAN-15. Staging.** A handler that creates three rows, sends an event,
+  enqueues an effect, and then faults leaves no row, no identifier, no
+  event, and no effect. The same handler, retried as the same event, mints
+  the same identifiers.
+- **T-PLAN-16. The lock.** Renaming a field without updating the lock fails.
+  With the lock updated, stored rows read under the new name. A removed
+  field's identifier is not given to a new field. Reformatting a module
+  changes no site.
+- **T-PLAN-17. Costs.** A derived value with no recognized shape over an
+  unbounded collection compiles with a notice, and the plan's interface
+  states that its work grows with the relation.
+- **T-PLAN-18. Compile time.** The results script reports the time to
+  compile and to verify each workload pattern, cold and after a one-line
+  change, at one commit.
+
+## Interfaces to other modules
+
+- [Pattern language](02-pattern-language.md) defines what the compiler
+  accepts.
+- [Core execution](04-core-execution.md) defines the meaning of the function
+  representation, the verifier's checks, fuel, and the operation library
+  that `lib` instructions name. The `ir` crate holds the plan's types and
+  its canonical encoding.
+- [Data model](05-data-model.md) defines relations, references, instances,
+  bindings, and the identity of an element.
+- [Store and commit](06-store-and-commit.md) stores plans in the `plans`
+  table and maps field identifiers to stored positions.
+- [Queries, views, and rules](07-queries-views-and-rules.md) defines each
+  operator, reorders queries, and checks a view's inputs.
+- [Labels and policy](08-labels-and-policy.md) defines the portable policy
+  representation and decides whether a static derivation is accepted.
+- [Client and rendering](09-client-and-rendering.md) defines the template.
+- [Effects and agents](10-effects-and-agents.md) defines effect nodes.
+- [Lifecycle and migration](13-lifecycle-and-migration.md) defines what a
+  change to the lock does and compares two interfaces.
+- [Verification](14-verification.md) defines plain evaluation and the
+  paired-worlds test.
+
+## Open questions
+
+- **Where the lock lives and what a lineage is.** PLAN-8 puts one lock
+  beside a pattern's source. How a lineage is named, and how a pattern that
+  is copied starts a new one, has to agree with
+  [Data model](05-data-model.md) and
+  [Lifecycle and migration](13-lifecycle-and-migration.md).
+- **The canonical encoding's byte format.** PLAN-55 states its properties.
+  The format itself is written with the `ir` crate.
+- **Structured control flow against a flat form.** PLAN-32 chooses
+  structured control because a branch's extent is then explicit, which the
+  verifier and a later compiler to WebAssembly both use. A flat form with
+  basic blocks would be smaller to decode.
+- **Mutable local arrays.** PLAN-34 keeps JavaScript's meaning for an array
+  a function creates and mutates. Whether two names for one such array
+  inside a run are worth supporting is for the survey.
+- **Whether a notice has to be acknowledged.** A cost notice does not stop a
+  build. A gate on the interface's counts may be enough.
+- **How much of the lowering table is needed.** Each row is one more thing
+  to keep equal to recomputation. Rows are added when a count of work on a
+  workload requires them.
+- **Compile time.** No target is set here. A target, if one is needed,
+  belongs in [Targets and measurement](01-targets-and-measurement.md).
+- **Reuse of the existing transformers.** The compiler needs the TypeScript
+  type checker, as the transformers in `base/ts-transformers` do. Which of
+  their analyses it shares is decided when the checker is written.

@@ -1,0 +1,146 @@
+# The language lane
+
+Part of [the implementation plan](README.md). It runs beside milestones 0 to
+6 and needs no engine. It settles the pattern language by writing the hardest
+existing patterns in it and by checking every existing pattern against it.
+It emits no plans. Lowering to plans is [M7](m7-compiler.md), which starts
+after Gate A.
+
+Specification:
+[Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md),
+and the checker part of
+[Compiler and plan](../../specs/compiled-row-runtime/03-compiler-and-plan.md).
+
+## Why this runs early
+
+The language is the part of this design that authors live with, and the part
+most easily made too small. A pattern that has to encode a list as a string,
+build its own key, or name a helper a certain way so the compiler notices it
+is a sign that the language is missing something. Those signs appear when
+real patterns are written in it, and they cost nothing to find before a
+compiler exists.
+
+## Work packages
+
+L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1 and
+L.4. L.6 can start with L.2. L.7 needs L.1 and
+[M3](m3-one-vote.md).
+
+### L.1 Four patterns written in the language
+
+- [ ] **Goal.** Lunch Poll, a FabriChat room with its message rows, Home,
+      and Topics exist as source files in the proposed language, each with a
+      list of what it needed from the language and what it could not say.
+- **Read first.** Pattern language, all of it.
+  [Data model](../../specs/compiled-row-runtime/05-data-model.md):
+  collections, state owned by a row, where a value comes from. The lessons
+  the Pattern language module's failure table cites.
+- **Files owned.** `base/pattern-language/survey/`, one directory per
+  pattern, with the source and a `NEEDS.md`.
+- **Rules.** No key is built from strings. No list is encoded in a string.
+  No helper has a name the compiler is expected to recognize. Every
+  authorization decision of the original is present: who may act, who may
+  see, and what a person who has not joined can do. Identity, time, and the
+  acting principal come from the event's context and never from an argument.
+- **Tests.** Each file type-checks against the authoring types of L.2 with
+  the ordinary TypeScript compiler.
+- **Out of scope.** Running them.
+- **Done when.** Each `NEEDS.md` lists every construct the pattern used, by
+  kind, and every place the author wanted something the language lacks.
+
+### L.2 The authoring types
+
+- [ ] **Goal.** `base/pattern-language/` exports the types and functions an
+      author imports: the pattern and handler functions, the scope and
+      default wrappers, statements, field references, and the policy types.
+      They are declarations only.
+- **Read first.** Pattern language: declarations by type, policy in types.
+  [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#policy-representation).
+- **Files owned.** `base/pattern-language/`.
+- **Tests.** Type-level tests: "either of two tasters, until Friday" is
+  expressible as one clause with two alternatives and a separate expiry;
+  authorship, represented principal, and authorized writer are three
+  distinct types; an integrity requirement carries typed parameters.
+- **Done when.** The package is a workspace member, and L.1's sources import
+  only from it.
+
+### L.3 The strict checker
+
+- [ ] **Goal.** A checker in `base/pattern-compiler/` reads a pattern's
+      source with the TypeScript type checker and reports every construct
+      outside the language, with its location and the typed rewrite that
+      would bring it in.
+- **Read first.** Compiler and plan: stages, diagnostics, the checker.
+  Pattern language: typing rules, the standard library table, what is
+  excluded.
+- **Files owned.** `base/pattern-compiler/src/check/` and its tests.
+- **Tests.** One fixture per rule, accepted and rejected. A fixture that
+  renames every helper and reorders every declaration gets the same report.
+  A policy value given through a constant that does not resolve is reported.
+- **Out of scope.** Lowering. The checker produces no plan.
+- **Done when.** L.1's four patterns pass with no report.
+
+### L.4 The census
+
+- [ ] **Goal.** The checker has run over every pattern that
+      `deno task cfcheck` compiles, and a record says how large the rewrite
+      is.
+- **Read first.** Compiler and plan: the census.
+- **Role.** Measurer for the run; an implementer for the script.
+- **What the record counts.** Patterns and modules accepted whole. For the
+  rest, each rejected construct by kind. Fields redirected after the fact
+  that their owner's types do not declare as references. Handlers that
+  write a field they were passed and not its row. Sub-patterns with state
+  applied to a derived collection. Keys built from strings. Lists encoded in
+  strings. Standard-library methods used and not supported. Handlers that
+  take identity, time, or clearance as an argument.
+- **Done when.** The record is under `docs/history/`, indexed, and produced
+  by one command.
+
+### L.5 The language's definition
+
+- [ ] **Goal.** The Pattern language module is revised from L.1's needs and
+      L.4's counts, and its open questions are answered by the owner.
+- **Files owned.**
+  `docs/specs/compiled-row-runtime/02-pattern-language.md`.
+- **Done when.** The module's "Open questions" holds nothing that L.1 or
+  L.4 could have answered, the four patterns are updated to the revised
+  language, and the checker accepts them.
+
+### L.6 Vectors for the standard library
+
+- [ ] **Goal.** For every method in the language's standard library table,
+      there is a file of inputs and expected outputs, generated by running
+      the method in a JavaScript engine.
+- **Read first.**
+  [Core execution](../../specs/compiled-row-runtime/04-core-execution.md),
+  the operation library.
+- **Files owned.** `runtime/core/oplib/vectors/` and the generator.
+- **Tests.** The generator is deterministic. The vectors include strings
+  with characters outside the basic plane, unpaired surrogates, numbers at
+  the edges of exact integers, negative zero, and not-a-number.
+- **Done when.** The operation library of
+  [M1](m1-core-foundations.md) can be tested against them in both builds.
+
+### L.7 Plain evaluation of the workloads
+
+- [ ] **Goal.** For each workload, the derived values in L.1's source are
+      run as ordinary JavaScript over arrays of the rows a viewer may read,
+      and compared with what the hand-written plan of that workload returns
+      to the same viewer.
+- **Read first.**
+  [Verification](../../specs/compiled-row-runtime/14-verification.md), the
+  plain-evaluation test.
+- **Files owned.** The plain-evaluation harness in `base/pattern-compiler/`.
+- **Done when.** Each hand-written plan in M3 to M6 agrees with its source
+  on a generated sequence of events. This holds the hand-written plans to
+  the meaning of the source before a compiler exists.
+
+## Gate
+
+- The four workload patterns are written in the language with nothing
+  encoded around it.
+- The census finds no existing pattern that needs something the language, a
+  guest frame, or a connector cannot express, or each such case has a
+  decision by the owner.
+- The owner has accepted the language's definition.

@@ -1,0 +1,671 @@
+# Pattern language
+
+Module 02 of [the compiled row runtime](README.md). It says what an author
+writes: how state, references, scope, and policy are declared, what a
+handler, a derived value, and a view may contain, how one pattern uses
+another, and which parts of JavaScript and TypeScript are in the language.
+Review it with knowledge of the patterns in this repository and of
+TypeScript's type system.
+
+## Scope
+
+This module defines the source language and its meaning as an author sees
+it. How the compiler turns source into a plan, and every diagnostic it
+reports, is in [Compiler and plan](03-compiler-and-plan.md). What a row, a
+reference, a collection, and an instance are in the engine is in
+[Data model](05-data-model.md). What a policy declaration decides is in
+[Labels and policy](08-labels-and-policy.md). How a view reaches the screen
+is in [Client and rendering](09-client-and-rendering.md), and how an effect
+is carried out is in [Effects and agents](10-effects-and-agents.md).
+
+Existing patterns are rewritten in this language (D2). The language is
+therefore free to differ from today's pattern API, and it differs only where
+one of the four rules below requires it.
+
+## Design
+
+### The four rules
+
+- **LANG-1. Use what JavaScript and TypeScript already have** (D3). Types
+  declare things. Code uses the standard library. A name is added to the
+  language only where JavaScript has nothing for the job. The added names
+  are a statement and its issuer, removing a row from a collection by
+  identity, a field reference a recipient writes through, the scope and
+  policy types, and the functions that declare a pattern and a handler.
+- **LANG-2. The source means what it means as JavaScript.** A derived value
+  is an ordinary expression over collections. Its value is what that
+  expression gives when it is run as plain JavaScript over arrays of the
+  rows the viewer may read. The engine may evaluate it another way, and
+  every such way is an optimization that gives the same value.
+- **LANG-3. The system mints identity** (D5). An author declares no key
+  field and builds no key. A value that a person or a client can type is
+  never an identity.
+- **LANG-4. Every value has a static type** (D4). The compiler can lay out
+  every value a function touches, so a function can later be compiled and
+  not only interpreted.
+
+A pattern's source is a module that the ordinary TypeScript compiler
+type-checks against the authoring types in `base/pattern-language/`.
+
+- **LANG-5.** A pattern's source runs as plain JavaScript under the
+  plain-evaluation harness, which supplies arrays for collections and a
+  context for the viewer or the event. A pattern can be unit-tested this way
+  with no engine. The value the harness gives is the value the engine has to
+  give ([Verification](14-verification.md)).
+- **LANG-6.** The language is specified by this module, with its standard
+  library table and its list of exclusions, before any pattern is written
+  against it. A construct is admitted on a general need that is stated here,
+  and its tests include a pattern that is not one of the workloads.
+- **LANG-7.** Nothing an author writes names machinery of the executor. An
+  author sets no fuel limit, assigns no numeric identifier to a relation, a
+  field, or a label class, and declares no storage partition or index.
+
+### The bakery example
+
+An invented example shows the shape. A bakery asks its tasters which flavors
+to make. Each taster rates each flavor at most once, and rating a flavor the
+same way twice withdraws the rating.
+
+```tsx
+// Shown for illustration only.
+interface Flavor { name: string }
+type Mark = "yes" | "maybe" | "no";
+
+// A statement: the system records who issued each rating.
+interface Rating extends Statement { flavor: Flavor; mark: Mark }
+
+interface Input {
+  title: string;
+  flavors: PerSpace<Flavor[]>;
+  ratings: PerSpace<Rating[]>;
+}
+
+const rate = handler<{ flavor: Flavor; mark: Mark }, { ratings: Rating[] }>(
+  ({ flavor, mark }, { ratings }, { issuer }) => {
+    const mine = ratings.find((r) =>
+      r.issuer === issuer && r.flavor === flavor
+    );
+    if (mine === undefined) ratings.push({ flavor, mark });
+    else if (mine.mark === mark) ratings.remove(mine);
+    else mine.mark = mark;
+  },
+);
+
+export default pattern<Input>(({ title, flavors, ratings }, { viewer }) => {
+  const board = flavors
+    .map((flavor) => {
+      const marks = ratings.filter((r) => r.flavor === flavor);
+      return {
+        flavor,
+        yes: marks.filter((r) => r.mark === "yes").length,
+        no: marks.filter((r) => r.mark === "no").length,
+        mine: marks.find((r) => r.issuer === viewer),
+      };
+    })
+    .toSorted((a, b) => b.yes - a.yes)
+    .slice(0, 50);
+
+  return {
+    rate: rate({ ratings }),
+    [UI]: (
+      <section>
+        <h2>{title.trim()}</h2>
+        {board.map((row) => <FlavorCard {...row} onRate={rate({ ratings })} />)}
+      </section>
+    ),
+  };
+});
+```
+
+`FlavorCard` is a sub-pattern applied to each row of the window, and it may
+keep state of its own. Nothing in the example builds a key, and
+`r.flavor === flavor` compares two references. The names that are not
+JavaScript or TypeScript are `Statement`, `issuer`, `remove`, `PerSpace`,
+`handler`, `pattern`, and `UI`. The spellings are placeholders that
+[the language survey](#the-language-survey) settles.
+
+### Declarations by type
+
+State is declared by TypeScript types, and by nothing else.
+
+- **LANG-8.** An interface declares a row type. The compiler derives the
+  relation, its fields, and their permanent identifiers from the interface.
+  A handler declares its event and its state as type arguments,
+  `handler<Event, State>(fn)`, and the function's parameters are not
+  described a second time.
+- **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
+  `string`, a decimal, bytes, a literal union, a record of fields, an array
+  of values, a tagged union of records, another row type, an array of a row
+  type, or one of these wrapped in a scope, a default, or a policy type. A
+  row may hold nested records and arrays of values.
+- **LANG-10.** A field typed as another row type is a reference to that row.
+  A reference is obtained from an input, from a row the code read, or from a
+  row the code created. No expression builds one from a string, a number, or
+  a hash ([Data model](05-data-model.md#references)).
+- **LANG-11.** A field typed as an array of a row type is a collection. A
+  stored collection is ordered and may hold the same row more than once. The
+  system keeps the order. An author stores no position and no sequence
+  number to order by.
+- **LANG-12.** A scope is a type wrapped around a field's type:
+  `PerSpace<T>`, `PerUser<T>`, or `PerSession<T>`. A field with no scope
+  type is in the space scope. Scope is carried from the type through
+  storage, queries, and rendering
+  ([Data model](05-data-model.md#scopes)).
+- **LANG-13.** A value read from a user-scope or session-scope field carries
+  that scope's label. Writing it to a field of a wider scope is a flow that
+  the commit check decides, and where both scopes are known from the types
+  the compiler reports it as an error.
+- **LANG-14.** A default is a type wrapped around a field's type,
+  `Default<T, V>`. A row that was never written reads as its defaults.
+- **LANG-15.** A _statement_ is a row type that extends `Statement`. The
+  system records the acting principal as the statement's `issuer` when a
+  handler creates it. A handler does not set `issuer`, and only the issuer's
+  events change or remove the statement. Two issuers who state the same
+  thing hold two rows.
+- **LANG-16.** A _field reference_ is an input typed `Writable<T>`. It names
+  one field of one row. The recipient reads it with `get()` and writes it
+  with `set(value)`. A pattern may pass a field it only reads itself, and
+  whether a write through it is admitted is decided at commit
+  ([Labels and policy](08-labels-and-policy.md#writes-through-a-reference)).
+- **LANG-17.** The types keep four things apart. A row that does not exist
+  is `undefined` where a row was looked for. A field that holds no value is
+  a field whose type includes `undefined`, and it reads as `undefined`. A
+  field left out of an update is not changed by the update. A field that
+  holds zero, `false`, or the empty string holds a value.
+- **LANG-18.** The result of a lookup is narrowed before a field that may
+  itself hold no value is read through it. `mine?.note`, where `mine` may be
+  absent and `note` may hold no value, is a compile error, because its
+  result does not say which of the two was the case.
+- **LANG-19.** Creating a row is checked as a complete record: every field
+  with no default and no empty value is present. Changing a row is one
+  assignment per field, or `Object.assign(row, patch)` with a patch whose
+  type is `Partial` of the row type.
+- **LANG-20.** A natural key, such as an order number a person types,
+  becomes a row by a lookup in a collection the code may read:
+  `orders.find((o) => o.number === typed)`. The number is a field like any
+  other, and uniqueness is kept by the handler that assigns it.
+- **LANG-21.** A value from outside, such as a fetched document, is decoded
+  against a declared type where it enters, or kept as an opaque value. An
+  opaque value holds no reference, and no query selects on its content.
+- **LANG-22.** A reference into another space is typed by the row type or
+  the exported interface it refers to. The consumer does not restate the
+  provider's fields. A pattern's module does not change the declarations of
+  the authoring types.
+
+### Policy in types
+
+Policy is declared by types wrapped around a field's type, an input's type,
+or a handler's event type. The types are the CFC authoring types that the
+repository already defines in `base/api/cfc.ts`, with their existing
+meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
+`MaxConfidentiality`, `AuthoredByCurrentUser`, `RepresentsCurrentUser`,
+`AnyOf`, `ExactCopy`, and the atom constructors. This module adds no policy
+semantics. What a declaration decides is the CFC specification's, and how it
+is represented and enforced is in
+[Labels and policy](08-labels-and-policy.md#policy-representation).
+
+- **LANG-23.** A policy declaration is structured. An atom is an object with
+  typed parameters, and a clause is a list of alternatives. No policy is
+  given as a string or a list of strings.
+- **LANG-24.** A confidentiality clause keeps its alternatives. "Either of
+  two tasters, until Friday" is written as one clause with two alternative
+  principals and a separate expiry clause.
+- **LANG-25.** Authorship, the principal a row represents, and the
+  principals authorized to write a field are three separate declarations. A
+  tasting note written by one taster on behalf of another declares each.
+- **LANG-26.** An integrity requirement names its atom with every parameter
+  the atom has. A requirement on a prompt slot that binds a source, a role,
+  a surface, and a value digest is written with all four.
+- **LANG-27.** Every policy value resolves at compile time to a constant. A
+  declaration given through a value the compiler cannot resolve, and a
+  declaration the compiler cannot carry into the plan exactly, are compile
+  errors. No policy type is treated as transparent.
+- **LANG-28.** A policy type has its meaning by its definition, resolved by
+  symbol. A local alias of a policy type means what the type it names means,
+  and a pattern-local type with the same spelling as a policy type means
+  nothing special.
+- **LANG-29.** Whether a row-set read may drop rows the viewer may not read
+  is declared on the row type, and the default is that it may not. A derived
+  value that needs the dropped form says so where it reads.
+- **LANG-30.** Authorization that policy types cannot state is ordinary
+  handler code: a lookup, a comparison, and a `throw` before any write. The
+  runtime has no list of named checks that grows with each application.
+- **LANG-31.** Each policy type has a test for each value it can take, and
+  the workload patterns use the restrictive defaults. A default that every
+  surveyed pattern overrides is recorded by the survey as a finding against
+  the default.
+
+### Handlers
+
+A handler is a function of an event, of its state, and of a context. It runs
+inside one event and has run completely, or not at all, when the event
+ends.
+
+- **LANG-32.** The event is data that a client or a caller supplied. It
+  proves nothing. A handler takes no identity, no time, no sequence number,
+  and no statement of the caller's clearance from it.
+- **LANG-33.** The context is supplied by the runtime: the acting principal
+  (`issuer` in the example), the event's time coarsened to one second, a
+  random source seeded once per event, and, for a sub-pattern applied per
+  row, the owning row. A retry of an event sees the same context.
+- **LANG-34.** Attribution to a principal comes from the context or from a
+  row whose policy binds it to that principal. A profile named in an event
+  is attributed only after the handler has found it among rows the acting
+  principal represents.
+- **LANG-35.** A handler body is ordinary code: records, arrays, optional
+  values, tagged unions, `if`, `switch`, loops, `for ... of` over an array
+  or a collection, destructuring, and calls to helper functions.
+- **LANG-36.** A handler that holds a row writes a field by assignment
+  through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
+  own count. Assigning to a binding that was destructured from a row would
+  change a copy, so it is a compile error. A handler that was passed a field
+  reference writes it with `set`. Both forms are the same write.
+- **LANG-37.** `push` on a collection creates a row, or places an existing
+  row, at the end. `remove` takes a row or an occurrence out of a collection
+  by identity. Inserting before or after a row and moving a row are methods
+  on the collection. No operation creates or replaces a row under an
+  identity the caller chose, so creating never overwrites.
+- **LANG-38.** "At most one rating per taster per flavor" is kept by the
+  handler that looks before it writes. This is safe because a space's
+  handlers run one at a time, and the compiler turns the lookup into an
+  index lookup.
+- **LANG-39.** An operation over a collection covers the whole collection.
+  No method takes a limit that shortens it without saying so. Where an
+  event's budget is not enough for the whole collection, the event is
+  refused and writes nothing. Work over a large collection is written as a
+  rule, or as a verb that takes and returns a cursor.
+- **LANG-40.** A handler refuses by `throw new Error(reason)`. The event
+  then writes nothing, and its outcome is a refusal with that reason,
+  labeled as [Labels and policy](08-labels-and-policy.md#observations)
+  requires. `try` and `catch` are not in the language, so a refusal cannot
+  be observed and continued.
+- **LANG-41.** A handler may read through its references, write rows, create
+  entities, apply a pattern, send an event to a verb, and enqueue an effect
+  request. It may not wait. A response to an effect request arrives as a
+  later event with a declared type.
+- **LANG-42.** A pattern's verbs are the handlers its pattern function
+  returns. A handler used only to seed a test or to repair data is not
+  returned by a pattern, and nothing outside the pattern's own module can
+  call it.
+- **LANG-43.** Helper functions may read, check, and write. The compiler
+  follows calls into helpers, so an authorization check written once in a
+  helper is the check for every handler that calls it.
+- **LANG-44.** Removing a row removes what it owns
+  ([Data model](05-data-model.md#removal)). A handler does not list the
+  dependents. A statement about a removed row stays with its issuer and
+  matches nothing, and an identifier is never minted twice, so nothing that
+  referred to a removed row comes to refer to a later one.
+
+### Derived values
+
+- **LANG-45.** A derived value is an expression in the pattern function's
+  body, or a helper it calls. It needs no wrapper. The existing wrapper
+  functions `computed`, `lift`, and `derive` are accepted and mean the value
+  of the function they are given.
+- **LANG-46.** A derived value writes nothing and enqueues nothing except a
+  repeatable effect (D14). A derived value that reaches a write through a
+  helper is a compile error reported at the call.
+- **LANG-47.** A derived value has no clock and no randomness. It may read
+  the viewer from the context, and it may read the current date or a time
+  bucket of a stated period from the context. The bucket is an input of the
+  view, so the view is recomputed when the bucket changes
+  ([Queries, views, and rules](07-queries-views-and-rules.md)).
+- **LANG-48.** The compiler gives a derived value a better evaluation where
+  it recognizes the expression's shape: a `filter` on a field becomes an
+  index lookup, a count of a filtered collection inside a `map` becomes a
+  maintained aggregate, and a sort followed by a `slice` becomes a window.
+  [Compiler and plan](03-compiler-and-plan.md#lowering-derived-values) lists
+  the shapes.
+- **LANG-49.** A derived value the compiler does not recognize is recomputed
+  from current rows. Where that happens over a collection with no bound, the
+  compiler reports a cost notice at the expression, so the cost is visible
+  to the author.
+- **LANG-50.** A sort is written with a comparator. A comparator that
+  compares several fields in turn, each ascending or descending, is an
+  order by those fields. An author does not pack several order keys into
+  one number.
+- **LANG-51.** Data that follows from other stored data is a derived value
+  and is not written by a handler. An index of mentions in a text is a
+  derived value over the text, so editing the text changes it. Where an
+  interface promises a value as it was at a moment, such as an invoice as
+  issued, a handler writes it, and it is then an input.
+
+### Views
+
+- **LANG-52.** A view is JSX in the record a pattern returns. It uses the
+  existing `cf-*` components and their two-way bindings, such as `$value`.
+- **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
+  keyed by row identity. An author writes no key.
+- **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
+  attributes are its inputs. Applied inside a `map`, it is applied per row,
+  with its own state and its own handlers, and its state follows the row
+  through a reorder
+  ([Data model](05-data-model.md#state-owned-by-a-row)).
+- **LANG-55.** An element name that resolves to neither a known component
+  nor a pattern is a compile error.
+- **LANG-56.** An event attribute is bound to a verb, to a handler applied
+  to its state, or to a field reference. The arguments are expressions over
+  the row and the view's values. An event attribute the compiler cannot
+  bind is a compile error.
+- **LANG-57.** View state, such as a draft or an expanded flag, is a field
+  with a scope type, usually `PerSession`. There is no second kind of state
+  for views.
+
+### Composition
+
+- **LANG-58.** A pattern is declared `pattern<Input, Output>(fn)`. It is
+  applied by calling it with its inputs, or as a JSX element. Its result is
+  its outputs, its verbs, and its view.
+- **LANG-59.** An input is a value, a reference, or a query that takes
+  parameters. Passing a field, a row, or a collection passes a reference to
+  it and not a copy. Two sub-patterns that are passed the same field read
+  and write the same field.
+- **LANG-60.** An input may be typed as a function from parameters to rows.
+  The caller passes a closure over its own collections, such as
+  `(route) => orders.filter((o) => o.route === route)`. The recipient calls
+  it with the remaining parameters. The closure is evaluated where its rows
+  are, with the recipient's parameters, under the authority of the viewer or
+  the acting principal of the call
+  ([Data model](05-data-model.md#where-a-value-comes-from)).
+- **LANG-61.** A recipient states the shape it needs and nothing about how a
+  provider stores it. Two providers that store their rows differently
+  satisfy the same input type.
+- **LANG-62.** A collection may hold instances of different patterns. The
+  reader states the interface it needs from each member. A pattern installed
+  after the reader was written can be a member if it exports that interface.
+- **LANG-63.** A reader's interface can state a minimum that every member
+  provides: a stable reference, an order, and a text to show when no richer
+  view is available. A member whose pattern the reader does not know is
+  listed, quoted, and shown through that minimum.
+- **LANG-64.** A pattern that returns a record built from its inputs, its
+  stored fields, and its derived values exports each as an output. A reader
+  of an output does not declare whether the field behind it is stored,
+  computed, or kept elsewhere (D7).
+
+### Effects as derived values
+
+- **LANG-65.** `fetch`-like and `generateObject`-like functions are called
+  in a pattern's body with a request and return a value that is pending,
+  then a result or an error. The request is an ordinary expression over the
+  pattern's values.
+- **LANG-66.** Such a call in a derived position is limited to repeatable
+  effects (D14). An effect that changes the outside world is enqueued by a
+  handler. [Effects and agents](10-effects-and-agents.md) owns the
+  mechanism, the labels, and the budget.
+
+### Typing rules
+
+- **LANG-67.** `number` is a JavaScript number. `bigint` is a signed 64-bit
+  integer, and an operation whose result leaves that range is a fault. A
+  decimal is a library type with a stated scale and explicit rounding. Each
+  numeric type has one representation.
+- **LANG-68.** An operation that mixes two numeric types is a compile error.
+  A conversion is written: `Number(n)`, `BigInt(x)`, or the decimal type's
+  constructors. A conversion that cannot be exact where exactness is
+  required is a fault.
+- **LANG-69.** `any`, a type the checker cannot resolve, a non-null
+  assertion, and a type assertion that the checker cannot prove are compile
+  errors. `unknown` is permitted only as the type of an opaque value.
+  Interfaces, object literals, discriminated unions, `satisfies`, and
+  generics whose uses resolve to concrete types are in the language.
+- **LANG-70.** The call graph of a pattern is closed. Every call resolves at
+  compile time to a method of the standard library table, to a function of
+  the authoring types, or to a function in the pattern's own modules. A
+  function value is passed only to a standard method that takes a callback,
+  as a sub-pattern's input of a function type, or as a query input.
+- **LANG-71.** A closure captures values that do not change after capture.
+  Capturing a variable that is assigned after the closure is created is a
+  compile error.
+- **LANG-72.** A choice among behaviors at run time is written as a tagged
+  union and a `switch` on its tag. The compiler checks the `switch` is
+  exhaustive.
+- **LANG-73.** The effects of a function are inferred through the helpers it
+  calls: which fields it reads and writes, what it creates, which effects it
+  enqueues, and whether it reads the context. An author declares none of
+  them.
+- **LANG-74.** The functions the language gives special meaning are
+  recognized by the symbol the type checker resolves and never by the
+  spelling of a name. Renaming a helper, renaming a row type, or reordering
+  declarations changes no behavior.
+- **LANG-75.** Strings keep JavaScript's semantics: length, indexing, and
+  the default comparison are by UTF-16 code unit, and iteration is by code
+  point.
+
+### The standard library
+
+The compiler maps each supported method to an operation of the pinned
+operation library ([Core execution](04-core-execution.md)). A method that is
+not in this table is a compile error that names the method.
+
+| On | Supported | Not supported |
+| --- | --- | --- |
+| `string` | `length`, index, `at`, `charAt`, `charCodeAt`, `codePointAt`, `slice`, `substring`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `padStart`, `padEnd`, `repeat`, `concat`, `split`, `replace`, `replaceAll`, `match`, `matchAll`, `search`, `normalize`, iteration and spread by code point, `+`, template literals, comparison with `<` and `>` | `localeCompare`, `toLocaleLowerCase`, `toLocaleUpperCase`, `substr`, `anchor` and the other HTML methods, a `replace` whose replacement is a function that writes |
+| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`; `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex` |
+| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`, `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` |
+| `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit |
+| `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits |
+| `boolean` | `!`, `&&`, `||`, `??`, `Boolean(x)` on a typed value | |
+| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved |
+| Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
+| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
+| `Map` and `Set` | Local values created and used inside one function: `get`, `set`, `has`, `delete`, `size`, iteration in insertion order | A `Map` or `Set` as a field type, or one that leaves the function that created it |
+| `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value | `JSON.parse` whose result type is not declared, a reviver, a replacer |
+| Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
+
+Whether a string is segmented by grapheme, and by which pinned Unicode
+version, is an open question below.
+
+### What is excluded
+
+Each exclusion has a replacement in the language or outside it.
+
+| Excluded | Why | What replaces it |
+| --- | --- | --- |
+| `async`, `await`, promises, timers | A function has run completely when its event ends, and a derived value has no time | An effect request and its response as a later event; a rule; a time bucket from the context |
+| `Date.now()`, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
+| `try`, `catch`, `finally` | A refusal ends its event | `throw` to refuse; an explicit test before the operation that could fail |
+| `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance |
+| Classes with fields, inheritance, getters, setters, `this` | State is rows, and every value has a layout | Interfaces, records, and functions |
+| Module-level variables that change | A function has no state outside its arguments | A field with a scope type |
+| A property name computed from a value | Fields are known when the pattern is compiled | A collection of rows with a field to look up by; a local `Map` |
+| `any`, unresolved types, unchecked casts, non-null assertions | Every value has a static type | A declared type and a decode at the boundary; narrowing |
+| A key built from strings, numbers, or principals | The system mints identity | A reference; a lookup among rows the code may read |
+| A list encoded in a string | Arrays and records are in the language | An array |
+| A numeric identifier for a relation, a field, or a label class | The system assigns them | Nothing. The compiler derives them. |
+| A write from a derived value | A view has no effects on state | A handler; a rule |
+| A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
+| Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
+| Unrestricted browser code | The language is closed | A guest frame |
+| Recursion or a loop with no end | Work is bounded | Fuel. An event that exhausts it is refused. |
+
+### The language survey
+
+The language is settled by writing the hardest existing patterns in it
+before a compiler exists, as
+[the language lane](../../plans/compiled-row-runtime/language-lane.md) of the
+implementation plan sets out.
+
+- **LANG-76.** Lunch Poll, a FabriChat room with its message rows, Home, and
+  Topics are written in the language, each with a list of what it needed and
+  what it could not say.
+- **LANG-77.** A pattern that has to encode a list in a string, build a key,
+  name a helper so that the compiler notices it, or state an authorization
+  fact in an event is a finding against the language, and the language is
+  changed.
+- **LANG-78.** Each rewritten pattern passes the tests of the pattern it
+  replaces, including the tests of who may act and who may see
+  ([Lifecycle and migration](13-lifecycle-and-migration.md)).
+- **LANG-79.** The checker is run over every existing pattern, and the
+  result says, per module, what a rewrite has to change
+  ([Compiler and plan](03-compiler-and-plan.md#the-census)).
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| The source language is a new set of declaration functions and operator chains, and no pattern reads as ordinary TypeScript | LANG-1, LANG-8, LANG-45, LANG-52 | T-LANG-1, T-LANG-2 | C-001, C-008, C-009, C-017, A-070 |
+| A pattern cannot run or be tested as plain JavaScript | LANG-2, LANG-5 | T-LANG-2 | C-002, A-024, A-075 |
+| A pattern takes no inputs, and a sub-pattern takes no arguments | LANG-58, LANG-59 | T-LANG-12 | C-003 |
+| A sub-pattern applied per row cannot keep state of its own | LANG-54 | T-LANG-13 | C-004 |
+| Handlers have no arrays or records, so lists and identities are passed as encoded strings | LANG-9, LANG-35, LANG-77 | T-LANG-1, T-LANG-5 | B-004, C-005 |
+| A scan with a literal limit is treated as complete, and the rows past the limit are left | LANG-39 | T-LANG-8 | B-007, C-006 |
+| The language has its own function names where JavaScript has a method | LANG-1, the standard library table | T-LANG-3 | C-007 |
+| An author assigns numeric identifiers to relations and label classes | LANG-7 | T-LANG-1 | C-010 |
+| A row's identity is a string the pattern or the client supplies, and a composite key is rebuilt by hand in two encodings | LANG-3, LANG-10, LANG-38 | T-LANG-6 | B-006, C-011, A-023 |
+| A create handler given an existing identity overwrites the row that has it | LANG-37 | T-LANG-6 | B-015, B-016 |
+| A statement's key omits its issuer, so a second issuer overwrites the first, or one sender replaces another's row | LANG-15 | T-LANG-7 | B-017, B-018 |
+| A handler takes the author, the time, a sequence number, a profile, or a clearance from its event | LANG-32, LANG-33, LANG-34 | T-LANG-9 | B-012, B-013, B-014, C-012 |
+| A handler that changes rows or access has no statement of who may call it, or is a maintenance operation any client can call | LANG-27, LANG-30, LANG-42 | T-LANG-9, T-LANG-10 | B-019, B-020 |
+| Holding or knowing an identifier gives access to what it names | LANG-10, and D6 through [Data model](05-data-model.md#references) | T-DATA-3 | B-021, B-022 |
+| A per-user value is written into a shared relation | LANG-12, LANG-13 | T-LANG-11 | B-023, B-134, C-013 |
+| A write refers to a row that does not exist, or a removed row's dependents stay and attach to a later row | LANG-10, LANG-44 | T-LANG-6 | B-024, B-025 |
+| A handler keeps a derived index by hand, and it goes stale | LANG-51 | T-LANG-14 | B-026 |
+| Authorization logic is copied between handlers because helpers cannot read and write | LANG-43, LANG-73 | T-LANG-4 | B-027, B-005 |
+| Three numeric representations share the type `number`, and a mixed operation has no defined result | LANG-67, LANG-68 | T-LANG-3 | B-001 |
+| A value of unresolved type is compiled | LANG-4, LANG-69 | T-LANG-4 | B-002 |
+| An absent row, a field with no value, and a field left out of an update are not told apart | LANG-17, LANG-18, LANG-19 | T-LANG-5 | B-003 |
+| Several order keys are packed into one number, and the order breaks at size | LANG-50 | T-LANG-14 | B-008 |
+| A view is said to have no clock and is given one | LANG-47 | T-LANG-15 | B-009 |
+| A pattern cannot be given a query as an input | LANG-60, LANG-61 | T-LANG-12 | B-010 |
+| A message type added after a room shipped has no place in the room | LANG-62, LANG-63 | T-LANG-12 | B-011 |
+| An author has to learn fuel limits and handle operations | LANG-7 | T-LANG-1 | C-015 |
+| A consumer restates a provider's fields, and a pattern file changes the language's types | LANG-22 | T-LANG-12 | C-016 |
+| Every example opts out of the restrictive policy default, so the default is untested | LANG-29, LANG-31 | T-LANG-10 | C-014 |
+| Authorization is a fixed list of host checks that grows with each application | LANG-30 | T-LANG-10 | C-018 |
+| A policy clause cannot state alternatives or an expiry, three writer declarations become one flag, and an integrity requirement is a bare string | LANG-23 to LANG-27 | T-LANG-10 | B-055, B-056, B-057 |
+| A policy type's meaning depends on the spelling of a pattern's own alias | LANG-28, LANG-74 | T-LANG-4 | B-031 |
+| An effect or a write is reached through a helper and nothing reports it | LANG-46, LANG-73 | T-LANG-4 | B-113 |
+| A durable write made from reactive code has no place in the language | LANG-46, LANG-51, the exclusions table | T-LANG-14 | B-114 |
+| The supported language equals what the example patterns happen to use | LANG-6, LANG-76, LANG-77 | T-LANG-1 | C-039 |
+| A rewritten pattern lets a person act who could not act in the original | LANG-78 | T-LANG-16 | B-131 |
+| Two sub-patterns cannot share one writable field | LANG-16, LANG-59 | T-LANG-12 | B-132 |
+
+## Tests
+
+- **T-LANG-1. The survey compiles.** The four workload patterns type-check
+  against the authoring types with the ordinary TypeScript compiler and pass
+  the checker with no report. A scan of their source finds no key built from
+  strings, no list encoded in a string, no numeric identifier, and no fuel
+  or handle operation.
+- **T-LANG-2. Plain evaluation.** Each workload pattern, and a bakery
+  pattern that is not a workload, runs under the plain-evaluation harness
+  with no engine. For generated rows and events, the values it gives equal
+  the values the engine gives the same viewer.
+- **T-LANG-3. The standard library.** For every row of the table, each
+  supported method has a fixture whose result under the engine equals its
+  result in a JavaScript engine, and each unsupported method has a fixture
+  that fails to compile with a diagnostic naming the method. The numeric
+  fixtures include a mixed `number` and `bigint` operation, which fails to
+  compile, and `1 + 0.5`, which gives `1.5`.
+- **T-LANG-4. Typing.** Fixtures for `any`, an unresolved type, an unproved
+  cast, a non-null assertion, a captured variable assigned after capture, a
+  call that does not resolve, and a derived value that reaches a write
+  through two levels of helper each fail to compile at the stated location.
+  A fixture that renames every helper and type alias and reorders every
+  declaration compiles to a plan with the same behavior.
+- **T-LANG-5. Absence.** A lookup that finds nothing, a row whose optional
+  field holds no value, a row whose field holds zero and the empty string,
+  and an update that omits a field are four fixtures with four different
+  results, through an outer join as well as directly. `mine?.note` over a
+  possibly absent row and a possibly empty field fails to compile.
+- **T-LANG-6. Identity.** No fixture can create a row under an identity it
+  chose. Creating twice gives two rows. After a row is removed and another
+  is created by the same handler, nothing that referred to the first refers
+  to the second. A handler given a typed order number finds the order or
+  finds nothing.
+- **T-LANG-7. Statements.** Two principals who rate the same flavor hold two
+  rows. Neither can change or remove the other's. The `issuer` a handler
+  tries to set is rejected by the compiler.
+- **T-LANG-8. Completeness.** A handler that clears 10,000 rows clears all
+  of them or is refused and clears none. No fixture can leave part of a
+  collection processed without an error.
+- **T-LANG-9. The event proves nothing.** For each workload verb, an event
+  that names another principal, another author, a time, a sequence number,
+  or a clearance in its body has no more effect than the same event without
+  them.
+- **T-LANG-10. Policy.** "Either of two tasters, until Friday" compiles to
+  one clause with two alternatives and a separate expiry. Authorship, the
+  represented principal, and the authorized writers compile to three
+  declarations. An integrity requirement with four parameters reaches the
+  plan with four. A policy given through a constant that does not resolve
+  fails to compile. A policy type under a local alias compiles to the same
+  policy, and a pattern-local type with a policy type's spelling compiles to
+  none. Each policy type is exercised at each value, including the
+  restrictive default of a row-set read.
+- **T-LANG-11. Scope.** With two tabs of one user and a second user: a
+  draft typed `PerSession` stays in its tab, a preference typed `PerUser`
+  follows the user and is not visible to the second user, and a shared field
+  reaches both. A handler that copies the preference into a shared field
+  fails to compile.
+- **T-LANG-12. Composition.** One consumer, unchanged, reads from two
+  providers that store their rows differently and pass it a query. Two
+  sub-patterns passed the same field each see the other's write. A card
+  pattern installed after a room was compiled is listed, quoted, and shown
+  through the minimum interface, and removed again without rebuilding the
+  room.
+- **T-LANG-13. Rows with state.** A sub-pattern with a `PerSession` flag and
+  a handler, applied in a `map`, keeps each row's flag through a reorder, a
+  filter that hides and shows the row, and a reload.
+- **T-LANG-14. Derived, not written.** Editing a note that mentions two
+  orders changes the derived list of mentions with no handler writing it. A
+  board ordered by two fields keeps its order with 1,001 rows. A fixture
+  whose derived value writes fails to compile.
+- **T-LANG-15. Time.** A derived value that calls `Date.now()` fails to
+  compile. One that reads the context's date changes when the date changes
+  and at no other time.
+- **T-LANG-16. Parity.** Each rewritten workload pattern passes the tests of
+  the pattern it replaces, run headlessly and through the rendered controls.
+  The first case is a poll in which a person who has not joined cannot vote.
+
+## Interfaces to other modules
+
+- [Compiler and plan](03-compiler-and-plan.md) implements this language:
+  the checker, the lowering, and every diagnostic.
+- [Core execution](04-core-execution.md) implements the operation library
+  that the standard library table maps to, and the fuel that bounds a
+  function.
+- [Data model](05-data-model.md) defines references, identity, scopes,
+  collections, instances, and state owned by a row.
+- [Queries, views, and rules](07-queries-views-and-rules.md) defines the
+  operators a derived value becomes, and rules.
+- [Labels and policy](08-labels-and-policy.md) defines what the policy types
+  decide and how a write through a reference is admitted.
+- [Client and rendering](09-client-and-rendering.md) defines templates and
+  how components bind.
+- [Effects and agents](10-effects-and-agents.md) defines effects, dialogs,
+  and agents.
+- [Lifecycle and migration](13-lifecycle-and-migration.md) defines what a
+  change to a row type does to stored rows, and parity of a rewrite.
+
+## Open questions
+
+- **The spellings of the added names.** `Statement`, `issuer`, `remove`,
+  `Writable`, and the collection's insert and move methods are placeholders.
+  The survey settles them.
+- **Whether `computed`, `lift`, and `derive` stay.** LANG-45 accepts them to
+  keep rewrites small. The survey may show they are not worth keeping.
+- **One empty value.** LANG-17 uses `undefined` for a field with no value.
+  Whether `null` is also a field value, or appears only inside decoded
+  external data, is not decided.
+- **A comparison function for strings.** JavaScript's only function that
+  compares two strings is `localeCompare`, which is excluded. A comparator
+  can be written with `<` and `>`. Whether the language adds a `compare`
+  function is for the survey.
+- **Graphemes.** Whether segmentation by grapheme is in the standard
+  library, through `Intl.Segmenter` with a pinned Unicode version, depends
+  on whether the workload patterns need it.
+- **The smallest time bucket** a derived value may read under LANG-47 is not
+  decided. It is bounded below by the timing rules in
+  [Labels and policy](08-labels-and-policy.md#timing).
+- **Whether a cost notice has to be acknowledged in source.** LANG-49
+  reports it. Requiring an acknowledgment would add a name to the language.
+- **Work over a whole large collection.** LANG-39 refuses an event that
+  cannot finish. Whether the language gives a direct way to write the
+  cursor form is for the survey.
+- **Write-once fields.** Whether a type can declare a field that is set when
+  its row is created and never changed is not decided.
+- **A language that is too small.** When a construct is missing, authors
+  write around it, and the code written around it costs more than the
+  construct would have. The four workload patterns are the first check, and
+  each later rewrite is another. A rewrite that needs something the
+  language lacks stops and brings the need here.

@@ -1,0 +1,173 @@
+# M1 Core foundations
+
+Milestone 1 of [the implementation plan](README.md). It builds the parts of
+the core that give a plan its meaning, before anything stores a row: the
+function representation, the operation library, identity, the reference
+interpreter, the plan verifier, the first kernel functions, and the entry
+points, in both builds.
+
+Specification:
+[Compiler and plan](../../specs/compiled-row-runtime/03-compiler-and-plan.md)
+for the plan format and the function representation,
+[Core execution](../../specs/compiled-row-runtime/04-core-execution.md),
+[Data model](../../specs/compiled-row-runtime/05-data-model.md#identity), and
+[Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md)
+for the kernel.
+
+Needs: [M0](m0-controls-and-floors.md), for the workspace and its checks.
+
+## Why the meaning comes before the engine
+
+The executor, the compiler, and every optimization are held to the reference
+interpreter. If the reference does not exist first, the fast path becomes
+its own definition, and two implementations written from each other agree on
+their shared mistakes. The reference interpreter and the verifier are
+therefore written first, by different subagents, from the specification.
+
+## Work packages
+
+M1.1 comes first, because every other package uses its types. Then M1.2 to
+M1.7 own different crates and run at the same time. M1.8 needs M1.1 and
+M1.5. M1.9 needs all of them.
+
+### M1.1 The plan format and the function representation
+
+- [ ] **Goal.** The `ir` crate defines every section of a plan and the
+      function representation as Rust types, with one canonical byte
+      encoding, a decoder that rejects anything non-canonical, and the plan
+      hash.
+- **Read first.** Compiler and plan: every plan section, the function
+  representation, plan identity.
+- **Files owned.** `runtime/core/ir/`.
+- **Rules.** The hash covers what executes and excludes file names and
+  diagnostics. Debug information is a separate section outside the hash.
+  Row types are carried on query edges, exported views, and handler
+  arguments.
+- **Tests.** Round-trip of generated plans. Two encodings of one plan are
+  byte-identical. A plan that differs only in a file name or a diagnostic
+  has the same hash. A plan that differs in any instruction has another.
+- **Done when.** The other crates compile against these types.
+
+### M1.2 Identity
+
+- [ ] **Goal.** The minting recipe: one keyed hash, one canonical encoding
+      of each kind of cause, and one text form, with test vectors.
+- **Read first.** Data model: "Identity", DATA-17 to DATA-22.
+- **Files owned.** `runtime/core/ir/src/identity/` and
+  `runtime/core/ir/vectors/identity/`.
+- **Tests.** T-DATA-1 in both builds. An identifier imported under an
+  existing version tag is kept byte for byte and is never produced by the
+  new recipe.
+- **Out of scope.** Ingress identifiers, which [M2](m2-store-and-commit.md)
+  assigns.
+
+### M1.3 The operation library
+
+- [ ] **Goal.** The `oplib` crate implements every string, number, and
+      regular-expression operation the language's standard library table
+      lists, with JavaScript's results.
+- **Read first.** Core execution: the operation library.
+  [Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md):
+  the standard library table.
+- **Files owned.** `runtime/core/oplib/src/`.
+- **Tests.** The vectors from [the language lane](language-lane.md)'s L.6,
+  in both builds. Index keys encoded from strings sort in the same order as
+  the library's comparison.
+- **Rules.** Each operation charges fuel by the bytes it processes. A
+  regular expression outside the supported subset is refused when the plan
+  is verified, not when it runs.
+
+### M1.4 The reference interpreter
+
+- [ ] **Goal.** The `reference` crate runs a function of the representation
+      and returns its result and the record of its observations.
+- **Read first.** Core execution: the reference interpreter. Labels and
+  policy: labels inside a function, observations.
+- **Files owned.** `runtime/core/reference/`.
+- **Rules.** Each value carries a label. Each run has one branch label that
+  only grows. A result, a write, an outbox entry, and a fault each carry
+  it. It is written for clarity and not for speed, and it shares no code
+  with the executor beyond the `ir` and `oplib` crates.
+- **Tests.** T-LABEL-1 on generated functions: an early return, an
+  assignment in one arm, an assertion, and fuel, each depending on a value
+  the caller may not read.
+
+### M1.5 The plan verifier
+
+- [ ] **Goal.** The `verify` crate accepts a plan or rejects it with the
+      rule it broke.
+- **Read first.** Core execution: the plan verifier, every check.
+- **Files owned.** `runtime/core/verify/`.
+- **Rules.** It is written from the specification and not from a compiler.
+  It checks a whole plan: row types across query edges, field identifiers
+  against stored slots, the origin of every reference, and that each
+  handler's declared reads, writes, and effects cover its body. Where it
+  does not yet check a label derivation, it marks the function so that its
+  labels are computed dynamically.
+- **Tests.** A mutation suite: for each check, a valid plan with one
+  mutation that breaks that check is rejected for that reason. T-DATA-3.
+  T-LABEL-8.
+
+### M1.6 The correspondence gate for Rust
+
+- [ ] **Goal.**
+      [The correspondence procedure](../../development/cfc-spec-correspondence.md)
+      and `deno task check-cfc-correspondence` cover the kernel's sources,
+      before any kernel function exists.
+- **Read first.** Labels and policy: "The kernel". The procedure itself.
+- **Files owned.** The procedure document, the gate's task, and the
+  kernel's empty module layout.
+- **Done when.** A kernel function with no correspondence claim fails the
+  gate.
+
+### M1.7 The first kernel functions
+
+- [ ] **Goal.** Join, the flow check, and clearance, each written from the
+      specification's pseudocode, with the label dictionary's in-memory
+      form.
+- **Needs.** M1.6.
+- **Read first.** Labels and policy: representation, policy
+  representation, the kernel. The specification's pseudocode for each
+  function.
+- **Files owned.** `runtime/core/kernel/`.
+- **Rules.** A function takes no input the pseudocode lacks. A pair with no
+  entry is derived or is a fault. Nothing that
+  [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
+  lists is built.
+- **Tests.** T-LABEL-2: the shared vectors pass here and in today's
+  implementation. T-LABEL-4, T-LABEL-7, T-LABEL-8.
+
+### M1.8 The entry points, and plans written by hand
+
+- [ ] **Goal.** The `abi` crate exposes the entry points as functions over
+      bytes, in both builds, and a small builder lets a person write a plan
+      by hand as data.
+- **Read first.** Core execution: the entry points.
+- **Files owned.** `runtime/core/abi/`, `runtime/core/wasm/`, and
+  `runtime/core/workloads/` for the builder.
+- **Rules.** A function is installed once and referred to by a handle. No
+  entry point takes or returns one row at a time. A counter outside the
+  core counts entries.
+- **Tests.** A plan built by hand passes the verifier and runs in the
+  reference interpreter through the entry points, in both builds.
+
+### M1.9 The two builds agree
+
+- [ ] **Goal.** A harness replays one recorded sequence of calls through the
+      native build and the WebAssembly build and compares every observation
+      byte for byte.
+- **Files owned.** `runtime/core/tests/two_builds/`.
+- **Tests.** Generated functions over generated inputs, including the
+  operation library's edge cases.
+- **Done when.** The harness runs in continuous integration, and the
+  WebAssembly build is produced there and compared with the committed one.
+
+## Gate
+
+- The two builds agree on every generated case.
+- The verifier rejects every mutation in its suite for the stated reason.
+- The reference interpreter passes the paired-worlds cases.
+- The operation library passes its vectors in both builds.
+- The kernel passes the shared vectors, and today's implementation passes
+  the same ones, or each difference is filed as a finding.
+- The size of the WebAssembly build is recorded.

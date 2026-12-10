@@ -1,0 +1,183 @@
+# M5 Rows that own state, and composition
+
+Milestone 5 of [the implementation plan](README.md). It builds what lets one
+pattern use another: instances and bindings, a sub-pattern per row, state
+owned by a row, collections of instances, values that come from elsewhere,
+and writes through references.
+
+Workloads: "A room" and "A Home" in
+[Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads).
+The room is a FabriChat room opened and sent to, at 30 and 120 messages,
+where message rows own state and embed sub-patterns, and one message is of
+a pattern the room's plan does not name. The Home is created for the first
+time and opened cold, with values from other spaces.
+
+Specification:
+[Data model](../../specs/compiled-row-runtime/05-data-model.md), from
+"Instances and bindings" to "Where a value comes from", and
+[Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#writes-through-a-reference).
+
+Needs: [M4](m4-views-and-demand.md). The work packages on writes need the
+ruling on D6 before they are merged.
+
+## Why this is its own milestone
+
+A runtime that cannot give a row its own state pushes that state into the
+parent's relations under keys the author builds, and a runtime that follows
+every field as a possible link pays for a graph walk on every read. This
+milestone has to give authors both capabilities at the cost of a join.
+Whether it does is a measured question: a room with 10,000 messages reads
+the same number of rows to open as a room with 120.
+
+## Order
+
+1. M5.1 writes the tests.
+2. M5.2 to M5.5 run at the same time.
+3. M5.6 waits for the ruling. If the ruling is not in, the milestone's gate
+   is taken without it and M5.6 stays open, and no later milestone assumes
+   it.
+4. M5.7 and M5.8 take the figures.
+
+## Work packages
+
+### M5.1 Tests for composition
+
+- [ ] **Goal.** T-DATA-4 to T-DATA-14 exist and fail against M4's engine.
+- **Role.** Tester.
+- **Files owned.** `runtime/core/tests/composition/`.
+- **Tests to write.**
+  - A sub-pattern applied to each row of a stored collection keeps its
+    state per row across a reorder, a filter that hides and shows the row,
+    and a restart.
+  - A sub-pattern applied to a filtered, mapped, or sorted collection has
+    the identity of the input row. One applied to a join has the pair's.
+    One applied to a grouping has the grouping value's.
+  - An instance that has never been written reads as its defaults and has
+    no stored row.
+  - A collection that holds instances of two plans is read with one query
+    per plan and not one per element.
+  - A field supplied by another instance's output, by a reference, and by
+    an override each read the same as a stored field, and the reader's plan
+    is the same in all three cases.
+  - A bound input whose shape does not match is refused when it is bound.
+  - A refused or missing source reads as a refusal and never as an empty
+    result.
+  - A recursive shape with a cycle terminates and returns each row once.
+- **Done when.** Each fails for the reason it states.
+
+### M5.2 Instances and bindings
+
+- [ ] **Goal.** Installing an instance records its plan, its owner, and one
+      binding row per input: a value, a reference, or a query with
+      parameters. A reader's query plan is joined with its bindings when the
+      instance is planned.
+- **Read first.** Data model: DATA-30 to DATA-37.
+- **Files owned.** `runtime/core/exec/src/instances/` and the `instances`
+  and `bindings` tables.
+- **Rules.** A bound query is evaluated at its source with the reader's
+  parameters. Nothing is fetched whole and filtered at the reader. A field
+  is matched by its permanent identifier and never by position.
+- **Tests.** T-DATA-9, T-DATA-10. A bound query over 10,000 rows with two
+  matches sends two rows, counted at the source.
+
+### M5.3 State owned by a row
+
+- [ ] **Goal.** A sub-pattern applied per row is one plan. Its state is one
+      relation with an owner column. A row is written on first write. A
+      handler takes its owning row implicitly.
+- **Read first.** Data model: "State owned by a row".
+- **Files owned.** The owner-column handling in `runtime/core/store/` and
+  `runtime/core/exec/`.
+- **Rules.** The owner of a derived element is traced to the stored rows it
+  came from. A plan whose owner cannot be traced is refused by the
+  verifier.
+- **Tests.** T-DATA-4 to T-DATA-6. Rows read to show 50 messages with state
+  are the same at 120 and 10,000 messages.
+
+### M5.4 Collections of instances
+
+- [ ] **Goal.** A collection whose elements are instances of different
+      plans is stored as references and read by grouping the references by
+      plan and running one query per plan.
+- **Read first.** Data model: "Collections of instances".
+- **Files owned.** The grouped-read operator in `runtime/core/exec/`.
+- **Tests.** T-DATA-7. Queries run for a list of 50 elements of three plans
+  number three and not fifty.
+
+### M5.5 Where a value comes from
+
+- [ ] **Goal.** The four indirections are known per column before a read:
+      view columns from the plan, bindings from the instance, reference
+      columns from the owner's types, and overrides from a sparse relation
+      with a mark per column.
+- **Read first.** Data model: "Where a value comes from".
+- **Files owned.** `runtime/core/exec/src/sources/` and the `overrides`
+  table.
+- **Rules.** A reader declares nothing. A column with no override costs
+  nothing more than a stored column. The first override of a column
+  replans its readers and rebuilds its maintained views once.
+- **Tests.** T-DATA-8, T-DATA-11 to T-DATA-13. A relation with no overrides
+  reads the same number of rows as before this package. The first override
+  of a column is followed by one rebuild, counted.
+
+### M5.6 Writes through a reference
+
+- [ ] **Goal.** A plan declares the fields it writes through each reference
+      it takes. Each write is admitted at commit by integrity, under the
+      requirements stated on the field, on the reference, and on the
+      recipient's input.
+- **Needs.** The ruling on D6 in
+  [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+- **Read first.** Labels and policy: LABEL-45 to LABEL-50.
+- **Files owned.** The write-admission check in `runtime/core/kernel/`,
+  under the correspondence gate, and the declaration check in
+  `runtime/core/verify/`.
+- **Tests.** T-LABEL-14.
+
+### M5.7 The room's plan and figures
+
+- [ ] **Goal.** A FabriChat room as a plan written by hand, with message
+      rows as a sub-pattern, and the room targets reported beside floors and
+      controls.
+- **Read first.** The FabriChat source from
+  [the language lane](language-lane.md)'s L.1.
+- **Files owned.** `runtime/core/workloads/fabrichat/`.
+- **Rules.** The room's targets are measured at 30 and 120 messages, and
+  its counts also at 10,000. A cold open is reported with its counts, and a
+  difference in time between sizes at equal counts is explained before the
+  gate. The message of a pattern the room's plan does not name is shown
+  through its own plan, or through the declared fallback when that plan is
+  not installed.
+- **Role.** One implementer and the measurer.
+
+### M5.8 The Home's plan, and the first screen
+
+- [ ] **Goal.** Home as a plan written by hand: first-time creation, which
+      instantiates its default pieces, and a cold open that reads values
+      from other spaces on the same server. The options for the first screen
+      in
+      [Client and rendering](../../specs/compiled-row-runtime/09-client-and-rendering.md)
+      are each measured on the room and on the Home, and the owner chooses
+      one.
+- **Read first.** The Home source from the language lane's L.1. Client and
+  rendering: "The first screen".
+  [Across spaces and servers](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md):
+  "Reads across spaces".
+- **Files owned.** `runtime/core/workloads/home/`, and the first-screen
+  path in `runtime/row-client/`.
+- **Rules.** Creation is one event and one batch. A cold open is one
+  response. Reads of other spaces on this server use the path M6 will
+  generalize, and anything built here for it is the smallest thing that
+  serves the Home.
+- **Role.** One implementer, the measurer, and the owner for the choice.
+
+## Gate
+
+- M5.1 passes in both builds, and the recomputation test of M4.1 passes for
+  every view in the room's plan.
+- The room and Home targets hold.
+- Rows read to open a room and to send are the same at 120 and 10,000
+  messages.
+- The first-screen option is chosen and recorded.
+- A relation with no overrides and no bindings costs what it cost in M4.
+- M5.6 is merged, or it is recorded as waiting for its ruling.

@@ -1,0 +1,110 @@
+# Implementation plan: the compiled row runtime
+
+Status: not started.
+
+This plan builds what
+[the compiled row runtime specification](../../specs/compiled-row-runtime/README.md)
+describes. It is written to be executed by one coordinating agent that
+delegates work packages to subagents, with a person deciding at each gate.
+[How to execute this plan](execution.md) says how that works: who does what,
+what a work package brief contains, what counts as done, and when to stop and
+ask.
+
+The specification says what the system is. This plan says in what order it is
+built, in what pieces, and what has to be true before the next piece starts.
+Where the two disagree, the specification is right and this plan is fixed.
+
+## Milestones
+
+Each milestone is one file. It lists its work packages, which of them can run
+at the same time, and its gate. A milestone starts when the gate before it
+holds. The language lane is the exception: it needs no engine and runs beside
+milestones 0 to 6.
+
+- [ ] [M0 Controls, floors, and the reference machine](m0-controls-and-floors.md).
+      Today's runtime measured under the target conditions, each operation
+      written by hand with no engine, and the hardware named. No engine code.
+- [ ] [M1 Core foundations](m1-core-foundations.md). The Cargo workspace, both
+      builds in continuous integration, the function representation, the
+      operation library, identity, the reference interpreter, the structural
+      plan verifier, and the first kernel functions under the correspondence
+      gate.
+- [ ] [M2 Store and commit](m2-store-and-commit.md). The SQLite layout, the
+      sequencer and its batches, event identity, the memory image, durability,
+      and restart.
+- [ ] [M3 One vote, end to end](m3-one-vote.md). The first slice: a
+      hand-written plan, labels enforced, the recomputing evaluator, deltas, a
+      minimal server host, a minimal browser host, three browsers. The
+      paired-worlds test starts here.
+- [ ] [M4 Views and demand](m4-views-and-demand.md). Incremental operators
+      where a count requires them, parked and cold views, the change index,
+      the board workload, and the server read targets.
+- [ ] [M5 Rows that own state, and composition](m5-rows-and-composition.md).
+      Sub-patterns per row, collections of instances, bindings and overrides,
+      the room and Home workloads, and the choice of first screen.
+- [ ] [M6 Many spaces on one server](m6-many-spaces.md). Reads and rules
+      across spaces, and waking parked spaces.
+- [ ] **Gate A.** Every target in
+      [Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
+      holds on hand-written plans, apart from the targets across servers. The
+      result is recorded, and a person decides whether the work continues.
+- [ ] [The language lane](language-lane.md), beside M0 to M6. The language
+      survey, the strict checker, and the language's definition. It emits no
+      plans before Gate A.
+- [ ] [M7 The compiler](m7-compiler.md). Lowering to plans, the complete plan
+      verifier, the plain-evaluation test, and the four workload patterns
+      compiled from source and holding Gate A's targets.
+- [ ] [M8 The client](m8-client.md). Templates from JSX, bindings for the
+      existing components, pending events, and trusted actions.
+- [ ] [M9 Effects and agents](m9-effects-and-agents.md). Sinks, requests
+      issued by derived values, streaming, dialogs, and the agent harness.
+- [ ] [M10 Two servers](m10-two-servers.md). Mirrors and leases, remote
+      stages, the freshness fence, and revocation.
+- [ ] [M11 Lifecycle and the rewrite of the patterns](m11-lifecycle-and-rewrite.md).
+      Evolution, upgrades, undo, branches, import, and every remaining
+      pattern rewritten against its original's tests.
+- [ ] [M12 Cutover](m12-cutover.md). Spaces move to the new engine, the tools
+      follow, and the replaced packages are removed.
+
+## What may run at the same time
+
+| Lane | Milestones | Needs |
+| --- | --- | --- |
+| Measurement | M0, then the benchmark work package of each milestone | Today's runtime, then each milestone's output |
+| Core | M1, M2, M3, M4, M5, M6 in order | The lane's previous milestone |
+| Language | The language lane, then M7 | Nothing, then Gate A |
+| Client | The browser part of M3, then M8 | The entry points from M1 |
+| Outside | M9, M10 | Gate A, and M7 for compiled workloads |
+| Lifecycle | M11, M12 | M7 and M8 |
+
+Within a milestone, work packages that own different files run at the same
+time. Two work packages never write the same file.
+
+## Rules that hold for every milestone
+
+These come from
+[the lessons record](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md).
+[How to execute this plan](execution.md) gives the procedure for each.
+
+1. **One slice at a time.** A milestone's later work packages do not start
+   until its first slice passes its meaning tests and holds its targets.
+2. **Meaning before speed.** No latency is reported for a workload before the
+   paired-worlds test, the recomputation test, and the batch test pass for
+   it.
+3. **A figure comes from the results script.** No one copies a number into a
+   document, and every figure is printed beside its floor and its control.
+4. **Counts are instrumented, not reported.** The code under test does not
+   count its own work.
+5. **Nothing is replaced silently.** A compiler, a verifier, or an importer
+   that cannot handle a case fails with a message. It never substitutes a
+   default.
+6. **Nothing is keyed on a name.** No behavior depends on how an author
+   spelled an identifier, named a relation, or ordered declarations.
+7. **A CFC decision goes through the specification first.** Work that needs
+   a ruling stops at the ruling.
+8. **A subagent's report is not evidence.** The coordinator runs the tests
+   and reads the diff before a work package is marked done.
+9. **The specification changes in the same pull request** as the code that
+   shows it was wrong, with the reason.
+10. **Each restart is a test.** Anything that holds in a running process is
+    also checked after closing and reopening the database.

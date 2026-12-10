@@ -1,0 +1,478 @@
+# Data model
+
+Module 05 of [the compiled row runtime](README.md). It defines what state is:
+entities, rows, references, identity, scopes, collections, instances, the
+state a row owns, and how the engine knows where each field a reader asks for
+comes from. Review it with knowledge of today's data model and of how
+patterns compose.
+
+## Scope
+
+This module defines the logical model. How rows are laid out in SQLite and in
+memory is in [Store and commit](06-store-and-commit.md). What labels mean and
+how a write is admitted is in [Labels and policy](08-labels-and-policy.md).
+How an author declares these things is in
+[Pattern language](02-pattern-language.md).
+
+## Design
+
+### Entities and rows
+
+An _entity_ is an identity and nothing else. Its content is rows that name
+it. A row has a header and fields.
+
+- **DATA-1.** Every row has an identifier that the core minted
+  ([Identity](#identity)). No field of a row is its identity, and no
+  operation of the language sets or changes a row's identifier.
+- **DATA-2.** A row is one of two kinds. A _record_ is what an owner keeps
+  about an entity, written under the owner's authority. A _statement_ is a
+  row an issuer writes about entities it may not own. A statement records its
+  issuer in its header, is stored in the issuer's partition, and carries the
+  issuer's label and integrity. Two issuers who state the same thing hold two
+  rows.
+- **DATA-3.** A set or a relation between things is a query over statements
+  and not a stored array on either thing. For an invented example, a bakery
+  and a delivery driver each record that an order belongs on a route. Each
+  writes its own statement, neither needs write authority on the route, and a
+  reader decides which issuers it accepts.
+- **DATA-4.** A query is complete within the collections the reader holds
+  references to. Holding a reference to an entity does not give a list of
+  everything that refers to it. A statement whose existence is confidential
+  stays in its issuer's partition and appears only in reads its issuer may
+  make.
+
+A _relation_ is the set of rows of one row type that one site of one plan
+declares. Rows of every instance of that plan in a space are in the same
+relation, and each row names its _owner_: the instance it belongs to, or the
+row it belongs to ([State owned by a row](#state-owned-by-a-row)).
+
+- **DATA-5.** A relation has an identifier that stays the same when its plan
+  is upgraded, as [Lifecycle and migration](13-lifecycle-and-migration.md)
+  decides. Creating an instance creates no relation and no table.
+- **DATA-6.** A field has a permanent identifier within its relation. It is
+  never reused for a different field. A reader and a writer agree on a field
+  by its identifier and never by its position or its name.
+- **DATA-7.** A field's type distinguishes three things: a field that holds
+  no value, a field that holds a value, and, in an update, a field the update
+  does not mention. A read of a row that does not exist is a fourth thing,
+  and it is not a row of empty fields.
+- **DATA-56.** Creating a row always creates a new row. No operation creates
+  a row at an identifier a caller chooses, so a create cannot replace a row
+  that exists. Creating and updating are separate operations, and an update
+  names a row the handler read or was given.
+- **DATA-57.** A statement is changed or removed only by its issuer. Two
+  issuers who state the same thing about the same entities never share a
+  row, whatever the statement's fields hold.
+- **DATA-58.** The system derives the identifiers of relations and fields
+  from the row types. An author writes none. The role a column has, such as
+  owner, issuer, or the reference a statement is about, is declared by its
+  type and recorded in the plan. The engine finds no column by a literal
+  name.
+- **DATA-59.** A relation that can be computed from stored rows, such as the
+  list of mentions in a text or the rows that refer to an entity, is a
+  derived collection that the engine keeps current
+  ([Queries, views, and rules](07-queries-views-and-rules.md)). An author
+  does not store and maintain a copy of it.
+
+### References
+
+A _reference_ is a value that names something. There are five kinds:
+
+| Kind | Names | Written by an author as |
+| --- | --- | --- |
+| Row | One row | A value of a row type |
+| Field | One field of one row | A field passed to something that writes it |
+| Collection | One stored or derived collection | An array of rows passed as an input |
+| Output | One exported output of one instance | The result of applying a pattern |
+| Query | An exported view that takes parameters, with the values it captured | A function from parameters to rows, passed as an input |
+
+- **DATA-8.** A reference cannot be made from a string, a number, or a hash.
+  The function representation has no operation that produces one from data,
+  and the plan verifier checks that every reference a function uses came from
+  an input, a row it read, or a row it created.
+- **DATA-9.** A natural key, such as an order number a person can type,
+  becomes a reference only by a lookup in a relation that someone owns and
+  the reader may read. The result carries that relation's label.
+- **DATA-10.** A reference designates and grants nothing (D6). Reading
+  through it is decided by the reader's access and clearance when the read
+  happens. Writing through it is decided as
+  [Labels and policy](08-labels-and-policy.md#writes-through-a-reference)
+  describes.
+- **DATA-11.** Authority is evaluated at each dereference against current
+  policy. A reference that was obtained while access existed gives nothing
+  after the access is revoked.
+- **DATA-12.** A reference carries the label of where it was obtained, in the
+  link-carried component of whatever holds it. A reference chosen from a
+  confidential collection is confidential as a choice even when its target is
+  public: reading a public room through a reference taken from a private list
+  of memberships reveals the membership.
+- **DATA-13.** A reference may carry an integrity requirement that its
+  passer stated, and it carries the integrity of its supplier. Both are part
+  of the stored reference.
+- **DATA-14.** Two references are equal when they name the same thing.
+  Equality reads no row.
+- **DATA-15.** A reference whose target was removed reads as absent. It does
+  not fault, and it does not read as a row of defaults.
+- **DATA-16.** A reference into another space names the space and the
+  target. Reading through it follows
+  [Across spaces and servers](12-across-spaces-and-servers.md).
+
+- **DATA-60.** A value that arrives from outside takes the data path. An
+  imported value, a connector's response, and a client's argument never
+  become a reference because of their shape. An importer creates a
+  reference only where the source store recorded a link.
+- **DATA-61.** An event that names a row is decided by the dereference rule.
+  A row the session's principal may not read gives the same refusal as an
+  identifier that names nothing.
+- **DATA-62.** The result of comparing two references carries the
+  link-carried labels of both.
+- **DATA-63.** Two instances bound to the same field reference read the same
+  field and, where each write is admitted, write the same field. A reference
+  kept from before a write reads the value after it.
+
+A host can turn an address a person supplies, such as one in a URL, into a
+reference for that person's session. That reference carries the integrity of
+a value the person typed, and nothing else changes: the dereference is still
+decided by the person's access.
+
+### Identity
+
+- **DATA-17.** An identifier is 32 opaque bytes. The core mints it as a
+  keyed hash, under a secret that belongs to the space, of a _cause_:
+
+  | What is created | Cause |
+  | --- | --- |
+  | A row a handler creates | The event's ingress identifier, the allocation site, and the ordinal of this allocation at that site within the event |
+  | An instance | The same, for the site that applies the pattern |
+  | A row of state owned by a row or an instance | The owner's identifier, the site, and for user and session scope the partition's key |
+  | An occurrence in a collection | The collection, the event's ingress identifier, and the ordinal |
+  | An element of a derived collection | The site, and the identifiers of the stored rows it came from |
+
+- **DATA-18.** The same event, delivered again, mints the same identifiers.
+  Two different events never mint the same identifier, whether or not the
+  process restarted between them. This rests on the ingress identifier that
+  [Store and commit](06-store-and-commit.md#events) assigns durably.
+- **DATA-19.** An identifier cannot be guessed by someone who cannot read
+  the row, because the secret is not readable by patterns or clients.
+- **DATA-20.** There is one recipe: one hash function, one canonical byte
+  encoding of each cause, one digest length, and one text encoding. Test
+  vectors for it are shared by the native build, the WebAssembly build, and
+  the importer, and all three produce the same bytes.
+- **DATA-21.** The text form of an identifier names its version. An
+  identifier imported from today's runtime keeps its existing bytes and its
+  existing text form, so addresses that were given out stay resolvable. A
+  newly minted identifier uses a new version tag. Nothing produces an
+  identifier under an existing version tag by a different recipe.
+- **DATA-22.** Choosing a hash function and choosing what counts as the same
+  entity are separate decisions. The cause table decides the second.
+
+- **DATA-64.** An identifier minted at one site does not depend on
+  allocations at other sites. Adding or removing an allocation elsewhere in
+  a handler leaves it unchanged.
+- **DATA-65.** A removed row's identifier is never minted again. A row
+  created later, with the same content or the same name, is a different row,
+  and nothing that referred to the removed row comes to refer to it.
+- **DATA-66.** No counter that an import could leave behind takes part in
+  minting. Identifiers minted after an import use the new version tag, so
+  they cannot equal an imported identifier.
+
+The proposed hash is HMAC-SHA-256, because the repository already pins
+SHA-256 for content addressing. Whether a faster function is worth a second
+dependency is an open question that a measurement of minting cost decides.
+
+### Scopes
+
+A relation is in one of three scopes, as
+[scoped cell instances](../scoped-cell-instances.md) define them.
+
+- **DATA-23.** A space-scope relation has one partition. A user-scope
+  relation has one partition per user. A session-scope relation has one
+  partition per session.
+- **DATA-24.** Session-scope rows are held by the client and are not written
+  to the server's durable store.
+- **DATA-25.** Each partition has its own sequence numbers, so the number of
+  writes in one user's partition is not visible in another's.
+- **DATA-26.** A scope is declared by a type on the field and is carried
+  unchanged through storage, queries, and rendering. A draft typed per
+  session stays in its session across two tabs of one user. A preference
+  typed per user follows the user across sessions.
+- **DATA-67.** A value read from a user-scope or a session-scope field
+  carries its partition's label. Writing it to a field of a wider scope is a
+  flow that [Labels and policy](08-labels-and-policy.md) decides like any
+  other, and it is refused where the partition's label does not flow to the
+  field's.
+
+### Collections
+
+What an author writes as an array of rows is a _collection_.
+
+- **DATA-27.** A stored collection is ordered and may hold the same row more
+  than once. It is a membership relation: each _occurrence_ has its own
+  identifier, an order key, and a reference to its row.
+- **DATA-28.** The system mints order keys. Appending, inserting between two
+  occurrences, and moving an occurrence each write one occurrence and change
+  no other.
+- **DATA-29.** Removing an occurrence removes that occurrence only. Whether
+  the row it referred to is removed too is decided by ownership: a row that
+  the collection's owner created and that nothing else refers to is removed
+  with its last occurrence, and a row owned elsewhere is not.
+- **DATA-30.** Where the compiler shows that every row of a type is created
+  in exactly one collection and is never placed in another, the occurrence
+  is stored in the row itself, and reading the collection is one scan. This
+  is a storage choice that no reader can observe.
+- **DATA-31.** State that a sub-pattern keeps for an element follows the
+  occurrence through a reorder.
+
+### Instances and bindings
+
+An _instance_ is one use of a plan in a space. It is an entity with one row
+that holds its plan's hash and its owner.
+
+- **DATA-32.** Creating an instance writes its row, its bindings, and the
+  rows of state its inputs supply. It compiles nothing and evaluates nothing.
+- **DATA-33.** Each input of an instance has one _binding_: a stored value,
+  or a reference of one of the five kinds. A binding is a row, and changing
+  it is an event that is admitted like any other write.
+- **DATA-34.** When a binding is made or changed, the core checks the
+  source's exported shape against the shape the reader's plan states: field
+  identifiers, types, which fields may hold no value, and whether a row-set
+  read may skip withheld rows. A binding that fails the check is refused when
+  it is made.
+- **DATA-35.** A read through a binding whose source refuses, and a read
+  through a binding that has no source, return a refusal to the reader. They
+  never return an empty collection or a row of defaults.
+
+### State owned by a row
+
+A sub-pattern applied to each row of a collection is one plan, and not one
+instance per row (D8).
+
+- **DATA-36.** The sub-pattern's state is one relation whose rows each name
+  the row they belong to, in the scope the sub-pattern declares.
+- **DATA-37.** A state row is written the first time a handler writes it. A
+  state row that does not exist reads as the declared defaults. A collection
+  whose rows have no local state stores nothing for them.
+- **DATA-38.** The sub-pattern's handlers take the owning row as an argument
+  the runtime supplies. An event names the verb and the owning row.
+- **DATA-39.** The sub-pattern's derived values are columns of a join
+  between the collection and the state relation, evaluated for the rows in
+  the window.
+- **DATA-40.** Removing the owning row removes its state, through the
+  inverse index on the owner column.
+- **DATA-41.** An element of a derived collection takes its identity from
+  the stored rows it came from: the input row for a filter, a map, or a sort,
+  the pair of rows for a join, and the grouping value for a group. State an
+  element owns is keyed by that identity and by the site that applies the
+  sub-pattern.
+- **DATA-42.** Where the compiler cannot trace an element to stored rows,
+  the element has no stable identity, and applying a sub-pattern with state
+  to it is a compile error.
+
+A collection can hold instances of different patterns, as a Home holds
+pieces.
+
+- **DATA-43.** Such a collection holds references to instances. A reader
+  states the interface it needs from each, and any plan that exports that
+  interface can be a member, including one installed after the reader was
+  written.
+- **DATA-44.** A read of such a collection groups its references by plan and
+  evaluates each plan once over its instances. Its work grows with the number
+  of distinct plans and not with the number of rows.
+- **DATA-45.** A reader's interface can state a minimum that every member
+  provides, such as a stable reference, an order, and a text to show when no
+  richer view is available. What that text reveals is bounded by the labels
+  of the member's content.
+
+### Where a value comes from
+
+A reader states the shape it wants and nothing about where the values are
+kept (D7). A field of that shape may be stored in the row, computed by the
+pattern that owns it, or kept somewhere else and referred to.
+
+- **DATA-46.** For every column, the engine knows which of these holds before
+  it reads any row of the column. It learns it in one of four ways:
+
+  | Indirection | When it is known | Work at a read |
+  | --- | --- | --- |
+  | A pattern returns a record built from its inputs, its stored fields, and its derived values | When the pattern is compiled. The output is a view whose columns each have a stated source. | None. The reader's query is merged with the view's definition. |
+  | An input is wired to another instance's output, by the pattern that creates the instance or by a person who links the two | When the binding is made. There is one binding per input per instance. | One lookup per instance, kept with the instance |
+  | A field holds a reference that a handler wrote | From the owner's types. The column is a reference column and names its target relation. | One batched index lookup per hop, for all rows in the window |
+  | One row's stored field is redirected after the fact | From the _override relation_ | Nothing for a column with no override. One more lookup per window for a column with one. |
+
+- **DATA-47.** The override relation is sparse: one row per redirected field
+  of one row, holding the row, the field, and the source. Each column has a
+  mark that says whether any override exists for it.
+- **DATA-48.** A reader's plan declares no field as possibly redirected.
+  When the plan is bound to a source, the engine builds the query from the
+  reader's shape and the source's columns, and a column with no redirect is
+  read as a plain column.
+- **DATA-49.** The first override on a column sets its mark, replans the
+  queries bound to the column, and rebuilds the views maintained over it,
+  once. Removing the last override clears the mark.
+- **DATA-50.** A reference can sit only where a type says one may. A value
+  kept as opaque holds none, and no query selects on its content.
+- **DATA-51.** The number of hops a read takes is fixed by the reader's
+  shape and is stated in the reader's plan. A recursive shape, such as a
+  thread of replies, is read level by level with one batched lookup per
+  level, and stops at rows it has already visited.
+- **DATA-52.** A query that takes parameters is evaluated where its rows
+  are. The reader's call is merged into the reader's own query, and the
+  parameters and the fields the reader asked for go to the source with it, so
+  the source's indexes serve it. Two providers that store their rows
+  differently satisfy the same input.
+
+### Removal
+
+- **DATA-53.** Removing a row removes the rows that it owns: its state rows
+  and the occurrences of collections it owns. It removes no row owned
+  elsewhere.
+- **DATA-54.** A statement about a removed entity stays until its issuer
+  removes it. A query that joins it to the entity finds no match.
+- **DATA-55.** Removal is a write. It is admitted by the same integrity
+  check as a change to the row's fields, and its prior values are in the
+  batch log.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| The identity of an event comes from a counter in memory. After a restart a new action gets the identifier of an earlier one and replaces its row. | DATA-17, DATA-18 | T-DATA-2 | B-076, A-105 |
+| Several constructions mint identifiers under one version tag: different hash functions, digest lengths, and text encodings | DATA-20, DATA-21 | T-DATA-1 | B-077 |
+| An identifier depends on a global ordinal, so an unrelated allocation changes it, duplicates in a list share one, and a keyed reorder moves state | DATA-17, DATA-22, DATA-27, DATA-31, DATA-64 | T-DATA-6, T-DATA-15 | B-078 |
+| A row's identity is a string that a pattern builds or a client supplies. Two spellings of one key disagree, and a caller names another row's key. | DATA-1, DATA-8, DATA-9, DATA-56 | T-DATA-3, T-DATA-19 | C-011, C-012, B-006, A-023 |
+| A create handler given an existing identifier, or a seed that derives one, replaces the existing row and makes the caller its owner | DATA-1, DATA-56 | T-DATA-19 | B-015, B-016 |
+| A statement's key omits its issuer, so a second issuer replaces the first one's statement, or one sender replaces another's row | DATA-2, DATA-57 | T-DATA-19 | B-017, B-018 |
+| Lists and identities are passed to handlers as strings joined by a separator | DATA-8, DATA-27 | T-DATA-3, T-DATA-6 | B-004, C-005 |
+| Authors assign numeric identifiers to relations by hand | DATA-5, DATA-58 | T-DATA-10 | C-010 |
+| A field is read by its position, or an unknown field is given a slot computed from its name | DATA-6, DATA-34 | T-DATA-10 | B-098, B-081, C-021, C-136 |
+| The engine finds a statement's target by looking for a column with a certain name | DATA-58 | T-DATA-10 | C-140 |
+| A refused read through a binding reaches the reader as success with no rows, and a missing source reads as an empty relation | DATA-35 | T-DATA-11 | B-096, B-097 |
+| An outer join cannot tell that no row matched from a matched row whose field is empty, and presence tests confuse a missing value with zero or the empty string | DATA-7 | T-DATA-14 | B-099, B-003 |
+| A remembered reference still reads after access is revoked, and a reference chosen from a private list carries no label of the list | DATA-11, DATA-12 | T-DATA-4, T-DATA-5 | B-075, A-107 |
+| Holding a reference is treated as permission, so a handler that copies one to a caller, or a view that lists references, gives access | DATA-10, DATA-11 | T-DATA-4 | B-021, B-022 |
+| A bare identifier is enough to list every statement about an entity | DATA-4, DATA-8, DATA-61 | T-DATA-3 | C-093 |
+| A lookup tells a hidden row from a missing one, and a clearance decision uses labels carried in an object the caller holds | DATA-61 | T-DATA-3 | C-096 |
+| A stored value that has the shape of a reference is imported as a real one and gains its authority | DATA-8, DATA-60 | T-DATA-16 | B-139, A-110 |
+| A sub-pattern applied per row cannot have its own state, so the state is kept in the parent's relations under keys the author builds | DATA-36 to DATA-42 | T-DATA-7, T-DATA-8 | C-004, A-033 |
+| Scope is a property of which relation a row is in, is not carried from the type to storage and rendering, and a per-user value is copied into a shared relation | DATA-23 to DATA-26, DATA-67 | T-DATA-13, T-DATA-21 | C-013, B-134, B-023 |
+| A row that refers to a removed row persists, and reattaches when a new row is created under the old key | DATA-15, DATA-53, DATA-54, DATA-65 | T-DATA-20 | B-024, B-025 |
+| A hand-maintained index of derived rows goes stale when its source is edited | DATA-3, DATA-59 | T-DATA-20 | B-026 |
+| Two children cannot be given the same writable field | DATA-33, DATA-63 | T-DATA-17 | B-132 |
+| A collection loses what callers observe: duplicates, order, the identity of a moved item, a removed target, a target the reader may no longer read | DATA-15, DATA-27 to DATA-31 | T-DATA-6 | B-133 |
+| Appending to a collection rewrites its parent | DATA-28 | T-DATA-6 | A-032 |
+| A reader has to restate a provider's columns to read from it | DATA-34, DATA-43, DATA-48 | T-DATA-9, T-DATA-10 | C-016 |
+| A pattern cannot be given a query that captures a provider's data and takes the remaining parameters, and a source is fetched whole on every read | DATA-52 | T-DATA-18 | B-010, B-101, C-134 |
+| A row type invented after a reader shipped has no place in the reader's list | DATA-43 to DATA-45 | T-DATA-12 | B-011 |
+| An importer leaves an allocator behind the identifiers it imported, so the next row reuses one | DATA-21, DATA-66 | T-DATA-1, T-DATA-2 | B-138 |
+| A member adds a private row to a shared relation and makes every strict read of it fail | DATA-4 | T-LABEL-13 | A-052 |
+| A decoder at the executor's boundary changes the bytes of a string that is used as a key | DATA-1. No string is an identity, so a changed string cannot select another row. | The two-builds test in [Verification](14-verification.md) | C-058 |
+
+## Tests
+
+- **T-DATA-1. Identity vectors.** The native build, the WebAssembly build,
+  and the importer mint the shared vectors' identifiers byte for byte.
+- **T-DATA-2. A retry and a new action.** An event delivered twice yields
+  one row. Two events with the same content yield two rows. Both hold after
+  the database is closed and reopened between the two deliveries.
+- **T-DATA-3. No forged reference.** A generated plan that builds a
+  reference from a string, a number, or bytes is rejected by the verifier.
+  A client that submits an event naming a row its principal may not read
+  gets the same refusal as for an identifier that names nothing.
+- **T-DATA-4. Dereference after revocation.** A reference obtained while a
+  principal had access returns a refusal after the access is revoked, in a
+  handler, in a view, and through a binding.
+- **T-DATA-5. Choice from a confidential collection.** A value read through
+  a reference taken from a confidential list carries the list's label, with
+  a public target.
+- **T-DATA-6. Collections.** Duplicates, an insert between two occurrences,
+  a move, and a removal each write one occurrence. State owned by an
+  occurrence follows it through a move. Removing one of two occurrences of a
+  row leaves the row. An occurrence whose row was removed reads as absent,
+  and one whose row the reader may no longer read reads as a refusal.
+- **T-DATA-7. Row-owned state.** A card sub-pattern with per-user state over
+  a stored list of 10,000 rows: no state row exists before the first write,
+  state follows its row through a reorder, and removing the row removes its
+  state.
+- **T-DATA-8. State on a derived collection.** The same card over a sorted
+  and sliced derived list: state follows the element when the order changes
+  and when the element leaves and re-enters the window.
+- **T-DATA-9. One reader, four sources.** One unchanged reader is bound in
+  turn to a stored column, a computed column, a column bound to another
+  instance's output, and a column with one row overridden. It returns the
+  same shape each time. The rows read are counted for each, and the stored
+  column's count is unchanged by the existence of overrides on other
+  columns.
+- **T-DATA-10. Binding checks.** A source with a missing field, a reordered
+  field list, a field of another type, and an incompatible skip policy: the
+  first three are judged by field identifier, and each incompatible binding
+  is refused when it is made.
+- **T-DATA-11. Refusal is not empty.** A refused source, a missing binding,
+  and a source that is empty are three different results at the reader.
+- **T-DATA-12. Collections of instances.** A list of 500 instances of five
+  plans is read with five plan evaluations. A plan installed after the reader
+  appears in the list through the reader's minimum interface.
+- **T-DATA-13. Scopes.** Two tabs of one user and a second user: a draft
+  stays in its session, a preference follows its user across a reopen, and a
+  shared change reaches both users.
+- **T-DATA-14. Three kinds of nothing.** A field holding no value, a field
+  holding zero or the empty string, a field an update omits, and a row that
+  does not exist are told apart through an outer join and through a handler.
+- **T-DATA-15. Sites are independent.** Adding an allocation at another site
+  of a handler leaves the identifiers minted at the first site unchanged.
+  Reordering a list keeps each element's identifier and state.
+- **T-DATA-16. Outside values.** An imported value, a connector's response,
+  and an event argument that each have the shape of a reference are stored
+  as data. None can be dereferenced.
+- **T-DATA-17. One field, two instances.** Two instances are bound to the
+  same field reference. A write admitted through either is read through the
+  other, and through a reference kept from before the write.
+- **T-DATA-18. A query as an input.** Two providers that store their rows
+  differently are bound in turn to one unchanged reader's query input. With
+  two matching rows among 100 and among 10,000, two rows cross to the
+  reader in both cases, counted at the source.
+- **T-DATA-19. A create never replaces.** A create event replayed with every
+  argument a client can supply yields a new row or a refusal, and no
+  existing row changes. Two issuers who state the same thing hold two rows,
+  and neither can change or remove the other's.
+- **T-DATA-20. Removal.** An option is removed. Votes that referred to it
+  read their reference as absent. A new option with the same name has a new
+  identifier, and no vote refers to it. A derived list of mentions changes
+  when the text it is computed from is edited.
+- **T-DATA-21. Scope and label.** A handler that copies a per-user
+  preference into a space-scope field is refused where the user's label
+  does not flow to the field's.
+
+## Interfaces to other modules
+
+- [Pattern language](02-pattern-language.md) declares row types, scopes,
+  statements, and references by type.
+- [Compiler and plan](03-compiler-and-plan.md) emits relations, sites, field
+  identifiers, and the stated source of each output column.
+- [Store and commit](06-store-and-commit.md) stores rows, occurrences,
+  instances, bindings, and overrides, and assigns ingress identifiers.
+- [Queries, views, and rules](07-queries-views-and-rules.md) evaluates
+  reads through bindings and overrides and replans on a first override.
+- [Labels and policy](08-labels-and-policy.md) decides every read and write
+  this module describes.
+- [Lifecycle and migration](13-lifecycle-and-migration.md) decides which
+  relation and which state a site keeps across an upgrade, and how imported
+  identifiers are kept.
+
+## Open questions
+
+- **The hash function for minting.** HMAC-SHA-256 is proposed. A measurement
+  of minting cost in the burst workload decides whether another function is
+  needed.
+- **How often existing patterns redirect a stored scalar** that their
+  owner's types do not declare as a reference. The language survey counts
+  it. If it is rare, the override relation may be left out of the first
+  version.
+- **The first override on a large relation** rebuilds the views maintained
+  over that column. Whether that fits a write target is not measured.
+- **When a row is removed with its last occurrence.** DATA-29 uses
+  ownership. Whether authors expect that, or expect an explicit removal, is
+  for the survey.
+- **Session-scope state and the server.** A handler that reads session
+  state runs on the client. Which handlers may read it, and what the server
+  sees of the result, is decided with
+  [Client and rendering](09-client-and-rendering.md).

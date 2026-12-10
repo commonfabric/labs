@@ -1,0 +1,786 @@
+# Core execution
+
+Module 04 of [the compiled row runtime](README.md). It defines the Rust core:
+how its source is laid out, what makes its two builds agree, how a host
+enters it, what the plan verifier checks, what a function means, how a
+function is run for requests, how work is charged, and what the operation
+library computes. Review it with knowledge of Rust, interpreters, and
+WebAssembly.
+
+## Scope
+
+This module covers the parts of the core that give a plan its meaning and run
+it. It leaves these to other modules:
+
+- The plan format and the function representation, as bytes and as an
+  author's compiler emits them:
+  [Compiler and plan](03-compiler-and-plan.md).
+- Rows, the sequencer, and durability:
+  [Store and commit](06-store-and-commit.md).
+- The meaning of each query operator, and views:
+  [Queries, views, and rules](07-queries-views-and-rules.md).
+- What a label means and the kernel's functions:
+  [Labels and policy](08-labels-and-policy.md). That module summarizes labels
+  inside a function in LABEL-29 to LABEL-35. The mechanism those requirements
+  rest on is defined here.
+- The two hosts: [Server host](11-server-host.md) and
+  [Client and rendering](09-client-and-rendering.md).
+
+## Design
+
+### The source tree
+
+The core is one Cargo workspace at `runtime/core/`. Its crates:
+
+| Crate | Holds | May depend on |
+| --- | --- | --- |
+| `ir` | The plan and the function representation as Rust types, the canonical codec, the plan hash, the identity recipe, the fuel cost table | Nothing in the workspace |
+| `oplib` | The operation library | `ir` |
+| `kernel` | The CFC kernel and the in-memory label dictionary | `ir` |
+| `verify` | The plan verifier | `ir`, `oplib`, `kernel` |
+| `reference` | The reference interpreter | `ir`, `oplib`, `kernel` |
+| `store` | The SQLite binding, the sequencer, the memory image, the batch log | `ir`, `kernel` |
+| `exec` | The executor, operators, views, demand, rules | `ir`, `oplib`, `kernel`, `store`, `verify` |
+| `abi` | The entry points over bytes | All of the above |
+| `wasm` | The browser build's export shim | `abi` |
+| `server` | The server host binary | `abi` |
+
+The workspace also holds members that are never part of a shipped build:
+`floors` (hand-written floors for
+[Targets and measurement](01-targets-and-measurement.md#floors)),
+`workloads` (plans written by hand, and the builder for them), and `tests`
+(harnesses that span crates).
+
+- **CORE-1.** `reference` does not depend on `exec` or `store`, and `exec`
+  does not depend on `reference`. The two share `ir`, `oplib`, and `kernel`
+  and nothing else. A check in continuous integration reads the workspace's
+  dependency graph and fails on any other edge between them.
+- **CORE-2.** Every crate forbids unsafe code with `#![forbid(unsafe_code)]`,
+  with two exceptions: the module of `store` that binds SQLite, and the
+  export shim in `wasm`. Each exception denies unsafe operations outside an
+  explicit block, holds no logic beyond the binding, and states the reason
+  for each unsafe block beside it.
+- **CORE-3.** The toolchain is pinned in the workspace, and the lock file is
+  committed. A third-party crate is added under
+  [the dependency rules](../../development/DEPENDENCIES.md). A crate that
+  decides anything observable (hashing, Unicode data, number formatting,
+  regular expressions, mathematical functions) is pinned to an exact version,
+  and the version is part of the execution profile (CORE-63).
+- **CORE-4.** No path that untrusted input can reach panics. A condition
+  that input can cause is a fault value with a code (CORE-52). Integer
+  arithmetic on sizes and offsets is checked. A panic is a defect in the
+  core, and [Fuel](#fuel) says how one is contained.
+- **CORE-5.** No shipped crate contains the name of a pattern, a relation,
+  or a field of any workload, and no behavior of the core depends on the
+  spelling of a name in a plan. A test scans the shipped crates for the
+  identifiers the `workloads` member declares.
+- **CORE-6.** Every function of every kind runs on the executor in
+  production: handlers, derived values, view functions, predicates, and rule
+  handlers. The reference interpreter runs in tests and in replay tools, and
+  is not linked into the server binary or the shipped WebAssembly build.
+- **CORE-7.** The core's tests, lint, formatting check, and coverage run
+  under the repository's gates, as
+  [the implementation plan](../../plans/compiled-row-runtime/m0-controls-and-floors.md)
+  sets up before any engine code exists.
+
+### The trusted base
+
+An installation trusts the core, the host's authentication of sessions, and
+SQLite. It does not trust the compiler (D16), a plan, a client, or the
+reference interpreter's absence of defects.
+
+- **CORE-8.** The lattice, the label dictionary, and a principal's clearance
+  are state of the core, computed by the kernel from stored policy and
+  grants. No entry point takes a lattice table, a list of cleared classes, or
+  a verdict from a host.
+- **CORE-9.** Every field of a plan that affects a decision about access,
+  integrity, or labels is either checked by the verifier against the plan's
+  policy section or derived by the verifier itself. None is accepted because
+  the compiler emitted it.
+
+### The two builds
+
+The core is built as native code for the server and as WebAssembly for the
+browser (D1). Both builds are held to one result for one input.
+
+- **CORE-10.** Everything that is encoded, stored, hashed, or observable
+  uses fixed-width integers. `usize` appears only as an index into memory the
+  core allocated.
+- **CORE-11.** Floating-point arithmetic uses only the operations whose
+  results IEEE 754 fixes: addition, subtraction, multiplication, division,
+  remainder, square root, and conversions. Every other mathematical function
+  is computed by the operation library in software, from one pinned source,
+  and never by a platform's mathematical library. One bit pattern stands for
+  not-a-number wherever a number is stored or encoded.
+- **CORE-12.** No iteration order of a hash table is observable. A
+  collection whose order can reach an output, an encoding, or a fuel charge
+  is ordered.
+- **CORE-13.** The core has no clock and no source of entropy. A host passes
+  the time with `submit` and `tick`, and passes entropy once, when a space is
+  created.
+- **CORE-14.** Hash functions are fixed: one for content addresses, one
+  keyed hash for identity ([Data model](05-data-model.md#identity)), and one
+  unkeyed hash for internal tables. None is chosen by a platform default.
+- **CORE-15.** Strings, numbers, and regular expressions behave as
+  [The operation library](#the-operation-library) defines, from data tables
+  generated into the source. No operation calls a library of the platform or
+  of the host.
+- **CORE-16.** The browser build contains `ir`, `oplib`, `kernel`, `verify`,
+  `exec`, the memory image of `store`, and `abi`. It does not contain the
+  SQLite binding or the server host. A second WebAssembly build that adds
+  `reference` exists for tests only.
+- **CORE-17.** The browser build has a size ceiling in bytes, which
+  [Client and rendering](09-client-and-rendering.md) sets as part of the
+  first screen's budget. Continuous integration fails a change that exceeds
+  it. The ceiling is not raised to make a change pass.
+- **CORE-18.** Continuous integration produces the WebAssembly build and
+  compares it, byte for byte, with the committed one.
+- **CORE-19.** The two builds make the same observations on one recorded
+  sequence of calls ([The four tests](#the-four-tests)).
+
+### The entry points
+
+A host calls the core through the functions below and through nothing else.
+Arguments and results are byte strings in one versioned, canonical encoding
+that `abi` defines.
+
+| Entry point | Arguments | Result |
+| --- | --- | --- |
+| `install_plan` | The bytes of a plan | The plan's hash and a handle for each function, view, and handler it exports. Or a rejection that names the verifier's rule and the location in the plan. |
+| `open_space` | A space identifier and a storage handle. For a new space, also entropy for the space's secret. | A space handle and the space's sequenced and durable positions. A space that was parked is woken, as [Store and commit](06-store-and-commit.md) defines. |
+| `submit` | A space handle, the current time, and a batch of events. Each event carries the session it arrived on with that session's authenticated principal, its target (an instance and a handler), its arguments, an optional retry key, and any evidence. | One outcome per event: committed with its position, refused, or faulted with a code. Each outcome is already filtered to what its session may observe. Also the messages the host is to send: outbox entries and messages to other spaces. |
+| `read` | A space handle, a session with its principal, a handle of an exported view, parameters, a window, and optionally a position | The rows of the window as one batch of columns, with the position they were read at. Or a refusal. |
+| `subscribe` | As `read`, without a position | A subscription identifier and the first rows |
+| `unsubscribe` | A subscription identifier, or a session, which ends all of its subscriptions | Nothing |
+| `tick` | The current time | For each session with released changes, one batch of deltas. Also rules that have come due and outbox entries ready to send. |
+| `deliver` | A sink's response to an outbox entry, or a message from another space or server | As `submit` |
+| `park` | A space handle | Parked, or busy |
+
+- **CORE-20.** A function is installed once, with its plan, and is named by
+  a handle afterward. No call carries the bytes of a function.
+- **CORE-21.** A host enters the core once per message, gesture, commit, or
+  frame. No entry point takes or returns one row. A counter outside the core
+  counts entries, and [Targets and measurement](01-targets-and-measurement.md)
+  reports it per request.
+- **CORE-22.** A call into the core runs to completion. The core never
+  suspends a call to ask the host for a row, and never calls back into the
+  host while a function runs.
+- **CORE-23.** Every length in an argument is checked against a stated limit
+  before memory is allocated for it. An argument that is not in canonical
+  form is rejected.
+- **CORE-24.** A string crosses the boundary as a length and bytes, and no
+  byte is changed on either side. An identifier never passes through a text
+  decoder. The browser host decodes strings with the decoder the `abi`
+  package supplies, which preserves every code unit, and not with a platform
+  decoder that can drop or replace one.
+- **CORE-25.** An entry point either completes or leaves the core as it was.
+  A space whose wake fails is still parked.
+- **CORE-26.** The principal of an event or a read is the one its session
+  authenticated as, which the host attaches. The core rejects an event whose
+  arguments name a principal for the handler to act as
+  ([Labels and policy](08-labels-and-policy.md), LABEL-24).
+- **CORE-27.** On the server, `read` and `subscribe` may be called from any
+  thread, and they read a snapshot without waiting for the sequencer.
+  `submit`, `deliver`, and `park` for one space are called by that space's
+  sequencer only. [Server host](11-server-host.md) assigns the threads.
+
+### The plan verifier
+
+The verifier is the component an installation trusts in place of the
+compiler (D16). `install_plan` runs it on the whole plan, and a plan that
+fails any check is not installed. It is written from this specification and
+from [Compiler and plan](03-compiler-and-plan.md), and not from a compiler's
+source.
+
+**Decoding and bounds**
+
+- **CORE-28.** The verifier recomputes the plan's hash from its bytes and
+  rejects a plan whose stated hash differs.
+- **CORE-29.** The plan is in canonical encoding. Every section, table,
+  function, constant, and type has a size limit and a nesting limit, checked
+  before the verifier allocates for it or descends into it.
+- **CORE-30.** Verifying a plan takes time and memory linear in the plan's
+  size, with stated constants. A function is checked in one forward pass,
+  which is possible because every control-flow merge in the representation
+  states the types of the values that enter it. The verifier iterates to no
+  fixed point and recurses to no depth that input sets.
+
+**Types inside a function**
+
+- **CORE-31.** Every value has one static type. Every operation is applied
+  to operands of the types it is defined for. There is no implicit
+  conversion between the numeric types.
+- **CORE-32.** Every local is assigned on every path before it is read.
+  Every path through a function ends in a return of the declared type.
+- **CORE-33.** A test of an optional, and a match on a tagged union, cover
+  every case. An absent row, an empty field, and a field omitted from an
+  update are three types and are never unified.
+- **CORE-34.** A call names a function of the same plan, with arguments of
+  its parameter types. The call graph is closed: no function value is
+  computed at run time.
+
+**Types across the plan**
+
+- **CORE-35.** Every operand that names a relation, a field, a view, a
+  handler, a function, a sink, a policy, or a label class resolves to a
+  declaration in the plan or in an interface the plan imports.
+- **CORE-36.** A field is read and written by its permanent identifier. The
+  identifier exists in the row type at the stated type and optionality, and
+  the relation's layout maps it to the physical slot of that type.
+- **CORE-37.** Row types agree across every edge: an operator's output with
+  its consumer's input, a view's result with its exported shape, a handler's
+  arguments with its declared event, and a binding with the input it
+  supplies.
+- **CORE-38.** A function agrees with every entry that describes it: its
+  number of parameters, their types, its result type, and its kind.
+
+**References and identity**
+
+- **CORE-39.** A reference value comes only from an argument typed as a
+  reference, a reference field of a row that was read, a row the run
+  created, or an element of a collection the run may read. No operation makes
+  a reference from a string, a number, or bytes, and none exposes an
+  identifier's bytes.
+- **CORE-40.** A function reaches rows only through the relations and
+  references its plan declares. Nothing enumerates a space.
+
+**Effects**
+
+- **CORE-41.** A function that is not a handler contains no write, no
+  creation, no outbox entry, no sent event, no read of time, and no draw of
+  entropy.
+- **CORE-42.** A handler's declared reads, writes, creations, sent events,
+  and effects cover its body and the bodies of every function it calls. The
+  fields it writes through each reference it takes are declared
+  (LABEL-45).
+- **CORE-43.** A view's declared inputs cover every relation that its
+  operators and functions read, directly or through a reference or a
+  binding, as [Queries, views, and rules](07-queries-views-and-rules.md)
+  defines.
+- **CORE-44.** An operator composition that the plan marks for incremental
+  evaluation is one of the forms that module admits for those operators and
+  input shapes. Any other composition is evaluated by recomputation.
+
+**Labels**
+
+- **CORE-45.** The policy section decodes to the portable policy
+  representation and is well formed (LABEL-9 to LABEL-13).
+- **CORE-46.** Every lattice entry the plan relies on is validated by the
+  kernel. A pair the kernel cannot derive rejects the plan (LABEL-19).
+- **CORE-47.** A static label derivation is accepted only when the verifier
+  shows that it is at least as restrictive as the conservative join of what
+  the function reads. A function whose derivation the verifier does not
+  check is marked, and the executor computes its labels dynamically by the
+  reference rule (LABEL-20).
+- **CORE-48.** A narrowing of the branch label is accepted only when the
+  plan lists every value either arm assigns and the verifier confirms the
+  list on every path (LABEL-31).
+
+**Resources**
+
+- **CORE-49.** Every loop and every call contains a fuel charge, so no
+  sequence of operations runs without one.
+- **CORE-50.** Every regular expression is in the supported subset and
+  within its limits of length, nesting, and expanded repetition. It is
+  compiled once, at installation, and a function names it by index.
+- **CORE-51.** Every constant is within the size limit of its type.
+
+The checks above are the complete list of what the executor assumes of a
+function. A condition that only a run can detect is a fault, and these are
+all of them:
+
+- **CORE-52.** The faults are: fuel exhausted, memory limit exceeded, call
+  depth exceeded, value too large, integer overflow, division by zero, index
+  out of range, row absent where the function required one, and a failed
+  assertion. Each has a fixed code. The reference interpreter and the
+  executor raise the same code for the same input, in both builds. No
+  condition that input can cause is reported as a trap, a panic, or a
+  host's exception.
+
+### The reference interpreter
+
+The function representation has one meaning, and the `reference` crate is
+it. The meaning of a run is its _record of observations_, and not only its
+result.
+
+- **CORE-53.** The reference interpreter is written from this
+  specification, by people or agents who have not read the executor, and for
+  clarity and not for speed. It evaluates one row at a time and keeps no
+  state between runs.
+
+**Values and labels.** A value carries a label at each leaf, and at each
+place where its shape can vary: the presence of an optional, the tag of a
+union, and the length and order of an array. A record's fields carry their
+own labels.
+
+**The branch label.** A run has one branch label (D12). It starts empty. It
+is joined with the label of a value whenever what the run does next depends
+on that value:
+
+- the condition of a conditional, a loop, or a short-circuit operator;
+- the tag in a match, and the presence in a test of an optional;
+- the length of an array that bounds a loop;
+- an operand that decides whether an operation faults: a divisor, an index,
+  the row a lookup did or did not find, the operands of a checked integer
+  operation, and the condition of an assertion.
+
+The branch label never shrinks during a run. A call runs under its caller's
+branch label, and what the callee adds stays after it returns.
+
+**Rules of evaluation.**
+
+- **CORE-54.** The label of an operation's result is the join of its
+  operands' labels and the branch label at that point.
+- **CORE-55.** A read of a row by reference gives an optional. Its presence
+  carries the row's existence label joined with the reference's link-carried
+  label. Its fields carry their own labels. A test for whether a row exists
+  is the same read, so its answer is never public unless the existence is.
+- **CORE-56.** A query inside a function gives an array. Its length and
+  order carry the join of the existence labels of the rows considered and
+  the labels of the fields that the predicate and the order read
+  (LABEL-36).
+- **CORE-57.** A write, a creation, an outbox entry, and a sent event are
+  staged in the run and carry the join of their value's label and the branch
+  label. The commit check of
+  [Labels and policy](08-labels-and-policy.md#where-checks-run) receives
+  that label, the entity, and the position, and never a label that omits the
+  branch label.
+- **CORE-58.** A fault ends the run. It carries the branch label joined with
+  the labels of the operands that caused it. Everything the run staged is
+  discarded: writes, creations with the identifiers and order keys they
+  would have minted, outbox entries, and sent events.
+- **CORE-59.** Fuel used carries the join of the labels of everything the
+  run read.
+
+**The record of observations** of a run holds its result with labels, its
+staged effects with labels, its fault with its code and label, and its fuel
+with its label. What a caller receives from the record is decided by
+[Labels and policy](08-labels-and-policy.md#observations): where the caller
+may not read a label, one uniform refusal stands in the observation's place.
+
+**Views.** The reference interpreter evaluates a view by applying each
+operator's definition to its whole input, one row at a time, with the same
+label rules. This gives three levels, each tested against the one before:
+
+1. The reference interpreter, which is the definition.
+2. The executor's recomputing evaluator, which computes a view from current
+   rows in batches and keeps nothing.
+3. Each incremental form, which
+   [Queries, views, and rules](07-queries-views-and-rules.md) admits
+   operator by operator.
+
+### The executor
+
+The executor is the code that serves requests. It is part of the engine
+that holds the rows, so evaluating a function or an operator crosses no
+boundary.
+
+- **CORE-60.** A function is prepared once, when its plan is installed: it
+  is decoded into the executor's internal form, its constants are interned,
+  and its regular expressions are compiled. A run does none of this.
+- **CORE-61.** An operator's function is evaluated over a batch of rows. Its
+  inputs are slices of column arrays, and it writes column arrays. Between
+  rows of a batch there is no call out of the core, no encoding or decoding
+  of a row, and no allocation for a scalar.
+- **CORE-62.** A batch is grouped by label. Where every row of a group has
+  the same labels on the fields a function reads, the labels of its results
+  are computed once for the group. A per-row branch label is kept only
+  where a condition's label is not public or differs between rows.
+- **CORE-63.** The executor runs under one _execution profile_: the fuel
+  cost table, the Unicode data version, the time zone data version, the
+  source of mathematical functions, and the regular-expression dialect, each
+  by version or hash. A plan names the profile it was compiled for, and a
+  core runs a plan only under a profile it implements.
+- **CORE-64.** A handler runs once per event. The events of a batch run in
+  order, each against the state its predecessors left, through an overlay
+  that holds the batch's staged writes. A handler reads its own writes.
+- **CORE-65.** A string or a row inside a run is a bounded view into column
+  storage. A view is valid for the snapshot the run holds and is never kept
+  after the run.
+- **CORE-66.** A run is never suspended and never restarted. The fuel
+  reported for a run is the fuel it was charged, once. A redelivered event
+  is not a second run: it returns the recorded outcome
+  ([Store and commit](06-store-and-commit.md)). When a client runs a pending
+  event again after a rebase, the run has the event's own time and seed, so
+  it draws the same values.
+- **CORE-67.** The executor produces the same record of observations as the
+  reference interpreter for every function run: result, labels, staged
+  effects, fault code, and fuel.
+- **CORE-68.** A fused pipeline, a pushed-down predicate, a shared operator,
+  and a static label derivation are optimizations. Each is admitted with an
+  argument that the rows, the labels, the refusals, and the per-row faults
+  are unchanged, and each has a differential test against the unfused form.
+  Counts of work belong to the executor's plan and are not compared with the
+  reference. They are held to
+  [Targets and measurement](01-targets-and-measurement.md#counts-of-work).
+
+### Fuel
+
+Fuel is the count of work a function run is charged. It is a function of the
+run's inputs and of nothing else.
+
+- **CORE-69.** Each operation of the representation has a fixed charge in
+  the cost table. An operation whose work depends on the size of a value
+  (a string or byte operation, a regular-expression match, an array
+  operation, a scan) is charged per byte or per element it examines.
+- **CORE-70.** A charge is made before the work it pays for. A run that
+  cannot pay faults without doing the work.
+- **CORE-71.** A regular expression is matched by simulating all of its
+  states together, with no backtracking, so a match takes time proportional
+  to the text's length times the expression's size. Finding every match of
+  an expression in a text does not examine any part of the text twice for
+  one state.
+- **CORE-72.** A run has a memory limit. Every value a run allocates is
+  counted against it, and a single value has its own size limit.
+- **CORE-73.** A run has a call depth limit. Calls use a stack the
+  interpreter allocates, so a function's recursion cannot exhaust the
+  thread's stack.
+- **CORE-74.** The limits are constants of the execution profile. They are
+  set so that a run at the fuel limit takes at most a stated time on the
+  reference hardware and at most the memory limit. A test runs adversarial
+  functions at the limit and asserts both bounds.
+- **CORE-75.** Pattern code cannot read fuel. Fuel used, counts of work, and
+  timings reach a caller only under LABEL-34.
+
+**What a fault does.** A fault ends one function run. The run's staged
+effects are discarded (CORE-58), and the event's outcome is recorded as
+faulted. No other event of the batch, no other function, and no other space
+is affected. A fault in a function applied to one row of a view is a
+property of that row.
+
+**What a trap does.** A trap is a panic or an abort inside the core, and is
+a defect.
+
+- **CORE-76.** On the server, an entry point catches a panic at its
+  boundary. The space the call concerned is closed and reopened from its
+  durable state. No lock, borrow, or partly written structure outlives the
+  call, and other spaces continue.
+- **CORE-77.** In the browser, a trap makes the WebAssembly instance
+  unusable. The browser host discards the instance, creates another, and
+  subscribes again. No instance is used after it trapped.
+- **CORE-78.** The verifier and the decoders bound every input before they
+  process it (CORE-23, CORE-29, CORE-50), so that no plan or argument can
+  cause a trap by its size or its nesting.
+
+### The operation library
+
+The language keeps the meaning its source has as JavaScript (D3). The
+`oplib` crate implements each operation of the language's standard library
+table in [Pattern language](02-pattern-language.md) with that meaning, for
+both builds. An operation the library does not implement with its own
+meaning is a compile error and a verifier rejection. Nothing is accepted and
+then evaluated as something else.
+
+**Strings.**
+
+- **CORE-79.** A string is a sequence of UTF-16 code units, as in
+  JavaScript, and may hold an unpaired surrogate. Length, indexing, slicing,
+  and the default comparison are by code unit.
+- **CORE-80.** A string is stored as bytes in an encoding that represents
+  every such sequence, with a flag that says whether it is all ASCII. An
+  operation on an ASCII string works on bytes directly.
+- **CORE-81.** A string used as an index key is encoded so that the order of
+  the bytes equals the order of the code units. An index and a comparison in
+  a function therefore agree on every pair of strings.
+- **CORE-82.** Case mapping, trimming, normalization, and segmentation
+  follow the ECMAScript definitions, complete for every code point, from
+  tables generated from one version of the Unicode Character Database. The
+  version's hash is part of the execution profile.
+
+**Numbers.**
+
+- **CORE-83.** `number` is IEEE 754 binary64. Where the ECMAScript
+  specification fixes an operation's result, the library gives that result:
+  arithmetic, comparison, conversion to and from integers and strings,
+  rounding, and formatting with the shortest digits that round-trip.
+  Negative zero is kept.
+- **CORE-84.** Where the ECMAScript specification allows an approximation
+  (the trigonometric, exponential, logarithmic, and power functions), the
+  library has one implementation, pinned in source and identical in both
+  builds.
+- **CORE-85.** The 64-bit integer type is a bounded `bigint`. Its arithmetic
+  is checked, and a result outside 64 bits is a fault and never wraps.
+  Division truncates toward zero.
+- **CORE-86.** The decimal type is a library type. Addition, subtraction,
+  and multiplication are exact or fault. Division and any conversion that
+  can lose digits take a scale and a rounding mode.
+- **CORE-87.** A conversion between the three numeric types is an explicit
+  operation, and one that would lose information faults unless it was given
+  a rounding mode.
+
+**Regular expressions.**
+
+- **CORE-88.** The supported dialect is a stated subset of ECMAScript's:
+  literals, classes, the standard escapes, a listed set of Unicode property
+  escapes, anchors, word boundaries, groups with and without capture and
+  with names, alternation, and greedy and lazy quantifiers, under the flags
+  for case, multiple lines, dot-all, and Unicode. Backreferences and
+  lookaround are not supported.
+- **CORE-89.** A match is the one ECMAScript defines: the leftmost, with
+  earlier alternatives preferred and quantifiers greedy or lazy as written.
+  An anchor tests the absolute position in the text, wherever a search
+  starts.
+- **CORE-90.** Each supported property escape is implemented from the pinned
+  Unicode data under its own name.
+
+**Ordering.**
+
+- **CORE-91.** Each type has one total order, used by sorting, by windows,
+  and by index keys: numbers by value with not-a-number last and the two
+  zeros equal, strings by code unit, integers and decimals by value, and
+  false before true. Rows that are equal in every order key are ordered by
+  their identifier's bytes, which is deterministic and carries no meaning.
+  Sorting is stable.
+
+**Data that changes.** Calendar and time zone operations, where the
+language has them, read a snapshot of the time zone database whose hash is
+part of the execution profile.
+
+- **CORE-92.** Every operation states its fuel charge, its faults, and its
+  result for every input. No operation has a label rule of its own: the
+  label of its result is the join of its operands' labels and the branch
+  label.
+- **CORE-93.** The library passes vectors generated by running each
+  operation in a JavaScript engine, in both builds. The vectors include
+  characters outside the basic plane, unpaired surrogates, the edges of
+  exact integers, negative zero, and not-a-number.
+
+### The four tests
+
+Four tests hold the compiler, the executor, and every optimization to the
+reference. [Verification](14-verification.md) owns their harnesses and
+lists what each must cover. All four use one differential harness.
+
+**The differential harness.** It generates typed functions of the
+representation, runs each in the reference interpreter and in the executor
+on generated inputs, and compares the whole record of observations: results
+as decoded values, labels, staged writes with their keys and field values,
+outbox entries, fault codes, and fuel. It also runs every function of every
+plan in the tree. A comparison of encoded bytes alone is not sufficient,
+because a host uses the decoded form.
+
+1. **Paired worlds.** A program is run on two states that differ only in
+   data a viewer may not read: a hidden field's value, or whether a hidden
+   row exists. Everything the viewer can observe is compared: results,
+   refusals, fault codes, fuel, counts, audit records, written rows the
+   viewer may read, and deltas. The generator includes functions that return
+   early, assign in one arm, assert, loop, break, test for a row's
+   existence, and use fuel, each depending on hidden data. The test runs in
+   the reference interpreter and in the executor.
+2. **Recomputation.** After every event of a generated sequence, each view's
+   rows, order, and labels from the engine equal those the recomputing
+   evaluator gives from current rows, for every viewer class. The sequence
+   includes parks, wakes, and restarts.
+3. **Two builds.** One recorded sequence of calls to the entry points is
+   replayed through the native build and through the WebAssembly build, and
+   every result is compared byte for byte.
+4. **Plain evaluation.** A derived value's source is run as ordinary
+   JavaScript over arrays of the rows a viewer may read, and gives the value
+   the engine gives that viewer. This tests the compiler, which the verifier
+   does not check for meaning. Results of the functions under CORE-84 are
+   compared within one unit in the last place.
+
+Two further tests of the same kind belong to other modules: a batch gives
+what its events give when committed one at a time
+([Store and commit](06-store-and-commit.md)), and a mirror gives what a
+direct read gives at the same position
+([Across spaces and servers](12-across-spaces-and-servers.md)).
+
+### Compiled functions
+
+Static types (D4) make it possible to compile a function to WebAssembly or
+to machine code in place of interpreting it. That is one more optimization
+under CORE-68. The representation stays the contract, and the interpreter
+stays the default and the oracle.
+
+A measurement of an interpreter against direct compilation of the same
+functions to WebAssembly, on a board of 120 topics with medians over 30
+rounds, is the reason for the conditions below (B-050, B-094):
+
+| | Interpreter | Compiled | Compiled, with static label simplification |
+| --- | --- | --- | --- |
+| New host to first screen | 98.87 ms | 97.84 ms | 104.47 ms |
+| Top 50 after a committed edit | 4.51 ms | 4.45 ms | 4.44 ms |
+| Durable vote | 0.85 ms | 0.93 ms | 1.02 ms |
+| Size of the module | 126 KiB | 328 KiB | 323 KiB |
+
+In every arm the host made 4,574 calls that carried 16.1 MB, because each
+call sent the function again. Compilation gave no speed and more than
+doubled the module. The time was in entering the engine and in moving rows,
+which CORE-20, CORE-21, and CORE-61 remove.
+
+- **CORE-94.** A compiled function is admitted only when a profile of a
+  missed target shows that interpreting function bodies is where the time
+  goes, measured with handles and batch evaluation already in place, so that
+  the gain from types is separate from the gain from fewer crossings.
+- **CORE-95.** A compiled function is produced from the verified
+  representation, inside the trusted base. A compiler that would join the
+  trusted base is counted in its size.
+- **CORE-96.** A compiled function passes the differential harness against
+  the interpreter on every observation, including fuel, discarded effects
+  after a fault, string indexing, numeric edges, and replay.
+- **CORE-97.** Compiled native code runs inside a stated isolation boundary
+  for memory and for calls. Compiled code in the browser stays inside the
+  size ceiling of CORE-17 and adds no module per pattern.
+- **CORE-98.** Any compiled function can be turned off, alone, with no
+  change in any observation.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A host sends the encoded function with every call | CORE-20, CORE-60 | T-CORE-10 | B-094, A-021, A-083 |
+| The executor is entered once or twice per row, and a row is encoded and decoded at each entry | CORE-21, CORE-22, CORE-61 | T-CORE-9 | C-046, A-012, A-020 |
+| The verifier checks one function. A field read is not checked against the row type or the physical slot. | CORE-35 to CORE-38 | T-CORE-2 | B-048, C-047 |
+| Operands that name a relation, a sink, or a label class are not resolved, and a function can disagree with the entry that describes it | CORE-35, CORE-38 | T-CORE-2 | C-047, C-074 |
+| Fields that decide authorization are accepted as the compiler emitted them, and the plan's hash is not recomputed | CORE-9, CORE-28 | T-CORE-3 | C-063 |
+| A label operation on a pair with no lattice entry is decided by the numeric order of identifiers | CORE-46, LABEL-6 | T-LABEL-8 | B-040, C-060 |
+| The lattice and the caller's cleared classes are inputs from the host on each call | CORE-8 | T-CORE-3 | C-061 |
+| A branch on a hidden value leaves the label of what follows unchanged: an early return, a value an untaken arm would have assigned, a write after the branch, a loop exit | CORE-54, CORE-57, the branch label | T-CORE-5 | B-041, C-064, C-065, C-067, C-068 |
+| An assertion, a fault code, a test for a row's existence, or fuel used reveals a hidden value | CORE-55, CORE-58, CORE-59, CORE-75 | T-CORE-5 | C-066, C-069, C-070, C-071, A-053 |
+| The commit check is given a label that omits what the run branched on | CORE-57 | T-CORE-5 | C-075 |
+| The verifier checks no labels and is still treated as the authority for a narrower label | CORE-47, CORE-48 | T-CORE-2 | C-072 |
+| The reference interpreter is a port of the executor, so the two agree on every shared defect | CORE-1, CORE-53 | T-CORE-1, T-CORE-5 | C-055, A-085 |
+| The differential test compares encoded bytes only, on a few hand-written cases | The differential harness | T-CORE-4 | C-056, C-057 |
+| No test compares what a less-cleared viewer observes in two worlds | The paired-worlds test | T-CORE-5 | C-073 |
+| A second executor runs in production on some paths, outside the stated trusted base | CORE-6 | T-CORE-1 | C-054 |
+| The verifier allocates without a bound, or its time grows faster than the plan | CORE-29, CORE-30 | T-CORE-6 | B-042, C-049 |
+| One crafted function or expression traps the engine, and every space that shares it fails afterward | CORE-76 to CORE-78 | T-CORE-8 | C-050 |
+| Fuel is charged per instruction or per result, so a few units pay for seconds of matching or megabytes of string | CORE-69 to CORE-72, CORE-74 | T-CORE-7 | B-043, C-051 |
+| A run is restarted with full fuel, and the fuel reported is less than the work done | CORE-22, CORE-66 | T-CORE-7 | C-052, A-082 |
+| A regular expression is compiled each time its instruction runs | CORE-50, CORE-60 | T-CORE-10 | C-053 |
+| An anchor matches at each search offset, or a property escape is parsed and evaluated as a different property | CORE-88 to CORE-90, CORE-93 | T-CORE-11 | B-044, B-045 |
+| Case mapping covers part of Unicode, tables are tied to no version, and one executor calls the host's library | CORE-15, CORE-82 | T-CORE-11 | B-046, C-062, A-097 |
+| Type compatibility is defined in two implementations that disagree | Types are defined once, in `ir`, and CORE-67 | T-CORE-4 | B-047 |
+| Three numeric representations share one type, and a mixed operation has no defined conversion | CORE-31, CORE-87 | T-CORE-2, T-CORE-11 | B-001 |
+| A host's text decoder removes a leading byte-order mark, and a row is stored under a different key than the executor produced | CORE-24 | T-CORE-12 | C-058 |
+| Resource exhaustion is an exception in one executor and a trap in the other | CORE-52, CORE-72 | T-CORE-7 | C-059 |
+| An allocation made inside a handler survives a later fault in the same run | CORE-58 | T-CORE-13 | A-006 |
+| The representation is described as single-assignment and is not, and a redefined value keeps a stale label | CORE-30, CORE-54 | T-CORE-5 | C-048 |
+| The representation has no typed calling convention, and what a suspended read or a retry preserves is not stated | CORE-34, CORE-65, CORE-66 | T-CORE-4, T-CORE-13 | B-049 |
+| A second backend is adopted without a measurement that separates its gain from the gain of fewer crossings | CORE-94 to CORE-98 | T-CORE-14 | B-050, B-051, A-055, A-056 |
+| The engine's clock is set once when it is constructed | CORE-13 | T-CORE-15 | C-138 |
+| A claim of no unsafe code is not scoped, or a size budget is passed by ordinary use of the standard library | CORE-2, CORE-17 | T-CORE-1, T-CORE-16 | A-004, A-005 |
+| The host or the engine contains behavior specific to one application | CORE-5 | T-CORE-1 | A-022, C-140 |
+
+## Tests
+
+- **T-CORE-1. Structure.** The workspace's dependency graph has no edge
+  between `reference` and `exec` or `store`. The server binary and the
+  shipped WebAssembly build do not contain `reference`. Unsafe code appears
+  only in the two stated modules. No shipped crate contains an identifier
+  that a workload declares.
+- **T-CORE-2. Verifier mutations.** For each check CORE-28 to CORE-51, a
+  valid plan with one mutation that breaks that check is rejected, and the
+  rejection names that check. The suite includes a field identifier mapped
+  to a slot of another type, a layout with reordered slots, a handler whose
+  body writes a relation it does not declare, a function with one parameter
+  more than its entry states, a label derivation narrower than the
+  conservative join, and a narrowing whose list of assigned values omits
+  one.
+- **T-CORE-3. Nothing taken on trust.** A plan whose body was changed and
+  whose stated hash was not is rejected. A plan whose authorization fields
+  disagree with its policy section is rejected. No entry point accepts a
+  lattice or a clearance.
+- **T-CORE-4. Differential.** Generated functions and every function of
+  every plan in the tree give the same record of observations in the
+  reference interpreter and in the executor, compared as decoded values.
+- **T-CORE-5. Paired worlds.** As
+  [The four tests](#the-four-tests) defines, with the cases of T-LABEL-1,
+  and with a commit whose handler branched on hidden data before writing a
+  row the viewer may read.
+- **T-CORE-6. Verifier bounds.** Plans built to be costly to verify, at the
+  size limits, are verified within the stated time and memory. Doubling a
+  plan's size at most doubles both. A regular expression nested to the
+  limit, and one nested past it, do not trap.
+- **T-CORE-7. Fuel bounds time and memory.** Functions built to do the most
+  work per unit of fuel (string doubling, an expression with nested
+  alternation on a long text, a scan with a limit of zero) run at the fuel
+  limit within the stated time and the memory limit, in both builds. Each
+  kind of exhaustion gives its code in the reference interpreter and in the
+  executor. Fuel reported equals fuel charged.
+- **T-CORE-8. Containment.** A panic injected into a handler run on the
+  server leaves every other space serving, and the affected space serves
+  again after reopening. A trap injected into the WebAssembly build is
+  followed by a new instance that holds the same subscriptions.
+- **T-CORE-9. Entries.** A read of a window of 50 rows, a commit of 100
+  events, and a frame each enter the core once, counted outside the core, at
+  100 and at 10,000 rows.
+- **T-CORE-10. Prepared once.** A function's bytes cross the boundary once
+  per installation. A regular expression is compiled once per installation,
+  counted.
+- **T-CORE-11. Operation library.** Every operation passes its vectors in
+  both builds. A plan that uses an operation or a property escape the
+  library does not implement is rejected.
+- **T-CORE-12. Bytes at the boundary.** Strings that begin with a byte-order
+  mark, hold an unpaired surrogate, or hold a character outside the basic
+  plane return from the core with every code unit intact, in the server host
+  and in the browser host. The byte order of index keys equals the
+  comparison's order on generated pairs of strings.
+- **T-CORE-13. Discarded effects.** A handler that creates a row, appends to
+  a collection, enqueues an outbox entry, and then faults leaves no row, no
+  order key, no identifier ordinal, and no outbox entry, and the next event
+  mints what it would have minted had the faulted one never run.
+- **T-CORE-14. Compiled functions.** Where a compiled function exists, it
+  passes T-CORE-4, and turning it off changes no observation.
+- **T-CORE-15. Time.** Two events submitted a minute apart read times a
+  minute apart. No code in the core reads a clock.
+- **T-CORE-16. Size.** The shipped WebAssembly build is within its ceiling,
+  and equals the committed build byte for byte.
+
+## Interfaces to other modules
+
+- [Compiler and plan](03-compiler-and-plan.md) defines the bytes that the
+  verifier checks and the function representation that the reference
+  interpreter and the executor run. The verifier needs every control-flow
+  merge to state the types of the values that enter it (CORE-30).
+- [Data model](05-data-model.md) defines identity. The core mints
+  identifiers, and CORE-39 keeps a function from making one.
+- [Store and commit](06-store-and-commit.md) supplies the snapshot a run
+  reads and takes the effects a run staged.
+- [Queries, views, and rules](07-queries-views-and-rules.md) defines each
+  operator, which the reference interpreter evaluates row by row and the
+  executor in batches.
+- [Labels and policy](08-labels-and-policy.md) defines the kernel, which
+  this module's label rules call, and decides what a caller receives from a
+  record of observations.
+- [Client and rendering](09-client-and-rendering.md) and
+  [Server host](11-server-host.md) call the entry points.
+- [Lifecycle and migration](13-lifecycle-and-migration.md) says what happens
+  to a space when the execution profile changes.
+- [Verification](14-verification.md) owns the harnesses of the four tests.
+
+## Rulings needed
+
+This module states no rule about what CFC decides. Two of its mechanisms
+depend on rows of
+[Rulings needed](08-labels-and-policy.md#rulings-needed) in Labels and
+policy: the plan verifier as the trusted component for flow precision
+(CORE-47), and writes through a reference (CORE-42). Until the first is
+ruled, every function's labels are computed dynamically.
+
+## Open questions
+
+- **Strings by code unit.** CORE-79 to CORE-81 are a proposed answer.
+  Today's runtime sorts strings by code point for agreement across
+  platforms. Keeping JavaScript's order makes a comparison in pattern source
+  and an index agree, at the cost of an order that differs from today's for
+  characters outside the basic plane.
+- **Approximated mathematical functions.** Under CORE-84 the engine's result
+  can differ from a JavaScript engine's in the last place. Whether such a
+  function may decide membership or order in a view is not settled.
+- **The limits.** The fuel limit, the memory limit of a run, the size limit
+  of a value, the call depth limit, and the verifier's size limits are set
+  from measurement in the first milestone that has an executor. Proposed
+  starting points are a run of at most one millisecond on the reference
+  hardware, 16 MiB per run, and 4 MiB per value.
+- **A committed WebAssembly build.** CORE-18 compares against a committed
+  binary. The alternative is to publish the build from continuous
+  integration and commit only its hash.
+- **Rows in the browser.** CORE-16 leaves SQLite out of the browser build.
+  Whether a browser keeps rows across page loads is a question for
+  [Client and rendering](09-client-and-rendering.md).
+- **Containment on the server.** CORE-76 relies on catching a panic. A stack
+  overflow or an abort inside SQLite ends the process. Whether spaces are
+  spread over more than one process for that reason is a question for
+  [Server host](11-server-host.md).

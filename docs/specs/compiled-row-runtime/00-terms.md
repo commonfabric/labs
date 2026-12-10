@@ -1,0 +1,250 @@
+# Terms
+
+The vocabulary of [the compiled row runtime](README.md). Every module uses
+these words with these meanings and adds only terms of its own. A term is
+defined once, here or in the module that owns it, and the module is named.
+
+## People and places
+
+- **Principal.** An identity that acts: a person, a service, or an agent. It
+  is a public key, as today.
+- **Space.** A set of state with one owner, one access-control list, one
+  sequencer, and one database file.
+- **Session.** One connection of one principal from one client.
+- **Viewer.** The principal a read is evaluated for.
+- **Issuer.** The principal a statement belongs to.
+- **Acting principal.** The principal whose event a handler is running.
+
+## Programs
+
+- **Pattern.** A program an author writes in the pattern language
+  ([02](02-pattern-language.md)).
+- **Plan.** What the compiler emits for a pattern: relations, inputs,
+  operators, functions, handlers, rules, effect nodes, view templates, label
+  derivations, and an interface ([03](03-compiler-and-plan.md)). A plan is
+  identified by the hash of what executes.
+- **Instance.** One use of a plan in a space: an identity, a plan hash, and
+  one binding per input ([05](05-data-model.md)).
+- **Sub-pattern.** A pattern another pattern applies, once or per row.
+- **Function.** A body of code in the plan's function representation. A
+  _pure function_ reads only its arguments. A _handler_ may also read through
+  references, write rows, and enqueue effect requests.
+- **Verb.** A handler that a plan exports by name, with input and result
+  types.
+- **Rule.** A trigger query and the handler it fires, with a principal and a
+  budget ([07](07-queries-views-and-rules.md)).
+- **Function representation (IR).** The typed form in which a plan carries
+  function bodies ([03](03-compiler-and-plan.md)).
+- **Fuel.** The count of work a function is charged, which is a function of
+  its inputs.
+- **Operation library.** The pinned implementations of string, number, and
+  regular-expression operations that both builds of the core share
+  ([04](04-core-execution.md)).
+- **Execution profile.** The fuel cost table, the Unicode and time-zone
+  data, the source of mathematical functions, and the regular-expression
+  dialect a plan runs under, each by version ([04](04-core-execution.md)).
+- **Lock.** The file committed beside a pattern's source that records the
+  permanent identifier of every relation, field, allocation site, and
+  exported view the pattern has had ([03](03-compiler-and-plan.md)).
+- **Checker.** The program that reports every construct of a pattern's
+  source that is outside the language. Run over every pattern in the tree,
+  it is the _census_ ([03](03-compiler-and-plan.md)).
+
+## Data
+
+- **Entity.** An identity. Its content is rows.
+- **Row.** One tuple of a relation, with a header that holds its identity,
+  its label identifiers, and its version.
+- **Relation.** A set of rows of one type, in one scope, owned by one plan.
+- **Record.** A row an owner keeps about an entity, written under the owner's
+  authority.
+- **Statement.** A row an issuer writes about entities it may not own. It
+  belongs to its issuer.
+- **Field.** One named, typed part of a row. A field has a permanent field
+  identifier, which does not change when the field is renamed or moved.
+- **Column.** How a field is stored: a table column, or a position in the
+  packed column ([06](06-store-and-commit.md)).
+- **Reference.** A value that names one entity, collection, or field. It
+  cannot be made from a string, a number, or a hash, and it grants nothing.
+- **Collection.** What an author sees as an array of rows. It is a relation,
+  or a query over one.
+- **Scope.** Whether state is kept per space, per user, or per session.
+- **Binding.** For one input of one instance, the source it is wired to.
+- **Override relation.** A sparse relation that redirects one stored field of
+  one row to another source ([05](05-data-model.md)).
+- **Derived collection.** A collection computed from others. Its elements
+  have no stored rows, and their identities are derived from the stored rows
+  they came from.
+- **Cause.** What a new identity is minted from: the event that asked for
+  it, the site in the plan that allocated it, and an ordinal
+  ([05](05-data-model.md)).
+- **Owner.** The instance or the row that a row of state belongs to.
+- **Occurrence.** One membership of a row in a stored collection. A row may
+  occur in a collection more than once.
+
+## Change
+
+- **Event.** One input to a space: a person's gesture, a rule firing, a
+  response from a sink, or a message from another space. An event has a
+  durable identity that a retry keeps.
+- **Ingress identifier.** The durable identifier the server assigns an
+  event when it admits it. No two actions share one, across restarts
+  included ([06](06-store-and-commit.md)).
+- **Retry key.** A key a client attaches to an event so that sending it
+  again returns the recorded outcome. It is scoped to the principal and the
+  target.
+- **Sequencer.** The one place in a space that orders events and runs their
+  handlers one after another.
+- **Batch.** The events the sequencer takes together. They commit in one
+  database transaction with one sync, and each keeps its own outcome.
+- **Position.** A point in a space's order of commits. A read names the
+  position it ran at. The _sequenced_ position is the last batch run, and
+  the _durable_ position is the last batch synced.
+- **Generation.** A number a space raises when it is restored from a
+  backup, so that a position from before the restore is not taken for one
+  after it.
+- **Overlay.** The uncommitted reads, writes, and minted identities of one
+  event while its handler runs.
+- **Outcome.** What an event ended as: committed with a result, or refused
+  with a reason.
+- **Input.** A value that could not be recomputed from earlier log entries.
+  Only inputs are logged.
+- **Batch log.** One record per batch: its events, their outcomes, and the
+  prior value of each row changed.
+- **Parked on disk.** A space for which the server holds nothing in memory
+  and has no file open.
+
+## Reading
+
+- **Query.** An expression over collections that returns rows or a value.
+- **Operator.** One step of a query: scan, lookup by reference, map, filter,
+  join, group and aggregate, sort and window, union, per-row application of
+  a sub-plan, or `Apply`, which runs a pure function over whole collections
+  and is how a derived value the compiler does not recognize is computed.
+- **View.** A query some consumer reads repeatedly. A view is _maintained_
+  when it has a consumer and is updated at each commit, _parked_ when it keeps
+  its state and position but writes do not touch it, and _cold_ when nothing
+  is kept for it.
+- **Window.** The rows of an ordered collection that a consumer is looking
+  at: an offset or a cursor, and a count.
+- **Demand.** A subscription to a query with a cursor.
+- **Memory image.** A relation's rows held in memory as one array per column
+  ([06](06-store-and-commit.md)).
+- **Change index.** An index of committed changes, ordered so that a view
+  finds the changes in its own key range by a seek.
+- **Derived relation.** Stored rows that hold a computed value, such as a
+  count per group, so that a window ordered by that value is a seek in an
+  index ([07](07-queries-views-and-rules.md)).
+- **Recomputing evaluator.** The evaluator that computes a view from the
+  current rows and keeps nothing. It defines every view.
+
+## Labels
+
+- **Label.** The confidentiality and integrity that the CFC specification
+  attaches to a value. In the engine a label is an interned identifier.
+- **Label class.** One interned confidentiality label. Viewers who may read
+  the same classes share work.
+- **Branch label.** The label of everything a run of a function has branched
+  on. It only grows during the run.
+- **Observation.** Anything a caller can tell apart: a result, a refusal, a
+  fault and its code, fuel used, a count of rows, an audit record. Each
+  carries a label.
+- **Portable policy representation.** The canonical encoding of the
+  specification's policy structures that a plan carries and the kernel
+  checks ([08](08-labels-and-policy.md)).
+- **Kernel.** The part of the core that implements the specification's
+  joins, flow checks, clearance, and exchange rules.
+- **Requirement.** An integrity condition a write has to meet. It can be
+  stated on a field, on a reference, or on a recipient's input
+  ([08](08-labels-and-policy.md)).
+- **Supplier.** The party that passed a reference to the code that writes
+  through it.
+- **Row-set read.** A read whose result depends on which rows exist, as §8.17
+  of the specification defines.
+
+## The engine
+
+- **Core.** The Rust library that holds the verifier, the reference
+  interpreter, the executor, the kernel, the store, and the views. It is
+  built twice.
+- **Build.** One compilation of the core: native for the server, or
+  WebAssembly for the browser.
+- **Host.** What surrounds the core and gives it bytes: the server host
+  ([11](11-server-host.md)) or the browser host
+  ([09](09-client-and-rendering.md)).
+- **Plan verifier.** The part of the core that checks a plan before it is
+  installed.
+- **Reference interpreter.** The small interpreter whose behavior is the
+  meaning of the function representation.
+- **Executor.** The part of the core that serves requests. It evaluates
+  operators over columns for batches of rows.
+- **Compiler.** The build-time program that turns pattern source into a plan.
+  It is not trusted.
+
+## The screen
+
+- **Template.** A static element tree with numbered holes, regions that
+  switch between sub-templates, keyed lists, and event bindings.
+- **Hole.** A place in a template that a value fills.
+- **Delta.** A change to rows or to a view's output, sent to a subscriber.
+- **Pending event.** An event a client has sent and applied locally and the
+  server has not yet acknowledged.
+- **Confirmed rows.** The rows the server sent a client for its
+  subscriptions. The _visible state_ is the confirmed rows with the writes
+  of each pending event applied in order.
+- **Trusted action.** An action whose surface a trusted party reviewed, with
+  a disclosure set the person must have seen.
+- **Guest frame.** A `cf-iframe` guest: unrestricted browser code in a
+  sandboxed frame.
+
+## The outside
+
+- **Sink.** A named destination outside the engine, with a ceiling on what
+  may be sent to it.
+- **Connector.** Code outside patterns that holds a credential or waits on a
+  network, reached through a sink.
+- **Effect request.** A row that asks a sink to do something. Its response
+  is a later input.
+- **Outbox.** The rows a commit writes to ask sinks for effects. A request
+  is sent after its commit is durable.
+- **Repeatable effect.** An effect that may be issued again without changing
+  the outside world, such as a fetch that only reads or a generation.
+
+## Across spaces
+
+- **Mirror.** A copy, on the reading server, of a projection another space
+  exports, valid while a lease is current.
+- **Lease.** A time-bounded statement by the source that a mirror is current.
+- **Remote stage.** The part of a query that another server evaluates.
+- **Freshness fence.** A check, before a commit, that remote state the commit
+  relies on has not changed.
+- **Contract.** What an exported view promises a reader: its fields by
+  permanent identifier, their types, its parameters, its order, and its row
+  mode. It is checked when a binding is made.
+- **Directory.** The server's record of its spaces, with what is needed to
+  decide whether to wake a parked one ([11](11-server-host.md)).
+
+## Change over time
+
+- **Site.** A place in a plan that allocates rows or applies a sub-pattern.
+  A site has a permanent identifier, so its state follows it through a plan
+  upgrade ([13](13-lifecycle-and-migration.md)).
+- **Migration function.** A pure function that transforms rows from one
+  version of a relation to the next.
+- **Import map.** For a rewritten pattern, how the documents of an existing
+  space become its rows.
+- **Parity map.** For a rewritten pattern, which test of the original each
+  of its tests answers.
+- **History floor.** The oldest batch whose log record a space keeps.
+
+## Measurement
+
+- **Target.** A latency or a count of work that the design is held to
+  ([01](01-targets-and-measurement.md)).
+- **Control.** The same scenario measured on today's runtime under the same
+  conditions.
+- **Floor.** The same operation written by hand with no engine.
+- **Count of work.** Rows read, pages read, syncs, entries into the core, and
+  sequential round trips, each counted by instrumentation outside the code
+  under test.
+- **Gate.** The set of conditions that must hold before later work starts.

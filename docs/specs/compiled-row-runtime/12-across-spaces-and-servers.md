@@ -1,0 +1,441 @@
+# Across spaces and servers
+
+Module 12 of [the compiled row runtime](README.md). It specifies how a plan
+in one space reads and writes another space, on the same server and on
+another one: snapshot reads, the two commits a cross-space rule needs,
+mirrors and their leases, remote stages, the freshness fence, the contract
+checked when an input is bound, how labels cross, what is pushed to the
+source, and what a revocation does. Review it with knowledge of multi-space
+and multi-server behavior.
+
+## Scope
+
+A plan reads another space through a reference backed by a grant
+([Data model](05-data-model.md)). The query is the same wherever the other
+space is. This module says where its rows come from and what is checked on
+the way.
+
+Whether a grant permits a read is decided by the kernel
+([Labels and policy](08-labels-and-policy.md)). This module states no rule
+about that decision. The items that change what CFC decides are in
+[Rulings needed](#rulings-needed).
+
+## Design
+
+### What a source can answer
+
+A read of another space ends in one of three ways, and the three stay
+distinct through every layer up to the consumer's plan:
+
+| Result | Meaning |
+| --- | --- |
+| Rows | The source answered. Zero rows means the source holds none. |
+| Refused | The source or the kernel refused, for instance because a contributor is withheld under a strict row-set read. |
+| Unavailable | There is no source: the binding is missing, the space does not exist, the lease has lapsed, or the server cannot be reached. |
+
+- **XSPACE-1.** A refusal reaches the consumer as a refusal, and an
+  unavailable source as unavailable. Neither is turned into zero rows
+  ([LABEL-43](08-labels-and-policy.md#row-set-reads)).
+- **XSPACE-2.** The row mode of a read and whether the consumer needs a
+  complete answer travel with the request. A consumer that asks for a
+  complete answer gets rows only when the source can establish completeness.
+  A consumer accepts a partial answer only when its plan declares the input
+  as optional enrichment and the source's schema permits `skip`.
+- **XSPACE-3.** A check on a join across spaces reads the policy of the
+  relation that is joined in, and not that of the relation the join starts
+  from.
+
+### Reads across spaces
+
+On one server, a query reads the other space's rows from a snapshot root at
+a stated durable position ([Store and commit](06-store-and-commit.md)).
+
+- **XSPACE-4.** The read runs under the reader's own principal and grant. It
+  puts no event in the other space's queue and copies no rows between the
+  two spaces.
+- **XSPACE-5.** The grant is evaluated at each read against the granting
+  space's current durable state
+  ([LABEL-52](08-labels-and-policy.md#grants-and-revocation)).
+- **XSPACE-6.** Every row that leaves a space passes the grant check and the
+  delivery check for the requesting viewer. This holds on every path: the
+  first rows, the target rows of a join, and the changes sent after a
+  cursor.
+- **XSPACE-7.** The part of a query that runs against another space is a
+  sub-plan the compiler emitted and the plan verifier checked, evaluated by
+  the same executor as a local view. It is never a hand-built descriptor,
+  and nothing executable crosses between spaces except a handle to an
+  installed function.
+- **XSPACE-8.** A query over many spaces issues its reads together. A space
+  parked on disk is read through the wake path, and the wakes run in
+  parallel.
+
+### Writes across spaces
+
+- **XSPACE-9.** A write into another space is an event in that space's
+  queue, under the acting principal and with the integrity the write
+  carries. It passes that space's admission and commit checks. Nothing
+  writes to a space's store by any other path.
+- **XSPACE-10.** The commit that causes a cross-space event writes a row for
+  it in the same transaction. Delivery uses a retry key made from the source
+  space, the source position, and an ordinal, so a redelivery returns the
+  recorded outcome. The source records the outcome when it arrives.
+- **XSPACE-11.** A rule for who may write is implemented once, in the
+  kernel, and every path calls it. What an empty list of writers means is
+  stated by the specification and not by a caller.
+
+### Two commits
+
+A rule in one space that fires on a commit in another is two durable
+commits. Run one after the other they take two syncs. Where that misses the
+target, the two are overlapped:
+
+1. Space A sequences its batch at position _p_. The batch is not yet
+   durable.
+2. Space B's rule runs against A's sequenced root. B's batch record names
+   the dependency: A, A's generation, and _p_.
+3. Both batches sync, at the same time where the store allows.
+4. Outcomes, deltas, and effects of both are released when both are
+   durable.
+
+- **XSPACE-12.** Nothing from a batch is released, to a session, a sink, or
+  another server, before the batch and everything it depends on is durable.
+- **XSPACE-13.** When a space is recovered, each batch at its tail that
+  names a dependency is kept only if the other space's durable position has
+  reached the named position in the named generation. Otherwise the batch is
+  discarded, using the prior values its log record holds. Neither commit was
+  acknowledged, so discarding it reverts nothing a reader was given.
+- **XSPACE-14.** A batch that depends on a batch that is not yet durable is
+  not itself depended on until it is durable. A discard therefore never
+  cascades past one space.
+- **XSPACE-15.** The overlap is used on one server only, and only where the
+  measured sequential path misses its target.
+
+### Messages between servers
+
+- **XSPACE-16.** Two servers authenticate each other with their server keys
+  on a persistent connection.
+- **XSPACE-17.** A request made for a viewer carries proof that the viewer
+  asked: a statement signed by the viewer's key that names the consumer
+  server, the export, and an expiry. The source evaluates with the principal
+  that proof establishes, and never with a viewer the consumer server
+  merely names.
+- **XSPACE-18.** Every message between servers has one specified byte
+  encoding in the `abi` crate: a lease request, a lease, a delta, a
+  heartbeat, a release, a revocation and its acknowledgment, a remote stage
+  request and its response, a fence request and its confirmation, and a
+  cross-space event. A reported size is the encoded length.
+- **XSPACE-19.** A message names the source space's generation
+  ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)). A
+  receiver discards a message for a generation it no longer holds.
+
+### Mirrors and leases
+
+A _mirror_ is a copy, on the reading server, of a projection that a remote
+space exports to a grant holder. A _lease_ is the source's signed statement
+that the mirror is current until a stated time.
+
+```rust
+struct Lease {
+    mirror: MirrorId,
+    space: SpaceId,
+    generation: u64,
+    export: ExportId,        // the exported view, by identifier
+    params_digest: [u8; 32], // the bound parameters
+    viewer_class: Vec<u8>,   // canonical record of who the rows are for
+    position: u64,           // the source position the mirror reflects
+    valid_until: u64,        // seconds
+    signature: Signature,    // by the source server's key
+}
+```
+
+- **XSPACE-20.** The source derives a lease's export, its ceiling, and its
+  lifetime from the grant. It checks the requester against the grant's
+  grantee and the requested export against the grant's resource. It sends no
+  row the grant does not cover.
+- **XSPACE-21.** A lease is signed with a key its holder cannot derive. The
+  mirror verifies the signature when a lease is installed and at each
+  extension, and each read checks the stored expiry against the reading
+  server's clock less a stated allowance for skew.
+- **XSPACE-22.** The source maintains the exported projection as a view
+  whose consumer is the mirror, and pushes each committed change with its
+  rows and their labels. Applying a change needs no call back to the source.
+- **XSPACE-23.** Each pushed change names the position it starts from and
+  the position it reaches. A mirror that sees a gap asks for the projection
+  again.
+- **XSPACE-24.** Each push or heartbeat extends the lease. A read against a
+  current lease is local and makes no round trip.
+- **XSPACE-25.** When a lease lapses, the mirror's rows are removed from
+  memory, and reads of it are unavailable until it is established again.
+- **XSPACE-26.** A mirror exists while it has a consumer. When the last
+  subscriber leaves, the reading server releases the lease and the source
+  stops maintaining the projection.
+- **XSPACE-27.** A view over a mirror is an ordinary view. The mirror is one
+  of the view's inputs, and a pushed change is considered for invalidation
+  like a local write
+  ([Queries, views, and rules](07-queries-views-and-rules.md)).
+- **XSPACE-28.** A mirror may also be kept between two spaces on one
+  server. The starting point on one server is direct snapshot reads, and a
+  mirror is added only where measurement requires it.
+
+### Remote stages
+
+A _remote stage_ is the part of a query that a remote server evaluates.
+
+- **XSPACE-29.** A query has at most one remote stage. The reading server
+  sends each remote server one request covering all of that server's spaces,
+  every request leaves together, and the reader joins the results.
+- **XSPACE-30.** A hop whose target is known only from another remote
+  server's result would need a second round trip. The plan is accepted only
+  if the reader already holds the reference columns for that hop in a
+  mirror.
+- **XSPACE-31.** The number of sequential round trips between servers that a
+  query can take is computed from its plan and stated in its interface
+  ([Compiler and plan](03-compiler-and-plan.md)).
+- **XSPACE-32.** A request names an installed sub-plan by handle, and
+  carries its parameters, the fields requested, the viewer's proof, and the
+  position the reader last saw. When nothing changed since that position the
+  response says so and carries no rows.
+
+### The freshness fence
+
+A _freshness fence_ is for a commit whose admission depends on remote state
+being current, such as a grant not having been revoked.
+
+- **XSPACE-33.** Before it commits, the sequencer sends each remote
+  authority the positions it relied on, all together. Each authority answers
+  with a signed confirmation that nothing relied on has changed up to a
+  position it names, valid for a short stated time.
+- **XSPACE-34.** The commit records its basis: each remote space, its
+  generation, and the confirmed position. The commit is made only while
+  every confirmation is valid. Otherwise the fence is taken again.
+- **XSPACE-35.** A commit that spends authority held in another space sends
+  that space a consuming event and commits only on its durable outcome. If
+  the local commit then fails, the authority stays spent.
+- **XSPACE-36.** A read for display takes no fence.
+
+### Contracts at binding
+
+An exported view has a _contract_: its fields by permanent identifier, with
+their types and whether each may be empty; what identifies a row; its
+parameters and their types; its order; its row mode; and the labels its
+fields may carry.
+
+- **XSPACE-37.** A binding is checked against the contract when it is made
+  and when either plan is upgraded. An export that does not satisfy what the
+  consumer's plan expects fails the binding.
+- **XSPACE-38.** A field is matched by its identifier. It is never taken by
+  its position, and a missing field is never filled from another one.
+- **XSPACE-39.** A consumer's plan handles all three results of "What a
+  source can answer". The compiler rejects a plan that reads a foreign input
+  as rows without saying what a refusal and an unavailable source show.
+
+### Labels across a boundary
+
+Label identifiers are local to a space
+([LABEL-7](08-labels-and-policy.md#representation)).
+
+- **XSPACE-40.** No label identifier crosses a space or a server. A message
+  carries a dictionary of canonical label records, and each row refers to
+  entries of that dictionary. The receiver interns the records and stamps
+  its own identifiers before any check runs.
+- **XSPACE-41.** The dictionary covers every place a label occurs in a row:
+  the header's components, each field's own label, and the labels carried
+  inside a reference value. A record the receiver may not learn is redacted
+  as the specification's rule on label metadata requires (§4.6.4).
+- **XSPACE-42.** Each field keeps its own integrity and provenance across
+  the boundary. They are not rebuilt from the row's label, from the
+  consumer's declarations, or from who delivered the row.
+- **XSPACE-43.** Confidentiality and integrity are checked separately. No
+  value of one skips the check of the other.
+- **XSPACE-44.** A cached translation between two dictionaries is keyed by
+  the source space and its generation, and is dropped when the source is
+  replaced, restored, or closed.
+
+### Pushdown
+
+- **XSPACE-45.** A bound input may be a query that takes parameters
+  ([Data model](05-data-model.md)). The parameters and the list of fields
+  the consumer reads are sent to the source, and the source evaluates the
+  query with its own indexes.
+- **XSPACE-46.** A join runs on the side that owns the rows it reads, where
+  the plan allows.
+- **XSPACE-47.** For a fixed number of matching rows, the rows the source
+  reads, the records that cross, and the bytes sent do not grow with the
+  size of the source.
+- **XSPACE-48.** When the source has no index for a bound query's predicate,
+  the binding reports a cost diagnostic when it is made. The read is not
+  served by a scan without that report.
+
+### Revocation
+
+| Where the reader is | When a revocation takes effect |
+| --- | --- |
+| The same space | The next check |
+| Another space on the same server | The next read, by XSPACE-5 |
+| A mirror | When the reading server acknowledges the revocation message, or when the lease expires, whichever is first |
+| A fenced commit | A commit whose confirmed position precedes the revocation is admitted. One that would be confirmed after it is refused. |
+
+- **XSPACE-49.** On a revocation the source sends each affected mirror a
+  revocation message. The reading server removes the mirror's rows,
+  discards any change that arrives for it afterward, and acknowledges.
+- **XSPACE-50.** The lease length bounds how long a reader whose access was
+  revoked can still be shown mirrored rows when the message does not
+  arrive.
+- **XSPACE-51.** A view derived from a revoked source is computed again with
+  that source unavailable. A row that a handler or a rule already wrote from
+  mirrored data stays, under the label it was written with, which includes
+  the source's label. Whether a reader may still see it is the ordinary
+  check of that label against current grants.
+- **XSPACE-52.** Each interleaving of a revocation with a read, with a
+  pushed change, and with a dependent commit has a test over a transport
+  with real delay.
+
+### How claims about servers are tested
+
+- **XSPACE-53.** A figure or a claim about two servers comes from two
+  processes with a socket between them and the stated delay on that socket
+  ([TGT-4](01-targets-and-measurement.md)).
+- **XSPACE-54.** A figure about work done in parallel comes from executors
+  that run at the same time.
+- **XSPACE-55.** A test of access across spaces uses principals that are
+  authenticated separately.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A refused foreign read reaches the consumer as success with zero rows | XSPACE-1, XSPACE-2 | T-XSPACE-1 | B-096 |
+| A missing source reads as an empty relation | XSPACE-1, XSPACE-39 | T-XSPACE-1 | B-097 |
+| A foreign row's field is taken by position when its name is missing | XSPACE-37, XSPACE-38 | T-XSPACE-2 | B-098 |
+| A join across a boundary cannot tell an absent match from a present empty one | XSPACE-37, and the left join rule of module 07 | T-XSPACE-2 | B-099 |
+| Per-field integrity and provenance are rebuilt from the row label on import | XSPACE-42 | T-XSPACE-3 | B-100, C-149 |
+| A foreign query transfers and scans the whole source for two matches | XSPACE-45 to XSPACE-48 | T-XSPACE-4 | B-101 |
+| A replaced space's label translations stay cached, and a reused identifier takes the old meaning | XSPACE-44, XSPACE-19 | T-XSPACE-5 | B-102 |
+| A public result skips the integrity check at a boundary | XSPACE-43 | T-XSPACE-5 | B-103 |
+| A foreign label identifier is looked up in the local dictionary | XSPACE-40 | T-XSPACE-5 | B-104, C-154, A-017 |
+| Redaction leaves labels embedded inside reference values | XSPACE-41 | T-XSPACE-5 | B-105 |
+| A cross-space message writes to the target's store without its checks | XSPACE-9 | T-XSPACE-6 | B-106 |
+| Two paths implement one authorization rule and disagree | XSPACE-11 | T-XSPACE-6 | B-107 |
+| A freshness check is documented as a minimum and implemented as exact | XSPACE-33, XSPACE-34 | T-XSPACE-9 | B-108 |
+| A cross-space notice exists only in memory and nothing delivers it | XSPACE-10 | T-XSPACE-6 | C-143 |
+| A skip-policy check reads the wrong relation's policy | XSPACE-3 | T-XSPACE-1 | A-003 |
+| Servers in a measurement are objects in one process, and the delay is a constant added to a figure | XSPACE-53 | T-XSPACE-12 | C-144, A-262 to A-265, B-109 |
+| Work reported as parallel runs serially | XSPACE-54, XSPACE-8 | T-XSPACE-12 | C-145, A-260 |
+| Rows, closures, and dictionaries pass between servers by reference, and sizes are estimates | XSPACE-7, XSPACE-18 | T-XSPACE-11 | C-146 |
+| A lease's authenticator can be computed from public fields and is never verified | XSPACE-21 | T-XSPACE-7 | C-147 |
+| The source evaluates with a viewer the consumer merely names | XSPACE-16, XSPACE-17 | T-XSPACE-7 | C-148 |
+| A lease ignores the grant's grantee and resource and takes its ceiling from the requester | XSPACE-20 | T-XSPACE-7 | C-149 |
+| An expired lease leaves its rows in memory, and a revocation that does not arrive is honored only after an hour | XSPACE-25, XSPACE-49, XSPACE-50 | T-XSPACE-8 | C-150 |
+| A fenced commit commits after the grant it checked was revoked | XSPACE-33 to XSPACE-35 | T-XSPACE-9 | C-151 |
+| Join targets and changes after a cursor leave a server unchecked | XSPACE-6 | T-XSPACE-10 | C-152 |
+| A shipped query is a hand-built descriptor run by a separate evaluator, and no view is maintained from a mirror | XSPACE-7, XSPACE-27 | T-XSPACE-10 | C-153 |
+| A cascade across spaces is bounded only by a count its caller supplies | [SERVER-27](11-server-host.md#the-sequencers-queue) | T-XSPACE-6 | C-139, A-150 |
+
+## Tests
+
+- **T-XSPACE-1. Three results.** A source that holds no rows, a source that
+  refuses, a binding that is missing, and a lapsed lease give the consumer
+  four results it can tell apart, of which the last two are both
+  unavailable. A consumer that asks whether a required approval exists never
+  reads "no" from a refusal. The same holds through a companion on the same
+  server and on another server.
+- **T-XSPACE-2. Contract.** An export whose fields are reordered binds and
+  reads correctly. An export that lacks a field, or changes a field's type,
+  or changes what identifies a row, fails the binding. A foreign left join
+  distinguishes no match from a match whose field is empty.
+- **T-XSPACE-3. Field labels.** A row with one field written by one author
+  with verified integrity and another field written by a second author
+  without it is read through a companion. The first field is shown and the
+  second is withheld, exactly as in a direct read.
+- **T-XSPACE-4. Pushdown.** With two matching rows held fixed, a bound query
+  is run against a source of 100 and of 10,000 rows. Rows read at the
+  source, records crossing, and bytes on the wire are the same at both
+  sizes. The consumer's plan is unchanged between two layouts of the
+  provider.
+- **T-XSPACE-5. Labels.** Two spaces whose dictionaries assign different
+  identifiers to the same label, and the same identifier to different
+  labels, exchange rows, and every decision equals the decision made from
+  the canonical records. A space is replaced and its old translations are
+  not used. A public row that lacks a required integrity is refused. A
+  reference value nested in a row crosses with its labels translated.
+- **T-XSPACE-6. One commit path.** A cross-space event is refused when the same
+  write sent by a session in the target space would be refused. After a
+  kill between the source's commit and delivery, the event is delivered
+  once and has one outcome. A cycle of rules between two spaces stops at
+  the hop bound with an outcome.
+- **T-XSPACE-7. Leases.** A lease request by a server for a principal other
+  than the grant's grantee, for an export the grant does not name, and with
+  a ceiling wider than the grant's, are each refused, and the reading server
+  receives no row. A lease whose signature or expiry was altered is not
+  used. A request with no viewer proof is refused.
+- **T-XSPACE-8. Revocation.** Over a socket with 25 ms of delay each way: a
+  read during the delay, a pushed change that arrives after the revocation,
+  and a revocation message that is dropped. In each case the reader is shown
+  nothing after the acknowledgment or the expiry, and the mirror's rows are
+  gone from memory, by measurement. A view over the mirror is computed again
+  as unavailable.
+- **T-XSPACE-9. Fence.** A fenced commit is started, the grant is revoked at
+  the authority before the confirmation, and the commit is refused. A
+  revocation after the confirmed position leaves a commit whose recorded
+  basis precedes it. A confirmation that has expired is not used. A spent
+  authority cannot be spent twice by two servers racing.
+- **T-XSPACE-10. Every path checked.** With no grant, a join to a row the
+  viewer may not read returns nothing from the source. The same request with
+  an old cursor returns nothing more than the full request does.
+- **T-XSPACE-11. Encodings.** Every message between servers is encoded and
+  decoded, and its reported size equals its encoded length.
+- **T-XSPACE-12. Two processes.** The across-servers targets are measured
+  with two server processes, a delay proxy between them, and concurrent
+  executors, and the record says so.
+- **T-XSPACE-13. Overlapped commits.** A kill after B's sync and before A's
+  leaves neither commit after recovery. A kill after both leaves both.
+  Nothing was sent to any session before both were durable.
+- **T-XSPACE-14. Mirror equals direct read.** At each position, a read
+  through a mirror equals a direct read of the source at that position for
+  the same viewer.
+
+## Interfaces to other modules
+
+- [Compiler and plan](03-compiler-and-plan.md) emits exports with their
+  contracts, sub-plans for remote stages, and each query's count of round
+  trips.
+- [Data model](05-data-model.md) defines references into other spaces and
+  bindings.
+- [Store and commit](06-store-and-commit.md) provides snapshot roots,
+  sequenced and durable positions, and the batch record that names a
+  dependency or a basis.
+- [Queries, views, and rules](07-queries-views-and-rules.md) evaluates
+  sub-plans and treats a mirror as an input.
+- [Labels and policy](08-labels-and-policy.md) decides grants, delivery, and
+  what a revocation means.
+- [Server host](11-server-host.md) provides the connection, generations, and
+  the queue cross-space events enter.
+
+## Rulings needed
+
+Every row is also in
+[the table of module 08](08-labels-and-policy.md#rulings-needed).
+
+| Item | Why it needs a ruling |
+| --- | --- |
+| A mirror held under a lease | What a read for display may rely on between a revocation and its acknowledgment or the lease's expiry |
+| A cross-space subscription as a flow to the source | The source learns that the reader is interested, and when |
+| Statements read across issuers and partitions | §8.5 and §8.17 do not cover a set formed that way |
+| A fenced commit admitted as of a confirmed position | Whether a commit confirmed before a revocation and made durable after it is admitted |
+| Rows already derived from a source that is later revoked | XSPACE-51 relies on the stored label and retracts nothing |
+| A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for the source to evaluate as that viewer |
+
+## Open questions
+
+- **The lease length.** It bounds exposure after a revocation and sets the
+  heartbeat rate. No value is chosen.
+- **The validity of a fence confirmation,** and the allowance for clock
+  skew between servers.
+- **Mirrors and restarts.** XSPACE-25 keeps mirrors in memory. Whether a
+  mirror is worth storing, encrypted or not, on the reading server is not
+  decided.
+- **A chain of hops across three servers** is rejected by XSPACE-30 unless a
+  mirror holds the reference columns. Whether any existing pattern needs one
+  is a question for the census.
+- **Depth of overlapped commits.** XSPACE-14 allows one level. A cascade of
+  rules across three spaces therefore takes at least two syncs.

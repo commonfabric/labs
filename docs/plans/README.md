@@ -10,13 +10,14 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
-- [A compiled, row-based runtime](compiled-row-runtime.md) proposes a runtime
-  in which a pattern compiles to a verified plan, one Rust core runs plans on
-  the server and in the browser, state is typed rows with labels in the row
-  header, one sequencer per space orders events, and only inputs are logged. Its gate is a set of latency targets, end to end and for
-  work that runs entirely on servers, measured with CFC enforced, durable
-  commits, and a 50 ms round trip, and a Phase 0 experiment with hand-written
-  plans decides whether the later phases start.
+- [The compiled row runtime](compiled-row-runtime/README.md) builds the
+  runtime that [its specification](../specs/compiled-row-runtime/README.md)
+  describes: a rewrite of most of the runtime, in which a pattern compiles
+  to a verified plan and one Rust core runs plans on the server and in the
+  browser. The plan is one file per milestone, each with work packages a
+  coordinating agent delegates to subagents and a gate a person decides.
+  Milestones 0 to 6 measure today's runtime, build the core, and hold every
+  latency target on hand-written plans before a compiler is written.
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several

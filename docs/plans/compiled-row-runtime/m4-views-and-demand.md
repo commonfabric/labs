@@ -1,0 +1,174 @@
+# M4 Views and demand
+
+Milestone 4 of [the implementation plan](README.md). It makes reads cheap at
+size: windows answered from indexes, derived relations for windows ordered
+by a computed value, maintained views where a count requires one, demand
+that starts and stops work, and parking with nothing kept in memory.
+
+Workloads: "A board" and "Server operations" in
+[Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads):
+creating a topic and loading a Topics board at 100, 1,000, and 10,000
+topics, with a private backlink and two concurrent creates, with a plan
+written by hand; and one benchmark per row of the server tables within one
+space.
+
+Specification:
+[Queries, views, and rules](../../specs/compiled-row-runtime/07-queries-views-and-rules.md).
+
+Needs: [M3](m3-one-vote.md).
+
+## Why recomputation stays the definition
+
+Every faster way to answer a read is a second implementation of the same
+answer. This milestone adds several, and each is admitted only by a test
+that compares it with the recomputing evaluator of M3 after every event of
+a generated sequence, including a park and a wake. An operator composition
+that has no faster form keeps running on the recomputing evaluator. The
+compiler and the verifier never accept a composition that the executor then
+answers differently.
+
+## Order
+
+1. M4.1 extends the recomputation harness first.
+2. M4.2 to M4.6 own different modules and run at the same time.
+3. M4.7 is done per operator, only where M4.8's counts show a need.
+4. M4.8 takes the figures, before and after each change of M4.7.
+
+## Work packages
+
+### M4.1 The harness covers views
+
+- [ ] **Goal.** The recomputation test of
+      [Verification](../../specs/compiled-row-runtime/14-verification.md)
+      runs for any view in a plan: after every event of a generated
+      sequence, the view's rows, order, and labels equal the recomputing
+      evaluator's, for every viewer class.
+- **Role.** Tester.
+- **Files owned.** `runtime/core/tests/recompute/`.
+- **Rules.** Sequences include inserts, updates that move a row across a
+  window's edge, deletes, a write to a relation the view reads only through
+  a reference, a grant and a revocation, a park and a wake at every point,
+  a date change, and more rows than any window holds. Sizes include one
+  more than each bound the implementation has.
+- **Tests to write first.** A top-1 window over 257 rows after 256 of them
+  are lowered and the space is parked and woken. A per-user list after a
+  membership row it reads through a reference is added. A grouped count
+  followed by a window.
+- **Done when.** Each fails against an implementation with a capped
+  candidate set, a missing input, or an unsupported composition.
+
+### M4.2 Windows from indexes
+
+- [ ] **Goal.** A window over a stored column is a seek in a full index on
+      label class, order key, and row identifier: the SQLite index when the
+      relation is not loaded, an ordered index in the memory image when it
+      is.
+- **Read first.** Queries, views, and rules: windows. Store and commit: the
+  schema, the memory image.
+- **Files owned.** The window operator in `runtime/core/exec/` and the
+  ordered index in `runtime/core/store/src/image/`.
+- **Rules.** There is no capped candidate set. A view's state for such a
+  window is its cursor.
+- **Tests.** Rows read for a window of 50 are the same at 100, 1,000, and
+  10,000 rows of the relation, and at 100, 1,000, and 10,000 rows of
+  unrelated history, on a first read with nothing cached.
+
+### M4.3 Derived relations
+
+- [ ] **Goal.** A window ordered by a derived value reads a derived
+      relation: one row per group and label class that holds the value, with
+      the same kind of full index. A commit updates the derived rows of the
+      groups it touched, in the same transaction.
+- **Read first.** Queries, views, and rules: derived relations, aggregates.
+  [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md):
+  LABEL-42.
+- **Files owned.** The aggregate operator and `derived_<relation>` tables.
+- **Rules.** An aggregate keeps its contributors' labels with their
+  multiplicities. A group's row is removed when its last contributor is.
+- **Tests.** M4.1's grouped-count case. Removing the last contributor that
+  carried a clause removes the clause from the group's label.
+
+### M4.4 A view's inputs
+
+- [ ] **Goal.** The plan carries, and the verifier checks, the set of
+      everything each view depends on: every relation an operator or a
+      function reads, directly or through a reference or a binding; the
+      override marks of those columns; the policy and grant positions where
+      access decides membership; and the time bucket where the view reads
+      one.
+- **Read first.** Queries, views, and rules: a view's inputs, invalidation.
+- **Files owned.** The input-set check in `runtime/core/verify/` and the
+  invalidation module in `runtime/core/exec/`.
+- **Rules.** A parked view records one position per member of the set. A
+  write to any member is considered, by key range where the operator has
+  one.
+- **Tests.** M4.1's membership case. A plan whose declared set omits a
+  relation one of its functions reads is rejected by the verifier.
+
+### M4.5 Demand
+
+- [ ] **Goal.** A view is computed while it has a consumer: a subscriber, a
+      rule, or another view with a consumer. When the last consumer goes,
+      its work stops and its memory is released.
+- **Read first.** Queries, views, and rules: demand.
+- **Files owned.** The demand module of `runtime/core/exec/`.
+- **Tests.** A commit to a relation with no consumer performs no view work,
+  counted. A subscriber that disconnects without unsubscribing is removed.
+  Memory after the last consumer leaves returns to the level before the
+  first arrived.
+
+### M4.6 Parking with views
+
+- [ ] **Goal.** A park writes, for each view, either nothing, because an
+      index answers it, or its derived relation's rows, which are already
+      durable. A wake reads the head position and the pages the first
+      request needs.
+- **Read first.** Queries, views, and rules: parking. Store and commit:
+  parking and waking.
+- **Files owned.** `runtime/core/store/src/park/` additions.
+- **Tests.** M4.1's park-and-wake cases. Pages read on wake are the same at
+  three history sizes. After a park the process holds no memory for the
+  space, by measurement.
+
+### M4.7 Incremental forms, one operator at a time
+
+- [ ] **Goal.** Where M4.8 shows a count that grows with history or with a
+      relation's size, the operator responsible gets a form that updates its
+      output from a change.
+- **Read first.** Queries, views, and rules: incremental forms.
+- **Rules.** One operator per pull request. Each pull request states the
+  count before and after, and passes M4.1 for every composition that uses
+  the operator. Nothing is made incremental on the expectation that it will
+  be needed.
+- **Done when.** No count in M4.8 grows with unrelated history.
+
+### M4.8 The board's plan and figures
+
+- [ ] **Goal.** Topics' relations, handlers, list, detail, backlinks, and
+      filter as a plan written by hand, and the server targets within one
+      space and the board's end-to-end targets reported beside floors and
+      controls.
+- **Read first.** The Topics source from
+  [the language lane](language-lane.md)'s L.1. Targets and measurement:
+  TGT-1, TGT-2, TGT-7.
+- **Files owned.** `runtime/core/workloads/topics/`.
+- **Rules.** Each read is reported three ways: first read with nothing
+  cached, read after a relevant write, and repeated identical read. The
+  detail timer stops when the body and the comments are on screen. Seeded
+  data is written by the handlers. Two creates sent together both succeed
+  with distinct identities, and a viewer who may not read a backlink's
+  source sees neither the backlink nor a count that includes it.
+- **Role.** One implementer for the plan and benchmarks. The measurer for
+  the record.
+
+## Gate
+
+- M4.1 passes for every view in the Lunch Poll and Topics plans, in both
+  builds.
+- The read targets hold on a first read with nothing cached and on a read
+  after a relevant write.
+- Rows read, pages read, and bytes sent are flat across 100, 1,000, and
+  10,000 rows of unrelated history.
+- A parked space holds no memory, by measurement.
+- The board's end-to-end targets hold in browsers through the proxy, at
+  all three sizes.

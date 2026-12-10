@@ -1,0 +1,128 @@
+# M7 The compiler
+
+Milestone 7 of [the implementation plan](README.md). It turns pattern source
+into plans. The checker, the language's definition, and the four workload
+patterns as source already exist from [the language lane](language-lane.md),
+and the hand-written plans of M3 to M6 say what a good plan for each
+workload looks like.
+
+Specification:
+[Compiler and plan](../../specs/compiled-row-runtime/03-compiler-and-plan.md),
+[Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md),
+and the plan verifier in
+[Core execution](../../specs/compiled-row-runtime/04-core-execution.md).
+
+Needs: Gate A, and the language lane's gate.
+
+## Why the compiler comes after the engine
+
+A compiler written before the engine has nothing to be held to, and what it
+cannot lower it is tempted to leave out. Here it has four fixed points: the
+checker rejects what is outside the language, the verifier rejects a plan
+that is not well formed, the plain-evaluation test compares each compiled
+view with the source run as JavaScript, and the hand-written plans give the
+counts a compiled plan has to match.
+
+## Order
+
+1. M7.1 first.
+2. M7.2 to M7.5 by construct, at the same time, each owning its lowering
+   module and its fixtures.
+3. M7.6 and M7.7 after M7.2.
+4. M7.8 last.
+
+## Work packages
+
+### M7.1 The lowering harness
+
+- [ ] **Goal.** For any pattern source: the checker runs, the lowering
+      runs, the plan is verified, and each derived value and handler is
+      compared with the source run as JavaScript over the rows a viewer may
+      read.
+- **Role.** Tester.
+- **Files owned.** `base/pattern-compiler/test/harness/`.
+- **Rules.** A lowering that meets a construct it does not handle fails
+  with a diagnostic that names the construct and its location. The harness
+  has a fixture for every kind of expression and statement in the
+  language's definition, and fails if the lowering has a case with no
+  fixture.
+- **Tests to write first.** A source with every helper renamed and every
+  declaration reordered compiles to a plan with the same behavior. A source
+  whose policy is given through an unresolved constant fails. An imported
+  component that does not resolve fails. Mixed numeric types without a
+  conversion fail.
+
+### M7.2 Declarations
+
+- [ ] **Goal.** Row types, references, collections, scopes, defaults,
+      statements, and policy types lower to the plan's relation, field, and
+      policy sections.
+- **Files owned.** `base/pattern-compiler/src/lower/declarations/`.
+- **Rules.** Field identifiers are permanent and assigned by the compiler
+  from the recorded history of the pattern, never by position. A policy is
+  emitted in the portable policy representation or the compile fails.
+
+### M7.3 Expressions and derived values
+
+- [ ] **Goal.** Expressions over rows and collections lower to operators
+      where the compiler recognizes them, and to functions otherwise.
+- **Files owned.** `base/pattern-compiler/src/lower/expressions/`.
+- **Rules.** What is recognized is decided by the type and the method's
+  symbol. Anything not recognized is correct as a recomputed function, and
+  the compiler reports a recompute whose input it cannot bound.
+
+### M7.4 Handlers
+
+- [ ] **Goal.** Handlers lower to functions with declared reads, writes,
+      and effects, label derivations, and allocation sites.
+- **Files owned.** `base/pattern-compiler/src/lower/handlers/`.
+- **Rules.** Effects are inferred through helpers. Identity, time, and the
+  acting principal come from the context. An assignment to a destructured
+  binding is an error.
+
+### M7.5 Views
+
+- [ ] **Goal.** JSX lowers to templates with holes, keyed lists, bindings
+      to components, and sub-patterns per row.
+- **Files owned.** `base/pattern-compiler/src/lower/views/`.
+- **Rules.** Every element and attribute is lowered or is an error.
+
+### M7.6 Composition
+
+- [ ] **Goal.** Inputs, outputs, bound queries with parameters, references
+      passed for writing, and collections of instances lower to the plan's
+      interface, with its counts of work and round trips.
+- **Files owned.** `base/pattern-compiler/src/lower/composition/`.
+
+### M7.7 The complete verifier
+
+- [ ] **Goal.** The plan verifier checks label derivations against the
+      conservative join, so that static derivations are admitted.
+- **Needs.** The ruling that makes the verifier the trusted component for
+  flow precision. Without it, labels stay dynamic, and this package stays
+  open.
+- **Files owned.** `runtime/core/verify/` additions.
+- **Tests.** The paired-worlds test with static derivations on. A plan with
+  a derivation narrower than its function's reads is rejected.
+
+### M7.8 The workloads compiled, and the census
+
+- [ ] **Goal.** The four workload patterns compile from source, pass every
+      meaning test their hand-written plans pass, and hold Gate A's targets.
+      The census reports, for every pattern in the tree, whether it
+      compiles.
+- **Role.** One implementer, and the measurer for the record.
+- **Rules.** Each compiled plan's counts are printed beside the
+  hand-written plan's. A compiled plan that reads more rows than the
+  hand-written one is a finding against the compiler and not against the
+  source.
+
+## Gate
+
+- The four workloads compiled from source pass the paired-worlds,
+  recomputation, batch, and plain-evaluation tests in both builds.
+- They hold every target Gate A recorded, with counts no worse than the
+  hand-written plans', or the record says which and why.
+- The compiler has no case that emits a placeholder, and the harness proves
+  it by fixture.
+- The census is recorded.

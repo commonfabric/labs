@@ -1,0 +1,389 @@
+# Server host
+
+Module 11 of [the compiled row runtime](README.md). It specifies the server
+process around the native build of the core: its threads, its transport, how
+a session is bound to a principal, how events queue for a space's sequencer,
+how parked spaces are found and woken, what a fault does, and where work is
+counted. Review it with knowledge of the server and its deployment.
+
+## Scope
+
+The server host is its own Rust process (D15), the `server` crate of
+`runtime/core/`. It carries bytes and decides scheduling. It holds no
+meaning: it parses no row, evaluates no function, and makes no label
+decision.
+
+What the core does behind its entry points is in
+[Core execution](04-core-execution.md). What a commit writes is in
+[Store and commit](06-store-and-commit.md). What the messages of the client
+protocol carry is in [Client and rendering](09-client-and-rendering.md).
+Messages between servers are in
+[Across spaces and servers](12-across-spaces-and-servers.md). Connectors are
+in [Effects and agents](10-effects-and-agents.md).
+
+## Design
+
+### The process
+
+One process serves many spaces. Its threads are of four kinds:
+
+| Threads | What they do | What they never do |
+| --- | --- | --- |
+| Network | Accept connections, read and write frames, authenticate sessions | Enter the core for a space's write |
+| Space workers | Run a space's turn: take its queued events as one batch, run them, commit | Run two turns of one space at once |
+| Readers | Serve `read` at a durable position from the memory image or from SQLite | Wait for a space worker |
+| Timer | Fire the frame tick, due rules, lease renewals, and idle parking | Run pattern code |
+
+- **SERVER-1.** A space with queued work is one entry on a shared run queue.
+  Any space worker may take it. A flag on the space keeps two workers from
+  running it together, so a space's sequencer is one logical thread although
+  no thread is dedicated to it.
+- **SERVER-2.** One turn of a space is one batch. A batch has a cap on its
+  events and on the sum of their fuel. After its turn a space goes to the
+  back of the run queue if it has more work. One space's work therefore
+  delays another's by at most one batch.
+- **SERVER-3.** The sync of a batch does not hold a space worker. The worker
+  hands the sync to a small pool and takes the next space. The space is not
+  runnable again until its sync completes, and events that arrive meanwhile
+  form its next batch.
+- **SERVER-4.** Background work for a space, such as a migration's batches,
+  an index build, or a checkpoint of the write-ahead log, is queued as turns
+  of that space with a budget of about one millisecond each. It never runs
+  inside another space's turn and never ahead of that space's queued events.
+- **SERVER-5.** The host enters the core once per message, per batch, per
+  read, and per frame tick. A plan and its functions are installed once and
+  named by handle afterward. No call carries a function, and no call is made
+  per row.
+- **SERVER-6.** The host's sources contain no identifier of any pattern, and
+  no relation name, column name, role name, or layout that a pattern
+  defines. A convention the engine depends on is declared in a plan or in
+  this specification. A mechanical check over the host's sources enforces
+  this.
+- **SERVER-7.** The number of space workers, readers, and sync threads is
+  configuration. A target that depends on spaces running in parallel is
+  measured with that many workers on the reference machine, and not derived
+  from a run on one thread.
+
+### Transport
+
+- **SERVER-8.** A browser reaches the server over one WebSocket on TLS, and
+  over one HTTP request for the first screen
+  ([Client and rendering](09-client-and-rendering.md)). Frames are binary.
+  Their payload is the encoding the `abi` crate defines, which the host
+  passes to the core unparsed beyond the envelope it needs for routing: the
+  space, the kind of message, and a request identifier.
+- **SERVER-9.** Every message kind has one specified byte encoding. A test
+  encodes and decodes each kind. A size the server reports for a message is
+  the length of its encoding.
+- **SERVER-10.** A request identifier is carried from the client's message
+  to the outcome and to the deltas the event caused, so one gesture can be
+  traced through the queue, the turn, the sync, and the send.
+- **SERVER-11.** The server sends an outcome only after the batch that holds
+  the event is durable, and sends a delta only for a durable position.
+- **SERVER-12.** Each session has a bounded outbound buffer. When a session
+  does not read, the server drops that session's queued deltas, marks its
+  subscriptions for resynchronization, and continues. A slow session never
+  delays a commit or another session.
+
+### Sessions
+
+A _session_ is one authenticated connection, bound to one principal for its
+whole life.
+
+- **SERVER-13.** A session is authenticated by a signature, in the existing
+  identity formats, over a challenge the server chose for that connection
+  and over the server's own identity. A challenge is used once.
+- **SERVER-14.** The acting principal of every event, read, and subscription
+  on a session is the session's principal
+  ([LABEL-24](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+  No field of any message selects a principal. A message that names another
+  principal in its body is run as the session's principal or refused.
+- **SERVER-15.** A session that acts for another principal presents a
+  delegation that the existing identity package verifies. The server checks
+  it when the session opens and again at each use of the authority it
+  conveys, so a revoked delegation stops working without a reconnect.
+- **SERVER-16.** The host gives each event its time, from one clock, when the
+  event is admitted, coarsened to one second. Within a space an event's time
+  is never earlier than its predecessor's. No constant and no time of
+  construction stands in for the clock.
+- **SERVER-17.** A session's state is its principal, its subscriptions, the
+  position each subscription was last sent, and its rate buckets. When a
+  connection closes, its subscriptions are removed, so demand it held ends.
+- **SERVER-18.** A reconnecting client sends, for each subscription, the last
+  position it applied. The server answers with the changes since that
+  position where the change index still holds them, and otherwise with the
+  window again.
+- **SERVER-19.** Evidence that a person made a gesture is passed through to
+  the core as the client supplied it. The host constructs none and fills in
+  no default
+  ([LABEL-25](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+
+### The sequencer's queue
+
+Each open space has one bounded queue of admitted events. Everything that
+writes to the space enters it: a person's event, a rule's event, a sink's
+response, a message from another space, an upgrade, and a recovery. There is
+no second way to write.
+
+- **SERVER-20.** Admission gives an event its ingress identifier and records
+  its retry key, as [Store and commit](06-store-and-commit.md#events)
+  specifies, before the event is queued.
+- **SERVER-21.** Events of one session run in the order the session sent
+  them. Events of different sessions run in the order they were admitted.
+- **SERVER-22.** A turn takes every queued event up to the batch caps of
+  SERVER-2.
+- **SERVER-23.** When a space's queue is full, the server answers a new
+  event with a `busy` outcome that says when to retry. It never drops an
+  event without an outcome. A later event of the same session that depends
+  on one answered `busy` is also answered `busy` and not refused, so the
+  client can send both again in order
+  ([CLIENT-24](09-client-and-rendering.md#the-protocol)).
+- **SERVER-24.** The server bounds how many events one principal sends to one
+  pattern instance per second, at a rate a person can reach
+  ([LABEL-59](08-labels-and-policy.md#timing)). Events over the bound are
+  held in arrival order, up to a stated count, and then answered `busy`.
+- **SERVER-25.** Input a machine paces is capped before admission: key
+  autorepeat, a stream of pointer positions, and events from a guest frame
+  ([LABEL-58](08-labels-and-policy.md#timing)). Successive values for one
+  field from one session are coalesced to the latest.
+- **SERVER-26.** A person's own gesture is admitted as it arrives, and an
+  event a rule produces is admitted without shaping (D13).
+- **SERVER-27.** Each event produced by a rule or by another space carries a
+  causal root and a hop count that the engine maintains. An event whose hop
+  count exceeds the bound is refused with an outcome.
+- **SERVER-28.** A rule's pending activations and a space's outgoing
+  messages are rows written in the commit that caused them. After a restart
+  the server reads them back before it admits anything new for the space.
+
+### The directory
+
+The _directory_ is a small database for the whole server. It lets the server
+find a space and know when a parked space next needs to run, without opening
+that space's file.
+
+```sql
+CREATE TABLE spaces (
+  space      BLOB PRIMARY KEY,   -- the space's identifier
+  path       TEXT NOT NULL,      -- its database file
+  engine     INTEGER NOT NULL,   -- the one-way engine mark (module 13)
+  generation INTEGER NOT NULL,   -- raised when the file is restored
+  next_due   INTEGER,            -- earliest time the space must run, or NULL
+  open_mark  INTEGER NOT NULL    -- 1 while the space is open in this process
+);
+CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
+```
+
+- **SERVER-29.** The core decides how a space is opened. The host calls
+  `open_space`, or an entry point that implies it, and never opens a space's
+  database itself.
+- **SERVER-30.** A space parks when it has no subscription, no queued event,
+  and no turn in progress, and has been idle for the configured time. Under
+  memory pressure the server first asks the core to drop relations nobody
+  reads, then parks the least recently used spaces that have no
+  subscription.
+- **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
+  due rules, its expiries that fire rules, and its lease renewals. The timer
+  loads the due times at start and wakes a space when its time comes.
+- **SERVER-32.** A park and a wake are each all or nothing. A wake that
+  fails leaves the space parked, and a retry sees no partial state.
+- **SERVER-33.** `open_mark` is set before a space is opened and cleared
+  after its park completes. At start, every space whose mark is set is
+  opened, recovered, and has its `next_due` computed again, so a crash
+  between a space's park and the directory's write loses no due time.
+- **SERVER-34.** Parked spaces that are woken together are woken in
+  parallel across the space workers.
+- **SERVER-35.** After a park the process holds no memory for the space,
+  measured from outside the store.
+
+### Faults
+
+| Fault | What happens |
+| --- | --- |
+| A handler exhausts its fuel, traps, or is refused | The event gets its outcome. The host is not involved. |
+| The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. |
+| The core panics during a read | The read gets a uniform `fault` result. The space is not reopened. |
+| SQLite reports corruption | The space is marked damaged in the directory, serves nothing, and an operator is alerted. The server repairs nothing by itself. |
+| A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. |
+| An entry into the core runs past the bound its fuel implies | The watchdog records a defect with the request identifier. |
+| The host meets an error it does not name | It is reported, with its request identifier, and the request fails. It is not caught and ignored. |
+
+- **SERVER-36.** A fault in one space changes nothing for another space.
+- **SERVER-37.** A `fault` result names no cause to a caller, because the
+  cause may depend on data the caller cannot read
+  ([LABEL-33](08-labels-and-policy.md#observations)). The cause goes to the
+  operator's log.
+- **SERVER-38.** A tool that seeds or sets up a space fails when a handler
+  it ran fails. It reports success only when every event it sent committed.
+
+### Observability
+
+The counts of work that [Targets and measurement](01-targets-and-measurement.md)
+relies on are taken outside the code they measure:
+
+| Count | Where it is taken |
+| --- | --- |
+| Rows read, pages read, bytes written to the write-ahead log, syncs | The SQLite binding |
+| Entries into the core, and bytes passed in and out | The `abi` boundary |
+| Messages and bytes sent and received, and sequential round trips per request | The transport |
+| Kernel lookups | The kernel's entry |
+| Queue depth, wait in queue, batch size, wait on the run queue | The scheduler |
+| Memory held per space | The allocator, by space |
+
+- **SERVER-39.** Each request's time is split by phase: wait in queue, run,
+  check, write, sync, compute deltas, send. The phases come from a monotonic
+  clock in the host.
+- **SERVER-40.** Counts, phases, fuel, and timings are available to an
+  authenticated operator. They are never sent to a session and never visible
+  to pattern code
+  ([LABEL-34](08-labels-and-policy.md#observations)).
+- **SERVER-41.** A log line or a metric holds identifiers and counts. It
+  holds no field value of any row.
+
+### Configuration, deployment, and backup
+
+- **SERVER-42.** Configuration is one file with an override per setting from
+  the environment. Every setting has a stated default: the data directory,
+  the listen address, the server's keys, the thread counts, the memory
+  budget, the idle time before parking, the batch caps, the queue bounds,
+  the rates per principal, the tick period, and the lease lengths. An
+  experimental setting is registered in
+  [the registry of experimental options](../../development/EXPERIMENTAL_OPTIONS.md).
+- **SERVER-43.** On disk the server keeps the directory and one database
+  file per space. A space is served by one server process at a time.
+- **SERVER-44.** A space's database records the format version that wrote
+  it. A server refuses a file with a newer format, and upgrades an older one
+  in one transaction when it opens it.
+- **SERVER-45.** A shutdown stops admission, lets running turns finish and
+  sync, parks every space, and exits. A kill at any moment loses no
+  acknowledged event.
+- **SERVER-46.** A backup of a space is taken at a durable position through
+  SQLite's backup interface or a file-system snapshot. Restoring one raises
+  the space's `generation`. Sessions, mirrors, and cached label translations
+  that hold a position of an earlier generation are told to start again.
+- **SERVER-47.** A restored space sends no effect and spends no remote
+  authority until its outbox has been reconciled with the records of what
+  was already sent. A restored file can be older than effects that already
+  left.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A request field chooses the principal an event runs as | SERVER-13, SERVER-14 | T-SERVER-1 | B-093, B-109 |
+| A function is sent, decoded, and verified again on every call | SERVER-5 | T-SERVER-3 | B-094, A-021 |
+| The host crosses into the core once per row | SERVER-5 | T-SERVER-3 | A-012, A-020 |
+| Setup code catches a handler's failure and reports success | SERVER-38 | T-SERVER-12 | B-095 |
+| A subsystem is listed as built while the running server never calls it | D17, and the plan's rule that a slice runs end to end | T-SERVER-13 | C-137 |
+| Every event carries the time the runtime was constructed, or a constant | SERVER-16 | T-SERVER-9 | C-138 |
+| A rule's pending work is held in memory, is lost or renumbered after a restart, and its cascade depth is whatever a caller says | SERVER-27, SERVER-28 | T-SERVER-10 | C-139, C-143 |
+| The host matches a column, a role, or a layout by a literal name from one application | SERVER-6 | T-SERVER-11 | C-140, A-022 |
+| Spaces described as parallel actors are objects called in a loop, with no queue, no turn, and no eviction | SERVER-1 to SERVER-4, SERVER-30 | T-SERVER-2, T-SERVER-7 | C-142, A-164 |
+| One space's long work stalls every other space on the same worker | SERVER-2, SERVER-3, SERVER-4 | T-SERVER-2 | A-035, A-063 |
+| A target that assumes parallel workers is reported from a run on one thread | SERVER-7, SERVER-34 | T-SERVER-7 | A-066, A-260 |
+| A caller opens the store before the engine, and the engine takes a slower wake path | SERVER-29 | T-SERVER-7 | A-010 |
+| A failed wake leaves a space half open | SERVER-32 | T-SERVER-7 | A-016 |
+| A parked space still holds megabytes of operator state | SERVER-35 | T-SERVER-7 | A-018 |
+| A message's reported size is an estimate that differs from its encoding | SERVER-9 | T-SERVER-4 | C-146 |
+| A second path writes to a space without its checks | "The sequencer's queue", SERVER-20 | T-SERVER-10 | B-106 |
+| A restored snapshot replays an effect that already left | SERVER-46, SERVER-47 | T-SERVER-14 | A-048 |
+| Startup pulls optional code onto the path of the first screen | SERVER-8, and the size budgets of module 09 | T-SERVER-15 | A-064 |
+
+## Tests
+
+- **T-SERVER-1. Principal.** Through the socket: a session with a bad
+  signature is refused. A replayed handshake is refused. A message that
+  names another principal in any field is run as the session's principal or
+  refused. A session whose delegation is revoked is refused at its next use.
+- **T-SERVER-2. Fairness.** With 93 spaces open, one space is sent events
+  whose handlers use their whole fuel, without pause. The 95th percentile of
+  a durable event in each other space stays within a stated multiple of its
+  value with the busy space idle. The same holds while one space runs a
+  migration.
+- **T-SERVER-3. Entries.** A counter at the `abi` boundary shows one entry
+  per batch, per read, and per tick, at 1 and at 1,000 rows. The bytes
+  passed in for 1,000 calls of one handler contain its function zero times.
+- **T-SERVER-4. Encodings.** Every message kind is encoded and decoded, and
+  its reported size equals its encoded length, including a row that holds a
+  string of 100,000 characters.
+- **T-SERVER-5. Queue bounds.** A full queue answers `busy` and loses
+  nothing: every event sent has an outcome. One principal sending on a fixed
+  schedule faster than a person can is held to the bound, while a hundred
+  gestures from ten principals pass without delay.
+- **T-SERVER-6. Slow session.** One session stops reading. Commit latency
+  for the others does not change, and the slow session receives a
+  resynchronization when it reads again and then shows the current rows.
+- **T-SERVER-7. Parking.** An idle space parks after the configured time,
+  and memory for it returns to zero by measurement. A rule due in a parked
+  space fires at its time with no other space's file opened. One hundred
+  parked spaces wake in parallel on the configured workers. A crash between
+  a park and the directory's write, and a failure injected in the middle of
+  a wake, each leave a state from which the next open succeeds.
+- **T-SERVER-8. Containment.** A panic injected in the core for one space
+  leaves other spaces' latencies and results unchanged. The space reopens at
+  its last commit. The event that caused the panic is refused on its second
+  attempt and the rest of its batch commits.
+- **T-SERVER-9. Clock.** Events admitted an hour apart carry times an hour
+  apart. No event carries the process's start time. When the system clock
+  steps backward, event times in a space do not decrease.
+- **T-SERVER-10. One commit path.** A rule's event, a sink's response, and a
+  message from another space each appear in the event table with an ingress
+  identifier and an outcome, and each is refused when the same write sent by
+  a session would be. After a kill, pending rule activations and outgoing
+  messages are present and keep their identifiers.
+- **T-SERVER-11. No application names.** The check of SERVER-6 fails when a
+  pattern's relation name is added to a host source file.
+- **T-SERVER-12. Setup.** A seed whose third handler is refused makes the
+  setup tool exit with an error that names the event.
+- **T-SERVER-13. Reachability.** For each entry point and each message kind
+  this specification names, an end-to-end test through the socket exercises
+  it. A build step lists public items of the core that no entry point
+  reaches.
+- **T-SERVER-14. Restore.** A space is backed up, receives events and sends
+  an effect, and is restored. Its generation is higher, an old session is
+  told to start again, and the effect is not sent a second time.
+- **T-SERVER-15. Kill.** The process is killed at random moments under load.
+  After each restart every acknowledged event is present, no event is half
+  applied, and no ingress identifier is reused.
+
+## Interfaces to other modules
+
+- [Core execution](04-core-execution.md) defines the entry points the host
+  calls and the fuel that bounds each entry.
+- [Store and commit](06-store-and-commit.md) defines admission, the batch,
+  durability, parking, and recovery.
+- [Queries, views, and rules](07-queries-views-and-rules.md) defines rule
+  triggers, budgets, and coalescing. The host gives rules a queue and a
+  timer.
+- [Labels and policy](08-labels-and-policy.md) defines the acting principal,
+  the timing rules the queue applies, and what an operator alone may see.
+- [Client and rendering](09-client-and-rendering.md) defines the client
+  protocol's messages.
+- [Effects and agents](10-effects-and-agents.md) defines connectors, which
+  the host starts and feeds from the outbox.
+- [Across spaces and servers](12-across-spaces-and-servers.md) defines
+  messages between servers, which use this transport's framing.
+- [Lifecycle and migration](13-lifecycle-and-migration.md) defines the engine
+  mark and the tools that connect as sessions.
+
+## Open questions
+
+- **The server as a new process.** D15 is proposed. It gives up the existing
+  server's transport, connectors, and test harness, which have to be rebuilt
+  or reached another way. Which existing endpoints the new process must
+  serve at its first release is not listed.
+- **Pipelining batches.** SERVER-3 lets one batch of a space sync at a time.
+  Running the next batch on the sequenced state while the previous one syncs
+  would raise throughput and is the same mechanism as the overlapped commit
+  of module 12. Whether it is needed is decided by measurement.
+- **The transport between servers** uses this framing over a mutually
+  authenticated connection. Whether that connection is TCP with TLS or QUIC
+  is not decided.
+- **Which server holds a space.** SERVER-43 assumes something outside this
+  module routes a space to its one server. Moving a space between servers is
+  not specified.
+- **Delegation.** SERVER-15 relies on the delegation form the existing
+  identity package verifies. Whether an agent acting for a person uses that
+  form or a session of its own principal is a product decision.
+- **The numbers.** The batch caps, the queue bound, the hop bound, the idle
+  time, and the per-principal rate are configuration with no chosen
+  defaults yet.

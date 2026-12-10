@@ -1,0 +1,127 @@
+# M9 Effects and agents
+
+Milestone 9 of [the implementation plan](README.md). It connects the engine
+to the outside: sinks and connectors, the outbox, requests issued by derived
+values, streaming, dialogs, and the agent harness.
+
+Specification:
+[Effects and agents](../../specs/compiled-row-runtime/10-effects-and-agents.md).
+
+Needs: Gate A. Compiled patterns that use effects need [M7](m7-compiler.md).
+The work packages on requests from derived values need the ruling on that
+row of
+[Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+
+## Why effects are their own milestone
+
+`fetch`, `generateObject`, a dialog, and an agent look to an author like
+derived values. Underneath, each is a request that leaves the system, a
+response that comes back with the sink's integrity and not the author's, and
+a durable record that makes a retry safe. Those three facts have to hold
+before the first pattern uses one, because a request sent twice or sent to a
+sink that may not see it cannot be taken back.
+
+## Work packages
+
+M9.1 first. M9.2 and M9.3 at the same time. M9.4 needs M9.2 and the ruling.
+M9.5 and M9.6 need M9.4. M9.7 last.
+
+### M9.1 Tests against a sink the test controls
+
+- [ ] **Goal.** A test sink records every request it receives, with its
+      time and bytes, and answers as a test tells it to: at once, late,
+      never, in chunks, or with an error.
+- **Role.** Tester.
+- **Files owned.** `runtime/core/tests/effects/` and the test sink.
+- **Tests to write.**
+  - A request whose label does not flow to the sink's ceiling is never
+    sent. The sink's record is empty.
+  - A crash at each step between writing the outbox row and recording the
+    response sends the request at most once to a sink that deduplicates by
+    key, and the response is recorded once.
+  - A derived request with no consumer sends nothing. With a consumer it
+    sends once per distinct digest. Two viewers of one label class share
+    one request.
+  - A request whose inputs change ten times in a second sends a bounded
+    number of requests, and a superseded response is not shown.
+  - A response's rows carry the sink's integrity. A handler that requires
+    the author's integrity refuses to write from them.
+  - A stream reaches a display chunk by chunk and writes one commit when it
+    ends.
+  - The paired-worlds test with a sink as an observer: two states that
+    differ only in data the sink may not see send it identical requests.
+- **Done when.** Each fails for the reason it states.
+
+### M9.2 Sinks, ceilings, and the outbox
+
+- [ ] **Goal.** A sink is declared with its ceiling and its integrity. A
+      handler or rule enqueues an outbox row in its commit. A connector
+      delivers it after the commit is durable and records the response as an
+      event.
+- **Read first.** Effects and agents: "Sinks", "The outbox". Labels and
+  policy: LABEL-8, and the commit check on outbox entries.
+- **Files owned.** `runtime/core/exec/src/outbox/` and the connector
+  interface in `runtime/core/server/`.
+
+### M9.3 Connectors
+
+- [ ] **Goal.** Connectors for HTTP fetch and for the model provider the
+      product uses, behind the interface of M9.2, each with a deduplication
+      key where the sink supports one.
+- **Read first.** Effects and agents: "Sinks".
+  `docs/development/DEPENDENCIES.md` before adding a dependency.
+- **Files owned.** `runtime/core/server/src/connectors/`.
+- **Rules.** A connector runs outside the core and passes bytes. Keys and
+  credentials are configuration and are never in a plan or a row.
+
+### M9.4 Requests from derived values
+
+- [ ] **Goal.** A derived value that issues a request compiles to three
+      nodes: the request with its digest, a rule that writes an outbox row
+      when the request has a consumer and no response exists, and a
+      response relation keyed by instance, call site, and digest.
+- **Needs.** The ruling.
+- **Read first.** Effects and agents: "Requests from derived values".
+- **Files owned.** The lowering in `base/pattern-compiler/` and the rule
+  template in `runtime/core/exec/`.
+- **Rules.** Only a repeatable effect is admitted in derived position
+  (D14). An effect that changes the world is issued from a handler. Who is
+  charged for a request that a view triggered is the owner's decision, and
+  nothing here assumes an answer.
+
+### M9.5 Streaming
+
+- [ ] **Goal.** A response's chunks reach subscribed displays as they
+      arrive, without a commit per chunk, under the response's label.
+- **Read first.** Effects and agents: "Streaming".
+- **Files owned.** `runtime/core/exec/src/streams/` and the client's stream
+  handling in `runtime/row-client/`.
+
+### M9.6 Dialogs, agents, and tools
+
+- [ ] **Goal.** A dialog is a relation of messages, a handler that adds
+      one, and a rule that requests the next turn. A tool call is an event
+      to a verb, run with model-output integrity. The agent harness reaches
+      the engine as a connector that calls verbs.
+- **Read first.** Effects and agents: "Dialogs and agents", "Tools".
+  The harness's own documentation under `runtime/cf-harness/docs/`.
+- **Files owned.** The dialog library in `base/pattern-language/`, and the
+  harness's adapter.
+- **Rules.** What a model's output may write is decided by integrity at
+  commit, as any other write. The harness's CFC enforcement is under the
+  correspondence procedure.
+
+### M9.7 A workload with effects, and its figures
+
+- [ ] **Goal.** One existing pattern that uses `generateObject` and one
+      that holds a dialog are rewritten, pass their originals' tests against
+      the test sink, and report time to first chunk on screen and commits
+      per response.
+- **Role.** One implementer, the measurer.
+
+## Gate
+
+- M9.1 passes, including after a restart at each step.
+- No request reaches a sink whose ceiling its label does not flow to, in
+  any test.
+- M9.4 to M9.6 are merged, or recorded as waiting for a ruling.

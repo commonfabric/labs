@@ -1,0 +1,524 @@
+# Targets and measurement
+
+Module 01 of [the compiled row runtime](README.md). It states what the design
+is held to: latency targets end to end and on the server, the counts of work
+behind them, how a figure is taken, and the gate that decides whether work
+continues. Review it with knowledge of performance work and of the benchmark
+harness.
+
+Every other module's design follows from the arithmetic here. A reviewer who
+disagrees with a target should say so here first, because a different target
+changes the design.
+
+## End-to-end targets
+
+The aim is an improvement of one to two orders of magnitude on workloads that
+runtime overhead dominates. The gate is stated end to end, as median and 95th
+percentile.
+
+| Scenario | Measured from, to | Median | p95 |
+| --- | --- | --- | --- |
+| Cold open of an existing Home or room | Navigation, to an interactive first screen | 250 ms | 500 ms |
+| First-time Home creation | Navigation, through durable creation, to a usable onboarding action | 500 ms | 1 s |
+| Shared edit, second viewer | The author's gesture, to a second viewer seeing the committed result | 100 ms | 250 ms |
+| Shared edit, local feedback | The author's gesture, to the author's own screen | One frame | 50 ms |
+| Shared edit, durable confirmation | The author's gesture, to the author holding the durable outcome | 100 ms | 200 ms |
+| Shared edit, convergence | The author's gesture, to all three viewers showing the result | 150 ms | 300 ms |
+
+What a first screen is: a Home shows the correct profile and selectable rooms,
+and a room shows the latest messages in order, with author badges and a
+working composer. The committed result of a shared edit includes whatever it
+changes for the viewer: a tally, an ordering, or the contents of a page.
+
+Conditions:
+
+- CFC is enforced, the space's access-control list is enforced, and commits are
+  durable on a file-backed store.
+- The round-trip time between client and server is 50 ms.
+- The connection is already open and authenticated when the clock starts.
+- A cold open starts with the space parked on disk on the server and with the
+  client holding nothing about the content being opened. The client may hold
+  the shell's code and caches for other content. A template the client has
+  never received counts as unseen content, so the target covers delivering it.
+- A shared edit starts with the views already open on three clients.
+- The visible window is held fixed, and each target holds as unrelated history
+  in the space grows.
+
+## Server targets
+
+Some computations run entirely on servers, where no client round trip hides
+the server's cost. For these the aim is an improvement of at least a
+hundredfold over today's runtime wherever it has a counterpart, and the gate
+is the figures below, as median and 95th percentile.
+
+A view is _maintained_ when it has a consumer and is kept current at each
+commit, _parked_ when it keeps its state and the position it was computed at
+but is not touched by writes, and _cold_ when nothing is kept for it. A space
+is _parked on disk_ when the server holds nothing for it in memory and has no
+file open for it.
+
+Within one space:
+
+| Operation | Median | p95 |
+| --- | --- | --- |
+| One event: its handler, its CFC check, and one incremental derivation step | 0.2 ms | 0.8 ms |
+| The same, through the durable commit | 1.5 ms | 4.0 ms |
+| A burst of 100 concurrent events aimed at one pattern, until all are durably settled, with no commit rolled back for a conflict | 25 ms | 60 ms |
+| A two-hop join or walk over 2,000 rows, with no state kept for it | 0.4 ms | 1.0 ms |
+| The CFC check of a commit with 800 reads and 200 writes | 0.1 ms | 0.3 ms |
+
+Reads on demand:
+
+| Operation | Median | p95 |
+| --- | --- | --- |
+| Read a 50-row window of a maintained view | 0.1 ms | 0.4 ms |
+| Read a board summary of about 200 rows from a maintained view | 1.5 ms | 4.0 ms |
+| Read a parked view that has not changed | 0.02 ms | 0.1 ms |
+| Bring a parked view up to date with 50 changes that concern it, among 10,000 commits that do not | 1.0 ms | 3.0 ms |
+| Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning | 1.5 ms | 4.0 ms |
+| Wake a space parked on disk, and return a read or fire a rule | 15 ms | 40 ms |
+
+Across spaces on one server:
+
+| Operation | Median | p95 |
+| --- | --- | --- |
+| A join across two spaces, or following a statement into another space | 0.3 ms | 1.0 ms |
+| A rule in one space fired by a commit in another, through both durable commits | 3.0 ms | 8.0 ms |
+| Read a summary and its labels from 100 spaces in parallel | 5 ms | 15 ms |
+| The same when all 100 spaces start parked on local solid-state storage | 40 ms | 100 ms |
+
+Across servers, with a 50 ms round trip between them:
+
+| Operation | Median | p95 | Sequential round trips between servers |
+| --- | --- | --- | --- |
+| Read from a mirror of a remote projection, held under a current lease | 0.5 ms | 1.5 ms | None |
+| A write on a remote server, until a local view or rule has been updated from it and committed | 30 ms | 65 ms | Half: one push |
+| A read that reaches 1 to 20 spaces on remote servers, through several hops, from parked or cold views | 55 ms | 90 ms | At most one, with all requests sent together |
+| The same when the remote spaces start parked on disk | 70 ms | 130 ms | At most one |
+| A commit that depends on remote state being current | 55 ms | 100 ms | One, with all requests sent together, then the local durable commit |
+
+Conditions:
+
+- CFC is enforced on every path, and every committing path syncs to disk.
+- Each operation has a count of work fixed by its plan: rows read, pages read,
+  syncs, and sequential round trips between servers. Each target and each
+  count holds unchanged as unrelated history grows from 100 rows to 10,000 and
+  beyond.
+- A space parked on disk starts with none of its own state in memory. State
+  the process shares among spaces, such as a plan's code loaded by its hash,
+  may already be present.
+- The durable figures assume storage whose sync reaches stable media in about
+  a millisecond, so the reference hardware is part of the target and is named
+  in [Reference hardware](#reference-hardware).
+
+## What the end-to-end budgets leave
+
+At 50 ms per round trip, most of each budget is network time, so the number of
+sequential round trips is the first design constraint.
+
+| Target (median) | Network | Left for server and client |
+| --- | --- | --- |
+| Second viewer, 100 ms | 50 ms: one hop in, one hop out | 50 ms for the durable commit, fan-out, and render |
+| Durable confirmation, 100 ms | 50 ms | 50 ms, including the sync to disk |
+| Cold open, 250 ms | 50 ms for one round trip | 200 ms for waking the space, computing the first screen, and rendering it |
+| Home creation, 500 ms | 50 to 100 ms | About 400 ms |
+
+Four constraints follow:
+
+1. **A first screen is one request and one response.** The response carries
+   every template the client lacks, the rows, and their labels. The client
+   never fetches a template and then its rows, or a row and then its children.
+2. **An edit is one hop in and one hop out.** The server commits and sends the
+   result to every viewer without a further exchange.
+3. **Waking a space costs the same whatever its history.** No pattern is
+   compiled or evaluated, and no log is replayed, to open a space.
+4. **Local feedback does not wait for the server.** The client predicts the
+   result of the author's own gesture.
+
+## What the server budgets leave
+
+The server targets are in the range where a single call, sync, or hop is a
+large part of the budget.
+
+| Target (median) | Arithmetic | What it forces |
+| --- | --- | --- |
+| One durable event, 1.5 ms | 0.2 ms of computation leaves 1.3 ms | One sync, on storage that completes it within that time |
+| Burst of 100, 25 ms | 100 events at 0.2 ms is 20 ms, which leaves 5 ms | A few syncs for the whole burst. One per event would take 130 ms. |
+| Two-hop join over 2,000 rows, 0.4 ms | 4,000 hops, 100 ns each | Following a reference is a memory read, not a keyed lookup in the store |
+| Check of 800 reads and 200 writes, 0.1 ms | 1,000 items, 100 ns each | No per-row work beyond reading a label identifier |
+| Parked view unchanged, 0.02 ms | 20 µs in total | A comparison of positions, with no read of rows |
+| Catch-up of 50 among 10,000, 1.0 ms | 20 µs per relevant change | The 50 are found by an index, and the 10,000 are not scanned |
+| Wake from disk, 15 ms | Open a file, read, return | No plan compiled, no log replayed, no operator rebuilt that the request does not use |
+| Rule across two spaces, 3.0 ms | Two durable events at 1.5 ms is 3.0 ms | Nothing is left for the hand-off, so no tick or queue sits between the two commits |
+| 100 spaces from disk, 40 ms | 0.4 ms per space in sequence, against 15 ms for one wake | Reading a summary from a parked space costs a few pages, or the reads run in parallel, or both |
+| Read across servers, 55 ms | 50 ms of network leaves 5 ms | One round trip, so every remote request leaves at once |
+
+Eight constraints follow:
+
+1. **A warm space reads from memory.** Handlers, operators, and checks make no
+   call into the store. The store is written at commit, and read when a
+   relation is first loaded or when an index answers a read in a space that
+   has nothing loaded.
+2. **A burst is one batch.** Events queued together are ordered, run, checked,
+   and written with one sync, and each still has its own outcome.
+3. **A check costs per distinct label, not per row.**
+4. **A parked view knows whether it is current without reading its inputs**,
+   and finds the changes that concern it without reading the others.
+5. **A read that is asked for once leaves nothing behind**: no subscription,
+   no durable write, and no operator state.
+6. **Waking a space reads a bounded number of pages**, and a rule can be due
+   in a space that has nothing in memory.
+7. **A read does not queue behind another space's writes.** Reading a space
+   needs no event in that space's sequencer.
+8. **A query that crosses servers has one remote stage.** Its number of
+   sequential round trips between servers is fixed by its plan, and no
+   response is needed to decide where the next request goes.
+
+## Workloads
+
+A target is measured on a named workload. Each workload is an existing
+pattern, rewritten in [the pattern language](02-pattern-language.md), with a
+fixed data set and a fixed sequence of actions.
+
+| Workload | What it is | Targets it covers |
+| --- | --- | --- |
+| One vote | A cast and a recast in Lunch Poll at ten voters and ten options, with the tally and its labels, and three viewers in browsers | The four shared-edit targets |
+| A room | Opening a FabriChat room and sending a message, at 30 and 120 messages. Message rows own state and embed sub-patterns, and one message is of a pattern the room's plan does not name. | Cold open, and the first-screen options |
+| A Home | First-time creation and a cold open | Home creation, instantiation, and values from other spaces |
+| A board | Creating a topic and loading a Topics board at 100, 1,000, and 10,000 topics, with a private backlink and two concurrent creates | Windows over large relations, backlinks, and history independence |
+| Server operations | One benchmark per row of the server tables, in one process with no client | The server targets within one space and on demand |
+| Many spaces | A join across two spaces, a rule fired across spaces, and a read of 100 spaces in memory and parked | The server targets across spaces |
+| Two servers | Two server processes with an injected round trip: a mirror, a pushed delta, a read across 20 remote spaces, a fenced commit, and a revocation racing each | The server targets across servers |
+
+## How a figure is taken
+
+These rules apply to every figure anyone reports for this engine, in a
+benchmark, a pull request, or a document.
+
+- **TGT-1. A read is reported three times**: the first read, the read after a
+  write that changes its result, and the first read by another viewer of the
+  same label classes. A repeated identical read is a fourth row and is
+  labeled as one. A headline never rests on the fourth row.
+- **TGT-2. A figure names its endpoint.** An end-to-end figure starts at a
+  gesture or a navigation and ends when the stated viewers' screens show the
+  result. A server figure starts when the request enters the core and ends
+  when the stated outcome exists, durable where the target says durable. Two
+  figures are compared only when they share an endpoint.
+- **TGT-3. A figure that ends at a screen is taken in a browser**, against a
+  server in another process.
+- **TGT-4. Delay is injected on a socket between processes.** No constant is
+  added to a measured time, and no round trip is simulated inside one
+  process.
+- **TGT-5. Counts of work are taken by instrumentation outside the code under
+  test.** The transport counts round trips and bytes. The store's binding
+  counts rows read, pages read, and syncs. The core's entry point counts
+  entries. The code under test does not report its own counts.
+- **TGT-6. A 95th percentile is taken from at least 300 samples.** A median
+  is taken from at least 30.
+- **TGT-7. Each sample is a fresh instance of the operation.** A sample that
+  repeats the previous sample's work with nothing changed is a repeated read
+  under TGT-1.
+- **TGT-8. A comparison alternates its arms** on one machine in one session,
+  as [the performance investigation skill](../../../skills/perf-investigation/SKILL.md)
+  prescribes.
+- **TGT-9. A figure says whether its path runs compiled patterns**, with the
+  executor and the labels that production would use. A figure taken with a
+  hand-built plan, a stubbed check, or a seeded store that bypassed handlers
+  says so in the same row.
+- **TGT-10. A durable figure is taken on the reference hardware** with a sync
+  that reaches stable media. On macOS that requires SQLite's `fullfsync`.
+- **TGT-11. One script produces the whole results table at one commit.** No
+  figure is copied by hand into a document, a description, or a README.
+- **TGT-12. Results are written to a record under `docs/history/`**, which
+  says for each figure what it exercises and what it leaves out. This module
+  holds targets and never results for this engine.
+- **TGT-13. A size is measured on the wire.** A byte count for a response or
+  a delta is taken from the transport for the same selection and the same
+  viewer in both arms.
+- **TGT-14. A seeded data set is produced by the workload's own handlers**,
+  or by an importer that is tested to give the same rows, identities,
+  issuers, and labels as the handlers given the same source events.
+- **TGT-23. A report names what it ran.** It lists the patterns and plans
+  that executed, the number of rows the measured state held as read back
+  from the store after seeding, where the input data came from, the machine,
+  the machine's load, the sample count, and whether the path was warmed
+  before timing.
+- **TGT-24. A figure is named for what it measures.** Its name says what the
+  timed region includes and what it leaves out. A count of syncs is taken
+  from sync calls and not from a difference of positions. A figure for growth
+  across a run takes its baseline before the first phase. A figure named
+  after a scenario runs that scenario's pattern.
+- **TGT-25. Inputs are tracked.** A data set is a file in the repository or
+  the output of a generator in the repository. The record names, for each
+  figure, the committed file and the command that produced it.
+- **TGT-26. The arms of a comparison do the same work.** They perform the
+  same operations on the same data for the same viewer, select the same
+  fields, use the same sync call, and run the same number of repetitions.
+  The benchmark checks that the two arms return the same result.
+- **TGT-27. A timed result is checked.** Each benchmark compares the result
+  it timed with the recomputing evaluator's result on the same state. No
+  figure is reported for a workload whose tests of meaning in
+  [Verification](14-verification.md) do not pass.
+- **TGT-28. An expected refusal is asserted by its code.** Any other error
+  fails the run. A workload that holds confidential data includes a viewer
+  who is refused part of the timed result.
+- **TGT-29. Wall-clock time is asserted by the results script and not by a
+  unit test.** A unit test asserts counts of work. A latency is asserted on
+  the reference hardware, at the target's value, with a stated tolerance. A
+  threshold is never looser than the target it is named for.
+- **TGT-30. An assertion is able to fail.** A value that the code under test
+  sets from a constant, or copies from its request, is not asserted as a
+  result. Each assertion on a count is shown to fail under a change that adds
+  the work it counts.
+- **TGT-31. A viewer is a separate runtime.** In a figure that has viewers,
+  each viewer is its own client process or browser tab and makes its own
+  read, filtered for it, through the transport. In a figure across servers,
+  each server is its own process. Requests that a figure calls parallel are
+  in flight at the same time.
+- **TGT-32. Scale is varied on the data the operation reads.** History that
+  a target calls unrelated includes writes to the relations the view reads
+  that do not change its result, as well as writes to other relations. A
+  join benchmark has many rows on each side.
+- **TGT-33. A cold figure starts cold.** It starts in a fresh server
+  process, with the plan loaded from the store and the space parked by the
+  production path after its patterns have run. The record says whether the
+  operating system's file cache held the space's pages. Memory per parked
+  space is taken on spaces parked that way, after a collection, by
+  measurement outside the engine.
+- **TGT-34. A burst is one sample.** The median of a burst comes from
+  repeated whole bursts. The events of a burst are sent concurrently, from
+  separate clients where the target has clients.
+- **TGT-35. A count covers all of the work.** Rows read include rows decoded
+  from any stored form, such as a derived relation. Entries into the core
+  and runs of a function are counted. Bytes are bytes on the wire.
+- **TGT-36. A results table shows each figure beside its target and marks a
+  miss as a miss.** A target or a budget changes only by a change to this
+  module that states the reason. It is never changed to make a run pass.
+- **TGT-37. One record holds a figure.** Any other document links to the
+  record and does not restate the figure. A statement that a gate passed is
+  made in a record.
+- **TGT-38. A target that assumes parallel workers is measured with parallel
+  workers.**
+- **TGT-39. Seeded values agree with each other.** Where seed data holds two
+  encodings of one value, such as a time as text and as a count, both are
+  computed from one source value.
+
+## Controls
+
+A control is the same scenario on today's runtime, under the conditions in
+this module, recorded at one commit before any engine figure is reported.
+
+- **TGT-15.** Every end-to-end target has a control, taken through
+  [the multi-runtime harness](../../../patterns/integration/multi-runtime-harness.ts)
+  with an injected 50 ms round trip, enforced access control, a file-backed
+  store, and a parked start.
+- **TGT-16.** Every server target has a control for each operation today's
+  runtime has a counterpart for. The record lists the operations it has no
+  counterpart for.
+- **TGT-17.** A control and the figure it is compared with share an endpoint
+  under TGT-2. Where today's benchmark ends somewhere else, the benchmark is
+  changed first.
+- **TGT-40.** A control runs today's runtime. A model of today's runtime
+  written for a benchmark is not a control, and a hand-written floor is
+  named a floor. A control is recorded at the current `main` under the
+  conditions in this module. A figure quoted from an older record, taken
+  under other conditions, is not a control.
+
+## Floors
+
+A floor is the same operation written by hand, in Rust, with no engine: an
+indexed query in SQLite, a pass over column arrays in memory, or one
+transaction with one sync.
+
+- **TGT-18.** Every read and write target has a floor, run to a median and a
+  95th percentile in the native build and, for what a browser does, in the
+  WebAssembly build.
+- **TGT-19.** Every engine figure is printed beside its floor.
+- **TGT-20.** An engine figure more than five times its floor is investigated
+  before anything is built on it. A target missed while its counts of work
+  are as designed is a constant factor: near the floor it means the target
+  needs a different design, and far from it the engine has overhead to
+  remove.
+
+### What hand-written code has measured
+
+These figures are context for the arithmetic in this module. They are not
+results for this engine, and the floors of the implementation plan's first
+milestone replace them. They were taken in December 2026 on an Apple M5 Max
+with 18 cores and 128 GiB, under Deno 2.9.8, while the machine was under
+load, so the absolute times are higher than an idle run gives. The source is
+"Measured floors and controls" in ledger C of
+[the lessons record](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md).
+
+One read of a board: filter, left join, projection, the first 50 rows by an
+order key, and a label check per row. All four methods return the same rows.
+
+| Method | 4,222 rows | 100,000 rows |
+| --- | --- | --- |
+| JavaScript over column arrays, projecting every row and then sorting | 1.8 ms | 144 ms |
+| JavaScript over column arrays, taking the first 50 before projecting | 0.046 ms | 0.52 ms |
+| SQLite, one prepared query on one index, read a row at a time | 0.070 ms | 0.079 ms |
+| A kept sorted order, sliced | 0.016 ms | 0.021 ms |
+
+One commit of one row in SQLite, per transaction:
+
+| Setting | Median |
+| --- | --- |
+| `synchronous=FULL` without `fullfsync` | 0.09 to 0.11 ms |
+| `synchronous=FULL` with `fullfsync` | 3.93 to 3.96 ms |
+| `synchronous=OFF` | 0.01 to 0.03 ms |
+
+Three things follow for the targets. A full recomputation of a window over a
+few thousand rows in memory is within the read targets when the window is
+taken before the projection, so recomputing first is a sound default (D11).
+An index answers the same read in a time that does not grow with the
+relation. On that laptop a sync that reaches stable media takes about 4 ms,
+which is more than the median target for a durable event, so TGT-10 and the
+choice of reference hardware decide whether the durable targets can hold.
+
+One further measurement bounds the design of the core's entry points. A call
+into a WebAssembly function that encodes its argument and decodes its result
+cost about 15 µs, measured as 125 ms for 8,447 calls. Two such calls per row
+over 4,222 rows cost more than the whole read by any method in the table
+above. The count "never one entry per row" in
+[Counts of work](#counts-of-work) follows from this.
+
+## Counts of work
+
+Each operation has counts fixed by its plan. A count is a requirement in the
+same way a latency is.
+
+| Operation | Count that is fixed |
+| --- | --- |
+| Any event | Rows written equal the handler's own writes plus one batch log record. Index entries and change-index entries are counted apart and are proportional to the rows written. |
+| A batch | One database transaction and one sync |
+| A read of a window | Rows read are proportional to the rows returned |
+| A parked view that is current | No row read |
+| A parked view catching up | Rows read are proportional to the changes that concern it |
+| A cold read | No durable write, no subscription, no state kept |
+| A wake from disk | Pages read are bounded and do not depend on history |
+| Any request | A bounded number of entries into the core, never one per row |
+| A read across servers | The number of sequential round trips stated in the plan's interface |
+| A relation with no consumer and no rule | Nothing per write beyond the row |
+| The first response of a cold open | Bytes on the wire within the budget that [Client and rendering](09-client-and-rendering.md) states |
+
+- **TGT-21.** Each count is the same at 100, 1,000, and 10,000 rows of
+  unrelated history with the visible window fixed.
+- **TGT-22.** A test asserts each count. A count that changes fails the test
+  whether or not the latency moved.
+
+## Reference hardware
+
+The durable targets depend on storage whose sync completes in about a
+millisecond. The implementation plan names one server machine and its sync
+call, and confirms by test that the call reaches stable media. Durable
+targets are judged on that machine only. A developer's laptop may take
+several times as long, and a figure taken there is reported as not durable.
+
+## The gate
+
+Work after the first milestone starts only if all of these hold. The
+implementation plan says which milestone each condition closes.
+
+- The recomputing evaluator and the incremental one agree on every workload,
+  the paired-worlds test finds no observation that differs, a batch agrees
+  with its events committed one at a time, and the two builds of the core
+  agree ([Verification](14-verification.md)).
+- For every read target, the read after a write and another viewer's first
+  read hold it as well as the repeated read does.
+- Every target in this module holds at median and at the 95th percentile,
+  under the stated conditions.
+- Each target holds as unrelated history grows by a factor of ten and of one
+  hundred with the visible window fixed.
+- Every count of work holds under TGT-21.
+- The workload patterns are written in the language with nothing encoded
+  around it.
+
+Missing the gate is a result. It is recorded under
+`docs/history/development/performance/`, and this specification is revised or
+archived.
+
+If indexed rows alone account for most of the gain, that part is carried
+forward, and the compiler, the store, and the renderer are evaluated
+separately. The implementation plan's attribution step measures this.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A headline read time is the median of repeated identical reads, which a result cache answers, while the first read scans the relation | TGT-1, TGT-7 | T-TGT-2 | B-115, B-166, C-168, C-179, A-011, A-243 |
+| A 95th percentile is reported from seven samples, where it is the maximum, with no warm-up stated | TGT-6, TGT-23 | T-TGT-7 | B-115, C-169 |
+| A latency "at 50 ms round trip" is a constant added to a time measured in one process | TGT-3, TGT-4 | T-TGT-4 | C-170, C-180, C-183, A-208 |
+| "Servers" and "viewers" are objects in the benchmark's process, and "parallel" requests run one after another | TGT-31 | T-TGT-8 | C-144, C-145, C-177, C-183 |
+| A count of round trips, rows, or bytes is incremented or set by the code being measured, or is an estimate | TGT-5, TGT-30, TGT-35 | T-TGT-3, T-TGT-9 | C-171, C-172, C-190, B-123 |
+| A count of rows read stays at the window size while the store scans the whole relation, or while a saved state of the whole relation is decoded | TGT-5, TGT-35 | T-TGT-3, T-TGT-9 | C-172, A-009, B-092 |
+| A ratio against today's runtime compares different workloads that end at different points | TGT-2, TGT-17, TGT-26 | T-TGT-1 | B-116, C-173, C-176 |
+| The two sides of a comparison perform different operations, or one side is computed and the other captured | TGT-13, TGT-26 | T-TGT-10 | B-119, B-120 |
+| A control is a model written for the benchmark, or a figure quoted from an older record taken under other conditions | TGT-15, TGT-16, TGT-40 | T-TGT-1 | C-173, C-174, A-068 |
+| A storage comparison uses a sync that reaches stable media on one side and one that does not on the other | TGT-10, TGT-26 | T-TGT-5 | A-014, A-067, C-108 |
+| A figure for a named pattern is taken on a hand-built plan, an inline stand-in, or a path with no executor attached | TGT-9, TGT-24 | T-TGT-1 | C-175, C-181, C-182, B-121 |
+| A burst is timed as sequential calls with no view evaluated and no viewer, or as one commit of rows built before the clock started | TGT-2, TGT-31, TGT-34 | T-TGT-8 | C-176, C-177, B-116 |
+| A cold open runs in a warm process on a hand-built plan with no browser, and the scale is varied on data the screen does not read | TGT-3, TGT-32, TGT-33 | T-TGT-11 | C-180, C-187 |
+| Memory per parked space is taken on spaces that never ran a pattern | TGT-33 | T-TGT-11 | C-184, A-018 |
+| A test of history independence writes the unrelated history to a relation the view does not read | TGT-21, TGT-32 | T-TGT-3 | C-179, C-127 |
+| The seeded state is smaller than the scale the report states, or its source is misreported | TGT-23 | T-TGT-12 | B-124, B-126 |
+| The data set is a file on one machine | TGT-25 | T-TGT-1 | C-178, B-129 |
+| Seeded rows bypass the handlers, so they carry labels, issuers, and identities that real rows do not, and no viewer is refused | TGT-14, TGT-28 | T-TGT-6 | C-091, B-137 |
+| Any exception counts as a correct refusal | TGT-28 | T-TGT-10 | B-122 |
+| No benchmark compares what it timed with a recomputation, and performance is compared before the tests of meaning pass | TGT-27, the gate | T-TGT-10 | C-186, B-130 |
+| A unit test asserts a wall-clock threshold and fails by noise, or asserts a threshold several times looser than the target | TGT-22, TGT-29 | T-TGT-3 | B-128, C-185, C-188 |
+| An assertion checks a constant that the code under test wrote | TGT-30 | T-TGT-9 | C-190 |
+| A missed target is presented against a looser figure, or a budget is raised to pass | TGT-19, TGT-36 | T-TGT-1 | C-189, A-065, A-347 to A-352 |
+| One quantity appears with different values in a plan, a README, a description, and a record, and a plan states that its own gate passed | TGT-11, TGT-12, TGT-37 | T-TGT-1 | B-117, B-118, C-198, C-199, A-446 to A-463 |
+| A figure cannot be reproduced at the commit it is reported for | TGT-11, TGT-23, TGT-25 | T-TGT-1 | C-191 |
+| A target that depends on one worker per space is measured in one process on one thread | TGT-38 | T-TGT-8 | A-066 |
+| The scenarios the targets name are not measured: a browser, three live viewers, a real transport, a real flush, a fresh process, concurrent writers | TGT-3, TGT-15, TGT-31, the workloads | T-TGT-1 | C-187, A-353 |
+| Seed data gives two encodings of one instant that disagree | TGT-39 | T-TGT-12 | B-127 |
+| A sync does not reach stable media, so "durable" figures are several times too low | TGT-10 | T-TGT-5 | C-108, A-014 |
+| A per-row call across the boundary of the core dominates a read | The count for "any request", TGT-35 | T-TGT-3 | C-046, A-012, A-020 |
+
+## Tests
+
+- **T-TGT-1.** The results script runs every benchmark at one commit and
+  writes one table. It fails if a row lacks a floor, a control where one
+  exists, or its counts.
+- **T-TGT-2.** For each read benchmark, the harness asserts that the sample
+  set contains first reads, reads after a write, and reads by another viewer,
+  and reports them separately.
+- **T-TGT-3.** For each operation in [Counts of work](#counts-of-work), a
+  test runs it at three history sizes and asserts equal counts.
+- **T-TGT-4.** The transport's injected delay is verified by timing an empty
+  round trip.
+- **T-TGT-5.** The sync is verified on the reference hardware by a
+  power-loss or device-level check that the implementation plan specifies.
+- **T-TGT-6.** For each workload, an importer's output equals the output of
+  replaying the same source events through the handlers, under TGT-14.
+- **T-TGT-7.** The harness refuses to print a 95th percentile from fewer
+  than 300 samples or a median from fewer than 30, and prints the sample
+  count and the warm-up in every row.
+- **T-TGT-8.** For each benchmark with viewers or servers, the harness
+  asserts that each is a distinct process or browser tab, and that a burst's
+  events were in flight together, from timestamps the transport records.
+- **T-TGT-9.** For each count in [Counts of work](#counts-of-work), a
+  variant of the workload that adds one unit of that work, such as one more
+  round trip, one more sync, or a scan of the relation, makes the count's
+  assertion fail.
+- **T-TGT-10.** Each benchmark's timed result equals the recomputing
+  evaluator's on the same state. In a comparison, the two arms' results are
+  equal. A benchmark that expects a refusal fails when an unrelated error is
+  injected.
+- **T-TGT-11.** A cold benchmark asserts that the server process was started
+  for the sample, that no file of the space was open before the request, and
+  that the space was parked by the production path after its patterns ran.
+- **T-TGT-12.** Each benchmark reads back the size of its seeded state and
+  fails when it is smaller than the scale its row states. Seeded times given
+  in two encodings are equal.
+
+## Open questions
+
+- The reference hardware is not chosen.
+- Whether the 95th percentile of the durable event (4.0 ms) can hold on
+  shared cloud storage is not known.
+- The size of the cap on machine-paced input, and the rate of the bound per
+  principal, are decided in [Labels and policy](08-labels-and-policy.md) and
+  change the burst target's conditions.
