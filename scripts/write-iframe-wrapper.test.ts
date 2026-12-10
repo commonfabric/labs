@@ -4,6 +4,8 @@ import { dirname, resolve } from "@std/path";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { bundleIframeGuest } from "../tasks/iframe-guest-bundles.ts";
+
 const ROOT = resolve(import.meta.dirname!, "..");
 const SCRIPT = resolve(import.meta.dirname!, "write-iframe-wrapper.ts");
 const decoder = new TextDecoder();
@@ -144,7 +146,10 @@ export const IFRAME_PATTERN = { name: "ReactGuest" } as const;
       );
       await Deno.writeTextFile(
         guest,
-        `import React from "npm:react@19.2.8";
+        `/** @jsxRuntime classic */
+/** @jsx React.createElement */
+/** @jsxFrag React.Fragment */
+import React from "npm:react@19.2.8";
 import { createRoot } from "npm:react-dom@19.2.8/client";
 createRoot(document.querySelector("#root")!).render(
   <button type="button">React {React.version}</button>,
@@ -152,7 +157,7 @@ createRoot(document.querySelector("#root")!).render(
 `,
       );
 
-      const result = await generate(contract, guest, out, "--react");
+      const result = await generate(contract, guest, out);
 
       expect(result.code, decoder.decode(result.stderr)).toBe(0);
       const bundle = await Deno.readTextFile(resolve(directory, "guest.js"));
@@ -161,6 +166,26 @@ createRoot(document.querySelector("#root")!).render(
     } finally {
       await removeDirectory(directory);
     }
+  });
+
+  it("writes the bundle every guest bundle is built as", async () => {
+    // `check-iframe-bundles` rebuilds a generated wrapper's bundle with the
+    // shared build rather than with this script, so the two have to agree
+    // byte for byte.
+
+    await inTemporaryDirectory("pattern-iframe-bundle-", async (directory) => {
+      const { contract, guest, out, script } = await writeFixture(
+        directory,
+        `{ name: "BundledGuest" }`,
+      );
+
+      const result = await generate(contract, guest, out);
+
+      expect(result.code, decoder.decode(result.stderr)).toBe(0);
+      expect(await Deno.readFile(script)).toEqual(
+        await bundleIframeGuest(guest),
+      );
+    });
   });
 
   it("keeps state and output scoped to the active viewer", async () => {

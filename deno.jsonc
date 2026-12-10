@@ -84,6 +84,10 @@
     // this separate task, so the permission to rewrite a pattern comes with
     // asking for it.
     "fix-pattern-tiers": "deno run --allow-read --allow-write ./tasks/check-pattern-tiers.ts --write",
+    "check-iframe-bundles": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ./tasks/check-iframe-bundles.ts",
+    // The gate above is what CI runs, and it cannot write. Rebuilding the
+    // guest bundles is this separate task.
+    "bundle-iframe-guests": "deno run --allow-read --allow-write=patterns --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ./tasks/check-iframe-bundles.ts --write",
     "refresh-fabrichat-rehearsal": "deno run --allow-read --allow-write=patterns/integration/fixtures/fabrichat-update-rehearsal --allow-run=git ./tasks/refresh-fabrichat-rehearsal.ts",
     "check-skill-facts": "deno run --allow-read --allow-run=git ./tasks/check-skill-facts.ts",
     "check-address-examples": "deno run --allow-read --allow-run=git ./tasks/check-address-examples.ts",
