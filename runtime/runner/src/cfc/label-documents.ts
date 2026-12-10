@@ -7,12 +7,21 @@
  * storage; resolution through a transaction is `metadata.ts`.
  */
 
-import { deepFreeze, taggedHashStringOf } from "@commonfabric/data-model";
+import {
+  deepFreeze,
+  fabricAwareEqual,
+  taggedHashStringOf,
+} from "@commonfabric/data-model";
 import { isObjectNotArray, isPlainObject } from "@commonfabric/js-values/types";
+import {
+  labelTreeOf,
+  type StoredCfcLabelTree,
+} from "@commonfabric/memory/v2/cfc-label-tree";
 import {
   isCfcLabelDocumentContent as isStoredLabelDocumentContent,
   isCfcLabelReference,
   parseCfcLabelReference,
+  storedCfcLabelHash,
 } from "@commonfabric/memory/v2/cfc-stored-envelope";
 import { canonicalizeCfcLabel } from "./canonical.ts";
 import type { IFCLabel } from "./label-view-core.ts";
@@ -86,7 +95,14 @@ export const cfcLabelDocumentHash = (content: IFCLabel): string =>
  * which is what makes the stored form canonical.
  */
 export const cfcLabelTakesReference = (content: IFCLabel): boolean =>
-  utf8.encode(JSON.stringify(content)).length > CFC_LABEL_INLINE_LIMIT;
+  labelJsonTakesReference(JSON.stringify(content));
+
+/**
+ * Helper for {@link cfcLabelTakesReference}, which decides from `json`, the
+ * JSON of a label's canonical content, for a caller that has it already.
+ */
+const labelJsonTakesReference = (json: string): boolean =>
+  utf8.encode(json).length > CFC_LABEL_INLINE_LIMIT;
 
 /** Thrown when a label document's content does not hash to its claimed id. */
 export class CfcLabelDocumentHashMismatchError extends Error {
@@ -156,12 +172,38 @@ export const lookupCfcLabelDocument = (hash: string): IFCLabel | undefined =>
   labelsByHash.get(hash);
 
 /**
+ * Helper for the stored forms below, which returns what an envelope of
+ * version 2 or 3 stores for a label of the canonical content `content`,
+ * whose JSON is `json`: the content, inline when it fits under the limit
+ * and otherwise as a reference to the document `stage` installs for it.
+ * `stage` returns the staged document's id (`cid:<hash>`), and the content
+ * is registered under that hash so the label resolves in this session
+ * before the commit lands.
+ */
+const storedLabelContent = (
+  content: IFCLabel,
+  json: string,
+  stage: (content: IFCLabel) => string,
+): IFCLabel | CfcLabelReference => {
+  if (!labelJsonTakesReference(json)) return content;
+  const id = stage(content);
+  const reference: CfcLabelReference = { $ref: id };
+  const hash = parseCfcLabelReference(reference);
+  if (hash === undefined) {
+    throw new Error(
+      `staged label document id \`${id}\` is outside the cid: namespace`,
+    );
+  }
+  registerCfcLabelDocument(hash, content);
+  return reference;
+};
+
+/**
  * The version-2 stored form of resolved entries: each label's canonical
  * content, held inline when it fits under the limit and otherwise replaced
- * by a reference to the document `stage` installs for it. `stage` returns
- * the staged document's id (`cid:<hash>`), and the content is registered
- * under that hash so the label resolves in this session before the commit
- * lands. Entries keep their `path`, `origin`, and `observes` inline.
+ * by a reference to the document `stage` installs for it, as
+ * {@link storedLabelContent} decides. Entries keep their `path`, `origin`,
+ * and `observes` inline.
  */
 export const storedLabelMapEntries = (
   entries: readonly LabelMapEntry[],
@@ -169,20 +211,85 @@ export const storedLabelMapEntries = (
 ): StoredLabelMapEntry[] =>
   entries.map((entry) => {
     const content = cfcLabelDocumentContent(entry.label);
-    if (!cfcLabelTakesReference(content)) {
-      return { ...entry, label: content };
-    }
-    const id = stage(content);
-    const reference: CfcLabelReference = { $ref: id };
-    const hash = parseCfcLabelReference(reference);
-    if (hash === undefined) {
-      throw new Error(
-        `staged label document id \`${id}\` is outside the cid: namespace`,
-      );
-    }
-    registerCfcLabelDocument(hash, content);
-    return { ...entry, label: reference };
+    return {
+      ...entry,
+      label: storedLabelContent(content, JSON.stringify(content), stage),
+    };
   });
+
+/** A label as a version-3 tree holds one: inline, or by reference. */
+type StoredTreeLabel = IFCLabel | CfcLabelReference;
+
+/**
+ * The version-3 stored form of resolved entries: the tree of the entries
+ * {@link storedLabelMapEntries} gives, which holds each stored label once,
+ * under a name, and each entry as a row at its path
+ * (`docs/specs/cfc-stored-envelope.md`, "The tree form"). It decodes to
+ * those entries.
+ *
+ * A label is measured and staged once for the entries that hold one label
+ * object, and once for the labels whose canonical content is equal. Each
+ * stored label is named by a start of its content hash, which for a label
+ * held by reference is the hash its document is staged under, and for one
+ * held inline is hashed here, once.
+ *
+ * `held` is the `labels` of the tree the document already stores, where it
+ * stores one. A label `held` holds keeps its name, and no name of `held` is
+ * given to another label, so the tree never changes which label a stored
+ * name stands for, which the store would refuse.
+ */
+export const storedLabelTree = (
+  entries: readonly LabelMapEntry[],
+  stage: (content: IFCLabel) => string,
+  held: StoredCfcLabelTree<StoredTreeLabel>["labels"] = {},
+): StoredCfcLabelTree<StoredTreeLabel> => {
+  const storedByLabel = new Map<IFCLabel, StoredTreeLabel>();
+  // The JSON of a content, which the inline limit is measured on anyway,
+  // finds the contents it could equal, and the comparison settles it: two
+  // contents that share their JSON without being equal keep a stored label
+  // each.
+  const storedByJson = new Map<
+    string,
+    { content: IFCLabel; stored: StoredTreeLabel }[]
+  >();
+  const storedLabelOf = (label: IFCLabel): StoredTreeLabel => {
+    const known = storedByLabel.get(label);
+    if (known !== undefined) return known;
+    const content = cfcLabelDocumentContent(label);
+    const json = JSON.stringify(content);
+    let candidates = storedByJson.get(json);
+    if (candidates === undefined) storedByJson.set(json, candidates = []);
+    let match = candidates.find((candidate) =>
+      fabricAwareEqual(candidate.content, content)
+    );
+    if (match === undefined) {
+      match = { content, stored: storedLabelContent(content, json, stage) };
+      candidates.push(match);
+    }
+    storedByLabel.set(label, match.stored);
+    return match.stored;
+  };
+  return labelTreeOf(
+    entries.map((entry) => ({ ...entry, label: storedLabelOf(entry.label) })),
+    storedTreeLabelHash,
+    held,
+  );
+};
+
+/**
+ * Helper for {@link storedLabelTree}, which returns the content hash a tree
+ * names `label` by.
+ *
+ * @throws Error for a reference that names no hash, which no label the
+ *   persist path stages is.
+ */
+const storedTreeLabelHash = (label: StoredTreeLabel): string => {
+  const hash = storedCfcLabelHash(label);
+  if (hash === undefined) {
+    throw new Error("a label held by reference names no content hash");
+  }
+  return hash;
+};
 
 /**
  * The label document hashes a stored envelope's entries reference, in

@@ -9,9 +9,10 @@ document that any number of entries, maps, and tables share.
 ## Status
 
 Implemented. The `cfcContentAddressedLabels` runtime flag is on by default,
-so a `Runtime` writes version 2. Readers interpret versions 1, 2 and 3;
-the flag decides only which spelling the persist path writes. Version 3
-holds the label map as a tree
+so a `Runtime` writes version 2, or version 3 where the
+`cfcLabelTableEnvelopes` experimental flag is on as well. Readers interpret
+every envelope version; the flags decide only which spelling the persist
+path writes. Version 3 holds the label map as a tree
 ([the tree form](cfc-stored-envelope.md#the-tree-form)) and holds each
 label of that tree inline or by reference under the rules below.
 
@@ -261,15 +262,16 @@ spelling the document holds. Canonicalization drops `undefined` label
 members so that a label resolved from a document (which never carries
 them) compares equal to a freshly derived one (which may).
 
-Two exceptions to "equal means skip", each in one direction. When the flag
-selects version 2 and the stored envelope is version 1, the envelope is
-rewritten in version 2 even though its labels are unchanged. That is how
-an existing store migrates — each document rewrites at most once, on its
-next persist — without a data migration. A stored version 2 is left alone
-by a writer with the flag off, and a stored version 3 by a writer on
-either setting, so writers that share a document do not rewrite it at each
-other. And an envelope of any version that does not carry
-`stampPlacement: "committed"` is rewritten, in the version the flag
+Two exceptions to "equal means skip", each in one direction. When the
+writer selects a later version than the stored envelope's — version 2 over
+a stored version 1, or version 3 over either — the envelope is rewritten in
+the selected version even though its labels are unchanged. That is how an
+existing store migrates — each document rewrites at most once per version,
+on its next persist — without a data migration. A stored envelope of a
+later version than the writer selects is left alone, so writers on
+different settings that share a document do not rewrite it at each other.
+And an envelope of any version that does not carry
+`stampPlacement: "committed"` is rewritten, in the version the writer
 selects, by a write that derives the same labels and adds that member
 ([cfc-stored-envelope.md](cfc-stored-envelope.md)).
 
@@ -286,8 +288,15 @@ selects, by a write that derives the same labels and adds that member
   which is correct and also unusable, and nothing configures it otherwise;
   while such a reader shares a space with newer builds, those builds'
   writers run with the flag off until it updates.
-- **No data migration.** Version-1 envelopes read forever and age out as
-  documents persist.
+- **Version 3 behind `cfcLabelTableEnvelopes`** (registered in the same
+  document), off by default. On, a writer that would write version 2
+  writes version 3 and rewrites a stored version 1 or 2 it would otherwise
+  leave alone. Off, a stored version 3 is left as it is by a write the
+  idempotence check above skips. A reader that predates version 3 fails
+  closed on a version-3 envelope, so every build that reads a space reads
+  version 3 before a writer of that space turns the flag on.
+- **No data migration.** Envelopes of earlier versions read forever and
+  age out as documents persist.
 
 ## Test plan
 
