@@ -171,12 +171,12 @@ with k1 = 1.2 and b = 0.75
   A field whose average length is zero adds nothing. The parameters are
   constants of the language and not options.
 - **SEARCH-12.** The statistics `N`, `avg`, and `n` are those of the rows
-  the viewer may read, as LANG-2 says. The store keeps them per
-  _contribution class_, which for a search is the row's existence label
+  the viewer may read, as LANG-2 says. The store keeps them per part
+  (SEARCH-15). A part's _contribution class_ is the row's existence label
   joined with the labels of the searched fields (VIEW-26), and a viewer's
-  statistics are the sums over the classes the viewer may read. Each is a
-  count or a sum, so the result equals the reference's. No count from a
-  class the viewer may not read enters a score.
+  statistics are the sums over the parts the viewer may read (SEARCH-19).
+  Each is a count or a sum, so the result equals the reference's. No count
+  from a class the viewer may not read enters a score.
 - **SEARCH-13.** Every row that the statistics count decides the score of
   every result, so the order and each score carry the join of the
   contribution classes of the counted rows, as an aggregate does (VIEW-28,
@@ -203,32 +203,39 @@ CREATE TABLE search_rows (
   UNIQUE (relation, id)
 );
 
--- Row count and token count per index, contribution class, and field.
+-- A part: a contribution class, with the values of a filter's
+-- comparisons where the search is over a filter (SEARCH-39).
+CREATE TABLE search_parts (
+  part INTEGER PRIMARY KEY, idx INTEGER NOT NULL, conf INTEGER NOT NULL,
+  vals BLOB NOT NULL,       -- key-encoded, and empty where there is no filter
+  UNIQUE (idx, conf, vals)
+);
+
+-- Row count and token count per part and field.
 CREATE TABLE search_stats (
-  idx INTEGER NOT NULL, conf INTEGER NOT NULL, field INTEGER NOT NULL,
+  part INTEGER NOT NULL, field INTEGER NOT NULL,
   n_rows INTEGER NOT NULL, n_tokens INTEGER NOT NULL,
-  PRIMARY KEY (idx, conf, field)
+  PRIMARY KEY (part, field)
 ) WITHOUT ROWID;
 ```
 
 - **SEARCH-14.** The plan declares a text index for each call site of
   `searchText`, by its collection and its fields, as it declares any other
-  index (STORE-6). An author declares none (LANG-7). A field computed from
-  the row is held in a per-row derived relation (VIEW-19), and the index
-  reads it there.
-- **SEARCH-38.** The collection a search is given is a stored collection or
-  a collection input. A search over a collection the query computes, such
-  as a filtered one, runs on the recomputing evaluator and is named in the
-  plan's interface (VIEW-11): the statistics of a filtered collection are
-  not those of the index, and a nearest window over one would have to test
-  rows in distance order until it is full (VIEW-17). An author who needs a
-  search within a group stores the group as its own collection.
-- **SEARCH-15.** Each token is stored qualified by its contribution class.
-  The store hands FTS5 each field's text after a fixed-length header that
-  names the class, and the tokenizer reads the header and emits every token
-  of that text with the class in front. The list of rows for a token in one
-  class therefore holds only rows of that class, and a viewer's search reads
-  the lists of its readable classes and no entry of any other (STORE-6).
+  index (STORE-6). An author declares none (LANG-7). The collection is a
+  stored collection, a collection input, or a kept collection (LANG-83),
+  and [Computed collections](#computed-collections) says which of these a
+  search over a computed collection reads. A field computed from the row
+  is held in a per-row derived relation (VIEW-19), and the index reads it
+  there.
+- **SEARCH-15.** Each token is stored qualified by its part. A _part_ is a
+  contribution class, together with the values of a filter's comparisons
+  where the search is over a filter (SEARCH-39), and `search_parts` numbers
+  the parts. The store hands FTS5 each field's text after a fixed-length
+  header that names the part, and the tokenizer reads the header and emits
+  every token of that text with the part in front. The list of rows for a
+  token in one part therefore holds only rows of that part, and a viewer's
+  search reads the lists of the parts it may read (SEARCH-19) and no entry
+  of any other (STORE-6).
 - **SEARCH-16.** The text index, `search_rows`, and `search_stats` are
   written in the batch's transaction (STORE-26), from the rows the batch
   changed. The work is proportional to the tokens of the changed fields,
@@ -248,21 +255,23 @@ CREATE TABLE search_stats (
 
 ### Answering a text search
 
-- **SEARCH-19.** For one viewer, the store reads, in each readable class
-  that holds rows of the index, the lists of rows for the query's tokens.
-  It reads them as a match of any of the tokens, so that `n(t)` is counted
-  for each term, and the core drops the rows that `match: "all"` excludes.
+- **SEARCH-19.** For one viewer, the store reads the lists of rows for the
+  query's tokens in each part the viewer may read: each part whose class
+  is readable and whose values, where it has any, are the search's
+  (SEARCH-39). It reads them as a match of any of the tokens, so that
+  `n(t)` is counted for each term, and the core drops the rows that
+  `match: "all"` excludes.
   An auxiliary function the store registers with FTS5 returns each row's
   count of each token per field, and the core computes every score. SQL
   chooses rows and computes no score (STORE-5).
-- **SEARCH-20.** The core scores every matching row of the readable classes
+- **SEARCH-20.** The core scores every matching row of the parts it reads
   and keeps the window by a heap. The work is proportional to the entries
-  of the query's tokens in those classes, and does not grow with rows of
-  other classes or with rows that hold none of the tokens. A method that
+  of the query's tokens in those parts, and does not grow with rows of
+  other parts or with rows that hold none of the tokens. A method that
   stops before scoring every match is admitted only with a test against
   this one.
 - **SEARCH-21.** A maintained text search is computed again when a commit
-  changes the index in a class the view reads, because a change to the
+  changes the index in a part the view reads, because a change to the
   statistics changes every score. There is no incremental form (D11). A
   commit that writes no searched field and no row of the collection does
   not touch the view (VIEW-35). Viewers who read the same classes share one
@@ -276,7 +285,7 @@ CREATE TABLE search_stats (
 ```sql
 -- One vector index: a collection, and the key of one call site.
 CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
-  conf INTEGER PARTITION KEY,                   -- the contribution class
+  part INTEGER PARTITION KEY,                   -- the part (SEARCH-15)
   v    FLOAT[768] DISTANCE_METRIC = cosine      -- the key, as stored
 );
 ```
@@ -295,24 +304,26 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   gives an empty result. A row whose vector has another type or another
   dimension than the target's is left out.
 - **SEARCH-24.** The plan declares a vector index for each call site of
-  `nearest`, by its collection and its key. The key is held in a per-row
-  derived relation (VIEW-19), and the index is a `vec0` table of the
-  sqlite-vec extension with the row's contribution class as its partition
-  key. Its contribution class is the row's existence label joined with the
-  key's label. It is written in the batch's transaction when a key changes,
-  and SEARCH-17 applies to it as to a text index.
+  `nearest`, by its collection and its key, and SEARCH-14 says which
+  collections it may be over. The key is held in a per-row derived relation
+  (VIEW-19), and the index is a `vec0` table of the sqlite-vec extension
+  with the row's part (SEARCH-15) as its partition key. The part's
+  contribution class is the row's existence label joined with the key's
+  label. It is written in the batch's transaction when a key changes, and
+  SEARCH-17 applies to it as to a text index.
 - **SEARCH-25.** When the relation is loaded, its keys are in the memory
-  image, and the core scans the keys of the viewer's readable classes with
-  the arithmetic of SEARCH-23. When it is not, sqlite-vec's search in each
-  readable class supplies candidates in its own 32-bit arithmetic. The core
-  computes each candidate's distance again by SEARCH-23 and asks for more
+  image, and the core scans the keys of the parts the viewer may read
+  (SEARCH-19) with the arithmetic of SEARCH-23. When it is not, sqlite-vec's
+  search in each of those parts supplies candidates in its own 32-bit
+  arithmetic. The core computes each candidate's distance again by
+  SEARCH-23 and asks for more
   candidates until the next one's sqlite-vec distance exceeds the window's
   last distance by more than a bound on the difference between the two
   arithmetics. The bound is derived from the dimension, and the derivation
   is stated in the store's source. Either way the result is exact.
 - **SEARCH-26.** A search is exact. There is no approximate index, whose
   result would depend on the order rows were added. The work of a search is
-  proportional to the vectors in the viewer's readable classes times the
+  proportional to the vectors in the parts the viewer may read times the
   dimension. The plan's interface names each `nearest` call site with that
   cost (VIEW-11).
 - **SEARCH-27.** A maintained nearest window admits a new or changed row
@@ -356,6 +367,91 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   any index holds its key. A 768-dimension vector is 3 KiB, so an embedded
   row costs about 6 KiB beyond its own fields.
 
+### Computed collections
+
+A search is often given a collection the query computes: the notes of one
+room, each note with its title and body as one text, or one element per
+tag of each note. What a search over such a collection reads depends on
+what each element depends on.
+
+```tsx
+// Shown for illustration only.
+interface Note { title: string; body: string; room: string; tags: string[] }
+
+interface Input {
+  notes: PerSpace<Note[]>;
+  room: PerSession<string>;
+  query: PerSession<string>;
+}
+
+export default pattern<Input>(({ notes, room, query }) => {
+  // A filter by equality with a parameter, and a map of each row alone:
+  // the notes' index, read in the parts of this room.
+  const inRoom = searchText(
+    notes
+      .filter((n) => n.room === room)
+      .map((n) => ({ note: n, text: `${n.title}\n${n.body}` })),
+    query,
+    { fields: (e) => [e.text] },
+  ).slice(0, 20);
+
+  // One element per tag of each note. Kept, so that a search over it reads
+  // an index of its own. Without the type it is computed at each search.
+  const tags: Kept<{ tag: string; note: Note }[]> = notes.flatMap((n) =>
+    n.tags.map((tag) => ({ tag, note: n }))
+  );
+  const byTag = searchText(tags, query, { fields: (t) => [t.tag] })
+    .slice(0, 20);
+
+  return { inRoom, byTag };
+});
+```
+
+- **SEARCH-38.** A search over a `map` of a collection reads the index of
+  the collection mapped when the map's function reads only the row it is
+  given: no other row, no reference, not the viewer, and not the context.
+  The compiler composes the function into the search's `fields` or `key`
+  function, so the index holds `fields(f(row))`, and a chain of such maps
+  composes the same way. Each element has its row's identity (DATA-41),
+  and there is one element per row, so the statistics are those of the
+  collection mapped. The result's elements are the mapped ones.
+- **SEARCH-39.** A search over a `filter` of a collection reads the
+  collection's index, divided into parts, when the predicate is a
+  conjunction by `&&` of terms of two kinds: a term computed from the row
+  alone, and a comparison by `===` of a value computed from the row alone
+  with a parameter. A _parameter_ is a value that is the same for every row
+  the filter tests, such as an input, a session-scope field, or a field of
+  one row the query looked up. A row is indexed only where its terms of the
+  first kind are true, and its part is its contribution class with the
+  values its comparisons compute. The class also joins the labels of the
+  values the predicate reads, as the filtered row's existence label does
+  (VIEW-4). A search for one viewer reads the parts whose values equal the
+  parameters' (SEARCH-19). The statistics are sums over those parts, so
+  each score equals the score over the filtered collection, and the work is
+  that of SEARCH-20 and SEARCH-26 over those parts. A filter and a map
+  compose in either order, with SEARCH-38.
+- **SEARCH-40.** A search over any other computed collection reads an
+  index only when the collection is kept (LANG-83). That includes a map
+  whose function follows a reference or reads another collection, a filter
+  whose predicate does either or compares with a parameter other than by
+  `===`, a `flatMap`, a join, a group, a distinct, and a window. Over such
+  a collection that is not kept, the search runs on the recomputing
+  evaluator, and the compiler reports the call site with the reason and,
+  where `Kept` would be accepted, says so (VIEW-11).
+- **SEARCH-41.** A kept collection is a derived relation with one row per
+  element (VIEW-19). A search over it reads an index declared over that
+  relation, as over a stored collection, and the index is written in the
+  batch's transaction from the relation's change (VIEW-20), so its work is
+  proportional to the elements the batch changed. An element's identity is
+  the one DATA-41 gives it, and its labels are those the recomputing
+  evaluator gives it (VIEW-8). SEARCH-38 and SEARCH-39 apply to a map or a
+  filter of a kept collection as to those of a stored one.
+- **SEARCH-42.** A search over a union of collections whose searches would
+  each read an index reads each one's index. A text search sums the
+  inputs' statistics before any row is scored, as SEARCH-37 does for the
+  collections of several spaces, and a nearest search merges the inputs'
+  exact results.
+
 ### The build
 
 - **SEARCH-34.** FTS5 is compiled into the pinned SQLite. sqlite-vec is
@@ -378,7 +474,7 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
 - **SEARCH-37.** A search over collections of several spaces gives the
   reference's result over their union. A nearest search merges each
   space's exact result. A text search sums each space's statistics for the
-  viewer's readable classes before any row is scored, so each space
+  parts the viewer may read before any row is scored, so each space
   returns its statistics with its matching rows' counts
   ([Across spaces and servers](12-across-spaces-and-servers.md)).
 
@@ -401,6 +497,8 @@ design is known to risk, and the evidence column is empty.
 | Embeddings are requested again each time a view opens, or only when someone searches | SEARCH-31, EFFECT-24 | T-SEARCH-9 | None recorded |
 | A text is sent to an embedding service that may not receive it | SEARCH-32, EFFECT-23 | T-SEARCH-9 | None recorded |
 | An extension is loaded from a file at run time | SEARCH-34 | T-SEARCH-12 | None recorded |
+| A search over a mapped or filtered collection scans every row at each search, though the collection's index could answer it | SEARCH-38, SEARCH-39 | T-SEARCH-15, T-SEARCH-17 | None recorded |
+| An author keeps a computed collection by writing a copy in a handler, and the copy drifts from the rows it came from | LANG-51, LANG-83, SEARCH-41 | T-SEARCH-16 | None recorded |
 
 ## Tests
 
@@ -461,11 +559,28 @@ design is known to risk, and the evidence column is empty.
   field is refused, and a `skip` search writes its audit record.
 - **T-SEARCH-14. Across spaces.** A text search and a nearest search over
   collections in two spaces return the reference's result over the union.
+- **T-SEARCH-15. Computed collections.** For generated collections, a text
+  search and a nearest search over a map, over a chain of maps and filters
+  of each row alone, over a filter that compares a row's value with a
+  session-scope parameter, and over a union return the reference's result
+  after each event of a generated sequence. Changing the parameter changes
+  the parts read and writes nothing, and the entries a search reads are
+  those of the parts it may read.
+- **T-SEARCH-16. Kept collections.** A kept `flatMap` of each note's tags
+  and a kept join of notes with their rooms are searched by text and by
+  nearest. After each event of a generated sequence that includes a crash,
+  an undo, and a plan upgrade, each kept relation and its indexes equal a
+  rebuild from the rows, and each search returns the reference's result.
+- **T-SEARCH-17. What the compiler reports.** A search over a filter by a
+  range of a session-scope parameter, and one over a `flatMap` that is not
+  kept, are each reported as a recompute with its reason, and the second
+  report says that `Kept` would be accepted. A search over a map or over a
+  filter by equality is not reported.
 
 ## Interfaces to other modules
 
-- [Pattern language](02-pattern-language.md) lists the added names and the
-  `Vector` type.
+- [Pattern language](02-pattern-language.md) lists the added names, the
+  `Vector` type, and the `Kept` type that keeps a computed collection.
 - [Compiler and plan](03-compiler-and-plan.md) lowers each call site to a
   window over a text index or a vector index, declares the index, and names
   the call site's cost in the plan's interface.
@@ -474,7 +589,8 @@ design is known to risk, and the evidence column is empty.
 - [Store and commit](06-store-and-commit.md) holds the tables, writes them
   in the batch's transaction, and applies retention.
 - [Queries, views, and rules](07-queries-views-and-rules.md) defines the
-  window, the contribution class, invalidation, and sharing.
+  window, the contribution class, invalidation, sharing, and kept derived
+  relations.
 - [Labels and policy](08-labels-and-policy.md) decides the labels of
   scores, distances, and embeddings, and the modes of a row-set read.
 - [Client and rendering](09-client-and-rendering.md) shows a search's
@@ -503,6 +619,12 @@ issued by a derived value" in
   approximate index. An approximate index would need a definition of its
   result that the recomputation test can check, or a declared tolerance
   that the reference understands.
+- **Ranges.** SEARCH-39 gives parts to comparisons by `===` alone. A
+  filter by a range of a parameter, such as the notes newer than a chosen
+  date, is computed at each search, because no table holds a token's counts
+  over a range of values. Counts kept per value in an ordered table would
+  let a range's statistics be summed, at the cost of a read per value in
+  the range.
 - **The cost of a maintained text search.** SEARCH-21 computes a text
   search again at each commit that changes a readable class. Whether
   statistics may be taken at a coarser position, such as once per time
@@ -521,7 +643,8 @@ issued by a derived value" in
   the owner's.
 - **sqlite-vec's maturity.** sqlite-vec has not reached version 1.0, and
   its documentation advises against many small partitions, which many small
-  contribution classes would make. If the floor of M0 shows either to be a
+  contribution classes, or a filter by a value with many values, would
+  make. If the floor of M0 shows either to be a
   problem, the vectors are stored as values in an ordinary table and the
   core scans them, which SEARCH-25 already defines for a loaded relation.
 - **Storing a vector twice.** SEARCH-33 keeps a vector in the response and

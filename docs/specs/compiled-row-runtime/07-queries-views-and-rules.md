@@ -46,7 +46,7 @@ labels, and an existence label.
 | Scan | The rows of a stored collection, in its order |
 | Lookup by reference | For each input row, the row its reference column names, or a mark that there is none |
 | Filter | The input rows for which a predicate function returns true |
-| Map | One output row per input row, with fields a function computes |
+| Map | One output row per input row, with fields a function computes. A `flatMap` whose function reads only its row is a map that gives one output row per element of the function's result, each with a sub-key (DATA-41) |
 | Inner join | One row per pair of rows whose keys are equal |
 | Left join | One row per left row and matching right row, and one row with a mark of no match for a left row that has none |
 | Group and aggregate | One row per distinct grouping value, with aggregates over the group |
@@ -197,18 +197,24 @@ CREATE TABLE derived_9c01 (
 CREATE INDEX derived_9c01_x1 ON derived_9c01 (conf, v_1, grp);
 ```
 
-There are two kinds. A _grouped_ derived relation has one row per grouping
+There are three kinds. A _grouped_ derived relation has one row per grouping
 value, contribution class, and integrity record of the contributors, and
 holds partial aggregates. Integrity is part of the key because a meet
 cannot be undone: when the one contributor of lower integrity is removed,
 its partial goes, and the result has the integrity of the rest again. A
 _per-row_ derived relation has one row per source row and holds a computed
-order key or a computed predicate, with the source row's labels.
+order key or a computed predicate, with the source row's labels. A _kept_
+derived relation has one row per element of a computed collection that the
+author typed `Kept<T>` (LANG-83), keyed by the element's identity
+(DATA-41), and holds the element's values with their labels. A join or a
+`flatMap` can make it larger than any of its sources, so the compiler
+declares one only where the author asks.
 
 - **VIEW-19.** The plan declares each derived relation: its source query,
   its key, its values, and its indexes. The compiler declares one where a
   window or a keyed lookup reads a computed value over a relation whose size
-  no declaration bounds. An author can ask for one or forbid one.
+  no declaration bounds. An author asks for a kept derived relation with
+  `Kept<T>` (LANG-83).
 - **VIEW-20.** A commit applies the batch's combined change to each derived
   relation its writes feed, in the batch's own transaction (STORE-26). The
   work is proportional to the rows the batch changed and not to the derived
@@ -403,7 +409,7 @@ otherwise grow with a relation's size.
 
 | Operator | Incremental form | State it keeps |
 | --- | --- | --- |
-| Filter, map, union | Apply the function to the changed rows | None |
+| Filter, map, `flatMap` of a row's own values, union | Apply the function to the changed rows | None |
 | Lookup, inner join | Probe the other side's index with the changed rows, at the position before and after the batch | None. The store's indexes are the only arrangement. |
 | Left join | As inner join, and recheck the no-match mark of the affected left rows | None |
 | Sort and window | Match the changed keys against the registered key ranges (VIEW-35) and refill from the index | The rows last returned |
@@ -728,6 +734,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   an author can predict. The candidates are a declared bound on a
   relation's size, and a default that every window over a computed value
   gets one.
+- **Forbidding a derived relation.** An author cannot stop the compiler
+  from declaring a grouped or per-row derived relation, to save its storage
+  at the cost of computing the view at each read. Whether one may, and how
+  that is written, is not decided.
 - **Windows ordered by an aggregate over mixed classes.** VIEW-30 is exact
   and costs the number of groups per viewer class. Whether any workload has
   many groups with mixed classes is not known.

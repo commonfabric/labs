@@ -255,8 +255,10 @@ an `Apply`.
 | `[...a, ...b]`, `a.concat(b)` | `Union` |
 | `rows.map((row) => <Sub ... />)`, and a pattern applied inside `map` | `PerRow` |
 | A call of an input typed as a function from parameters to rows | `Input`, with the arguments as its parameters |
-| `searchText(rows, query, options)`, and a `slice` of it | `TextSearch` over the call site's text index, then a `Window` ([Search](15-search.md)) |
-| `nearest(rows, key, target)`, and a `slice` of it | `Nearest` over the call site's vector index, then a `Window` ([Search](15-search.md)) |
+| `rows.flatMap(f)`, where `f` reads only its row | `Map` that gives one row per element of `f`'s result, each with a sub-key (DATA-41) |
+| `const name: Kept<T> = expression` | The expression's query, with a kept derived relation that holds its result (VIEW-19, LANG-83) |
+| `searchText(rows, query, options)`, and a `slice` of it | `TextSearch` over the call site's text index, then a `Window`. Over a map or a filter of a collection, the index is the collection's, with the map composed into the fields and the filter's comparisons as parts ([Search](15-search.md#computed-collections)) |
+| `nearest(rows, key, target)`, and a `slice` of it | `Nearest` over the call site's vector index, then a `Window`, with maps and filters as for `searchText` ([Search](15-search.md#computed-collections)) |
 
 - **PLAN-28.** A recognized shape and its `Apply` form give the same value
   for every input. The compiler's tests run both on generated rows and

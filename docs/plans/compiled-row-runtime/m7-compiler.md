@@ -86,13 +86,20 @@ counts a compiled plan has to match.
 - **Rules.** What is recognized is decided by the type and the method's
   symbol. Anything not recognized is correct as a recomputed function, and
   the compiler reports a recompute whose input it cannot bound.
-  `searchText` and `nearest` over a stored collection or a collection
-  input lower to `TextSearch` and `Nearest` over an index the plan
-  declares, and a `slice` of either to a window. Over a collection the
-  query computes, such as a filtered one, they run on the recomputing
-  evaluator, and the compiler reports the call site as a recompute whose
-  input it cannot bound (SEARCH-38). The plan's interface names each call
-  site with its cost (SEARCH-22, SEARCH-26, VIEW-11).
+  `searchText` and `nearest` lower to `TextSearch` and `Nearest` over an
+  index the plan declares, and a `slice` of either to a window. Over a map,
+  a filter by equality, or a union, the index is that of the collection
+  they start from, with the map composed into the fields or the key and
+  the filter's comparisons as parts (SEARCH-38, SEARCH-39, SEARCH-42).
+  Over any other computed collection that is not kept, they run on the
+  recomputing evaluator, and the compiler reports the call site with the
+  reason and whether `Kept` would be accepted (SEARCH-40). The plan's
+  interface names each call site with its cost (SEARCH-22, SEARCH-26,
+  VIEW-11). A declaration typed `Kept<T>` lowers to its query with a kept
+  derived relation, or fails with the reason (LANG-83). A `flatMap` whose
+  function reads only its row lowers to a `Map` that gives a row per
+  element.
+- **Tests.** T-SEARCH-17 and T-LANG-18.
 
 ### M7.4 Handlers
 

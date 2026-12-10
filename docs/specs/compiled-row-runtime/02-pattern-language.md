@@ -365,6 +365,23 @@ ends.
   derived value over the text, so editing the text changes it. Where an
   interface promises a value as it was at a moment, such as an invoice as
   issued, a handler writes it, and it is then an input.
+- **LANG-83.** A derived collection is kept when its declaration is typed
+  `Kept<T>`, as in `const tags: Kept<Tag[]> = notes.flatMap(...)`. The
+  engine then stores it as a derived relation with one row per element,
+  updated at each commit from the rows the commit changed, so that a
+  search, a window, or a lookup over it reads an index (VIEW-19, VIEW-20).
+  To the type checker `Kept<T>` is `T`, so the type changes no value, only
+  how the engine evaluates it (LANG-2), and it names no index (LANG-7). The
+  compiler refuses it, and says why, on a value that is not a collection;
+  on a stored collection or a collection input, which is stored already;
+  on a collection that reads the viewer, a value of the user or session
+  scope, or the context's date or time bucket, which would be one
+  collection per viewer or per moment; and on one that holds an operator
+  with no incremental form, such as a sum over `number` (VIEW-25) or a text
+  search (SEARCH-21). A map or a filter that a search already reads an
+  index for needs no type
+  ([Search](15-search.md#computed-collections)). The spelling is a
+  placeholder that [the language survey](#the-language-survey) settles.
 
 ### Views
 
@@ -675,6 +692,12 @@ implementation plan sets out.
   string, and `JSON.stringify` of a value that holds one or holds a
   reference are each compile errors. In the bakery example, a vote that
   changes the ranking moves an entry of the ranked list and moves no card.
+- **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
+  compiles, and plain evaluation gives the same values with the type and
+  without it. `Kept` on a value that is not a collection, on a stored
+  collection, on a collection that reads the viewer, a session-scope value,
+  or the context's date, and on one that holds a sum over `number` is each
+  a compile error that names the reason.
 
 ## Interfaces to other modules
 

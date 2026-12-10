@@ -60,10 +60,10 @@ needs L.3, and L.9 needs L.8.
 
 - [ ] **Goal.** `base/pattern-language/` exports the types and functions an
       author imports: the pattern and handler functions, the scope and
-      default wrappers, statements, field references, the policy types, and
-      the search functions with the `Vector` type. They are declarations
-      only, except the search functions, which are the reference
-      implementations that define a search's result
+      default wrappers, statements, field references, the policy types,
+      the `Kept` type, and the search functions with the `Vector` type.
+      They are declarations only, except the search functions, which are
+      the reference implementations that define a search's result
       ([SEARCH-5](../../specs/compiled-row-runtime/15-search.md#what-an-author-writes)).
 - **Read first.** Pattern language: declarations by type, policy in types.
   [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#policy-representation).
