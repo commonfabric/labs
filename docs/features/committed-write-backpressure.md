@@ -237,7 +237,8 @@ window and backoff.
 
 The `scheduler.event.commit` telemetry marker carries the new state:
 `retryAttempt` and `backoffMs` on a backoff retry, and `terminal`
-(`"permanent"` | `"convergence"`) when a commit reaches a terminal outcome.
+(`"permanent"` | `"convergence"` | `"rule"`, the last for a deterministic
+refusal of the committed data) when a commit reaches a terminal outcome.
 A non-converging write also logs `commit-convergence-failed` and is delivered to
 registered `scheduler.onError` handlers as a `CommitConvergenceError`. A client
 event's write dropped by a permanent, non-stale-basis or terminal rejection,
