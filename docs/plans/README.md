@@ -10,6 +10,13 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [A compiled, row-based runtime](compiled-row-runtime.md) proposes a runtime
+  in which a pattern compiles to a verified plan, state is typed rows with
+  labels in the row header, one sequencer per space orders events, and only
+  inputs are logged. Its gate is a set of latency targets, end to end and for
+  work that runs entirely on servers, measured with CFC enforced, durable
+  commits, and a 50 ms round trip, and a Phase 0 experiment with hand-written
+  plans decides whether the later phases start.
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several
