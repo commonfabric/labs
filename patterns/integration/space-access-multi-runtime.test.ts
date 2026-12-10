@@ -65,9 +65,7 @@ describe("space access across runtimes", () => {
           expect(databasePath.endsWith(".sqlite")).toBe(true);
           expect(databaseBytes).toBeGreaterThan(0);
           expect(openSpaces).toEqual([]);
-          if (Deno.build.os === "darwin" || Deno.build.os === "linux") {
-            expect(openDatabaseFiles).toEqual([]);
-          }
+          expect(openDatabaseFiles).toEqual([]);
           observedColdStart = true;
           ownedDatabasePath = databasePath;
         },
