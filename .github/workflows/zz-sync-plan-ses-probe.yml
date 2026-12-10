@@ -1,0 +1,68 @@
+# TEMPORARY, never to be merged: runs the sync-plan test on Linux with SES
+# lockdown reporting on, so the warning naming the intrinsic path that leads
+# lockdown to URLSearchParams.prototype shows in the log.
+name: zz sync-plan SES probe
+
+on:
+  pull_request:
+    paths: [".github/workflows/zz-sync-plan-ses-probe.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: "Probe (${{ matrix.attempt }}, ${{ matrix.taming }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3, 4]
+        taming: [safe, unsafe]
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 📥 Mount the checkout at a path with a space and an emoji
+        run: |
+          checkout="$HOME/checkout 🦆"
+          mkdir -p "$checkout"
+          sudo mount --bind "$GITHUB_WORKSPACE" "$checkout"
+          echo "CHECKOUT=$checkout" >> "$GITHUB_ENV"
+
+      - name: 🦕 Setup Deno
+        uses: ./.github/actions/deno-setup
+
+      - name: 🔍 Verify lock file & install dependencies
+        uses: ./.github/actions/deno-install
+
+      - name: 🔧 Turn SES reporting on
+        working-directory: ${{ env.CHECKOUT }}
+        run: |
+          f=runtime/runner/src/sandbox/ses-runtime.ts
+          sed -i 's/^  reporting: "none",$/  reporting: "console",/' "$f"
+          if [ "${{ matrix.taming }}" = unsafe ]; then
+            sed -i 's/^  errorTaming: "safe",$/  errorTaming: "unsafe",/' "$f"
+          fi
+          git diff --stat
+          grep -n '^  reporting:\|^  errorTaming:' "$f"
+
+      - name: 🧪 Run the sync-plan test ten times
+        timeout-minutes: 25
+        working-directory: ${{ env.CHECKOUT }}/runtime/pattern-index
+        run: |
+          deno --version
+          fails=0
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            echo "::group::run $i"
+            if ! deno test --shuffle="$i$RANDOM" --no-check --allow-read --allow-write --allow-env --allow-ffi --allow-net --allow-run=git,"$(deno eval 'console.log(Deno.execPath())')" test/sync-plan.test.ts; then
+              fails=$((fails + 1))
+            fi
+            echo "::endgroup::"
+          done
+          echo "failed runs: $fails of 10"
+          [ "$fails" -eq 0 ]
