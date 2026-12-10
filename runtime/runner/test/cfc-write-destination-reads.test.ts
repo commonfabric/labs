@@ -6,6 +6,7 @@ import { sendValueToBinding } from "../src/pattern-binding.ts";
 import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
 import { isCfcLabelReference } from "../src/cfc/label-documents.ts";
+import { storedCfcMetadataEntries } from "../src/cfc/metadata.ts";
 import type { StoredCfcMetadata } from "../src/cfc/types.ts";
 
 const signer = await Identity.fromPassphrase("runner-cfc-write-destination");
@@ -155,10 +156,12 @@ const derivedValueClauses = (
   const replica = runtime.storageManager.open(space).replica as unknown as {
     getDocument(id: string): { cfc?: StoredCfcMetadata } | undefined;
   };
-  const entry = replica.getDocument(id)?.cfc?.labelMap.entries.find((e) =>
-    e.origin === "derived" && e.observes === "value" &&
-    e.path.join("/") === path
-  );
+  const cfc = replica.getDocument(id)?.cfc;
+  const entry = cfc &&
+    storedCfcMetadataEntries(cfc).find((e) =>
+      e.origin === "derived" && e.observes === "value" &&
+      e.path.join("/") === path
+    );
   // This runtime stores its labels inline, so a reference here would mean
   // the reading, not the label, went wrong.
   if (entry === undefined || isCfcLabelReference(entry.label)) return [];

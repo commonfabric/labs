@@ -2,6 +2,8 @@ import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 import type { FabricValue } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
+import { labelTreeOf } from "@commonfabric/memory/v2/cfc-label-tree";
+import { storedCfcLabelHash } from "@commonfabric/memory/v2/cfc-stored-envelope";
 
 import type { LinkWalkBounds } from "@commonfabric/state-inspector";
 import {
@@ -169,6 +171,14 @@ const REFERENCED_ENTITY = entity("referenced-entity");
 const VIA_MISSING = entity("via-missing");
 
 /**
+ * A version-3 envelope, whose label map is a tree: a label held by
+ * reference to {@link LABEL_DOCUMENT} and one held inline, each under a name
+ * that is a start of its content hash, and a row per entry in the node of
+ * the entry's path, naming its label.
+ */
+const TREE = entity("tree");
+
+/**
  * A document whose one label mixes clauses the reader can report with ones it
  * cannot: a number, and a record carrying no `type`.
  */
@@ -234,6 +244,29 @@ const documents: Record<string, unknown> = {
   },
   [VIA_MISSING]: {
     value: { via: link(REFERENCED_MISSING) },
+  },
+  [TREE]: {
+    value: { secret: "held in a tree", note: "beside it" },
+    cfc: {
+      version: 3,
+      schemaHash: SCHEMA_HASH,
+      labelMap: labelTreeOf(
+        [
+          // A numbered row denotes an origin and a class the format lists:
+          // `declared` alone, and `derived` observing `value`.
+          stored(["secret"], { $ref: LABEL_DOCUMENT }, "declared"),
+          stored(
+            ["note"],
+            { confidentiality: ["demo-secret"] },
+            "derived",
+            "value",
+          ),
+          // A row named by a record holds the ones it does not list.
+          stored(["note"], { $ref: LABEL_DOCUMENT }, "derived", "members"),
+        ],
+        (label) => storedCfcLabelHash(label)!,
+      ),
+    },
   },
   [REFERENCED_ENTITY]: {
     value: { secret: "held by a reference to an entity" },
@@ -725,6 +758,34 @@ describe("space-labels", () => {
         integrity: [],
         origin: "declared",
       }]);
+      expect(read.unreadPaths).toBeUndefined();
+    });
+
+    it("returns the entries the rows of a version-3 label tree stand for, by path, then origin, then class", () => {
+      const read = reader.read({ id: TREE, scope: "space" });
+      expect(read.schemaHash).toBe(SCHEMA_HASH);
+      expect(read.entries).toEqual([
+        {
+          path: ["note"],
+          confidentiality: [{ type: "shared-secret", name: "shared-secret" }],
+          integrity: [],
+          origin: "derived",
+          observes: "members",
+        },
+        {
+          path: ["note"],
+          confidentiality: [{ type: "demo-secret", name: "demo-secret" }],
+          integrity: [],
+          origin: "derived",
+          observes: "value",
+        },
+        {
+          path: ["secret"],
+          confidentiality: [{ type: "shared-secret", name: "shared-secret" }],
+          integrity: [],
+          origin: "declared",
+        },
+      ]);
       expect(read.unreadPaths).toBeUndefined();
     });
 

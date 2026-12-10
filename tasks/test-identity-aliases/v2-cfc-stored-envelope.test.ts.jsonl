@@ -1,0 +1,1 @@
+{"date":"2026-12-08","from":{"k":"unit","s":"memory","n":"cfc-stored-envelope > isKnownCfcEnvelopeVersion() > returns `true` for versions 1 and 2"},"to":{"k":"unit","s":"memory","n":"cfc-stored-envelope > isKnownCfcEnvelopeVersion() > returns `true` for versions 1, 2 and 3"}}

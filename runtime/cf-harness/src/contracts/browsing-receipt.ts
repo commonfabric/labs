@@ -125,11 +125,20 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
 }
 
 /**
+ * A source a need's search did not ask, by the id the command host gives it:
+ * one the person switched off, or one the person never connected.
+ */
+export interface BrowsingSourceLeftOut {
+  source: string;
+  reason: "switched-off" | "not-connected";
+}
+
+/**
  * Why a need has no outcome. Before any search: the run had released its last
  * value to the task (`count`), or the need had no basis (`no-basis`). Of the
  * search: it did not complete (`search-failed`), nothing was found and a
- * source that was asked did not answer (`source-unanswered`), the command
- * host refused it
+ * source that was asked was not read (`source-unanswered`) or none was
+ * (`source-unread`), the command host refused it
  * (`search-refused`) or had no source to search (`no-source`), a hit carried
  * no label (`unlabeled-hit`), or a hit was not the person's alone
  * (`not-the-persons-alone`).
@@ -139,6 +148,7 @@ export type BrowsingNeedReason =
   | "no-basis"
   | "search-failed"
   | "source-unanswered"
+  | "source-unread"
   | "search-refused"
   | "no-source"
   | "unlabeled-hit"
@@ -168,6 +178,13 @@ export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
 
   /** Why a need was refused or failed. */
   reason?: BrowsingNeedReason;
+
+  /**
+   * For `none`, the sources of the person's that the search did not ask,
+   * because the person switched them off or never connected them. Absent
+   * where there are none.
+   */
+  leftOut?: BrowsingSourceLeftOut[];
 
   /**
    * For a release, its evidence: `NeedReleased` or `ReleaseDecided`, with

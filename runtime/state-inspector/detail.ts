@@ -18,6 +18,7 @@ import {
   isFabricPlainObject,
 } from "@commonfabric/data-model";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { storedLabelMapEntries } from "@commonfabric/memory/v2/cfc-stored-label-map";
 
 import type { SpaceDb } from "./db.ts";
 import {
@@ -215,7 +216,7 @@ function atomLabel(a: unknown): string {
  * whatever entity it names.
  */
 function storedLabelOf(
-  entry: Record<string, unknown>,
+  entry: { readonly label: unknown },
   readDocument: DetailContext["readDocument"],
 ): Record<string, unknown> | undefined {
   const label = isObjectNotArray(entry.label) ? entry.label : {};
@@ -237,12 +238,10 @@ function parseCfc(
     schemaHash: typeof cfc.schemaHash === "string" ? cfc.schemaHash : undefined,
     entries: [],
   };
-  const lm = cfc.labelMap;
-  const entries = isObjectNotArray(lm) && Array.isArray(lm.entries)
-    ? lm.entries
-    : [];
-  for (const e of entries) {
-    if (!isObjectNotArray(e)) continue;
+  // The store's own reader of a label map, which reads the list of a
+  // version-1 or version-2 envelope and the tree of a version-3 one as the
+  // same entries.
+  for (const e of storedLabelMapEntries(cfc)) {
     const label = storedLabelOf(e, readDocument);
     out.entries.push({
       path: Array.isArray(e.path) ? (e.path as string[]).join("/") : "",

@@ -623,6 +623,23 @@ marker. @danfuzz authorized landing this design ahead of the ruling, without a
 flag, on 2026-11-14. The conformance statement's §11 records the gap, what it
 gives up, and what it leaves to a separate repair.
 
+A source update that first re-derives the piece's earlier source updates under
+its runtime's succession rules (`replaySuccession()` in `succession-replay.ts`)
+amends that design ahead of the same ruling, and the marker at its deciding
+site, `PatternManager`'s `#replayedSuccession`, names specs#101 too. It admits
+more at strict, with no default-off dial: a successor inherits the authority of
+a module an earlier update recorded no edge to, and for history older than the
+piece's record the evidence is the space's source documents, which another
+piece's source update can write. It also changes what the member stores, adding
+`successionRules` and `successionMoves`. So it does not satisfy step 4 above.
+Only a source update runs it: a transition that prepares none, such as the
+default-root heal in `pieces-controller.ts`, neither re-derives the piece's
+history nor records evidence of its own for a later re-derivation, so the
+succession such a transition crosses stays unrepaired. @seefeldb authorized
+landing it ahead of the ruling, without a flag and with its evidence from before
+the piece's record, on 2026-12-09. The conformance statement's §11 records it
+and its residuals.
+
 The repair of compile-cache records that carry a flow stamp
 (`repairCompileCacheStamps()` in `compilation-cache/cell-cache.ts`) implements
 [specs#103](https://github.com/commonfabric/specs/pull/103) ahead of its
@@ -712,7 +729,18 @@ owner ruled on 2026-12-08 that the tool ships with no flag, as the browsing
 rules did under the direction recorded above. A need that ends with nothing
 found carries no evidence and is not counted toward the eight; the section does
 not say whether it should be, and the owner ruled on the same day that it is not
-counted for now. Neither ruling makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
+counted for now. `none` is answered only where the search read every source it
+asked; otherwise nothing found is `failed`. The section has two outcomes and
+does not say what a search that read less than it asked answers; the owner ruled
+on 2026-12-08 for the "stricter reading", and which `source_status` rows count
+as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
+this implementation's reading of it. The owner ruled on 2026-12-09 that a
+source the person switched off or never connected is "Not asked", so it does not
+prevent `none`; the `none` answer and its receipt name those sources
+(`leftOut`), which the section does not have and which is the coordinating
+session's addition, under the label an outcome has. The tool sees only the sources that have a
+row, so that `none` rests on CFS sending a row for every source it asked. No
+ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
 regenerated at a commit that holds the section.
 
 The labels and provenance of `web_fetch` in runs that do not browse

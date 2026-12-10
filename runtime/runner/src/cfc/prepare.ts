@@ -50,6 +50,10 @@ import {
   type ValuePath,
 } from "@commonfabric/memory/v2";
 import {
+  labelTreeNodePath,
+  labelTreeWrites,
+} from "@commonfabric/memory/v2/cfc-label-tree";
+import {
   type CfcConfClause,
   clauseAlternatives,
   clauseReleasableBy,
@@ -89,11 +93,13 @@ import {
   lookupSchemaDocument,
   registerSchemaDocument,
 } from "../schema-registry.ts";
-import { storedLabelMapEntries } from "./label-documents.ts";
+import { storedLabelMapEntries, storedLabelTree } from "./label-documents.ts";
 import {
   readStoredCfcMetadata,
+  readStoredTreeEnvelope,
   StoredCfcMetadataError,
   type StoredCfcTarget,
+  type StoredTreeEnvelope,
 } from "./metadata.ts";
 import {
   assertStoredPrincipalConfidentialityBound,
@@ -134,6 +140,7 @@ import {
   isReadMarkedAsAttemptedWrite,
   isSchedulerDependencyRead,
   isWriteDestinationRead,
+  labelMemberWriteRead,
   stableInternalVerifierRead,
 } from "../storage/reactivity-log.ts";
 import {
@@ -280,6 +287,7 @@ import {
   type CfcLabelMetadataObservation,
   type CfcLabelView,
   type CfcMetadata,
+  type CfcTxState,
   type IFCLabel,
   type ImplementationIdentity,
   type LabelMapEntry,
@@ -16322,7 +16330,7 @@ export function* prepareBoundaryCommitSteps(
         )
       );
     let metadata: CfcMetadata = {
-      version: state.contentAddressedLabels ? 2 : 1,
+      version: selectedEnvelopeVersion(state),
       schemaHash: envelopeRoot?.rootHash ?? schemaAndHash.taggedHashString,
       labelMap: {
         version: 1,
@@ -16355,21 +16363,22 @@ export function* prepareBoundaryCommitSteps(
     // nothing to ensure.
     //
     // Two exceptions to the skip, each in one direction and each rewriting
-    // a document at most once, on its next persist. A version-1 envelope
-    // whose labels are unchanged is rewritten in version 2 when the flag
-    // selects it, which is how a store migrates; a stored version 2 is left
-    // alone by a writer selecting version 1, so writers on either setting
-    // sharing a document do not rewrite it at each other (SC-11). And an
-    // envelope that does not say where its stamps sit is rewritten once
-    // this one can say it, which is how a stamp at a reference slot comes
-    // to count as an input witness (`CfcStampPlacement`).
+    // a document at most once per version, on its next persist. An envelope
+    // whose labels are unchanged is rewritten where the writer selects a
+    // later version than the stored one, which is how a store migrates; a
+    // stored envelope of a later version is left alone, so writers on
+    // different settings sharing a document do not rewrite it at each other
+    // (SC-11). And an envelope that does not say where its stamps sit is
+    // rewritten once this one can say it, which is how a stamp at a
+    // reference slot comes to count as an input witness
+    // (`CfcStampPlacement`).
     const migrates = existing !== undefined &&
-      ((existing.version === 1 && metadata.version === 2) ||
+      (existing.version < metadata.version ||
         (existing.stampPlacement !== "committed" &&
           metadata.stampPlacement === "committed"));
     // A preserved runtime output does not carry the migration: its waiver
-    // holds only while nothing about the envelope changes, and a version-1
-    // envelope spells the same labels as its version-2 rewrite. Refusing
+    // holds only while nothing about the envelope changes, and an envelope
+    // spells the same labels as its rewrite in a later version. Refusing
     // here instead would refuse every re-run of the initializer, since a
     // refused commit never migrates the envelope; the document migrates on
     // its next authorized write.
@@ -16518,7 +16527,9 @@ export function* prepareBoundaryCommitSteps(
       }
       if (keepsStoredSchema) {
         // The stored spelling is kept whole, its envelope version included;
-        // a version-1 store migrates on its next authorized write.
+        // a store of an earlier version migrates on its next authorized
+        // write. `writeStoredCfcEnvelope` says which version a stored
+        // version 3 is written in.
         metadata = {
           ...metadata,
           version: existing.version,
@@ -16599,8 +16610,24 @@ export function* prepareBoundaryCommitSteps(
 }
 
 /**
+ * The envelope version commit preparation writes for a document whose labels
+ * it derived: version 1 with `contentAddressedLabels` off, and otherwise
+ * version 3 with `labelTableEnvelopes` on and version 2 with it off.
+ */
+const selectedEnvelopeVersion = (
+  state: Readonly<CfcTxState>,
+): CfcMetadata["version"] => {
+  if (!state.contentAddressedLabels) return 1;
+  return state.labelTableEnvelopes ? 3 : 2;
+};
+
+/**
  * Writes `metadata` as the envelope stored at the reserved `["cfc"]` member of
- * `target`, in the stored spelling of its `version`. The schema document
+ * `target`, in the stored spelling of its `version`. Version 3 is written
+ * only by a transaction with `labelTableEnvelopes` on: one with it off writes
+ * version-3 metadata, which it holds where it resolved a stored version-3
+ * envelope and kept that version, in version 2, which holds the same labels,
+ * inline or by reference, as a list of entries. The schema document
  * `metadata.schemaHash` names must already be in place or staged. Called
  * inside the runtime's privileged persistence scope: the write is the
  * runtime's own bookkeeping, and from outside that scope it is recorded as an
@@ -16622,7 +16649,8 @@ export const writeStoredCfcEnvelope = (
   // enforces); the staging dedupes per transaction and elides documents the
   // space's server already holds.
   // The stored label map holds the payload entries and the document-rooted
-  // ones in one list; readers decode them apart again.
+  // ones together, in one list or as the rows of one tree; readers decode
+  // them apart again.
   const storedEntries = [
     ...metadata.labelMap.entries,
     ...(metadata.labelMap.documentEntries ?? []),
@@ -16630,29 +16658,54 @@ export const writeStoredCfcEnvelope = (
   const stampPlacement = metadata.stampPlacement === undefined
     ? {}
     : { stampPlacement: metadata.stampPlacement };
-  const storedEnvelope: StoredCfcMetadata = metadata.version === 2
-    ? {
-      version: 2,
-      schemaHash: metadata.schemaHash,
-      labelMap: {
-        version: 1,
-        entries: storedLabelMapEntries(
-          storedEntries,
-          (content) =>
-            tx.stageContentAddressedDocument(
-              space,
-              content as unknown as FabricValue,
-            ),
-        ),
-      },
-      ...stampPlacement,
-    }
-    : {
+  const stage = (content: IFCLabel): string =>
+    tx.stageContentAddressedDocument(
+      space,
+      content as unknown as FabricValue,
+    );
+  let storedEnvelope: StoredCfcMetadata;
+  if (metadata.version === 1) {
+    storedEnvelope = {
       version: 1,
       schemaHash: metadata.schemaHash,
       labelMap: { version: 1, entries: storedEntries },
       ...stampPlacement,
     };
+  } else if (
+    metadata.version === 3 && tx.getCfcState().labelTableEnvelopes
+  ) {
+    // Read as the persist read the envelope it derived these labels
+    // against, so the names kept are the ones that envelope holds.
+    const stored = readStoredTreeEnvelope(tx, target, {
+      meta: INTERNAL_VERIFIER_META,
+    });
+    storedEnvelope = {
+      version: 3,
+      schemaHash: metadata.schemaHash,
+      labelMap: storedLabelTree(storedEntries, stage, stored?.labelMap.labels),
+      ...stampPlacement,
+    };
+    // A stored tree is changed in place, by the members that differ. A
+    // transaction that has written this envelope already, or the whole
+    // document, writes it whole: the envelope read above need not hold that
+    // write (a verifier read is served from the durable document in some
+    // transactions), so what differs from it is not what differs from the
+    // envelope the transaction leaves.
+    if (stored !== undefined && !writesStoredEnvelope(tx, target)) {
+      writeStoredTreeMembers(tx, target, stored, storedEnvelope);
+      return;
+    }
+  } else {
+    storedEnvelope = {
+      version: 2,
+      schemaHash: metadata.schemaHash,
+      labelMap: {
+        version: 1,
+        entries: storedLabelMapEntries(storedEntries, stage),
+      },
+      ...stampPlacement,
+    };
+  }
   tx.writeOrThrow({
     space,
     id,
@@ -16663,6 +16716,211 @@ export const writeStoredCfcEnvelope = (
     // user-surface reads/writes plus explicit policy inputs, not by recursive
     // attempted-target tracking of this internal metadata update.
   }, storedEnvelope);
+};
+
+/**
+ * Helper for {@link writeStoredCfcEnvelope}, which says whether `tx` holds a
+ * write of `target`'s whole document, or one at or beneath its `["cfc"]`
+ * member.
+ */
+const writesStoredEnvelope = (
+  tx: IExtendedStorageTransaction,
+  target: {
+    space: MemorySpace;
+    id: URI;
+    scope: ReturnType<typeof normalizeCellScope>;
+  },
+): boolean => {
+  for (const write of writeDetailsOf(tx, target)) {
+    if (
+      sameDocument(write.address, target) &&
+      (write.address.path.length === 0 || write.address.path[0] === "cfc")
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * How many characters the member writes of a persist have to take before
+ * it writes the rows of a label map whole instead. Writing `rows` whole
+ * conflicts with every other writer of a row of the document, so a persist
+ * does it only for a write of this size or more, where the whole of `rows`
+ * is the smaller of the two: a small tree is always changed by member,
+ * though its rows written whole would be a few hundred characters fewer.
+ */
+const ROWS_WHOLE_FLOOR = 4096;
+
+/**
+ * How many labels that no row names a persist leaves in a stored label map
+ * before it asks whether to write the envelope whole. A member write adds
+ * labels and removes none, so a document whose labels keep changing would
+ * gather the ones it no longer uses without bound. A persist that would
+ * leave more unused labels than this, and more than the labels in use,
+ * writes the envelope whole, which holds the labels in use and no other.
+ * So the label map a persist leaves holds no more unused labels than
+ * sixteen, or than the labels it uses where those are more.
+ *
+ * Both conditions limit how often the envelope is written whole, since
+ * that write restates every row and conflicts with every other writer of
+ * the document's label map. Sixteen unused labels take about two kilobytes
+ * at most: a label held inline is 128 bytes of JSON at most, and one held
+ * by reference is 63. A document that drops one label at each write then
+ * writes its envelope whole once in seventeen writes. A document that uses
+ * more labels than sixteen writes it whole only once it has dropped as
+ * many labels as it uses, so the size of the whole write is spread over
+ * that many member writes.
+ */
+const UNUSED_LABELS_FLOOR = 16;
+
+/**
+ * Helper for {@link writeStoredCfcEnvelope}, which takes the version-3
+ * envelope `stored` that `target` holds to `next` by writing the members
+ * that differ: `schemaHash` and `stampPlacement` where they changed, and of
+ * the label map the labels, rows and nodes {@link labelTreeWrites} names
+ * (`docs/specs/cfc-stored-envelope.md`, "Changing a tree in place"). Every
+ * row the two envelopes share is left as the store holds it, whatever
+ * another writer has made of it since.
+ *
+ * Where writing the rows and nodes that differ would take more than
+ * {@link ROWS_WHOLE_FLOOR} characters and more than the whole of `rows`
+ * does, it writes `rows` whole. Where the member writes would leave more
+ * than {@link UNUSED_LABELS_FLOOR} labels that no row names, and more than
+ * the labels `next` holds, it writes the envelope whole as `next`, which
+ * holds none.
+ *
+ * Before it writes anything it reads, with {@link labelMemberWriteRead},
+ * each row it writes or removes, each node it removes, and the node of each
+ * value path `tx` wrote in the document, or the whole of `rows` or of the
+ * envelope where it writes that. It also reads `schemaHash` and
+ * `stampPlacement`, and where it changes either of the two it reads the
+ * whole envelope instead of the rows. The commit carries those reads, so
+ * the store refuses it where another writer first changed one of those
+ * members, or anything above or beneath one, and the persist runs again on
+ * the tree that writer left. The node of a written value path is read
+ * because the rows at and beneath it describe the value the transaction
+ * replaced: one that another writer added there, and that `stored` does not
+ * hold, would otherwise stay beside a value it was not derived for. A label
+ * is added without a read: two writers that add one label add the same
+ * content under the same name.
+ */
+const writeStoredTreeMembers = (
+  tx: IExtendedStorageTransaction,
+  target: {
+    space: MemorySpace;
+    id: URI;
+    scope: ReturnType<typeof normalizeCellScope>;
+  },
+  stored: StoredTreeEnvelope,
+  next: StoredTreeEnvelope,
+): void => {
+  const at = (...path: string[]) => ({
+    space: target.space,
+    id: target.id,
+    scope: target.scope,
+    type: "application/json" as const,
+    path: ["cfc", ...path],
+  });
+  const writes = labelTreeWrites(stored.labelMap, next.labelMap);
+  if (
+    writes.unusedLabels > UNUSED_LABELS_FLOOR &&
+    writes.unusedLabels > Object.keys(next.labelMap.labels).length
+  ) {
+    // The envelope replaces every row and label the store holds, so the
+    // commit has to have seen all of them: another writer's row may name a
+    // label this write drops.
+    tx.readOrThrow(at(), { meta: labelMemberWriteRead });
+    tx.writeOrThrow(at(), next);
+    return;
+  }
+  const rowsWhole = writes.size.members > ROWS_WHOLE_FLOOR &&
+    writes.size.members > writes.size.whole;
+
+  // The rows this persist leaves were derived beside the schema the stored
+  // envelope names and what it says of its stamps. A persist that changes
+  // either member says something of every row, so its commit has to have
+  // seen all of them. One that changes neither reads both, so that it runs
+  // again where another writer changed one first.
+  const changesEnvelopeMember = stored.schemaHash !== next.schemaHash ||
+    stored.stampPlacement !== next.stampPlacement;
+  if (changesEnvelopeMember) {
+    tx.readOrThrow(at(), { meta: labelMemberWriteRead });
+  } else {
+    tx.readOrThrow(at("schemaHash"), { meta: labelMemberWriteRead });
+    tx.readOrThrow(at("stampPlacement"), { meta: labelMemberWriteRead });
+  }
+
+  // The members to read, each as its path beneath `rows`. A read of a member
+  // covers everything beneath it, so a path beneath another is left out, and
+  // none is read where the envelope was.
+  const reads: (readonly string[])[] = changesEnvelopeMember
+    ? []
+    : rowsWhole
+    ? [[]]
+    : [
+      ...writes.nodes,
+      ...writes.rows.map(({ path }) => path),
+    ];
+  for (
+    const write of rowsWhole || changesEnvelopeMember
+      ? []
+      : writeDetailsOf(tx, target)
+  ) {
+    if (
+      sameDocument(write.address, target) &&
+      write.address.path[0] === "value"
+    ) {
+      reads.push(labelTreeNodePath(write.address.path.slice(1).map(String)));
+    }
+  }
+  const read = new Set<string>();
+  for (const path of reads.sort((a, b) => a.length - b.length)) {
+    let covered = false;
+    for (let length = 0; length <= path.length && !covered; length++) {
+      covered = read.has(JSON.stringify(path.slice(0, length)));
+    }
+    if (covered) continue;
+    read.add(JSON.stringify(path));
+    tx.readOrThrow(at("labelMap", "rows", ...path), {
+      meta: labelMemberWriteRead,
+    });
+  }
+
+  if (stored.schemaHash !== next.schemaHash) {
+    tx.writeOrThrow(at("schemaHash"), next.schemaHash);
+  }
+  if (stored.stampPlacement !== next.stampPlacement) {
+    if (next.stampPlacement === undefined) {
+      tx.writeOrThrow(at("stampPlacement"), undefined, { delete: true });
+    } else {
+      tx.writeOrThrow(at("stampPlacement"), next.stampPlacement);
+    }
+  }
+  for (const [name, label] of Object.entries(writes.labels)) {
+    tx.writeOrThrow(at("labelMap", "labels", name), label as FabricValue);
+  }
+  if (rowsWhole) {
+    tx.writeOrThrow(
+      at("labelMap", "rows"),
+      next.labelMap.rows as unknown as FabricValue,
+    );
+    return;
+  }
+  for (const path of writes.nodes) {
+    tx.writeOrThrow(at("labelMap", "rows", ...path), undefined, {
+      delete: true,
+    });
+  }
+  for (const { path, row } of writes.rows) {
+    if (row === undefined) {
+      tx.writeOrThrow(at("labelMap", "rows", ...path), undefined, {
+        delete: true,
+      });
+    } else {
+      tx.writeOrThrow(at("labelMap", "rows", ...path), row as FabricValue);
+    }
+  }
 };
 
 /**

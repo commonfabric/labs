@@ -14,9 +14,16 @@
 
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
+import {
+  labelTreeOf,
+  type StoredCfcLabelTree,
+} from "@commonfabric/memory/v2/cfc-label-tree";
+import { storedCfcLabelHash } from "@commonfabric/memory/v2/cfc-stored-envelope";
 
 import { openSpace, type SpaceDb } from "../db.ts";
 import { buildAllDetails, type EntityDetail } from "../detail.ts";
+import { reconstructDocument } from "../reconstruct.ts";
+import { entityTimeline } from "../timetravel.ts";
 import {
   afterAll,
   beforeAll,
@@ -158,6 +165,8 @@ describe("detail", () => {
     let dir: string;
     let space: SpaceDb;
     let details: Map<string, EntityDetail>;
+    let treeAsSet: StoredCfcLabelTree<Record<string, unknown>>;
+    let SEALED: string;
 
     beforeAll(async () => {
       dir = await Deno.makeTempDir({ prefix: "state-inspector-detail-" });
@@ -166,7 +175,8 @@ describe("detail", () => {
       db.exec(SCHEMA);
       db.exec(
         `INSERT INTO "commit" (seq, session_id, local_seq, original, resolution)
-           VALUES (1, 'session:did:key:zSpaceBBBB:s', 1, '{}', '{}')`,
+           VALUES (1, 'session:did:key:zSpaceBBBB:s', 1, '{}', '{}'),
+                  (2, 'session:did:key:zSpaceBBBB:s', 2, '{}', '{}')`,
       );
       const rev = db.prepare(
         `INSERT INTO revision (id, seq, op_index, op, data, commit_seq)
@@ -195,6 +205,65 @@ describe("detail", () => {
           },
         }),
       );
+      const plain: Record<string, unknown> = { confidentiality: ["plain"] };
+      const signed: Record<string, unknown> = {
+        integrity: [{ type: "a/b/Signed", symbol: "sig" }],
+      };
+      rev.run(
+        "of:tree",
+        JSON.stringify({
+          value: { a: 1, b: 2 },
+          cfc: {
+            version: 3,
+            schemaHash: "fid1:schema",
+            labelMap: labelTreeOf(
+              [
+                { path: ["a", "deep"], origin: "declared", label: plain },
+                {
+                  path: ["b"],
+                  origin: "derived",
+                  observes: "value",
+                  label: signed,
+                },
+                { path: ["b"], origin: "declared", label: plain },
+              ],
+              (label) => storedCfcLabelHash(label)!,
+            ),
+          },
+        }),
+      );
+      // A tree a later commit changed in place: its second revision holds
+      // operations on members of the tree, as a persist that writes only
+      // the rows that differ leaves them.
+      const nameOf = (label: Record<string, unknown>) =>
+        storedCfcLabelHash(label)!;
+      const sealed: Record<string, unknown> = { confidentiality: ["sealed"] };
+      treeAsSet = labelTreeOf(
+        [
+          { path: ["a", "deep"], origin: "declared", label: plain },
+          { path: ["b"], origin: "derived", observes: "value", label: signed },
+          { path: ["b"], origin: "declared", label: plain },
+        ],
+        nameOf,
+      );
+      SEALED = nameOf(sealed).slice(0, 8);
+      rev.run(
+        "of:tree-changed",
+        JSON.stringify({
+          value: { a: 1, b: 2 },
+          cfc: { version: 3, schemaHash: "fid1:schema", labelMap: treeAsSet },
+        }),
+      );
+      db.prepare(
+        `INSERT INTO revision (id, seq, op_index, op, data, commit_seq)
+         VALUES ('of:tree-changed', 2, 0, 'patch', ?, 2)`,
+      ).run(JSON.stringify([
+        { op: "add", path: "/value/c", value: 3 },
+        { op: "add", path: `/cfc/labelMap/labels/${SEALED}`, value: sealed },
+        { op: "remove", path: "/cfc/labelMap/rows/.a" },
+        { op: "replace", path: "/cfc/labelMap/rows/.b/k25", value: SEALED },
+        { op: "add", path: "/cfc/labelMap/rows/.c/k8", value: SEALED },
+      ]));
       rev.run("of:odd", JSON.stringify({ unexpected: 1 }));
       db.close();
       space = openSpace(path);
@@ -219,6 +288,63 @@ describe("detail", () => {
         "7",
       ]);
       expect(entry.integrity).toEqual(["Signed:sig"]);
+    });
+
+    it("renders the rows of a version-3 label tree as the entries they stand for, by path, then origin", () => {
+      const cfc = details.get("of:tree")!.cfc!;
+      expect(cfc.schemaHash).toBe("fid1:schema");
+      expect(cfc.entries.map((entry) => [
+        entry.path,
+        entry.confidentiality,
+        entry.integrity,
+      ])).toEqual([
+        ["a/deep", ["plain"], []],
+        ["b", ["plain"], []],
+        ["b", [], ["Signed:sig"]],
+      ]);
+    });
+
+    it("renders the entries of a version-3 label tree that a later revision changed by its members", () => {
+      const cfc = details.get("of:tree-changed")!.cfc!;
+      expect(cfc.entries.map((entry) => [
+        entry.path,
+        entry.confidentiality,
+        entry.integrity,
+      ])).toEqual([
+        ["b", ["plain"], []],
+        ["b", ["sealed"], []],
+        ["c", ["sealed"], []],
+      ]);
+    });
+
+    it("reconstructs the label tree of each revision of a document whose tree a revision changed by its members", () => {
+      const labelMapAt = (atSeq: number) =>
+        (reconstructDocument(space, { id: "of:tree-changed", atSeq }) as {
+          cfc: { labelMap: StoredCfcLabelTree };
+        }).cfc.labelMap;
+      const [PLAIN, SIGNED] = Object.keys(treeAsSet.labels);
+
+      expect(labelMapAt(1)).toEqual(treeAsSet);
+      expect(labelMapAt(2)).toEqual({
+        version: 2,
+        labels: {
+          ...treeAsSet.labels,
+          [SEALED]: { confidentiality: ["sealed"] },
+        },
+        rows: {
+          ".b": { k8: PLAIN, k25: SEALED },
+          ".c": { k8: SEALED },
+        },
+      });
+      expect(Object.keys(labelMapAt(2).labels)).toContain(SIGNED);
+    });
+
+    it("reports a known state after a revision that changed a label tree by its members", () => {
+      const steps = entityTimeline(space, { id: "of:tree-changed" });
+
+      expect(steps.map((step) => [step.op, step.exists, step.changes]))
+        .toEqual([["set", true, 1], ["patch", true, 1]]);
+      expect(steps.some((step) => step.stateKnown === false)).toBe(false);
     });
 
     it("gives an entity of no recognized kind the generic role", () => {

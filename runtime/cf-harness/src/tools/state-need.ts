@@ -57,6 +57,7 @@ import { LOOM_SEARCH_COMMAND, NO_SOURCE_CODE } from "./loom-search-released.ts";
 import type {
   BrowsingNeedReason,
   BrowsingNeedReceipt,
+  BrowsingSourceLeftOut,
 } from "../contracts/browsing-receipt.ts";
 import type { HarnessToolDefinition } from "./types.ts";
 
@@ -71,6 +72,9 @@ export interface StateNeedToolInput {
   why?: string;
   to?: string;
 }
+
+/** A source a need's search did not ask, by the id CFS gives it, and why. */
+type SourceLeftOut = BrowsingSourceLeftOut;
 
 /** What `state_need` returns. */
 export type StateNeedToolOutput =
@@ -90,6 +94,13 @@ export type StateNeedToolOutput =
 
     /** No value was released, for a reason the answer does not give. */
     status: "none";
+
+    /**
+     * The sources of the person's that the search did not ask, because the
+     * person switched them off or never connected them. Absent where there
+     * are none.
+     */
+    leftOut?: SourceLeftOut[];
     cfc: { observedLabel: IFCLabel };
   }
   | {
@@ -207,7 +218,11 @@ export const stateNeedTool: HarnessToolDefinition<
     // had read.
     const record = (
       outcome: BrowsingNeedReceipt["outcome"],
-      detail: { evidence?: unknown[]; reason?: BrowsingNeedReason } = {},
+      detail: {
+        evidence?: unknown[];
+        reason?: BrowsingNeedReason;
+        leftOut?: SourceLeftOut[];
+      } = {},
     ) =>
       sessions.receipt({
         type: "need",
@@ -257,13 +272,21 @@ export const stateNeedTool: HarnessToolDefinition<
       join(whole, searched);
       return personRelease(whole, person, alternative) ?? whole;
     };
-    const none = (
+    // Nothing released says the person has no such data in the sources the
+    // search asked, so the answer and its receipt name those it did not.
+    const none = async (
+      leftOut: readonly SourceLeftOut[],
       searched: readonly CfcConfClause[] = [],
-    ): StateNeedToolOutput => ({
-      outputId,
-      status: "none",
-      cfc: { observedLabel: browsingInertLabel(outcomeLabel(searched)) },
-    });
+    ): Promise<StateNeedToolOutput> => {
+      const named = leftOut.length === 0 ? {} : { leftOut: [...leftOut] };
+      await record("none", named);
+      return {
+        outputId,
+        status: "none",
+        ...named,
+        cfc: { observedLabel: browsingInertLabel(outcomeLabel(searched)) },
+      };
+    };
     const answer = await runLoomCommand(config, {
       command: LOOM_SEARCH_COMMAND,
       args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },
@@ -324,21 +347,24 @@ export const stateNeedTool: HarnessToolDefinition<
       hits.push(read.shown);
       join(searched, read.confidentiality);
     }
-    // Nothing found in a search in which a source that was asked did not
-    // answer does not say the person has no such data: the value may be in
-    // that source.
-    const unanswered = isObjectNotArray(outputs.source_status) &&
-      Object.values(outputs.source_status).some(sourceDidNotAnswer);
-    if (hits.length === 0) {
-      if (unanswered) {
-        return unsearched(
-          "failed",
+    // Nothing found says the person has no such data only where every source
+    // the search asked was read: the value may be in one that was not.
+    const { unread, leftOut } = sourcesOf(outputs);
+    const notRead = async (
+      searched: readonly CfcConfClause[] = [],
+    ): Promise<StateNeedToolOutput> => {
+      const [reason, message] = unread === "all"
+        ? ["source-unread", "no source the search asked was read"] as const
+        : [
           "source-unanswered",
-          "a source did not answer the search",
-        );
-      }
-      await record("none");
-      return none();
+          "a source the search asked was not read",
+        ] as const;
+      await record("failed", { reason });
+      return fail("failed", message, outcomeLabel(searched));
+    };
+    if (hits.length === 0) {
+      if (unread !== "none") return notRead();
+      return none(leftOut);
     }
     // The command host searches only the person's own sources for a browsing
     // run. The harness does not rest on that: a hit that is someone else's
@@ -366,16 +392,8 @@ export const stateNeedTool: HarnessToolDefinition<
       ? { value: finder.value.value }
       : undefined;
     if (candidate === undefined) {
-      if (unanswered) {
-        await record("failed", { reason: "source-unanswered" });
-        return fail(
-          "failed",
-          "a source did not answer the search",
-          outcomeLabel(derived),
-        );
-      }
-      await record("none");
-      return none(derived);
+      if (unread !== "none") return notRead(derived);
+      return none(leftOut, derived);
     }
     const { value, evidence: generalized } = generalizeToLevel(
       candidate.value,
@@ -402,9 +420,9 @@ export const stateNeedTool: HarnessToolDefinition<
         person,
         intentId,
       });
+    // A value the release does not take is no value found, as above.
     if (released === undefined) {
-      await record("none");
-      return none(derived);
+      return unread === "none" ? none(leftOut, derived) : notRead(derived);
     }
     if (site === null) sessions.noteReleasedToTask();
     await record("released", { evidence: [...released.integrity] });
@@ -448,60 +466,154 @@ export const stateNeedTool: HarnessToolDefinition<
 };
 
 /**
- * The reasons with which CFS's search says a source's store is not there to
- * read, as a note on its row or after `note:` in its status, and the
- * `warning:` reasons with which it says a source could not answer. CFS keeps
- * the same sets to tell a search that ran from one that did not
- * (`search_reachability.py` there). A reason that is in neither reads as an
- * answer, so a reason CFS adds later leaves `none` where `failed` is due and
- * refuses nothing.
+ * The statuses with which CFS's search says a source was not asked: it was
+ * left out of the sources the search named, or cannot be searched.
  */
-const ABSENT_STORE = new Set([
-  "no_instance_state_dir",
-  "no_db_path",
-  "no_file_cabinet",
-  "no_channel",
-  "no_configured_connection",
-]);
-const NO_ANSWER_WARNINGS = new Set([
-  "auth_expired",
-  "store_busy",
-  "timeout",
-  "collection_mismatch",
-  "index_unavailable",
+const UNASKED = new Set([
+  "skipped:filtered_out",
+  "skipped:not_searchable",
+  "skipped:scaffold",
+  "skipped:not_indexed",
 ]);
 
 /**
- * Helper for {@link stateNeedTool}, which says whether a `source_status` row
- * is of a source that was asked and gave no answer: it raised
- * (`hard_error:`), ran out of time (`timeout:`), had no store to read, warned
- * that it could not answer, or was asked and had no provider that could run
- * (`skipped:no_provider`, `skipped:provider_error:`). A row with hits has
- * answered whatever its status, since a connector's row carries the worst
- * status of its collections. `ok`, `note:` and the other `warning:` rows are
- * answers, and the other `skipped:` rows are of sources that were not asked.
+ * The retrieval index's own row, and the note it carries when the stores
+ * were searched in its place: the row then says which tier served, and the
+ * stores' own rows say what was read.
  */
-const sourceDidNotAnswer = (row: unknown): boolean => {
-  if (!isObjectNotArray(row) || typeof row.status !== "string") return false;
-  if (typeof row.hits === "number" && row.hits > 0) return false;
-  const { status } = row;
-  const colon = status.indexOf(":");
-  const reason = colon < 0 ? "" : status.slice(colon + 1);
+const INDEX_SOURCE = "loom.retrieval-index";
+const FALLBACK_SERVED = "umbrella_fallback_served";
+
+/**
+ * The `warning:` reasons with which a source says it was read, and the notes
+ * a source that was read may carry, each whole or by the part before its
+ * first colon. A source that answered from an index behind its store
+ * (`warning:index_lagging`), dropped hits (`warning:malformed_hits`) or
+ * excluded every row by a time window (`filter_axis:none`) was not read in
+ * full, and is not here.
+ */
+const READ_WARNINGS = new Set(["filter_ignored"]);
+const READ_NOTES = new Set([
+  "filter_ignored",
+  "operator_ignored",
+  "filter_axis:observed",
+  "indexed_through",
+  "not in the index",
+  FALLBACK_SERVED,
+  "chat_metadata_unavailable",
+  "replies_unreadable",
+]);
+
+/**
+ * The notes with which a source says the person left it out of what is
+ * searched, and how the tool names each: the person switched the source off,
+ * or never connected it, so that it has no store. A store that is connected
+ * and did not open says `source_store_error` or raises, and is not here; nor
+ * is `no_instance_state_dir`, which says the search could not see the
+ * instance's stores at all.
+ */
+const LEFT_OUT_NOTES: ReadonlyMap<string, SourceLeftOut["reason"]> = new Map([
+  ["operator_disabled", "switched-off"],
+  ["no_db_path", "not-connected"],
+  ["no_catalog", "not-connected"],
+]);
+
+/**
+ * The form of a source id the tool names in an answer: a connector's id, and
+ * no sentence.
+ */
+const SOURCE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/** The part of `text` before its first colon, and the rest. */
+const headOf = (text: string): [string, string] => {
+  const colon = text.indexOf(":");
+  return colon < 0 ? [text, ""] : [text.slice(0, colon), text.slice(colon + 1)];
+};
+
+/**
+ * Helper for {@link unreadSources}, which reads one `source_status` row of
+ * CFS's search (`connectors/search.py` there) as of a source that was asked
+ * and read, one that was asked and not read, or one that was not asked.
+ *
+ * A source was read where its row says so in a form this module knows: `ok`,
+ * a `note:` or a `warning:` of {@link READ_WARNINGS}, with no note outside
+ * {@link READ_NOTES} and its hits not cut short. Every other row of a source that was asked reads as not
+ * read, so a status or note CFS adds later leaves `failed` where `none` may be
+ * due, and never `none` where a source was not read. The count of hits does
+ * not enter: a connector's row carries the worst status of its collections,
+ * so one with hits and a failing status holds a collection that was not read.
+ */
+const sourceReading = (
+  id: string,
+  row: unknown,
+): "read" | "unread" | "unasked" | SourceLeftOut["reason"] => {
+  if (!isObjectNotArray(row) || typeof row.status !== "string") return "unread";
+  // Notes that are no list say nothing the tool can read, and the hits a
+  // source cut short may hold the need.
   if (
-    ABSENT_STORE.has(reason) ||
-    (Array.isArray(row.notes) &&
-      row.notes.some((note) =>
-        typeof note === "string" && ABSENT_STORE.has(note)
-      ))
+    (row.notes !== undefined && !Array.isArray(row.notes)) ||
+    row.truncated === true
   ) {
-    return true;
+    return "unread";
   }
-  if (status.startsWith("warning:")) {
-    return NO_ANSWER_WARNINGS.has(reason.split(":", 1)[0]);
+  const notes: unknown[] = [...(row.notes ?? [])];
+  if (
+    UNASKED.has(row.status) ||
+    (id === INDEX_SOURCE && notes.includes(FALLBACK_SERVED))
+  ) {
+    return "unasked";
   }
-  return status.startsWith("hard_error:") || status.startsWith("timeout:") ||
-    status === "skipped:no_provider" ||
-    status.startsWith("skipped:provider_error");
+  const [form, reason] = headOf(row.status);
+  if (form === "warning") {
+    if (!READ_WARNINGS.has(headOf(reason)[0])) return "unread";
+  } else if (form === "note") {
+    for (const note of reason.split("+")) notes.push(note);
+  } else if (row.status !== "ok") {
+    return "unread";
+  }
+  let leftOut: SourceLeftOut["reason"] | undefined;
+  for (const note of notes) {
+    if (typeof note !== "string") return "unread";
+    const why = LEFT_OUT_NOTES.get(note);
+    if (why !== undefined) {
+      leftOut ??= why;
+    } else if (!READ_NOTES.has(note) && !READ_NOTES.has(headOf(note)[0])) {
+      return "unread";
+    }
+  }
+  if (leftOut === undefined) return "read";
+  // A source left out is named in the answer, so its id is a connector's.
+  return SOURCE_ID.test(id) ? leftOut : "unread";
+};
+
+/**
+ * Helper for {@link stateNeedTool}, which says of the sources of a search,
+ * from its outputs, how many of those it asked were not read (`none` of
+ * them, `some` or `all`), and which it did not ask because the person left
+ * them out, in the order of their ids. A search that names no source it read
+ * has read none, and one that cut its hits short has not shown all it read.
+ * The tool sees the sources that have a row: it rests on CFS to send a row
+ * for every source it asked.
+ */
+const sourcesOf = (
+  outputs: Record<string, unknown>,
+): { unread: "none" | "some" | "all"; leftOut: SourceLeftOut[] } => {
+  const { source_status: sourceStatus } = outputs;
+  const leftOut: SourceLeftOut[] = [];
+  let read = false;
+  let unread = outputs.truncated === true;
+  for (
+    const [source, row] of isObjectNotArray(sourceStatus)
+      ? Object.entries(sourceStatus)
+      : []
+  ) {
+    const reading = sourceReading(source, row);
+    if (reading === "read") read = true;
+    else if (reading === "unread") unread = true;
+    else if (reading !== "unasked") leftOut.push({ source, reason: reading });
+  }
+  leftOut.sort((a, b) => a.source < b.source ? -1 : 1);
+  return { unread: !read ? "all" : unread ? "some" : "none", leftOut };
 };
 
 /**

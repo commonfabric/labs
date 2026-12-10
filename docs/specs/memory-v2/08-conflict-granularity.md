@@ -297,17 +297,36 @@ lets a transaction resolve a label against a collection another session is
 appending to, when the transaction only reads that label.
 
 A transaction that writes the envelope beside a mergeable op is different. The
-envelope is a whole-member replace: its entries name positions in the array
-the transaction read, and it carries forward the entries the transaction read
+envelope's entries name positions in the array the transaction read, and an
+envelope written whole also carries forward the entries the transaction read
 there, while the op is placed by the store against the live array. For such a
 document the envelope read and the reads under the op's path stay commit
 dependencies (`SpaceReplica.#commitReadActivities`, the same method that
-narrows them otherwise). A concurrent change to either conflicts, and the
+narrows them otherwise), whether the transaction writes the envelope whole or
+by its members. A concurrent change to either conflicts, and the
 writer re-derives its envelope against the list the store holds, so an entry
 never describes an element at a position the store gave to another, and
 another writer's entries are never dropped by a replace computed without them.
 The op itself stays mergeable; what stops merging is a stale envelope. An
 append that persists no labels keeps its zero-read merge.
+
+A transaction that changes a stored version-3 label map in place is different
+in a narrower way. It writes the rows that differ and leaves every other row
+as the store holds it, so what its commit has to have seen is the rows it
+writes. It reads each row it writes or removes, each node it removes, and the
+node of each value path it wrote, marked `labelMemberWriteRead`, and those
+reads stay commit dependencies
+([cfc-stored-envelope.md](../cfc-stored-envelope.md), "Changing a tree in
+place"). Two writers of one row conflict, and two writers of different rows
+of one document do not. Such a transaction also reads the envelope's
+`schemaHash` and `stampPlacement` members with the same mark, so it conflicts
+with a writer that changes either. Where it changes one of the two itself, or
+writes the envelope whole to drop the labels no row names any longer, it
+reads the envelope at `["cfc"]` with the same mark, and that read stays a
+commit dependency, so the write conflicts with every other writer of the
+document's envelope. A read of the
+envelope at `["cfc"]` without that mark is dropped, as it is for every
+transaction with no mergeable op on the document.
 
 Handler-initiated label introspection (`inspectConfLabel`) consumes through an
 explicit observation record rather than through the raw read, so its result
@@ -359,6 +378,7 @@ Sections 1 to 4 are orthogonal and compose at one matcher:
 | nonRecursive shape read | `patchOverlapsNonRecursiveRead` | parent-injected |
 | asCell reference-resolution read | excluded from conflict | — |
 | runtime-internal `["cfc"]` read | excluded from conflict | — |
+| read of a label-map member the transaction writes | `patchOverlapsRead` | leaf-only |
 
 Section 5 changes how the client states its reads, not how they are matched.
 

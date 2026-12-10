@@ -16,6 +16,7 @@ import type {
 } from "./interface.ts";
 import {
   isInternalVerifierRead,
+  isLabelMemberWriteRead,
   isMergeableOpRead,
   isReadExcludedFromConflict,
   isReadIgnoredForCommit,
@@ -85,8 +86,8 @@ export function commitReadActivities(
     }
   }
   // A document whose CFC envelope this transaction writes beside a
-  // mergeable op. The envelope is a whole-member replace whose entries name
-  // positions in the array the transaction read, and which carries forward
+  // mergeable op. The envelope's entries name positions in the array the
+  // transaction read, and an envelope written whole also carries forward
   // the entries it read there; the op, by contrast, is placed by the store
   // against the live array. Both the envelope and the array it was placed
   // against are therefore dependencies of such a commit: a concurrent
@@ -97,10 +98,9 @@ export function commitReadActivities(
   const envelopeWritersWithMergeableOps = new Set<string>();
   if (mergeableOpPathsByEntity.size > 0) {
     for (const write of getTransactionWriteAttempts(source) ?? []) {
-      if (
-        write.space !== space ||
-        !Differential.isCfcEnvelopePath(write.path)
-      ) {
+      // The envelope is written whole at `["cfc"]`, or by its members
+      // beneath it.
+      if (write.space !== space || write.path[0] !== "cfc") {
         continue;
       }
       const key = `${write.id}\0${normalizeCellScope(write.scope)}`;
@@ -133,6 +133,12 @@ export function commitReadActivities(
     const scope = normalizeCellScope(read.scope);
     const key = `${read.id}\0${scope}`;
     if (envelopeWritersWithMergeableOps.has(key)) {
+      commitReads.push(read);
+      continue;
+    }
+    // A read of a label-map member the transaction writes is a
+    // precondition of that write.
+    if (isLabelMemberWriteRead(read.meta)) {
       commitReads.push(read);
       continue;
     }
