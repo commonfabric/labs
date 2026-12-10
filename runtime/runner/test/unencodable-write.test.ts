@@ -133,6 +133,32 @@ describe("unencodable-write", () => {
   });
 
   describe("a reactive action", () => {
+    it("runs once for a write the codec refuses to a target it reads, and reports one `UnencodableValueError`", async () => {
+      // `set()` reads the target it writes, so the revert of the refused
+      // write changes a value the action read.
+
+      const target = await emptyCell<Record<string, number>>("read-derived");
+      let runs = 0;
+      runtime.scheduler.subscribe(
+        (tx) => {
+          runs++;
+          if (runs > RUN_BOUND) return;
+          target.withTx(tx).set({ [overlongKey]: runs });
+        },
+        { reads: [], shallowReads: [], writes: [] },
+        { isEffect: true },
+      );
+
+      await runtime.scheduler.idleWithPendingCommits();
+      await runtime.idle();
+
+      expect(runs).toBe(1);
+      expect(errors.map(({ name }) => name)).toEqual([
+        "UnencodableValueError",
+      ]);
+      expect(target.get()).toEqual({});
+    });
+
     it("runs once for a write the codec refuses, and reports one `UnencodableValueError`", async () => {
       // The action writes without reading what it writes, so the revert of
       // its refused write is no input change to it.
