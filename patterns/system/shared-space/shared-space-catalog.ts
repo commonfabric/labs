@@ -263,10 +263,13 @@ const OFFER_KEY_MAX_CODE_POINTS = 1024;
  */
 export function sharedSpaceOfferKey(from: string, id: string): string {
   const key = offerKeyOf(from, id);
-  if (key === undefined) {
-    throw new TypeError("Catalog offer requires a sender DID and stable ID.");
+  if (key !== undefined) return key;
+  if (isWellFormedDID(from) && boundedString(id, 320)) {
+    throw new TypeError(
+      `Catalog offer key exceeds ${OFFER_KEY_MAX_CODE_POINTS} code points.`,
+    );
   }
-  return key;
+  throw new TypeError("Catalog offer requires a sender DID and stable ID.");
 }
 
 /**

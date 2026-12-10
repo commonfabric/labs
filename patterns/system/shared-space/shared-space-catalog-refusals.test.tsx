@@ -435,7 +435,7 @@ export default pattern(() => {
     return [...atBound].length === 1024 && [...pastBound].length === 1025 &&
       wide.length === 1026 && [...wide].length === 978 &&
       outcomeOf(outcomes, "offer-key-past-bound")?.error ===
-        "Catalog offer requires a sender DID and stable ID." &&
+        "Catalog offer key exceeds 1024 code points." &&
       outcomeOf(outcomes, "offer-key-at-bound")?.status === "existing" &&
       outcomeOf(outcomes, "notice-key-past-bound")?.error ===
         "Invalid shared-space notice mark." &&
