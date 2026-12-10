@@ -128,7 +128,8 @@ const digestForm = (commit: ClientCommit, whole: string): string => {
  *
  * @throws `UnencodableOperationError` naming the first operation whose value
  *   the codec refuses, when it refuses one; any other refusal of the commit
- *   as the `UnencodableValueError` the codec threw.
+ *   as the `UnencodableValueError` the codec threw; and whatever else encoding
+ *   the commit, or one of its operations on its own, throws.
  */
 export const encodeStoredCommit = (
   commit: ClientCommit,

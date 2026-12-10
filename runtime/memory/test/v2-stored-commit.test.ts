@@ -188,6 +188,26 @@ describe("stored-commit", () => {
         "record-key-too-long",
       );
     });
+
+    it("throws what encoding an operation throws, when that is not a refusal", () => {
+      // The refused value sits in a member encoded ahead of the operations,
+      // so the commit as a whole is refused before its operation is reached,
+      // and the operation is first encoded on its own.
+
+      const boom = new Error("boom");
+      const refused = {
+        extra: { [overlongKey]: 1 },
+        ...commit(1, {
+          operations: [setOp("of:throws", {
+            get x(): never {
+              throw boom;
+            },
+          })],
+        }),
+      } as unknown as ClientCommit;
+
+      expect(thrownBy(() => encodeStoredCommit(refused, true))).toBe(boom);
+    });
   });
 
   describe("storesCommit()", () => {
