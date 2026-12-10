@@ -6175,14 +6175,9 @@ function validateStaticData(value: unknown): void {
  * frame that nothing pops until that runtime is disposed, so a cell made while
  * a runtime is alive always carries one and this always hands back a source.
  * Making the cell inside a handler or a lift puts that frame's counter behind
- * the ids, and the frame's cause, which names the event or the invocation,
- * separates them from another run's. A frame with no cause, as the runtime's
- * own is, has nothing to separate them: every runtime's counter starts at
- * zero, so a one-shot writer (a CLI, a daemon's startup sweep) would give its
- * first new element the document an earlier runtime gave its own, and either
- * overwrite it or be refused for reading it as absent. Those, and a builtin's
- * run (`Frame.builtinRun`), put `written` behind the ids instead. Where the
- * cell was made is what decides, not where the write happens.
+ * the ids instead, and making it inside a builtin's run puts `written` behind
+ * them (`Frame.builtinRun`). Where the cell was made is what decides, not where
+ * the write happens.
  */
 export function frameAnchorIds(
   frame: Frame | undefined,
@@ -6190,9 +6185,7 @@ export function frameAnchorIds(
   extending?: readonly unknown[],
 ): (() => string | number) | undefined {
   if (frame === undefined) return undefined;
-  if (frame.builtinRun !== true && frame.cause !== undefined) {
-    return () => frame.generatedIdCounter++;
-  }
+  if (frame.builtinRun !== true) return () => frame.generatedIdCounter++;
   // Under a builtin's run the seeds come from the write: what it writes (with,
   // for an append, the stored array it extends) and a count from zero within it. A builtin's run restarts its frame's counter, and its stores
   // are read back and written again by its later runs, so seeding from the
@@ -6220,10 +6213,7 @@ export function frameAnchorIds(
           ),
           ...(extending === undefined ? {} : { extending }),
         },
-        // A frame with no cause seeds from the write alone: `createRef` reads
-        // an absent cause as a call for a random id, which no other runtime
-        // writing the same thing would mint.
-        frame.cause ?? null,
+        frame.cause,
       ),
     );
     return `${writeId}/${count++}`;
