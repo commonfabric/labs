@@ -320,7 +320,7 @@ and a case that shows it:
 | A handler input is dropped in the rewrite, or an empty value is treated differently | LIFE-43 | T-LIFE-9 | B-147, B-148 |
 | A text-matching rule changes in the rewrite | LIFE-43 | T-LIFE-9 | B-149 |
 | A migration is tested on stand-in types, classifies documents by identifier prefix, and checks equivalence against its own output | LIFE-28, LIFE-29, LIFE-35 | T-LIFE-5, T-LIFE-6 | C-141, A-197, A-266 |
-| A design carries rules that exist only to keep old data, and a partial move leaves links that cross engines | LIFE-26, LIFE-27 | T-LIFE-12 | D-020 |
+| A design carries rules that exist only to keep old data, and a partial move leaves links that cross engines | LIFE-26, LIFE-27 | T-LIFE-12 | D-006, D-020 |
 | A rehearsal of a policy change on a branch changes the main line | LIFE-22 | T-LIFE-8 | A-047 |
 | A raised integrity floor trusts old rows without checking them | The schema-change table, LIFE-24 | T-LIFE-2, T-LIFE-8 | A-054 |
 | A migration stalls live events | LIFE-8 | T-LIFE-3 | A-063, A-194 |

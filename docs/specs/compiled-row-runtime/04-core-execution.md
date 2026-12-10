@@ -56,10 +56,12 @@ The workspace also holds members that are never part of a shipped build:
   and nothing else. A check in continuous integration reads the workspace's
   dependency graph and fails on any other edge between them.
 - **CORE-2.** Every crate forbids unsafe code with `#![forbid(unsafe_code)]`,
-  with two exceptions: the module of `store` that binds SQLite, and the
-  export shim in `wasm`. Each exception denies unsafe operations outside an
-  explicit block, holds no logic beyond the binding, and states the reason
-  for each unsafe block beside it.
+  with two exceptions: the crate that binds SQLite for `store`, and the
+  export shim in `wasm`. A `forbid` cannot be lifted for one item, so each
+  of the two has `#![deny(unsafe_code)]` with `#[allow(unsafe_code)]` on
+  the items that need it, and `#![forbid(unsafe_op_in_unsafe_fn)]`. Each
+  holds no logic beyond the binding and states the reason for each unsafe
+  block beside it.
 - **CORE-3.** The toolchain is pinned in the workspace, and the lock file is
   committed. A third-party crate is added under
   [the dependency rules](../../development/DEPENDENCIES.md). A crate that
@@ -132,7 +134,10 @@ browser (D1). Both builds are held to one result for one input.
 - **CORE-17.** The browser build has a size ceiling in bytes, which
   [Client and rendering](09-client-and-rendering.md) sets as part of the
   first screen's budget. Continuous integration fails a change that exceeds
-  it. The ceiling is not raised to make a change pass.
+  it. The ceiling is not raised to make a change pass. It is a number that
+  is set, with the owner's agreement, before the first crate of the core
+  is written, from the bytes the cold-open target leaves for the build. It
+  is not the size the first build happens to have.
 - **CORE-18.** Continuous integration produces the WebAssembly build and
   compares it, byte for byte, with the committed one.
 - **CORE-19.** The two builds make the same observations on one recorded
@@ -507,7 +512,11 @@ then evaluated as something else.
 - **CORE-82.** Case mapping, trimming, normalization, and segmentation
   follow the ECMAScript definitions, complete for every code point, from
   tables generated from one version of the Unicode Character Database. The
-  version's hash is part of the execution profile.
+  version's hash is part of the execution profile. A build carries the
+  table of an operation only when the standard library table admits that
+  operation. Normalization tables and the time zone database are the
+  largest, and each is admitted by the language survey on a stated need
+  with its cost in bytes of the browser build beside it.
 
 **Numbers.**
 

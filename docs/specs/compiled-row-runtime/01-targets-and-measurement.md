@@ -75,7 +75,7 @@ Reads on demand:
 | Read a board summary of about 200 rows from a maintained view | 1.5 ms | 4.0 ms |
 | Read a parked view that has not changed | 0.02 ms | 0.1 ms |
 | Bring a parked view up to date with 50 changes that concern it, among 10,000 commits that do not | 1.0 ms | 3.0 ms |
-| Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning | 1.5 ms | 4.0 ms |
+| Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning. A `skip` read that owes an audit record is a durable event and has that target (VIEW-10). | 1.5 ms | 4.0 ms |
 | Wake a space parked on disk, and return a read or fire a rule | 15 ms | 40 ms |
 
 Across spaces on one server:
@@ -413,10 +413,14 @@ same way a latency is.
 ## Reference hardware
 
 The durable targets depend on storage whose sync completes in about a
-millisecond. The implementation plan names one server machine and its sync
-call, and confirms by test that the call reaches stable media. Durable
-targets are judged on that machine only. A developer's laptop may take
-several times as long, and a figure taken there is reported as not durable.
+millisecond and reaches stable media, which in practice is an NVMe drive
+with power-loss protection. The implementation plan names one server
+machine and its sync call, and confirms by test that the call reaches
+stable media. Durable targets are judged on that machine only. A run on
+other hardware whose sync reaches stable media, such as macOS with
+`fullfsync`, is durable and may take several times as long, and its figure
+is reported as durable on other hardware. A run whose sync does not reach
+stable media is reported as not durable.
 
 ## The gate
 
@@ -449,7 +453,17 @@ archived.
 
 If indexed rows alone account for most of the gain, that part is carried
 forward, and the compiler, the store, and the renderer are evaluated
-separately. The implementation plan's attribution step measures this.
+separately.
+
+- **TGT-41.** How much of the gain indexed rows explain is measured by a
+  matched comparison before the gate is decided. Each of the four workloads
+  is run from the same events to the same visible endpoint, with the same
+  authorization checks and the same durability, in two arrangements that
+  differ only in storage: the rows in indexed tables as
+  [Store and commit](06-store-and-commit.md) lays them out, and the same
+  rows as one encoded document per entity with no index beyond its
+  identifier. The gate's record states both figures for each target, and
+  the difference is what indexing explains.
 
 ## Failure modes this design rules out
 
@@ -485,6 +499,8 @@ separately. The implementation plan's attribution step measures this.
 | Seed data gives two encodings of one instant that disagree | TGT-39 | T-TGT-12 | B-127 |
 | A sync does not reach stable media, so "durable" figures are several times too low | TGT-10 | T-TGT-5 | C-108, A-014 |
 | A per-row call across the boundary of the core dominates a read | The count for "any request", TGT-35 | T-TGT-3 | C-046, A-012, A-020 |
+| The decision to go on depends on how much indexed storage explains, and no measurement isolates it | TGT-41 | T-TGT-13 | D-012 |
+| A figure from a laptop whose sync reaches stable media is reported as not durable | Reference hardware | T-TGT-13 | D-027 |
 
 ## Tests
 
@@ -523,6 +539,11 @@ separately. The implementation plan's attribution step measures this.
 - **T-TGT-12.** Each benchmark reads back the size of its seeded state and
   fails when it is smaller than the scale its row states. Seeded times given
   in two encodings are equal.
+- **T-TGT-13. The matched comparison.** The results script runs each
+  workload in the two arrangements of TGT-41 and fails when
+  the two runs differ in their events, their endpoint, their authorization
+  checks, or their sync calls. Each figure is printed with the hardware it
+  was taken on and whether its sync reached stable media.
 
 ## Open questions
 

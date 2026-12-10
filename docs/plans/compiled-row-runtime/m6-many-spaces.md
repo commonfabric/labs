@@ -42,8 +42,11 @@ time. M6.6 needs all of them.
   - A refusal in the source reaches the reader as a refusal. A source that
     does not exist reaches it as unavailable, the result XSPACE-1 names.
     Neither reads as empty.
-  - A field is matched by its permanent identifier. A source whose field
-    order differs gives the same result.
+  - A binding between two patterns with separate locks matches fields by
+    exported name and type and stores the match (DATA-34). A source whose
+    field order differs gives the same result, a field renamed with a
+    recorded former name stays bound, and a field of another type refuses
+    the binding.
   - A bound query with parameters reads, in the source, a number of rows
     proportional to its matches.
   - Per-field integrity and provenance of a row are the same after it is
@@ -137,7 +140,12 @@ time. M6.6 needs all of them.
 - **Rules.** The record is the results script's table at one commit on the
   reference machine. It states for each row: the target, the figure at
   median and at the 95th percentile, the floor, the control, the counts at
-  three sizes, and what the figure does not exercise.
+  three sizes, and what the figure does not exercise. The measurer also
+  runs the matched comparison of TGT-41: the implementer adds to
+  `runtime/core/workloads/` an arrangement of each workload's rows as one
+  encoded document per entity, with no index beyond the identifier, behind
+  the same store interface. The record states both arrangements' figures
+  for each target (T-TGT-13). Gate A is not decided without them.
 
 ## Gate A
 

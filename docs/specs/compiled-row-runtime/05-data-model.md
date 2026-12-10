@@ -207,7 +207,7 @@ A relation is in one of three scopes, as
   carries its partition's label. Writing it to a field of a wider scope is a
   flow that [Labels and policy](08-labels-and-policy.md) decides like any
   other, and it is refused where the partition's label does not flow to the
-  field's. A value of a confidential shared row written into a user-scope
+  field's. A value of a confidential space-scope row written into a user-scope
   or session-scope field is the other direction, and what label it is
   stored under is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).

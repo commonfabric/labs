@@ -27,8 +27,10 @@ therefore written first, by different subagents, from the specification.
 ## Work packages
 
 M1.1 comes first, because every other package uses its types. Then M1.2 to
-M1.7 own different crates and run at the same time. M1.8 needs M1.1 and
-M1.5. M1.9 needs all of them.
+M1.6 own different directories and run at the same time. M1.2 owns two
+directories inside the `ir` crate that M1.1 does not touch after it is
+done. M1.3 needs the vectors of the [language lane](language-lane.md)'s
+L.6. M1.7 needs M1.6. M1.8 needs M1.1 and M1.5. M1.9 needs all of them.
 
 ### M1.1 The plan format and the function representation
 
@@ -55,9 +57,7 @@ M1.5. M1.9 needs all of them.
 - **Read first.** Data model: "Identity", DATA-17 to DATA-22.
 - **Files owned.** `runtime/core/ir/src/identity/` and
   `runtime/core/ir/vectors/identity/`.
-- **Tests.** T-DATA-1 in both builds. An identifier imported under an
-  existing version tag is kept byte for byte and is never produced by the
-  new recipe.
+- **Tests.** T-DATA-1 in both builds.
 - **Out of scope.** Ingress identifiers, which [M2](m2-store-and-commit.md)
   assigns.
 
@@ -183,4 +183,5 @@ M1.5. M1.9 needs all of them.
 - The operation library passes its vectors in both builds.
 - The kernel passes the shared vectors, and today's implementation passes
   the same ones, or each difference is filed as a finding.
-- The size of the WebAssembly build is recorded.
+- The WebAssembly build is within the ceiling M0.4 set (T-CORE-16), and its
+  size is recorded.

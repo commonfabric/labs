@@ -174,7 +174,7 @@ State is declared by TypeScript types, and by nothing else.
   that scope's label. Writing it to a field of a wider scope is a flow that
   the commit check decides, and where both scopes are known from the types
   the compiler reports it as an error. The other direction is also a flow:
-  a value read from a confidential shared row and written to a user-scope
+  a value read from a confidential space-scope row and written to a user-scope
   or session-scope field, as a bookmark, a draft, or a per-row flag does.
   What label that stored value carries is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).

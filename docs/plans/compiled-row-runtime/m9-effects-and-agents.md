@@ -117,8 +117,9 @@ M9.5 and M9.6 need M9.4. M9.7 last.
 - [ ] **Goal.** A response's chunks reach subscribed displays as they
       arrive, without a commit per chunk, under the response's label.
 - **Read first.** Effects and agents: "Streaming".
-- **Files owned.** `runtime/core/exec/src/streams/` and the client's stream
-  handling in `runtime/row-client/`.
+- **Needs.** M8.2, for the template holes a stream fills.
+- **Files owned.** `runtime/core/exec/src/streams/` and
+  `runtime/row-client/src/streams/`, a directory no package of M8 owns.
 
 ### M9.6 Dialogs, agents, and tools
 

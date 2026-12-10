@@ -89,6 +89,10 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Tests.** A deliberately misformatted file and a clippy warning each fail
   the workflow.
 - **Out of scope.** Any engine code.
+- **Rules.** The ceiling on the WebAssembly build's size (CORE-17) is
+  proposed here from the cold-open target and the bytes the first screen
+  already carries, and the owner agrees to it before M1 starts. The check
+  that enforces it exists from this package on.
 - **Done when.** A pull request that touches only `runtime/core/` runs the
   Rust checks and no more of the existing lanes than its change requires.
 
@@ -160,7 +164,7 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   | Shared edit, second viewer | F16 + F5 + F6 + F15 |
   | Shared edit, local feedback | F5 in the WebAssembly build + F15 |
   | Shared edit, durable confirmation | F16 + F5 + F6 |
-  | Shared edit, convergence | F16 + F5 + F6 + 3 × F15, one F15 in each of the three browsers |
+  | Shared edit, convergence | F16 + F5 + F6 + F15c. F15c is F15 taken in three browsers at once: one fan-out, timed to the last browser's completion, for each sample. The three browsers draw at the same time, so their work is not summed. The summed work is reported beside it. |
   | One event | F5 |
   | One event through the durable commit | F5 + F6 |
   | A burst of 100 concurrent events | 100 × F5 + F7 |

@@ -87,6 +87,9 @@ Two documents sit beside the specification:
   records what a first prototype of this design got wrong and what held up.
   Three ledgers beside it hold every finding with its evidence, and each
   module's table of failure modes cites them by entry.
+- [Ledger D](../../history/development/2026-12-10-compiled-row-runtime-specification-review/ledger-d-specification-review.md)
+  records the findings of two reviews of this specification, which the
+  failure tables cite in the same way.
 
 ## Decisions
 
@@ -128,7 +131,8 @@ open to review.
 - **Evidence** is cited by ledger entry, as `B-076` or `C-012`. The ledgers
   are part of the lessons record: `A` holds what the prototype's own
   documents say, `B` what its reviewers found, and `C` what a further review
-  measured. A module's table of failure modes says, for each failure, which
+  measured. `D` holds what reviewers of this specification found. A
+  module's table of failure modes says, for each failure, which
   requirement prevents it, which test finds it, and which entries show it
   happening.
 - **CFC.** No module states a rule about what CFC decides on its own
