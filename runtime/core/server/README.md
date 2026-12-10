@@ -58,14 +58,16 @@ three independent browser sessions.
 
 ## View subscriptions
 
-A browser opens `GET /api/subscribe?workload=lunch_poll` with its local session
-and includes the instance identifier for a personal room. The first SSE message
-has kind `snapshot` with a revision, a view, and optional prediction input.
-Later messages have kind `delta` with a base revision, resulting revision, and
-changes. String path elements name object keys. Numbers address array elements.
-A change sets a value, removes an object key, or splices an array. Appending a
-message sends the new row. The browser applies changes to its confirmed state at
-the stated base. Reconnecting obtains a new authorized snapshot.
+A browser opens `GET /api/subscribe?workload=lunch_poll` for the poll. For a
+personal chat room it opens
+`GET /api/subscribe?workload=fabrichat&instance=<room-uuid>` with the local
+session that owns the room. The first SSE message has kind `snapshot` with a
+revision, a view, and optional prediction input. Later messages have kind
+`delta` with a base revision, resulting revision, and changes. String path
+elements name object keys. Numbers address array elements. A change sets a
+value, removes an object key, or splices an array. Appending a message sends the
+new row. The browser applies changes to its confirmed state at the stated base.
+Reconnecting obtains a new authorized snapshot.
 
 The writer signals subscribers to the changed space after commit. A subscriber
 reads its authorized view, compares it with its previous output, and releases a

@@ -3,6 +3,10 @@ name: Compiled row core
 on:
   pull_request:
     paths:
+      - ".github/actions/deno-setup/**"
+      - "mise.toml"
+      - "deno.jsonc"
+      - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
       - "docs/specs/compiled-row-runtime/**"
@@ -11,6 +15,10 @@ on:
   push:
     branches: [main]
     paths:
+      - ".github/actions/deno-setup/**"
+      - "mise.toml"
+      - "deno.jsonc"
+      - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
       - "docs/specs/compiled-row-runtime/**"
