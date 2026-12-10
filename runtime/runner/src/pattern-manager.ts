@@ -40,6 +40,8 @@ import {
   loadCompiledClosure,
   loadSourceClosure,
   loadVerifiedSourceClosure,
+  MODULE_SUCCESSION_MOVES,
+  MODULE_SUCCESSION_RULES,
   type ModuleDelegationMap,
   moduleDelegationsFromDocs,
   planCompileCacheWriteChunks,
@@ -57,6 +59,10 @@ import {
   composeRecordedEdges,
   type StampedEdges,
 } from "./module-delegations.ts";
+import {
+  replaySuccession,
+  type SuccessionTransition,
+} from "./succession-replay.ts";
 import { createRef } from "./create-ref.ts";
 import {
   delegatedCarriageOf,
@@ -153,6 +159,13 @@ type SourceUpdatePreparation = {
   edges: StampedEdges;
 
   /**
+   * Whether `edges` hold every earlier source update of the piece re-derived
+   * under this runtime's succession rules, so that the member records them
+   * (`#replayedSuccession()`).
+   */
+  rederived: boolean;
+
+  /**
    * What the piece's `pieceSourceDelegations` member records for the
    * previous pattern, as the caller read it before preparing. The transition
    * checks that the member still holds it.
@@ -185,11 +198,44 @@ export type PieceSourceRecord = {
   delegations: ModuleDelegationMap;
   edges: StampedEdges;
   position: number;
+
+  /**
+   * The revision of the succession rules the member says `edges` re-derive
+   * the piece's earlier source updates under (`MODULE_SUCCESSION_RULES`), or
+   * `undefined` where it says none.
+   */
+  successionRules?: number;
+
+  /**
+   * How many pattern moves the table those rules matched with recorded
+   * (`MODULE_SUCCESSION_MOVES`), or `undefined` where the member says none.
+   */
+  successionMoves?: number;
+
+  /**
+   * The piece's earlier transitions, each with the position it recorded at,
+   * which a source update made under later succession rules than
+   * `successionRules`, or with more moves than `successionMoves`, re-derives
+   * (`replaySuccession()`). Read from the history, whatever the member holds;
+   * absent where it has none.
+   */
+  transitions?: readonly SuccessionTransition[];
 };
 
-/** A record that records nothing, read at `position`. */
-export function emptyPieceSourceRecord(position: number): PieceSourceRecord {
-  return { delegations: new Map(), edges: new Map(), position };
+/**
+ * A record that records nothing, read at `position`, over the piece's earlier
+ * `transitions`.
+ */
+export function emptyPieceSourceRecord(
+  position: number,
+  transitions: readonly SuccessionTransition[] = [],
+): PieceSourceRecord {
+  return {
+    delegations: new Map(),
+    edges: new Map(),
+    position,
+    ...(transitions.length === 0 ? {} : { transitions }),
+  };
 }
 
 /** A canonical key for `delegations`, equal for equal maps. */
@@ -221,15 +267,17 @@ function stampedEdgesKey(edges: StampedEdges): string {
 
 /**
  * A canonical key for `record`'s member fields, equal for records equal in
- * both. The position is left out: it is one past the history's length, and
- * the transition refuses a history whose last revision is not the one the
- * preparation read (`samePieceSourceSnapshot()`), so the two cannot differ
- * where this key is compared.
+ * all four. The position and the transitions are left out: both are read
+ * from the history, and the transition refuses a history whose last revision
+ * is not the one the preparation read (`samePieceSourceSnapshot()`), so they
+ * cannot differ where this key is compared.
  */
 function pieceSourceRecordKey(record: PieceSourceRecord): string {
   return JSON.stringify([
     moduleDelegationsKey(record.delegations),
     stampedEdgesKey(record.edges),
+    record.successionRules ?? null,
+    record.successionMoves ?? null,
   ]);
 }
 
@@ -2417,9 +2465,11 @@ export class PatternManager {
    * Derive proposed authority from two verified durable source closures,
    * composed with `recordedPrevious`, what the piece's
    * `pieceSourceDelegations` member records for the previous pattern
-   * (`getPieceSourceDelegations()`). The proposal belongs to this update and
-   * remains absent from ordinary transactions; the update's own transaction
-   * is pinned to it (`sourceUpdateDelegations()`).
+   * (`getPieceSourceRecord()`), whose edges first take the piece's earlier
+   * source updates re-derived under this runtime's succession rules where the
+   * record says they were not (`#replayedSuccession()`). The proposal belongs
+   * to this update and remains absent from ordinary transactions; the
+   * update's own transaction is pinned to it (`sourceUpdateDelegations()`).
    */
   async prepareSourceUpdate(
     space: MemorySpace,
@@ -2469,6 +2519,16 @@ export class PatternManager {
       const runtimeVersion = await this.compileCacheRuntimeVersion({
         patternCoverage: this.#patternCoverageFor() !== undefined,
       });
+      const { edges: replayed, complete: rederived } = await this
+        .#replayedSuccession(
+          space,
+          recordedPrevious,
+          tx,
+          new Map([
+            [previousEntryIdentity, previous],
+            [entryIdentity, candidate],
+          ]),
+        );
       const { delegations, edges } = composeRecordedEdges(
         deriveModulePredecessors(
           previous,
@@ -2478,7 +2538,7 @@ export class PatternManager {
           })),
           { previous: previousEntryIdentity, next: entryIdentity },
         ),
-        recordedPrevious,
+        { edges: replayed, position: recordedPrevious.position },
         candidate.keys(),
       );
       const prepared = Object.freeze({}) as PreparedSourceUpdate;
@@ -2491,6 +2551,7 @@ export class PatternManager {
         recordedPrevious,
         delegations,
         edges,
+        rederived,
       });
       return prepared;
     } finally {
@@ -2565,17 +2626,85 @@ export class PatternManager {
           return filename === undefined ? [] : [{ identity, filename }];
         });
       if (candidate === undefined) return undefined;
+      const { edges: replayed } = await this.#replayedSuccession(
+        space,
+        recordedPrevious,
+        tx,
+        new Map([
+          [previousEntryIdentity, previous],
+          ...(stored === undefined
+            ? []
+            : [[entryIdentity, stored] as [string, Map<string, SourceDoc>]]),
+        ]),
+      );
       return composeRecordedEdges(
         deriveModulePredecessors(previous, candidate, {
           previous: previousEntryIdentity,
           next: entryIdentity,
         }),
-        recordedPrevious,
+        { edges: replayed, position: recordedPrevious.position },
         candidate.map(({ identity }) => identity),
       ).delegations;
     } finally {
       tx.abort("source update proposal derived");
     }
+  }
+
+  /**
+   * Helper for `prepareSourceUpdate()` and
+   * `proposedSourceUpdateDelegations()`, which returns `recorded`'s edges
+   * with the piece's earlier source updates re-derived under this runtime's
+   * succession rules and table of moves (`replaySuccession()`), or
+   * `recorded.edges` themselves where the record says they were re-derived
+   * under these rules or later ones, with as many moves or more, and whether
+   * the edges it returns hold every one of them re-derived so. Each closure is
+   * loaded once, in `tx`, `loaded` holding those already at hand; one whose
+   * load throws counts as one that is not at hand, so a replay never refuses
+   * the update it is for, and leaves the next one to replay again.
+   */
+  async #replayedSuccession(
+    space: MemorySpace,
+    recorded: PieceSourceRecord,
+    tx: IExtendedStorageTransaction,
+    loaded: Map<string, ReadonlyMap<string, SourceDoc> | undefined>,
+  ): Promise<{ edges: StampedEdges; complete: boolean }> {
+    const transitions = recorded.transitions ?? [];
+    if (
+      transitions.length === 0 ||
+      ((recorded.successionRules ?? 0) >= MODULE_SUCCESSION_RULES &&
+        (recorded.successionMoves ?? 0) >= MODULE_SUCCESSION_MOVES)
+    ) {
+      return { edges: recorded.edges, complete: true };
+    }
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/101 A source
+    // update re-derives the piece's earlier source updates, at the positions
+    // they recorded at, before it composes its own.
+    return await replaySuccession(
+      recorded.edges,
+      transitions,
+      async (identity) => {
+        if (!loaded.has(identity)) {
+          let closure: Map<string, SourceDoc> | undefined;
+          try {
+            closure = await loadVerifiedSourceClosure(
+              this.#runtime,
+              space,
+              identity,
+              tx,
+            );
+          } catch (error) {
+            logger.warn("succession-replay-load", () => [
+              "an earlier pattern's source closure failed to load",
+              space,
+              identity,
+              error,
+            ]);
+          }
+          loaded.set(identity, closure);
+        }
+        return loaded.get(identity);
+      },
+    );
   }
 
   /**
@@ -2599,7 +2728,8 @@ export class PatternManager {
    * Check that `prepared` matches the source transition `tx` makes, and
    * return what the transition records in the piece's member for the
    * successor (`prepareSourceUpdate()`): the closed delegations of its
-   * modules, and the direct edges of the piece's history.
+   * modules, the direct edges of the piece's history, and whether those hold
+   * every earlier source update re-derived under this runtime's rules.
    * `recordedPrevious` is what the member records for the previous pattern,
    * read in `tx`; a preparation composed with something else does not match.
    * Once `tx` commits, this registers the delegations and stages them on the
@@ -2612,7 +2742,11 @@ export class PatternManager {
     entryIdentity: string,
     tx: IExtendedStorageTransaction,
     recordedPrevious: PieceSourceRecord = emptyPieceSourceRecord(0),
-  ): { delegations: ModuleDelegationMap; edges: StampedEdges } {
+  ): {
+    delegations: ModuleDelegationMap;
+    edges: StampedEdges;
+    rederived: boolean;
+  } {
     const proposal = this.#sourceUpdates.get(prepared);
     if (
       proposal === undefined || proposal.space !== space ||
@@ -2625,7 +2759,7 @@ export class PatternManager {
         "source update preparation does not match the transition",
       );
     }
-    const { delegations, edges, runtimeVersion } = proposal;
+    const { delegations, edges, rederived, runtimeVersion } = proposal;
     // The transition writes no cache record: its transaction reads the
     // piece's data, and a record every later setup of the module reads would
     // take that label. The successor's authority is registered once the
@@ -2643,7 +2777,7 @@ export class PatternManager {
         runtimeVersion,
       }, delegated);
     });
-    return { delegations, edges };
+    return { delegations, edges, rederived };
   }
 
   /**
