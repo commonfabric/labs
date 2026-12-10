@@ -1282,17 +1282,37 @@ member of the room costs the intake the read of the room's access list; one
 naming a member's DID costs one read of the room per row, as a forged offer
 costs one vetting of its space.
 
-## Joining a room the user visits
+## Joining a space the user visits
 
-The labs shell counts a visit to a FabriChat room's page as joining the room.
-Each time a runtime shows a piece of a space other than the last one it showed,
-the shell waits for Home's bring-up to answer and for the view to settle, and
-then asks the worker, through `RuntimeClient.joinVisitedRoom()`, to join the
-user to the room in that space. The worker does nothing for a user with no
-Home, and creates none. If Home has no `chatManager.joinRoom` stream, it
-returns `no-chat-manager` without vetting. Otherwise it requires write access
-to the visited space, through the user's own entry or the grant to every principal, and uses
-the space's declared kind to select its locator:
+The labs shell counts a visit to a social space's page, a FabriChat room's or
+a Loom's, as joining the space, and a visit to a page declaring a room as
+joining the room. Each time a runtime shows a piece of a space other than the
+last one it showed, the shell waits for Home's bring-up to answer and for the
+view to settle, and then asks the worker, through
+`RuntimeClient.joinVisitedRoom()`, to join the user to that space
+(`joinVisitedSpaceOf()` in `runtime/piece/src/ops/join-social-space.ts`). The
+worker does nothing for a user with no Home, and creates none. A visit takes
+two steps.
+
+First, where Home's shared-space catalog holds no entry for the visited space,
+saved, archived or otherwise, and Home has `registerSharedSpace`, the visit
+joins the space as joining it by an invitation does (`joinSocialSpaceOf()`,
+above), once it finds that the user can write to the space: by the kind the
+space declares, or as a Loom's where it declares none, with the profile Home's
+`#profile` puts first. So Home registers a room or a Loom, and has its chat
+manager accept a room, restoring an entry the person archived; where Home
+lists a profile, that profile goes onto the space's roster. A space of a kind the share intake does not
+admit, or one vetting refuses as that kind, is registered nowhere. Of Home's
+catalog, the worker reads only the entry for the visited space, which loads no
+other space the catalog lists. A space the catalog holds an entry for skips
+this step, so Home registers nothing for it and no roster entry is written by
+this step; what the second step writes is said below.
+
+Second, the visit tells Home's chat manager of the room the space declares. If
+Home has no `chatManager.joinRoom` stream, this step returns `no-chat-manager`
+without vetting. Otherwise it requires write access to the visited space,
+through the user's own entry or the grant to every principal, and uses the
+space's declared kind to select its locator:
 
 - A `fabrichat-room` uses the same strict vetting as a share offer
   (`vetSpace()` in `runtime/piece/src/ops/space-vetting.ts`): its root is a
@@ -1314,15 +1334,20 @@ room (`joinVisitedRoomOf()` in
 visiting its declared chat. A placement with no declaration is outside this
 locator contract. The share intake still requires a standalone room.
 
-The manager makes the room one of the user's chats, and, once the user's
-profile has resolved, adds them to its participants; a room their chats list
-already is left as it is, and nothing is recorded for it (see
+For a room the first step had the manager accept, or one the person's chats
+list already, the manager brings the title and activity it records up to
+date, writes nothing in the room's space, and records nothing for the join
+(see
 [`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md#joinroomrequestid-string-room-cellchatroomoutput)).
-A join restores an archived entry, so visiting a room the user forgot lists it
-again. So a person who opens a joinable group's link, or a room they were
-admitted to and offered nothing, finds it among their chats without a step of
-their own. Which visits count as joining is the shell's choice: another host
-makes its own, and the room pattern makes none.
+Any other room it makes one of the user's chats, and, once the user's profile
+has resolved, adds them to its participants: a Loom's declared conversation,
+which Home lists through the Loom unless the Loom's catalog entry is archived,
+a room the user forgot, which it lists again, and a direct room the user
+created, which accepting does not list. So a
+person who opens a joinable group's link, a Loom they were admitted to, or a
+room they were admitted to and offered nothing, finds it in Home without a step
+of their own. Which visits count as joining is the shell's choice: another host
+makes its own, and neither the room pattern nor the Loom makes any.
 
 ## What it does not protect
 
