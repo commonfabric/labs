@@ -1069,7 +1069,10 @@ export interface MessageActState extends ActState {
 
 /** What `commitEdit` is bound to. */
 export interface EditState extends MessageActState {
-  /** Whether a rendered row shows its editor, which its edit closes. */
+  /**
+   * Whether a rendered row shows its editor, which an edit of the row's
+   * `message` closes.
+   */
   editing?: Writable<boolean>;
 
   /**
@@ -1931,8 +1934,8 @@ export const commitReply = handler<RoomStreamEvent, ReplyState>(
  * Records a new version of the sender's message, from `ChatEditSurface`: the
  * event's text, in place of the current one, empty only where the message has
  * attachments, which an edit leaves as they are. An edit closes the editor
- * it is bound to, and the reader's open editor where that one edits the same
- * message.
+ * it is bound to where that one edits the same message, and likewise the
+ * reader's open editor.
  */
 export const commitEdit = handler<RoomStreamEvent, EditState>(
   (event, { myProfile, room, message, editing, openEditor }) => {
@@ -1957,7 +1960,9 @@ export const commitEdit = handler<RoomStreamEvent, EditState>(
     }
     target.key("body").set(body);
     target.key("editedAt").set(now());
-    editing?.set(false);
+    if (message !== undefined && equals(message, target)) {
+      editing?.set(false);
+    }
     const open = openEditor?.get();
     if (open !== undefined && equals(open.message, target)) {
       open.open.set(false);
