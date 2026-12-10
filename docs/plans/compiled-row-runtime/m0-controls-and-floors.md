@@ -203,8 +203,8 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   or vectors the viewer does not read are divided the same way. This is
   what many small contribution classes give. The record says whether FTS5
   with qualified tokens, sqlite-vec's partitions, and the ordinary table
-  hold the search targets there. If sqlite-vec does not, the owner is told before M4.10
-  starts
+  hold the search targets there. If sqlite-vec does not, the owner is told
+  before M4.10 starts
   ([Search](../../specs/compiled-row-runtime/15-search.md#open-questions)).
 
 - **Tests.** Each floor asserts its own result against a naive computation.
