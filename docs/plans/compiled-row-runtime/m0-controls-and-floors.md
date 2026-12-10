@@ -53,7 +53,9 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   Lunch Poll, FabriChat, Home, and Topics.
 - **Tests.** Each scenario asserts the displayed result, read from the
   rendered page, and fails if the display is wrong when its timer stops.
-  T-TGT-8: each viewer is a distinct browser. T-TGT-7: a scenario yields
+  T-TGT-8: each viewer is a distinct browser, each server is a distinct
+  process, and a burst's events are in flight together, by the timestamps
+  the transport records. T-TGT-7: a scenario yields
   at least 300 samples before a 95th percentile is printed for it.
 - **Out of scope.** Fixing the product. A scenario that cannot run under the
   conditions is reported with its failure.
@@ -141,10 +143,11 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   | F10 | Loading 10,000 rows from SQLite into column arrays |
   | F11 | Comparing two stored positions |
   | F12 | Reading 50 entries by key range from an index of 10,000 entries and applying them to a 50-row window |
-  | F13 | One keyed lookup in each of 100 sets of arrays, on parallel threads |
+  | F13 | One keyed lookup in each of 100 sets of arrays, on parallel threads, with a check of each row's label identifier against a memo table |
   | F14 | Minting 1,000 identifiers |
   | F15 | Applying 50 row deltas to a list of elements in a browser |
   | F16 | An empty request and response over the injected 50 ms round trip, between a browser and a server and between two server processes |
+  | F17 | Drawing a first screen in a browser from one response: creating the elements of a template and filling them with 50 rows |
 
 - **The floor of each target.** Every row of the target tables has a floor
   or a sum of floors (TGT-18). The results script prints the sum beside
@@ -152,12 +155,12 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 
   | Target | Its floor |
   | --- | --- |
-  | Cold open of an existing Home or room | F16 + F9 + F1 in SQLite + F15 |
-  | First-time Home creation | F16 + F14 + F7 + F15 |
+  | Cold open of an existing Home or room | F16 + F9 + F1 in SQLite + F17 |
+  | First-time Home creation | F16 + F14 + F7 + F17 |
   | Shared edit, second viewer | F16 + F5 + F6 + F15 |
   | Shared edit, local feedback | F5 in the WebAssembly build + F15 |
   | Shared edit, durable confirmation | F16 + F5 + F6 |
-  | Shared edit, convergence | F16 + F5 + F6 + F15 |
+  | Shared edit, convergence | F16 + F5 + F6 + 3 × F15, one F15 in each of the three browsers |
   | One event | F5 |
   | One event through the durable commit | F5 + F6 |
   | A burst of 100 concurrent events | 100 × F5 + F7 |

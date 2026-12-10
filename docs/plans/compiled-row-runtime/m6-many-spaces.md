@@ -111,7 +111,8 @@ time. M6.6 needs all of them.
       queue, and any space worker may take it. A flag on the space keeps two
       workers from running it together, and no thread is dedicated to a
       space (SERVER-1). One turn of a space is one batch, after which the
-      space goes to the back of the queue (SERVER-2). Reads run on other
+      space goes to the back of the queue only if it has more work
+      (SERVER-2). Reads run on other
       threads against a durable root. One busy space does not delay
       another's commits beyond a stated bound.
 - **Read first.** Server host: "The process", "The sequencer's queue",

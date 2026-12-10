@@ -19,10 +19,11 @@ A space is served by one engine at a time. Moving one space is an import, a
 check, and a change of which engine answers for it. Until that change the
 original serves the space, and a failed import or a failed check leaves the
 space where it was. The change itself sets the engine mark, which is never
-cleared (LIFE-45), so after it there is no moving back. Moving one space at
-a time limits a mistake at that step to one space. The order is therefore:
-a rehearsal on copies, then spaces whose owners agree, then the rest, then
-removal.
+cleared (LIFE-45), so after it there is no moving back. Spaces that link
+to each other move as one group (LIFE-54), so the unit is the group, and
+moving one group at a time limits a mistake at that step to that group.
+The order is therefore: a rehearsal on copies, then spaces whose owners
+agree, then the rest, then removal.
 
 ## Work packages
 

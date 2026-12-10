@@ -67,6 +67,26 @@ the same number of rows to open as a room with 120.
     space that does not exist read as unavailable (XSPACE-1). An empty
     source reads as empty. The reader tells the three apart (T-DATA-11).
   - A recursive shape with a cycle terminates and returns each row once.
+  - A reference obtained while a principal had access returns a refusal
+    after the access is revoked, in a handler, in a view, and through a
+    binding (T-DATA-4).
+  - A value read through a reference taken from a confidential list
+    carries the list's label, with a public target (T-DATA-5).
+  - Two tabs of one user and a second user: a draft stays in its session,
+    a preference follows its user across a reopen, and a shared change
+    reaches both users (T-DATA-13).
+  - An imported value, a connector's response, and an event argument that
+    each have the shape of a reference are stored as data, and none can be
+    dereferenced (T-DATA-16).
+  - A create event replayed with every argument a client can supply
+    yields a new row or a refusal and changes no existing row. Two issuers
+    who state the same thing hold two rows (T-DATA-19).
+  - After an option is removed, votes that referred to it read the
+    reference as absent, and a new option with the same name has a new
+    identifier that no vote refers to (T-DATA-20).
+  - A handler that copies a per-user preference into a space-scope field
+    is refused where the user's label does not flow to the field's
+    (T-DATA-21).
 - **Done when.** Each test a package below names fails for the reason it
   states, and the record lists which of the others already pass.
 

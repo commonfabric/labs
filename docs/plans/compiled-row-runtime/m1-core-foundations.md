@@ -108,7 +108,9 @@ M1.5. M1.9 needs all of them.
   effects, and reads of context values cover its body and the body of
   every function it calls, with the fields it writes through each
   reference it takes (CORE-41, CORE-42, PLAN-45). A function that is not a
-  handler declares none of these. Where it
+  handler declares no writes, creations, removals, sent events, effects,
+  or context values. Its reads of fields and relations stay declared, and
+  the check of a query's inputs uses them (PLAN-25, PLAN-45). Where it
   does not yet check a label derivation, it marks the function so that its
   labels are computed dynamically.
 - **Tests.** A mutation suite: for each check, a valid plan with one

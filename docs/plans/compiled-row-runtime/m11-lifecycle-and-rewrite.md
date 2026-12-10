@@ -56,11 +56,13 @@ M11.1's parity harness exists.
     revocation on the main line applies in the branch.
   - A merge replays the branch's events on the main line in order, through
     the ordinary commit path. An event that is refused there is reported
-    with its outcome, the events after it still run, and no row state is
-    merged (LIFE-23).
+    with its outcome, and the events after it still run and apply their
+    writes through that commit path. The branch's row state is never
+    copied to the main line (LIFE-23).
   - A recovery writes rows back to their values at an earlier position,
-    leaves revocations in place, and leaves out rows whose expiry has
-    passed. When one row would fail a floor raised since, the whole
+    leaves grants and revocations as they are, and leaves out rows whose
+    expiry has passed. A grant made and a revocation made after that
+    position are both still in force afterward. When one row would fail a floor raised since, the whole
     recovery is refused with a report and nothing is written (LIFE-24).
   - An imported space gives, for each pattern, the rows its handlers would
     have written from the same events. Identities are kept byte for byte.
