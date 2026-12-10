@@ -585,6 +585,36 @@ describe("Server", () => {
     });
 
     describe("the deployment", () => {
+      it("refuses a bound session's commit once the directory lists its toolshed `delegating: false`", async () => {
+        roots.push(Deno.makeTempDirSync());
+        let delegates = true;
+        const server = newServer(toFileUrl(`${roots.at(-1)}/`), {
+          delegatingDids: [PROVIDER],
+          isDelegatingPeer: (principal) => delegates && principal === SIBLING,
+        }, true);
+        await create(server, DEPLOYMENT_SPACE, {
+          [ALICE]: "OWNER",
+          [SIBLING]: "WRITE",
+        });
+        const sibling = await openFor(
+          server,
+          DEPLOYMENT_SPACE,
+          SIBLING,
+          "space-owner",
+        );
+
+        delegates = false;
+        const refused = await transact(
+          sibling.harness,
+          DEPLOYMENT_SPACE,
+          sibling.sessionId,
+          [{ op: "set", id: "of:note", value: { value: "sibling's note" } }],
+        );
+
+        expect(refused.ok).toBeUndefined();
+        expect(refused.error?.name).toBe("SessionRevokedError");
+      });
+
       it("refuses the person's toolshed acting as an owner, and opens its own sibling's session", async () => {
         await create(deployment, DEPLOYMENT_SPACE, { [ALICE]: "OWNER" });
 
