@@ -25,6 +25,7 @@ import {
   isKnownCfcEnvelopeVersion,
   isReadableStoredCfcEnvelope,
 } from "@commonfabric/memory/v2/cfc-stored-envelope";
+import { sharedPaths } from "@commonfabric/memory/v2/shared-label-values";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   isObjectNotArray,
@@ -46,6 +47,7 @@ import {
   lookupCfcLabelDocument,
   parseCfcLabelReference,
   registerCfcLabelDocument,
+  sharedInlineCfcLabel,
 } from "./label-documents.ts";
 import { isLabelMetadataTemplateEntry } from "./label-metadata-population.ts";
 import { confidentialityOnly, type IFCLabel } from "./label-view-core.ts";
@@ -375,19 +377,23 @@ export const storedCfcMetadataEntries = (
 
 /**
  * Helper for {@link resolveStoredCfcMetadata}, which produces the label a
- * stored entry holds: the entry's own label when inline, else the content
- * of the label document it references. The document is read through
- * `read`, its content verified against its id, and the verified label
- * registered so the realm resolves it without the read; a document `read`
- * does not supply resolves through the registry, whose entries were
+ * stored entry holds: the entry's own label when inline, as the realm's
+ * shared copy of it when `share` is set, else the content of the label
+ * document it references, which the registry shares. The document is read
+ * through `read`, its content verified against its id, and the verified
+ * label registered so the realm resolves it without the read; a document
+ * `read` does not supply resolves through the registry, whose entries were
  * verified at registration. Anything else throws
  * {@link UnresolvableCfcLabelDocumentError}.
  */
 const resolveStoredLabel = (
   entry: Pick<StoredLabelMapEntry, "label">,
   read: CfcLabelDocumentReader,
+  share: boolean,
 ): IFCLabel => {
-  if (!isCfcLabelReference(entry.label)) return entry.label;
+  if (!isCfcLabelReference(entry.label)) {
+    return share ? sharedInlineCfcLabel(entry.label) : entry.label;
+  }
   const hash = parseCfcLabelReference(entry.label);
   if (hash === undefined) {
     throw new UnresolvableCfcLabelDocumentError(
@@ -449,6 +455,14 @@ const resolveStoredLabel = (
  * label map is memoized by the stored `labelMap`'s identity, so a document
  * read many times in a session resolves once.
  *
+ * The entries a version-2 envelope resolves to hold one object for each
+ * distinct label, shared with every envelope the realm has resolved, and one
+ * array for each distinct path, shared within the envelope. So what is keyed
+ * by a label or a path, here or in a consumer, holds one entry for each and
+ * not one for every label-map entry. An envelope whose label map is not
+ * deep-frozen shares nothing, whether or not a label or a path inside it is
+ * frozen: its entries hold the inline labels and the paths it stores.
+ *
  * The result is built from the members this reader validated and from
  * nothing else, so a member a stored envelope carries beside them, such as
  * a `documentEntries` of its own, is never read as part of the resolved one.
@@ -468,20 +482,24 @@ export const resolveStoredCfcMetadata = (
         decodedLabelMaps.set(stored.labelMap, labelMap);
       }
     } else if (stored.version === 2) {
+      const share = isDeepFrozen(stored.labelMap);
+      const sharePath = share ? sharedPaths<readonly string[]>() : undefined;
       labelMap = decodeLabelMap(
         stored.labelMap.entries.map((entry) => ({
           ...entry,
-          label: resolveStoredLabel(entry, read),
+          path: sharePath === undefined ? entry.path : sharePath(entry.path),
+          label: resolveStoredLabel(entry, read, share),
         })),
       );
       decodedLabelMaps.set(stored.labelMap, labelMap);
     } else {
+      const share = isDeepFrozen(stored.labelMap);
       // Built from pairs, so each name is a member of its own whatever
       // string it is.
       const labels: Record<string, IFCLabel> = Object.fromEntries(
         Object.entries(stored.labelMap.labels).map((
           [name, label],
-        ) => [name, resolveStoredLabel({ label }, read)]),
+        ) => [name, resolveStoredLabel({ label }, read, share)]),
       );
       labelMap = decodeLabelMap(
         labelTreeEntries<Pick<LabelMapEntry, "origin" | "observes">, IFCLabel>(
@@ -489,9 +507,7 @@ export const resolveStoredCfcMetadata = (
           labels,
         ),
       );
-      if (isDeepFrozen(stored.labelMap)) {
-        decodedLabelMaps.set(stored.labelMap, labelMap);
-      }
+      if (share) decodedLabelMaps.set(stored.labelMap, labelMap);
     }
   }
   return {
