@@ -307,7 +307,7 @@ describe("memory", () => {
           "reads",
         );
         expect(server.options.acl?.isDelegatingPeer?.(space)).toBe(false);
-        expect(server.options.requireExplicitAcl).toBe(true);
+        expect(server.options.requireExplicitAcl).toBeUndefined();
       });
 
       it("refuses to open unless ACLs are enforced, over directory storage, without a memory router", async () => {

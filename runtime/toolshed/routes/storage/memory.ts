@@ -76,7 +76,8 @@ export async function closeMemory(
  * `MEMORY_ROUTER_CONFIG_FILE` names one.
  *
  * @throws If Mode A and `MEMORY_DELEGATING_DIDS` are both configured; if
- * either is configured without directory storage and enforced explicit ACLs;
+ * Mode A is configured without directory storage and enforced explicit ACLs,
+ * or `MEMORY_DELEGATING_DIDS` without directory storage and enforced ACLs;
  * or if `MEMORY_DELEGATING_DIDS` is configured without server execution, or
  * lists a DID that is not an Ed25519 DID, is this process's own identity, or
  * is also in `MEMORY_SERVICE_DIDS`.
@@ -100,15 +101,17 @@ export async function openMemory(
   }
   const delegating = didList(environment.MEMORY_DELEGATING_DIDS);
   // A person's toolshed: its peers read as each space's owner and change
-  // nothing, which rests on the access list being enforced, explicit and
-  // held in a store per space, whose absence refuses a peer's open.
+  // nothing, which rests on access lists being enforced over a store per
+  // space, whose absence refuses a peer's open. It does not require an
+  // explicit access list, as Mode A does: a space moved here without one
+  // stays its owner's, and the holder's own key, which is no service DID
+  // under server execution, keeps registering its disk sources.
   if (
     delegating.length > 0 &&
     (environment.MEMORY_ACL_MODE !== "enforce" || environment.DB_PATH)
   ) {
     throw new Error(
-      "MEMORY_DELEGATING_DIDS requires directory storage and enforced " +
-        "explicit ACLs",
+      "MEMORY_DELEGATING_DIDS requires directory storage and enforced ACLs",
     );
   }
   // A person's toolshed is in no deployment's directory as a delegating
@@ -270,8 +273,6 @@ export async function openMemory(
         createsSpace: (space: string) => routerPolicy.creates(space),
         requireExplicitAcl: true,
       }
-      : delegating.length > 0
-      ? { requireExplicitAcl: true }
       : {}),
     documentCacheBudgetBytes: environment.MEMORY_DOCUMENT_CACHE_BUDGET_BYTES,
     documentCacheMaxEntries: environment.MEMORY_DOCUMENT_CACHE_MAX_ENTRIES,

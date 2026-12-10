@@ -7,6 +7,7 @@
  * count the person's toolshed among its delegating class.
  */
 
+import { Database } from "@db/sqlite";
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 
@@ -194,13 +195,17 @@ describe("Server", () => {
     let holderStore: URL;
     let deploymentStore: URL;
 
-    /** A server over a store directory of its own, enforcing explicit ACLs. */
+    /**
+     * A server over a store directory of its own, enforcing ACLs: explicit
+     * ones for a deployment, as Mode A does, and not for a person's toolshed.
+     */
     const newServer = (
       store: URL,
       acl: {
         delegatingDids: readonly string[];
         isDelegatingPeer: (principal: string) => boolean | "reads";
       },
+      requireExplicitAcl: boolean,
     ): Server => {
       const server = new Server({
         store,
@@ -211,7 +216,7 @@ describe("Server", () => {
         },
         sessionOpenAuth: { audience: AUDIENCE },
         inviteHost: "https://invites.example",
-        requireExplicitAcl: true,
+        requireExplicitAcl,
         acl: { mode: "enforce", ...acl },
       });
       server.setServedRequestHandler((call) => {
@@ -259,7 +264,7 @@ describe("Server", () => {
       holder = newServer(holderStore, {
         delegatingDids: [HOLDER],
         isDelegatingPeer: (principal) => peers.has(principal) && "reads",
-      });
+      }, false);
       // The deployment's directory answers for its toolsheds; this predicate
       // stands for its answer once it lists the person's toolshed
       // `delegating: false`, which memory-router-start.test.ts covers. What
@@ -268,7 +273,7 @@ describe("Server", () => {
       deployment = newServer(deploymentStore, {
         delegatingDids: [PROVIDER],
         isDelegatingPeer: (principal) => principal === SIBLING,
-      });
+      }, true);
       await create(holder, SPACE, { [ALICE]: "OWNER", [BOB]: "READ" });
       const owner = await open(holder, SPACE, ALICE);
       expect(owner.opened.error).toBeUndefined();
@@ -534,6 +539,48 @@ describe("Server", () => {
         expect(refused.error?.message).toContain(
           "requires a delegating principal",
         );
+      });
+    });
+
+    describe("sqlite.register-disk-source", () => {
+      let diskPath: string;
+
+      beforeEach(() => {
+        diskPath = Deno.makeTempFileSync({ suffix: ".sqlite" });
+        const database = new Database(diskPath);
+        database.exec("CREATE TABLE lookup (value TEXT)");
+        database.close();
+      });
+
+      afterEach(() => {
+        Deno.removeSync(diskPath);
+      });
+
+      const register = (session: { harness: Harness; sessionId: string }) =>
+        request<{ id: string }>(session.harness, SPACE, session.sessionId, {
+          type: "sqlite.register-disk-source",
+          id: "of:connector-db",
+          path: diskPath,
+        });
+
+      it("registers a disk source for the owner, whose key is no service DID", async () => {
+        // On a person's toolshed under server execution, the holder's own key
+        // is a space's owner but no service DID; it registers the disk
+        // sources its connectors write.
+        const owner = await openFor(holder, SPACE, ALICE);
+
+        const registered = await register(owner);
+
+        expect(registered.error).toBeUndefined();
+      });
+
+      it("refuses a peer's registration with `AuthorizationError`", async () => {
+        const peer = await openFor(holder, SPACE, PROVIDER, "space-owner");
+
+        const refused = await register(peer);
+
+        expect(refused.ok).toBeUndefined();
+        expect(refused.error?.name).toBe("AuthorizationError");
       });
     });
 
