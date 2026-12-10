@@ -18,8 +18,8 @@ the rewritten patterns use.
 Today's runtime has not been launched to the public, so the deployment can
 stop for the length of the transition and can lose what is not on the carry
 list. That makes one move of everything the simplest move there is: no
-space is ever linked to a space on the other engine, nothing translates
-between the engines, and nothing in the new engine exists for the move
+space is ever linked to a space on the other engine, no gateway translates
+reads between the engines, and nothing in the new engine exists for the move
 (LIFE-26, LIFE-27). The cost is that a mistake reaches every space. What
 limits it is that the transition is rehearsed on copies of every space
 until the owner accepts its report (LIFE-38), that today's databases are
@@ -70,7 +70,8 @@ something others depend on. Each is confirmed by the owner before it runs.
 - **Rules.** In order: today's runtime stops admitting events for every
   space, runs every event it has admitted to an outcome, and syncs. The
   transition tool reads copies taken at that position and writes to the
-  new engine, which accepts no client yet. M12.1's script checks the
+  new engine through sessions of the transition principal. The new
+  engine's host admits no other session yet. M12.1's script checks the
   result and the report is printed. The owner reads the report and says
   whether the new engine opens. If the owner says no, today's runtime
   resumes with its databases as they were, and what the tool wrote is

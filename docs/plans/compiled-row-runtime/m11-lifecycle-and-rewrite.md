@@ -87,6 +87,9 @@ M11.1's parity harness and M11.6's skill exist.
     made to fail at each of its steps leaves the originals byte for byte as
     they were (LIFE-38).
   - T-LIFE-12, against a test deployment of today's runtime.
+  - T-LIFE-9 and T-LANG-16 for the four workload patterns, whose rewrites
+    exist since the language lane: the parity map is complete, and each
+    counterpart passes with no browser and through the rendered control.
 - **Done when.** Each fails for the reason it states.
 
 ### M11.2 Field evolution and plan upgrades
@@ -180,6 +183,10 @@ M11.1's parity harness and M11.6's skill exist.
   original's behavior was a defect, the rewrite fixes it and the pull
   request says so. A pattern that needs something the language
   lacks stops and goes to the owner. It is not worked around.
+- **Tests.** T-LIFE-9 and T-LANG-16 for each pattern. The parity map lists
+  every test of the original with its counterpart or with a recorded
+  decision that it has none, and each counterpart passes with no browser
+  and through the rendered control.
 - **Baselines.** `deno task check-baselines-append-only` and
   `deno task check-pattern-tiers` hold.
 

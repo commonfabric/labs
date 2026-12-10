@@ -113,12 +113,12 @@ of the specification is named neither by a work package nor here.
 
 | Test | Written in |
 | --- | --- |
-| T-VERIFY-1 | M3.1 for the branch label, the batch, and the string comparison. M4.1 for the capped window and the missing input. M6.1 for the mirror. |
+| T-VERIFY-1 | M1.3 for the string comparison, with M1.9 for the two builds. M3.1 for the branch label and the batch. M4.1 for the capped window and the missing input. M10.1 for the mirror. |
 | T-VERIFY-2 | M1.5, and M7.7 for the checks it adds |
 | T-VERIFY-3 | M1.4 |
 | T-VERIFY-4 | M0.4, as a task beside the Rust checks |
 | T-LANG-2, T-LANG-3 | The language lane's L.7 on plain evaluation alone, and M7.1 against the engine |
-| T-LANG-16 | M7.9 for the four workloads, and M11.7 for each pattern on the owner's list |
+| T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-PLAN-23 | M1.1 |
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |

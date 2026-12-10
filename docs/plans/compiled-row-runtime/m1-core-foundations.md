@@ -30,7 +30,8 @@ M1.1 comes first, because every other package uses its types. Then M1.2 to
 M1.6 own different directories and run at the same time. M1.2 owns two
 directories inside the `ir` crate that M1.1 does not touch after it is
 done. M1.3 needs the vectors of the [language lane](language-lane.md)'s
-L.6. M1.7 needs M1.6. M1.8 needs M1.1 and M1.5. M1.9 needs all of them.
+L.6. M1.7 needs M1.6. M1.8 needs M1.1, M1.4, and M1.5, because its test
+runs a plan through the reference interpreter. M1.9 needs all of them.
 
 ### M1.1 The plan format and the function representation
 
@@ -57,7 +58,11 @@ L.6. M1.7 needs M1.6. M1.8 needs M1.1 and M1.5. M1.9 needs all of them.
 - **Read first.** Data model: "Identity", DATA-17 to DATA-22.
 - **Files owned.** `runtime/core/ir/src/identity/` and
   `runtime/core/ir/vectors/identity/`.
-- **Tests.** T-DATA-1 in both builds.
+- **Tests.** T-DATA-1 in both builds. For DATA-21: the text form's version
+  tag differs from every tag today's runtime writes, an identifier in any
+  of today's text forms is refused where an identifier is parsed, and a
+  search of the workspace finds one function that produces an identifier
+  under the tag.
 - **Out of scope.** Ingress identifiers, which [M2](m2-store-and-commit.md)
   assigns.
 

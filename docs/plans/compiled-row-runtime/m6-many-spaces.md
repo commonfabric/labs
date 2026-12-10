@@ -44,9 +44,12 @@ time. M6.6 needs all of them.
     Neither reads as empty.
   - A binding between two patterns with separate locks matches fields by
     exported name and type and stores the match (DATA-34). A source whose
-    field order differs gives the same result, a field renamed with a
-    recorded former name stays bound, and a field of another type refuses
-    the binding.
+    field order differs gives the same result, and a field renamed with a
+    recorded former name stays bound. Each of these refuses the binding
+    when it is made: a field of another type, a field the reader requires
+    that the source may leave without a value, and a reader that reads a
+    row set strictly from a source that exports it as one that may skip
+    withheld rows.
   - A bound query with parameters reads, in the source, a number of rows
     proportional to its matches.
   - Per-field integrity and provenance of a row are the same after it is

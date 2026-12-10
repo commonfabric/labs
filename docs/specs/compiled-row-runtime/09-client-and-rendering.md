@@ -732,9 +732,14 @@ Three further items may be semantic gaps. They are also in that table:
 
 - **The budget for the WebAssembly build.** The core holds the verifier, the
   executor, the kernel, and the operation library, so it is larger than an
-  interpreter alone. A compressed size and a start time are fixed after
-  [M1](../../plans/compiled-row-runtime/m1-core-foundations.md) records
-  them.
+  interpreter alone. The ceiling on its compressed size is set before the
+  core is written (CORE-17), in
+  [M0](../../plans/compiled-row-runtime/m0-controls-and-floors.md), from
+  the cold-open target. Whether the core fits under it is not known until
+  [M1](../../plans/compiled-row-runtime/m1-core-foundations.md) builds it.
+  A core that does not fit is a result for the owner, and the ceiling is
+  not raised to fit it. The budget for the time to the first entry is
+  fixed after M1 measures it.
 - **How many handlers can be predicted.** CLIENT-49 and CLIENT-50 predict a
   handler from the rows a client holds. How many handlers in the pattern
   corpus that covers, and how large their support rows are, is counted by the

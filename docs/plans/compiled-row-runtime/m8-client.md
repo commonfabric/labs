@@ -14,7 +14,7 @@ pending-event work can start after Gate A.
 ## Work packages
 
 M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
-the same time. M8.3 needs M8.8.
+the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
 M8.7 last.
 
 ### M8.1 Tests in browsers
@@ -64,7 +64,9 @@ M8.7 last.
   input-method composition, a reset that reaches the inner field, and one
   event for one gesture. Where a component does not, the component is
   changed, and its existing tests still pass.
-- **Tests.** T-CLIENT-20's cases for a text field.
+- **Tests.** T-CLIENT-20's cases for a text field. A bundle of one bound
+  component for the new client holds no file of `runtime-client`,
+  `runner`, or `html`, and is under CLIENT-12's ceiling (T-CLIENT-15).
 
 ### M8.4 Pending events
 
@@ -122,8 +124,8 @@ M8.7 last.
   cell or a piece is listed for removal and is not moved. Nothing here
   changes what a component does under today's runtime.
 - **Done when.** A check fails on an import of a replaced package from
-  either tree, and a bundle of one bound component for the new client
-  holds no file of today's runtime and is under CLIENT-12's ceiling.
+  either tree, and every component's existing tests pass under today's
+  renderer through the interface.
 
 ### M8.7 The figures
 
