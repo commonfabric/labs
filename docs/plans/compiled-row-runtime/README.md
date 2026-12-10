@@ -65,10 +65,10 @@ milestones 0 to 6.
 - [ ] [M10 Two servers](m10-two-servers.md). Mirrors and leases, remote
       stages, the freshness fence, and revocation.
 - [ ] [M11 Lifecycle and the rewrite of the patterns](m11-lifecycle-and-rewrite.md).
-      Evolution, upgrades, undo, branches, import, and every remaining
-      pattern rewritten against its original's tests.
-- [ ] [M12 Cutover](m12-cutover.md). Spaces move to the new engine, the tools
-      follow, and the replaced packages are removed.
+      Evolution, upgrades, undo, branches, the transition tool, and the
+      patterns the owner chooses rewritten against their originals' tests.
+- [ ] [M12 Cutover](m12-cutover.md). The deployment moves to the new engine
+      once, with every space, and the replaced packages are removed.
 
 ## What may run at the same time
 
@@ -102,9 +102,9 @@ These come from
    document, and every figure is printed beside its floor and its control.
 4. **Counts are instrumented, not reported.** The code under test does not
    count its own work.
-5. **Nothing is replaced silently.** A compiler, a verifier, or an importer
-   that cannot handle a case fails with a message. It never substitutes a
-   default.
+5. **Nothing is replaced silently.** A compiler or a verifier that cannot
+   handle a case fails with a message, and the transition tool reports each
+   thing it leaves behind. None substitutes a default.
 6. **Nothing is keyed on a name.** No behavior depends on how an author
    spelled an identifier, named a relation, or ordered declarations.
 7. **A CFC decision goes through the specification first.** Work that needs

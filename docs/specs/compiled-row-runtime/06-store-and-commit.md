@@ -25,7 +25,7 @@ It leaves to other modules:
   structure ([Server host](11-server-host.md));
 - the outbox's order of operations
   ([Effects and agents](10-effects-and-agents.md));
-- undo, branches, and import, which read what this module stores
+- undo and branches, which read what this module stores
   ([Lifecycle and migration](13-lifecycle-and-migration.md)).
 
 ## Design

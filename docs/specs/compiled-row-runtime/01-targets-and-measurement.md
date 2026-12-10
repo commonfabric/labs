@@ -235,9 +235,8 @@ benchmark, a pull request, or a document.
 - **TGT-13. A size is measured on the wire.** A byte count for a response or
   a delta is taken from the transport for the same selection and the same
   viewer in both arms.
-- **TGT-14. A seeded data set is produced by the workload's own handlers**,
-  or by an importer that is tested to give the same rows, identities,
-  issuers, and labels as the handlers given the same source events.
+- **TGT-14. A seeded data set is produced by the workload's own
+  handlers.** Nothing else writes the rows a benchmark measures.
 - **TGT-23. A report names what it ran.** It lists the patterns and plans
   that executed, the number of rows the measured state held as read back
   from the store after seeding, where the input data came from, the machine,
@@ -500,8 +499,9 @@ separately. The implementation plan's attribution step measures this.
   round trip.
 - **T-TGT-5.** The sync is verified on the reference hardware by a
   power-loss or device-level check that the implementation plan specifies.
-- **T-TGT-6.** For each workload, an importer's output equals the output of
-  replaying the same source events through the handlers, under TGT-14.
+- **T-TGT-6.** For each workload, every row of the seeded state has an
+  event of the workload's own handlers in the batch log that wrote it,
+  under TGT-14.
 - **T-TGT-7.** The harness refuses to print a 95th percentile from fewer
   than 300 samples or a median from fewer than 30, and prints the sample
   count and the warm-up in every row.

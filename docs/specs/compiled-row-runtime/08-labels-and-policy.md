@@ -181,8 +181,8 @@ Checks run in four places:
   lookup by reference, a scan, a window, a binding, a mirror, and a rule. A
   declared label that is tightened applies to rows already stored.
 - **LABEL-73.** Every path that writes passes the same admission: a
-  handler's write, a statement, a rule's write, an import, a migration, an
-  undo, and a merge.
+  handler's write, a statement, a rule's write, a migration, an undo, and a
+  merge.
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -580,7 +580,7 @@ requirements are changed to say so when this engine implements D13.
   window, through a binding, and by a rule, and each gives the same
   decision for the same viewer. After its declared label is tightened, each
   gives the tightened decision. One write is attempted as a handler's
-  write, a statement, a rule's write, and an import, and each passes the
+  write, a statement, a rule's write, and a migration, and each passes the
   same admission.
 - **T-LABEL-25. Sequences.** In paired worlds that differ only in
   confidential writes, every position, row version, and order key that a
@@ -653,8 +653,6 @@ its ruling.
 | A fenced commit admitted as of a confirmed position | Whether a commit whose remote basis was confirmed before a revocation, and made durable after it, is admitted. [Across spaces and servers](12-across-spaces-and-servers.md#rulings-needed) states the case. |
 | Rows already derived from a source that is later revoked | The engine relies on the stored label and retracts nothing. Whether that is sufficient has to be stated. |
 | A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for a source on another server to evaluate a read as that viewer |
-| Integrity imported under a named trust assumption | An import introduces integrity whose evidence the kernel did not verify. What it may satisfy has to be stated. [Lifecycle and migration](13-lifecycle-and-migration.md#rulings-needed) states the case. |
-| The mapping from a source document's label to a row's label | An import compares labels from two representations, and the mapping decides the verdict |
 | A label check performed by the kernel in the browser | The render boundary of §18.4 is specified for a renderer the runtime trusts. Part of the check here runs on the viewer's device, from redacted label entries. [Client and rendering](09-client-and-rendering.md#rulings-needed) states the case. |
 | Gesture evidence signed by the session principal's key | Whether a signature by the key the session authenticated with is evidence that a person made the gesture on the reviewed surface |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |

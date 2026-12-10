@@ -240,8 +240,13 @@ defined once, here or in the module that owns it, and the module is named.
   upgrade ([13](13-lifecycle-and-migration.md)).
 - **Migration function.** A pure function that transforms rows from one
   version of a relation to the next.
-- **Import map.** For a rewritten pattern, how the documents of an existing
-  space become its rows.
+- **Transition.** The one move of the whole deployment from today's runtime
+  to this engine ([13](13-lifecycle-and-migration.md#the-transition)).
+- **Carry list, carry map.** The kinds of pattern whose data the transition
+  carries, and, for one kind, which source documents become which calls of
+  the rewritten pattern's verbs. Both belong to the transition tool.
+- **Transition principal.** The principal the transition tool acts as. It
+  is the issuer of everything the tool carries.
 - **Parity map.** For a rewritten pattern, which test of the original each
   of its tests answers.
 - **History floor.** The oldest batch whose log record a space keeps.

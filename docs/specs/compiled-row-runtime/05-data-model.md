@@ -121,10 +121,9 @@ A _reference_ is a value that names something. There are five kinds:
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
 
-- **DATA-60.** A value that arrives from outside takes the data path. An
-  imported value, a connector's response, and a client's argument never
-  become a reference because of their shape. An importer creates a
-  reference only where the source store recorded a link.
+- **DATA-60.** A value that arrives from outside takes the data path. A
+  connector's response, a client's argument, and a value the transition
+  tool carries never become a reference because of their shape.
 - **DATA-61.** An event that names a row is decided by the dereference rule.
   A row the session's principal may not read gives the same refusal as an
   identifier that names nothing.
@@ -160,13 +159,13 @@ decided by the person's access.
   the row, because the secret is not readable by patterns or clients.
 - **DATA-20.** There is one recipe: one hash function, one canonical byte
   encoding of each cause, one digest length, and one text encoding. Test
-  vectors for it are shared by the native build, the WebAssembly build, and
-  the importer, and all three produce the same bytes.
-- **DATA-21.** The text form of an identifier names its version. An
-  identifier imported from today's runtime keeps its existing bytes and its
-  existing text form, so addresses that were given out stay resolvable. A
-  newly minted identifier uses a new version tag. Nothing produces an
-  identifier under an existing version tag by a different recipe.
+  vectors for it are shared by the native build and the WebAssembly build,
+  and both produce the same bytes.
+- **DATA-21.** The text form of an identifier names its version. No
+  identifier of today's runtime is accepted or kept
+  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing
+  produces an identifier under an existing version tag by a different
+  recipe.
 - **DATA-22.** Choosing a hash function and choosing what counts as the same
   entity are separate decisions. The cause table decides the second.
 
@@ -176,9 +175,8 @@ decided by the person's access.
 - **DATA-65.** A removed row's identifier is never minted again. A row
   created later, with the same content or the same name, is a different row,
   and nothing that referred to the removed row comes to refer to it.
-- **DATA-66.** No counter that an import could leave behind takes part in
-  minting. Identifiers minted after an import use the new version tag, so
-  they cannot equal an imported identifier.
+- **DATA-66.** No counter takes part in minting, so nothing that writes
+  rows can leave one behind the identifiers already given out.
 
 The proposed hash is HMAC-SHA-256, because the repository already pins
 SHA-256 for content addressing. Whether a faster function is worth a second
@@ -367,14 +365,14 @@ pattern that owns it, or kept somewhere else and referred to.
 | A reader has to restate a provider's columns to read from it | DATA-34, DATA-43, DATA-48 | T-DATA-9, T-DATA-10 | C-016 |
 | A pattern cannot be given a query that captures a provider's data and takes the remaining parameters, and a source is fetched whole on every read | DATA-52 | T-DATA-18 | B-010, B-101, C-134 |
 | A row type invented after a reader shipped has no place in the reader's list | DATA-43 to DATA-45 | T-DATA-12 | B-011 |
-| An importer leaves an allocator behind the identifiers it imported, so the next row reuses one | DATA-21, DATA-66 | T-DATA-1, T-DATA-2 | B-138 |
+| An importer leaves an allocator behind the identifiers it imported, so the next row reuses one | DATA-66. There is no importer ([LIFE-28](13-lifecycle-and-migration.md#the-transition)). | T-DATA-1, T-DATA-2 | B-138 |
 | A member adds a private row to a shared relation and makes every strict read of it fail | DATA-4 | T-LABEL-13 | A-052 |
 | A decoder at the executor's boundary changes the bytes of a string that is used as a key | DATA-1. No string is an identity, so a changed string cannot select another row. | The two-builds test in [Verification](14-verification.md) | C-058 |
 
 ## Tests
 
-- **T-DATA-1. Identity vectors.** The native build, the WebAssembly build,
-  and the importer mint the shared vectors' identifiers byte for byte.
+- **T-DATA-1. Identity vectors.** The native build and the WebAssembly
+  build mint the shared vectors' identifiers byte for byte.
 - **T-DATA-2. A retry and a new action.** An event delivered twice yields
   one row. Two events with the same content yield two rows. Both hold after
   the database is closed and reopened between the two deliveries.
@@ -424,7 +422,7 @@ pattern that owns it, or kept somewhere else and referred to.
 - **T-DATA-15. Sites are independent.** Adding an allocation at another site
   of a handler leaves the identifiers minted at the first site unchanged.
   Reordering a list keeps each element's identifier and state.
-- **T-DATA-16. Outside values.** An imported value, a connector's response,
+- **T-DATA-16. Outside values.** A carried value, a connector's response,
   and an event argument that each have the shape of a reference are stored
   as data. None can be dereferenced.
 - **T-DATA-17. One field, two instances.** Two instances are bound to the
@@ -459,8 +457,7 @@ pattern that owns it, or kept somewhere else and referred to.
 - [Labels and policy](08-labels-and-policy.md) decides every read and write
   this module describes.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) decides which
-  relation and which state a site keeps across an upgrade, and how imported
-  identifiers are kept.
+  relation and which state a site keeps across an upgrade.
 
 ## Open questions
 

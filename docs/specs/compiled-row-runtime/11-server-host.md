@@ -165,7 +165,6 @@ that space's file.
 CREATE TABLE spaces (
   space      BLOB PRIMARY KEY,   -- the space's identifier
   path       TEXT NOT NULL,      -- its database file
-  engine     INTEGER NOT NULL,   -- the one-way engine mark (module 13)
   generation INTEGER NOT NULL,   -- raised when the file is restored
   next_due   INTEGER,            -- earliest time the space must run, or NULL
   open_mark  INTEGER NOT NULL    -- 1 while the space is open in this process
@@ -362,8 +361,8 @@ relies on are taken outside the code they measure:
   the host starts and feeds from the outbox.
 - [Across spaces and servers](12-across-spaces-and-servers.md) defines
   messages between servers, which use this transport's framing.
-- [Lifecycle and migration](13-lifecycle-and-migration.md) defines the engine
-  mark and the tools that connect as sessions.
+- [Lifecycle and migration](13-lifecycle-and-migration.md) defines the
+  tools that connect as sessions, the transition tool among them.
 
 ## Open questions
 

@@ -1,29 +1,32 @@
 # M12 Cutover
 
-Milestone 12 of [the implementation plan](README.md). Spaces move from
-today's runtime to the new engine, the deployment follows, and the packages
-the new engine replaces are removed.
+Milestone 12 of [the implementation plan](README.md). The deployment moves
+from today's runtime to the new engine once, with every space, and the
+packages the new engine replaces are removed.
 
 Specification:
 [Lifecycle and migration](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md),
-"One engine per space", and the table of what is replaced and what is kept
-in [the specification's overview](../../specs/compiled-row-runtime/README.md).
+"The transition", and the table of what is replaced and what is kept in
+[the specification's overview](../../specs/compiled-row-runtime/README.md).
 
 Needs: [M11](m11-lifecycle-and-rewrite.md), and
 [M9](m9-effects-and-agents.md) and [M10](m10-two-servers.md) for whatever
-the spaces being moved use.
+the rewritten patterns use.
 
-## Why cutover is per space
+## Why there is one cutover
 
-A space is served by one engine at a time. Moving one space is an import, a
-check, and a change of which engine answers for it. Until that change the
-original serves the space, and a failed import or a failed check leaves the
-space where it was. The change itself sets the engine mark, which is never
-cleared (LIFE-45), so after it there is no moving back. Spaces that link
-to each other move as one group (LIFE-54), so the unit is the group, and
-moving one group at a time limits a mistake at that step to that group.
-The order is therefore: a rehearsal on copies, then spaces whose owners
-agree, then the rest, then removal.
+Today's runtime has not been launched to the public, so the deployment can
+stop for the length of the transition and can lose what is not on the carry
+list. That makes one move of everything the simplest move there is: no
+space is ever linked to a space on the other engine, nothing translates
+between the engines, and nothing in the new engine exists for the move
+(LIFE-26, LIFE-27). The cost is that a mistake reaches every space. What
+limits it is that the transition is rehearsed on copies of every space
+until the owner accepts its report (LIFE-38), that today's databases are
+never written and today's runtime resumes if the owner says no (LIFE-36),
+and that the databases are kept as an archive afterward (LIFE-37). The
+order is therefore: rehearsals on copies, the deployment made ready, the
+switch, then removal.
 
 ## Work packages
 
@@ -32,63 +35,51 @@ something others depend on. Each is confirmed by the owner before it runs.
 
 ### M12.1 Rehearsal on copies
 
-- [ ] **Goal.** Every space on the team's deployment is imported from a
-      copy, opened in a browser on the new engine, and compared with the
-      original by a script: the same pieces, the same visible values for
-      each member, and the targets met on the real data.
-- **Read first.**
+- [ ] **Goal.** The whole transition runs on copies of every space on the
+      team's deployment. Each space with carried data is opened in a
+      browser on the new engine and compared with the original by a
+      script: the carried entities, their visible values for each member,
+      and the targets met on the real data.
+- **Read first.** Lifecycle and migration: "The transition".
   [The space clone rehearsal procedure](../../development/space-clone-rehearsal.md).
-- **Role.** The measurer runs it. The record lists every difference.
-- **Done when.** The owner has read the record.
+- **Role.** The measurer runs it. The record lists every difference and
+  everything left behind, per kind.
+- **Rules.** A rehearsal is repeated after each change to a carry map or to
+  a rewritten pattern. Nothing is added to the engine to remove a
+  difference (LIFE-27): the carry map changes, the kind is taken off the
+  list, or the owner accepts the difference.
+- **Done when.** The owner has read the record of the last rehearsal and
+  accepted it.
 
 ### M12.2 The deployment
 
-- [ ] **Goal.** The server host runs in the deployment beside today's
-      server, with backup, monitoring, and the counts of work visible to an
+- [ ] **Goal.** The server host is installed in the deployment, serving no
+      client, with backup, monitoring, and the counts of work visible to an
       operator.
 - **Read first.**
   [Server host](../../specs/compiled-row-runtime/11-server-host.md):
   configuration, deployment, backup, "Observability". The deployment
   documents indexed in `docs/development/README.md`.
-- **Rules.** A backup is restored once, as a test, before any space moves.
+- **Rules.** A backup is restored once, as a test, before the switch.
 
-### M12.3 The groups that move together
+### M12.3 The switch
 
-- [ ] **Goal.** Every space is in a group that is imported together, and no
-      link crosses from a group that has moved to one that has not.
-- **Read first.** Lifecycle and migration: "One engine per space". There is
-  no gateway between the engines (LIFE-47).
-- **Rules.** The import tool's report of crossing links is empty for each
-  group before the group moves. A group that cannot be made closed is
-  brought to the owner, and nothing is built to translate reads between the
-  engines.
-
-### M12.4 Spaces move
-
-- [ ] **Goal.** Spaces move in groups the owner chooses, each by the steps
-      of LIFE-54. The original is kept.
-- **Read first.** Lifecycle and migration: "Import", "One engine per
-  space".
-- **Rules.** A group of M12.3 moves whole or not at all: admission stops
-  for every member before any is imported, the marks and the routing of
-  all members change in one directory transaction, and if any member's
-  import or check fails, every member resumes on today's runtime and no
-  mark is set. For each space, in order: today's runtime stops admitting
-  events for it, runs every event it has admitted to an outcome, and
-  syncs. The importer reads a copy taken at that position. M12.1's script
-  checks the import. The directory then sets the engine mark and changes
-  which engine answers for the space in one transaction. An event that
-  arrives between the stop and the switch is refused with an outcome that
-  tells the client to send it again, and it runs once, on the new engine.
-  A space whose import fails or whose check shows a difference does not
-  move, and neither does the rest of its group: admission resumes on
-  today's runtime, and no mark is set. After
-  the mark is set there is no moving back (LIFE-55). The original database
-  is kept, unwritten, for comparison, and a defect found afterward is
-  repaired on the new engine.
+- [ ] **Goal.** The deployment is served by the new engine, by the steps of
+      LIFE-36.
+- **Read first.** Lifecycle and migration: "The transition".
+- **Rules.** In order: today's runtime stops admitting events for every
+  space, runs every event it has admitted to an outcome, and syncs. The
+  transition tool reads copies taken at that position and writes to the
+  new engine, which accepts no client yet. M12.1's script checks the
+  result and the report is printed. The owner reads the report and says
+  whether the new engine opens. If the owner says no, today's runtime
+  resumes with its databases as they were, and what the tool wrote is
+  discarded. After the new engine opens there is no moving back (LIFE-37).
+  Today's databases are kept, unwritten, as an archive, and a defect found
+  afterward is repaired on the new engine.
 - **Tests.** T-LIFE-12.
 
-### M12.5 Live documentation
+### M12.4 Live documentation
 
 - [ ] **Goal.** Every live document that describes today's runtime in a
       part the new engine replaces is rewritten for the new engine or
@@ -98,18 +89,20 @@ something others depend on. Each is confirmed by the owner before it runs.
   `deno task check-skill-facts` hold. Skills and `AGENTS.md` files that
   name replaced paths are updated.
 
-### M12.6 Removal
+### M12.5 Removal
 
 - [ ] **Goal.** The packages and code paths the new engine replaces are
       removed, with their tests, flags, and continuous-integration lanes.
 - **Read first.** The overview's table of what is replaced.
   `docs/development/EXPERIMENTAL_OPTIONS.md` for the flags.
-- **Rules.** One pull request per package. Nothing is removed while a
-  space still depends on it. `deno task check-dependency-direction`,
+- **Rules.** One pull request per package. Nothing is removed before the
+  switch. The patterns that were not rewritten, the originals of those
+  that were, and M11.4's transition tool are removed here, and the
+  rewrites move into `patterns/`. `deno task check-dependency-direction`,
   `deno task check-package-cycles`, and `deno task check-unused-deps` hold
   after each.
 
-### M12.7 The plan is archived
+### M12.6 The plan is archived
 
 - [ ] **Goal.** This plan is archived with its milestone records, and the
       specification's status changes from proposal to a description of the
@@ -127,7 +120,7 @@ something others depend on. Each is confirmed by the owner before it runs.
 
 ## Gate
 
-- Every space is served by the new engine, or is listed with the reason it
-  is not.
+- The deployment is served by the new engine, and the record lists what
+  was carried and what was left behind.
 - The targets hold on real spaces in the deployment.
 - The replaced packages are gone, and the gates pass.
