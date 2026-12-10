@@ -37,11 +37,9 @@ What the guides cannot leave to judgment:
   `guest.tsx` as browser sources rather than pattern entries, and the root
   `deno.jsonc` excludes `guest.js` from fmt, lint, and the type check by it.
 - `docs/common/ai/pattern-defaults.md` applies to an iframe pattern as to any
-  other, and is short: read it even when the general guides stay unloaded. It
-  owns what the pattern exposes beyond its page (verbs, `[FS]`, `[SUGGESTIONS]`,
-  `[ACTIVITY]`, scope, identity) and the naming of a pattern that stands alone.
-  An iframe part that only another pattern composes, such as a canvas fed by
-  streams, gets a name that says what it is (`canvas.tsx`).
+  other: read it even when the general guides stay unloaded. It owns what the
+  pattern exposes beyond its page and the naming of a pattern that stands alone;
+  an iframe part fed by streams is, for instance, `canvas.tsx`.
 - The entry is hand-written from the guide's templates. It reads `guest.html`
   and `guest.js` with `dataFile()` and hands `cf-iframe` its cells as one
   `$context={{ ... }}` record. The `$` is what makes them live; a field that is
@@ -60,12 +58,9 @@ What the guides cannot leave to judgment:
   guest subscribes to it alongside the request's other state. The example is in
   `docs/common/ai/iframe-pattern-guide.md`; reporting and confidentiality
   semantics are in `docs/common/capabilities/agent.md`.
-- A pattern whose result is a document, a list, a schedule or a board returns
-  `[FS]` from `main.tsx`, that result as text: a `computed` over the state that
-  gives a `text/markdown` projection, its `content` the names, dates, items and
-  choices the page shows now and its `frontmatter.title` the pattern's name. A
-  host that finds patterns by what they hold reads `[FS]` and never the guest's
-  DOM, so such a pattern without one is known by its `[NAME]` alone.
+- `[FS]` is returned from `main.tsx`, a `computed` over the state and never the
+  guest's DOM: a `text/markdown` projection whose `content` is what the page
+  shows now and whose `frontmatter.title` is the pattern's name.
   `patterns/examples/iframe-verb-list/` returns one;
   `docs/common/concepts/pattern.md` lists the key and
   `docs/specs/fuse-filesystem/8-fs-projections.md` its shapes.

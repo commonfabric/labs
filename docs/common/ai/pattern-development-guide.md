@@ -3,10 +3,8 @@
 This is the canonical reference for building Common Fabric patterns.
 
 What a pattern does when nobody said otherwise is in
-[`pattern-defaults.md`](pattern-defaults.md): reuse, verbs, `[FS]`,
-`[SUGGESTIONS]`, `[ACTIVITY]`, scope, identity, and when to draw with
-`cf-iframe`. Read it before planning. This guide covers how to work, and does
-not repeat it.
+[`pattern-defaults.md`](pattern-defaults.md). Read it before planning. This
+guide covers how to work, and does not repeat it.
 
 ## Core Working Style
 

@@ -5,12 +5,12 @@ description: Guide for developing Common Fabric patterns (TypeScript modules tha
 
 Start with the shared pattern development guidance in:
 
+- `docs/common/ai/pattern-defaults.md`
 - `docs/common/ai/pattern-development-guide.md`
 
-Read that guide first. It is the canonical reference. It opens by pointing at
-`docs/common/ai/pattern-defaults.md`, the list of what a pattern does when
-nobody said otherwise (verbs, `[FS]`, `[SUGGESTIONS]`, `[ACTIVITY]`, scope,
-identity); a default belongs there and not in this skill.
+Read both first. The first is what a pattern does when nobody said otherwise,
+and a default belongs there and not in this skill. The second is the canonical
+reference for how to work.
 
 For new or changed behavior, completion includes the whole source lifecycle:
 write automated pattern tests, run every test entry with `cf test`, and attach

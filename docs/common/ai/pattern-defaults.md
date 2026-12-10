@@ -1,13 +1,12 @@
 # Pattern Defaults
 
-What a pattern does unless the person who asked for it said otherwise. An
-author who is given no direction on a point follows the default here; one who is
-given direction follows that instead.
+What a pattern does unless the request for it said otherwise. An author given
+no direction on a point follows the default here; direction from the person, or
+from a host's own build instructions, replaces it.
 
-Each default is stated once, here, with the document that owns its mechanics.
-Skills, guides, and a host's own prompts point at this page and do not restate
-it. A host may add narrower rules of its own on top (always drawing with
-`cf-iframe`, say); it does not loosen these.
+Each default is stated once, on this page, beside the document that owns its
+mechanics. Skills, guides, and a host's prompts point here and do not restate
+it.
 
 ## The principle
 
@@ -17,9 +16,9 @@ several people use it at once. A pattern that works only for one person looking
 at its page has closed the other ways in, and nothing later can open them from
 outside.
 
-The defaults below each open one. They are the cases met so far, not the whole
-space: for a case this page does not name, ask which of those readers cannot
-reach what the pattern does or what it holds, and open that.
+Each default below opens one of them. They are seeds, not the whole space: for
+a case this page does not name, ask which of those readers cannot reach what
+the pattern does or what it holds, and open that.
 
 ## For other patterns
 
@@ -32,50 +31,59 @@ reach what the pattern does or what it holds, and open that.
 - **Take only what is read.** An input type lists the fields the pattern reads,
   not the producer's whole output
   ([`composition.md`](../patterns/composition.md#keep-external-data-contracts-narrow)).
-- **A pattern that stands alone is `<name>/main.tsx`, and every input has a
-  default.** A file only other patterns build from is named for what it is. The
-  `pattern-dev` skill (`skills/pattern-dev/SKILL.md`) says who reads the name
-  and how to override it.
 
 ## For agents
 
 - **Every move a person can make is a verb.** A verb is a top-level
-  `Stream<Event>` on the result, made by binding a `handler()`
-  ([`handler.md`](../concepts/handler.md#exporting-handlers-as-streams)), and
-  named for the move. The page's own controls send the same verb, so the page
-  and an agent cannot disagree about what a move does. A move reachable only
-  through a click is one no agent can make.
+  `Stream<Event>` on the result, named for the move, made by binding a
+  `handler()`
+  ([`handler.md`](../concepts/handler.md#exporting-handlers-as-streams)). The
+  page's own controls send the same verb, so the page and an agent cannot
+  disagree about what a move does. A move reachable only through a click is one
+  no agent can make.
 - **Say what each verb and field is for, in a doc comment.** That sentence is
   what a caller reads before calling
   ([`prose-over-the-cli.md`](../verbs/prose-over-the-cli.md)).
-- **Return `[FS]`.** It is what the pattern holds now, as Markdown, computed
-  from state. Search, the filesystem view, and any host that finds a pattern by
-  its content read this text and not the page
-  (`docs/specs/fuse-filesystem/8-fs-projections.md`). Write what a person would
-  search for: the names, dates, and places.
+- **Return `[FS]`** when the pattern holds something: a document, a list, a
+  schedule, a board. It is that content as Markdown, computed from state. The
+  filesystem view, and a host that finds a pattern by what it holds, read this
+  text and not the page (`docs/specs/fuse-filesystem/8-fs-projections.md`).
+  Write what a person would look for: the names, dates, and places.
 
 ## For the host
 
-A host is whatever shows the pattern to people: a loom, the shell. The runtime
-reserves and types both keys below and reads neither; each is there for the
-host ([`pattern.md`](../concepts/pattern.md#input-and-output-types)).
+A host is whatever places the pattern in front of people, such as a loom. The
+runtime reserves and types the two keys below and reads neither; a host may
+([`pattern.md`](../concepts/pattern.md#input-and-output-types)).
 
-- **Offer the open moves under `[SUGGESTIONS]`.** One card per move that is
-  open to whoever is looking, each card a cell of its own, with an act that
-  sends one of the pattern's verbs. The host ranks the cards and draws them
-  beside the piece. `Suggestion` in `base/api/index.ts` is a card's shape.
-- **Report what members did under `[ACTIVITY]`**, in a pattern more than one
-  person uses. The handler that performs a move others would want to hear about
-  pushes a row: the pattern's words for the act and the time, never who acted.
-  Type the rows `AuthoredByCurrentUser<Activity>` so the runtime records who.
-  `Activity` in `base/api/index.ts` is a row's shape.
+- **Offer the open moves under `[SUGGESTIONS]`.** A card is a move worth
+  putting in front of someone now, usually with an act that sends one of the
+  pattern's verbs. Each card is a cell of its own, which decides how the list
+  is built: the comment on `Suggestion` in `base/api/index.ts` says how, and is
+  a card's shape.
+- **Report what members did under `[ACTIVITY]`**, when more than one person
+  uses the pattern. The handler that performs a move others would want to hear
+  about pushes a row: the pattern's words for the act and the time, never who
+  acted. The runtime records who, on a row whose type names the handlers that
+  write it
+  ([`multi-user-patterns.md`](../patterns/multi-user-patterns.md#ownership-and-authorship));
+  `Activity` in `base/api/index.ts` is a row's shape, and
+  `patterns/apps/shared-note/main.tsx` types and writes such rows.
+- **A pattern that stands alone is `<name>/main.tsx`, and every input has a
+  default.** That is how it comes to be offered to someone choosing what to
+  place. A file only other patterns build from is named for what it is. The
+  `pattern-dev` skill (`skills/pattern-dev/SKILL.md`) says who reads the name
+  and how to override it.
 
 ## For other people
 
-- **Give every field a scope.** `PerSpace<>` for what everyone shares,
-  `PerUser<>` for what follows one person, `PerSession<>` for what one open page
-  holds. Transient UI state is `PerSession<>`. The `pattern-dev` skill has the
-  test for choosing, and
+These apply when more than one person uses the pattern, or when it shows
+anything about the person using it.
+
+- **Decide each field's scope.** What everyone shares is `PerSpace<>`, what
+  follows one person is `PerUser<>`, and what one open page holds is
+  `PerSession<>`, which is where transient UI state goes. The `pattern-dev`
+  skill has the test for choosing and what an unwrapped field inherits, and
   [`multi-user-patterns.md`](../patterns/multi-user-patterns.md) the rest.
 - **A person is their profile, never a typed name.** Resolve the viewer with
   `wish({ query: "#profile" })`, keep the profile cell, draw it with
@@ -83,15 +91,18 @@ host ([`pattern.md`](../concepts/pattern.md#input-and-output-types)).
   ([`multi-user-patterns.md`](../patterns/multi-user-patterns.md#presenting-identity)).
   This covers the people using the pattern. A person the data only mentions has
   no such reference; keep the name as the source gave it.
-- **Show who is here when people are on the page together.** Pointers,
-  selections, and a drag in flight go through a presence room, which stores
-  nothing ([`iframe-pattern-guide.md`](iframe-pattern-guide.md#optional-presence)).
-  A pattern people visit one at a time needs none.
+- **Show who is here when people are on the page together.** A bound
+  `cf-code-editor` shows the other carets by itself
+  ([`collaborative-fields.md`](../../features/collaborative-fields.md)).
+  Pointers, selections, and drags of the pattern's own go through a presence
+  room, which stores nothing and is reached through `cf-iframe`
+  ([`iframe-pattern-guide.md`](iframe-pattern-guide.md#optional-presence)).
+  A pattern people visit one at a time needs neither.
 
 ## For the page itself
 
-- **Draw with `cf-*` components first.** They carry the theme, the bindings,
-  and the accessibility ([`COMPONENTS.md`](../components/COMPONENTS.md)). Use
+- **Draw with `cf-*` components first.** They carry the theme and the
+  bindings ([`COMPONENTS.md`](../components/COMPONENTS.md)). Use
   `cf-iframe` when the page needs its own drawing, an engine, or a presence
   room; the `pattern-iframe` skill (`skills/pattern-iframe/SKILL.md`) is the
   way in. The verbs, `[FS]`, and the rows above stay on the pattern either way:
@@ -99,7 +110,9 @@ host ([`pattern.md`](../concepts/pattern.md#input-and-output-types)).
 
 ## Checking a pattern against this page
 
-Each default is a question a reviewer can answer from the source. Is there a
-move with no verb? A verb with no doc comment? A result with no `[FS]`? A field
-with no scope? A name someone typed? An unstated default that the pattern does
-not follow is a finding; one the person asked to skip is not.
+Each bold sentence above is a question a reviewer can answer from the source,
+within the condition its section or sentence states, and the principle is the
+question for a case no sentence covers. A default the pattern does not follow
+is a finding. One the request set aside is not, and neither is one whose
+condition does not hold: a pattern for one person owes nothing under "For other
+people".

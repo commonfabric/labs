@@ -317,9 +317,10 @@ validation, or migration failure.
 
 [`pattern-defaults.md`](pattern-defaults.md) lists what a pattern does unless
 its author was asked otherwise, and ends with how to check a pattern against
-it. Report each default the pattern does not follow as `minor`, or `major` where
-the page says what is lost for good: a move with no verb, a result with no
-`[FS]`. A default the request set aside is not a finding; say which request.
+it. Report here what categories 13, 16 and 17 do not already cover, so one
+defect is one finding. Grade a default by what the page says its absence costs
+and who is left unable to reach the pattern. A default the request set aside,
+or whose stated condition does not hold, is not a finding; say which.
 
 ## Output Format
 
