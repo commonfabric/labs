@@ -963,6 +963,9 @@ export declare const VIEWS: "$VIEWS";
 // The suggestions a pattern offers: a list of row cells, each a card a host
 // may rank and draw beside the piece. `Suggestion` is a row's shape.
 export declare const SUGGESTIONS: "$SUGGESTIONS";
+// What members did in a pattern: a list of rows a host may tell the space's
+// other members about. `Activity` is a row's shape.
+export declare const ACTIVITY: "$ACTIVITY";
 
 /**
  * The size/representation spectrum a piece can be rendered at (CT-1321):
@@ -3534,7 +3537,8 @@ export interface BuiltInCompileAndRunState<T> {
  * `[NAME]` and `[TYPE]` label the piece; `[UI]`, `[TILE_UI]` and `[CHIP_UI]`
  * are its renderings; `[FS]` is its filesystem projection; `[VIEWS]` holds the
  * named groups it offers a host to draw natively; `[SUGGESTIONS]` holds the
- * cards it offers, one `Suggestion` cell each. Those are each
+ * cards it offers, one `Suggestion` cell each; `[ACTIVITY]` holds what its
+ * members did, one `Activity` row each. Those are each
  * `FactoryInput`-wrapped, so a reactive value (a `computed()`, a cell) is
  * accepted alongside a plain one. `[TESTS]` is the exception: it holds a
  * `TestStep[]` written out at build time, not a reactive value, so it is not
@@ -3565,6 +3569,7 @@ type ReservedOutput = {
   [TESTS]?: TestStep[];
   [VIEWS]?: FactoryInput<object>;
   [SUGGESTIONS]?: FactoryInput<ReadonlyCell<Suggestion>[]>;
+  [ACTIVITY]?: FactoryInput<Activity[]>;
 };
 
 /**
@@ -5860,6 +5865,24 @@ export type FsProjection =
     content: Record<string, unknown>;
   }
   | { type?: undefined; [key: string]: unknown };
+
+/**
+ * One thing a member did in a pattern, reported under `[ACTIVITY]` for a host
+ * to tell the space's other members: "claimed the Tuesday pickup".
+ *
+ * A row holds the pattern's words for the act and never who acted, because a
+ * pattern cannot be trusted to name the actor. The handler that performs the
+ * act pushes the row, and a pattern that types its rows
+ * `AuthoredByCurrentUser<Activity>` has the runtime label each one with the
+ * principal whose handler run wrote it. A host reads the actor from that
+ * label, and may drop a row that carries none.
+ */
+export interface Activity {
+  /** What was done, without who did it. */
+  body: string;
+  /** When it was done, by the clock of the handler that wrote the row. */
+  doneAt: FabricEpochNsec;
+}
 
 /**
  * One suggestion a pattern offers under `[SUGGESTIONS]`: a card a host may
