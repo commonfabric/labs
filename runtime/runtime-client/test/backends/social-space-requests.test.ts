@@ -770,7 +770,6 @@ describe("social-space requests", () => {
           link,
         }),
       ).toEqual({ space });
-      expect(served.calls.length).toBe(2);
       const fresh = (await processorAs(owner)).runtime;
       expect(await new ACLManager(fresh, space).get()).toMatchObject({
         [joiner.did()]: "WRITE",
@@ -778,6 +777,7 @@ describe("social-space requests", () => {
       });
       expect(spaceMemberListAt(fresh, fresh.edit(), space)?.principals)
         .toHaveProperty(joiner.did(), "WRITE");
+      expect(served.calls.length).toBe(2);
     });
 
     it("redeems nothing for a principal with an entry of its own beside the grant to every principal", async () => {
