@@ -189,20 +189,116 @@ Eight constraints follow:
 
 ## Design
 
-### Source and plan
+### What an author writes
 
-Authors write TypeScript and JSX. What a pattern may use is a defined
-language: records, arrays, optional values, strings and numbers through a
-pinned library, closures passed to operators, loops, and sub-patterns applied
-per row with their own state and handlers. A construct outside the language is
-a compile error that names the construct. The compiler never replaces one or
-leaves one out, and there is no second way to run a function it cannot lower.
-An existing pattern that uses something outside the language is rewritten.
+Authors write TypeScript and JSX, checked by the ordinary TypeScript compiler.
+Most of how a pattern reads stays as it is:
+
+- a pattern is a function of its inputs that returns its outputs, its verbs,
+  and a view;
+- a handler is a function of an event and of handles to state, with ordinary
+  records, arrays, and loops in its body;
+- a view is JSX, with the existing components and their bindings;
+- a sub-pattern is applied per row by mapping over rows;
+- state has one of the three scopes: space, user, or session.
+
+What changes is how state is declared. A pattern's state is not cells that
+hold documents, and a collection is not an array inside a cell with an element
+addressed by a derived key. A pattern declares _relations_:
+
+- A relation has a row type, a key, a scope, and labels. A handler reads a row
+  by its key, and puts or deletes a row. It does not edit a list.
+- A relation of statements is keyed by its issuer and by what the statement is
+  about, as [Data](#data) describes.
+- A derived value is a query on relations, written as a chain of methods. A
+  method that means what the array method of that name means keeps the name,
+  such as `filter` and `map`. One that does not has its own name: a window, a
+  group, a join.
+- A handle a pattern receives or returns is a reference to a row or to a
+  relation, with stated rights, where a cell handle is passed now.
+
+The declaration is explicit because the engine stores rows with keys, owners,
+and labels. If the source kept arrays in cells, the compiler would have to
+infer what a row is and what identifies it, and a wrong inference would change
+cost or meaning with no error.
+
+An invented example shows the shape. A bakery asks its tasters which flavors
+to make. Each taster rates each flavor at most once, and rating a flavor the
+same way twice withdraws the rating. The names of the declaring functions are
+placeholders that the language survey settles.
+
+```tsx
+// Shown for illustration only.
+interface Flavor { id: string; name: string }
+type Mark = "yes" | "maybe" | "no";
+
+// Rows the bakery owns, one per flavor.
+const Flavors = relation<Flavor>({ key: "id", scope: "space" });
+
+// Statements: each taster owns their own ratings, one per flavor.
+const Ratings = statements<{ flavor: Ref<Flavor>; mark: Mark }>({
+  about: "flavor",
+  scope: "space",
+});
+
+// A transaction. `issuer` is whoever sent the event.
+const rate = handler<{ flavor: Ref<Flavor>; mark: Mark }>(
+  ({ flavor, mark }, { issuer }) => {
+    const mine = Ratings.get({ issuer, flavor });
+    if (mine?.mark === mark) Ratings.delete(mine);
+    else Ratings.put({ flavor, mark });
+  },
+);
+
+export default pattern<{ title: string }>(({ title }, { viewer }) => {
+  // A query. The engine keeps it current; no code here runs per rating.
+  const tally = Ratings.groupBy((r) => r.flavor).aggregate((rs) => ({
+    yes: rs.count((r) => r.mark === "yes"),
+    no: rs.count((r) => r.mark === "no"),
+  }));
+  const board = Flavors
+    .leftJoin(tally)
+    .orderBy((f) => f.yes, "desc")
+    .window(50);
+
+  return {
+    rate,
+    [UI]: (
+      <section>
+        <h2>{title}</h2>
+        {board.map((flavor) => (
+          <FlavorCard
+            flavor={flavor}
+            mine={Ratings.get({ issuer: viewer, flavor })}
+            onRate={rate}
+          />
+        ))}
+      </section>
+    ),
+  };
+});
+```
+
+`FlavorCard` is a sub-pattern applied to each row of the window, and it may
+keep session state of its own. The key of `Ratings` is in its declaration, so
+the handler states no key and maintains no list, and the tally has no code
+that runs when a rating changes.
+
+What a pattern may use inside these functions is a defined language: records,
+arrays, optional values, strings and numbers through a pinned library,
+closures passed to operators, loops, and sub-patterns applied per row with
+their own state and handlers. A construct outside the language is a compile
+error that names the construct. The compiler never replaces one or leaves one
+out, and there is no second way to run a function it cannot lower. An existing
+pattern is rewritten to declare relations, and to avoid anything else outside
+the language.
 
 The language is settled by writing the hardest existing patterns in it first,
 and it grows when a pattern needs something that cannot be said. A pattern
 that has to encode a list as a string is a sign that the language is too
 small.
+
+### Source and plan
 
 The compiler is built on the existing transformer, because it needs the
 TypeScript type checker. It runs at build time and is not trusted. It
