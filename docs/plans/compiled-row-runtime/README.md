@@ -38,8 +38,8 @@ milestones 0 to 6.
       paired-worlds test starts here.
 - [ ] [M4 Views and demand](m4-views-and-demand.md). Incremental operators
       where a count requires them, parked and cold views, the change index,
-      text and vector search, the board and search workloads, and the server
-      read targets.
+      text and vector search, kept collections, the board and search
+      workloads, and the server read targets.
 - [ ] [M5 Rows that own state, and composition](m5-rows-and-composition.md).
       Sub-patterns per row, collections of instances, bindings and overrides,
       the room and Home workloads, and the choice of first screen.

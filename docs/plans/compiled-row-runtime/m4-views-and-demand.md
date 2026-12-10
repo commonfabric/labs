@@ -39,8 +39,9 @@ answers differently.
 4. M4.7 is done per operator, only where those counts show a need. M4.8's
    counts are taken again after each change of M4.7, and its final figures
    after the last.
-5. M4.9 and M4.10 start when M4.2 and M4.3 are merged, run at the same
+5. M4.9 and M4.10 start when M4.2 to M4.5 are merged, run at the same
    time, and report the search targets with M4.8's figures.
+6. M4.11 starts when M4.9 and M4.10 are merged.
 
 ## Work packages
 
@@ -196,13 +197,15 @@ answers differently.
 
 - [ ] **Goal.** `TextSearch` over a text index in FTS5: the tokenizer of
       the operation library registered with FTS5, tokens qualified by
-      contribution class, statistics per class, scores computed in the
-      core, the window kept by a heap, and a maintained search computed
-      again when a commit changes a class it reads.
-- **Needs.** M4.2 and M4.3.
+      part, statistics per part, scores computed in the core, the window
+      kept by a heap, a maintained search computed again when a commit
+      changes a part it reads, and searches over maps, filters by
+      equality, and unions read through the collection's index.
+- **Needs.** M4.2 to M4.5: windows, derived relations, a view's inputs
+  and invalidation, and demand.
 - **Read first.** Search: "Tokens", "Ranking", "The text index",
-  "Answering a text search", "The build". Store and commit: the schema,
-  retention.
+  "Answering a text search", "Computed collections", "The build". Store
+  and commit: the schema, retention.
 - **Files owned.** `runtime/core/oplib/src/tokenize/`,
   `runtime/core/store/src/search/`, the SQLite build's options, and the
   text search operator in `runtime/core/exec/`.
@@ -211,33 +214,61 @@ answers differently.
   text. FTS5 and sqlite-vec are compiled into the binary, and loading an
   extension from a file is compiled out. Every text index has
   `secure-delete` set.
-- **Tests.** T-SEARCH-1 for text, T-SEARCH-3, T-SEARCH-4, T-SEARCH-5 and
-  T-SEARCH-6 for text indexes, T-SEARCH-10, T-SEARCH-12, and T-SEARCH-13.
+- **Tests.** T-SEARCH-1 for text, T-SEARCH-2 for the tokenizer in both
+  builds, T-SEARCH-3, T-SEARCH-4, T-SEARCH-5 and T-SEARCH-6 for text
+  indexes, T-SEARCH-10, T-SEARCH-12, T-SEARCH-13, and T-SEARCH-15 for
+  text. M4.1's harness runs for every text search view of the search plan,
+  with its parks and wakes (T-VIEW-1).
 
 ### M4.10 Nearest search
 
 - [ ] **Goal.** `Nearest` over a vector index: the distance arithmetic of
       SEARCH-23 in the operation library, a scan of the memory image for a
-      loaded relation, a `vec0` table per call site with the contribution
-      class as its partition key for one that is not loaded, each
+      loaded relation, a `vec0` table per call site with the part as its
+      partition key for one that is not loaded, each
       candidate's distance computed again within the stated bound, and a
       maintained window.
-- **Needs.** M4.2, M4.3, and M0's search floors at many classes.
-- **Read first.** Search: "Vectors", "The build".
+- **Needs.** M4.2 to M4.5, and M0's search floors at many classes.
+- **Read first.** Search: "Vectors", "Computed collections", "The
+  build".
 - **Files owned.** `runtime/core/oplib/src/vector/`,
   `runtime/core/store/src/vectors/`, and the nearest operator in
   `runtime/core/exec/`.
 - **Rules.** There is no approximate index. A vector is overwritten with
   zeros before its row is removed from the index. If M0's floors showed
   that sqlite-vec misses the targets at many classes, and the owner chose
-  an ordinary table scanned by the core, this package builds that instead.
+  an ordinary table scanned by the core, this package builds that instead,
+  and its figures are printed beside F23 and not F20.
 - **Tests.** T-SEARCH-1 for nearest, T-SEARCH-5 and T-SEARCH-6 for vector
-  indexes, T-SEARCH-7, and T-SEARCH-10 for vectors.
+  indexes, T-SEARCH-7, T-SEARCH-10 for vectors, and T-SEARCH-15 for
+  nearest. M4.1's harness runs for every nearest view of the search plan,
+  with its parks and wakes (T-VIEW-1).
+
+### M4.11 Kept collections
+
+- [ ] **Goal.** A collection typed `Kept<T>` is a kept derived relation:
+      one row per element, keyed by the element's identity, updated in the
+      batch's transaction through the incremental form of each of its
+      operators, with text and vector indexes over it as over a stored
+      collection.
+- **Needs.** M4.3, M4.9, and M4.10.
+- **Read first.** Queries, views, and rules: derived relations,
+  incremental forms. Search: "Computed collections". Pattern language:
+  LANG-83.
+- **Files owned.** `runtime/core/exec/src/kept/`, and the kept relations'
+  tables in `runtime/core/store/`.
+- **Rules.** This package adds no incremental form. The compiler refuses
+  `Kept` over an operator that has none (LANG-83), and an operator gets one
+  through M4.7. Each kept relation is rebuilt from its source and compared
+  after every event of a generated sequence (VIEW-22).
+- **Tests.** T-SEARCH-16. M4.1's harness runs for every view over a kept
+  collection in the search plan (T-VIEW-1).
 
 ## Gate
 
 - M4.1 passes for every view in the Lunch Poll and Topics plans, in both
-  builds.
+  builds, and for every view in the search plan in the server build, which
+  is the only build with search (SEARCH-35).
 - The read targets hold on a first read with nothing cached, on a read
   after a relevant write, and on another viewer's first read.
 - Rows read, pages read, and bytes sent are flat across 100, 1,000, and
