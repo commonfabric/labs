@@ -294,7 +294,7 @@ export interface MultiRuntimeHarnessOptions {
       databasePath: string;
       databaseBytes: number;
       openSpaces: readonly string[];
-      openDatabaseFiles: readonly string[] | undefined;
+      openDatabaseFiles: readonly string[];
       seedServerPid: number;
       serverPid: number;
     }) => void | Promise<void>;
@@ -1257,7 +1257,7 @@ export class MultiRuntimeHarness {
           );
         }
         const openFiles = await openDatabaseFiles(fileServer.pid, databasePath);
-        if (openFiles?.length) {
+        if (openFiles.length) {
           throw new Error(`Cold start has open SQLite files: ${openFiles}`);
         }
         await coldFileServer.onColdStart?.({
