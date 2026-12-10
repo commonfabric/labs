@@ -2785,9 +2785,9 @@ export const piece = targetOptions(
 
 --expect makes the update conditional on the pattern a caller read ('cf piece
 inspect --pattern-identity --json' or 'cf piece getsrc --json' reports it): a
-piece on another pattern, when the update reads it or when it commits, is
-refused, writing nothing, with exit status 3. --json prints the update's
-receipt as JSON.`),
+piece on another pattern when the update reads it, or whose source any other
+write changes between that read and the commit, is refused, writing nothing,
+with exit status 3. --json prints the update's receipt as JSON.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
@@ -2846,7 +2846,7 @@ receipt as JSON.`),
   .option("--built-from <patternId:string>", BUILT_FROM_HELP)
   .option(
     "--expect <pattern:string>",
-    "Update only while the piece runs this pattern, as <identity>#<symbol>.",
+    "Update only while the piece runs this pattern, as <identity>#<symbol>, and no other write changes its source during the update.",
   )
   .option(
     "--check",

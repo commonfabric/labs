@@ -469,9 +469,12 @@ export function pinnedSourceMoved(
   if (pinned === undefined) return error;
   const message = describeFailure(error);
   if (!message.includes(PIECE_SOURCE_MOVED)) return error;
+  // The transaction compares the whole source state it read, so the piece
+  // may still be on the pinned pattern: say what is known, which is that
+  // another write landed.
   return new PieceSourceChangedError(
-    `The piece moved off ${pinned.identity}#${pinned.symbol} before the ` +
-      `change proved against it could commit.`,
+    `Another write changed the piece's source after this change read it on ` +
+      `${pinned.identity}#${pinned.symbol}, so the change did not commit.`,
   );
 }
 

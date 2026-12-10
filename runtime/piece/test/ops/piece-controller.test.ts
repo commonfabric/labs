@@ -426,7 +426,9 @@ describe("piece-controller", () => {
         pinned,
       );
       expect(translated).toBeInstanceOf(PieceSourceChangedError);
-      expect((translated as Error).message).toContain("moved off idA#Member");
+      expect((translated as Error).message).toContain(
+        "after this change read it on idA#Member",
+      );
     });
 
     it("leaves the same failure alone when the caller pinned nothing", () => {

@@ -1810,15 +1810,16 @@ A caller that wrote its change against the source it read pins the update to
 that source, so a piece another writer changed in between is left as it is.
 `--expect <identity>#<symbol>` names the pattern the piece must still run, as
 `cf piece inspect --pattern-identity --json` and `cf piece getsrc --json` report
-it (`patternIdentity` and `symbol`). The pin is checked when the update reads
-the piece and again inside the transaction that commits it, in this process or
-on a serving deployment alike, so a write that lands at any point after the
-caller's read is refused rather than written over. It covers the pattern alone:
-a write that leaves the pattern as it was, such as a detach, passes it. A
-refused update writes nothing, prints one line on stderr, and ends the command
-with exit status 3, as a refused `follow` does, so a script can tell it from a
-failure. `--check` takes the pin too, and refuses a piece off it with the same
-status.
+it (`patternIdentity` and `symbol`). When the update reads the piece, the pin is
+compared with the pattern it runs: a write between the caller's read and that
+point that left the pattern as it was, such as a detach, passes it. From that
+read until the update commits, any write to the piece's source refuses the
+update, even one that left the piece on the pinned pattern, since the
+transaction that commits compares all of the source state it read. Both hold in
+this process and on a serving deployment alike. A refused update writes nothing,
+prints one line on stderr, and ends the command with exit status 3, as a refused
+`follow` does, so a script can tell it from a failure. `--check` takes the pin
+too, and refuses a piece off it with the same status.
 
 `--json` prints the receipt on stdout as JSON in place of the success line:
 `piece`, `patternIdentity`, `symbol`, `revisionId`, `seq`, and `origin` when the
