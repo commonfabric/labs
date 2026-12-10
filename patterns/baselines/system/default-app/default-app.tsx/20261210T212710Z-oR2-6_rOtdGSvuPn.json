@@ -28,7 +28,15 @@
             "type": "boolean"
           },
           "mentionable": {
-            "$ref": "#/$defs/AnonymousType_3"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AnonymousType_3"
+              },
+              {
+                "properties": {},
+                "type": "object"
+              }
+            ]
           },
           "mentioned": {
             "$ref": "#/$defs/AnonymousType_3"
@@ -136,6 +144,13 @@
         ],
         "type": "object"
       },
+      "joinAsViewer": {
+        "asCell": [
+          "stream",
+          "opaque"
+        ],
+        "description": "Lists the sender in the space: adds the sender's own `#profile` to\n`participants` through `addParticipant`. Nothing is listed while that\nprofile is unresolved, so a host that admits its user to the space sends\nit when they join, on each open, and again while they are missing from\n`participants`."
+      },
       "members": {
         "description": "The members of the space (`memberSet()`): one for each principal its\naccess list names, sorted by DID, with the level the list grants them,\nand those of the profiles `participants` lists that are their own, each\nonce, in the order listed. The list's `\"*\"` entry adds no member, and a\nprofile counts toward no one when it is no one's, when its owner is not\non the list, when it is still loading, or when the reader can't read it.\nWhat the reader can read is the reader's own, so the value is derived for\neach reader, and is absent while the reader can't read the list. The\nstored value is computed when a running runtime reads it, so a reader of\nthe stored value alone can find it absent, or stale after the list\nchanges.",
         "items": {
@@ -172,6 +187,7 @@
       "addPiece",
       "participants",
       "addParticipant",
+      "joinAsViewer",
       "$UI"
     ],
     "type": "object"

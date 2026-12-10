@@ -24,6 +24,7 @@ import {
   cellRuntime,
   Console as RuntimeConsole,
   createSpaceRootIfAbsent,
+  DocumentLoadError,
   EntityId,
   entityIdFrom,
   type EntityIdListOptions,
@@ -47,6 +48,7 @@ import {
   type JSONSchema,
   KeepAsCell,
   knownPieceReleasedAt,
+  loadDocument,
   memoryHostNote,
   type MemorySpace,
   type Module,
@@ -122,9 +124,9 @@ import {
   PieceInputPathError,
 } from "./piece-input-path.ts";
 import {
-  type JoinVisitDecision,
-  joinVisitedRoomOf,
-} from "./join-visited-room.ts";
+  joinVisitedSpaceOf,
+  type SocialSpaceVisit,
+} from "./join-social-space.ts";
 import {
   type DeletionMarkDecision,
   markDeletedSpaceOf,
@@ -138,6 +140,7 @@ import { timePiecePhase } from "./piece-phase-timing.ts";
 import { ensurePrivateInboxOf } from "./private-inbox.ts";
 import { repairProfileRootsOf } from "./profile-space-root.ts";
 import { type ShareIntake, startShareIntakeOf } from "./share-intake.ts";
+import { spaceReadFailure } from "./space-access.ts";
 import { addPieceHandlerOf, compileProgram, instanceTx } from "./utils.ts";
 export {
   DEFAULT_APP_PATTERN_SOURCE,
@@ -199,6 +202,15 @@ export interface CreatePieceOptions {
   repository?: string;
   origin?: string;
   start?: boolean;
+}
+
+/**
+ * Returns whether `slot`, the cell a space cell's `defaultPattern` slot reads
+ * as, links no root: it holds neither contents nor a pattern identity.
+ */
+function rootSlotIsEmpty(slot: Cell<unknown>): boolean {
+  return slot.getRaw() === undefined &&
+    getPatternIdentityRef(slot) === undefined;
 }
 
 /**
@@ -634,27 +646,27 @@ export class PiecesController<T = unknown> {
    * transaction, so a caller can keep it: every read through it, or through a
    * cell made from it, returns what the replica holds at that read.
    * @returns The default pattern cell, or undefined if not set
+   * @throws When the replica holds no default pattern and the space's root
+   * could not be read, since a root that was not read would otherwise be
+   * reported as one that is not there: the space's read failure
+   * (`spaceReadFailure()`) or the terminal error of its session, and
+   * otherwise a `DocumentLoadError` for a failed load of the space cell or of
+   * the document its default pattern slot names.
    */
   async getDefaultPattern(
     open: boolean | PieceOpen = true,
   ): Promise<Cell<NameSchema> | undefined> {
     const { reconcile, start } = normalizePieceOpen(open);
-    const cell = await timePiecePhase(
-      "getDefaultPattern.spaceCell.sync",
-      () => this.#spaceCell.key("defaultPattern").sync(),
-    );
-    // The slot reads as a cell whether or not anything is linked there; an
-    // empty one holds neither contents nor a pattern identity.
-    const defaultPattern = cell.get();
-    await timePiecePhase(
-      "getDefaultPattern.defaultPattern.sync",
-      () => defaultPattern.sync(),
-    );
-    if (
-      defaultPattern.getRaw() === undefined &&
-      getPatternIdentityRef(defaultPattern) === undefined
-    ) {
-      return undefined;
+    let defaultPattern = await this.#readRootSlot();
+    if (rootSlotIsEmpty(defaultPattern)) {
+      // The replica holding no root is not the space having none: the reads
+      // above resolve the same way when they fail. So the documents are
+      // loaded in a way that reports a failure, and the slot is read again,
+      // since a load that failed above can succeed here.
+      await this.#confirmLoaded(this.#spaceCell);
+      defaultPattern = await this.#readRootSlot();
+      await this.#confirmLoaded(defaultPattern);
+      if (rootSlotIsEmpty(defaultPattern)) return undefined;
     }
     const openRoot = () =>
       timePiecePhase(
@@ -814,7 +826,11 @@ export class PiecesController<T = unknown> {
    * the root because an untagged export can also be derived.
    *
    * Reconcile before reading so a stale root is healed. Starting is also the
-   * fallback when the root has no stored registry or its passive open fails.
+   * fallback when the root has no stored registry or its passive open fails
+   * for a reason other than the space being unreadable.
+   *
+   * @throws The failure of the passive open, when the space or its root could
+   *   not be read: starting a root cannot repair that.
    */
   async getPieceRegistry(): Promise<Cell<Cell<unknown>[]>> {
     // Reconcile without starting so stored exports can be inspected without
@@ -827,6 +843,14 @@ export class PiecesController<T = unknown> {
         start: false,
       });
     } catch (error) {
+      // Starting the root repairs a root that could not be opened, and does
+      // nothing for one that could not be read. Storage builds some refusals
+      // anew on each report, so ask whether the space has a failure rather
+      // than whether this error is that failure.
+      if (
+        error instanceof DocumentLoadError ||
+        this.#unreadSpaceFailure() !== undefined
+      ) throw error;
       passiveError = error;
       pieceUpdateLogger.warn("passive-registry-open-failed", () => [
         "getPieceRegistry: passive default-root open failed; retrying with start",
@@ -2077,6 +2101,54 @@ export class PiecesController<T = unknown> {
   }
 
   /**
+   * Returns the failure that keeps this runtime from reading the space at
+   * all, or `undefined` when there is none: the failure `spaceReadFailure()`
+   * returns, or the terminal error of the space's session.
+   */
+  #unreadSpaceFailure(): Error | undefined {
+    return spaceReadFailure(this.runtime, this.#space) ??
+      this.runtime.storageManager.spaceSessionError?.(this.#space);
+  }
+
+  /**
+   * Helper for `getDefaultPattern()`, which syncs the space cell's
+   * `defaultPattern` slot and the document it names, and returns the cell the
+   * slot reads as. The slot reads as a cell whether or not anything is linked
+   * there, and both syncs resolve whether or not their loads succeeded.
+   */
+  async #readRootSlot() {
+    const slot = await timePiecePhase(
+      "getDefaultPattern.spaceCell.sync",
+      () => this.#spaceCell.key("defaultPattern").sync(),
+    );
+    const defaultPattern = slot.get();
+    await timePiecePhase(
+      "getDefaultPattern.defaultPattern.sync",
+      () => defaultPattern.sync(),
+    );
+    return defaultPattern;
+  }
+
+  /**
+   * Helper for `getDefaultPattern()`, which loads the document `cell` names
+   * and settles once it is confirmed present or absent.
+   *
+   * @throws The space's failure, as the storage manager reports it, when the
+   * space could not be read, whether that was known before the load or
+   * reported during it. Otherwise a `DocumentLoadError` when the load of this
+   * one document failed.
+   */
+  async #confirmLoaded(cell: Cell<unknown>): Promise<void> {
+    const unread = this.#unreadSpaceFailure();
+    if (unread !== undefined) throw unread;
+    try {
+      await loadDocument(this.runtime, cell);
+    } catch (error) {
+      throw this.#unreadSpaceFailure() ?? error;
+    }
+  }
+
+  /**
    * The refusal every root-replacing operation on an identity Home shares.
    *
    * A Home is created once, on its user's first open
@@ -2396,20 +2468,23 @@ export class PiecesController<T = unknown> {
   }
 
   /**
-   * Tells the identity's chat manager that the identity has joined the
-   * FabriChat room declared by `space`, when the space passes vetting, as
-   * `joinVisitedRoomOf()` says. This controller must be over the identity's
-   * Home space, and Home is brought up, created where it has no root, so a
-   * caller that must not create Home checks first that it exists.
+   * Joins the identity to `space`, a space it visits, as
+   * `joinVisitedSpaceOf()` says: Home lists a social space its catalog holds
+   * no entry for, and the identity's chat manager is told of the room the
+   * space declares. This controller must be over the identity's Home space,
+   * and Home is brought up, created where it has no root, so a caller that
+   * must not create Home checks first that it exists.
    *
-   * Resolves with what was decided, once any event is sent, which is before
-   * the manager has handled it. Rejects when Home cannot be brought up, or when
-   * reading what vetting needs fails other than by a refusal of access.
+   * Resolves with what came of it, once the join's calls have settled and any
+   * event is sent, which is before the manager has handled it. Rejects when
+   * Home cannot be brought up, when reading what vetting needs fails other
+   * than by a refusal of access, or when the host cannot tell the space's
+   * kind.
    */
-  async joinVisitedRoom(space: DID): Promise<JoinVisitDecision> {
+  async joinVisitedRoom(space: DID): Promise<SocialSpaceVisit> {
     this.#assertHomeSpace("join a visited room");
     const home = (await this.ensureDefaultPattern()).getCell();
-    return await joinVisitedRoomOf(
+    return await joinVisitedSpaceOf(
       this.runtime,
       home,
       this.runtime.userIdentityDID,

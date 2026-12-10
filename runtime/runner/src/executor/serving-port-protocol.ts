@@ -40,6 +40,7 @@ import type { RunEvent, RunIdentity } from "./run-beacon.ts";
 import type { ServedAclChangeData } from "./served-acl-change.ts";
 import type { SpaceServerPolicy } from "./space-server.ts";
 import type { ServingLoopCounters, ServingLoopStats } from "./stats.ts";
+import type { TeardownAddress } from "./thread-teardown.ts";
 import { LifecycleVerbFailure } from "./lifecycle-verb.ts";
 import type {
   LifecyclePhaseTiming,
@@ -161,6 +162,13 @@ export type ServingWorkerInit = {
   readonly route: string | undefined;
 
   /**
+   * The origins at which the worker's host lets a space's owner's site table
+   * place their spaces on their own toolshed
+   * (`ExecutorHostOptions.spaceHostOrigins`), as configured; absent, none.
+   */
+  readonly spaceHostOrigins?: readonly string[];
+
+  /**
    * Whether the worker's serving runtimes compile on the server's thread,
    * through `compiler.compile`, in the compile workers the process shares.
    * Absent or false, they compile where the worker's entry module says.
@@ -181,6 +189,21 @@ export type ServingWorkerInit = {
    * buffer crosses by reference. Absent, the worker marks nothing.
    */
   readonly runBeacon: SharedArrayBuffer | undefined;
+
+  /**
+   * The record the worker's engines write their SQLite connections into
+   * (`@commonfabric/memory/sqlite/connection-ledger`), which the pool reads
+   * once the worker's thread has been torn down and closes what it still
+   * names. Absent, the worker records nothing.
+   */
+  readonly connectionLedger?: SharedArrayBuffer;
+
+  /**
+   * Where the worker connects first, so that the pool learns when its thread
+   * has been torn down (`thread-teardown.ts`). Absent, the pool does not
+   * learn it, and closes none of the worker's connections.
+   */
+  readonly teardown?: TeardownAddress;
 };
 
 /** A compile `compiler.compile` ran, as its answer crosses. */
@@ -263,6 +286,7 @@ export type PlaneRequests = {
       excludePrincipal: string | undefined;
       epoch: string;
       running: string[] | undefined;
+      scoped: string[] | undefined;
     };
     result: Awaited<ReturnType<Server["judgeCurrencyRoots"]>>;
   };
@@ -398,6 +422,12 @@ export type BridgeRequests = {
        * replaced it.
        */
       heapSizeLimit: number;
+
+      /**
+       * Whether the worker holds a connection to the teardown watch the init
+       * named, without which the pool never hears the worker's thread end.
+       */
+      teardownHeld: boolean;
     };
   };
 

@@ -113,6 +113,7 @@
     "./executor/serving-memory-server.deno": "./src/executor/serving-memory-server.deno.ts",
     "./executor/serving-loop-diagnostics": "./src/executor/serving-loop-diagnostics.ts",
     "./executor/serving-runtime": "./src/executor/serving-runtime.ts",
+    "./executor/owner-space-hosts": "./src/executor/owner-space-hosts.ts",
     "./executor/space-server": "./src/executor/space-server.ts",
     "./executor/serving-worker-host": "./src/executor/serving-worker-host.ts",
     "./executor/serving-worker-main": "./src/executor/serving-worker-main.ts",

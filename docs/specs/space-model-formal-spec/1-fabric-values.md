@@ -3869,7 +3869,7 @@ registrations. A caller needing classes of its own extends what this returns.
 | 〃 | `ProblematicValue` | `Problematic@1` | Fixed tag of its own; the preserved tag rides inside the state, since it need not be a tag (Section 3.2). |
 | `registerPrimitive` | `BigIntCodec` (`bigint`) | `BigInt@1` | Encodes as unpadded base64url of minimal two's complement big-endian bytes. Standalone codec in `codec-json/` — no owned class to host a codec getter. |
 | 〃 | `SpecialNumberCodec` (`number`) | `SpecialNumber@1` | Catches `-0` / `NaN` / `±Infinity`; finite numbers fall to self-representation. |
-| 〃 | `SymbolCodec` (`symbol`) | `Symbol@1` | Registry-interned symbols only; an uninterned symbol matches no codec and is correctly unencodable. |
+| 〃 | `SymbolCodec` (`symbol`) | `Symbol@1` | Registry-interned symbols only, whose key is at most 1,024 code points (`3-json-encoding.md` Section 3); an uninterned symbol, or one whose key is longer, matches no codec and is correctly unencodable. |
 | 〃 | `UndefinedCodec` (`undefined`) | `Undefined@1` | Stateless; state is `null`. |
 | `registerSelfRep` | `null`, `boolean`, `number`, `string` | _(none)_ | Self-representing: emitted as-is. `number` is registered both ways; the codec is tried first. |
 
@@ -3909,6 +3909,16 @@ The encoding act's walk processes the `FabricValue` tree:
    `3-json-encoding.md`.
 
 Circular references are detected via a `Set<object>` tracked during the walk.
+
+Every refusal the walk makes, and every refusal a codec's `encode()` makes of a
+value whose present state the format cannot write down, throws an
+`UnencodableValueError` (`codec-common/`). Its `kind` names what was refused —
+`cycle`, `no-codec`, `reserved-record-key`, `record-key-too-long`, or
+`unwritable-state` — and its `name` is `UnencodableValueError`. The value
+itself is not kept on the error. A refusal is a property of the value and the
+format, so encoding the same value again is refused again, which is what lets a
+caller tell it from a transient failure. Unlike a decode, an encode has no
+lenient setting: the value is a local caller's own, not data off a channel.
 
 #### The decode walk (`decodeValue()`)
 

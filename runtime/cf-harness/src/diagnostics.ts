@@ -824,7 +824,8 @@ const classifyWebFetchToolFailure = (
   output: unknown,
   at: string,
 ): HarnessFailureRecord | undefined => {
-  if (!isWebFetchToolErrorOutput(output)) {
+  // A withheld outcome is not a failure; its denial is recorded instead.
+  if (!isWebFetchToolErrorOutput(output) || output.code === "withheld") {
     return undefined;
   }
   return createHarnessFailureRecord({
@@ -867,7 +868,7 @@ const classifySkillResourceToolFailure = (
 };
 
 const fileFailureKindForCode = (
-  code: StructuredFileToolErrorCode,
+  code: Exclude<StructuredFileToolErrorCode, "withheld">,
 ): HarnessFailureKind => {
   switch (code) {
     case "file_not_found":
@@ -890,7 +891,10 @@ const classifyStructuredFileToolFailure = (
   output: unknown,
   at: string,
 ): HarnessFailureRecord | undefined => {
-  if (!isStructuredFileToolErrorOutput(output)) {
+  // A withheld outcome is not a failure; its denial is recorded instead.
+  if (
+    !isStructuredFileToolErrorOutput(output) || output.error.code === "withheld"
+  ) {
     return undefined;
   }
   return createHarnessFailureRecord({

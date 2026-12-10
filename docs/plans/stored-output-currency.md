@@ -395,8 +395,9 @@ finds only what the replica holds; a root whose sync fails is loaded in the
 same pass. A commit admitted while the
 judgment ran leaves it to be loaded at once. Under `record` it is loaded.
 `currency.plainRoots` counts such roots under every mode. A root demanded
-at a scope narrower than the space is not judged so and is loaded, since its
-load reads the instance at that scope before the space's.
+at a scope narrower than the space is never plain, since its load reads the
+instance at that scope before the space's; "A root narrower than the
+space", below, says how it is judged.
 
 Since no load of a plain root starts a piece, whether its stored value is
 current changes nothing the loop does for it, and the judgment does not
@@ -472,6 +473,75 @@ id. A piece that owns an id under two programs keeps the lower value, and
 so does one that owns and writes it. A row stored as `1` keeps refusing
 until the piece's next record, which the start it causes takes, so a store
 whose records name no such cells needs no new epoch.
+
+### A root narrower than the space
+
+A session can demand, as a root, a document each user or each session holds
+an instance of: the document a wish keeps what it found in, which a
+computation of the piece writes at the user's key, and a per-session cell
+the piece owns are two. A `computed:` root of that kind is judged as the
+piece that derives it, as above. Any other is judged as the one piece the
+index records as writing it or as owning it as a cell owed a default
+(`selectCurrencySoleOwner()`, over the rows of `currency_write` for its id),
+and as no piece, which is counted `no-record` and loaded, where the records
+of none or of several name it. A result document that is itself narrower
+than the space has no write row, so a root that names one is loaded.
+
+The record is used, and not a back-link, because a structure load of such a
+root does not read the instance that is demanded. The load reads the root
+under the serving identity, so it reads `user:<serving identity>` or the
+serving runtime's own session instance, and then the space's instance
+(`#attemptStructureLoad()`). Where neither holds a back-link or a pattern
+pointer the load starts nothing and parks the root, which is the usual
+outcome. Where the serving identity's instance holds a back-link the load
+starts that piece, for whichever viewer demands the root. A run with no
+demander leaves such an instance: it writes each document a user holds an
+instance of at `user:<serving identity>`.
+
+The judgment itself is the one "What the demand pass does with it" gives,
+with the root's piece in the place of the piece its back-links lead to. The
+root's instance for each viewer who demands it is one of the demand rows,
+so the piece passes only where each such instance is answered for:
+
+- a written instance by a vouch row in the slice at that viewer's key,
+  which only a clean run made for that viewer leaves. A returning user
+  holds one. A user who has not visited holds none, and neither does a new
+  session for a document written at a session's key, so either is refused
+  as `unvouched-instance` and the root is loaded. Every page load is a new
+  session, so a written document at a session's key is not served to it;
+- an owned instance by a live document at that viewer's key, or by nothing
+  where the cell's default is a scalar, which an absent instance reads as.
+  A new session's root of such a cell passes.
+
+Rows are filed by slice, so no other viewer's row answers for an instance.
+A row a run with no demander left is in the serving identity's slice, and
+the serving identity's sessions are left out of the demand rows, so that
+row passes no root for a viewer. A piece that is marked, of another epoch,
+or stale upstream refuses or holds the root as it does its own result
+document, and a change to its pattern pointer marks every slice of it.
+
+What the judgment reads is the index and, for an owned instance, whether
+the store holds a live document at the row's key. It reads no document's
+value under any identity. Under `skip` and `start-upstream` a root that
+passes is left unloaded, so the serving identity's instance and the space's
+are not read for it, where a load reads both. Under `record` it is counted
+and loaded. A root that is refused is loaded in every mode. The cost is one
+indexed lookup in `currency_write` for each such root id, in the request
+that judges the pass's other roots.
+
+A root that is refused is loaded, and that load starts the piece only where
+it finds a back-link, as above. The piece's own result document is usually
+demanded by the same session, and is refused with it, which is what starts
+the piece.
+
+The memory server returns one finding for an id, and judges an id named as
+demanded narrower than the space by its one recorded writer whichever key
+asked. So where a pass holds a root that is no `computed:` document at the
+space's scope and another of the same id narrower, the loop
+(`StoreCurrency.judge()`) leaves the narrower one out of the request: the id
+is judged at the space's scope, by its back-links, and the narrower root is
+loaded. A `computed:` id is judged the same way at either scope, and both
+its roots take the one finding.
 
 ### Starting what is stale upstream
 
@@ -1278,7 +1348,9 @@ each row.
   are overwritten in place per slice of a piece; its rows are written by the memory
   server on a serving host's request, outside the wave's transaction.
 - §1: a demand for a recorded, clean piece loads nothing, which is a rule for
-  which pieces start.
+  which pieces start. A root demanded narrower than the space that is no
+  `computed:` document is judged as the one piece recorded as writing or
+  owning it.
 - §3e: the serving runtime follows a piece's origin before its first start
   of the piece in a tenure, and before it first leaves a root that rests on
   the piece unstarted.
@@ -1401,6 +1473,13 @@ each row.
   writer's inputs refuses that root and its start runs the writer. Where
   neither is demanded, a client reads what the store holds of the document,
   with the index or without it.
+- **A root narrower than the space is served only through its one recorded
+  writer.** A document two recorded pieces write or own, one no record
+  names, and a result document that each viewer holds an instance of are
+  loaded as with no index, and that load starts a piece only where the
+  serving identity's instance or the space's holds a back-link or a pattern
+  pointer. A written document at a session's key is refused for every new
+  session, since only a run for that session vouches for it.
 - **Three kinds of piece the scheduler holds no node of have no record.** A
   piece with a node is recorded from its nodes, whatever its program. Of those
   with none, these are not recorded: a piece whose result document is narrower
@@ -1619,7 +1698,8 @@ of which exist:
     a lift writes whose recorded writer is marked and a document the space
     holds no instance of; loads it once a client commits to it, and at once
     where that commit was admitted while the judgment ran; and loads a root
-    demanded at a narrower scope (`space-server-currency.test.ts`).
+    demanded at a narrower scope that no record writes
+    (`space-server-currency.test.ts`).
 
 For marking by path. Tests 30 to 36 exist in
 `runtime/memory/test/v2-currency-index.test.ts`, under "marking by path",
@@ -1693,6 +1773,32 @@ For the serving loop, in `space-server-currency.test.ts`:
     is current, and starts when an input of that piece changed. A piece
     whose computation reads the results of map elements with no computation
     of their own is stored clean and left unstarted.
+
+For a root narrower than the space:
+
+43. A root named as demanded narrower than the space that is no `computed:`
+    document is judged as the one piece recorded as writing or owning it.
+    It passes where the demanding user's slice vouches for that user's
+    instance, and where an owned cell with a scalar default has no instance
+    for the session. It is refused as `unvouched-instance` where only
+    another user's slice, the serving identity's, or an earlier session's
+    vouches, and for every session where one of two demanding users holds
+    no vouch row; as `absent-owned` for an owned cell with no scalar
+    default and no instance; as `marked` once an input of the piece changed
+    or its pattern pointer moved; and as `no-record` where two pieces write
+    it, where none does whatever its space instance links back to, and
+    where it is a piece's own result document. It is never plain
+    (`runtime/memory/test/v2-server-currency.test.ts`).
+44. Under `skip`, with a piece whose wish keeps a document for each user,
+    a run of it under the serving identity with no demander, and a record
+    of a first user's visit: the next tenure leaves the piece unstarted for
+    that user, where a load of the root would read the serving identity's
+    instance and start it. A user who has not visited starts it, and that
+    user's slice is then stored clean. A change to the returning user's home
+    space, a move of the piece's pattern pointer, and an event to its stream
+    each start it (`space-server-currency-wish.test.ts`). A new session's
+    root of a per-session cell with a scalar default is left unloaded with
+    its piece (`space-server-currency.test.ts`).
 
 ## Related
 

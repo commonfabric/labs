@@ -13,6 +13,7 @@ import {
   failureHint,
   initialLLMUrl,
   LLMClient,
+  type LLMRequestSigner,
   LLMStreamError,
   loadConversationFixture,
   loadConversationFixtureFile,
@@ -847,18 +848,22 @@ describe("setLLMResponder()", () => {
     schema: { type: "object" as const },
   };
 
-  it("hands every request, its callback, and its signal to the responder", async () => {
+  it("hands every request, its callback, its signal, and its options to the responder", async () => {
     const seen: unknown[] = [];
     const signal = new AbortController().signal;
     const partials: string[] = [];
+    const options = {
+      endpoint: "http://127.0.0.1:9/api/ai/llm",
+      sign: () => Promise.resolve(new Headers()),
+    };
     setLLMResponder({
-      sendRequest(request, callback, abortSignal) {
-        seen.push(request, abortSignal);
+      sendRequest(request, callback, abortSignal, opts) {
+        seen.push(request, abortSignal, opts);
         callback?.("so far");
         return Promise.resolve({ role: "assistant", content: "hi", id: "r" });
       },
-      generateObject(request, abortSignal) {
-        seen.push(request, abortSignal);
+      generateObject(request, abortSignal, opts) {
+        seen.push(request, abortSignal, opts);
         return Promise.resolve({ object: { answered: true } });
       },
     });
@@ -867,12 +872,20 @@ describe("setLLMResponder()", () => {
         request,
         (text) => partials.push(text),
         signal,
+        options,
       );
       const object = await client.generateObject(objectRequest, signal);
       expect(reply.content).toBe("hi");
       expect(object.object).toEqual({ answered: true });
       expect(partials).toEqual(["so far"]);
-      expect(seen).toEqual([request, signal, objectRequest, signal]);
+      expect(seen).toEqual([
+        request,
+        signal,
+        options,
+        objectRequest,
+        signal,
+        undefined,
+      ]);
     } finally {
       setLLMResponder(undefined);
     }
@@ -1238,6 +1251,56 @@ describe("LLMClient over HTTP", () => {
     expect(sent.map(({ url }) => url)).toEqual([
       "http://127.0.0.1:10/api/ai/llm",
       "http://127.0.0.1:10/api/ai/llm/generateObject",
+    ]);
+  });
+
+  it("sends the headers a call's signer returns for the request it is about to send", async () => {
+    disableMockMode();
+    const { client, sent } = clientAnswering(() =>
+      Response.json({ object: {}, role: "assistant", content: "" })
+    );
+    const endpoint = "http://127.0.0.1:10/api/ai/llm";
+    const signed: { url: string; method: string; body: string }[] = [];
+    const sign: LLMRequestSigner = ({ url, method, headers, body }) => {
+      signed.push({ url: url.href, method, body });
+      const result = new Headers(headers);
+      result.set("Proof", `for ${url.pathname}`);
+      return Promise.resolve(result);
+    };
+
+    await client.sendRequest(textRequest, undefined, undefined, {
+      endpoint,
+      sign,
+    });
+    await client.generateObject(objectRequest, undefined, { endpoint, sign });
+
+    expect(signed).toEqual([
+      { url: endpoint, method: "POST", body: JSON.stringify(textRequest) },
+      {
+        url: `${endpoint}/generateObject`,
+        method: "POST",
+        body: JSON.stringify(objectRequest),
+      },
+    ]);
+    expect(sent.map(({ init }) => new Headers(init?.headers).get("Proof")))
+      .toEqual(["for /api/ai/llm", "for /api/ai/llm/generateObject"]);
+    expect(sent.map(({ init }) => init?.body)).toEqual(
+      signed.map(({ body }) => body),
+    );
+  });
+
+  it("sends a call without a signer with its JSON content type alone", async () => {
+    disableMockMode();
+    const { client, sent } = clientAnswering(() =>
+      Response.json({ role: "assistant", content: "hi" })
+    );
+
+    await client.sendRequest(textRequest, undefined, undefined, {
+      endpoint: "http://127.0.0.1:10/api/ai/llm",
+    });
+
+    expect([...new Headers(sent[0].init?.headers)]).toEqual([
+      ["content-type", "application/json"],
     ]);
   });
 

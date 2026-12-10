@@ -286,7 +286,8 @@ describe("fabrichat-join", () => {
     // add control offers the person from their chats. The manager's views read
     // no room's roster until a picker of the people is opened, so the group
     // control lists the person once the adder asks for the people from their
-    // chats (#10040).
+    // chats (#10040), and the room's add control lists them once the adder
+    // opens its picker.
     const secondTitle = "Added team";
     await openChatManager(firstShell, adderIdentity);
     await clickButtonWithExactText(adder, "Add people from your chats");
@@ -296,6 +297,7 @@ describe("fabrichat-join", () => {
     await waitForSettledText(adder, "#fabrichat-rooms", secondTitle);
     const secondRoomId = await clickCellLink(adder, secondTitle);
     const secondRoomView = await waitForPieceSelected(adder, secondRoomId);
+    await clickButtonWithExactText(adder, "Add people from your chats");
     await waitForSettledText(
       adder,
       "#fabrichat-add-member-people",

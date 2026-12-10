@@ -1,6 +1,7 @@
 import { assertEquals } from "@std/assert";
 import { expect } from "@std/expect";
-import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import { parseIfcLabel } from "@commonfabric/runner/cfc";
 import { describe, it, test } from "@commonfabric/test-support/test";
 
 import {
@@ -82,12 +83,13 @@ test("cfcResultFromRunscSidecar observes a public taint and withholds a confiden
     "c1",
     command,
   );
+  // runsc's own atom has no meaning to the runner, so the label is unread.
   assertEquals(secret.stdout.policy, "opaque");
   assertEquals(secret.stderr.policy, "opaque");
   assertEquals(secret.exitCode.policy, "opaque");
   assertEquals(secret.stdout.label, label);
   if (secret.stdout.policy === "opaque") {
-    assertEquals(secret.stdout.byteLength, 4);
+    assertEquals(secret.stdout.byteLength, undefined);
   }
   assertEquals(
     secret.diagnostics?.[0]?.details?.runscTaint,
@@ -126,15 +128,16 @@ test("cfcResultFromRunscSidecar denies a malformed taint rather than reading it 
 
 // ---------------------------------------------------------------------------
 // The verdict table: every row names the verdict for the direct runsc driver.
-// Beside an `xattrJSON` object the driver requires runsc's own spelling of
-// the empty label in `string`.
+// Beside an `xattrJSON` object the driver requires `string`, when present, to
+// agree with it.
 // ---------------------------------------------------------------------------
 
 type Verdict = "observed" | "opaque" | "denied";
 
 const EMPTY = "{conf: ⊤, integ: ∅}";
 const ALICE = "{conf: User(did:key:alice), integ: ∅}";
-const aliceAtom = { subject: "did:key:alice" };
+const aliceAtom = { type: CFC_ATOM_TYPE.User, subject: "did:key:alice" };
+const bobAtom = { type: CFC_ATOM_TYPE.User, subject: "did:key:bob" };
 
 interface VerdictRow {
   name: string;
@@ -158,16 +161,23 @@ const VERDICT_TABLE: VerdictRow[] = [
   same("what runsc writes for a confidential result", {
     string: ALICE,
     xattrJSON: { confidentiality: [aliceAtom] },
-  }, "opaque"),
+  }, "observed"),
   same("an integrity claim alone", {
     string: "{conf: ⊤, integ: {did:key:bob}}",
-    xattrJSON: { integrity: [{ subject: "did:key:bob" }] },
-  }, "opaque"),
+    xattrJSON: { integrity: [bobAtom] },
+  }, "observed"),
+  same("a clause of alternatives", {
+    string: "{conf: User(did:key:alice) ∨ User(did:key:bob), integ: ∅}",
+    xattrJSON: { confidentiality: [{ anyOf: [aliceAtom, bobAtom] }] },
+  }, "observed"),
   same("empty arrays written out", {
     string: EMPTY,
     xattrJSON: { confidentiality: [], integrity: [] },
   }, "observed"),
   same("the xattr form alone, empty", { xattrJSON: {} }, "observed"),
+  same("the xattr form alone, confidential", {
+    xattrJSON: { confidentiality: [aliceAtom] },
+  }, "observed"),
 
   // No representation at all, or one of the wrong type: denied.
   same("an empty taint", {}, "denied"),
@@ -177,14 +187,14 @@ const VERDICT_TABLE: VerdictRow[] = [
   same("a number string", { string: 5, xattrJSON: {} }, "denied"),
   same("a number string alone", { string: 7 }, "denied"),
 
-  // The string form alone is never public, whatever it spells.
+  // The string form alone is never readable, whatever it spells.
   same("the empty spelling with no xattrJSON", { string: EMPTY }, "opaque"),
   same("an empty string alone", { string: "" }, "opaque"),
   same("a whitespace string alone", { string: "  \n" }, "opaque"),
   same("a bare-braces string alone", { string: "{}" }, "opaque"),
   same("a tainted string alone", { string: ALICE }, "opaque"),
 
-  // Both forms present: a blank string is never public.
+  // Both forms present: a blank string never agrees.
   same(
     "an empty string beside an empty xattr",
     { string: "", xattrJSON: {} },
@@ -195,23 +205,27 @@ const VERDICT_TABLE: VerdictRow[] = [
     { string: " \t\n", xattrJSON: {} },
     "opaque",
   ),
+  same("an empty string beside a tainted xattr", {
+    string: "",
+    xattrJSON: { confidentiality: [aliceAtom] },
+  }, "opaque"),
 
   // Both forms present and they disagree: withheld.
-  {
-    name: "a tainted string beside an empty xattr",
-    cfcTaint: { string: ALICE, xattrJSON: {} },
-    direct: "opaque",
-  },
-  {
-    name: "an unfamiliar spelling beside an empty xattr",
-    cfcTaint: { string: "{conf: public, integ: empty}", xattrJSON: {} },
-    direct: "opaque",
-  },
-  {
-    name: "the empty spelling, padded, beside an empty xattr",
-    cfcTaint: { string: ` ${EMPTY}\n`, xattrJSON: {} },
-    direct: "opaque",
-  },
+  same(
+    "a tainted string beside an empty xattr",
+    { string: ALICE, xattrJSON: {} },
+    "opaque",
+  ),
+  same(
+    "an unfamiliar spelling beside an empty xattr",
+    { string: "{conf: public, integ: empty}", xattrJSON: {} },
+    "opaque",
+  ),
+  same(
+    "the empty spelling, padded, beside an empty xattr",
+    { string: ` ${EMPTY}\n`, xattrJSON: {} },
+    "opaque",
+  ),
   same("the empty spelling beside a tainted xattr", {
     string: EMPTY,
     xattrJSON: { confidentiality: [aliceAtom] },
@@ -247,7 +261,40 @@ const VERDICT_TABLE: VerdictRow[] = [
     xattrJSON: { confidentiality: [], integrity: 0 },
   }, "denied"),
 
-  // Keys runsc does not write: not evidence of an empty label.
+  // Arrays whose items are not atoms the runner reads: withheld.
+  same("an atom with no type", {
+    string: ALICE,
+    xattrJSON: { confidentiality: [{ subject: "did:key:alice" }] },
+  }, "opaque"),
+  same("a bare string clause", {
+    string: ALICE,
+    xattrJSON: { confidentiality: ["did:key:alice"] },
+  }, "opaque"),
+  same("one of runsc's own atoms", {
+    string: ALICE,
+    xattrJSON: {
+      confidentiality: [{
+        subject: "did:key:alice",
+        type: "gvisor.dev/gvisor/cfc/atom",
+        typeCode: 1,
+      }],
+    },
+  }, "opaque"),
+  same("runsc's own spelling of a clause of alternatives", {
+    string: "{conf: User(did:key:alice) ∨ User(did:key:bob), integ: ∅}",
+    xattrJSON: {
+      confidentiality: [{
+        anyOf: [aliceAtom, bobAtom],
+        type: "gvisor.dev/gvisor/cfc/anyOf",
+      }],
+    },
+  }, "opaque"),
+  same("a readable clause beside an unreadable one", {
+    string: ALICE,
+    xattrJSON: { confidentiality: [aliceAtom, { subject: "x" }] },
+  }, "opaque"),
+
+  // Keys runsc does not write: not evidence of any label.
   same("unfamiliar keys with empty values", {
     string: EMPTY,
     xattrJSON: { conf: [], labels: {} },
@@ -268,14 +315,21 @@ const VERDICT_TABLE: VerdictRow[] = [
     string: EMPTY,
     xattrJSON: { extra: { inner: [{ subject: "x" }] } },
   }, "opaque"),
+  same("an unfamiliar key beside a confidential label", {
+    string: ALICE,
+    xattrJSON: { confidentiality: [aliceAtom], extra: [] },
+  }, "opaque"),
 ];
 
-const verdictOf = (cfcTaint: unknown): Verdict => {
-  const r = cfcResultFromRunscSidecar(
+const resultOf = (cfcTaint: unknown) =>
+  cfcResultFromRunscSidecar(
     { version: 1, containerId: "c1", cfcTaint },
     "c1",
     command,
   );
+
+const verdictOf = (cfcTaint: unknown): Verdict => {
+  const r = resultOf(cfcTaint);
   // The three channels always carry one verdict between them.
   assertEquals(r.stderr.policy, r.stdout.policy);
   assertEquals(r.exitCode.policy, r.stdout.policy);
@@ -290,56 +344,6 @@ test("cfcResultFromRunscSidecar verdict table, direct runsc driver", () => {
       `${row.name}: ${JSON.stringify(row.cfcTaint)}`,
     );
   }
-});
-
-// The oracle for "never more permissive" than the reading cf-harness once
-// took of a result (blob d972ceeff), kept as that code and not tracking the
-// parser's.
-const mainHasNonEmptyXattrValue = (value: unknown): boolean => {
-  if (Array.isArray(value)) {
-    return value.length > 0;
-  }
-  if (isObjectNotArray(value)) {
-    return Object.values(value).some(mainHasNonEmptyXattrValue);
-  }
-  return value !== undefined && value !== null;
-};
-const mainIsPublicRunscTaint = (
-  taint: { string?: unknown; xattrJSON?: unknown },
-): boolean => {
-  if (isObjectNotArray(taint.xattrJSON)) {
-    return !Object.values(taint.xattrJSON).some(mainHasNonEmptyXattrValue);
-  }
-  const stringValue = typeof taint.string === "string"
-    ? taint.string.trim()
-    : "";
-  return stringValue.length === 0 || stringValue === "{}";
-};
-
-test("cfcResultFromRunscSidecar observes nothing main withheld", () => {
-  let observedRows = 0;
-  let mainPublicRows = 0;
-  for (const row of VERDICT_TABLE) {
-    const mainPublic = mainIsPublicRunscTaint(
-      row.cfcTaint as { string?: unknown; xattrJSON?: unknown },
-    );
-    if (mainPublic) mainPublicRows++;
-    if (verdictOf(row.cfcTaint) === "observed") {
-      observedRows++;
-      assertEquals(
-        mainPublic,
-        true,
-        `${row.name}: observed where main withheld`,
-      );
-    }
-  }
-  // The property is only worth something if the table holds both kinds of
-  // row: shapes main withheld (which could be wrongly observed) and shapes
-  // that are observed at all.
-  assertEquals(observedRows > 0, true);
-  assertEquals(mainPublicRows < VERDICT_TABLE.length, true);
-  // The row the move got wrong: main withheld it, the moved parser showed it.
-  assertEquals(mainIsPublicRunscTaint({ string: EMPTY }), false);
 });
 
 test("cfcResultFromRunscSidecar names the container id in a mismatch", () => {
@@ -372,6 +376,45 @@ test("cfcResultFromRunscSidecar carries the readable part of a withheld label", 
 
 describe("runsc-cfc-result", () => {
   describe("cfcResultFromRunscSidecar()", () => {
+    it("reports a confidential result's text and exit status as observed, under the label it parses", () => {
+      const r = cfcResultFromRunscSidecar(
+        {
+          version: 1,
+          containerId: "c1",
+          cfcTaint: {
+            string: ALICE,
+            xattrJSON: { confidentiality: [aliceAtom] },
+          },
+        },
+        "c1",
+        { stdout: "out\n", stderr: "err\n", exitCode: 3 },
+      );
+      const label = { confidentiality: [aliceAtom] };
+      expect(r.stdout).toEqual({
+        channel: "stdout",
+        policy: "observed",
+        label,
+        segments: [{ text: "out\n", label, offset: 0, byteLength: 4 }],
+      });
+      expect(r.stderr).toMatchObject({ policy: "observed", label });
+      expect(r.exitCode).toEqual({ policy: "observed", label, value: 3 });
+    });
+
+    it("gives every observed row of the table exactly the label its xattr parses as", () => {
+      // A consumer decides by fitting this label, so no clause may be lost.
+
+      let observedRows = 0;
+      for (const row of VERDICT_TABLE) {
+        const r = resultOf(row.cfcTaint);
+        if (r.stdout.policy !== "observed") continue;
+        observedRows++;
+        const { xattrJSON } = row.cfcTaint as { xattrJSON: unknown };
+        expect(r.stdout.label).toEqual(parseIfcLabel(xattrJSON));
+        expect(r.exitCode.label).toEqual(r.stdout.label);
+      }
+      expect(observedRows).toBeGreaterThan(1);
+    });
+
     it("denies a result whose container id is not a string, naming the actual id as empty", () => {
       for (const containerId of [undefined, 42, ["c1"]]) {
         const r = cfcResultFromRunscSidecar(

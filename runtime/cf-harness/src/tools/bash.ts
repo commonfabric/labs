@@ -7,11 +7,6 @@ import type {
 } from "@commonfabric/runner/cfc";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import {
-  BASH_COMMAND_DENIED_EXIT_CODE,
-  BASH_COMMAND_DENIED_PREFIX,
-  validateBashCurlCommand,
-} from "./bash-curl-policy.ts";
-import {
   commandWithFinalWorkingDirectoryMarker,
   cwdMarkerForOutput,
   extractFinalWorkingDirectory,
@@ -26,12 +21,13 @@ import {
 } from "../sandbox/types.ts";
 import { SandboxPathEscapeError } from "../sandbox/errors.ts";
 import { escapeForOperatorLog } from "../operator-log.ts";
-import type { HarnessToolDefinition } from "./types.ts";
+import { disposeCfcSandboxResult } from "../cfc-observation-policy.ts";
+import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
 // Two RECOVERABLE tool errors the model itself can fix: it passed a `cwd`
-// outside the sandbox, or its command overran the time budget. Like the
-// curl-denied branch below, bash surfaces each as an ordinary failed
-// BashToolOutput the model reacts to on its next turn — it does NOT throw.
+// outside the sandbox, or its command overran the time budget. Bash surfaces
+// each as an ordinary failed BashToolOutput the model reacts to on its next
+// turn — it does NOT throw.
 // A throw here would propagate through `CfHarnessEngine.invokeBuiltinTool`,
 // which records it as a failure, to the prompt loop, which fails the whole
 // run on it — killing an agent for a mistake it could simply correct. This
@@ -94,12 +90,24 @@ export interface BashToolOutput {
 
 const CWD_MARKER_PREFIX = "__CF_HARNESS_CWD__";
 
+/**
+ * The text of `cfcResult`'s stdout where its label fits the read ceiling and
+ * observation policy of `context`, else `undefined`.
+ */
 const observedCfcStdout = (
   cfcResult: CfcSandboxResult | undefined,
-): string | undefined =>
-  cfcResult?.stdout.policy === "observed"
-    ? cfcResult.stdout.segments.map((segment) => segment.text).join("")
+  context: HarnessToolContext,
+): string | undefined => {
+  if (cfcResult === undefined) return undefined;
+  const { stdout } = disposeCfcSandboxResult(
+    cfcResult,
+    context.cfcReadMaxConfidentiality,
+    context,
+  );
+  return stdout.policy === "observed"
+    ? stdout.segments.map((segment) => segment.text).join("")
     : undefined;
+};
 
 const bashInputSchema = {
   type: "object",
@@ -315,19 +323,6 @@ export const bashTool: HarnessToolDefinition<BashToolInput, BashToolOutput> = {
         cwd: context.currentDir,
       };
     }
-    const curlPolicy = validateBashCurlCommand(input.command);
-    if (!curlPolicy.allowed) {
-      context.setCurrentDir(commandCwd);
-      return {
-        outputId,
-        stdout: "",
-        stderr: `${BASH_COMMAND_DENIED_PREFIX}: ${
-          curlPolicy.reason ?? "curl is not allowed"
-        }`,
-        exitCode: BASH_COMMAND_DENIED_EXIT_CODE,
-        cwd: commandCwd,
-      };
-    }
     // The tool's own refusals over `session`, made from the input and the
     // runtime's description alone. They come BEFORE the invocation context
     // below, which appends to run state and persists it: a call that was
@@ -435,7 +430,7 @@ export const bashTool: HarnessToolDefinition<BashToolInput, BashToolOutput> = {
       context.cfcEnforcementMode === "observe";
     const cwdSourceStdout = mayTrustCwdMarker
       ? result.stdout
-      : observedCfcStdout(result.cfcResult);
+      : observedCfcStdout(result.cfcResult, context);
     const parsedCwd = cwdSourceStdout !== undefined
       ? extractFinalWorkingDirectory(cwdSourceStdout, cwdMarker)
       : undefined;

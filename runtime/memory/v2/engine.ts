@@ -20,7 +20,9 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   isObjectNotArray,
   isObjectOrArray,
+  isPlainObject,
 } from "@commonfabric/js-values/types";
+import { getLogger } from "@commonfabric/logger";
 import {
   anchorsEnvelopeWith,
   AnchorsLabelError,
@@ -40,7 +42,11 @@ import {
   creatorRecordRefusal,
 } from "./cfc-creator-record.ts";
 import { broaderCellScopes } from "./cfc-scoped-instance-labels.ts";
-import { isCfcLabelDocumentContent } from "./cfc-stored-envelope.ts";
+import {
+  isCfcLabelDocumentContent,
+  reboundCfcLabelName,
+  storedCfcLabelTreeDefect,
+} from "./cfc-stored-envelope.ts";
 import {
   admitsDroppedDeclaredPaths,
   droppedDeclaredPaths,
@@ -52,6 +58,7 @@ import {
   RowLabelCommitError,
 } from "./sqlite/commit-eval.ts";
 export { RowLabelCommitError } from "./sqlite/commit-eval.ts";
+import type { ConnectionLedger } from "./sqlite/connection-ledger.ts";
 import {
   applyPatchToDocument,
   emptyEntityDocument,
@@ -96,6 +103,7 @@ import { aclDocId, isDeletionTombstone } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import { deletionTombstoneOf, readAclHeads } from "./acl-heads.ts";
 import { prefixRange } from "./prefix-range.ts";
+import { SharedLabelMaps } from "./shared-label-values.ts";
 import {
   type ApplyOpOperation,
   type ApplyOpResolution,
@@ -170,6 +178,8 @@ export {
   ProtocolError,
   resolveScopeKey,
 } from "../v2.ts";
+
+const logger = getLogger("memory.v2.engine");
 
 const DEFAULT_SCOPE: CellScope = "space";
 // The space scope's one shared instance, per the shared vocabulary (the
@@ -1465,6 +1475,13 @@ export type DocumentCacheDiagnostics = DocumentCacheStats & {
 export type Engine = {
   url: URL;
   database: Database;
+
+  /**
+   * Clears the engine's connection from the record
+   * {@link OpenOptions.connectionLedger} names; absent when it names none.
+   */
+  unrecordConnection?: () => void;
+
   snapshotInterval: number;
   snapshotRetention: number;
   operationCheckpointInterval: number;
@@ -1546,6 +1563,15 @@ export type Engine = {
    * them, and a walk over documents a session holds decodes none of them.
    */
   heldDocuments: HeldDocuments<EntityDocument>;
+
+  /**
+   * The one copy of each label that the label maps of this engine's decoded
+   * documents hold between them. A revision is decoded with a label object
+   * and a path array for every entry of its label map, and what the cache
+   * and its readers keep is the document with those repeats replaced
+   * ({@link SharedLabelMaps.share}).
+   */
+  sharedLabelMaps: SharedLabelMaps;
 
   /** The coordinator this engine's cache reports to for the bound across
    * engines (the open option of the same name), if it has one. */
@@ -1763,6 +1789,15 @@ export type OpenOptions = {
    * all its spaces share. An engine opened without one starts a map of its own.
    */
   executionLeases?: ExecutionLeases;
+
+  /**
+   * The record the engine writes its connection into as it opens, and clears
+   * just before it closes, so that the thread that started this one can close
+   * the connection if this thread ends without closing it
+   * (`sqlite/connection-ledger.ts`). Absent, the connection is recorded
+   * nowhere.
+   */
+  connectionLedger?: ConnectionLedger;
 };
 
 export type InvocationRecord = {
@@ -2833,6 +2868,7 @@ export const open = async (
     documentCacheCoordinator,
     commitObserver,
     executionLeases = new ExecutionLeases(),
+    connectionLedger,
   }: OpenOptions,
 ): Promise<Engine> => {
   if (
@@ -2851,18 +2887,26 @@ export const open = async (
   const database = await new Database(inFile ? url : ":memory:", {
     create: true,
   });
-  database.exec(NEW_DB_PRAGMAS);
-  database.exec(PRAGMAS);
-  if (inFile) {
-    prepareSchema(database);
-  } else {
-    memorySchemaTemplate().backup(database);
-    database.exec(SEED_DEFAULT_BRANCH);
+  const unrecord = recordConnection(connectionLedger, database, url);
+  try {
+    database.exec(NEW_DB_PRAGMAS);
+    database.exec(PRAGMAS);
+    if (inFile) {
+      prepareSchema(database);
+    } else {
+      memorySchemaTemplate().backup(database);
+      database.exec(SEED_DEFAULT_BRANCH);
+    }
+  } catch (error) {
+    unrecord?.();
+    database.close();
+    throw error;
   }
   const prepared = preparedOnFirstUse(database);
   return {
     url,
     database,
+    ...(unrecord === undefined ? {} : { unrecordConnection: unrecord }),
     snapshotInterval,
     snapshotRetention,
     operationCheckpointInterval,
@@ -2887,6 +2931,7 @@ export const open = async (
       resumes: 0,
     },
     heldDocuments: new HeldDocuments(),
+    sharedLabelMaps: new SharedLabelMaps(),
     ...(documentCacheCoordinator === undefined
       ? {}
       : { documentCacheCoordinator }),
@@ -2963,7 +3008,32 @@ export const close = (engine: Engine): void => {
   engine.documentCacheRevisions.clear();
   engine.documentCacheBytes = 0;
   engine.heldDocuments.clear();
+  // Cleared first: a thread ended between the two then leaks the connection,
+  // where the other order would leave a record of one it had closed.
+  engine.unrecordConnection?.();
   engine.database.close();
+};
+
+/**
+ * Helper for `open()`, which writes `database` into `ledger` and returns the
+ * function that clears it, or logs that the record is full and returns
+ * `undefined`.
+ */
+const recordConnection = (
+  ledger: ConnectionLedger | undefined,
+  database: Database,
+  url: URL,
+): (() => void) | undefined => {
+  if (ledger === undefined) return undefined;
+  const unrecord = ledger.record(database);
+  if (unrecord === undefined) {
+    logger.warn("connection-ledger-full", () => [
+      `the connection ledger has no free slot for ${url.href}, so the ` +
+      "connection is not closed for this thread if it ends without " +
+      "closing it",
+    ]);
+  }
+  return unrecord;
 };
 
 /** The longest name a branch may carry. */
@@ -3482,6 +3552,9 @@ const readStateForScopeKey = (
         // `sqlite` ops are never stored as revisions; unreachable.
         throw new Error(`unexpected stored revision op: ${row.op}`);
     }
+    // Before the copy is cached or held, so every reader of the revision is
+    // given the one whose label map shares its labels and paths.
+    if (document !== null) document = engine.sharedLabelMaps.share(document);
     document = cacheDocumentForRevision(engine, {
       key: cacheKey,
       address: revisionKey(resolvedBranch, id, scopeKey),
@@ -8142,28 +8215,48 @@ const applyCommitTransaction = (
   // hash as the identity check, since a label is not a schema and has no
   // closure of its own. Those hashes collect into `requiredLabelDocs`,
   // declared above the schema-reference collector so the two stay one
-  // scan.
-  const collectCfcEnvelopeRef = (metadata: unknown): void => {
+  // scan. A version-3 envelope holds each label once, in the `labels` of
+  // its tree, so its references are read from there, a label no row names
+  // included. A defective tree that a write leaves as stored
+  // (`requireInlineLabelMetadata`) is one no reader produces labels from,
+  // so its references are not collected: nothing reads the documents they
+  // name, and requiring them would make the document unwritable.
+  const collectCfcLabelRef = (label: unknown): void => {
+    if (!isObjectOrArray(label)) return;
+    const keys = Object.keys(label);
+    const ref = (label as { $ref?: unknown }).$ref;
+    if (keys.length !== 1 || typeof ref !== "string") return;
+    if (!ref.startsWith("cid:") || ref.length === "cid:".length) {
+      throw new ProtocolError(
+        `memory v2 commit writes a CFC label reference \`${ref}\` outside the cid: namespace`,
+      );
+    }
+    requiredLabelDocs.add(ref.slice("cid:".length));
+  };
+  const collectCfcEnvelopeRef = (
+    metadata: unknown,
+    keepsDefectiveTree: boolean,
+  ): void => {
     if (!isObjectOrArray(metadata)) return;
     const schemaHash = (metadata as { schemaHash?: unknown }).schemaHash;
     if (typeof schemaHash === "string" && schemaHash.length > 0) {
       requiredSchemaRefs.add(schemaHash);
     }
-    const entries = (metadata as { labelMap?: { entries?: unknown } })
-      .labelMap?.entries;
+    if (keepsDefectiveTree) return;
+    const labelMap = (metadata as {
+      labelMap?: { entries?: unknown; labels?: unknown };
+    }).labelMap;
+    if ((metadata as { version?: unknown }).version === 3) {
+      const labels = labelMap?.labels;
+      if (isPlainObject(labels)) {
+        Object.values(labels).forEach(collectCfcLabelRef);
+      }
+      return;
+    }
+    const entries = labelMap?.entries;
     if (!Array.isArray(entries)) return;
     for (const entry of entries) {
-      const label = (entry as { label?: unknown } | null)?.label;
-      if (!isObjectOrArray(label)) continue;
-      const keys = Object.keys(label);
-      const ref = (label as { $ref?: unknown }).$ref;
-      if (keys.length !== 1 || typeof ref !== "string") continue;
-      if (!ref.startsWith("cid:") || ref.length === "cid:".length) {
-        throw new ProtocolError(
-          `memory v2 commit writes a CFC label reference \`${ref}\` outside the cid: namespace`,
-        );
-      }
-      requiredLabelDocs.add(ref.slice("cid:".length));
+      collectCfcLabelRef((entry as { label?: unknown } | null)?.label);
     }
   };
   // A number at a whole-field label or path of the CFC label map is a
@@ -8182,13 +8275,45 @@ const applyCommitTransaction = (
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
     return (cfc as { labelMap?: unknown } | null | undefined)?.labelMap;
   };
+  const envelopeVersionOf = (document: unknown): unknown => {
+    const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
+    return (cfc as { version?: unknown } | null | undefined)?.version;
+  };
+  // Throws on a label map the store does not admit, and returns whether
+  // the document holds a defective version-3 label map that the write
+  // leaves as stored.
   const requireInlineLabelMetadata = (
     id: string,
     document: unknown,
     stored: () => unknown,
-  ): void => {
+  ): boolean => {
+    // A version-3 envelope holds its label map as a tree, whose rows name
+    // their labels by the names the document's own `labels` holds them
+    // under. A name resolves within the document or not at all, so the
+    // rule for one is that the map is a tree and nothing else, that every
+    // row names labels the tree holds, that each of those is a label, and
+    // that its name is a start of its content hash: a tree that fails it
+    // is one no reader can produce labels from, and the check that would
+    // find a dictionary reference where a label belongs is the same one.
+    // A write that leaves a version-3 envelope's label map exactly as
+    // stored is admitted here too.
+    if (envelopeVersionOf(document) === 3) {
+      const labelMap = labelMapOf(document);
+      const defect = storedCfcLabelTreeDefect(labelMap);
+      if (defect === undefined) return false;
+      const prior = stored();
+      if (
+        envelopeVersionOf(prior) !== 3 ||
+        !valueEqual(labelMap as FabricValue, labelMapOf(prior) as FabricValue)
+      ) {
+        throw new ProtocolError(
+          `memory v2 commit writes document ${id} with a version-3 CFC label map no reader can produce labels from (${defect})`,
+        );
+      }
+      return true;
+    }
     const field = findNumericLabelField(document);
-    if (field === undefined) return;
+    if (field === undefined) return false;
     const labelMap = labelMapOf(document);
     const storedMap = labelMapOf(stored());
     if (
@@ -8199,6 +8324,7 @@ const applyCommitTransaction = (
         `memory v2 commit writes document ${id} with a numeric CFC label-map ${field}, which only a transport dictionary could resolve`,
       );
     }
+    return false;
   };
   // A document's reserved `schema` metadata member is a schema position
   // in the link spelling — a self-contained inline schema, or a single
@@ -8370,8 +8496,10 @@ const applyCommitTransaction = (
               noteEnvelopeWrite(opIndex, operation, patched, false);
             }
             if (patchTouchesMetadata(operation.patches)) {
-              requireInlineLabelMetadata(operation.id, patched, () => base);
-              collectCfcEnvelopeRef((patched as { cfc?: unknown }).cfc);
+              collectCfcEnvelopeRef(
+                (patched as { cfc?: unknown }).cfc,
+                requireInlineLabelMetadata(operation.id, patched, () => base),
+              );
               collectSchemaMetaRefs(operation.id, patched);
             }
           } catch (error) {
@@ -8397,7 +8525,7 @@ const applyCommitTransaction = (
         }
       }
       if (operation.op === "set") {
-        requireInlineLabelMetadata(
+        const keepsDefectiveTree = requireInlineLabelMetadata(
           operation.id,
           operation.value,
           () => priorDocument(opIndex, operation),
@@ -8405,6 +8533,7 @@ const applyCommitTransaction = (
         collectLinkSchemaRefs(operation.value);
         collectCfcEnvelopeRef(
           (operation.value as { cfc?: unknown } | null)?.cfc,
+          keepsDefectiveTree,
         );
         collectSchemaMetaRefs(operation.id, operation.value);
         noteEnvelopeWrite(opIndex, operation, operation.value, false);
@@ -8954,6 +9083,15 @@ const applyCommitTransaction = (
       storedCfc === undefined ||
       valueEqual(storedCfc as FabricValue, write.cfc as FabricValue)
     ) continue;
+    // A row of a version-3 label map holds the name of its label and
+    // nothing else of it, so a name the stored map holds has to go on
+    // holding the same label for as long as the map holds the name.
+    const rebound = reboundCfcLabelName(storedCfc, write.cfc);
+    if (rebound !== undefined) {
+      throw new ProtocolError(
+        `memory v2 commit changes which label the name \`${rebound}\` stands for in the CFC label map of document ${write.operation.id}`,
+      );
+    }
     const dropped = droppedDeclaredPaths(storedCfc, write.cfc, storedLabel);
     const releases = normalizeScope(
         write.operation.scope as CellScope | undefined,

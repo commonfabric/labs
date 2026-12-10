@@ -410,7 +410,8 @@ notice at all, so a subscribed client saw them only on its next own
 sync. Beneficial (staleness removed), never load-bearing: no client in
 the ruled flows subscribes to setup docs before activation.
 
-**A root the store can serve.** *(AMENDED 2026-11-19; behind
+**A root the store can serve.** *(AMENDED 2026-11-19, and 2026-12-06 for
+a root narrower than the space; behind
 `SpaceServerPolicy.currencyIndex`, which a toolshed sets to `skip` unless
 SERVER_EXECUTION_CURRENCY_INDEX says otherwise.)* The policy keeps the
 currency index (§3b) in one of three modes: `record`, `skip`, and
@@ -436,7 +437,38 @@ that piece runs, and one written by something the index cannot account
 for, a client or a lift's write through `Writable.for(...).set()`, is read
 as the store holds it until its writer runs for another reason. That
 staleness is accepted in preference to starting a writer for each such
-document. A root demanded at a narrower scope is loaded.
+document. A root demanded at a narrower scope is never plain.
+
+A root demanded at an instance narrower than the space, a user's or a
+session's, that is no `computed:` document is judged as the one piece the
+index records as writing it or as owning it as a cell owed a default (the
+rows of `currency_write` for its id), with no document read. A structure
+load of such a root reads the serving identity's own instance of it and
+then the space's (`#attemptStructureLoad()` in
+`runtime/runner/src/executor/space-server.ts`), and neither is the instance
+demanded, so no back-link the load would follow says which piece keeps the
+demanded instance. The record does. Where the records of no piece or of
+several name the id, the root is judged as no piece, counted as `no-record`
+and loaded, as a result document that is itself narrower than the space is.
+The root's instance for each viewer who demands it is among the demand
+rows, so the piece passes on the terms below and no others: a written
+instance needs a vouch row in that viewer's own slice, which only a run
+made for that viewer leaves, and an owned one needs a live document at that
+viewer's key unless its default is a scalar. A user who has not visited, and
+a session that is new, hold no vouch row, so a root that names a written
+instance of theirs is refused as `unvouched-instance` and loaded. A row a
+run under the serving identity left, as a run with no demander leaves at
+`user:<serving identity>`, is in that identity's slice and vouches for no
+viewer's instance. The judgment reads rows of the index and whether an owned
+instance is live, and reads no document's value under any identity. A root
+that passes is left unloaded under `skip` and `start-upstream`, as any other
+is, so the serving identity's instance and the space's are not read for it
+either; under `record` it is counted and loaded. A loop names the roots
+demanded narrower than the space to the memory server
+(`judgeCurrencyRoots()`, `scoped`). One finding is returned for an id, so
+the loop leaves such a root out of the request, and loads it, while a root
+of the same id is judged at the space's scope.
+
 The store can serve a root
 when the piece's `space` slice is clean and of the current epoch, and every
 demand row of every session whose id the piece writes or owns, or a recorded
@@ -470,11 +502,10 @@ the piece has started and derived. A root that rests on a piece recording
 a source origin, its own or one beneath it, is left unstarted on the same
 terms, and the loop follows that origin where the tenure has not (§3e): a
 piece that adopted new source has the root loaded at the next pass. A warm
-request's root, a root with no
-record, and a root narrower than the space that is no `computed:` document
-are loaded as before. A `computed:` root narrower than the space is judged
-as a space-scoped one is: its instance is one of the demand rows the piece
-that writes it has to vouch for. In the
+request's root and a root with no
+record are loaded as before. A `computed:` root narrower than the space is
+judged as a space-scoped one is: its instance is one of the demand rows the
+piece that writes it has to vouch for. In the
 `record` mode the same judgment is made and counted, and every root is
 loaded. A root the judgment does not pass is loaded in every mode but one
 case: `start-upstream` holds a root that is stale only upstream, as the
@@ -482,8 +513,12 @@ next paragraphs say. The epoch is the one the loop's policy names
 (`SpaceServerPolicy.currencyEpoch`), and one fixed value shared by every
 build where it names none, so a record is trusted by a later build until an
 input marks it or the policy names another epoch. Impl: `StoreCurrency` in `runtime/runner/src/executor/store-currency.ts`,
-`judgeCurrencyRoots()` in `runtime/memory/v2/currency-index.ts`; pinned in
-`runtime/runner/test/executor/space-server-currency.test.ts`.
+`judgeCurrencyRoots()` and `selectCurrencySoleOwner()` in
+`runtime/memory/v2/currency-index.ts`, `Server.judgeCurrencyRoots()` in
+`runtime/memory/v2/server.ts`; pinned in
+`runtime/runner/test/executor/space-server-currency.test.ts`,
+`runtime/runner/test/executor/space-server-currency-wish.test.ts` and
+`runtime/memory/test/v2-server-currency.test.ts`.
 
 **A piece a handler starts.** A handler's result pattern runs on the serving
 runtime so that its setup stages into the wave, and each pattern it starts
@@ -844,7 +879,10 @@ it holds through two things: each space's owner, and the lease.
   route, so everything that activates a space reaches its owner, a space is
   served only by its owner, and two processes never contend for one space. The
   route never moves a space between running processes: a change to
-  the set of processes behind it drains and restarts them all. With the lease
+  the set of processes behind it drains and restarts them all. A space its
+  owner's site table places on their own toolshed is reached there instead of
+  through the route, for reads alone
+  ([below](#a-space-hosted-by-the-owners-own-toolshed)). With the lease
   in memory, nothing stored stops an old owner from serving a space a new owner
   starts to serve, so this is what the invariant rests on across processes.
 - Each memory server keeps a map from space to holder in memory, and no more
@@ -1021,6 +1059,27 @@ the lease:
   such a thread keeps whatever core it was spinning on until the process restarts.
   A thread that does wake has lost its port to the memory server, so no commit of
   its own reaches the store.
+- The pool closes the SQLite connections a worker leaves open once the worker's
+  thread has been torn down, whatever ended it: the watchdog, the heap limit,
+  or an error. `@db/sqlite` holds a connection as raw memory rather than as a
+  resource of the thread's runtime, so ending the thread closes none of them,
+  and each would keep its page cache (up to the `cache_size` of
+  memory-v2/02-storage.md §2), its file descriptors, and any read transaction
+  it was in, which stops every WAL checkpoint of the store from completing.
+  The worker's engines record each connection in a shared ledger the pool
+  hands the worker (`sqlite/connection-ledger.ts`), and clear the record just
+  before closing the connection themselves. The worker holds a loopback
+  connection to the pool's teardown watch (`thread-teardown.ts`), whose end
+  is the thread's teardown: `terminate()` and the `exit` event of a
+  `node:worker_threads` thread come while the thread may still run, and so
+  does the release of its Web Locks. On that end the pool finalizes and
+  closes what the ledger still names. A thread that stalls for good is never
+  torn down, and its connections stay open with it; so are those of a thread
+  torn down only after the pool has closed, since closing stops the watch.
+  Nor does the pool close the connections of a worker that could not connect
+  to the watch, a connection the ledger had no free slot for, or any
+  connection at all where the libsqlite3 file `@db/sqlite` loaded cannot be
+  bound again; each of these logs a warning.
 - Each lease a kill releases counts in `lease.lost` (§7), summed across every
   worker killed. A commit the killed worker left in flight reaches
   admission naming a holder the map no longer holds, and is refused.
@@ -1078,6 +1137,79 @@ successor tenure could have it admitted.
 
 The serving loop does all of this. A cross-space replica's session is revoked
 with the reason `deleted` as every session on the space is.
+
+### A space hosted by the owner's own toolshed
+
+A user may keep some of their spaces on a toolshed of their own, outside the
+deployment: one with a store of its own, which the deployment's route does not
+reach. That toolshed counts the deployment's serving identities as peers that
+only read (memory-v2
+[04-protocol.md §4.3.13](../memory-v2/04-protocol.md)). A serving loop reads
+such a space at that toolshed, and writes nothing into it.
+
+- **Where the space lives.** The user's home space site table
+  (`siteTableSchema` in `base/home-schemas/spaces.ts`, the document at
+  `siteTableCause(userDid)` in the home) records each space's host, the same
+  table a browser's runtime reads to find a space. For each space the last row
+  that names an HTTP or HTTPS origin decides. Whoever the home's access list
+  lets write may write it: the user, and code running as the user. That code
+  can steer where a space is read is an open problem the table's own
+  documentation records; here a row reaches only the owner's own spaces' reads,
+  at an allowed origin whose toolshed answers as the owner.
+- **Whose table counts.** At the start of each tenure, before anything runs,
+  the serving runtime reads the site table in the home of its space's owner,
+  the owner the space's access list resolves (`resolveSpaceOwner`). It reads no
+  other home, so a row in someone else's home redirects nothing of this
+  space's. A space with no owner, or one that owns itself, whose own site table
+  its members may write, reads none. A table that cannot be read fails the
+  tenure, as any failed activation does, rather than sending the space's reads
+  through the route. A change to the table takes effect at the space's next
+  tenure: a tenure that read a space at the owner's own toolshed keeps no
+  runtime across an idle park, and one that finds a newly placed space already
+  opened by a runtime it took up fails its activation. A row placing the
+  owner's home itself is passed over, since the table is read there first.
+- **What the deployment allows.** `SERVER_EXECUTION_SPACE_HOST_ORIGINS` lists
+  the origins at which the serving loop reads a space, each exact or with a
+  first label of `*`; unset, no table is read. A space whose deciding row names
+  any other origin, the deployment's own or another deployment's, is read where
+  it would be without the row, through the route. The setting requires owner
+  routing.
+- **Reads.** Every session the serving runtime opens in a space at an allowed
+  origin, other than in the space it serves, dials the toolshed there instead
+  of the route, signed as the serving identity with `actingAs: "space-owner"`,
+  as a routed session opens. The first dial is made once; a connection that
+  drops later reconnects as any memory client's does. Cell reads, watches and
+  SQLite queries ride that session, a query carrying its reader as any served
+  foreign query does
+  ([sqlite-builtin 04](../sqlite-builtin/04-server-execution-and-transactions.md)).
+  A toolshed that cannot be reached fails the open, and a query on it fails
+  with that reason. A cell read stays absent, which a pattern cannot tell from
+  an empty document.
+- **The toolshed answers as the owner.** A session open names as its audience
+  the identity of the server that sent its challenge, which a server at a
+  recorded origin could take from another server it relays to. The serving
+  runtime signs such an open only when that audience is the DID of the owner
+  whose home records it, so the toolshed hosting a user's spaces runs under
+  that user's own identity, and a relay can reach no toolshed but the owner's
+  own.
+- **No writes, no store.** The tenure's routed scope refuses every foreign
+  wave batch, event append, access-list change and watch in such a space, as
+  an owner's `refused` answer, before it leaves the process; neither the
+  owner's toolshed nor the route is sent one. Since no session in such a space
+  reaches the route, the deployment creates no store for it, and the owner's
+  toolshed refuses a peer that only reads an open of a space it does not keep.
+- **What the deployment trusts.** Nothing about the owner's toolshed: what it
+  returns is the owner's own statement about the space, which reaches the
+  runtimes serving the owner's spaces, and the members of those spaces, and no
+  one else's. The toolshed learns which of its spaces are read, the queries run
+  there, and the reader each carries.
+- **What this does not do.** It writes nothing into such a space, reads no
+  scoped instance there (the grant-scoped read of
+  [protocol.md §2](protocol.md) resolves on the reading process's own server),
+  serves no social space a member reads through another member's table, and
+  leaves the route and the memory router as they are. The route with a
+  registry of space hosts is the end state, and replaces only how the origin
+  is found.
 
 ## 3. The loop, normatively
 
@@ -2269,6 +2401,12 @@ or dropped meanwhile; that refusal is retried like a stale read.
   not reported: the throw came from the same absence its writes did. A
   throw from the run once the instance is produced is reported as any
   other.
+- A run that kept the result its output already held, because a document
+  it read is still in transit (speculation.md §2, "A served run that read
+  a document in transit keeps a result its node already holds"), is not
+  withdrawn: it wrote nothing, and its tx commits. The runner marks that
+  tx, and the currency index (§3b) is told the run is not clean until a run of the
+  node, or the fanned-out instance, commits a result.
 - On a client (OFF arm, and speculation in the ON arm) seal == commit /
   overlay-apply as today — one abstraction, two destinations. Anchor:
   `runtime/runner/src/storage/extended-storage-transaction.ts`.

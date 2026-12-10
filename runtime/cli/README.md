@@ -2051,10 +2051,36 @@ sole member, for everyone and for good
 It refuses while the access list names any principal besides the identity the
 command connects as, `"*"` included, and names those principals, so that each
 one's removal is a `cf acl remove` of its own. It runs only when `--confirm` is
-the space's own DID, which a mistyped `--space` never resolves to. The memory
-server decides the deletion again, refusing a Home and a list that changed
-since, and revokes every session on the space. Deleting a self-owned space
-through a delegation chain is not part of this command.
+the space's own DID, which a mistyped `--space` never resolves to. A space that
+owns itself, whose access list's one entry is its own DID, is deleted through a
+delegation chain the command holds (`--delegations`); that entry is not one of
+the other principals it refuses for. It refuses the identity's Home space, which
+`cf id retire` deletes. The memory server decides the deletion again, refusing a
+list that changed since, and revokes every session on the space.
+
+## Retiring an identity
+
+`cf id retire --confirm <identity-DID>` deletes, for good, the identity's data
+on the server that nobody else can read, then its Home space
+([retiring an identity](../../docs/specs/random-space-identities.md#retiring-an-identity)).
+A space is deleted only when its access list names nobody but its owner: the
+identity, or, for a space that owns itself, the space, reached through a
+delegation its key issued to the identity. A space anyone else can read, whether
+through an entry or `"*"` (a shared space, a profile), is kept, so nobody else
+loses anything when the identity leaves. The command starts from the DIDs in
+Home's space list and the spaces of Home's profiles, and in each space it will
+delete it reads every document, following each one whose `did` field names a
+space, as an `inSpace` allocation record does. It reads every space first, and
+deletes nothing when an unshared space cannot be deleted: one that owns itself
+and declares no kind, or one it holds a delegation over that the server refuses.
+It prints a line per space: `deleted <DID>`, `already-deleted <DID>`,
+`absent
+<DID>` for a DID the server holds no space for, or `kept <DID>: <why>`,
+such as `kept <DID>: others can read it: anyone`. The Home space's line comes
+last, and a closing line restates what was kept. A failed deletion stops the
+command at the space it names, and running it again carries on; once the Home is
+deleted, it prints `already-deleted <identity-DID>` and does nothing more. It
+runs only when `--confirm` is the DID of the identity in the keyfile.
 
 ## Where a piece is created
 
@@ -2608,13 +2634,14 @@ platform names it, with its settings. The native runtime needs its store set up
 named, a Mac takes the home's default policy,
 `~/.local/share/runsc-cfc/cfc-policy.json`, where it is there, and the cfc-vm
 store's own otherwise; on Linux that file is the store's own policy, which the
-selection looks for once. On Linux its default network needs `pasta` (passt) and
-`setpriv` (util-linux) on `PATH`, and `unshare` for a root runner, and a refusal
-names the one missing; a named `none` or `host` network needs none of the three.
-A runner that is not root runs the store's `runsc` rootless, and pasta in a user
-namespace even with a `runsc` named by `CF_HARNESS_RUNSC_BINARY`, which runs as
-it is, so it needs a host that allows unprivileged user namespaces; where
-`user.max_user_namespaces` is 0, `kernel.unprivileged_userns_clone` is 0 or
+selection looks for once. On Linux a network that forwards host ports or names
+`bridge` needs `pasta` (passt) and `setpriv` (util-linux) on `PATH`, and
+`unshare` for a root runner, and a refusal names the one missing; any other
+network needs none of the three. A runner that is not root runs the store's
+`runsc` rootless, and pasta in a user namespace even with a `runsc` named by
+`CF_HARNESS_RUNSC_BINARY`, which runs as it is, so it needs a host that allows
+unprivileged user namespaces; where `user.max_user_namespaces` is 0,
+`kernel.unprivileged_userns_clone` is 0 or
 `kernel.apparmor_restrict_unprivileged_userns` is 1, the refusal names the
 `sudo sysctl -w` that allows them, or running as root. A Mac that is not Apple
 silicon has no native runtime. The runner derives that selection as it starts,
@@ -3889,7 +3916,10 @@ keys of its own it has (`keys` in `--json`, absent from an index that does not
 count them): its root, a linked key for each further key the person enrolled by
 signing in on the index's enroll page, and any legacy keys. A linked key signs
 only for itself and always acts as `user`. An admin admits a key without an
-invite with `cf index admit <did>`.
+invite with `cf index admit <did>`. An admin can also make an admitter, with
+`cf index admit --role admitter <did>`. The index lets an admitter only admit
+keys as users, remove the members it admitted, ask who it is, and move its root.
+It is the role for a service that admits people.
 
 Anyone may sign in on the enroll page. An address in the index's own domain
 enrolls its keys at once; any other enrolls them only once an admin allows it.

@@ -145,6 +145,9 @@ export interface HarnessJobSpec extends HarnessModelLimits {
   /** The submitted task text. */
   task: string;
 
+  /** Data for the current turn, quoted separately from the task and instructions. */
+  quotedContext?: Record<string, unknown>;
+
   /** Gives the opening task to the model by file. Follow-ups keep their message inline. */
   taskDelivery?: "file";
 
@@ -221,6 +224,12 @@ export interface HarnessJobSpec extends HarnessModelLimits {
 
   /** The host-owned file backing the read-only Loom tools. */
   loomRetrievalConfigPath?: string;
+
+  /**
+   * The host file the run appends a line to for each picture `web_fetch`
+   * receives to save, outside the workspace and every sandbox mount.
+   */
+  webFetchRecordPath?: string;
 
   /**
    * The host's command endpoint behind `list_commands` and `run_command`,
@@ -490,6 +499,9 @@ const argvOf = (
   ...(spec.loomRetrievalConfigPath !== undefined
     ? ["--loom-retrieval-config", spec.loomRetrievalConfigPath]
     : []),
+  ...(spec.webFetchRecordPath !== undefined
+    ? ["--web-fetch-record", spec.webFetchRecordPath]
+    : []),
   ...(spec.commands !== undefined
     ? [
       "--commands-url",
@@ -588,7 +600,6 @@ export const canContinueRecordedRun = async (
  *
  * @throws Error when the run's artifacts are there but cannot be read.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const canContinueBrowsingRun = async (
   runRoot: string,
   task: BrowsingTask,
@@ -691,6 +702,7 @@ export const runHarnessJob = async (
   const deps: RunCfHarnessCliDependencies = {
     ...options.harnessDeps,
     ...SANDBOX_SELECTION,
+    quotedContext: spec.quotedContext,
     controlSignal: options.signal,
     reportProgress: spec.progress === true ? options.onProgress : undefined,
     env,

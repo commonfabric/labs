@@ -1360,6 +1360,31 @@ describe("SpaceServer", () => {
           expect(host.stats().currency.falseClean).toBe(0);
         });
 
+        it("leaves unloaded the root each session makes of its own instance of a cell with a scalar default, which the store holds for one of them, under `skip`", async () => {
+          host = newHost("skip");
+          const piece = await setUpNote(NOTE_PROGRAM, { n: 2 });
+          await serveFirstSession(piece);
+          const { judged, servedFromStore } = host.stats().currency;
+          const refused = { ...host.stats().currency.refused };
+          /** What `session` demands where it watches the note as a root. */
+          const watchingNote = (session: string): Demanded[] =>
+            viewOf(piece, session).map((row) => ({ ...row, root: true }));
+
+          await demand(...watchingNote("first"), ...watchingNote("second"));
+
+          await awaitEach(
+            cycles,
+            () => host!.stats().currency.judged > judged,
+          );
+          await settled();
+          expect(piece.note.scope).toBe("session");
+          expect(serves(piece.root)).toBe(false);
+          expect(host.stats().currency.servedFromStore - servedFromStore)
+            .toBe(2);
+          expect(host.stats().structureLoadTerminal).toBe(0);
+          expect(host.stats().currency.refused).toEqual(refused);
+        });
+
         it("reads the default of a cell with a scalar default, in a session whose instance of it the store does not hold", async () => {
           host = newHost("skip");
           const piece = await setUpNote(NOTE_PROGRAM, { n: 2 });

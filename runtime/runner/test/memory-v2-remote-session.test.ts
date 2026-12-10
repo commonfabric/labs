@@ -595,8 +595,11 @@ describe("WebSocketTransport failure signaling", () => {
   }
 
   // Install the drivable socket, hand the body a transport and its socket, then
-  // always restore the real global. `send()` reaches `open()`, which constructs
-  // the socket synchronously, so `socket()` is available before any event.
+  // always close the transport and restore the real global. `send()` reaches
+  // `open()`, which constructs the socket synchronously, so `socket()` is
+  // available before any event. The close ends the transport's wait on a
+  // socket the body left unopened or unanswered, which would otherwise dial a
+  // second socket once the clock moved on.
   function withTransport(
     body: (
       transport: WebSocketTransport,
@@ -624,8 +627,12 @@ describe("WebSocketTransport failure signaling", () => {
       },
     );
     return body(transport, () => DrivableWebSocket.instances.at(-1)!)
-      .finally(() => {
-        (globalThis as { WebSocket: unknown }).WebSocket = realWebSocket;
+      .finally(async () => {
+        try {
+          await transport.close();
+        } finally {
+          (globalThis as { WebSocket: unknown }).WebSocket = realWebSocket;
+        }
       });
   }
 
@@ -640,17 +647,23 @@ describe("WebSocketTransport failure signaling", () => {
     return frame;
   };
 
-  /** Opens and selects a credited connection, ready for its first upload. */
+  /**
+   * Opens and selects a credited connection, ready for its first upload.
+   * With `answerHello`, the socket delivers a frame after the `hello`, as a
+   * router does, so the transport's wait for a first frame is over.
+   */
   const selectCredits = async (
     transport: WebSocketTransport,
     socket: () => DrivableWebSocket,
     window = 262_144,
     compressedBodies = false,
+    answerHello = false,
   ): Promise<DrivableWebSocket> => {
     const hello = transport.send('fvj1:{"type":"hello"}');
     const active = socket();
     active.openConnection();
     await hello;
+    if (answerHello) active.receive('fvj1:{"type":"hello.ok"}');
     transport.setRoutedMessagesEnabled(
       true,
       1,
@@ -839,6 +852,8 @@ describe("WebSocketTransport failure signaling", () => {
             transport,
             socket,
             ROUTER_CHUNK_BYTES + 5,
+            false,
+            true,
           );
           const closed = Promise.withResolvers<Error | undefined>();
           transport.setCloseReceiver(closed.resolve);
@@ -1949,12 +1964,18 @@ describe("WebSocketTransport failure signaling", () => {
       );
       const flags = factory.serverFlags(identity.did());
       const activeSocket = socket();
+      expect(factory.getSizes()).toMatchObject({
+        transports: 1,
+        socketsOpen: 0,
+        socketsConnecting: 1,
+      });
       activeSocket.openConnection();
       await activeSocket.whenSent(1);
       expect(factory.getSizes()).toMatchObject({
         transports: 1,
         transportsClosed: 0,
         socketsOpen: 1,
+        socketsConnecting: 0,
         messagesSent: 1,
         bytesSent: requireTextFrame(activeSocket.sent[0]).length,
       });
@@ -1971,6 +1992,7 @@ describe("WebSocketTransport failure signaling", () => {
         transports: 0,
         transportsClosed: 1,
         socketsOpen: 0,
+        socketsConnecting: 0,
         messagesSent: 1,
         bytesSent: requireTextFrame(activeSocket.sent[0]).length,
         messagesReceived: 1,

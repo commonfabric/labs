@@ -30,6 +30,7 @@ import {
   getPieceSourceRevisions,
   getPieceSourceSnapshot,
   type IExtendedStorageTransaction,
+  PATTERN_KEY_MOVE_COUNT,
   preparePieceSourceTransitionBaseline,
   resolveEntryIdentity,
   Runtime,
@@ -304,14 +305,16 @@ describe("piece source reconciliation", () => {
   }
 
   /**
-   * Serves the tracked pattern's route, advertising `identity` for it, and the
-   * release time `releasedAt` returns beside it when that is not `undefined`.
+   * Serves the tracked pattern's route, advertising `identity` for it, and
+   * beside it the release time `releasedAt` returns and the pattern move count
+   * `moves` returns, each when that is not `undefined`.
    */
   function servingFetch(
     identity: () => string,
     contents: () => string,
     record?: (url: URL, init?: RequestInit) => void,
     releasedAt?: () => string | undefined,
+    moves?: () => string | undefined,
   ): RuntimeFetch {
     return (input, init) => {
       const url = new URL(
@@ -327,11 +330,15 @@ describe("piece source reconciliation", () => {
           return Promise.resolve(new Response(parentSource));
         }
         const released = releasedAt?.();
+        const counted = moves?.();
         return Promise.resolve(
           new Response(identity(), {
-            headers: released === undefined
-              ? {}
-              : { "CF-Released-At": released },
+            headers: {
+              ...(released === undefined ? {} : { "CF-Released-At": released }),
+              ...(counted === undefined
+                ? {}
+                : { "CF-Pattern-Key-Moves": counted }),
+            },
           }),
         );
       }
@@ -1111,7 +1118,11 @@ describe("piece source reconciliation", () => {
       const BETWEEN = "2026-10-16T14:33:00Z";
       const LATER = "2026-10-16T15:03:00Z";
 
-      type Offer = { marker: "v1" | "v2" | "v3"; releasedAt?: string };
+      type Offer = {
+        marker: "v1" | "v2" | "v3";
+        releasedAt?: string;
+        moves?: string;
+      };
 
       /**
        * A piece following the tracked pattern's system origin, running v1 with
@@ -1138,6 +1149,7 @@ describe("piece source reconciliation", () => {
               }
             },
             () => served.releasedAt,
+            () => served.moves,
           ),
         );
         await stampSource(piece, PARENT_SOURCE);
@@ -1681,6 +1693,28 @@ describe("piece source reconciliation", () => {
           expect(originUpdates(piece)).toHaveLength(2);
         });
 
+        it("leaves the rescue unapplied when the host's table records more moves than this runtime's", async () => {
+          // A rescue records succession as any adoption does, so it waits for
+          // a runtime that knows the host's moves, as any release does.
+
+          const { piece, identities, offer } = await followingPiece();
+          await offer({ marker: "v2", releasedAt: LATER });
+          using _unloadable = cannotLoad(identities.v2);
+
+          expect(
+            await offer({
+              marker: "v3",
+              releasedAt: EARLIER,
+              moves: String(PATTERN_KEY_MOVE_COUNT + 1),
+            }),
+          ).toEqual({ outcome: "behind", running: "v2" });
+          expect(originUpdates(piece)).toHaveLength(1);
+          expect(getPieceReconciliation(piece)).toMatchObject({
+            outcome: "unapplied",
+            offered: { identity: identities.v3, symbol: SYMBOL },
+          });
+        });
+
         it("keeps a later release whose move from the earlier one the history records", async () => {
           const { piece, identities, offer, sourceRequests } =
             await followingPiece();
@@ -1821,6 +1855,125 @@ describe("piece source reconciliation", () => {
         expect(getPieceReconciliation(piece)).toMatchObject({
           outcome: "unreachable",
           detail: 'the origin\'s release time is not a time: `"yesterday"`',
+        });
+      });
+    });
+
+    describe("offered by a host that counts the pattern moves it knows", () => {
+      /**
+       * A piece following the tracked pattern's system origin, running v1, and
+       * a function that makes its host offer `marker` (v2 unless it says)
+       * beside the move count `moves` and reconciles the piece against it,
+       * returning the outcome and whether the piece then runs v2.
+       * `sourceRequests` lists the path of every request for source rather
+       * than for an identity.
+       */
+      async function offeredFromHost() {
+        const identities = {
+          v1: await identityFor(source("v1")),
+          v2: await identityFor(source("v2")),
+        };
+        let served: { marker: "v1" | "v2"; moves?: string } = {
+          marker: "v1",
+        };
+        const sourceRequests: string[] = [];
+        const piece = await preparePiece(
+          servingFetch(
+            () => identities[served.marker],
+            () => source(served.marker),
+            (url) => {
+              if (!url.searchParams.has("identity")) {
+                sourceRequests.push(url.pathname);
+              }
+            },
+            undefined,
+            () => served.moves,
+          ),
+        );
+        await stampSource(piece, PARENT_SOURCE);
+        const offer = async (
+          moves: string | undefined,
+          marker: "v1" | "v2" = "v2",
+        ) => {
+          served = { marker, moves };
+          const outcome = await reconcile(piece);
+          return {
+            outcome,
+            updated: getPatternIdentityRef(piece)?.identity === identities.v2,
+          };
+        };
+        return { piece, identities, offer, sourceRequests };
+      }
+
+      it("keeps the running source, recording the release unapplied, when the host's table records more moves than this runtime's", async () => {
+        const { piece, identities, offer, sourceRequests } =
+          await offeredFromHost();
+
+        expect(await offer(String(PATTERN_KEY_MOVE_COUNT + 1))).toEqual({
+          outcome: "behind",
+          updated: false,
+        });
+        expect(sourceRequests).toEqual([]);
+        expect(getPieceReconciliation(piece)).toMatchObject({
+          outcome: "unapplied",
+          offered: { identity: identities.v2, symbol: SYMBOL },
+          detail:
+            `the origin knows ${
+              PATTERN_KEY_MOVE_COUNT + 1
+            } pattern moves and this runtime ${PATTERN_KEY_MOVE_COUNT}, so a ` +
+            "runtime that knows them adopts its release",
+        });
+      });
+
+      it("compiles the running source again when its artifact is gone, though the host's table records more moves", async () => {
+        // Compiling again the source the piece already runs puts its artifact
+        // back and adopts nothing, so it records no succession that a move
+        // missing from this runtime's table could leave out.
+
+        const { identities, offer, sourceRequests } = await offeredFromHost();
+        const manager = runtime.patternManager;
+        const load = manager.loadPatternByIdentity.bind(manager);
+        manager.loadPatternByIdentity = (...args: Parameters<typeof load>) =>
+          args[0] === identities.v1
+            ? Promise.resolve(undefined)
+            : load(...args);
+        try {
+          expect(await offer(String(PATTERN_KEY_MOVE_COUNT + 1), "v1"))
+            .toEqual({ outcome: "current", updated: false });
+        } finally {
+          manager.loadPatternByIdentity = load;
+        }
+        expect(sourceRequests).toEqual([PARENT_PATH, SOURCE_PATH]);
+      });
+
+      it("adopts the release when the host's table records as many moves as this runtime's", async () => {
+        const { offer } = await offeredFromHost();
+
+        expect(await offer(String(PATTERN_KEY_MOVE_COUNT))).toEqual({
+          outcome: "updated",
+          updated: true,
+        });
+      });
+
+      it("adopts the release when the host sends no move count", async () => {
+        const { offer } = await offeredFromHost();
+
+        expect(await offer(undefined)).toEqual({
+          outcome: "updated",
+          updated: true,
+        });
+      });
+
+      it("keeps the running source when the host's move count is not a count", async () => {
+        const { piece, offer } = await offeredFromHost();
+
+        expect(await offer("-1")).toEqual({
+          outcome: "unavailable",
+          updated: false,
+        });
+        expect(getPieceReconciliation(piece)).toMatchObject({
+          outcome: "unreachable",
+          detail: 'the origin\'s pattern move count is not a count: `"-1"`',
         });
       });
     });

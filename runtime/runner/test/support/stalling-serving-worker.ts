@@ -1,7 +1,11 @@
 /**
  * A serving worker's entry module whose verb named `stall` stops the worker's
  * thread for good, inside its host's wave cycle and holding the space's lease,
- * as an action that never returns does. Its verb named `compile` compiles a
+ * as an action that never returns does. Its verb named `hold` stops the thread
+ * the same way until the test sets the first slot of the `Int32Array` over the
+ * request's `release` buffer to a value other than zero and notifies it, as an
+ * action that ends long after the watchdog has ended its worker does. Its verb
+ * named `compile` compiles a
  * program with the compiler already loaded, and returns how many times a timer
  * on the worker's thread fired during that compile. Its verb named `evaluate`
  * returns the same count for the evaluation of a two-module graph, by the serving
@@ -10,7 +14,7 @@
  */
 
 import type { Source } from "@commonfabric/js-compiler";
-import type { PortLike } from "../../src/executor/serving-port-protocol.ts";
+import { servingWorkerPort } from "../../src/executor/serving-thread.ts";
 import { serveFromPort } from "../../src/executor/serving-worker-main.ts";
 import { Engine } from "../../src/harness/engine.ts";
 import type { RuntimeProgram } from "../../src/harness/types.ts";
@@ -94,13 +98,17 @@ async function timerFiresDuringEvaluation(engine: Engine): Promise<number> {
   }
 }
 
-serveFromPort(self as unknown as PortLike, {
+serveFromPort(servingWorkerPort(), {
   runLifecycleVerb: async (host, space, verb) => {
     const receipt = await host.runLifecycleVerb(space, {
       name: verb.name,
       run: async (runtime): Promise<string | number | number[]> => {
         if (verb.name === "stall") {
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        }
+        if (verb.name === "hold") {
+          const { release } = verb.request as { release: SharedArrayBuffer };
+          Atomics.wait(new Int32Array(release), 0, 0);
         }
         if (verb.name === "compile") return timerFiresDuringCompile(runtime);
         if (verb.name === "evaluate") {

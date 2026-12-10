@@ -977,7 +977,7 @@ describe("confidentiality release", () => {
           const cell = await seedRedirect(
             "runner-cfc-release-redirect-unreadable",
             secret.getAsWriteRedirectLink(),
-            3,
+            4,
           );
           const target = storedEntries(secret);
 

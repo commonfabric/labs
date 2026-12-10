@@ -1,5 +1,11 @@
 import { assertEquals } from "@std/assert";
-import { CFC_ATOM_TYPE, CFC_RUNTIME_SUBJECT, cfcAtom } from "./cfc.ts";
+import {
+  CFC_ATOM_TYPE,
+  CFC_RUNTIME_SUBJECT,
+  cfcAtom,
+  type CfcExternalIngestAtom,
+  type CfcFetchExternalIngestAtom,
+} from "./cfc.ts";
 import { test } from "@commonfabric/test-support/test";
 
 test("cfcAtom.resource builds a resource atom (default and explicit subject/scope)", () => {
@@ -100,6 +106,33 @@ test("cfcAtom.externalFetchIngest builds fetch provenance without an audience", 
   });
   assertEquals(Object.hasOwn(atom, "channel"), false);
   assertEquals(Object.hasOwn(atom, "audience"), false);
+});
+
+test("cfcAtom.externalUrlFetchIngest builds a URL fetch's provenance, which no reader takes for a pinned fetch", () => {
+  const atom = cfcAtom.externalUrlFetchIngest(
+    "https://images.example/harbor.png",
+    "https://cdn.images.example/h/harbor.png",
+    "2026-12-03T12:00:00.000Z",
+    "sha256:picture",
+  );
+
+  assertEquals(atom, {
+    type: CFC_ATOM_TYPE.ExternalIngest,
+    kind: "url-fetch",
+    url: "https://images.example/harbor.png",
+    finalUrl: "https://cdn.images.example/h/harbor.png",
+    receivedAt: "2026-12-03T12:00:00.000Z",
+    valueDigest: "sha256:picture",
+  });
+  const pinnedSourceOf = (ingest: CfcExternalIngestAtom) =>
+    ingest.kind === "fetch" ? ingest.pinnedSource : undefined;
+  assertEquals(pinnedSourceOf(atom), undefined);
+  assertEquals(Object.hasOwn(atom, "pinnedSource"), false);
+  assertEquals(Object.hasOwn(atom, "channel"), false);
+  assertEquals(Object.hasOwn(atom, "audience"), false);
+  // @ts-expect-error A URL fetch's provenance is not a pinned fetch's.
+  const pinned: CfcFetchExternalIngestAtom = atom;
+  assertEquals(pinned.kind, "url-fetch");
 });
 
 test("cfcAtom.promptSlotBound builds a prompt-slot-bound atom", () => {

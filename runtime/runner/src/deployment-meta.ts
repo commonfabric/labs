@@ -87,6 +87,9 @@ export const SHELL_FLAG_SOURCES = {
   // Whether a reclassified value stores the creator's release is the
   // deployment's decision, as the creator record it reads is.
   cfcPatternReclassification: "deployment",
+  // Which envelope version a persist stores is the deployment's decision:
+  // every reader of its spaces has to read what a page's worker writes.
+  cfcLabelTableEnvelopes: "deployment",
   // Whether a connection may carry several spaces is how the deployment
   // routes connections: a deployment whose router terminates client
   // connections turns it on, and one that routes each connection by the

@@ -23,7 +23,11 @@
  */
 
 import type { FabricValue } from "@/interface.ts";
-import { ProblematicStateError, ProblematicValue } from "@/codec-common";
+import {
+  ProblematicStateError,
+  ProblematicValue,
+  UnencodableValueError,
+} from "@/codec-common";
 import { JsonCodecEngine } from "@/codec-json";
 import {
   FabricError,
@@ -144,6 +148,8 @@ const SECTION_ESCAPES = "3-json-encoding.md section 6";
 const SECTION_ESCAPE_DISPATCH =
   "3-json-encoding.md section 6, encoder dispatch";
 const SECTION_RESERVED_KEYS = "3-json-encoding.md section 4";
+const SECTION_RECORD_KEY_LENGTH =
+  "3-json-encoding.md section 4, record key length";
 const SECTION_SYMBOL = "3-json-encoding.md section 3, `Symbol@1`";
 const SECTION_BIGINT = "3-json-encoding.md section 3, `BigInt@1`";
 const SECTION_BASE64 = "3-json-encoding.md section 3, base64url convention";
@@ -209,6 +215,22 @@ const UNVERSIONED_TAG_PAST_THE_LIMIT: readonly [string, string] = [
   "a name of 101 characters and no version",
   "n".repeat(101),
 ];
+
+/**
+ * A key of exactly the length `3-json-encoding.md` allows a registered
+ * symbol's key (section 3) and a record's key (section 4), 1,024 code points,
+ * in 1,535 UTF-16 code units: 511 characters outside the Basic Multilingual
+ * Plane, a lone surrogate, and 512 ASCII letters. A key counted in code units
+ * would be past the limit.
+ */
+const KEY_AT_THE_LIMIT = "\u{1F600}".repeat(511) + "\ud800" +
+  "k".repeat(512);
+
+/** A key one code point past that limit. */
+const KEY_PAST_THE_LIMIT = `${KEY_AT_THE_LIMIT}k`;
+
+/** {@link KEY_PAST_THE_LIMIT} as a JSON string, for a text to write. */
+const KEY_PAST_THE_LIMIT_JSON = JSON.stringify(KEY_PAST_THE_LIMIT);
 
 /** Note shared by the cases with a key this implementation reserves. */
 const RESERVED_KEY_NOTE = "Section 4 lets a record carry any key, and its " +
@@ -379,6 +401,67 @@ const FIXED_CASES: readonly Fvj1ConformanceCase[] = [
     divergence: RESERVED_KEY_NOTE,
   },
 
+  // Record keys at and past the format's limit on their length.
+  {
+    name: "record with a key of 1,024 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    make: () => ({ [KEY_AT_THE_LIMIT]: 1 }),
+  },
+  {
+    name: "quote escape over a key of 1,024 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    make: () => ({ "/a": 1, [KEY_AT_THE_LIMIT]: 1 }),
+  },
+  {
+    name: "error with a custom property under a key of 1,024 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    make: () =>
+      new FabricError({
+        type: "Error",
+        message: "m",
+        stack: undefined,
+        cause: undefined,
+        extras: { [KEY_AT_THE_LIMIT]: 1 },
+      }),
+  },
+  {
+    name: "record with a key of 1,025 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    make: () => ({ [KEY_PAST_THE_LIMIT]: null }),
+  },
+  {
+    name: "record written with a key of 1,025 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    text: `fvj1:{${KEY_PAST_THE_LIMIT_JSON}:1}`,
+  },
+  {
+    name: "record written with a key of 1,025 code points, nested in a record",
+    section: SECTION_RECORD_KEY_LENGTH,
+    text: `fvj1:{"a":[{${KEY_PAST_THE_LIMIT_JSON}:1}]}`,
+  },
+  {
+    name: "object escape over a key of 1,025 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    text: `fvj1:{"/object":{"/a":{"/BigInt@1":"AQ"},` +
+      `${KEY_PAST_THE_LIMIT_JSON}:1}}`,
+  },
+  {
+    name: "quote escape over a key of 1,025 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    text: `fvj1:{"/quote":{"/a":1,${KEY_PAST_THE_LIMIT_JSON}:1}}`,
+  },
+  {
+    name: "quote escape over a record holding a key of 1,025 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    text: `fvj1:{"/quote":{"/a":[{${KEY_PAST_THE_LIMIT_JSON}:1}]}}`,
+  },
+  {
+    name: "error with a custom property under a key of 1,025 code points",
+    section: SECTION_RECORD_KEY_LENGTH,
+    text: `fvj1:{"/Error@1":{"message":"m","name":null,"type":"Error",` +
+      `${KEY_PAST_THE_LIMIT_JSON}:1}}`,
+  },
+
   // Arrays, holes, and `undefined`.
   { name: "empty array", section: SECTION_HOLES, make: () => [] },
   {
@@ -470,6 +553,16 @@ const FIXED_CASES: readonly Fvj1ConformanceCase[] = [
     name: "registered symbol with the empty key",
     section: SECTION_SYMBOL,
     make: () => Symbol.for(""),
+  },
+  {
+    name: "registered symbol with a key of 1,024 code points",
+    section: SECTION_SYMBOL,
+    make: () => Symbol.for(KEY_AT_THE_LIMIT),
+  },
+  {
+    name: "registered symbol with a key of 1,025 code points",
+    section: SECTION_SYMBOL,
+    make: () => Symbol.for(KEY_PAST_THE_LIMIT),
   },
   {
     name: "unregistered symbol",
@@ -761,6 +854,11 @@ const FIXED_CASES: readonly Fvj1ConformanceCase[] = [
     name: "symbol with a numeric state",
     section: SECTION_SYMBOL,
     text: 'fvj1:{"/Symbol@1":1}',
+  },
+  {
+    name: "symbol with a state of 1,025 code points",
+    section: SECTION_SYMBOL,
+    text: `fvj1:{"/Symbol@1":${KEY_PAST_THE_LIMIT_JSON}}`,
   },
   {
     name: "bytes with a null state",
@@ -1171,8 +1269,8 @@ export function fvj1ConformanceFixtureText(
 
 /**
  * Returns what encoding `value` with this package's default JSON codec does.
- * A refusal is a throw of a plain `Error` or a `ProblematicStateError`, which
- * are what the codec refuses with.
+ * A refusal is a throw of an `UnencodableValueError`, which is what the codec
+ * refuses with.
  *
  * @throws What the codec throws, when it is anything else: a `TypeError`,
  *   say, is a fault in the codec rather than an answer from it.
@@ -1181,12 +1279,9 @@ export function fvj1EncodeOutcomeOf(value: FabricValue): Fvj1Outcome {
   try {
     return { text: jsonFromFabricValue(value) };
   } catch (e) {
-    return refusalOrRethrow(
-      e,
-      (e instanceof Error && e.constructor === Error) ||
-        e instanceof ProblematicStateError,
-      { refused: "unencodable" },
-    );
+    return refusalOrRethrow(e, e instanceof UnencodableValueError, {
+      refused: "unencodable",
+    });
   }
 }
 
@@ -1294,8 +1389,8 @@ function fixtureEntryOf(
     stated = textWithModsOf(value);
     specDecoded = { probes: probesOf(value, stated.patches) };
 
-    // What no text carries, a cycle or a symbol of no registry key, has no
-    // encoding either.
+    // What no text carries, a cycle or a symbol of no registry key or of too
+    // long a one, has no encoding either.
     specReencoded = (stated.patches === undefined)
       ? { text: stated.text }
       : { refused: "unencodable" };

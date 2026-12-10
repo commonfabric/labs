@@ -268,6 +268,7 @@ const CLI_STRING_FLAGS = [
   "structured-result-schema",
   "structured-result-schema-file",
   "run-manifest",
+  "web-fetch-record",
   "cfc-enforcement-mode",
   "sandbox-runtime",
   "sandbox-rootfs",
@@ -482,6 +483,9 @@ export interface RunCfHarnessCliDependencies
    * {@link browserHost}, it gives the run the host's sessions.
    */
   browsing?: MainBrowsingInputs;
+
+  /** A host snapshot, delivered as quoted JSON beside the current user task. */
+  quotedContext?: Record<string, unknown>;
 
   fetchFn?: HarnessFetch;
   structuredHostFailures?: boolean;
@@ -751,6 +755,9 @@ Options:
   --structured-result-schema <j> JSON Schema for --structured-result-path
   --structured-result-schema-file <p> JSON Schema file for --structured-result-path
   --run-manifest <path>         Optional Loom run manifest JSON path
+  --web-fetch-record <path>     File to append a JSON line to for each picture
+                                web_fetch saves; outside the workspace and
+                                every mount
   --browser-access-lease-id <id> Browser Access lease id for browser subagents
   --browser-access-cdp-url <url> Local CDP origin for the Browser Access lease
   --browser-access-owner <name>  Optional owner label for the Browser Access lease
@@ -762,19 +769,18 @@ Options:
   --cfc-enforcement-mode <mode> disabled | observe | enforce-explicit | enforce-strict
   --sandbox-runtime <kind>      runsc: run runsc directly; the same on Linux and on
                                 macOS through the darwin runsc. Tool calls may name a
-                                sandbox session, except under pasta's network (the
-                                Linux default's, any Linux run's that forwards host
-                                ports, and a named runsc's under bridge on Linux).
+                                sandbox session, except under pasta's network, which a
+                                Linux run has where it forwards host ports or names
+                                bridge.
                                 With no runtime
                                 named, macOS (Apple silicon only) runs runsc from the
                                 native cfc-vm store (CFC_VM_HOME, or ~/Library/Application
                                 Support/cfc-vm), Linux runs it from the store under
                                 ~/.local/share/runsc-cfc, rootless for a process that is not
                                 root (the host must allow unprivileged user namespaces),
-                                with pasta (passt) giving it egress and the host as
-                                host.docker.internal; that network needs pasta and setpriv
-                                on PATH, and unshare too for root, which
-                                CF_HARNESS_DOCKER_NETWORK_MODE=none or host does not need;
+                                with pasta (passt) giving the network of a run that
+                                forwards host ports or names bridge; that network needs
+                                pasta and setpriv on PATH, and unshare too for root;
                                 a process that is not root needs user namespaces whatever
                                 the network, for the rootless store runsc (and for pasta
                                 with a named runsc), and a refusal names the sysctl -w to
@@ -856,15 +862,16 @@ Environment:
   CF_HARNESS_PROMPT_CACHE_MODE  Default value for --prompt-cache-mode
   CF_HARNESS_HOME               Local cf-harness credential/config directory
   CF_HARNESS_SKILLS_REGISTRY_URL Default value for --skills-registry-url
-  CF_HARNESS_DOCKER_NETWORK_MODE none | bridge | host, in Docker's words (default:
-                                bridge, which runsc reports as sandbox: on macOS the
-                                VM's network; on Linux pasta's, with egress, and the host
-                                as host.docker.internal: every port of its loopback for
-                                the default, the forwarded ports alone for a run that
-                                forwards some or a named runsc that names bridge. A
-                                named runsc on Linux whose network is unnamed and that
-                                forwards no host ports gets runsc's own, loopback alone.
-                                A run that needs pasta refuses to start without it)
+  CF_HARNESS_DOCKER_NETWORK_MODE none | bridge | host, in Docker's words. bridge
+                                reaches the forwarded host ports and the internet;
+                                unset, on Linux the forwarded host ports alone, and
+                                with none forwarded, on any platform, a loopback of
+                                the sandbox's own (none). The
+                                network itself holds every program to that; host is
+                                the host's own network. On macOS bridge is the VM's
+                                network, and the only one that reaches forwarded
+                                ports; on Linux it is pasta's, and a run that needs
+                                pasta refuses to start without it
   CF_HARNESS_LOOM_AUTHORING_CONFIG Default host authoring configuration file
   CF_HARNESS_LOOM_RETRIEVAL_CONFIG Default host retrieval configuration file
   CF_HARNESS_FABRIC_API_URL     Default value for --fabric-api-url
@@ -887,10 +894,11 @@ Environment:
                                 its store)
   CFC_VM_HOME                   The macOS cfc-vm store, read by the darwin runsc and by the
                                 macOS default (default: ~/Library/Application Support/cfc-vm)
-  CFC_VM_FORWARD_PORTS          Host ports the sandbox reaches, comma-separated: the darwin
-                                runsc forwards them into its VM; on Linux pasta forwards
-                                them and no other port of the host's loopback, for a
-                                named runsc too, and no sandbox session is offered
+  CFC_VM_FORWARD_PORTS          Host ports the sandbox reaches, and the only ones,
+                                comma-separated, at host.docker.internal: the darwin
+                                runsc forwards them into its VM, which only bridge
+                                reaches; on Linux pasta forwards them, and no sandbox
+                                session is offered
   CF_HARNESS_CFC_ENFORCEMENT_MODE Default value for --cfc-enforcement-mode (ignored on --resume-run)
   CF_CFC_MODE                   Fallback for CF_HARNESS_CFC_ENFORCEMENT_MODE
 `;
@@ -2126,6 +2134,9 @@ export const parseCfHarnessCliArgs = async (
   const fabricMount = rawFabricMount !== undefined
     ? resolve(cwd, rawFabricMount)
     : undefined;
+  const webFetchRecordPath = typeof args["web-fetch-record"] === "string"
+    ? resolve(cwd, args["web-fetch-record"])
+    : undefined;
   const fabricSession = resolveHarnessFabricSessionConfig(args, env, cwd);
   const rawSpaceDb = typeof args["space-db"] === "string"
     ? args["space-db"].trim()
@@ -2369,6 +2380,7 @@ export const parseCfHarnessCliArgs = async (
     ...(loomAuthoring !== undefined ? { loomAuthoring } : {}),
     ...(loomRetrieval !== undefined ? { loomRetrieval } : {}),
     ...(loomCommands !== undefined ? { loomCommands } : {}),
+    ...(webFetchRecordPath !== undefined ? { webFetchRecordPath } : {}),
     ...(patternIndex !== undefined ? { patternIndex } : {}),
     ...(skillsSh !== undefined ? { skillsSh } : {}),
     hostMounts,
@@ -3760,6 +3772,9 @@ export const runCfHarnessCli = async (
   argv: readonly string[],
   deps: RunCfHarnessCliDependencies = {},
 ): Promise<number> => {
+  const quotedContext = deps.quotedContext === undefined
+    ? undefined
+    : JSON.stringify({ quotedContext: deps.quotedContext });
   setCurrentProvenance(deps.provenance);
   setProvenanceCommand(cfHarnessCliCommandName(argv));
   const io = deps.io ?? defaultCliIo();
@@ -3869,6 +3884,34 @@ export const runCfHarnessCli = async (
         "a run is given browser sessions only with the person's consent to its prompt",
       );
     }
+    // A run with a browser host and no sessions takes the older one-page
+    // path, which this leaves as it is until that path is deleted.
+    if (browsing !== undefined && quotedContext !== undefined) {
+      throw new Error(
+        "a run that browses is given the person's words and nothing else of theirs",
+      );
+    }
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+    // In a run that browses, no model reads a payment card number the person
+    // wrote: the prompt, which the person consented to, holds a reference to
+    // each instead, and the earlier prompts its instructions quote, which no
+    // consent of the run covers, words that say what each was. A run with a
+    // browser host but no sessions takes the older one-page path, which this
+    // leaves as it is until that path is deleted.
+    const words = browsing === undefined ? parsed : {
+      ...parsed,
+      ...(parsed.prompt !== undefined
+        ? { prompt: browsing.sessions.referenceCards(parsed.prompt, true) }
+        : {}),
+      ...(parsed.systemPrompt !== undefined
+        ? {
+          systemPrompt: browsing.sessions.referenceCards(
+            parsed.systemPrompt,
+            false,
+          ),
+        }
+        : {}),
+    };
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
       patternPreview:
@@ -4091,7 +4134,7 @@ export const runCfHarnessCli = async (
             : {}),
           // What the run was asked to do, in the operator's words. A pattern
           // the run publishes carries it as the request it answers.
-          ...(parsed.prompt !== undefined ? { taskText: parsed.prompt } : {}),
+          ...(words.prompt !== undefined ? { taskText: words.prompt } : {}),
           ...(engineStructuredResult !== undefined
             ? {
               structuredResult: {
@@ -4117,7 +4160,7 @@ export const runCfHarnessCli = async (
         : await prepareHarnessContinuation({
           runState: artifacts.runState,
           transcript: artifacts.transcript,
-          prompt: parsed.prompt!,
+          prompt: words.prompt!,
           imageAttachments: parsed.imageAttachments,
           inputCells: parsed.inputCells,
           artifactRoot: parsed.artifactRoot,
@@ -4162,6 +4205,7 @@ export const runCfHarnessCli = async (
                   `fabric grants: unavailable (${describeFailure(error)})\n`,
                 ),
             });
+            if (quotedContext !== undefined) messages.push(quotedContext);
             return { messages, runState: continuedEngine.getRunState() };
           },
         });
@@ -4169,8 +4213,8 @@ export const runCfHarnessCli = async (
         effectiveStructuredResult = continuation.structuredResult;
         const recordedInputs = artifacts.runState.systemPromptInputs!;
         const promptConfig: HarnessSystemPromptConfig = {
-          ...parsed,
-          systemPrompt: parsed.systemPrompt ?? recordedInputs.systemPrompt,
+          ...words,
+          systemPrompt: words.systemPrompt ?? recordedInputs.systemPrompt,
           fabricMountPath: parsed.fabricMount !== undefined
             ? DEFAULT_RUNSC_FABRIC_MOUNT_PATH
             : undefined,
@@ -4316,7 +4360,7 @@ export const runCfHarnessCli = async (
           : {}),
         // What the run was asked to do, in the operator's words. A pattern
         // the run publishes carries it as the request it answers.
-        ...(parsed.prompt !== undefined ? { taskText: parsed.prompt } : {}),
+        ...(words.prompt !== undefined ? { taskText: words.prompt } : {}),
         ...(effectiveStructuredResult !== undefined
           ? { structuredResult: effectiveStructuredResult }
           : {}),
@@ -4359,13 +4403,13 @@ export const runCfHarnessCli = async (
       });
       // The classification decides how much orientation the run starts
       // with; a run whose loop cannot classify starts with all of it.
-      const classification = await loop.classifyTask?.(parsed.prompt!);
+      const classification = await loop.classifyTask?.(words.prompt!);
       const shape = classifiedShape(
         classification,
         parsed.depth ?? DEFAULT_HARNESS_RUN_DEPTH,
       );
       const promptConfig = {
-        ...parsed,
+        ...words,
         structuredResult: effectiveStructuredResult,
         fabricMountPath: parsed.fabricMount !== undefined
           ? DEFAULT_RUNSC_FABRIC_MOUNT_PATH
@@ -4376,8 +4420,8 @@ export const runCfHarnessCli = async (
       const systemPromptInputs = systemPromptInputsOf(promptConfig);
       result = await loop.runPrompt({
         systemPromptInputs,
-        prompt: parsed.prompt!,
-        openingResearchTask: parsed.prompt!,
+        prompt: words.prompt!,
+        openingResearchTask: words.prompt!,
         imageAttachments: await Promise.all(
           parsed.imageAttachments.map((attachment) =>
             snapshotHarnessImageAttachment(
@@ -4391,6 +4435,7 @@ export const runCfHarnessCli = async (
           buildStructuredResultSchemaPrompt(effectiveStructuredResult),
         ].flatMap((layer) => layer === undefined ? [] : [layer]),
         contextMessages: orientContextMessages(contextMessages, shape),
+        turnContextMessage: quotedContext,
         model: parsed.model,
         maxModelTurns: parsed.maxModelTurns,
         promptSlotBinding,

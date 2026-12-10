@@ -14,6 +14,7 @@ import { diskResponseCache } from "./llm.handlers.ts";
 import { createLLMRouter } from "./llm.router.ts";
 import { registryWith } from "@/test/fixtures/llm-models.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 
 const MOCK_MODEL_NAME = "mock:cache-model";
 
@@ -77,7 +78,7 @@ async function withMockModel<T>(
     cache: diskResponseCache,
   });
   const post = async (requestBody: unknown): Promise<Posted> => {
-    const response = await router.request("/api/ai/llm", {
+    const response = await firstPartyRequest(router, "/api/ai/llm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(requestBody),

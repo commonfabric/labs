@@ -34,14 +34,16 @@ the whole of what the model is told each token stands for — the values
 themselves never enter the prompt:
 
 The sandbox defaults to native `runsc` on Apple-silicon macOS and Linux. Intel
-Macs and other platforms refuse an unnamed runtime. On Linux, the default
-network requires `pasta` and `setpriv` on `PATH`; root also needs `unshare`, and
-non-root users need unprivileged user namespaces.
-`CF_HARNESS_DOCKER_NETWORK_MODE` set to `none` or `host` bypasses these network
-helpers; rootless runsc still requires a user namespace. Refusals name the
-missing prerequisite or sysctl and its remedy. Its CFC policy comes from the
-native store: an enforcing run refuses to start without one rather than
-degrading quietly.
+Macs and other platforms refuse an unnamed runtime. On Linux, a sandbox that
+reaches forwarded host ports (`CFC_VM_FORWARD_PORTS`) or the internet
+(`CF_HARNESS_DOCKER_NETWORK_MODE=bridge`) requires `pasta` and `setpriv` on
+`PATH`, and root also needs `unshare`; a sandbox that reaches neither needs none
+of them. Non-root users need unprivileged user namespaces, which the default's
+rootless runsc requires whatever the network, and pasta's network requires even
+where `CF_HARNESS_RUNSC_BINARY` names a runsc. Refusals name the missing
+prerequisite or sysctl and its remedy. Its CFC policy comes from the native
+store: an enforcing run refuses to start without one rather than degrading
+quietly.
 
 ```sh
 deno task --cwd runtime/cf-harness run \

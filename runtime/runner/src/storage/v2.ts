@@ -4399,6 +4399,10 @@ export class StorageManager implements IStorageManager {
         identity.principal === this.scopeKeyIdentity().principal);
   }
 
+  pendingLoadCount(): number {
+    return this.#pendingLoads.size;
+  }
+
   pendingLoadAddresses(): readonly {
     space: MemorySpace;
     scope: CellScope;

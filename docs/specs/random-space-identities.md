@@ -172,13 +172,18 @@ leaves it in place.
 - Deletion is one access-list-only commit, which replaces the access list
   with a deletion tombstone naming the deleting principal. It writes the
   access-control document and never removes it.
-- A Home space is not deleted, whoever asks, while its access list has a Home's
-  shape. Its DID is its user's identity DID, so its access list grants its own
-  DID OWNER, and it declares no kind, which is how the Memory server tells it
-  from a self-owned space of a declared kind such as a profile's. The test reads
-  the list, which a deployment's service identity can rewrite, so a service
-  identity is trusted not to reshape a Home's list, and a Home with no list has
-  to be given one before deletion is deployed
+- A Home space is deleted, while its access list has a Home's shape, only by
+  its own identity acting as itself, never through a delegation chain. An
+  OWNER who first replaces the list, a chain's holder among them, is no
+  longer held to this, as INV-15 says. Its DID
+  is its user's identity DID, so its access list grants its own DID OWNER, and
+  it declares no kind, which is how the Memory server tells it from a
+  self-owned space of a declared kind such as a profile's. Nothing could
+  replace a deleted Home, so deleting one retires its identity on that server
+  ("Retiring an identity" below). The test reads the list, which a
+  deployment's service identity can rewrite, so a service identity is trusted
+  not to reshape a Home's list, and a Home with no list has to be given one
+  before deletion is deployed
   ([INV-15](memory-v2/09-invariants.md#inv-15--space-deletion)).
 - From that commit on, the Memory server refuses the space to every principal,
   a deployment's service identities included, in every access-control mode, and
@@ -309,17 +314,74 @@ reads a reaped store as a deleted space, not as a corrupt one.
 
 ### Deleting a space from the command line
 
-`cf space delete` deletes a space as its sole member. While the access list
-names any principal besides the one the command connects as, it refuses, and
-names those principals, so that each one's removal is an ordinary
-`cf acl remove` of its own. Since deletion cannot be undone, it also refuses to
-run without `--confirm <space-DID>`, whose DID has to be the space's own, so
-that a mistyped `--space` deletes nothing. It deletes only a space whose list
-names the connecting principal; deleting a self-owned space through a
-delegation chain is not part of this command.
+`cf space delete` deletes a space as its sole member: the principal the command
+connects as, or, for a space that owns itself, the space, which the command acts
+for through a delegation chain it holds (`--delegations`). While the access list
+names any other principal, it refuses, and names those principals, so that each
+one's removal is an ordinary `cf acl remove` of its own. Since deletion cannot
+be undone, it also refuses to run without `--confirm <space-DID>`, whose DID has
+to be the space's own, so that a mistyped `--space` deletes nothing. It refuses
+the identity's own Home space, which `cf id retire` deletes after the spaces it
+records.
 
-The CLI's own documentation describes `cf space delete` beside
-`cf space create`, and `cf space reap` beside `cf space compact`.
+### Retiring an identity
+
+An identity retires from a server by deleting the data there that nobody else
+can read, its Home last. This is how a person who stops using a deployment, such
+as a tester whose cloud host is torn down, has their private data there deleted.
+Nothing anyone else can read is deleted: a space shared with anyone, a profile,
+or a space whose list grants `"*"` stays as it is, along with everything the
+identity wrote there, so that nobody else loses anything they could see because
+someone left.
+
+It is done with the identity's own key, by whatever holds that key, and needs no
+authority beyond what INV-15 already gives a sole member: no deployment's
+service identity deletes a person's spaces on their behalf, and every deletion
+tombstone names the identity. Whoever holds the identity's key can retire it, as
+they can do anything else the identity can.
+
+`cf id retire --confirm <identity-DID>` deletes a space when its access list
+names nobody but its owner, at OWNER: the identity, or, for a space that owns
+itself, the space, which the identity acts for through a delegation the space's
+key issued to it. Every other space is kept, and the command says who else can
+read it. A delegation the space's key issued to someone else is no entry in its
+list, so a space that owns itself counts as unshared while its list names only
+itself.
+
+The server keeps no index of spaces by owner, so the command finds spaces
+through what the identity's unshared spaces record. It starts from its Home: the
+DIDs in its space list (a name-only entry is read as the legacy space its name
+derives) and the spaces of its profiles. In each space it will delete, Home
+included, it reads every document, and follows each one whose value names a DID
+in a `did` field, the shape of an `inSpace` allocation record, to the space it
+names. It holds each delegation that space records over the space named there,
+where `PatternFactory.inSpace` records it, when the named space's own key issued
+it to the identity. Nobody else can write the spaces it reads this way, so what
+it follows was written by the identity or by a runtime acting for it. A DID in
+such a field that names no space the identity can read, such as a person's, is
+reported as kept or absent. A space it keeps is not read, and neither is
+anything it records, so the unshared spaces such a space records are neither
+deleted nor reported; a Home anyone else can read is kept, and then nothing is
+followed.
+
+Every space is read before anything is deleted. When an unshared space cannot be
+deleted, the command deletes nothing and names it: a space that owns itself and
+declares no kind, whose deletion tombstone INV-15 admits only from its own key,
+or one the identity holds a delegation over that the server refuses. The command
+reads every space again, from the start, whenever its reading has found a
+delegation over a space it did not yet hold one over, so that no space is read
+without the grant the identity's records give it; there are only as many such
+spaces as those records name.
+
+The spaces are then deleted one at a time, each after every space its records
+name, and the Home space last, so that no space is deleted while a space it
+records remains to be found. The command stops at the first deletion that fails,
+naming the space. Running it again carries on: a space deleted earlier reads as
+deleted, and a Home already deleted means an earlier run finished. An identity
+with no Home on the server has nothing there to delete.
+
+Retiring reclaims no storage: each deleted space's store stays until an operator
+reaps it, as for any deletion.
 
 ## Routing across provider processes
 

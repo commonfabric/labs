@@ -1,5 +1,7 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import {
+  DocumentLoadError,
   getPatternRepository,
   getPatternSource,
   isStream,
@@ -7,8 +9,13 @@ import {
   Runtime,
 } from "@commonfabric/runner";
 import type { RuntimeProgram } from "@commonfabric/runner";
-import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  EmulatedStorageManager,
+  newLoopbackServer,
+  StorageManager,
+} from "@commonfabric/runner/storage/cache.deno";
 import { createSession, Identity } from "@commonfabric/identity";
+import { firstHandshakeFailedError } from "@commonfabric/memory/v2/client";
 import {
   afterEach,
   beforeEach,
@@ -84,6 +91,245 @@ describe("PiecesController.ensureDefaultPattern", () => {
   it("should not have defaultPattern initially", async () => {
     const pattern = await controller.getDefaultPattern();
     expect(pattern).toBeUndefined();
+  });
+
+  it("rejects `getDefaultPattern()` with the failed first handshake for a space its connection never reached", async () => {
+    const unreachable = firstHandshakeFailedError(
+      5,
+      "wss://memory.test/",
+      new Error("getaddrinfo ENOTFOUND memory.test"),
+    );
+    using _sessionError = stub(
+      storageManager,
+      "spaceSessionError",
+      () => unreachable,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(unreachable);
+  });
+
+  it("rejects `getDefaultPattern()` with the server's refusal of the space", async () => {
+    const refusal = Object.assign(new Error("Principal lacks READ"), {
+      name: "AuthorizationError",
+    });
+    using _accessError = stub(
+      storageManager,
+      "spaceAccessError",
+      () => refusal,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(refusal);
+  });
+
+  it("rejects `getDefaultPattern()` with the terminal error of the space's session when its replica holds no root", async () => {
+    const revoked = Object.assign(new Error("Client update required"), {
+      name: "SessionRevokedError",
+      clientUpdateRequired: true,
+    });
+    using _sessionError = stub(
+      storageManager,
+      "spaceSessionError",
+      () => revoked,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(revoked);
+  });
+
+  it("rejects `getDefaultPattern()` with a `DocumentLoadError` when the load of the space cell failed in a space it can read", async () => {
+    const held = new Error("held back by a quarantine");
+    using _loadsSettled = stub(
+      storageManager,
+      "loadsSettled",
+      () => Promise.reject(held),
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(DocumentLoadError);
+    expect((failure as DocumentLoadError).cause).toBe(held);
+  });
+
+  it("rejects `getDefaultPattern()` with a refusal of the space first reported while it confirms there is no root", async () => {
+    const refusal = Object.assign(new Error("Principal lacks READ"), {
+      name: "AuthorizationError",
+    });
+    let refused = false;
+    using _loadsSettled = stub(
+      storageManager,
+      "loadsSettled",
+      () => {
+        refused = true;
+        return Promise.reject(refusal);
+      },
+    );
+    using _accessError = stub(
+      storageManager,
+      "spaceAccessError",
+      () => refused ? refusal : undefined,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(refusal);
+  });
+
+  it("returns the root from `getDefaultPattern()` when the loads that found none failed and the load that confirms it succeeds", async () => {
+    const server = newLoopbackServer({ subscriptionRefreshDelayMs: 0 });
+    const writerStorage = EmulatedStorageManager.connectTo(server, {
+      as: signer,
+    });
+    const writerRuntime = new Runtime({
+      apiUrl: new URL("http://localhost:9999"),
+      storageManager: writerStorage,
+    });
+    const space = await writerRuntime.createSpace();
+    const writer = new PiecesController(
+      createSession({ identity: signer, spaceDid: space }),
+      writerRuntime,
+    );
+    await writer.synced();
+    const linked = writerRuntime.getCell(space, "held root");
+    await writerRuntime.editWithRetry((tx) => {
+      linked.withTx(tx).setRawUntyped({ [NAME]: "Held root" });
+    });
+    await writer.linkDefaultPattern(linked);
+    await writerRuntime.storageManager.synced();
+
+    const readerStorage = EmulatedStorageManager.connectTo(server, {
+      as: signer,
+    });
+    const readerRuntime = new Runtime({
+      apiUrl: new URL("http://localhost:9999"),
+      storageManager: readerStorage,
+    });
+    const reader = new PiecesController(
+      createSession({ identity: signer, spaceDid: space }),
+      readerRuntime,
+      { deferSpaceCellSync: true },
+    );
+    // A load that fails resolves without the document, as these do: the two
+    // the lookup makes before it confirms what it found.
+    const load = readerStorage.syncCell.bind(readerStorage);
+    let failing = 2;
+    using _syncCell = stub(
+      readerStorage,
+      "syncCell",
+      ((cell, options) =>
+        failing-- > 0
+          ? Promise.resolve(cell)
+          : load(cell, options)) as typeof load,
+    );
+
+    const root = await reader.getDefaultPattern(false);
+
+    expect(root?.getAsNormalizedFullLink().id).toBe(
+      linked.getAsNormalizedFullLink().id,
+    );
+    await readerRuntime.dispose();
+    await writerRuntime.dispose();
+    await server.close();
+  });
+
+  it("rejects `getPieceRegistry()` with the server's refusal of the space itself", async () => {
+    const refusal = Object.assign(new Error("Principal lacks READ"), {
+      name: "AuthorizationError",
+    });
+    using _accessError = stub(
+      storageManager,
+      "spaceAccessError",
+      () => refusal,
+    );
+
+    const failure = await controller.getPieceRegistry().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(refusal);
+  });
+
+  it("rejects `getPieceRegistry()` with an `AuthorizationError` for a refusal storage builds anew on each report", async () => {
+    using _authorizationError = stub(
+      storageManager,
+      "authorizationError",
+      () =>
+        Object.assign(new Error("Principal lacks READ"), {
+          name: "AuthorizationError",
+        }),
+    );
+
+    const failure = await controller.getPieceRegistry().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).not.toBeInstanceOf(AggregateError);
+    expect((failure as Error).name).toBe("AuthorizationError");
+  });
+
+  it("returns the root its replica holds from `getDefaultPattern()` for a space whose session then failed", async () => {
+    const linked = runtime.getImmutableCell(
+      controller.getSpace(),
+      { name: "Held root" },
+    );
+    await controller.linkDefaultPattern(linked);
+    using _sessionError = stub(
+      storageManager,
+      "spaceSessionError",
+      () =>
+        firstHandshakeFailedError(
+          5,
+          "wss://memory.test/",
+          new Error("getaddrinfo ENOTFOUND memory.test"),
+        ),
+    );
+
+    const root = await controller.getDefaultPattern(false);
+
+    expect(root).toBeDefined();
+  });
+
+  it("rejects `ensureDefaultPattern()` with the failed first handshake, creating no root, for a space its connection never reached", async () => {
+    const unreachable = firstHandshakeFailedError(
+      5,
+      "wss://memory.test/",
+      new Error("getaddrinfo ENOTFOUND memory.test"),
+    );
+    const failure = await (async () => {
+      using _sessionError = stub(
+        storageManager,
+        "spaceSessionError",
+        () => unreachable,
+      );
+      return await controller.ensureDefaultPattern().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    })();
+
+    expect(failure).toBe(unreachable);
+    expect(await controller.getDefaultPattern(false)).toBeUndefined();
   });
 
   it("should link defaultPattern cell successfully", async () => {

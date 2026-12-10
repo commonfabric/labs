@@ -76,8 +76,13 @@ export const scriptedJob = (
                 workspace,
                 path.slice("/workspace/".length),
               );
-              if (request.stdinText !== undefined) {
-                await Deno.writeTextFile(hostPath, request.stdinText);
+              if (request.stdin !== undefined) {
+                await Deno.writeFile(
+                  hostPath,
+                  typeof request.stdin === "string"
+                    ? new TextEncoder().encode(request.stdin)
+                    : request.stdin,
+                );
                 return { stdout: "", stderr: "", exitCode: 0 };
               }
               const stdout = await Deno.readTextFile(hostPath);

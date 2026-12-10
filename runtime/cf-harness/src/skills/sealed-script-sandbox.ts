@@ -64,6 +64,7 @@ export const sealedSkillScriptRunscConfig = (
     unshare: _unshare,
     setpriv: _setpriv,
     forwardedHostPorts: _forwardedHostPorts,
+    internet: _internet,
     ...rest
   } = config;
   return {

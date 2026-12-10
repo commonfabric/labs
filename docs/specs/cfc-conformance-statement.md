@@ -1155,9 +1155,26 @@ gets the list as written and no earlier successor of the predecessor or of the
 successor sees it (`composeRecordedEdges`), and closes the candidate's modules,
 before the transaction opens, so the transaction is pinned to the closed set;
 the transition is refused as a source that moved if the member has changed
-since. Any other transition carries `edges` and closes the next pattern's
-modules over them, so a module the next pattern keeps or brings back keeps its
-grant and a new module gets none. Once a source update's transition commits, the
+since. Before it composes, a source update whose runtime's succession rules
+(`MODULE_SUCCESSION_RULES` in `cell-cache.ts`) are later than the revision the
+member's `successionRules` names, whose table of moved pattern keys records more
+moves (`MODULE_SUCCESSION_MOVES`) than its `successionMoves`, or whose member
+names neither, re-derives each
+earlier transition of the piece that the record shows was a source update, and
+adds each successor's edge to the module it succeeds, as this runtime matches
+them, at the position that transition recorded at (`replaySuccession` in
+`succession-replay.ts`); the update then writes its runtime's revision and move
+count, unless a closure the re-derivation needed did not load, when it
+re-derives nothing and carries the member's, so the next source update
+re-derives again, from the same earliest position. The
+evidence that a transition was a source update is the edge between its two
+entry modules at its position, which every source update records, or, before
+the earliest position the edges hold, the next entry's source document listing
+the previous entry, which its staging writes. Any other transition carries
+`edges`, `successionRules`, and `successionMoves` and closes the next pattern's
+modules over them,
+so a module the next pattern keeps or brings back keeps its grant and a new
+module gets none. Once a source update's transition commits, the
 runtime registers its delegations and stages them on the successor's source and
 compiled cache records, on a cache transaction of its own that reads only those
 records (`#stageCommittedDelegations`). A staging that fails is not retried; the
@@ -1177,6 +1194,15 @@ cache records it delegates through, so it does not satisfy the correspondence
 procedure's step 4. Its two deciding sites, the recording in
 `applyPieceSourceTransition` and the registration in `PatternManager`, carry its
 `SPEC-PENDING` marker.
+
+The re-derivation amends that design ahead of the same ruling, at strict and
+with no dial. @seefeldb authorized landing it ahead of the ruling, without a
+flag, on 2026-12-09, recorded in the correspondence procedure as a nonconforming
+semantic gap. Against the pin it admits more, since a successor inherits the
+authority of a module an earlier update recorded no edge to, and it changes what
+the member stores, so it does not satisfy the correspondence procedure's step 4
+either. Its deciding site, `PatternManager`'s `#replayedSuccession`, carries the
+specs#101 `SPEC-PENDING` marker.
 
 **Residuals.**
 
@@ -1210,6 +1236,37 @@ procedure's step 4. Its two deciding sites, the recording in
   hundred files composes in about 90 milliseconds, measured. Only a forged
   member makes the edges dense, and one with a million edges costs one
   preparation about twelve seconds, measured.
+- A re-derivation re-runs only what an earlier source update matched, and adds
+  none of the attested lists that update took in, so a module reaches a list
+  only through edges re-derived down to the module that holds it. A transition
+  whose staging failed before the member recorded it, or whose member a runtime
+  from before the member then left naming another pattern, shows no evidence,
+  and is not re-derived. A transition that prepares no source update, such as
+  the default-root heal in `pieces-controller.ts`, records no evidence of its
+  own and runs no re-derivation, so the succession it crosses stays unrepaired.
+  The first update after the revision rises loads every earlier pattern's
+  verified source closure once: on a Home with 96 revisions over 45 patterns,
+  about 4 to 6 seconds against a remote store and 0.6 seconds with the documents
+  loaded, and the matching itself under 10 milliseconds, measured. It adds an
+  edge per module per earlier source update not already recorded at that
+  position, 514 on that Home.
+- An over-grant before the record's span. There the evidence that a
+  transition was a source update is the next entry's source document listing
+  the previous entry, and that document belongs to the space rather than to
+  the piece, and says nothing of when the listing was written. A source update
+  of another piece between the same two patterns, made before or after, writes
+  the same listing, so a transition of this piece that was no source update is
+  re-derived as one. The modules that succeed it in this piece then reach the
+  previous pattern's modules, where the design grants what another piece adds
+  to a record only to a module that succeeds after the addition
+  (`composeRecordedEdges`), and a later transition that is no source update,
+  back to the pattern it moved to, grants them as well. It takes a transition
+  older than the piece's record that was no source update, between two patterns
+  that a source update of another piece in the same space also went between. A
+  piece keeps no record of its own older than the member that tells its source
+  updates apart from its other transitions, so the alternative is to re-derive
+  nothing before the record's span, which leaves a piece damaged there to a
+  repair its owner makes explicitly.
 - A grant whose staging failed. The piece's own authority does not depend on
   the staging, but the grant stays missing from the cache records where nothing
   of the piece's carries it to them, so three readers of the records alone are
@@ -1267,16 +1324,15 @@ procedure's step 4. Its two deciding sites, the recording in
   erases again; a setup of the importer still commits, since it reads source
   records only.
 
-## 12. Agent browsing in separate sessions (§13.13.19, proposed)
+## 12. Agent browsing in separate sessions (§13.13.19)
 
 A run of the harness may browse through a trusted browser host's sessions, as
-[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
-specification has no text for this arrangement: §13.13.19 is
-commonfabric/specs#113, open and unruled, and the implementation follows its head
-`2e61a4da`. The arrangement admits more in the agents' observing the person's account data
-and released values and in the main agent's acting. It is on wherever a job's
-browser host declares that it keeps sessions and the command host names the
-person, with no default-off dial, as `cfc-spec-correspondence.md` records.
+[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. §13.13.19
+of the specification governs it, as commonfabric/specs#113 merged it at
+`ce9ff248` and as commonfabric/specs#118 and #125 have since changed it, all
+later than the pin. The harness and the agent runner decide
+it, and the kernel decides none of it. It is on wherever a job's browser host
+declares that it keeps sessions and the command host names the person.
 
 Where the implementation departs from that text:
 
@@ -1292,17 +1348,48 @@ Where the implementation departs from that text:
   one withdrawn while its job runs; a job withdrawn stops at once.
 - An input that enters a value into a field of a form with a card field is
   judged by the elevated checkers, and leaves the session holding account data.
-  Step 3 of §13.13.19.9 of the head has code refuse it. The browser host
-  refuses a value entered into a password field (`owner-only-field`), but
-  neither the harness nor the host refuses one entered into a card form's
-  fields. This admits more than the head. It is an open problem, which adding
-  the refusal resolves.
+  Step 3 of §13.13.19.9 has code refuse it. The harness and the
+  browser host refuse a value entered into a password field, but neither refuses
+  one entered into a card form's fields, so that an agent enters payment details
+  it has without a hand-off. This admits more than the specification.
+  `cfc-spec-correspondence.md` records the direction it follows.
+- Each payment card number in the person's words is held as a reference that
+  no model reads, where R-prompt and BD28 (§13.13.19.10) let those words reach
+  every site a session contacts, and §13.13.19.7 and §13.13.19.11 let a
+  research agent enter card details the person wrote anywhere. Only an
+  elevated input into a card form of a locked-down session, on a page that
+  loaded over verified TLS, enters the number, under the label of the person's
+  words. This admits less than the specification, except that the input into
+  a card form rests on the card-field departure above, which admits more.
+- Of the browser's fixed hand-off reasons, the main agent's tool offers all
+  but `sign-in`, since the person signs in in their own profile. This admits
+  less than the specification.
+- `state_need` releases what a task needs of the person's data by §13.13.19.13
+  of [specs#125](https://github.com/commonfabric/specs/pull/125), which merged
+  after the snapshot's pin. It admits more than the pin at the strict default,
+  with no default-off dial: a browsing run with a command host may release a
+  value to its task, on the stating agent's uninfluenced context or the consent
+  checker's assessment, or to one site. The section lists as not bounded what a
+  misled agent and checker release; the code adds no bound of its own. The gap
+  closes when the snapshot is regenerated at a commit that holds the section.
 - The sources a search reads are the command host's to keep to the person's own.
-  A hit with a clause that is neither the person's nor a caveat joins that clause
-  to the label of the answer, which no agent's ceiling may then admit.
+  A hit of `loom_search_released` with a clause that is not exactly `User(p)` or
+  caveats alone is withheld, and joins that clause to the label of the answer,
+  which an agent observes only where its ceiling admits it. Since specs#118,
+  §13.13.19.8 releases a clause that has `User(p)` among its alternatives and
+  withholds only for a clause with no `User(p)`, which is what `state_need`
+  does (`personRelease`). For `loom_search_released` this admits less than the
+  specification.
+- Whether a job browses is decided once, before its first model turn, by a fixed
+  rule over the person's words that refuses any sign of the person's own. Since
+  specs#125, BD33 has the job's own agent decide by its judgment, at any point,
+  by starting a browsing run as a child. This admits less than the
+  specification.
 - The label of a job's result is kept with the job's report, not with the result.
   The receipts and turn texts of a job, which are the person's record of it, carry
-  no label.
+  no label. Since specs#125, BD35 says that whatever stores a run's answer MUST
+  store its label with it, clause by clause, so this departs from a MUST and
+  admits more than the specification.
 - The record of a browsing scope outlives the want it belongs to. The runner bounds the
   length of each record and how many it keeps, and drops a record beyond either
   bound. A later job's list of sessions then lacks the
@@ -1354,3 +1441,78 @@ procedure allows for a fail-closed rule.
   out, which the sink ceilings and the store's read rules decide.
 - The audience is read from the root ceiling. A host that configures no
   ceiling gets a Shelf that shows only markup.
+
+## 14. Web fetches in runs that do not browse (§13.14, after the pin)
+
+The harness's `web_fetch` tool fetches one public HTTP(S) address on the host,
+with no cookies or credentials, refusing local, private and reserved addresses
+at every redirect. commonfabric/specs#120 ruled on it (§13.14, rows WF1 to
+WF5, and §4.1.2, §5.6, §8.10.5, §15 and §18.3.4) after the snapshot's pin, so
+the pinned text does not hold the ruling. The implementation follows it
+(`runtime/cf-harness/src/cfc-web-fetch.ts`):
+
+- Every result the model is shown, whether text, a saved picture or an error,
+  enters the run's model context with `Caveat(prompt-injection-risk-unscreened)`
+  and `Caveat(prompt-influence)`, each sourced to the web page at every origin
+  the fetch asked, and with no `Origin` clause (WF1). Where the run's read
+  ceiling and observation policy do not admit those caveats, the tool fetches
+  nothing, and a result whose label they do not admit is withheld.
+- A call with `savePicture: true` is a write, refused to a read-only subagent
+  profile such as `web_fetch`. It saves a PNG, JPEG, GIF or WebP reply in the
+  workspace through the sandbox, with the same caveats as the label of the
+  bytes written and of the file's name, and the run's model-context label on
+  both (WF2). The sandbox keeps those labels only where it runs under a CFC
+  policy. Whether the save succeeded reaches the model only where the sandbox
+  released the write's exit status (§18.2.4), and enters the run's model
+  context under that status's label; otherwise the result is `withheld`, which
+  still carries the caveats, since it tells the model the page served a
+  picture.
+- The run writes the URL-fetch `ExternalIngest` (WF3) and the
+  `NetworkProvenance` of the address that answered last, with the file's label
+  joined to all its model had read, to the record a host asks for with
+  `--web-fetch-record`. A host is to attach both to a stored copy only when
+  the copy's bytes have that digest and the record is of the same run (WF4);
+  CFS's storing service is to do so, and does not yet.
+- Evidence whose source is a web page counts only where it carries a `valueRef`
+  naming the value being released (§8.10.5). `evaluateExchangeRules` in
+  `runtime/runner/src/cfc/exchange-eval.ts` takes the integrity its guards match
+  through `dropUnboundWebPageEvidence`, which keeps an atom whose `source` is a
+  web page only when its `valueRef` equals `cfcValueRef` of the evaluation's
+  `currentValue`, the value's tagged content hash. Atoms about any other source
+  are kept as they are. So evidence for one value of an origin, or of a site in
+  a browser session, discharges nothing on another value from it. The pseudocode
+  drops only atoms with a `kind`, after normalizing legacy aliases; the runtime
+  normalizes none. The two decide alike for every atom §15 defines: of those
+  whose `source` §15 lets be a web page, the only one with no `kind` is the
+  alias `PromptInjectionScreened`, which normalizing gives one. The store keeps
+  an evidence atom's `source` in full when it persists a label across spaces, so
+  evidence about a web page stays recognizable there.
+
+Where this departs from specs#120, in which direction:
+
+- No evaluation the runtime makes names a current value. The commit
+  boundary's gates evaluate each location an access consumed and then the
+  join of them, reading labels and not values, and the display boundary, the
+  schema sanitizer and the custody seal evaluate a label without its value.
+  So evidence about a web page discharges nothing at any of them, even when
+  it names the value being released: an over-taint. Nothing in the runtime
+  mints such evidence yet.
+- §8.10.5's `verifyPromptCaveatProfile` drops unbound web-page evidence from
+  the boundary's integrity only, and its `evaluateExchangeRules` (§4.4.5)
+  also matches the label's own integrity unfiltered. The runtime drops it
+  from both, as the section's prose says ("Evidence whose source is a web
+  page and which carries no `valueRef` authorizes nothing"): an over-taint
+  against the pseudocode.
+- `NetworkProvenance` carries no `codeHash`, which the ruling makes optional.
+
+Where this departs from the pinned text, which predates the ruling:
+
+- §5.6.1 and the ruled D1 of `13-11-decisions.md` give every fetched value
+  `Origin{uri, fetchedAt}`; no `web_fetch` result carries it: an under-taint.
+- §5.6.1 gives the caveats only to free-form text, sourced to a reference;
+  every `web_fetch` result carries them, sourced to a web page: an over-taint
+  in what is labeled. Evidence about the page binds to one value, as above.
+- §15 lists two shapes of `ExternalIngest`; `kind: "url-fetch"` is a third.
+  It is stored nowhere here, so it grants nothing.
+- The address a model asks for is itself a channel out of the run, as it is
+  for every `web_fetch`; specs#120 records it as an open problem (§14.3.11).

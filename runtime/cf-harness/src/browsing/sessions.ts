@@ -35,6 +35,7 @@ import {
   urlAddressAtom,
   webAccountDataConfidentiality,
 } from "../cfc-browsing.ts";
+import { replaceCardNumbers } from "./card-numbers.ts";
 import { type BrowsingScopeRecord, MemoryScopeRecord } from "./scope-record.ts";
 
 /** What the harness records of one open session. */
@@ -98,9 +99,12 @@ export interface BrowsingUrlRef {
 }
 
 /**
- * A hit of the person's data that `loom search` released to one site: text
- * to enter into a page there, when the hit has one, and what the hit holds,
- * which a reader agent on that site may read.
+ * A value of the person's data that was released. A hit that `loom search`
+ * released to one site holds text to enter into a page there, when the hit
+ * has one, and what the hit holds, which a reader agent on that site may
+ * read. The value of a stated need is released to one site in the same way,
+ * or to the run's task, and is then entered on any site of the task and
+ * quoted to a research agent.
  */
 export interface BrowsingValueRef {
   kind: "value";
@@ -117,13 +121,33 @@ export interface BrowsingValueRef {
 
   /**
    * Whom the hit was released to, by which declassifier, and under which
-   * consent: the intent's id, or `want:<id>` for a standing grant.
+   * consent: the intent's id, or `want:<id>` for a standing grant. A `site`
+   * of `null` is the run's task: every site the task visits, for the value
+   * of a stated need (CFC §13.13.19.13).
    */
-  release: { site: string; by: string; intentId: string };
+  release: { site: string | null; by: string; intentId: string };
+}
+
+/**
+ * A payment card number the person wrote, which no model reads: only an input
+ * on a locked-down session enters it, released to that session's site.
+ */
+export interface BrowsingCardRef {
+  kind: "card";
+
+  /** The number's digits. */
+  digits: string;
+
+  /** What the number is, in words that name no more of it than its end. */
+  description: string;
 }
 
 /** One reference an agent holds by its token. */
-export type BrowsingRef = BrowsingNodeRef | BrowsingUrlRef | BrowsingValueRef;
+export type BrowsingRef =
+  | BrowsingNodeRef
+  | BrowsingUrlRef
+  | BrowsingValueRef
+  | BrowsingCardRef;
 
 /** How a run's browsing scope is set up. */
 export interface BrowsingSessionsOptions {
@@ -156,9 +180,13 @@ export interface BrowsingSessionsOptions {
 /** The harness's record of a browsing scope; see the module header. */
 export class BrowsingSessions {
   #host: HarnessBrowserHost;
-  #options: BrowsingSessionsOptions;
+  #options: Omit<BrowsingSessionsOptions, "consent">;
   #sessions = new Map<string, BrowsingSessionRecord>();
   #refs = new Map<string, BrowsingRef>();
+
+  /** The token of each payment card number the person wrote, by its digits. */
+  #cards = new Map<string, string>();
+  #standingGrants: BrowsingConsent["standingGrants"];
   #intents: BrowsingIntent[];
   #record: BrowsingScopeRecord;
 
@@ -170,6 +198,9 @@ export class BrowsingSessions {
   /** What the person declined in this run, with the labels of their answers. */
   #declined = new Map<string, readonly CfcConfClause[]>();
   #task: BrowsingTask;
+
+  /** How many values this run has released to its task. */
+  #releasedToTask = 0;
 
   /**
    * Constructs the record of a scope whose sessions `host` holds. It adopts
@@ -184,8 +215,17 @@ export class BrowsingSessions {
       throw new Error("a run without the person's consent does not browse");
     }
     this.#host = host;
-    this.#options = options;
-    this.#intents = [...intents];
+    // The consent's words as the person wrote them are not kept.
+    const { consent: _written, ...kept } = options;
+    this.#options = kept;
+    this.#intents = intents.map((intent) => ({
+      ...intent,
+      prompt: this.referenceCards(intent.prompt, true),
+    }));
+    this.#standingGrants = standingGrants.map((grant) => ({
+      ...grant,
+      text: this.referenceCards(grant.text, true),
+    }));
     this.#record = options.scopeRecord ?? new MemoryScopeRecord();
     this.#task = {
       person: options.person,
@@ -204,7 +244,6 @@ export class BrowsingSessions {
   }
 
   /** The label of words the person gave the run, all of which consent. */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   get promptConfidentiality(): CfcConfClause {
     return browsingPromptConfidentiality(this.#task);
   }
@@ -235,7 +274,7 @@ export class BrowsingSessions {
   get consent(): BrowsingConsent {
     return {
       intents: [...this.#intents],
-      standingGrants: this.#options.consent.standingGrants,
+      standingGrants: this.#standingGrants,
     };
   }
 
@@ -251,10 +290,39 @@ export class BrowsingSessions {
 
   /**
    * Adds the intent the command host minted over a follow-up the person
-   * sent, which is consent for what the run does from then on.
+   * sent, which is consent for what the run does from then on, and returns
+   * its words as a model may read them ({@link referenceCards}).
    */
-  addIntent(intent: BrowsingIntent): void {
-    this.#intents.push(intent);
+  addIntent(intent: BrowsingIntent): string {
+    const prompt = this.referenceCards(intent.prompt, true);
+    this.#intents.push({ ...intent, prompt });
+    return prompt;
+  }
+
+  /**
+   * `text`, words of the person's, with each payment card number in it
+   * replaced by the token of a {@link BrowsingCardRef}, so that no model reads
+   * the number, when the run has the person's consent to the words
+   * (`consented`); a number the run already holds keeps its token. In words
+   * without consent, each number is replaced by words that say only what it
+   * was, since no input of this run may enter it.
+   */
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+  referenceCards(text: string, consented: boolean): string {
+    return replaceCardNumbers(text, (digits) => {
+      const description = `the payment card number the person wrote, ending ${
+        digits.slice(-4)
+      }`;
+      if (!consented) {
+        return `[${description}, which this run cannot enter]`;
+      }
+      let token = this.#cards.get(digits);
+      if (token === undefined) {
+        token = this.mintRef({ kind: "card", digits, description });
+        this.#cards.set(digits, token);
+      }
+      return `[${description}: ${token}]`;
+    });
   }
 
   /** Whether an agent of `ceiling` may observe what is labeled so. */
@@ -382,7 +450,6 @@ export class BrowsingSessions {
    * caveats of it, and the person's account data when it holds their state on
    * a site.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   noteSent(name: string, sent: readonly CfcConfClause[]): void {
     this.#record.join(name, browsingSentConfidentiality(sent, this.#task));
     const session = this.#sessions.get(name);
@@ -395,7 +462,6 @@ export class BrowsingSessions {
    * Records, before it starts, that `session` may hold the person's state at
    * its bound site, if it is locked down: it holds their account data.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   holdAccountData(session: BrowsingSessionRecord): void {
     if (session.kind === "locked-down" && session.site !== null) {
       this.#record.join(session.name, [
@@ -414,7 +480,6 @@ export class BrowsingSessions {
    * `confidentiality`, opens or closes a session: that a session exists tells
    * of what it decided from.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   noteScope(confidentiality: readonly CfcConfClause[]): void {
     this.#record.join(
       undefined,
@@ -447,7 +512,6 @@ export class BrowsingSessions {
    * references, holds the person's account data at each site of the page where
    * the session may hold their state.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   contentConfidentialityOf(
     session: BrowsingSessionRecord,
     page: BrowserHostPage | undefined,
@@ -471,7 +535,6 @@ export class BrowsingSessions {
    * `confidentiality`, and its address's: an address goes only to its own
    * site, so one on a host with no site goes nowhere.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   mintUrlRef(
     session: BrowsingSessionRecord,
     page: BrowserHostPage,
@@ -512,6 +575,12 @@ export class BrowsingSessions {
     return ref?.kind === "url" ? ref : undefined;
   }
 
+  /** The payment card reference `token` names, if it names one. */
+  cardRef(token: string): BrowsingCardRef | undefined {
+    const ref = this.#refs.get(token);
+    return ref?.kind === "card" ? ref : undefined;
+  }
+
   /** The value reference `token` names, if it names one. */
   valueRef(token: string): BrowsingValueRef | undefined {
     const ref = this.#refs.get(token);
@@ -532,7 +601,6 @@ export class BrowsingSessions {
    * Records that the person, whose answer is labeled `confidentiality`, declined
    * a request of `kind` on `site`.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   noteDeclined(
     kind: string,
     site: string,
@@ -547,6 +615,16 @@ export class BrowsingSessions {
    */
   declined(kind: string, site: string): readonly CfcConfClause[] | undefined {
     return this.#declined.get(`${kind} ${site}`);
+  }
+
+  /** How many values this run has released to its task for stated needs. */
+  get releasedToTask(): number {
+    return this.#releasedToTask;
+  }
+
+  /** Records that this run released one more value to its task. */
+  noteReleasedToTask(): void {
+    this.#releasedToTask += 1;
   }
 
   /** Records `receipt` for the person to inspect. */
@@ -568,7 +646,6 @@ export class BrowsingSessions {
    * Helper for {@link perform}, which records whether a session is away, and
    * whether its page on its site loaded over verified TLS.
    */
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   #notePage(known: BrowsingSessionRecord, page: BrowserHostPage): void {
     const away = page.away === true;
     this.#sessions.set(known.name, {

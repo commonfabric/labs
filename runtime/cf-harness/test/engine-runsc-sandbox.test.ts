@@ -33,6 +33,7 @@ test("CfHarnessEngine builds the runsc sandbox when asked", () => {
     sandboxRootfs: "/images/kitchensink",
     sandboxCfcPolicy: "/policy.json",
     sandboxRunscNetworkMode: "sandbox",
+    sandboxPlatform: "linux",
     processRunner: new RecordingRunner(),
   });
   const description = engine.sandbox.describe();
@@ -40,6 +41,37 @@ test("CfHarnessEngine builds the runsc sandbox when asked", () => {
   assertEquals(description.sessions, true);
   assertEquals(description.cfc?.image, "/images/kitchensink");
   assertEquals(engine.workspaceHostPath, "/host/project");
+});
+
+test("CfHarnessEngine gives its runsc sandbox under pasta the host ports it forwards, and a route to the internet only where it is granted", async () => {
+  const pastaFlags = async (internet: boolean) => {
+    const runner = new RecordingRunner();
+    const engine = new CfHarnessEngine({
+      runId: "run-1",
+      workspaceHostPath: "/host/project",
+      sandboxRuntimeKind: "runsc",
+      sandboxRunscBinary: "/opt/runsc",
+      sandboxRootfs: "/images/kitchensink",
+      sandboxRunscNetworkMode: "sandbox",
+      sandboxRunscNetworkHelper: "/usr/bin/pasta",
+      sandboxRunscSetpriv: "/usr/bin/setpriv",
+      sandboxRunscForwardedHostPorts: [8000],
+      ...(internet ? { sandboxRunscInternet: true } : {}),
+      sandboxPlatform: "linux",
+      processRunner: runner,
+    });
+    await engine.sandbox.runShell({ command: "true" });
+    const [call] = runner.calls;
+    assertEquals(call.command, "/usr/bin/pasta");
+    return call.args.slice(0, call.args.indexOf("--"));
+  };
+
+  const granted = await pastaFlags(true);
+  assertEquals(granted[granted.indexOf("-T") + 1], "8000");
+  assertEquals(granted.includes("--config-net"), true);
+  const ungranted = await pastaFlags(false);
+  assertEquals(ungranted[ungranted.indexOf("-T") + 1], "8000");
+  assertEquals(ungranted.includes("--config-net"), false);
 });
 
 test("CfHarnessEngine refuses the runsc sandbox without a workspace", () => {

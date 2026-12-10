@@ -10,6 +10,11 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
+  carries the document an event came from through to the navigation, in
+  process and through a served intent's root event id, so that when several
+  documents share one runtime a navigation reaches the document whose button
+  was clicked instead of the one that started the runtime.
 - [What patterns and agents are made of, in the spec's terms](spec-surface-alignment.md)
   maps the runtime onto the CFC specification's abstract surface (§14.2.2):
   labeled values, references, node contexts, trusted and untrusted transitions
@@ -30,11 +35,12 @@ a record: archive it to `docs/history/plans/` following the procedure in
   accepted review fully covers keeps the delegating run's binding. Only the
   reviewed bytes are cleared: what the run reads while it works stays treated
   as injectable.
-- [Joining a Loom lists you in it](social-space-join-as-viewer.md) is a
-  stopgap so that a browser host's guests are named on a Loom's roster: the
-  host lists its guest through the existing `addParticipant`, and then the Loom
-  root exports `joinAsViewer`. READ link guests, people with several profiles,
-  rooms and older roots stay as the plan's accepted limits.
+- [Joining a social space lists you in it](social-space-join-as-viewer.md) is
+  a stopgap so that a browser host's guests are named on a Loom's roster: the
+  host lists its guest through the existing `addParticipant`, and then every
+  social-space root, the Loom root, the default app and the FabriChat room,
+  exports one `joinAsViewer`. READ link guests, people with several profiles
+  and older roots stay as the plan's accepted limits.
 - [CFC spec correspondence process](cfc-spec-correspondence-process.md)
   gives agents the procedure for changing Contextual Flow Control here: read
   the specification first, classify the change as host arrangement, conforming

@@ -7,7 +7,9 @@ import {
 } from "./contracts/image.ts";
 
 export const MAX_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const IMAGE_MEDIA_TYPES = new Set<HarnessImageMediaType>([
+export const IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set<
+  HarnessImageMediaType
+>([
   "image/gif",
   "image/jpeg",
   "image/png",
@@ -44,63 +46,30 @@ const mediaTypeFromExtension = (
   }
 };
 
+/**
+ * The image format `bytes` open with, or `undefined` for bytes that open
+ * with none of the four signatures.
+ */
+export const imageMediaTypeOf = (
+  bytes: Uint8Array,
+): HarnessImageMediaType | undefined => {
+  const opensWith = (offset: number, signature: string) =>
+    bytes.length >= offset + signature.length &&
+    [...signature].every((char, index) =>
+      bytes[offset + index] === char.charCodeAt(0)
+    );
+  if (opensWith(0, "\x89PNG\r\n\x1a\n")) return "image/png";
+  if (opensWith(0, "\xff\xd8\xff")) return "image/jpeg";
+  if (opensWith(0, "GIF87a") || opensWith(0, "GIF89a")) return "image/gif";
+  if (opensWith(0, "RIFF") && opensWith(8, "WEBP")) return "image/webp";
+  return undefined;
+};
+
 const detectImageMediaType = (
   bytes: Uint8Array,
   path: string,
-): HarnessImageMediaType | undefined => {
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return "image/png";
-  }
-  if (
-    bytes.length >= 3 &&
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[2] === 0xff
-  ) {
-    return "image/jpeg";
-  }
-  if (
-    bytes.length >= 6 &&
-    ((bytes[0] === 0x47 &&
-      bytes[1] === 0x49 &&
-      bytes[2] === 0x46 &&
-      bytes[3] === 0x38 &&
-      bytes[4] === 0x37 &&
-      bytes[5] === 0x61) ||
-      (bytes[0] === 0x47 &&
-        bytes[1] === 0x49 &&
-        bytes[2] === 0x46 &&
-        bytes[3] === 0x38 &&
-        bytes[4] === 0x39 &&
-        bytes[5] === 0x61))
-  ) {
-    return "image/gif";
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return "image/webp";
-  }
-  return mediaTypeFromExtension(path);
-};
+): HarnessImageMediaType | undefined =>
+  imageMediaTypeOf(bytes) ?? mediaTypeFromExtension(path);
 
 export const isRelativePathWithinWorkspace = (
   relativePath: string,

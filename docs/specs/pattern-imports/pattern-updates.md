@@ -529,6 +529,16 @@ differ, never which is the later release. It is the time of the deploy rather
 than of a commit or a build, so deploying an earlier commit again, to roll a bad
 release back, is the latest release the deployment has made.
 
+Every response also carries, in a `CF-Pattern-Key-Moves` header exposed the same
+way, how many moves the deployment's table of moved pattern keys records
+(`PATTERN_KEY_MOVE_COUNT` in `pattern-key-moves.ts`). The table only grows, so a
+runtime that counts fewer than the host lacks a move the host's patterns may
+have made. Adopting a release records, for each of its modules, the module of
+the running pattern it succeeds, and a module that moved matches only through
+the table, so such a runtime would record no predecessor for it, and the module
+would lose, for good, the authority its predecessor held to write the piece's
+data.
+
 Attached source roots travel as repeated `sourceRoot` query parameters naming
 full `/api/patterns/` pathnames, retaining any percent-encoding. The route accepts
 up to 32 distinct roots, validates their paths, and caches by the entry and sorted
@@ -618,6 +628,14 @@ then start it:
    release, so a stale runtime and a current one sharing the piece do not move
    it between the two. A release time that is not one leaves the piece's
    source as it is, like a failed identity request.
+   If `currentId` differs and the answer's move count exceeds this runtime's,
+   the piece keeps its source, and the attempt records the release unapplied:
+   a runtime whose table knows the moves adopts it. That holds for a rescue
+   too: a piece whose running artifact will not load stays unstarted on this
+   runtime until one that knows the moves opens it, since adopting would record
+   no succession across a move this runtime lacks, and that loss is for good. An answer with no move
+   count orders nothing, and one that is not a count leaves the piece's source
+   as it is, like a release time that is not one.
 5. Revalidate `{host}{url}` and every module in its complete authored import
    closure with the same `no-cache` fetch policy, then compile with the export
    symbol the piece already runs. Apply only when the compiler supplies an

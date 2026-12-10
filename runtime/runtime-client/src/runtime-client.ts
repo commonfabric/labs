@@ -1046,15 +1046,17 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
   }
 
   /**
-   * Tells the user's chat manager that the user has joined the FabriChat room
-   * declared by `space`: the writable standalone root or the writable
-   * container root's explicit `chatRoom`. The manager makes the room
-   * one of the user's chats, lists a forgotten one again, and records nothing
-   * for one their chats list already. Home is never created for it.
+   * Joins the user to `space`, a space they visit. Home lists a FabriChat
+   * room or a Loom its catalog holds no entry for, as joining it by an
+   * invitation does, and the user's chat manager is told of the room `space`
+   * declares: the writable standalone root or the writable container root's
+   * explicit `chatRoom`. The manager makes the room one of the user's chats,
+   * lists a forgotten one again, and records nothing for one their chats
+   * list already. Home is never created for it.
    *
-   * Resolves with what was decided, once any event is sent, which is before
-   * the manager has handled it: `sent`, `no-chat-manager`, or the reason
-   * vetting refused the space; `undefined` where the user has no Home.
+   * Resolves with what was decided of the room, once any event is sent, which
+   * is before the manager has handled it: `sent`, `no-chat-manager`, or the
+   * reason vetting refused the space; `undefined` where the user has no Home.
    */
   async joinVisitedRoom(space: DID): Promise<JoinVisitDecision | undefined> {
     const response = await this.#conn.request<RequestType.JoinVisitedRoom>({
@@ -1423,8 +1425,9 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
 
   /**
    * Reads what the invitation `link` carries shows before it is redeemed, as
-   * the worker's principal, and whether that principal holds access to its
-   * space already. Redeems nothing.
+   * the worker's principal, and whether that principal is a member of its
+   * space already, through an access-list entry of its own rather than the
+   * grant to every principal (`"*"`). Redeems nothing.
    */
   async previewSpaceInvite(link: string): Promise<SpaceInvitePreviewResponse> {
     return await this.#conn.request<RequestType.SpaceInvitePreview>({
@@ -1435,8 +1438,9 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
 
   /**
    * Redeems the invitation `link` carries as the worker's principal, unless
-   * it holds access to the space already, and joins the user's Home to the
-   * space by the kind the invitation names. Resolves with the space and what
+   * it is a member of the space already, through an access-list entry of its
+   * own rather than the grant to every principal (`"*"`), and joins the
+   * user's Home to the space by the kind the invitation names. Resolves with the space and what
    * joining decided, or why it was refused.
    */
   async joinSpaceInvite(link: string): Promise<SpaceInviteJoinResponse> {

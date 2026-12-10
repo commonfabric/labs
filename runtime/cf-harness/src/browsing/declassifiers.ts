@@ -117,8 +117,16 @@ export type SiteOf = (
   hosts: readonly string[],
 ) => Promise<readonly (string | null)[]>;
 
-/** The declassifiers there are. */
-export type Declassifier = "site-correspondence" | "my-identity" | "called-for";
+/**
+ * The declassifiers there are. The first three decide from a hit's facts;
+ * `stated-need` releases the value of a need an agent stated for one site
+ * (`needs.ts`).
+ */
+export type Declassifier =
+  | "site-correspondence"
+  | "my-identity"
+  | "called-for"
+  | "stated-need";
 
 /** A hit a declassifier released. */
 export interface ReleasedHit {
@@ -301,7 +309,6 @@ export const missingSources = (
  * name a want, not a delivery the person asked for now, so they call for
  * nothing.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const calledFor = (release: Release): string | undefined =>
   release.consents.find((consent) =>
     !consent.reference.startsWith("want:") &&

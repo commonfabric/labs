@@ -33,8 +33,8 @@ These routes require a first-party HTTP request proof:
 Every route here but the ingest-channel ones spends server-held or local runtime
 authority. `web-search` uses the AI gateway. `web-read` and `link-preview` use
 the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `sandbox/exec` uses the
-sandbox service to run commands. Patterns call all but the ingest-channel,
-OAuth, and webhook ones through the fetch builtins.
+sandbox service to run commands. Patterns call all but the ingest-channel, OAuth,
+and webhook ones through the fetch builtins.
 `cf-voice-input` and `cf-link-preview` call `ai/voice` and `link-preview` through
 the runtime client.
 
@@ -155,7 +155,16 @@ far in the future, and proofs with an excessive lifetime.
 
 ## First-Party Caller Behavior
 
-The runtime adds request proofs only to narrow requests. For a fetch builtin:
+The LLM builtins sign every model call with the runtime's key
+(`Runtime.llmCallOptionsFor()`), for the endpoint the runtime resolves for the
+calling space: the space's host, or the runtime's deployment. A pattern supplies
+the model request but not the URL. `cf pattern publish` signs its model call
+with the person's identity. Another caller of `@commonfabric/llm` should pass a
+signer with each call, since the model routes will refuse a call without a valid
+proof once every caller signs (see "Deferred Routes").
+
+For the fetch builtins and the runtime client, the runtime adds request proofs
+only to narrow requests. For a fetch builtin:
 
 - the resolved URL must target the runtime API origin
 - the method and path must be those of one of the protected local routes
@@ -171,14 +180,26 @@ looks like a toolshed route.
 
 ## Deferred Routes
 
-These routes are privileged but are not changed in this pass:
+These privileged routes are not in the protected set above:
 
-- LLM routes under `/api/ai/llm`. They use provider keys or gateway authority.
-  They have broader caller shapes than the protected routes. They should get the
-  same kind of caller authentication once their browser and service caller model
-  is written down.
+- The model routes, `POST /api/ai/llm` and `POST /api/ai/llm/generateObject`.
+  They use the model providers' keys or the AI gateway. Every caller in this
+  repository signs its calls (see "First-Party Caller Behavior"), and the
+  routes verify the proof of a call that carries one. They still answer a call
+  without a valid proof, because callers outside this repository, and copies of
+  the runtime that predate signing, do not sign. They still allow requests from
+  any origin, because a runtime in a page on another origin, such as one a host
+  that embeds the app serves, may call them. A call without a valid proof is
+  logged as "Admitted first-party HTTP request without a valid proof", and a
+  signed call from another origin as "Admitted first-party HTTP request from
+  another origin", each with its origin and user agent. Once those logs show no
+  caller that still needs to work, the routes require the proof and allow no
+  cross-origin request, like the routes above.
 - Memory WebSocket `session.open`. It already has its own DID-key verification
   path. This change intentionally does not modify that protocol.
+
+`GET /api/ai/llm/models`, which lists the models a deployment serves, spends
+nothing, so it is not privileged and takes no proof.
 
 ## Remaining Gaps
 
@@ -196,8 +217,6 @@ These routes are privileged but are not changed in this pass:
 - A verified proof proves control of the DID key. It does not prove that the
   caller is code shipped by the shell. Toolshed does not yet have a server-side
   logged-in user registry or DID allowlist for these local HTTP routes.
-- The deferred privileged routes remain unauthenticated unless they already have
-  a route-specific mechanism.
 - To find the auth cell, the OAuth routes follow its links with the server's
   authority, reading each document on the way whatever its space. Only the
   cell the links lead to is then read or written, and only when the caller may

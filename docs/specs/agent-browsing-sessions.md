@@ -206,7 +206,11 @@ gains a source that a declassifier reports as missing today.
       which it is shown: the operation, the site, the address or a URL
       reference's site, and the value (rule 7).
    3. The Weaver's `describe` operation reports facts about the target, and
-      from those facts the code picks the checkers (rule 8).
+      from those facts the code picks the checkers (rule 8). From the same
+      facts, the code refuses an input that enters a value into a password
+      field, as the page marks it (`type="password"`, or an `autocomplete` of
+      `current-password` or `new-password`), since the person signs in only in
+      their own profile (rule 10).
    4. Every checker picked answers true. The checkers run concurrently.
 
    Each proposed action gets an identifier of its own. Its receipt holds the
@@ -331,10 +335,10 @@ gains a source that a declassifier reports as missing today.
    A URL reference or a node reference carries the labels of the result it
    came from. A typed answer carries the labels of everything its subagent
    read. The result of a job that browses is kept with the label of all the run
-   read (`report.resultLabel`). Each of these rules carries a `SPEC-PENDING`
-   marker that names the specs pull request.
+   read (`report.resultLabel`). Each of these follows §13.13.19 of the CFC
+   specification.
 
-   The CFC specifications rule as follows (SPEC-PENDING:
+   The CFC specification rules as follows (§13.13.19, merged in
    [specs#113](https://github.com/commonfabric/specs/pull/113)):
    1. **The whole label of an action is checked.** Rule 6, step 1, checks the
       action's whole label: the value's label joined with the main agent's
@@ -470,12 +474,16 @@ gains a source that a declassifier reports as missing today.
     label allows. Making `loom search` find data it cannot find today is out
     of scope. Where a source is missing, the harness reports that the source
     is missing, never an empty result.
-14. **The person can be asked to act.** Some steps are the person's alone: a
-    payment card in another site's frame, a hosted checkout, a 3-D Secure
-    challenge, a proof of being a person, or a choice. The main agent may ask
-    for a hand-off of a locked-down session that is not away. It gives a reason,
-    one of the Weaver's fixed four (`sign-in`, `one-time-code`, `challenge`,
-    `choice`), and a purpose that the judges see and the person does not.
+14. **The person can be asked to act.** The main agent may ask for a hand-off of
+    a locked-down session that is not away, for a step it cannot take: a payment
+    form in another site's frame, a hosted checkout, a 3-D Secure challenge, or
+    a choice that is the person's. It does not hand off what it can do itself:
+    it enters payment details it has as it enters any value (rule 6). The person
+    signs in through `sign-in` (rule 10), in their own profile, and never in a
+    hand-off. So the reason the main agent gives is one of the Weaver's fixed
+    reasons other than `sign-in`: `one-time-code`, `challenge` or `choice`. It
+    also gives a purpose that the judges see and the person does not. The
+    `browser` child of the older path keeps all four reasons.
     - The steps of a sign-in (rule 6, steps 1, 2 and 4) pass before the person
       is asked, and the session holds the person's account data before the
       checkers start (rule 9).
@@ -497,6 +505,38 @@ gains a source that a declassifier reports as missing today.
 
     A `sign-in` from `owner` is a request in the same way, and is declined apart
     from hand-offs.
+
+15. **A payment card number the person wrote is held as a reference.** Before
+    any model reads the person's words, the harness replaces each payment card
+    number it finds in them with a reference that names the number by its last
+    four digits. The words are the prompt, the standing grant's words, each
+    message delivered to the run, the earlier prompts its instructions quote,
+    and the prompt a continued run is given. A number is 13 to 19 ASCII or
+    fullwidth digits that start with a digit from 2 to 9 and pass the Luhn
+    check, written as cards print them: in one unbroken group, in groups of
+    four whose last has one to four digits, or in groups of four, six and five
+    or four digits. Separators of one kind stand between every two groups:
+    white space or zero-width spaces, or a dot, a slash, or a hyphen, dash or
+    minus sign, with or without white space around it. Of a card in five
+    groups, the shortest number is taken, since a security code written after
+    a card is the commoner. A number written otherwise, with commas, with mixed
+    separators, in other scripts' digits, or run together with its security
+    code, is not found, and models read it as written.
+    - A number in words the person consented to is held under its reference.
+      A number in words that no consent of the run covers, such as an earlier
+      job's prompt, becomes words that say what it was, and nothing enters it.
+    - Only `browser_act` on a locked-down session enters the number, and only
+      into a form that the page marks as having a field for card details. The
+      number carries the label of the person's words, and code sends it only
+      to a page that loaded over verified TLS, checked again after the
+      checkers run. The input is elevated (rule 6). Which site receives it is
+      the checkers' and the consent checker's to judge. Its judges see the
+      reference's description and token, never the digits. No reader agent is
+      handed one, and no research agent learns the digits from the person's
+      words. A page that shows the number back after it is entered shows it to
+      the agents that read that page, as it shows any of the person's data.
+    - A continued run holds none of an earlier run's references, so the person
+      writes the number again.
 
 ## Contracts between repositories
 
@@ -780,11 +820,13 @@ declassifier.
     call for, by explicit delivery wording, never negated wording. For
     example, "buy foo and ship it to me" calls for the shipping address.
 - A declassifier that releases a hit adds `released-to-site(S)` as an
-  alternative to each clause of the hit that is the person's alone, `User(p)`,
-  and leaves caveat clauses as they are (§13.13.19.8). A hit with any other
-  clause, the person's account data included, is withheld. What keeps the
-  person's account data out of every release is that no declassifier has a
-  rule for a value read in a session, not the shape of its clause. It adds
+  alternative to each clause of the hit that is exactly `User(p)`, and leaves
+  caveat clauses as they are. A hit with any other clause is withheld,
+  including a clause that has `User(p)` among other alternatives, such as the
+  person's account data or a value already released to another site.
+  §13.13.19.8 releases every clause that has `User(p)` among its alternatives,
+  so this is stricter (see "Where the code departs from the CFC
+  specification"). It adds
   `ifc.integrity: [ReleaseDecided{declassifier, site, valueDigest, intentId}]`,
   where `intentId` is the run's intent, or `want:<id>` for a standing grant.
 - What the main agent sees of a release is the released hits, each as an
@@ -794,7 +836,7 @@ declassifier.
   sees a count of withheld hits or any per-source status. Every answer, an empty
   one, a report of a missing source and a failure included, carries `User(p)`
   with the alternative `released-to-site(S)`, and every clause of the hits
-  searched that is not the person's alone, their caveats among them. So a main
+  searched that is not exactly `User(p)`, their caveats among them. So a main
   agent that has searched for S acts only on S from then on, and an answer that
   any hit of someone else's took part in is withheld whole, as is one with an
   unlabeled hit. `AnswerReleased{person, site, intentId, structureDigest}` is the
@@ -843,7 +885,7 @@ Labs and CFS agree on this shape:
   the `/agent-job-browser` relay.
 - Every receipt has `type`, `at` (an ISO time) and `run` (the id of the
   harness run that emitted it), and is one of:
-  - `{ type: "subagent", id, role: "research" | "logged-in" | "reader" | "checker" | "consent-checker", session?, question, schema }`
+  - `{ type: "subagent", id, role: "research" | "logged-in" | "reader" | "checker" | "consent-checker" | "finder", session?, question, schema }`
   - `{ type: "answer", subagent, status: "answered" | "no-answer", value? }`
   - `{ type: "action", id, session, site, action, from?, reason?, goal, tier?: "ordinary" | "elevated", proposalDigest?, actionDigest?, verdicts: [{ by: "consent" | "goal" | "scam" | "side-effect", verdict: boolean | null }], outcome: "performed" | "refused" | "failed", handoff?: "done" | "declined", refusedAt?: "code-checks" | "consent" | "describe" | "checkers" }`
 
@@ -859,6 +901,20 @@ Labs and CFS agree on this shape:
     `from`, `"weaver-profile"` or `"owner"`, and a hand-off names its `reason` as
     the `handoff` operation does. `handoff` says how the person ended a hand-off,
     or a sign-in from `owner`. There is no separate receipt for either. Route 2 of signing in is a sequence of ordinary actions.
+  - `{ type: "need", need: { what, level, schema, why, to }, outcome: "released" | "none" | "refused" | "failed", reason?, evidence?, leftOut? }`,
+    one for each need the main agent states with `state_need`, as code checked
+    it. `refused` is a need with no basis, one after the run's last release
+    to its task, or one whose search the command host refused or that read data
+    not the person's alone; `failed` is one whose search did not complete,
+    or in which nothing was found while the search had not read every source
+    it asked or had cut its hits short (`source-unanswered`, or `source-unread`
+    where it read none).
+    `reason` says which. For `none`, `leftOut` lists the sources the search
+    did not ask because the person switched them off or never connected them,
+    each as `{ source, reason: "switched-off" | "not-connected" }`. `evidence` holds
+    the atoms of the release, which carry a digest of the value and never the
+    value. A finder's `subagent` receipt holds fixed words in place of its
+    question, which quotes the person's data.
 - A receipt never holds a checker's reasoning.
 
 The Weaver renders the receipts.
@@ -975,6 +1031,8 @@ the choice is made once, before the first model turn, from the person's words an
 from nothing else of theirs, by a strict rule of its own
 ([`runtime/cf-harness/src/browsing/browsing-task.ts`](../../runtime/cf-harness/src/browsing/browsing-task.ts),
 `isBrowsingTask`).
+BD33 of the CFC specification has the job's own agent decide instead, and
+"Where the code departs from the CFC specification" records the difference.
 
 - A run **browses** when it has a browser host, the person consented to its
   words (an intent over them, or a standing grant for the want they are the text
@@ -1070,12 +1128,14 @@ A released hit holds its source name, its `kind`, and what the site may have:
 of mail its subject and text, otherwise the value alone as `value`. It
 never holds the hit's references or extras, because a message's reference
 can embed the other party's phone number and a mail hit's extras name the
-person's accounts and correspondents. Its label adds the `released-to-site` alternative to every clause that is the person's alone, and keeps every caveat clause unchanged, with no alternative. Text another party
-wrote, a mail message or a text message's code, also carries both page caveats,
-whichever its label lacks. A hit with any clause that is neither the person's
-nor a caveat is withheld. A clause with any other alternative beside the person withholds the hit. The caveats do not keep the hit from
-a page, because the egress ceiling for a web site admits them (CFC
-§13.13.19.8).
+person's accounts and correspondents. Its label adds the `released-to-site`
+alternative to every clause that is exactly `User(p)`, and keeps every caveat
+clause unchanged, with no alternative. Text another party wrote, a mail
+message or a text message's code, also carries both page caveats, whichever
+its label lacks. A hit with any other clause is withheld, a clause with any
+other alternative beside `User(p)` included, which is stricter than
+§13.13.19.8. The caveats do not keep the hit from a page, because the egress
+ceiling for a web site admits them (CFC §13.13.19.8).
 
 The released hit's `ifc.integrity` gains the evidence of the release:
 `{ "type": "https://commonfabric.org/cfc/atom/browser/ReleaseDecided", "declassifier", "site", "valueDigest", "intentId" }`.
@@ -1102,6 +1162,18 @@ or the person's other sources: it has no count of withheld hits, because by CFC
 invariant 14 such a count would carry the withheld hits' labels, and no
 per-source status. The tests run every declassifier against fixture hits, so
 that each releases on the day its source exists.
+
+`state_need` implements §13.13.19.13 of
+[specs#125](https://github.com/commonfabric/specs/pull/125): the main agent
+states a need with a schema that code checks, a finder subagent whose ceiling
+admits the person's own data picks the value from what search returns, code
+brings the value to the stated level and validates it, and R-need or
+R-declassify (`stated-need`) releases it to the task or to one site. The
+harness's README, "Browser sessions", gives the steps. A need with `at`
+(BD36), a need whose `from` names a passage (BD34), and a run started from a
+job's own agent (BD33) are not built yet. The count of releases to the task
+and the value references are kept in memory for each run, so a resumed run
+starts a new count.
 
 #### Receipts
 
@@ -1201,16 +1273,29 @@ exception.
 
 ## Where the code departs from the CFC specification
 
-The specifications pull request records the rulings this design follows.
-The points where the code departs from the CFC specification follow. Each is an
-open problem until the code or the specification changes:
+§13.13.19 of the CFC specification records the rulings this design follows,
+as specs#113 merged them and as specs#118 and specs#125 have since changed
+them. The points where the code departs from it follow. The code at each
+carries a `SPEC-PENDING` marker naming specs#113, and each stands until the
+code or the specification changes:
 
-- **Mail and codes a site sent are released to that site.** §13.13.9, case
-  F3, says a code read from mail needs an intent of its own, and no default
-  rule provides one. The brief names this case, and the ruling keeps the
-  DMARC-aligned mail rule. `site-correspondence` likewise releases a code
-  from a text message under any consent the run holds, a standing grant
-  included.
+- **A release takes only clauses that are exactly `User(p)`.** Since specs#118,
+  §13.13.19.8 applies R-declassify and R-answer to every clause that has
+  `User(p)` among its alternatives, adding `released-to-site(d)` and keeping
+  the others, and withholds a hit only for a clause with no `User(p)` that is
+  not caveats alone. The declassifiers release only a clause that is exactly
+  `User(p)`, so a hit whose clause is the person's account data, a value
+  already released to another site, or a message with an alternative for each
+  participant is withheld, and the answer label joins such clauses as they
+  are. This admits less than the specification.
+- **A fixed rule decides that a job browses.** Since specs#125, BD33 has the
+  job's own agent decide, by its judgment and at any point in its work, by
+  starting a browsing run as a child; nothing decides before the job starts,
+  and a mention of the person's own things is never a reason against it. Here
+  `isBrowsingTask` and `jobBrowses` decide once, before the first model turn,
+  from the person's words, and refuse words with a sign of the person's own.
+  A job that does not browse from its start never does. This admits less than
+  the specification.
 - **The release is decided in the harness when the search returns**, not at
   the commit point where the value leaves for the site (§7.3.6.4). The
   released label travels with the value, and the harness checks it at rule
@@ -1244,9 +1329,14 @@ open problem until the code or the specification changes:
   it either. A withdrawn job stops at once.
 - **The person's record is not labeled.** The receipts of a job and the text of
   its turns, which the runner keeps for the person to read, hold what its agents
-  were asked and said, without labels. A receipt quotes no value reference. The typed answer that a reader
-  drew from one is in its receipt. The
-  label of the job's result is kept with its report.
+  were asked and said, without labels. A receipt quotes no value reference. The
+  typed answer that a reader drew from one is in its receipt. The label of the
+  job's result is kept with its report. Since specs#125, §13.13.19.14 (BD35)
+  says that whatever stores a run's answer MUST store its label with it,
+  clause by clause, and MUST refuse rather than drop a clause, and so for a
+  transcript a follow-up may continue. The turn texts hold the answer without
+  its label, so this departs from a MUST, and admits more than the
+  specification.
 - **A scope's record is bounded, and does not end with its want.** The runner
   does not hear when a want leaves `live`, so it keeps the record of the scope
   within the bounds that "Browsing scope" states, and a want that is revived
@@ -1256,8 +1346,6 @@ open problem until the code or the specification changes:
   long, or of the person's scopes that displaced it. The pages of one site can
   make it too long. No agent can list or close the sessions the scope had, which
   the Weaver keeps until the scope ends or the person ends them.
-- **A hand-off has no reason for paying.** The reasons are the Weaver's, and
-  `choice`, the next step being the person's, is the one for a payment.
 - **Withheld hits can take a released hit's place.** The harness releases
   from the hits that search returns, at most 100. When more match, which
   hits those are depends on hits that are withheld, so the released hits can
@@ -1276,25 +1364,37 @@ open problem until the code or the specification changes:
   release names the intent whose words called for the detail. Any other
   release names the run's first consent, which the decision needs to exist
   but does not read.
-- **The person's identifiers and address may go to any `https` site the run
-  has consent for.** Neither `my-identity` nor `called-for` binds its release
-  to a site the intent's words name. A run started for "book a table" may
-  release the person's email address to whatever site its agent asks for,
-  and one started for "buy the lamp on shop.example and ship it to me" may
-  release the postal address to another site. CFC §3.8.4 asks that a
-  destination carry integrity; the CFC specifications list this point. It is
-  latent until search has a source of the person's identifiers or address.
-- **Card fields are judged, not refused.** Step 3 of §13.13.19.9 of the head
-  has code refuse an input that enters a value into a password field, or into
-  any field of a form that has a field for card details. The Weaver refuses a
-  value entered into a password field (`owner-only-field`, contract B). An
-  input into a card form's fields is raised to the elevated checkers, leaves
-  the session holding account data (rule 9), and is performed if they pass.
-  This admits more than the head. It is an open problem, which adding the
-  refusal resolves.
+- **Card fields are judged, not refused.** Step 3 of §13.13.19.9 has
+  code refuse an input that enters a value into a password field, or into any
+  field of a form that has a field for card details. The harness refuses a value
+  entered into a password field (rule 6, step 3), as the Weaver does
+  (`owner-only-field`, contract B). An input into a card form's fields is raised
+  to the elevated checkers, leaves the session holding account data (rule 9),
+  and is performed if they pass, so that an agent enters payment details it has
+  without a hand-off (rule 14). This admits more than the specification.
+  `cfc-spec-correspondence.md` records the direction it follows.
+- **A payment card number in the person's words is held as a reference.**
+  R-prompt and BD28 (§13.13.19.10) let the words of a run's prompt reach every
+  site a session contacts, and BD22 gives the main agent those words.
+  §13.13.19.7 says a research agent can enter card details the person wrote in
+  the prompt anywhere, and §13.13.19.11 lists that among what the rules do not
+  bound. The harness gives every model the words with each payment card number
+  replaced by a reference instead (rule 15). The number goes only into a card
+  form of a locked-down session whose page loaded over verified TLS, under the
+  label of the person's words. That admits less than the specification. Typing
+  it into a card form rests on the departure about card fields above, which
+  admits more.
+- **No hand-off for signing in.** §13.13.19.7 lets a hand-off name any of the
+  browser's fixed reasons, `sign-in` among them. The main agent's tool offers
+  the others only, since the person signs in through `sign-in`, in their own
+  profile (rule 14). This admits less than the specification. A page that asks for the
+  person's password again, after the cookies were copied, is not handed to
+  the person for that, since the checkers refuse a hand-off whose reason the
+  page does not call for.
 
-SPEC-PENDING: [specs#113](https://github.com/commonfabric/specs/pull/113), whose
-head `2e61a4da` this design follows.
+This design follows §13.13.19 as
+[specs#113](https://github.com/commonfabric/specs/pull/113) merged it, at
+`ce9ff248`.
 
 ## Where this departs from the web-substrate proposal
 

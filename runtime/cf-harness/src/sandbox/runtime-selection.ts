@@ -85,12 +85,16 @@ export interface SandboxRuntimeSelection {
 
   /**
    * The host ports a container under pasta reaches, and the only ones, beside
-   * `sandboxRunscNetworkHelper`: those `CFC_VM_FORWARD_PORTS` names, and for
-   * a named `runsc` an empty list where it names none. Absent for the Linux
-   * default that forwards none, which reaches every port of the host's
-   * loopback, and wherever there is no pasta.
+   * `sandboxRunscNetworkHelper`: those `CFC_VM_FORWARD_PORTS` names, and an
+   * empty list where it names none. Absent wherever there is no pasta.
    */
   sandboxRunscForwardedHostPorts?: readonly number[];
+
+  /**
+   * Present where a container on the `sandbox` network reaches the internet,
+   * which `CF_HARNESS_DOCKER_NETWORK_MODE=bridge` grants.
+   */
+  sandboxRunscInternet?: true;
 
   /** How the runtime was selected, which the run records beside it. */
   sandboxRuntimeChoice: SandboxRuntimeChoice;
@@ -132,8 +136,9 @@ export const CFC_VM_HOME_ENV = "CFC_VM_HOME";
 
 /**
  * Names the host ports a sandbox reaches, as a comma-separated list: the
- * macOS `runsc` forwards them into its VM, and on Linux pasta forwards them
- * from a container's loopback to the host's, and no other port of the host.
+ * macOS `runsc` forwards them into its VM, which only a sandbox granted the
+ * internet reaches, and on Linux pasta forwards them from a container's
+ * loopback to the host's, and no other port of the host.
  */
 export const FORWARD_PORTS_ENV = "CFC_VM_FORWARD_PORTS";
 
@@ -884,10 +889,11 @@ const locateLinuxStore = (home: string | undefined): string => {
  * its own, which needs the host to allow unprivileged user namespaces
  * (`user.max_user_namespaces` above 0, and neither
  * `kernel.unprivileged_userns_clone` at 0 nor
- * `kernel.apparmor_restrict_unprivileged_userns` at 1). Its unnamed network is
- * `pasta`'s, which root's runs inside `unshare`, each found on `PATH`; a
- * network named `none` or `host` needs neither. A companion that is named
- * replaces the store's, as it does for a named `runsc`.
+ * `kernel.apparmor_restrict_unprivileged_userns` at 1). Its `sandbox`
+ * network, which a run has where it names `bridge` or forwards host ports, is
+ * `pasta`'s, which root's runs inside `unshare`, each found on `PATH`; any
+ * other network needs neither. A companion that is named replaces the
+ * store's, as it does for a named `runsc`.
  *
  * For a named `runsc` the default CFC policy is the one under the home. It is
  * looked up only when nothing named one (an explicit empty value means "none"
@@ -901,12 +907,14 @@ const locateLinuxStore = (home: string | undefined): string => {
  * on Apple silicon; on Linux, unless a `runsc` binary is named, a process
  * whose user cannot be read, or that is not root and whose host refuses it a
  * user namespace or whose kernel parameters cannot be read; on Linux, for the
- * unnamed network, no `pasta` or `setpriv` on `PATH`, or for a process whose
+ * `sandbox` network, no `pasta` or `setpriv` on `PATH`, or for a process whose
  * user is root, no `unshare`, and for one whose user cannot be read, that
  * user; the store cannot be located or on macOS is reached
  * through a link; a piece the selection would take from it is not there; or
- * no CFC policy is found and none was named. Each message says what is in the
- * way. Also, for the runtime, where a default CFC policy could not be
+ * no CFC policy is found and none was named. Also where `CFC_VM_FORWARD_PORTS`
+ * lists host ports and the network cannot reach them without more: `none` or
+ * `host`, and on macOS any network but `bridge`. Each message says what is in
+ * the way. Also, for the runtime, where a default CFC policy could not be
  * examined for any reason but its not being there.
  * @throws Error when the runtime is an unknown name, or the network mode is
  * not one of its values.
@@ -1196,83 +1204,76 @@ export const resolveSandboxRuntimeSelection = async (
     );
   }
   // The network vocabulary is Docker's, and maps onto runsc's: none stays
-  // none, host is the host's stack, and bridge is runsc's own `sandbox`
-  // network, the driver's default, which on macOS is the VM's, and on Linux
-  // is pasta's namespace taken as runsc's host network where there is a pasta
-  // (below), and loopback alone where there is none.
+  // none, host is the host's stack, and bridge, which grants the internet,
+  // is runsc's `sandbox` network. A run that names no network reaches the
+  // host ports it forwards and nothing else: on Linux the `sandbox` network,
+  // where it forwards some, and otherwise runsc's own loopback alone. The
+  // `sandbox` network is the VM's on macOS, which reaches the internet, and
+  // on Linux pasta's namespace taken as runsc's host network.
+  const onLinux = nativeRuntimePlatformOf(
+    options.platform ?? options.processPlatform ?? Deno.build.os,
+  ) === "linux";
+  const listedHostPorts = forwardedHostPortsOf(env[FORWARD_PORTS_ENV]);
+  const internet = rawNetwork === "bridge";
+  if (
+    listedHostPorts !== undefined &&
+    (rawNetwork === "none" || rawNetwork === "host" ||
+      (!onLinux && !internet))
+  ) {
+    // On macOS the variable is also the macOS `runsc`'s, which forwards the
+    // ports into its VM whatever the network, and only the VM's network,
+    // which reaches the internet, reaches them.
+    throw new HarnessControlError(
+      "invalid-request",
+      onLinux
+        ? `\`${FORWARD_PORTS_ENV}\` names host ports for the sandbox to ` +
+          `reach, which the \`${rawNetwork}\` network that ` +
+          `\`${SANDBOX_NETWORK_MODE_ENV}\` names does not forward. Leave ` +
+          `\`${SANDBOX_NETWORK_MODE_ENV}\` unset, name \`bridge\` to grant ` +
+          "the internet as well, or forward no ports."
+        : `\`${FORWARD_PORTS_ENV}\` names host ports for the sandbox to ` +
+          "reach, which on macOS only the VM's network reaches, and that " +
+          "network reaches the internet as well. Grant the internet with " +
+          `\`${SANDBOX_NETWORK_MODE_ENV}=bridge\`, or forward no ports.`,
+    );
+  }
   const sandboxRunscNetworkMode: RunscNetworkMode | undefined =
     rawNetwork === "none"
       ? "none"
       : rawNetwork === "host"
       ? "host"
-      : rawNetwork === "bridge"
+      : internet || listedHostPorts !== undefined
       ? "sandbox"
       : undefined;
-  // The ports are read on Linux alone, named runtime or not: on macOS the
-  // variable is the macOS `runsc`'s, which forwards them into its VM.
-  const onLinux = nativeRuntimePlatformOf(
-    options.platform ?? options.processPlatform ?? Deno.build.os,
-  ) === "linux";
-  const listedHostPorts = onLinux
-    ? forwardedHostPortsOf(env[FORWARD_PORTS_ENV])
-    : undefined;
-  if (
-    listedHostPorts !== undefined &&
-    sandboxRunscNetworkMode !== undefined &&
-    sandboxRunscNetworkMode !== "sandbox"
-  ) {
-    throw new HarnessControlError(
-      "invalid-request",
-      `\`${FORWARD_PORTS_ENV}\` names host ports for the sandbox to reach, ` +
-        "which only its `bridge` network forwards, and " +
-        `\`${SANDBOX_NETWORK_MODE_ENV}\` names \`${rawNetwork}\`. Name ` +
-        "`bridge`, or forward no ports.",
-    );
-  }
   // On Linux runsc's own `sandbox` network is loopback alone, and a rootless
-  // `runsc` refuses it, so pasta gives the network: to the default, whose
-  // pasta reaches every port of the host's loopback unless ports are listed,
-  // and to a named `runsc` that lists ports or names `bridge`, whose pasta
-  // reaches the listed ports alone, none where none are listed. A named
-  // `runsc` that names no network and lists no port keeps runsc's own, so
-  // naming a runtime needs no pasta unless the run asks for a network.
-  const underSandboxNetwork = sandboxRunscNetworkMode === undefined ||
-    sandboxRunscNetworkMode === "sandbox";
-  const forwardedHostPorts = listedHostPorts ??
-    (onLinux && nativePlatform === undefined && rawNetwork === "bridge"
-      ? []
-      : undefined);
+  // `runsc` refuses it, so pasta gives the `sandbox` network, reaching the
+  // listed ports alone, none where none are listed.
+  const forwardedHostPorts = onLinux && sandboxRunscNetworkMode === "sandbox"
+    ? listedHostPorts ?? []
+    : undefined;
   let networkHelper: string | undefined;
   let unshare: string | undefined;
   let setpriv: string | undefined;
-  if (
-    (forwardedHostPorts !== undefined || nativePlatform === "linux") &&
-    underSandboxNetwork
-  ) {
+  if (forwardedHostPorts !== undefined) {
     // Each problem is said as the default's where the default selected pasta,
     // and otherwise as a named `runsc`'s. The way around it is what asked for
-    // pasta taken away: `bridge` for `none`, and the listed ports, which no
-    // other network forwards.
+    // pasta taken away: `bridge`, and the listed ports.
     const problem = (asDefault: string, asNamed: string): string =>
       nativePlatform !== undefined ? asDefault : asNamed;
-    const otherwise = nativePlatform === undefined
-      ? rawNetwork === "bridge"
-        ? `or name \`${SANDBOX_NETWORK_MODE_ENV}=none\`${
-          listedHostPorts !== undefined ? " and forward no host ports" : ""
-        }`
-        : "or forward no host ports"
-      : `or name a network with \`${SANDBOX_NETWORK_MODE_ENV}=none\` or ` +
-        `\`${SANDBOX_NETWORK_MODE_ENV}=host\`${
-          forwardedHostPorts !== undefined ? " and forward no host ports" : ""
-        }`;
+    const otherwise = `or ${
+      [
+        ...(internet
+          ? [`name no \`bridge\` network in \`${SANDBOX_NETWORK_MODE_ENV}\``]
+          : []),
+        ...(listedHostPorts !== undefined ? ["forward no host ports"] : []),
+      ].join(" and ")
+    }`;
     const which = options.which ?? ((name: string) => executableOnPath(name));
     networkHelper = which("pasta");
     if (networkHelper === undefined) {
       throw refusal(
         problem(
-          "its network, which gives a container egress and the host at " +
-            "`host.docker.internal`, is `pasta`'s, from passt, and no " +
-            "`pasta` is on `PATH`",
+          "its network is `pasta`'s, from passt, and no `pasta` is on `PATH`",
           "no `pasta`, from passt, is on `PATH`",
         ),
         `Install passt (\`sudo apt install passt\`), ${otherwise}`,
@@ -1342,6 +1343,7 @@ export const resolveSandboxRuntimeSelection = async (
     ...(forwardedHostPorts !== undefined
       ? { sandboxRunscForwardedHostPorts: forwardedHostPorts }
       : {}),
+    ...(internet ? { sandboxRunscInternet: true as const } : {}),
     sandboxRuntimeChoice: nativePlatform !== undefined &&
         nativeStore !== undefined
       ? {

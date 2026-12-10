@@ -28,9 +28,11 @@
  * on it, so it can credit that pattern when it deploys what it built.
  *
  * Besides `search`, `feedback` and `source`, `op: whoami` answers the member the
- * identity acts as (with `signer`), `op: admit {did}` admits a key (admins),
- * and `op: join {link}` or `op: join {chain}` (a chain file's text, one
- * chain) joins the index exactly as `cf index join` does, answering
+ * identity acts as (with `signer`), `op: admit {did, role?}` admits a key
+ * (admins and admitters; `role` is `user`, the default, or `admitter`, which
+ * only an admin may ask for), and `op: join {link}` or `op: join {chain}` (a
+ * chain file's text, one chain) joins the index exactly as `cf index join`
+ * does, answering
  * `{handle, role, root, signer, joined, storeDir, rootKeptHere}`; a join needs
  * `--membership-store`. A refused join answers the index's status, or 400
  * for a link or chain that is not one and 409 for a conflicting membership.
@@ -62,6 +64,10 @@ import {
 import { chainForSigner, openPatternIndexClient } from "./src/access.ts";
 import { checkIndexChain } from "./src/membership.ts";
 import { PatternIndexStore } from "./src/store.ts";
+import {
+  isPatternIndexAdmitRole,
+  PATTERN_INDEX_ADMIT_ROLES,
+} from "./src/roles.ts";
 import {
   adoptIndexChain,
   JoinError,
@@ -302,11 +308,20 @@ const answerRequest = async (
           value: { ...await client.whoami(), signer: client.did },
         };
       case "admit": {
-        const { did } = body;
+        const { did, role } = body;
         if (typeof did !== "string" || !isCanonicalEd25519DID(did)) {
           return { ok: false, status: 400, error: "did must be a did:key" };
         }
-        return { ok: true, value: await client.admitKey({ did }) };
+        if (role !== undefined && !isPatternIndexAdmitRole(role)) {
+          return {
+            ok: false,
+            status: 400,
+            error: `role must be ${
+              PATTERN_INDEX_ADMIT_ROLES.map((r) => `"${r}"`).join(" or ")
+            }`,
+          };
+        }
+        return { ok: true, value: await client.admitKey({ did, role }) };
       }
       case "join":
         return await join(context, body);

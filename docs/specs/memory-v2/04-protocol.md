@@ -1438,6 +1438,12 @@ integer index into the corresponding table. Each table is selected independently
 when it saves bytes. Canonical content hashes deduplicate equal labels and paths
 internally; the wire carries only indices and one copy of each selected value.
 
+A version-3 envelope holds its label map as a tree inside the document
+([the tree form](../cfc-stored-envelope.md#the-tree-form)). That tree has no
+`entries`: its rows are members of nested records, each holding the name of a
+label in the document's own `labels`, so it holds no reference position. These
+tables replace nothing in a version-3 label map and deliver it as stored.
+
 Inline, nonindexed CFC metadata is preserved unchanged for semantic readers,
 including malformed metadata and `cfc: null` (no stored policy). The codec
 validates dictionary contents and indexed references, not inline CFC semantics.
@@ -1608,6 +1614,15 @@ resolved. The one exception keeps a document stored with such a number before
 this rule existed writable: admission accepts a resulting document whose
 `cfc.labelMap` equals the one the write replaces, so only a write that changes
 the label map must leave no number in it.
+
+A version-3 label map holds no number at a label or a path: each row holds the
+name of a label in the document's own `labels`. Admission holds such a map to a
+different rule: it refuses a resulting document whose version-3 label map no
+reader can produce labels from, and a commit that changes which label a name of
+the stored map stands for
+([What the store refuses of a handed envelope](../cfc-stored-envelope.md#what-the-store-refuses-of-a-handed-envelope)).
+The same exception applies to the first of the two: a version-3 document whose
+label map equals the one the write replaces is accepted.
 
 The client compacts a temporary outgoing message before Fabric encoding and
 transport byte/node validation. It retains the original inline commit for
@@ -2243,15 +2258,18 @@ Semantics:
   `payload-too-large`. A client refuses before sending a request whose
   encoding takes more than that, or more than its connection takes in one
   request
-- the session's principal must be of the access list's delegating class;
-  any other session is refused with `forbidden`. The class is the identities
-  of the deployment's serving processes: the server's own process identity
-  (`acl.delegatingDids`), which is the whole class where every process shares
-  one identity, and, behind the memory router, where each toolshed has an
-  identity of its own, every toolshed identity the deployment's directory
-  lists (`acl.isDelegatingPeer`; `routed-mode-a.md`, "Toolshed deployment
-  inputs"). The directory is read on each decision, so a toolshed removed
-  from it is refused from the next request. The crossing then runs under the actor
+- the session's principal must be of the access list's delegating class,
+  and not a peer that only reads; any other session is refused with
+  `forbidden`. The class is the server's own process identity
+  (`acl.delegatingDids`), which is the whole class where every process of a
+  deployment shares one identity, and its peers (`acl.isDelegatingPeer`).
+  Behind the memory router, where each toolshed has an identity of its own,
+  the peers are every toolshed identity the deployment's directory lists,
+  except one it lists `delegating: false` (`routed-mode-a.md`, "Toolshed
+  deployment inputs"). The directory is read on each decision, so a toolshed
+  removed from it is refused from the next request. A person's own toolshed
+  names its peers itself, and they only read there, so it refuses them every
+  `served` request (section 4.3.13). The crossing then runs under the actor
   its body carries, as the delegated carriage does on the host's own server
   (`protocol.md` §2): the deployment's processes trust each other's carried
   actor claims, and admissibility comes from the validated grant
@@ -2283,6 +2301,55 @@ Semantics:
   `eventId` horizon dedupes the repeat; a wave fails foreign, withholds its
   home commit, and replays the event, whose next run reads what the lost
   reply applied (`protocol.md` §2b)
+
+### 4.3.13 Peers That Only Read
+
+A person's own toolshed holds that person's spaces for a deployment it is not
+part of. It takes its delegating peers from its own configuration
+(`MEMORY_DELEGATING_DIDS`) and none from any directory: the serving identities
+of the provider the person chose. The footing is that choice, with the
+provider's runtime assumed attested; attesting it is an open problem, and
+nothing here checks it. The deployment in turn lists such a toolshed
+`delegating: false` (`routed-mode-a.md`, "Toolshed deployment inputs"), so it
+is in no other server's class.
+
+Its peers only read there: the server's `acl.isDelegatingPeer` answers
+`"reads"` for each. Such a peer may:
+
+- open a session bound to a space's owner (`actingAs: "space-owner"`), whose
+  READ-class decisions run as that owner, or a session as itself
+- read and watch
+- run a SQLite query carrying a reader, which the server admits only for a
+  reader the space's access list grants READ
+  (`sqlite-builtin/04-server-execution-and-transactions.md`, "Referenced
+  databases and reader authorization")
+
+It does nothing else:
+
+- a `served` request from it is refused with `forbidden` (section 4.3.12)
+- its open of a space with no store on the server is refused, and creates none
+- its open may neither present a proof chain nor redeem an invitation, and
+  its `space.invite` requests are refused. Nor is anyone's open admitted
+  with a chain that passes through it
+- every request needing WRITE or OWNER, and a removal of its own access-list
+  entry, is refused with `AuthorizationError`, whatever the list grants it,
+  `ANYONE` included. A list that grants `ANYONE` WRITE still admits any other
+  principal's write as that principal
+
+The server asks `acl.isDelegatingPeer` on each decision, so a peer it stops
+naming is refused from its next request, its owner-bound sessions with
+`SessionRevokedError`. The toolshed reads `MEMORY_DELEGATING_DIDS` when it
+starts, so removing a peer from that list takes effect at the restart, which
+ends every session.
+
+These rules rest on the toolshed enforcing access lists (`acl.mode` `enforce`)
+over a store per space, with server execution on and no peer among its service
+DIDs. The toolshed refuses to start otherwise. It does not set
+`requireExplicitAcl`: a space without an access list stays readable and
+writable by its authenticated principals, as on any toolshed outside Mode A,
+and the holder's own identity, which under server execution is no service DID,
+keeps the OWNER rights each space's list grants it, disk-source registration
+among them. A peer still writes nothing there.
 
 ## 4.4 Selectors
 
@@ -2486,11 +2553,12 @@ it does when an owner replaces the list; and since `by` still names the
 committing principal, the deletion tombstone is the one place such a space
 records the identity that acted for it. A self-owned profile's space, whose list
 also grants `"*"` WRITE, has that entry removed by an ordinary list replacement
-through the chain before it is deleted. A Home space is not deleted while its
-list has a Home's shape, through a chain or without one: a space whose list
-grants its own DID OWNER and that declares no kind, which is how the server
-already tells a home when it resolves the `actingAs` binding. INV-15 says what
-that test guarantees and what it leaves to a service identity's trust.
+through the chain before it is deleted. A Home space, while its list has a
+Home's shape, is deleted only by its own DID acting as itself, never through a
+chain: a space whose list grants its own DID OWNER and that declares no kind,
+which is how the server already tells a home when it resolves the `actingAs`
+binding. INV-15 says what that test guarantees, and that an OWNER who first
+replaces the list is no longer held to it.
 "Nothing else" binds the document's `value`, the deletion tombstone itself; the
 fields beside it are held to what any ACL write holds them to.
 

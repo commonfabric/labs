@@ -1,7 +1,7 @@
 /**
  * One FabriChat room instance viewed by two people, each in a runtime of
- * their own: the thread each session opens is its own, and so are the rows the
- * thread panel holds for it.
+ * their own: the thread each person opens is their own, and so are the rows
+ * the thread panel holds for them.
  */
 import {
   action,
@@ -62,7 +62,7 @@ const rowsIn = (root: unknown, id: string): number =>
 const threadHas = (root: unknown, text: string): boolean =>
   hasText(findNodeById(root, "fabrichat-thread"), text);
 
-// One room instance over the records, which both sessions view. It has no
+// One room instance over the records, which both people view. It has no
 // viewer's profile, and opening a thread needs none; each person sends through
 // a core of their own over the same records.
 export const setup = pattern(() => {
@@ -117,7 +117,7 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
       },
       { label: "alice-opened" },
       { await: "bob-opened" },
-      // The thread Bob's session opened leaves Alice's panel as it was.
+      // The thread Bob opened leaves Alice's panel as it was.
       {
         assertion: assert(() =>
           rowsIn(setup.shared[UI], "fabrichat-thread") === 1
@@ -142,7 +142,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           rowsIn(setup.shared[UI], "fabrichat-messages") === 2
         ),
       },
-      // The thread Alice's session opened holds no row in Bob's.
+      // The thread Alice opened holds no row in Bob's.
       {
         assertion: assert(() =>
           rowsIn(setup.shared[UI], "fabrichat-thread") === 0

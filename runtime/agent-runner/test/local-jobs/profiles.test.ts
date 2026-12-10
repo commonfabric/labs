@@ -15,6 +15,7 @@ const ASK = {
   taskRole: "direct-command",
   retry: "never",
   loomRetrievalConfig: "/instance/agent-runner/loom-retrieval.json",
+  webFetchRecords: "/instance/agent-runner/web-fetch-records",
   commands: {
     url: "http://127.0.0.1:8080",
     actor: "agent:agent-runner",
@@ -99,6 +100,37 @@ describe("local-jobs/profiles", () => {
 
       expect(profile.commands).toEqual(commands);
       expect(profile.commands).not.toHaveProperty("relevant");
+    });
+
+    it("keeps the outbox unless a request selects mounts without it, and only ever writable", async () => {
+      const outboxes = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-outboxes-" }),
+      );
+      const profiles = await read({ ask: { ...ASK, outboxes }, without: ASK });
+      await Deno.remove(outboxes);
+      const profile = profiles.get("ask")!;
+      const outboxesOf = (narrowing: LocalJobNarrowing) => {
+        const narrowed = narrowLocalJobProfile(profile, narrowing);
+        if ("refusal" in narrowed) throw new Error(narrowed.refusal);
+        return narrowed.profile.outboxes;
+      };
+      expect(outboxesOf({})).toBe(outboxes);
+      expect(outboxesOf({ hostMounts: [{ name: "outbox" }] })).toBe(outboxes);
+      expect(
+        outboxesOf({ hostMounts: [{ name: "outbox", mode: "writable" }] }),
+      ).toBe(outboxes);
+      expect(outboxesOf({ hostMounts: [] })).toBeUndefined();
+      expect(
+        narrowLocalJobProfile(profile, {
+          hostMounts: [{ name: "outbox", mode: "readonly" }],
+        }),
+      ).toEqual({ refusal: "A job's outbox is only ever writable." });
+      // a profile with no outboxes grants no mount of that name
+      expect(
+        narrowLocalJobProfile(profiles.get("without")!, {
+          hostMounts: [{ name: "outbox" }],
+        }),
+      ).toEqual({ refusal: "The profile does not grant host mount `outbox`." });
     });
 
     it("retains host model bounds and refuses widening them", async () => {
@@ -268,6 +300,103 @@ describe("local-jobs/profiles", () => {
       ).toEqual(["query_docs"]);
     });
 
+    it("refuses a mount that would take the outbox's name or place, only beside `outboxes`", async () => {
+      const dir = await Deno.makeTempDir({ prefix: "local-job-profile-" });
+      const outboxes = await Deno.makeTempDir({
+        prefix: "local-job-outboxes-",
+      });
+      try {
+        const mount = (name: string, sandboxPath: string) => ({
+          ...ASK,
+          outboxes,
+          hostMounts: [{ name, hostPath: dir, sandboxPath, mode: "readonly" }],
+        });
+        for (
+          const [name, place] of [
+            ["outbox", "/elsewhere"],
+            ["files", "/outbox"],
+            ["files", "/outbox/inner"],
+          ]
+        ) {
+          await expect(read({ ask: mount(name, place) })).rejects.toThrow(
+            "must not name `outbox` or use /outbox beside `outboxes`",
+          );
+          const { outboxes: _, ...without } = mount(name, place);
+          await expect(read({ ask: without })).resolves.toBeDefined();
+        }
+        await expect(read({ ask: mount("files", "/outboxes") })).resolves
+          .toBeDefined();
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+        await Deno.remove(outboxes, { recursive: true });
+      }
+    });
+
+    it("refuses outboxes that hold or sit inside a mount's host folder", async () => {
+      const dir = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-profile-" }),
+      );
+      try {
+        await Deno.mkdir(`${dir}/files/outboxes`, { recursive: true });
+        await Deno.mkdir(`${dir}/files-beside`);
+        await Deno.symlink(`${dir}/files`, `${dir}/alias`);
+        const beside = (outboxes: string, hostPath: string) => ({
+          ...ASK,
+          outboxes,
+          hostMounts: [{
+            name: "files",
+            hostPath,
+            sandboxPath: "/files",
+            mode: "readonly",
+          }],
+        });
+        for (
+          const [outboxes, hostPath] of [
+            [`${dir}/files`, `${dir}/files`],
+            [`${dir}/files/outboxes`, `${dir}/files`],
+            [dir, `${dir}/files`],
+            // the folder is compared as it is, not as it is spelled
+            [`${dir}/alias/outboxes`, `${dir}/files`],
+            [`${dir}/files-beside/../files/outboxes`, `${dir}/files`],
+            [`${dir}/files/outboxes/`, `${dir}/files`],
+          ]
+        ) {
+          await expect(read({ ask: beside(outboxes, hostPath) })).rejects
+            .toThrow("`outboxes` must neither hold nor be inside a host mount");
+        }
+        // a mount of another profile counts as much as one of its own
+        await expect(read({
+          ask: { ...ASK, outboxes: `${dir}/files/outboxes` },
+          other: beside(`${dir}/files-beside`, `${dir}/files`),
+        })).rejects.toThrow(
+          "`outboxes` must neither hold nor be inside a host mount (`other`'s `files`)",
+        );
+        const resolved = await read({
+          ask: beside(`${dir}/alias/outboxes`, `${dir}/files-beside`),
+        });
+        expect(resolved.get("ask")!.outboxes).toBe(`${dir}/files/outboxes`);
+        await expect(read({ ask: beside(`${dir}/missing`, `${dir}/files`) }))
+          .rejects.toThrow("`outboxes` must be a folder");
+        await Deno.writeTextFile(`${dir}/a-file`, "");
+        await expect(read({ ask: { ...ASK, outboxes: `${dir}/a-file` } }))
+          .rejects.toThrow("`outboxes` must be a folder");
+        await expect(read({ ask: { ...ASK, outboxes: "/" } })).rejects
+          .toThrow("`outboxes` must not be the root folder");
+        // profiles share their outboxes, or keep them apart
+        await Deno.mkdir(`${dir}/files-beside/inner`);
+        await expect(read({
+          ask: { ...ASK, outboxes: `${dir}/files-beside` },
+          other: { ...ASK, outboxes: `${dir}/files-beside` },
+        })).resolves.toBeDefined();
+        await expect(read({
+          ask: { ...ASK, outboxes: `${dir}/files-beside` },
+          other: { ...ASK, outboxes: `${dir}/files-beside/inner` },
+        })).rejects.toThrow("must be `other`'s, or neither hold nor be inside");
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
+
     it("throws for a relative path before reading anything", async () => {
       await expect(
         readLocalJobProfiles("profiles.json", () => {
@@ -302,6 +431,16 @@ describe("local-jobs/profiles", () => {
         "a relative retrieval file",
         { ...ASK, loomRetrievalConfig: "retrieval.json" },
         "`loomRetrievalConfig`",
+      ],
+      [
+        "a relative picture record directory",
+        { ...ASK, webFetchRecords: "web-fetch-records" },
+        "`webFetchRecords`",
+      ],
+      [
+        "a relative outbox directory",
+        { ...ASK, outboxes: "outboxes" },
+        "`outboxes`",
       ],
       [
         "a command endpoint that is not an object",

@@ -15,10 +15,12 @@
 import { getHeapStatistics } from "@node/v8";
 import { Identity, keyPairFromRealmValue } from "@commonfabric/identity";
 import type { MemorySpace } from "@commonfabric/memory/interface";
+import { ConnectionLedger } from "@commonfabric/memory/sqlite/connection-ledger";
 import type { ClientBuild } from "@commonfabric/memory/v2/client-info";
 import { adoptProcessInstanceId } from "@commonfabric/memory/v2/execution-lease";
 import { holdWorkerLifetimeLock } from "@commonfabric/platform/worker-lifetime";
 import { setLLMUrl } from "@commonfabric/llm";
+import { getLogger } from "@commonfabric/logger";
 import { setPatternEnvironment } from "../builder/env.ts";
 import { startHeapSampling, writeThreadHeapProfile } from "../heap-profile.ts";
 import { threadId } from "@node/worker_threads";
@@ -35,9 +37,14 @@ import type {
   LifecycleVerbDescriptor,
   LifecycleVerbRun,
   PortLike,
+  ServingWorkerInit,
 } from "./serving-port-protocol.ts";
 import { servingRuntimeFactory } from "./serving-runtime.ts";
+import { parseSpaceHostOrigins } from "./owner-space-hosts.ts";
 import { watchHeapLimit } from "./serving-thread.ts";
+import { holdTeardownConnection } from "./thread-teardown.ts";
+
+const logger = getLogger("serving-worker", { enabled: true, level: "warn" });
 
 /** What an entry module adds to the host the init request describes. */
 export type ServingWorkerMainOptions = {
@@ -89,6 +96,9 @@ export function serveFromPort(
   const endpoint = servingPlaneEndpoint(port);
   endpoint.onRequest("worker.init", async (init) => {
     adoptProcessInstanceId(init.processInstanceId);
+    // Before anything opens a store, so that the pool can close every
+    // connection the worker records once its thread has been torn down.
+    const connectionLedger = await watchedConnectionLedger(init);
     await sampling;
     // A timer on this thread, so that the watchdog on the server's thread hears
     // nothing once this thread stops (serving-loop.md §2). It also runs once
@@ -116,7 +126,7 @@ export function serveFromPort(
     const identity = await Identity.fromKeyPair(
       keyPairFromRealmValue(init.serviceKeyPair, "the serving worker's key"),
     );
-    const plane = new ServingPlane(endpoint);
+    const plane = new ServingPlane(endpoint, connectionLedger);
     const runBeacon = init.runBeacon === undefined ? undefined : new RunBeacon(
       init.runBeacon,
       (identity) => plane.reportRunNamed(identity),
@@ -134,6 +144,13 @@ export function serveFromPort(
     const moduleCompiler = init.compileOnHost === true
       ? plane.compiler
       : ownCompiler;
+    const spaceHostOrigins = parseSpaceHostOrigins(init.spaceHostOrigins);
+    if (spaceHostOrigins !== undefined && "refused" in spaceHostOrigins) {
+      throw new Error(
+        `the serving worker's space host origins are refused: ` +
+          spaceHostOrigins.refused,
+      );
+    }
     const host = new ExecutorHost({
       server: plane.server,
       serviceIdentity: identity.did(),
@@ -157,6 +174,9 @@ export function serveFromPort(
       ...(init.ensureSpaceRoots === undefined
         ? {}
         : { ensureSpaceRoots: init.ensureSpaceRoots }),
+      ...(spaceHostOrigins === undefined
+        ? {}
+        : { spaceHostOrigins: spaceHostOrigins.origins }),
       ...(init.route === undefined ? {} : {
         route: webSocketRoute(
           new URL(init.route),
@@ -225,7 +245,34 @@ export function serveFromPort(
     return {
       lifetimeLock: await holdWorkerLifetimeLock(),
       heapSizeLimit: getHeapStatistics().heap_size_limit,
+      teardownHeld: connectionLedger !== undefined,
     };
   });
   endpoint.notify("worker.ready", null);
+}
+
+/**
+ * Helper for `serveFromPort()`, which connects to the pool's teardown watch
+ * the init names, and returns the connection ledger the init carries once it
+ * has. Returns no ledger when the init names either one alone, or when the
+ * connection fails: the pool closes a worker's connections only once it has
+ * heard the worker's thread end, so a record it would never read is not kept.
+ */
+async function watchedConnectionLedger(
+  init: ServingWorkerInit,
+): Promise<ConnectionLedger | undefined> {
+  if (init.teardown === undefined || init.connectionLedger === undefined) {
+    return undefined;
+  }
+  try {
+    await holdTeardownConnection(init.teardown);
+  } catch (error) {
+    logger.warn("teardown-connection-failed", () => [
+      "the serving worker could not connect to its pool's teardown watch, so " +
+      "the pool will not close the SQLite connections it leaves open",
+      error,
+    ]);
+    return undefined;
+  }
+  return new ConnectionLedger(init.connectionLedger);
 }

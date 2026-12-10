@@ -55,7 +55,7 @@ const MAX_RELEASED_HITS = 20;
 const SEARCH_MAX_HITS = 100;
 
 /** The code the command host refuses a search with when it has no source. */
-const NO_SOURCE_CODE = "no-releasable-source";
+export const NO_SOURCE_CODE = "no-releasable-source";
 
 /** What a `loom_search_released` call carries. */
 export interface LoomSearchReleasedToolInput {

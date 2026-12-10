@@ -3618,7 +3618,7 @@ describe("v2-operation-engine", () => {
           const unreadable: [string, FabricValue, string][] = [
             [
               "of:version",
-              { ...(envelope([]) as object), version: 3 },
+              { ...(envelope([]) as object), version: 4 },
               "is not of a version the engine reads",
             ],
             ["of:array", [envelope([])], "is not of a version"],
@@ -3822,7 +3822,7 @@ describe("v2-operation-engine", () => {
           commit(engine, [{
             op: "set",
             id: anchorsDoc("of:opaque"),
-            value: { value: { b: 1, end: 3 }, cfc: { version: 3 } },
+            value: { value: { b: 1, end: 3 }, cfc: { version: 4 } },
           }]);
 
           const edit = () => insert(engine, "of:opaque");

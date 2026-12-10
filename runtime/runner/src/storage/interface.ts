@@ -92,6 +92,7 @@ import type {
   CfcGrantWriteInput,
   CfcLabelMetadataObservation,
   CfcLabelMetadataProtectionMode,
+  CfcLabelTableEnvelopes,
   CfcMetadata,
   CfcPatternReclassification,
   CfcPolicyEvaluationMode,
@@ -109,7 +110,7 @@ import type {
 import type { EntityId } from "../create-ref.ts";
 import type { NormalizedFullLink } from "../link-types.ts";
 import { RAW_META_WRITE } from "../meta-seam.ts";
-import type { SpaceHostRegistration } from "../space-host.ts";
+import type { OwnerSpaceHosts, SpaceHostRegistration } from "../space-host.ts";
 import type { BaseMemoryAddress } from "../traverse.ts";
 import type { MergeableOpDelta } from "./mergeable-ops.ts";
 import type {
@@ -1007,6 +1008,9 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    */
   crossSpaceSettled?(): Promise<void>;
 
+  /** The number of distinct document instances with a load in flight. */
+  pendingLoadCount?(): number;
+
   /**
    * Documents whose load (`syncCell`) is currently in flight, as
    * `(space, scope, id)` addresses. The scheduler's event preflight parks the
@@ -1044,6 +1048,13 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * with the memory server can hold one.
    */
   installForeignScopedReadGrant?(grant: ForeignScopedReadGrant): void;
+
+  /**
+   * Installs the spaces the served space's owner's own toolshed hosts, each
+   * read there from then on (serving-loop.md §2, "A space hosted by the
+   * owner's own toolshed"). Optional: only a serving manager dials one.
+   */
+  installOwnerSpaceHosts?(hosts: OwnerSpaceHosts): void;
 
   /**
    * Generation of the currently in-flight load for an entity key, or
@@ -1986,6 +1997,15 @@ export interface IStorageTransaction {
   unproducedScopedInstance?: UnproducedScopedInstance;
 
   /**
+   * Whether the run this transaction carries wrote no result because a
+   * document it read is still in transit to this replica and its output
+   * already holds a value (`speculation.md` §2, "transit, not knowledge").
+   * Set by the runner, and read by the reactive action's commit, which
+   * records that the output is not known to be current.
+   */
+  keptResultInTransit?: boolean;
+
+  /**
    * The scope INSTANCE identity this transaction's scoped reads and writes
    * resolve against when it is NOT the storage manager's own session
    * (server-execution v2 stage A — OW17's tx→replica identity seam,
@@ -2842,6 +2862,14 @@ export interface IExtendedStorageTransaction extends IStorageTransaction {
    * and the value is read when the transaction prepares.
    */
   setCfcContentAddressedLabels(enabled: CfcContentAddressedLabels): void;
+
+  /**
+   * Selects whether the persist path writes version 3, whose label map is a
+   * tree, where it would write version 2. A spelling dial like the one
+   * above: neither setting is pinned, and the value is read when the
+   * transaction prepares.
+   */
+  setCfcLabelTableEnvelopes(enabled: CfcLabelTableEnvelopes): void;
 
   /**
    * Whether commit preparation stores a reclassified value's

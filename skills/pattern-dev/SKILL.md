@@ -5,9 +5,12 @@ description: Guide for developing Common Fabric patterns (TypeScript modules tha
 
 Start with the shared pattern development guidance in:
 
+- `docs/common/ai/pattern-defaults.md`
 - `docs/common/ai/pattern-development-guide.md`
 
-Read that guide first. It is the canonical reference.
+Read both first. The first is what a pattern does when nobody said otherwise,
+and a default belongs there and not in this skill. The second is the canonical
+reference for how to work.
 
 For new or changed behavior, completion includes the whole source lifecycle:
 write automated pattern tests, run every test entry with `cf test`, and attach
@@ -116,7 +119,14 @@ cell a new name. The FabriChat manager is the worked case: its rooms, people and
 found rooms are derived per user in documents named for it
 (`patterns/system/fabrichat/manager.tsx`), and
 `patterns/integration/fabrichat-manager-sessions-multi-runtime.test.ts` pins
-that a later session's session-scoped writes do not grow with the rooms.
+that a later session's session-scoped writes do not grow with the rooms. The
+FabriChat room is the worked case for a rendering: what its reader has open, and
+what each message row derives of its reader, is stored per user
+(`patterns/system/fabrichat/room.tsx`,
+`patterns/system/fabrichat/message-row.tsx`), so a returning reader's load
+derives none of it again, and
+`patterns/integration/fabrichat-room-sessions-multi-runtime.test.ts` pins that a
+later session's session-scoped writes do not grow with the messages.
 
 `PerAny<T>` is rare. Use it only when an inner value must override an outer
 scope declaration and may validly come from any concrete scope:
@@ -146,12 +156,6 @@ decide what is the viewer's at the leaf. See
 `docs/common/patterns/multi-user-patterns.md#presenting-identity`,
 `docs/common/patterns/multi-user-patterns.md#keep-the-viewer-out-of-shared-derivations`
 and `docs/common/components/COMPONENTS.md#identity-components`.
-
-**What the pattern holds, as text:** a pattern whose result is a document, a
-list, a schedule or a board returns `[FS]`, a `text/markdown` projection
-computed from its state (`docs/specs/fuse-filesystem/8-fs-projections.md`). The
-filesystem view and any host that finds a pattern by what it holds read that
-text, not the UI, so a pattern without it is known by its `[NAME]` alone.
 
 When you're unsure whether a reactive expression site lowers the way you expect,
 inspect the emitted source directly with:
@@ -207,10 +211,11 @@ list a computed of that scope, such as `computed((): PerSession<Item[]> => …)`
 `map` stores its result, and the instances it starts, at the scope of the list
 it maps, so each session holds its own rows and no viewer's choice replaces
 another's. A `display` prop stays the tool for a part of one row that differs by
-viewer. The worked case is `threadMessages` in
-`patterns/system/fabrichat/room.tsx`: mapping the open thread's messages in
-place of every message took a load of a thirty-message room from sixty row
-instances to thirty, and its first run from committing two row trees to one.
+viewer. The worked case is `threadMessagesForUser` in
+`patterns/system/fabrichat/room.tsx`, a `PerUser` list of the open thread's
+messages: mapping it in place of every message took a load of a thirty-message
+room from sixty row instances to thirty, and its first run from committing two
+row trees to one.
 
 A mapped child that derives its own facts from the list it is an element of
 reads the whole list once per element. A row usually holds the list cell

@@ -1,23 +1,27 @@
 /**
  * A FabriChat room's answers about its reader, across a person's runtimes,
- * where the room finds its reader through its own `#profile` wish. One runtime
- * finds the person's profile. Another of the same person's runtimes acts as a
- * profile their home does not list, so its wish fails rather than answer as
- * another profile. Once the other has run the room, the room documents the
- * runtime that found the profile reads, as stored there, still hold the
- * profile, and still say it can send.
+ * where the room finds its reader through its own `#profile` wishes. One
+ * runtime finds the person's profile. Another of the same person's runtimes
+ * acts as a profile their home does not list, so its wish fails rather than
+ * answer as another profile. Once the other has run the room, the room
+ * documents the runtime that found the profile reads, as stored there, still
+ * hold the profile, and still say it can send.
  *
- * With server execution on, the room's values are served, and each runtime's
- * come from its own instance of the wish: the failing runtime's room offers
- * the profile form, while the documents the other reads still hold the
- * profile. A room whose wish is per user answers both runtimes from one
- * served wish, which finds the person's profile, so the failing runtime is
- * offered no form.
+ * What the room says about its reader, its `viewer` and `canSend`, comes from
+ * a wish each session holds an instance of, so the failing runtime's answer
+ * is its own and the documents the other reads still hold the profile, with
+ * server execution on or off.
+ *
+ * The room's rendering reads the user's wish, which the person's sessions
+ * share. With server execution on, one served wish answers both runtimes and
+ * finds the person's profile, so the failing runtime's rendering offers no
+ * profile form. With it off, the failing runtime runs that wish itself, and
+ * its rendering offers the form.
  *
  * The stored documents are read before the failing runtime's rendering. Read
  * the other way around, the rendering's reads give the runtime that found the
  * profile time to derive its answers again and write them back, which hides
- * the overwrite with server execution off.
+ * an overwrite with server execution off.
  *
  * A person who sends a message in the room may edit, delete and obliterate
  * it, as the room's `messageRights` says to that person's session, with
@@ -166,8 +170,13 @@ describe("fabrichat room profile wish across runtimes", () => {
         expect(await stored(found, ["canSend"])).toBe(true);
         // Read after the stored documents: the reads of a rendering give the
         // other runtime time to derive its answers again and write them back
-        // over the failing runtime's, which would hide that overwrite.
-        expect(await setupDisplay(failed)).toBe("block");
+        // over the failing runtime's, which would hide that overwrite. The
+        // rendering reads the user's wish: served, it finds the person's
+        // profile for every session of theirs, and run by the failing
+        // runtime itself, it fails there.
+        expect(await setupDisplay(failed)).toBe(
+          serverExecution ? "none" : "block",
+        );
       });
 
       it("gives the sender of a message the rights to edit, delete and obliterate it", async () => {

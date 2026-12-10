@@ -31,6 +31,9 @@ interface ChatRoomOutput {
   /** Adds a profile to those who joined the room, once. */
   addParticipant: Stream<{ profile: Cell<ChatProfile> }>;
 
+  /** Adds the sender's own profile to those who joined the room, once. */
+  joinAsViewer: Stream<void>;
+
   /** The room's messages: facts, the newest, and its threads. */
   messages: ChatMessageList;
 
@@ -321,15 +324,19 @@ and the difference matters to a client:
   link to someone else passes none of these: they read their own.
 - **`PerSession`**: one instance per session. That is `canSend`, `canAdd`,
   `viewer`, and `messageRights`, which each session derives from the reader's
-  own access and profile, and the room's `#profile` wish, which finds that
-  profile. A session's wish can find no profile, or fail, where another
-  session's of the same person finds one, as one whose home hasn't loaded yet
-  or that acts as another profile can, so each session reads its own answer:
-  one that found no profile can't tell another, which did, that it can't send.
-  Each is a small document per session per room, and a message row reads which
-  of its controls show from one record the room keeps for all its rows per
-  session. A placement's `#profile` wish and its `canSend` are per session in
-  the same way.
+  own access and profile, and the `#profile` wish of the room's that finds
+  that profile for the session. A session's wish can find no profile, or fail,
+  where another session's of the same person finds one, as one whose home
+  hasn't loaded yet or that acts as another profile can, so each session reads
+  its own answer: one that found no profile can't tell another, which did,
+  that it can't send. Each is a small document per session per room, derived
+  when a client reads it. The room's own rendering reads none of them: what it
+  shows its reader is derived for each user, from a second `#profile` wish
+  that is the user's (see [`FabriChatRoom.md`](FabriChatRoom.md)), so a
+  client that draws the room itself and reads these values has the room
+  derive them for each of its sessions, and one that shows the room's
+  rendering does not. A placement's `#profile` wish and its `canSend` are per
+  session in the same way.
 
 Some values are derived when they're read, and stored nowhere, so reading them
 needs no instance of anything: `participants`, and everything in `messages`.
@@ -659,9 +666,9 @@ with them.
   that is not a principal's DID, a `profile` that attests no principal or
   names someone other than `target.value`, a sender without OWNER, a room that
   shares an existing space, and anything the space's access list refuses. The
-  rendering tells the session what came of its add, and how the person was
-  told of the room once that is decided, and shows a direct room no add
-  control.
+  rendering tells the reader what came of their latest add, and how the
+  person was told of the room once that is decided, and shows a direct room
+  no add control.
 - **Outcome:** recorded in `addRequests`: `done`, or `refused` with a `reason`
   for a person to read. A direct room's refusal also carries the `code`
   `direct-room`, which stays the same whatever the `reason` says; the others
@@ -697,12 +704,32 @@ the participants it keeps for its space. Unlike the streams in the table, it
 takes no `requestId`: a profile already listed is not added again, so a repeat
 changes nothing. Like them, and like `addMember`, it is in `[VIEWS]`. Any
 participant may add any profile, so an entry is a claim. A member's chat
-manager adds its user when it creates or accepts the room.
+manager adds its user when it creates or accepts the room, and a host lists its
+user with [`joinAsViewer`](#joinasviewer).
 
 - **Admitted:** without a reviewed gesture.
 - **Effect:** adds the profile to the room's participants, unless it is listed
   already. The profile's document must carry a label, as a profile does; one
   that carries none is refused.
+
+### `joinAsViewer()`
+
+Adds the sender's profile to those who joined the room, through
+[`addParticipant`](#addparticipantprofile-cellchatprofile), as every social
+space's root does with its own roster. The event carries nothing: the profile
+it adds is always the sender's own. A host that admits its user to the room
+sends it when they join, on each open, and again while `members` shows them
+with no profile of theirs, as it does for a member whom the roster misses. Like
+`addParticipant`, it takes no `requestId`, since a repeat changes nothing, and
+it is in `[VIEWS]`.
+
+- **Admitted:** without a reviewed gesture, from anyone who can write in the
+  room's space; the space's access list decides.
+- **Effect:** adds the sender's profile to the room's participants, unless it
+  is listed already. While the sender's profile is unresolved, it adds nothing,
+  and the next send adds it. The entry is a claim, as any other is: it makes no
+  one a member, and counts toward the sender in `members` only while the
+  space's access list names them, at the level the list grants.
 
 ### `setTitle(requestId: string, title: string)`
 
@@ -750,7 +777,7 @@ gesture of its own, records its outcome, and is in `[VIEWS]`.
   click carries none, and is given one of its own.
 - `root: Cell<ChatMessage>` — The root of the thread retitled: a message of the
   room in no thread. It needn't hold a reply yet. The rendered control names
-  the session's open thread, and its click carries none.
+  the user's open thread, and its click carries none.
 - `title: string` — The new title, exactly as the person saw it when they set
   it. It must have some text in it: a string, not empty or only whitespace.
 

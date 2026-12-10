@@ -1473,6 +1473,274 @@ describe("topics command", () => {
       expect(output.at(-1)).toContain("\x1b[?1049l");
     });
 
+    it("refuses to `follow` without `--seen`, or with a kind `--only` does not name", async () => {
+      await expect(run("follow", "1")).rejects.toThrow(
+        "`follow` records what it has seen in a file: pass `--seen <file>`.",
+      );
+      await expect(run("follow", "--seen", "s", "--only", "comment,poke", "1"))
+        .rejects.toThrow("`--only` takes a comma-separated list of comment,");
+      await expect(run("follow", "--seen", "s")).rejects.toThrow(
+        "`follow` takes at least 1 argument;",
+      );
+    });
+
+    it("prints for `follow` the next change its options let through, keeping what it saw in the file named", async () => {
+      let acting = Promise.resolve();
+      const comment = (id: string, name: string, body: string) => ({
+        [`of:fid1:${id}`]: {
+          value: { author: { kind: "agent", name }, body, sentAt: 9000 },
+        },
+      });
+      const comments = [link("of:fid1:comment-1")];
+      // The agent's own comment, a rename about oil, and a comment not about
+      // oil, each left out, then one that is printed.
+      const act = async () => {
+        await board.write({
+          ...comment("own", "Sol", "My oil."),
+          ...comment("off", "Bo", "Sugar."),
+          "of:fid1:input-1": {
+            value: {
+              ...INPUT_1,
+              title: "Oil renamed",
+              comments: [
+                ...comments,
+                link("of:fid1:own"),
+                link("of:fid1:off"),
+              ],
+            },
+          },
+        });
+        await board.write({
+          ...comment("hot", "Bo", "Hot oil."),
+          "of:fid1:input-1": {
+            value: {
+              ...INPUT_1,
+              title: "Oil renamed",
+              comments: [
+                ...comments,
+                link("of:fid1:own"),
+                link("of:fid1:off"),
+                link("of:fid1:hot"),
+              ],
+            },
+          },
+        });
+      };
+      await main(
+        [
+          "follow",
+          "--seen",
+          "seen.json",
+          "--only",
+          "comment",
+          "--match",
+          "OIL",
+          "top/1",
+        ],
+        {
+          ...deps,
+          env: (name) =>
+            ({ INIT_CWD: dir, CF_AGENT_NAME: "Sol" })[name] ?? deps.env(name),
+          warn(text) {
+            warnings.push(text);
+            acting = act();
+          },
+        },
+      );
+      await acting;
+      const seen = JSON.parse(await Deno.readTextFile(join(dir, "seen.json")));
+
+      expect(output).toEqual([
+        "top/1: comment 4 by Bo (agent), 1970-01-01 00:00Z:\n\nHot oil.",
+      ]);
+      expect(warnings).toEqual(["Following top/1; waiting for a change."]);
+      expect(seen).toMatchObject({
+        topics: { "of:fid1:topic-alias-1": { title: "Oil renamed" } },
+      });
+    });
+
+    it("records a Topic filed with `new --seen` as filed, so `follow` prints a reply made before it began", async () => {
+      // Read when `deps` is copied, as `stdin` is.
+      stdin = "The body.";
+      const here = {
+        ...deps,
+        env: (name: string) => name === "INIT_CWD" ? dir : deps.env(name),
+      };
+      const input = (bodies: string[]) => ({
+        ...Object.fromEntries(bodies.map((body, index) => [
+          `of:fid1:reply-${index}`,
+          {
+            value: {
+              author: { kind: "agent", name: "Bo" },
+              body,
+              sentAt: 9000,
+            },
+          },
+        ])),
+        "of:fid1:input-3": {
+          value: {
+            title: "A new Topic",
+            body: "The body.",
+            comments: bodies.map((_, index) => link(`of:fid1:reply-${index}`)),
+          },
+        },
+      });
+      // Filed while a follow of top/1 on the same file waits, which a comment
+      // on top/1 then ends.
+      let filing = Promise.resolve();
+      await main(["follow", "--seen", "seen.json", "top/1"], {
+        ...here,
+        warn() {
+          filing = (async () => {
+            await main(
+              [
+                "new",
+                "--agent-name",
+                "Sol",
+                "--seen",
+                "seen.json",
+                "A new Topic",
+              ],
+              here,
+            );
+            await board.write(input(["Quick reply."]));
+            await board.write({
+              "of:fid1:ends": {
+                value: { author: { name: "Bo" }, body: "End.", sentAt: 9000 },
+              },
+              "of:fid1:input-1": {
+                value: {
+                  ...INPUT_1,
+                  comments: [...INPUT_1.comments, link("of:fid1:ends")],
+                },
+              },
+            });
+          })();
+        },
+      });
+      await filing;
+      output = [];
+      let acting = Promise.resolve();
+      // A second reply once it waits ends the run should the first go
+      // unprinted.
+      await main(["follow", "--seen", "seen.json", "top/3"], {
+        ...here,
+        warn() {
+          acting = board.write(input(["Quick reply.", "Later."]));
+        },
+      });
+      await acting;
+
+      expect(output).toEqual([
+        "top/3: comment 1 by Bo (agent), 1970-01-01 00:00Z:\n\nQuick reply.",
+      ]);
+    });
+
+    it("records with `comment --seen` a Topic as read before the write, unless the file holds it, so `follow` prints what came after", async () => {
+      const here = {
+        ...deps,
+        env: (name: string) => name === "INIT_CWD" ? dir : deps.env(name),
+      };
+      // Writes Topic 1's input as the board's own verbs would.
+      const writeInput = async (value: FabricPlainObject) => {
+        input = value;
+        await board.write({ "of:fid1:input-1": { value } });
+      };
+      const comments = () =>
+        Array.isArray(input.comments) ? input.comments : [];
+      const as = ["--agent-name", "Ian", "--seen", "seen.json", "top/1"];
+      await main(["comment", ...as, "Question?"], here);
+      await writeInput({ ...input, title: "Renamed" });
+      await main(["comment", ...as, "Again?"], here);
+      await board.write({
+        "of:fid1:reply": {
+          value: { author: { name: "Bo" }, body: "Quick reply.", sentAt: 9000 },
+        },
+      });
+      await writeInput({
+        ...input,
+        comments: [...comments(), link("of:fid1:reply")],
+      });
+      output = [];
+      let acting = Promise.resolve();
+      // A comment once it waits ends the run should the others go unprinted.
+      await main(["follow", ...as], {
+        ...here,
+        warn() {
+          acting = (async () => {
+            await board.write({
+              "of:fid1:end": {
+                value: { author: { name: "Bo" }, body: "End.", sentAt: 9500 },
+              },
+            });
+            await writeInput({
+              ...input,
+              comments: [...comments(), link("of:fid1:end")],
+            });
+          })();
+        },
+      });
+      await acting;
+      const printed = output.join("\n");
+
+      expect(printed).toContain(
+        'top/1 was renamed from "Flaky fryer test" to "Renamed".',
+      );
+      expect(printed).toContain("Quick reply.");
+      expect(printed).not.toContain("Question?");
+      expect(printed).not.toContain("Again?");
+      expect(printed).not.toContain("End.");
+    });
+
+    it("records with `comment --seen` the Topic before the comment, so `follow` prints the comment", async () => {
+      const here = {
+        ...deps,
+        env: (name: string) => name === "INIT_CWD" ? dir : deps.env(name),
+      };
+      const seen = ["--seen", "seen.json", "top/1"];
+      await main(
+        ["comment", "--agent-name", "Ian", ...seen, "Question?"],
+        here,
+      );
+      output = [];
+
+      await main(["follow", ...seen], here);
+
+      expect(output.join("\n")).toContain("Question?");
+    });
+
+    it("records with `show --seen` each Topic as shown, in place of what the file holds, so `follow` prints only what came after", async () => {
+      const here = {
+        ...deps,
+        env: (name: string) => name === "INIT_CWD" ? dir : deps.env(name),
+      };
+      const seen = ["--seen", "seen.json", "top/1"];
+      await main(["show", ...seen], here);
+      await board.write({
+        "of:fid1:input-1": { value: { ...INPUT_1, title: "Renamed" } },
+      });
+      await main(["show", ...seen], here);
+      await board.write({
+        "of:fid1:reply": {
+          value: { author: { name: "Bo" }, body: "Quick reply.", sentAt: 9000 },
+        },
+        "of:fid1:input-1": {
+          value: {
+            ...INPUT_1,
+            title: "Renamed",
+            comments: [...INPUT_1.comments, link("of:fid1:reply")],
+          },
+        },
+      });
+      output = [];
+
+      await main(["follow", ...seen], here);
+
+      expect(output).toEqual([
+        "top/1: comment 2 by Bo, 1970-01-01 00:00Z:\n\nQuick reply.",
+      ]);
+    });
+
     it("refuses to `browse` when standard input is not a terminal, or a Topic of another space", async () => {
       stdin = "";
       await expect(run("browse")).rejects.toThrow(
@@ -1830,7 +2098,7 @@ describe("topics command", () => {
         'Unknown option `"--verbose"`',
       );
       await expect(run("show")).rejects.toThrow(
-        "`show` takes at least 1 arguments",
+        "`show` takes at least 1 argument;",
       );
       await expect(run("title", "1")).rejects.toThrow(
         "`title` takes 2 arguments",

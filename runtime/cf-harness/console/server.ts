@@ -38,9 +38,10 @@
  * sandboxes. Where the environment names none, a console takes its
  * platform's default, the native runtime on macOS (Apple silicon alone: any
  * other Mac is refused) and Linux, and is refused on every other platform.
- * On Linux the default network needs `pasta` and `setpriv` (and for root
- * `unshare`), which a `none` or `host` network does not, and a console that
- * is not root needs unprivileged user namespaces whatever the network
+ * On Linux a network that forwards host ports or names `bridge` needs
+ * `pasta` and `setpriv` (and for root `unshare`), which any other network
+ * does not, and a console that is not root needs unprivileged user
+ * namespaces whatever the network
  * (`user.max_user_namespaces`, `kernel.unprivileged_userns_clone`,
  * `kernel.apparmor_restrict_unprivileged_userns`; a refusal names the
  * `sysctl -w`). All of that holds unless `host.sandboxRuntimeNamedBy` says
@@ -1435,6 +1436,7 @@ const resolveConsoleRunscConfig = (
       ? { setpriv: options.sandboxRunscSetpriv }
       : {}),
     forwardedHostPorts: options.sandboxRunscForwardedHostPorts,
+    internet: options.sandboxRunscInternet,
     additionalMounts: options.additionalMounts,
     ...(platform !== undefined ? { platform } : {}),
     homeDir: env.HOME,

@@ -258,6 +258,9 @@ export {
   formerPatternKey,
   formerPatternKeys,
   mainNamesPattern,
+  parsePatternKeyMoveCount,
+  PATTERN_KEY_MOVE_COUNT,
+  PATTERN_KEY_MOVES_HEADER,
   type PatternKeyMoves,
   patternKeyMovesIn,
 } from "./pattern-key-moves.ts";
@@ -356,6 +359,7 @@ export {
   pushFrameFromCause,
 } from "./builder/pattern.ts";
 export {
+  ACTIVITY,
   AuthSchema,
   type Cell as BuilderCell,
   CHIP_UI,

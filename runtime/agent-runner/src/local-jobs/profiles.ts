@@ -55,7 +55,14 @@ import {
 import { isDID } from "@commonfabric/identity/did";
 import type { MemorySpace } from "@commonfabric/runner";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { isPrefixPath, pathsOverlap } from "@commonfabric/memory/v2/path";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+
+/** The name of the mount that holds a job's outbox, in its sandbox. */
+export const OUTBOX_MOUNT_NAME = "outbox";
+
+/** Where a job's sandbox sees its outbox. */
+export const OUTBOX_SANDBOX_PATH = "/outbox";
 
 /**
  * The provider that cannot verify `maxInputBytes` or `maxOutputTokens`: the
@@ -89,6 +96,27 @@ export interface LocalJobProfile extends HarnessModelLimits {
 
   /** The host file backing the read-only Loom tools, when a tool needs it. */
   loomRetrievalConfig?: string;
+
+  /**
+   * A host directory in which each job records the pictures `web_fetch`
+   * receives to save, as `<job id>.jsonl`. The harness refuses one in the
+   * job's workspace or any of its mounts.
+   */
+  webFetchRecords?: string;
+
+  /**
+   * A host directory holding one folder for each job, `<job id>`, which the
+   * job's sandbox sees writable at `/outbox`. A job puts there the files it
+   * hands the host, such as a picture it fetched, and needs no other write
+   * grant to do so. It must be there when the profile is read, and is kept
+   * resolved. The runner makes each folder when the job starts and
+   * removes it when the job ends, so the host reads a file there while the
+   * job runs, as the job may have left a link or a pipe: following none. A
+   * request selects the outbox, by the name `outbox`, as it selects a mount.
+   * A job that browses in sessions keeps none of its profile's grants, this
+   * among them.
+   */
+  outboxes?: string;
 
   /**
    * The host's command endpoint behind `list_commands` and `run_command`,
@@ -297,6 +325,46 @@ const toolsBackedBy = (
 const FABRIC_TOOLS = toolsBackedBy("fabricSessionAvailable");
 const PATTERN_INDEX_TOOLS = toolsBackedBy("patternIndexAvailable");
 
+/** The names that make up the absolute path `path`. */
+const segmentsOf = (path: string): string[] => path.split("/").filter(Boolean);
+
+/** Whether one of two absolute paths is the other or inside it. */
+export const hostPathsOverlap = (left: string, right: string): boolean =>
+  pathsOverlap(segmentsOf(left), segmentsOf(right));
+
+/**
+ * Helper for reading, which resolves the folder `value` names as a profile's
+ * `outboxes`: it must be there, and the CLI grammar must carry the path of
+ * each job's folder in it.
+ */
+const outboxesOf = async (
+  value: unknown,
+  fail: (what: string) => never,
+): Promise<string> => {
+  if (typeof value !== "string" || !isAbsolute(value)) {
+    return fail("`outboxes` must be an absolute path");
+  }
+  let folder: string;
+  try {
+    folder = await Deno.realPath(value);
+    if (!(await Deno.stat(folder)).isDirectory) throw new Error("not a folder");
+  } catch (error) {
+    return fail(`\`outboxes\` must be a folder: ${describeFailure(error)}`);
+  }
+  if (folder === "/") return fail("`outboxes` must not be the root folder");
+  try {
+    formatHostMountSpec({
+      name: OUTBOX_MOUNT_NAME,
+      hostPath: `${folder}/job-`,
+      sandboxPath: OUTBOX_SANDBOX_PATH,
+      mode: "writable",
+    });
+  } catch (error) {
+    return fail(`\`outboxes\`: ${describeFailure(error)}`);
+  }
+  return folder;
+};
+
 /** Helper for reading, which says whether `value` is an absolute URL. */
 const isUrl = (value: unknown): value is string => {
   if (typeof value !== "string") return false;
@@ -327,6 +395,8 @@ const profileOf = async (
     taskRole,
     retry,
     loomRetrievalConfig,
+    webFetchRecords,
+    outboxes,
     commands,
     model,
     modelProvider,
@@ -386,6 +456,15 @@ const profileOf = async (
   ) {
     fail("`loomRetrievalConfig` must be an absolute path");
   }
+  if (
+    webFetchRecords !== undefined &&
+    (typeof webFetchRecords !== "string" || !isAbsolute(webFetchRecords))
+  ) {
+    fail("`webFetchRecords` must be an absolute path");
+  }
+  const outboxFolder = outboxes === undefined
+    ? undefined
+    : await outboxesOf(outboxes, fail);
   if (
     commands !== undefined &&
     (!isObjectNotArray(commands) ||
@@ -477,6 +556,20 @@ const profileOf = async (
       );
     }
   }
+  if (
+    outboxFolder !== undefined &&
+    mounts?.some((mount) =>
+      mount.name === OUTBOX_MOUNT_NAME ||
+      isPrefixPath(
+        segmentsOf(OUTBOX_SANDBOX_PATH),
+        segmentsOf(mount.sandboxPath),
+      )
+    )
+  ) {
+    fail(
+      `\`hostMounts\` must not name \`${OUTBOX_MOUNT_NAME}\` or use ${OUTBOX_SANDBOX_PATH} beside \`outboxes\``,
+    );
+  }
   const session = fabric === undefined ? undefined : fabricOf(fabric, fail);
   if (patternIndexUrl !== undefined && !isUrl(patternIndexUrl)) {
     fail("`patternIndexUrl` must be a URL");
@@ -554,6 +647,10 @@ const profileOf = async (
     ...(loomRetrievalConfig !== undefined
       ? { loomRetrievalConfig: loomRetrievalConfig as string }
       : {}),
+    ...(webFetchRecords !== undefined
+      ? { webFetchRecords: webFetchRecords as string }
+      : {}),
+    ...(outboxFolder !== undefined ? { outboxes: outboxFolder } : {}),
     ...(commands !== undefined
       ? {
         commands: {
@@ -631,7 +728,7 @@ export const readLocalJobProfiles = async (
   if (!isObjectNotArray(value)) {
     throw new Error("The local job profile file must hold a JSON object.");
   }
-  return new Map(
+  const profiles = new Map(
     await Promise.all(
       Object.entries(value as Record<string, unknown>).map(async (
         [name, profile],
@@ -641,6 +738,31 @@ export const readLocalJobProfiles = async (
       ]),
     ),
   );
+  // A mount of any profile that holds a profile's outboxes would show its
+  // jobs every job's outbox, and one inside them would be swept with them;
+  // outboxes inside another profile's would be swept as one of its jobs.
+  for (const [name, { outboxes }] of profiles) {
+    if (outboxes === undefined) continue;
+    for (const [other, { hostMounts, outboxes: theirs }] of profiles) {
+      const mount = hostMounts?.find(({ hostPath }) =>
+        hostPathsOverlap(outboxes, hostPath)
+      );
+      if (mount !== undefined) {
+        throw new Error(
+          `Local job profile \`${name}\`: \`outboxes\` must neither hold nor be inside a host mount (\`${other}\`'s \`${mount.name}\`).`,
+        );
+      }
+      if (
+        theirs !== undefined && theirs !== outboxes &&
+        hostPathsOverlap(outboxes, theirs)
+      ) {
+        throw new Error(
+          `Local job profile \`${name}\`: \`outboxes\` must be \`${other}\`'s, or neither hold nor be inside them.`,
+        );
+      }
+    }
+  }
+  return profiles;
 };
 
 /** The space a link input names by DID, or `undefined` for any other input. */
@@ -794,7 +916,17 @@ export const narrowLocalJobProfile = (
     hostMounts,
   } = narrowing;
   const mounts: CfHarnessHostMountConfig[] = [];
+  let outbox = hostMounts === undefined;
   for (const selected of hostMounts ?? []) {
+    if (
+      profile.outboxes !== undefined && selected.name === OUTBOX_MOUNT_NAME
+    ) {
+      if (selected.mode === "readonly") {
+        return { refusal: "A job's outbox is only ever writable." };
+      }
+      outbox = true;
+      continue;
+    }
     const granted = profile.hostMounts?.find((mount) =>
       mount.name === selected.name
     );
@@ -876,7 +1008,8 @@ export const narrowLocalJobProfile = (
     narrowing.foreignSpaces,
   );
   if (inputRefusal !== undefined) return { refusal: inputRefusal };
-  const { browserHost: _admitted, subagentProfiles, ...rest } = profile;
+  const { browserHost: _admitted, subagentProfiles, outboxes, ...rest } =
+    profile;
   // Narrowed away from `delegate_task`, a job has nothing to spawn its
   // subagents with, and so is granted none.
   const delegates = (tools ?? profile.tools).some((tool) =>
@@ -886,6 +1019,7 @@ export const narrowLocalJobProfile = (
     profile: {
       ...rest,
       ...(hostMounts !== undefined ? { hostMounts: mounts } : {}),
+      ...(outboxes !== undefined && outbox ? { outboxes } : {}),
       ...(subagentProfiles !== undefined && delegates
         ? { subagentProfiles }
         : {}),

@@ -7,6 +7,7 @@
  * `docs/specs/piece-source-lifecycle.md` is the design of record.
  */
 
+import { debugStr } from "@commonfabric/data-model";
 import { isDID } from "@commonfabric/identity/did";
 import {
   type Cell,
@@ -22,6 +23,8 @@ import {
   NAME,
   normalizePatternSource,
   parseFabricRef,
+  parsePatternKeyMoveCount,
+  PATTERN_KEY_MOVES_HEADER,
   type PieceReconciliation,
   type ReconcileOutcome,
   resolveSystemPatternSource,
@@ -176,6 +179,20 @@ function pinnedPatternIdentity(ref: FabricRef): string | undefined {
 export interface ResolvedPieceOriginSource {
   program: RuntimeProgram;
   pattern: { identity?: string; symbol: string };
+
+  /**
+   * The most moves of its table of moved pattern keys a `system:` origin
+   * stated beside any of the program's files (`PATTERN_KEY_MOVES_HEADER`),
+   * where it stated a count that reads; the count of the deployment that
+   * served the program, which no later answer about it can lower.
+   */
+  moves?: number;
+
+  /**
+   * What a `system:` origin sent as its move count beside one of the
+   * program's files, in its own words, where that was not a count.
+   */
+  unreadableMoves?: string;
 }
 
 type StableFabricRef = FabricRef & {
@@ -194,15 +211,73 @@ export function qualifyFabricOrigin(
 }
 
 /**
+ * What the deployment serving the `system:` origin `recorded` says beside the
+ * identity it advertises: when it released the program, where that is
+ * `identity` (`?identity`, `pattern-release-time.ts`), and how many moves its
+ * table of moved pattern keys records (`PATTERN_KEY_MOVES_HEADER`), each where
+ * it states one that reads.
+ *
+ * `undefined` when the origin is not a `system:` one, and when it cannot be
+ * asked at all. A release time is about the program the route advertises, so
+ * it says nothing about any other, and a candidate it does not cover is one
+ * whose release is unknown. A move count is about the deployment, whatever it
+ * advertises: its table only grows from one release to the next, so a count
+ * stated after `identity` was fetched is at least the count of the release
+ * that served it, even where a deploy between the two requests leaves the
+ * route advertising another identity. A rollback between them is the one case
+ * it does not bound.
+ *
+ * `unreadable`, in place of `moves`, when the route sends a move count that
+ * is not one. A host that sends no count is taken as one from before the
+ * count, so that such hosts keep being followed; one that sends a count which
+ * does not read says nothing about its moves, so its offer is refused, as the
+ * reconciler refuses it.
+ */
+export async function advertisedSystemOffer(
+  runtime: Runtime,
+  space: MemorySpace,
+  recorded: string,
+  identity: string,
+): Promise<
+  { releasedAt?: number; moves?: number; unreadable?: string } | undefined
+> {
+  const origin = classifyOrigin(runtime, space, recorded);
+  if (origin.kind !== "system") return undefined;
+  const url = new URL(origin.url);
+  url.searchParams.set("identity", "");
+  let advertised: string;
+  let released: string | null;
+  let moves: string | null;
+  try {
+    const response = await runtime.fetch(url, { cache: "no-cache" });
+    if (!response.ok) return undefined;
+    advertised = (await response.text()).trim();
+    released = response.headers.get(RELEASED_AT_HEADER);
+    moves = response.headers.get(PATTERN_KEY_MOVES_HEADER);
+  } catch {
+    return undefined;
+  }
+  const releasedAt = advertised !== identity || released === null
+    ? undefined
+    : parseReleaseTime(released.trim());
+  const count = moves === null
+    ? undefined
+    : parsePatternKeyMoveCount(moves.trim());
+  return {
+    ...(releasedAt === undefined ? {} : { releasedAt }),
+    ...(count === undefined ? {} : { moves: count }),
+    ...(moves === null || count !== undefined ? {} : {
+      unreadable:
+        debugStr`the origin's pattern move count is not a count: $quote${moves}`,
+    }),
+  };
+}
+
+/**
  * When the deployment serving the `system:` origin `recorded` released the
  * program whose content identity is `identity`, as its patterns route states
- * beside the identity it advertises (`?identity`, `pattern-release-time.ts`).
- *
- * `undefined` when the origin is not a `system:` one, when the route
- * advertises another identity or states no time, and when it cannot be asked
- * at all. The time is about the program the route advertises, so it says
- * nothing about any other, and a candidate it does not cover is one whose
- * release is unknown.
+ * beside the identity it advertises ({@link advertisedSystemOffer}).
+ * `undefined` where that states no time it can read.
  */
 export async function advertisedSystemRelease(
   runtime: Runtime,
@@ -210,22 +285,8 @@ export async function advertisedSystemRelease(
   recorded: string,
   identity: string,
 ): Promise<number | undefined> {
-  const origin = classifyOrigin(runtime, space, recorded);
-  if (origin.kind !== "system") return undefined;
-  const url = new URL(origin.url);
-  url.searchParams.set("identity", "");
-  let advertised: string;
-  let header: string | null;
-  try {
-    const response = await runtime.fetch(url, { cache: "no-cache" });
-    if (!response.ok) return undefined;
-    advertised = (await response.text()).trim();
-    header = response.headers.get(RELEASED_AT_HEADER);
-  } catch {
-    return undefined;
-  }
-  if (advertised !== identity || header === null) return undefined;
-  return parseReleaseTime(header.trim());
+  return (await advertisedSystemOffer(runtime, space, recorded, identity))
+    ?.releasedAt;
 }
 
 /**
@@ -246,19 +307,35 @@ export async function resolvePieceOriginSource(
 ): Promise<ResolvedPieceOriginSource> {
   const origin = classifyOrigin(runtime, destinationSpace, recorded);
   if (origin.kind === "system") {
+    let moves: number | undefined;
+    let unreadableMoves: string | undefined;
     const program = await runtime.harness.resolve(
       new HttpProgramResolver(
         origin.url,
-        (input, init) =>
-          runtime.fetch(input, {
+        async (input, init) => {
+          const response = await runtime.fetch(input, {
             ...init,
             cache: "no-cache",
-          }),
+          });
+          const stated = response.headers.get(PATTERN_KEY_MOVES_HEADER);
+          if (stated !== null) {
+            const count = parsePatternKeyMoveCount(stated.trim());
+            if (count === undefined) {
+              unreadableMoves ??=
+                debugStr`the origin's pattern move count is not a count: $quote${stated}`;
+            } else if (moves === undefined || count > moves) {
+              moves = count;
+            }
+          }
+          return response;
+        },
       ),
     );
     return {
       program: { ...program, mainExport: historicalSymbol },
       pattern: { symbol: historicalSymbol },
+      ...(moves === undefined ? {} : { moves }),
+      ...(unreadableMoves === undefined ? {} : { unreadableMoves }),
     };
   }
 

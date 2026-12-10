@@ -553,6 +553,28 @@ describe("local-jobs/api", () => {
       message: "Use April.",
     };
 
+    it("refuses a non-object quoted snapshot on a job or follow-up", async () => {
+      const { post, store } = apiWith();
+      try {
+        const bad = { quotedContext: ["unexpected list"] };
+        const initial = await post("/jobs", { ...BODY, ...bad });
+        expect(initial.status).toBe(400);
+        const { job } = await (await post("/jobs", BODY)).json();
+        const followUp = await post(`/jobs/${job.id}/messages`, {
+          ...MESSAGE,
+          ...bad,
+        });
+        expect(followUp.status).toBe(400);
+        for (const response of [initial, followUp]) {
+          expect((await response.json()).error).toBe(
+            "`quotedContext` must be a JSON object.",
+          );
+        }
+      } finally {
+        store.close();
+      }
+    });
+
     it("refuses a message whose attachments are malformed, recording nothing under its key", async () => {
       const { post, store } = apiWith();
       try {

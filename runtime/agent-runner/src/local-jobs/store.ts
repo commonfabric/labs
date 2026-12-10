@@ -75,6 +75,8 @@ export interface LocalJobRequest extends HarnessModelLimits {
   task: string;
   instructions?: string;
   context?: unknown;
+  /** The model-visible snapshot for this turn. When supplied, context is job metadata only. */
+  quotedContext?: Record<string, unknown>;
   resultSchema?: unknown;
   tools?: string[];
   maxModelTurns?: number;
@@ -134,7 +136,7 @@ export interface LocalJobEvent {
 /** Attachment fields shared by enqueue and follow-up messages. */
 export type LocalJobAttachments = Pick<
   LocalJobRequest,
-  "imageAttachments" | "inputs" | "foreignSpaces"
+  "imageAttachments" | "inputs" | "foreignSpaces" | "quotedContext"
 >;
 
 /** A caller's message, with its current delivery outcome. */
@@ -731,6 +733,7 @@ export class LocalJobStore {
     | { message: LocalJobMessage; job: LocalJob; created: boolean }
     | LocalJobMessageRefusal {
     const attachments = JSON.stringify({
+      quotedContext: request.quotedContext,
       imageAttachments: request.imageAttachments,
       inputs: request.inputs,
       foreignSpaces: request.foreignSpaces,
@@ -1581,6 +1584,9 @@ const followUpRequestOf = (
 ): LocalJobRequest => ({
   ...request,
   task: message.message,
+  ...(request.quotedContext !== undefined || message.quotedContext !== undefined
+    ? { quotedContext: message.quotedContext ?? {} }
+    : {}),
   ...(message.instructions === undefined
     ? {}
     : { instructions: message.instructions }),
@@ -1601,7 +1607,6 @@ const followUpRequestOf = (
  * intent, which the follow-up job holds, does. The job is still for the same
  * person.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 const withoutConsent = (request: LocalJobRequest): LocalJobRequest => {
   const { context } = request;
   if (!isObjectNotArray(context)) return request;

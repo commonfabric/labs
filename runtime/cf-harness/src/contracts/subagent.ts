@@ -402,6 +402,12 @@ export interface HarnessSubagentProfileConfig {
   returnContractAuthority?: HarnessSubagentReturnContractAuthority;
 
   returnPolicy: HarnessSubagentReturnPolicy;
+
+  /**
+   * Whether every call the child makes must be a read: a call its tool
+   * classes as a write or a side effect, on the input given, is refused.
+   */
+  readOnly?: true;
 }
 
 /** Helper for {@link BROWSING_AGENT_PROFILE_CONFIGS}. */
@@ -470,8 +476,8 @@ export const BROWSER_HOST_SUBAGENT_PROFILE_CONFIG:
  * The browsing subagents' profiles. Each finishes only through `answer`; a
  * research agent reads the web with `browse`; a logged-in agent, a reader,
  * and a checker read their one locked-down session with `page`; and the
- * consent checker reads nothing but its question. None runs anything on this
- * machine.
+ * consent checker and the finder read nothing but their question. None runs
+ * anything on this machine.
  */
 export const BROWSING_AGENT_PROFILE_CONFIGS: Readonly<
   Record<BrowsingAgentRole, HarnessSubagentProfileConfig>
@@ -481,6 +487,7 @@ export const BROWSING_AGENT_PROFILE_CONFIGS: Readonly<
   reader: browsingProfileConfig("reader", ["page", "answer"]),
   checker: browsingProfileConfig("checker", ["page", "answer"]),
   "consent-checker": browsingProfileConfig("consent-checker", ["answer"]),
+  finder: browsingProfileConfig("finder", ["answer"]),
 };
 
 export const WEB_FETCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig = {
@@ -490,6 +497,7 @@ export const WEB_FETCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig = {
   hostToolIds: NO_HOST_TOOL_IDS,
   maxModelTurns: DEFAULT_SUBAGENT_MAX_MODEL_TURNS,
   returnPolicy: DEFAULT_SUBAGENT_RETURN_POLICY,
+  readOnly: true,
 };
 
 export const WEB_SEARCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig =

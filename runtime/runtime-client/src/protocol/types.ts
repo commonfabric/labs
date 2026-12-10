@@ -631,15 +631,15 @@ export enum RequestType {
 
   /**
    * Reads what an invitation link's invitation shows before it is redeemed,
-   * and whether the worker's principal already holds access to its space.
-   * Redeems nothing.
+   * and whether the worker's principal is already a member of its space,
+   * through an access-list entry of its own. Redeems nothing.
    */
   SpaceInvitePreview = "space:previewInvite",
 
   /**
-   * Redeems an invitation link as the worker's principal, unless it holds
-   * access to the space already, and joins it to the space by the kind the
-   * invitation names.
+   * Redeems an invitation link as the worker's principal, unless it is a
+   * member of the space already, through an access-list entry of its own,
+   * and joins it to the space by the kind the invitation names.
    */
   SpaceInviteJoin = "space:joinInvite",
 
@@ -3784,9 +3784,10 @@ export type SpaceInvitePreviewRequest = BaseRequest & {
 /**
  * What a {@link RequestType.SpaceInvitePreview} request found: the space the
  * invitation is for, what the invitation shows, and whether the worker's
- * principal holds access there already; or why it cannot be read, as the
- * invitation service's code, or `invite-foreign-host` for an invitation of a
- * service other than the worker's.
+ * principal is a member there already, through an access-list entry of its
+ * own; or why it cannot be read, as the invitation service's code, or
+ * `invite-foreign-host` for an invitation of a service other than the
+ * worker's.
  */
 export type SpaceInvitePreviewResponse =
   | { space: DID; preview: InvitePreview; member: boolean }
@@ -4281,13 +4282,15 @@ export type HomePatternResponse = {
 
 /**
  * What a {@link RequestType.JoinVisitedRoom} request came to, absent where the
- * user has no Home: `sent` to the chat manager, `no-chat-manager` for a Home
- * whose chat manager has no `joinRoom`, or the reason vetting refused the
- * space or its declared chat.
+ * user has no Home, as `joinVisitedSpaceOf()` returns it: what joining a space
+ * Home's catalog holds no entry for came to, as `joined`, and, as `decision`,
+ * `sent` to the chat manager, `no-chat-manager` for a Home whose chat manager
+ * has no `joinRoom`, or the reason vetting refused the space or its declared
+ * chat.
  */
-export type JoinVisitedRoomResponse = {
-  decision?: JoinVisitDecision;
-};
+export type JoinVisitedRoomResponse =
+  | { joined?: undefined; decision?: undefined }
+  | { joined?: SocialSpaceJoin; decision: JoinVisitDecision };
 
 /**
  * A cell's display label. `undefined` means the cell carries none, which is

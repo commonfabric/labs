@@ -130,6 +130,7 @@ describe("continue-run", () => {
     extra: string[] = [],
     root = priorRoot,
     prompt = ["--prompt=Next task"],
+    quotedContext?: Record<string, unknown>,
   ) =>
     runCfHarnessCli([
       "--continue-run",
@@ -142,6 +143,7 @@ describe("continue-run", () => {
         throw new Error("unexpected provider request");
       },
       cwd: workspace,
+      quotedContext,
       structuredHostFailures,
       env: { CF_HARNESS_API_KEY: "test" },
       ...(fabric === undefined
@@ -272,6 +274,23 @@ describe("continue-run", () => {
     await fabric?.storage.close();
     fabric = undefined;
     await Deno.remove(workspace, { recursive: true });
+  });
+
+  it("quotes the new snapshot for one turn of a continued run", async () => {
+    const quotedContext = { document: "Current view" };
+    expect(await run([], priorRoot, ["--prompt=Read this"], quotedContext))
+      .toBe(0);
+    const snapshot = JSON.stringify({ quotedContext });
+    expect(requests[0].transcript.slice(0, -1)).toContainEqual({
+      role: "user",
+      content: snapshot,
+      turnLocal: true,
+    });
+    expect(requests[0].transcript.at(-1)?.content).toBe("Read this");
+    const next = await nextArtifacts();
+    expect(await run([], next.runRoot)).toBe(0);
+    expect(requests[1].transcript.map((message) => message.content))
+      .not.toContain(snapshot);
   });
 
   it("attaches a snapshotted follow-up image to the new prompt in the first request", async () => {

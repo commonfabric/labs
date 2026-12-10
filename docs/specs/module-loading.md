@@ -677,16 +677,34 @@ reads the piece's data and would label every document it wrote with that data's
 flow label. It records what it grants in the piece's `pieceSourceDelegations`
 meta member instead, which names the pattern it is for and which every source
 transition writes for the next pattern (see
-[piece-source-lifecycle.md](piece-source-lifecycle.md)). The member has two
+[piece-source-lifecycle.md](piece-source-lifecycle.md)). The member has four
 fields. `edges` holds every delegation edge the piece's history recorded, each
 with every position in the piece's source history at which a transition recorded
 it, a derivation or a terminal entry; nothing is removed from it. `delegations`
 holds, for each module of the named pattern's closure, every predecessor it
 reaches over `edges` along a path whose positions do not increase, so a module
 takes what its predecessor held when the module was granted it, and nothing the
-predecessor was granted later. When the update is prepared, it records each
-successor's edge to the module it succeeds at one past the piece's history
-length, which every transition increases and which is never 0. The predecessor
+predecessor was granted later. `successionRules` names the revision of the
+matching rules (`MODULE_SUCCESSION_RULES` in `cell-cache.ts`), and
+`successionMoves` how many moves the table of moved pattern keys recorded
+(`MODULE_SUCCESSION_MOVES`), under which `edges` hold the piece's earlier source
+updates re-derived: a source update writes its runtime's two, any other
+transition carries the member's, and so does a source update when a closure its
+re-derivation needed did not load, which then re-derives nothing, so that the
+earliest position the edges hold stays one the piece's own updates recorded. When the update is prepared by a runtime
+whose revision is later than the member's, whose table records more moves, or
+whose member names neither, it first re-derives each earlier transition that
+the record shows was a source update, adding each successor's edge to the
+module it succeeds, as this runtime matches them, at the position that
+transition recorded at (`succession-replay.ts`). A source update always matches
+the two entry modules, so the evidence is the edge between them at that
+position, or, before the earliest position the edges hold, the next entry's
+source document listing the previous entry. A module that a runtime with fewer
+rules left unmatched, such as one whose table of moved pattern keys lacked a
+move the update crossed, then inherits along the chain as if it had been matched
+then. It then records each successor's edge to the module it succeeds at one
+past the piece's history length, which every transition increases and which is
+never 0. The predecessor
 record's attested list is closed as of when it was written, and the successor
 takes it in now, so an entry of it the edges do not already reach from the
 successor becomes the successor's own edge at that same position, marked

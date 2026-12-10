@@ -51,15 +51,56 @@ const fetched = (
   });
 
 /**
+ * A shell script that tries the internet, by address, with `curl`, `wget` and
+ * Python, and prints how each fared: the exit status of the first two, and
+ * the errno of Python's connect, or `connected`.
+ */
+const TRY_THE_INTERNET = [
+  "curl -s -o /dev/null --max-time 20 http://1.1.1.1/; echo curl=$?",
+  "wget -q -O /dev/null -T 20 http://1.1.1.1/; echo wget=$?",
+  "python3 -c '" + [
+    "import socket",
+    "try:",
+    '    socket.create_connection(("1.1.1.1", 80), timeout=20).close()',
+    '    print("python=connected")',
+    "except OSError as e:",
+    '    print("python=%d" % e.errno)',
+  ].join("\n") + "'",
+].join("\n");
+
+/**
+ * What {@link TRY_THE_INTERNET} prints where the network has no route to the
+ * internet, so that every program is refused at its connect: curl's 7, its
+ * failure to connect, any failure of wget's, and Python's ENETUNREACH (101).
+ */
+const REFUSED_THE_INTERNET = /^curl=7\nwget=[1-9]\d*\npython=101\n$/;
+
+/**
+ * A shell script that tries, as the container's root, to give each interface
+ * but the loopback an address and a default route through pasta's gateway,
+ * and prints nothing of how that fared.
+ */
+const CONFIGURE_INTERFACES = [
+  "for i in $(ip -o link show | sed -n 's/^[0-9]*: \\([^:@]*\\).*/\\1/p'); do",
+  '  [ "$i" = lo ] && continue',
+  '  ip link set "$i" up',
+  '  ip addr add 10.0.2.15/24 dev "$i"',
+  '  ip route add default via 10.0.2.2 dev "$i"',
+  "done >/dev/null 2>&1",
+].join("\n");
+
+/**
  * Checks, in a runtime under pasta built from `selection`, that of the
  * host's loopback the container reaches `ports` at `host.docker.internal`
- * and no other port, and that it has egress, by address and by name.
+ * and no other port, that the gateway does not lead to the host, and that it
+ * reaches the internet, by address and by name, exactly where `internet`.
  */
 const reachesOnly = async (
   selection: Awaited<ReturnType<typeof resolveSandboxRuntimeSelection>>,
   ports: readonly number[],
   other: number,
   rootless: boolean,
+  internet: boolean,
 ) => {
   const workspace = await Deno.makeTempDir({ prefix: "runsc-live-" });
   const runtime = new RunscSandboxRuntime(resolveRunscSandboxConfig({
@@ -73,6 +114,7 @@ const reachesOnly = async (
     unshare: selection.sandboxRunscUnshare,
     setpriv: selection.sandboxRunscSetpriv,
     forwardedHostPorts: selection.sandboxRunscForwardedHostPorts,
+    internet: selection.sandboxRunscInternet === true,
     platform: "linux",
     homeDir: home,
   }));
@@ -99,9 +141,8 @@ const reachesOnly = async (
     );
     expect([otherByName.exitCode, otherByName.stdout]).toEqual([7, ""]);
 
-    // The gateway does not lead to the host's loopback: a connection there
-    // goes out as any other and finds nothing, where a mapped gateway would
-    // have answered at once.
+    // The gateway does not lead to the host's loopback, and where the
+    // internet is not granted no interface leads there.
     const atGateway = await fetched(
       runtime,
       `http://10.0.2.2:${other}/`,
@@ -109,14 +150,25 @@ const reachesOnly = async (
     );
     expect([atGateway.exitCode !== 0, atGateway.stdout]).toEqual([true, ""]);
 
-    // Egress, by address and by name: the gateway answers DNS.
-    for (const target of ["http://1.1.1.1/", "https://github.com/"]) {
-      const egress = await runtime.runShell({
-        command:
-          `curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${target}`,
+    if (internet) {
+      // The internet, by address and by name: the gateway answers DNS.
+      for (const target of ["http://1.1.1.1/", "https://github.com/"]) {
+        const egress = await runtime.runShell({
+          command:
+            `curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${target}`,
+        });
+        expect([egress.exitCode, egress.stderr]).toEqual([0, ""]);
+        expect(egress.stdout).toMatch(/^[23]\d\d$/);
+      }
+    } else {
+      // Every program is refused the internet at its connect, whatever it is,
+      // and the container's root cannot give itself a route.
+      const tried = await runtime.runShell({ command: TRY_THE_INTERNET });
+      expect(tried.stdout).toMatch(REFUSED_THE_INTERNET);
+      const configured = await runtime.runShell({
+        command: `${CONFIGURE_INTERFACES}\n${TRY_THE_INTERNET}`,
       });
-      expect([egress.exitCode, egress.stderr]).toEqual([0, ""]);
-      expect(egress.stdout).toMatch(/^[23]\d\d$/);
+      expect(configured.stdout).toMatch(REFUSED_THE_INTERNET);
     }
   } finally {
     await runtime.close();
@@ -136,7 +188,7 @@ const serve = () => {
 describe("runsc-linux-live", () => {
   it({
     name:
-      "runs calls on the Linux default with pasta's network, and a session with none, as whoever this process is",
+      "runs calls on the Linux default, under pasta's network where the run forwards a host port, and a session with none, as whoever this process is",
     ignore: home === undefined || Deno.build.os !== "linux",
     // The host server below outlives nothing, and the runtime is closed.
     fn: async () => {
@@ -151,26 +203,38 @@ describe("runsc-linux-live", () => {
         platform: "linux",
       });
       expect(selection.sandboxRunscRootless === true).toBe(Deno.uid() !== 0);
-      expect(selection.sandboxRunscNetworkHelper).toBeDefined();
-      // Root's pasta runs in a mount namespace of its own.
-      expect(selection.sandboxRunscUnshare === undefined).toBe(
-        Deno.uid() !== 0,
-      );
+      // A run that forwards no port and names no network needs no pasta.
+      expect(selection.sandboxRunscNetworkMode).toBeUndefined();
+      expect(selection.sandboxRunscNetworkHelper).toBeUndefined();
 
       const workspace = await Deno.makeTempDir({ prefix: "runsc-live-" });
       const host = Deno.serve(
         { hostname: "127.0.0.1", port: 0, onListen: () => {} },
         () => new Response("hello-from-host"),
       );
+      const hostPort = (host.addr as Deno.NetAddr).port;
+      const forwarding = await resolveSandboxRuntimeSelection(
+        { HOME: home, CFC_VM_FORWARD_PORTS: String(hostPort) },
+        {},
+        { platform: "linux", flags: false, homeDir: home },
+      );
+      expect(forwarding.sandboxRunscNetworkMode).toBe("sandbox");
+      expect(forwarding.sandboxRunscNetworkHelper).toBeDefined();
+      // Root's pasta runs in a mount namespace of its own.
+      expect(forwarding.sandboxRunscUnshare === undefined).toBe(
+        Deno.uid() !== 0,
+      );
       const pastaConfig = resolveRunscSandboxConfig({
         workspaceHostPath: workspace,
-        rootfs: selection.sandboxRootfs,
-        runscBinary: selection.sandboxRunscBinary,
-        cfcPolicyPath: selection.sandboxCfcPolicy,
-        rootless: selection.sandboxRunscRootless === true,
-        networkHelper: selection.sandboxRunscNetworkHelper,
-        unshare: selection.sandboxRunscUnshare,
-        setpriv: selection.sandboxRunscSetpriv,
+        rootfs: forwarding.sandboxRootfs,
+        runscBinary: forwarding.sandboxRunscBinary,
+        cfcPolicyPath: forwarding.sandboxCfcPolicy,
+        rootless: forwarding.sandboxRunscRootless === true,
+        networkMode: forwarding.sandboxRunscNetworkMode,
+        networkHelper: forwarding.sandboxRunscNetworkHelper,
+        unshare: forwarding.sandboxRunscUnshare,
+        setpriv: forwarding.sandboxRunscSetpriv,
+        forwardedHostPorts: forwarding.sandboxRunscForwardedHostPorts,
         platform: "linux",
         homeDir: home,
       });
@@ -211,24 +275,17 @@ describe("runsc-linux-live", () => {
 
         const stdin = await runtime.runShell({
           command: "cat",
-          stdinText: "piped\n",
+          stdin: "piped\n",
         });
         expect(stdin.stdout).toBe("piped\n");
 
-        // Egress, by address and by name: the gateway answers DNS.
-        for (const target of ["http://1.1.1.1/", "https://github.com/"]) {
-          const egress = await runtime.runShell({
-            command:
-              `curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${target}`,
-          });
-          expect([egress.exitCode, egress.stderr]).toEqual([0, ""]);
-          expect(egress.stdout).toMatch(/^[23]\d\d$/);
-        }
+        // No program reaches the internet, which the run was not granted.
+        const tried = await runtime.runShell({ command: TRY_THE_INTERNET });
+        expect(tried.stdout).toMatch(REFUSED_THE_INTERNET);
 
         const reached = await runtime.runShell({
-          command: `curl -s --max-time 20 http://host.docker.internal:${
-            (host.addr as Deno.NetAddr).port
-          }/`,
+          command:
+            `curl -s --max-time 20 http://host.docker.internal:${hostPort}/`,
         });
         expect([reached.exitCode, reached.stdout]).toEqual([
           0,
@@ -255,8 +312,12 @@ describe("runsc-linux-live", () => {
           .toBeInstanceOf(Deno.errors.NotFound);
 
         // Under pasta no session is offered; with no network, one keeps
-        // its state between calls.
+        // its state between calls, and reaches nothing outside it.
         expect(runtime.describe().sessions).toBe(false);
+        const isolated = await sessions.runShell({
+          command: TRY_THE_INTERNET,
+        });
+        expect(isolated.stdout).toMatch(REFUSED_THE_INTERNET);
         await sessions.run({
           argv: ["/bin/sh", "-c", "echo kept > /tmp/state"],
           session: "live",
@@ -376,7 +437,7 @@ describe("runsc-linux-live", () => {
 
   it({
     name:
-      "reaches the host ports a run forwards at `host.docker.internal`, and no other port of the host's loopback, with egress kept",
+      "reaches the host ports a run forwards at `host.docker.internal`, and no other port of the host's loopback, nor the internet",
     ignore: home === undefined || Deno.build.os !== "linux",
     fn: async () => {
       const forwarded = serve();
@@ -390,11 +451,13 @@ describe("runsc-linux-live", () => {
         expect(selection.sandboxRunscForwardedHostPorts).toEqual([
           forwarded.port,
         ]);
+        expect(selection.sandboxRunscInternet).toBeUndefined();
         await reachesOnly(
           selection,
           [forwarded.port],
           other.port,
           selection.sandboxRunscRootless === true,
+          false,
         );
       } finally {
         await forwarded.server.shutdown();
@@ -405,7 +468,7 @@ describe("runsc-linux-live", () => {
 
   it({
     name:
-      "gives a named `runsc` under `bridge` egress and no port of the host's loopback, where the run forwards none",
+      "gives a named `runsc` under `bridge` the internet and no port of the host's loopback, where the run forwards none",
     ignore: home === undefined || Deno.build.os !== "linux",
     fn: async () => {
       const other = serve();
@@ -437,9 +500,10 @@ describe("runsc-linux-live", () => {
           },
         );
         expect(selection.sandboxRunscForwardedHostPorts).toEqual([]);
+        expect(selection.sandboxRunscInternet).toBe(true);
         // A named runsc runs as it is named; Loom names a wrapper that adds
         // `--rootless` for a user that is not root, as this does.
-        await reachesOnly(selection, [], other.port, Deno.uid() !== 0);
+        await reachesOnly(selection, [], other.port, Deno.uid() !== 0, true);
       } finally {
         await other.server.shutdown();
       }

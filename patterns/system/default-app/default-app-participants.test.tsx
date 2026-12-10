@@ -14,7 +14,8 @@ import {
   hasText,
   propValue,
 } from "../../tools/test-support/vnode-helpers.ts";
-import DefaultApp, { joinAsViewer } from "./default-app.tsx";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
+import DefaultApp from "./default-app.tsx";
 
 type TestProfile = Confidential<
   { name?: string; avatar?: string },
@@ -46,8 +47,14 @@ export default pattern(() => {
     profile: viewer,
   });
 
+  // The app's own stream is bound to the viewer's `#profile`, which a pattern
+  // test cannot resolve: sending it lists nothing.
+  const joinUnresolved = action(() => subject.joinAsViewer.send());
+
   return {
     [TESTS]: [
+      { assertion: assert(() => subject.participants.length === 0) },
+      { action: joinUnresolved },
       { assertion: assert(() => subject.participants.length === 0) },
 
       // A viewer with no profile is offered Join, disabled until one exists.

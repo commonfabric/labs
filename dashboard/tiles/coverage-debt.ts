@@ -33,13 +33,14 @@ import {
   liveCoverageDebtSource,
   refreshCoverageDebt,
 } from "../coverage-debt-history.ts";
-import { CI_WORKFLOW, REPO } from "../config.ts";
+import { CFS_DATASET, type CiDataset, LABS_DATASET } from "../config.ts";
 import {
   type GitHubRun,
   runById,
   RunLists,
   type RunRequest,
 } from "../github-runs.ts";
+import { datasetCacheFile } from "../history-files.ts";
 import {
   friendlyError,
   github,
@@ -47,7 +48,6 @@ import {
   median,
   sparkline,
 } from "../lib.ts";
-import { TEST_RECORDS_REPO } from "../test-records-history.ts";
 import { CHART_HIGHLIGHT, CHART_LINE } from "../theme.ts";
 
 /** Days of history the tile charts. */
@@ -211,33 +211,35 @@ export function coverageDebtView(
 }
 
 /**
- * Returns where to read whether the runs of the workflow that writes the
- * coverage measurements passed: its `main` runs through `lists`, the
- * dashboard's shared lists of workflow runs, and one run by its id, with
+ * Returns where to read whether the runs of the workflow that writes
+ * `dataset`'s coverage measurements passed: its `main` runs through `lists`,
+ * the dashboard's shared lists of workflow runs, and one run by its id, with
  * `request`, which defaults to the dashboard's own GitHub client.
  */
 export function coverageRunsOf(
+  dataset: CiDataset,
   lists: RunLists,
   request: RunRequest = (path, options) => github(path, undefined, options),
 ): CoverageRunLookup {
   return {
     list: (since) =>
-      lists.runs(request, TEST_RECORDS_REPO, CI_WORKFLOW, {
-        reader: "coverage debt",
+      lists.runs(request, dataset.repo, dataset.coverageWorkflow, {
+        reader: `${dataset.name} coverage debt`,
         wants: (run) => run.head_branch === "main",
         recheck: [{ branch: "main" }],
         until: (run) => Date.parse(run.created_at) < since,
       }),
-    get: (id) => runById<GitHubRun>(request, TEST_RECORDS_REPO, id),
+    get: (id) => runById<GitHubRun>(request, dataset.repo, id),
   };
 }
 
 /**
- * Builds the tile against a history file, a clock, the record store, and the
- * runs it reads whether each attempt passed from, which default to those read
- * through the collection context's shared lists.
+ * Builds `dataset`'s tile against a history file, a clock, the record store,
+ * and the runs it reads whether each attempt passed from, which default to
+ * those read through the collection context's shared lists.
  */
 export function makeCoverageDebt(
+  dataset: CiDataset,
   options: {
     source?: CoverageDebtSource;
     store?: CoverageDebtStore;
@@ -245,22 +247,24 @@ export function makeCoverageDebt(
     runs?: CoverageRunLookup;
   } = {},
 ): Tile {
-  const source = options.source ?? liveCoverageDebtSource();
+  const source = options.source ?? liveCoverageDebtSource(dataset);
   let store = options.store;
   let lists: RunLists | undefined;
   return {
-    label: "labs coverage debt",
-    repo: REPO,
+    label: `${dataset.name} coverage debt`,
+    repo: dataset.repo,
     intervalMs: COVERAGE_REFRESH_MS,
     async collect(ctx: Ctx): Promise<TileView> {
-      store ??= new CoverageDebtStore();
+      store ??= new CoverageDebtStore(
+        datasetCacheFile(dataset, "coverage-debt"),
+      );
       const now = options.now?.() ?? Date.now();
       const history = await refreshCoverageDebt({
         days: COVERAGE_WINDOW_DAYS,
         now,
         source,
         runs: options.runs ??
-          coverageRunsOf(ctx.runLists ?? (lists ??= new RunLists())),
+          coverageRunsOf(dataset, ctx.runLists ?? (lists ??= new RunLists())),
         store,
       });
       const view = coverageDebtView(history.samples, now);
@@ -271,7 +275,10 @@ export function makeCoverageDebt(
         (history.samples.length === 0 || view.status === "bad")
       ) {
         const message = describeFailure(history.error);
-        console.error("coverage debt: could not collect:", message);
+        console.error(
+          `${dataset.name} coverage debt: could not collect:`,
+          message,
+        );
         return {
           status: "unknown",
           value: "—",
@@ -283,4 +290,6 @@ export function makeCoverageDebt(
   };
 }
 
-export const coverageDebt = makeCoverageDebt();
+export const labsCoverageDebt = makeCoverageDebt(LABS_DATASET);
+
+export const cfsCoverageDebt = makeCoverageDebt(CFS_DATASET);

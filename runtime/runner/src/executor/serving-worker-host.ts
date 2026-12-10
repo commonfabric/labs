@@ -10,6 +10,10 @@
 
 import { type Identity, realmValueFromKeyPair } from "@commonfabric/identity";
 import { getLogger } from "@commonfabric/logger";
+import {
+  closeLeftConnections,
+  ConnectionLedger,
+} from "@commonfabric/memory/sqlite/connection-ledger";
 import { acquireServerExecutionEnabler } from "@commonfabric/memory/v2";
 import { executionLeaseHolder } from "@commonfabric/memory/v2/execution-lease";
 import type {
@@ -54,6 +58,7 @@ import type {
   ServingWorkerPolicy,
   WorkerHeartbeat,
 } from "./serving-port-protocol.ts";
+import type { SpaceHostOrigins } from "./owner-space-hosts.ts";
 import {
   emptyServingLoopStats,
   registerServingLoopStatsProvider,
@@ -63,6 +68,7 @@ import {
   closedHostServingLoopStats,
   mergeServingLoopStats,
 } from "./stats-merge.ts";
+import { TeardownWatch } from "./thread-teardown.ts";
 
 const logger = getLogger("serving-worker-host", {
   enabled: true,
@@ -175,6 +181,13 @@ export type ServingWorkerPoolOptions = {
   route?: URL;
 
   /**
+   * The origins at which a space's owner's site table may place their spaces
+   * on their own toolshed (`ExecutorHostOptions.spaceHostOrigins`), which each
+   * worker's host is given.
+   */
+  spaceHostOrigins?: SpaceHostOrigins;
+
+  /**
    * The compile workers this process shares, which every serving worker's
    * runtimes compile in, over their port, in place of a compile worker of
    * each serving worker's own. Their diagnostics join the workers'. Absent,
@@ -285,6 +298,13 @@ export type ServingWorkerPoolOptions = {
     spaces: readonly string[],
     cause: "retired" | "evicted" | "failed",
   ) => void;
+
+  /**
+   * DIAGNOSTIC (tests): how many SQLite connections the pool closed for a
+   * worker whose thread was torn down with them still open, reported for
+   * each such worker once the pool has closed them.
+   */
+  onWorkerConnectionsClosed?: (closed: number) => void;
 };
 
 /** One isolate's collected memory, with the spaces placed on its worker. */
@@ -324,6 +344,12 @@ type PoolWorker = {
 
   /** The timer that watches this worker for silence. */
   watchdog: ReturnType<typeof setInterval> | undefined;
+
+  /**
+   * Stops the teardown watch expecting this worker, for one that never
+   * served; absent where the pool has no watch.
+   */
+  forgetTeardown?: () => void;
 
   /** The worker's run beacon, which the watchdog reads (`run-beacon.ts`). */
   beacon: SharedArrayBuffer;
@@ -575,6 +601,14 @@ export class ServingWorkerPool {
 
   readonly #ready: Promise<void>;
   readonly #releaseServerExecution: () => void;
+
+  /**
+   * What tells the pool that a worker's thread has been torn down, after which
+   * the pool closes the SQLite connections the worker left open; `undefined`
+   * where it could not be opened.
+   */
+  readonly #teardownWatch: TeardownWatch | undefined;
+
   #closed = false;
 
   /**
@@ -595,6 +629,12 @@ export class ServingWorkerPool {
         `\`spareWorkers\` is ${spareWorkers}; a pool keeps none or more`,
       );
     }
+    if (options.spaceHostOrigins !== undefined && options.route === undefined) {
+      throw new Error(
+        "a serving worker pool given space host origins needs a route to " +
+          "each space's owner, as each worker's host does",
+      );
+    }
     if (options.heapLimitMb !== undefined) {
       assertServingThreadHeapLimit(options.heapLimitMb);
     }
@@ -610,6 +650,7 @@ export class ServingWorkerPool {
       );
     }
     this.#options = options;
+    this.#teardownWatch = openTeardownWatch();
     this.#maxWorkers = maxWorkers;
     this.#spareWorkers = spareWorkers;
     this.#maxParkedWorkers = options.policy?.maxParkedRuntimes ??
@@ -910,6 +951,7 @@ export class ServingWorkerPool {
       [...this.#workers].map((worker) => this.#closeWorker(worker)),
     );
     await Promise.allSettled([...this.#teardowns]);
+    this.#teardownWatch?.close();
     this.#placements.clear();
     this.#waiting.clear();
     registerServingLoopStatsProvider(undefined);
@@ -1253,7 +1295,7 @@ export class ServingWorkerPool {
       reportedWhileRetiring: false,
     };
     started.watchdog = this.#watch(started, intervalMs);
-    const init: ServingWorkerInit = {
+    let init: ServingWorkerInit = {
       serviceKeyPair: realmValueFromKeyPair(identity.keyPair),
       processInstanceId,
       heartbeatIntervalMs: intervalMs,
@@ -1262,13 +1304,37 @@ export class ServingWorkerPool {
       ensureSpaceRoots: this.#options.ensureSpaceRoots,
       experimental: this.#options.experimental,
       route: this.#options.route?.href,
+      ...(this.#options.spaceHostOrigins === undefined
+        ? {}
+        : { spaceHostOrigins: this.#options.spaceHostOrigins.configured }),
       compileOnHost: this.#options.moduleCompiler !== undefined,
       compileCacheDir: this.#options.compileCacheDir,
       runBeacon: started.beacon,
     };
+    const teardown = this.#teardownWatch?.expect();
+    if (teardown !== undefined) {
+      const connectionLedger = ConnectionLedger.create();
+      // Closes nothing the worker closed itself, which clears its record of
+      // a connection before closing it.
+      teardown.tornDown.then(() => this.#closeLeftConnections(connectionLedger))
+        .catch((error) => {
+          logger.warn("worker-connections-close-failed", () => [
+            "closing the SQLite connections a serving worker left open failed",
+            error,
+          ]);
+        });
+      started.forgetTeardown = teardown.forget;
+      init = {
+        ...init,
+        connectionLedger: connectionLedger.buffer,
+        teardown: teardown.address,
+      };
+    }
     started.ready = started.bridge.init(init).then((
-      { lifetimeLock, heapSizeLimit },
+      { lifetimeLock, heapSizeLimit, teardownHeld },
     ) => {
+      // A worker that could not connect to the watch never will.
+      if (!teardownHeld) started.forgetTeardown?.();
       // The worker's answer and its error event can reach this thread in one
       // turn, and the error's handler then runs ahead of this continuation:
       // a worker that failed that way counts toward the backoff, and is not
@@ -1290,6 +1356,27 @@ export class ServingWorkerPool {
     this.#workers.add(started);
     this.#counts.started += 1;
     return started;
+  }
+
+  /**
+   * Helper for `#spawn()`, which closes the SQLite connections a worker's
+   * engines recorded in `ledger` and left open, once the worker's thread has
+   * been torn down, and logs how many it closed.
+   */
+  async #closeLeftConnections(ledger: ConnectionLedger): Promise<void> {
+    const left = await closeLeftConnections(ledger);
+    if ("problem" in left) {
+      logger.warn("worker-connections-left-open", () => [
+        "a serving worker's thread ended with SQLite connections open, " +
+        `which stay open: ${left.problem}`,
+      ]);
+    } else if (left.closed > 0) {
+      logger.warn("worker-connections-closed", () => [
+        `a serving worker's thread ended with ${left.closed} SQLite ` +
+        "connection(s) open; closed them",
+      ]);
+      this.#options.onWorkerConnectionsClosed?.(left.closed);
+    }
   }
 
   /**
@@ -1613,12 +1700,16 @@ export class ServingWorkerPool {
    * Takes `worker` out of the pool: its watchdog stops; its bridge closes,
    * which closes the loopback connections its runtimes held, fails whatever
    * still waits on the worker, and drops every message the worker sends
-   * afterwards; and its host's counters join those of the hosts that closed
-   * before it. Its spaces stay placed on it for the caller to move.
+   * afterwards; its host's counters join those of the hosts that closed
+   * before it; and, for a worker that never served, the teardown watch stops
+   * expecting it. Its spaces stay placed on it for the caller to move.
    */
   #forget(worker: PoolWorker): void {
     worker.gone = true;
     clearInterval(worker.watchdog);
+    // A worker opens no store before it answers its init, so one that never
+    // served has no connection to close, and may never connect at all.
+    if (!worker.serving) worker.forgetTeardown?.();
     this.#closedStats = mergeServingLoopStats([
       this.#closedStats,
       closedHostServingLoopStats(
@@ -1866,5 +1957,23 @@ export class ServingWorkerPool {
       }),
       { failed: true },
     );
+  }
+}
+
+/**
+ * Helper for the pool's constructor, which opens the watch that tells it when
+ * a worker's thread has been torn down, or logs why it could not and returns
+ * `undefined`.
+ */
+function openTeardownWatch(): TeardownWatch | undefined {
+  try {
+    return TeardownWatch.open();
+  } catch (error) {
+    logger.warn("teardown-watch-failed", () => [
+      "the serving workers' teardown watch could not be opened, so the " +
+      "SQLite connections a worker leaves open when it ends stay open",
+      error,
+    ]);
+    return undefined;
   }
 }

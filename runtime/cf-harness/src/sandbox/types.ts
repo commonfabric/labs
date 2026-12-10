@@ -8,8 +8,10 @@ import type { HarnessCfcInvocationContext } from "../contracts/cfc-invocation-co
 
 /**
  * How a direct runsc sandbox is networked: `none`, loopback alone; `sandbox`,
- * runsc's own network stack in the container's network namespace; `host`,
- * the host's network.
+ * the network that reaches forwarded host ports and, where granted, the
+ * internet: pasta's on Linux where a `pasta` is configured, and runsc's own
+ * loopback alone where none is, and the VM's on macOS; `host`, the host's
+ * network.
  */
 export type RunscNetworkMode = "none" | "sandbox" | "host";
 
@@ -109,7 +111,7 @@ export interface SandboxCommandRequest {
   argv: string[];
   cwd?: string;
   env?: Record<string, string>;
-  stdinText?: string;
+  stdin?: string | Uint8Array;
   timeoutMs?: number;
   cfcInvocationContext?: HarnessCfcInvocationContext;
   session?: SandboxSessionName;
@@ -120,7 +122,7 @@ export interface SandboxShellRequest {
   args?: readonly string[];
   cwd?: string;
   env?: Record<string, string>;
-  stdinText?: string;
+  stdin?: string | Uint8Array;
   timeoutMs?: number;
   cfcInvocationContext?: HarnessCfcInvocationContext;
   session?: SandboxSessionName;

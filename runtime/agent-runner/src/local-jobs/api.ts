@@ -7,7 +7,7 @@
  *
  * - `GET /health` — the lane is serving.
  * - `POST /jobs` — enqueue `{caller, profile, idempotencyKey, task,
- *   instructions?, context?, resultSchema?, tools?, maxModelTurns?,
+ *   instructions?, context?, quotedContext?, resultSchema?, tools?, maxModelTurns?,
  *   maxInputBytes?, maxOutputTokens?, imageAttachments?, depth?, tags?,
  *   domains?, reasoningEffort?, browserHost?, inputs?, foreignSpaces?,
  *   interactive?, hostMounts?}`,
@@ -17,9 +17,15 @@
  *   names for the same request.
  *   `interactive` is a boolean: these jobs are ordered first and may use
  *   the slot held for them when the lane has at least two slots.
+ *   `quotedContext` is a JSON object the model receives in a user message
+ *   before the task. Harness guidance may follow the snapshot. When present,
+ *   `context` is job metadata. Jobs that browse in sessions exclude both
+ *   fields from their model input.
+ *   A follow-up replaces that snapshot, clearing it if the field is omitted.
  *   `hostMounts` selects profile mounts by `{name, mode?}`; `mode` is
  *   `readonly` or `writable` and may only lower the profile's access.
- *   Omission retains every profile mount; `[]` grants none. Mount selection
+ *   Omission retains every profile mount; `[]` grants none. A profile's
+ *   outbox is selected by the name `outbox`, and only as writable. Mount selection
  *   participates in idempotency and is inherited by follow-ups. An ungranted
  *   name or writable access to a readonly grant is `400 beyond_profile`.
  * - `GET /jobs?limit=n` — the newest matching jobs, with optional `caller`
@@ -32,7 +38,7 @@
  *   These are read filters on the private socket, not authority grants.
  * - `GET /jobs/<id>` — one job.
  * - `POST /jobs/<id>/messages` — accept `{caller, idempotencyKey, message,
- *   instructions?, imageAttachments?, inputs?, foreignSpaces?, context?}` on
+ *   instructions?, quotedContext?, imageAttachments?, inputs?, foreignSpaces?, context?}` on
  *   the conversation's head, where `context.directCommand.person` says that
  *   `message` is exactly what that person typed, so a runner whose jobs may browse
  *   in sessions mints an intent over it; returns `{message, job}`,
@@ -204,8 +210,14 @@ const listOf = <T extends string>(
 
 /** Reads attachments with the same bounds and shapes on both routes. */
 const attachmentsOf = (
-  { imageAttachments, inputs, foreignSpaces }: Record<string, unknown>,
+  { quotedContext, imageAttachments, inputs, foreignSpaces }: Record<
+    string,
+    unknown
+  >,
 ): LocalJobAttachments | { error: string } => {
+  if (quotedContext !== undefined && !isObjectNotArray(quotedContext)) {
+    return { error: "`quotedContext` must be a JSON object." };
+  }
   let images: HarnessInlineImageAttachment[] | undefined;
   try {
     images = imagesOf(imageAttachments);
@@ -231,6 +243,7 @@ const attachmentsOf = (
     return { error: "`foreignSpaces` must map space DIDs to host origins." };
   }
   return {
+    ...(quotedContext !== undefined ? { quotedContext } : {}),
     ...(images !== undefined ? { imageAttachments: images } : {}),
     ...(inputs !== undefined
       ? { inputs: inputs as Record<string, string> }

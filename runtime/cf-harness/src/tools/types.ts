@@ -1,3 +1,4 @@
+import type { WebFetchPictureRecord } from "./web-fetch.ts";
 import type { PreviewService } from "../sandbox/preview-service.ts";
 import type { PatternIndexClient } from "@commonfabric/pattern-index/client";
 import type { JSONSchema } from "@commonfabric/api";
@@ -385,6 +386,13 @@ export interface HarnessToolContext {
   nextOutputId(toolId: string): ToolOutputId;
   now(): string;
   recordSkillResourceRead(read: HarnessSkillResourceRead): Promise<void>;
+
+  /**
+   * Records a picture `web_fetch` saved, where the host asked for a record
+   * of them. Settles once the record is written; a call outside an engine
+   * leaves it absent.
+   */
+  recordWebFetchPicture?(record: WebFetchPictureRecord): Promise<void>;
   recordSkillScriptExecution(
     execution: HarnessSkillScriptExecution,
   ): Promise<void>;
@@ -418,7 +426,7 @@ export interface HarnessToolContext {
     command?: string;
     argv?: readonly string[];
     args?: readonly string[];
-    stdinText?: string;
+    stdin?: string | Uint8Array;
     env?: Record<string, string>;
     cfcInputLabels?: CfcLabelView;
     cfcInputLabelPaths?: readonly HarnessCfcInvocationInputLabelPath[];
@@ -441,6 +449,12 @@ export interface HarnessToolRun {
    * tool tells its model.
    */
   answerSchema?: TypedAnswerSchema;
+
+  /**
+   * The JSON Schema of the answer a finder owes, which takes the place of
+   * {@link answerSchema} for it.
+   */
+  answerJsonSchema?: JSONSchema;
 
   /** The subagent profiles the run may delegate to. */
   subagentProfiles?: readonly HarnessSubagentProfile[];

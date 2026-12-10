@@ -5,12 +5,15 @@ import {
   type CfcConfClause,
   cfcObservationFitsCeiling,
   type CfcObservationMaxConfidentiality,
+  type CfcSandboxResult,
+  type IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   cfcObservationFitsBound,
   clausesOutsideObservationBound,
+  disposeCfcSandboxResult,
 } from "../src/cfc-observation-policy.ts";
 import {
   webAccountDataAtom,
@@ -151,5 +154,105 @@ describe("cfcObservationFitsBound()", () => {
         cfcReadCaveatKinds: [UNSCREENED],
       }),
     ).toBe(false);
+  });
+});
+
+describe("disposeCfcSandboxResult()", () => {
+  const labeled = (clause: CfcConfClause): IFCLabel => ({
+    confidentiality: [clause],
+  });
+  /** A result whose stdout, stderr and exit status carry the given labels. */
+  const result = (
+    stdout: IFCLabel,
+    stderr: IFCLabel,
+    exitCode: IFCLabel,
+  ): CfcSandboxResult => ({
+    version: 1,
+    stdout: {
+      channel: "stdout",
+      policy: "observed",
+      label: stdout,
+      segments: [{ text: "out", label: stdout }],
+      truncated: true,
+    },
+    stderr: {
+      channel: "stderr",
+      policy: "observed",
+      label: stderr,
+      segments: [{ text: "err", label: stderr }],
+    },
+    exitCode: { policy: "observed", label: exitCode, value: 7 },
+    diagnostics: [{ level: "info", code: "c", message: "m" }],
+  });
+
+  it("returns a result whose labels all fit the ceiling unchanged", () => {
+    const owner = labeled(OWNER);
+    const fitting = result(owner, owner, owner);
+    expect(disposeCfcSandboxResult(fitting, [OWNER])).toEqual(fitting);
+  });
+
+  it("makes each channel whose label does not fit opaque, keeping its label and nothing of its content", () => {
+    const other = labeled(OTHER);
+    const disposed = disposeCfcSandboxResult(
+      result(other, labeled(OWNER), other),
+      [OWNER],
+    );
+    expect(disposed.stdout).toEqual({
+      channel: "stdout",
+      policy: "opaque",
+      label: other,
+    });
+    expect(disposed.stderr).toMatchObject({
+      policy: "observed",
+      segments: [{ text: "err" }],
+    });
+    expect(disposed.exitCode).toEqual({ policy: "opaque", label: other });
+    expect(disposed.diagnostics).toEqual([
+      { level: "info", code: "c", message: "m" },
+    ]);
+  });
+
+  it("makes a stream opaque where a segment's label does not fit, though the stream's does", () => {
+    const owner = labeled(OWNER);
+    const input = result(owner, owner, owner);
+    if (input.stdout.policy !== "observed") throw new Error("unreachable");
+    input.stdout.segments.push({ text: "more", label: labeled(OTHER) });
+    expect(disposeCfcSandboxResult(input, [OWNER]).stdout.policy).toBe(
+      "opaque",
+    );
+  });
+
+  it("observes a caveat the observation policy admits, and withholds it under no policy", () => {
+    const caveated = labeled(unscreened);
+    const input = result(caveated, caveated, caveated);
+    expect(
+      disposeCfcSandboxResult(input, [OWNER], {
+        cfcReadCaveatKinds: [UNSCREENED],
+      }),
+    ).toEqual(input);
+    expect(disposeCfcSandboxResult(input, [OWNER]).stdout.policy).toBe(
+      "opaque",
+    );
+  });
+
+  it("observes every label where there is no ceiling, and none but the empty one under the empty ceiling", () => {
+    const other = labeled(OTHER);
+    const input = result(other, {}, other);
+    expect(disposeCfcSandboxResult(input, undefined)).toEqual(input);
+    const publicOnly = disposeCfcSandboxResult(input, []);
+    expect(publicOnly.stdout.policy).toBe("opaque");
+    expect(publicOnly.stderr.policy).toBe("observed");
+    expect(publicOnly.exitCode.policy).toBe("opaque");
+  });
+
+  it("leaves opaque and denied channels as they are", () => {
+    const other = labeled(OTHER);
+    const input: CfcSandboxResult = {
+      version: 1,
+      stdout: { channel: "stdout", policy: "opaque", label: {}, byteLength: 3 },
+      stderr: { channel: "stderr", policy: "denied", label: {}, reason: "r" },
+      exitCode: { policy: "denied", label: other },
+    };
+    expect(disposeCfcSandboxResult(input, [])).toEqual(input);
   });
 });

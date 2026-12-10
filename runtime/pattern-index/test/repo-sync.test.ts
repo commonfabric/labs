@@ -340,6 +340,25 @@ describe("repo-sync", () => {
       ]);
     });
 
+    it("reports each failure it records, with the error itself, to `reportFailure`", async () => {
+      const deps = planDeps({ "patterns/b/main.tsx": DESCRIBED });
+      deps.trackedFiles = () =>
+        Promise.resolve(["patterns/a/main.tsx", "patterns/b/main.tsx"]);
+      deps.compileProgram = (program) => Promise.resolve({ program });
+      const reported: [string, unknown][] = [];
+      deps.reportFailure = (path, error) => reported.push([path, error]);
+      const plan = await planRepo(OPTIONS, deps);
+      expect(reported.map(([path]) => path)).toEqual([
+        "patterns/a/main.tsx",
+        "patterns/b/main.tsx",
+      ]);
+      expect(reported.every(([, error]) => error instanceof Error)).toBe(true);
+      expect(plan.entries.map((entry) => entry.status)).toEqual([
+        "failed",
+        "failed",
+      ]);
+    });
+
     it("throws when the program root lies outside the repository", async () => {
       await expect(
         planRepo({ ...OPTIONS, programRoot: ".." }, planDeps({})),

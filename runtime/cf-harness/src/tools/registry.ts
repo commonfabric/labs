@@ -25,6 +25,7 @@ import {
   loomSearchTool,
 } from "./loom-retrieval.ts";
 import { loomSearchReleasedTool } from "./loom-search-released.ts";
+import { stateNeedTool } from "./state-need.ts";
 import { bashTool } from "./bash.ts";
 import { browseTool } from "./browse.ts";
 import { browserTool } from "./browser.ts";
@@ -70,6 +71,7 @@ const BROWSING_TOOL_TABLE = {
   browser_act: browserActTool,
   ask_agent: askAgentTool,
   loom_search_released: loomSearchReleasedTool,
+  state_need: stateNeedTool,
   browse: browseTool,
   page: pageTool,
   answer: answerTool,

@@ -37,6 +37,7 @@ import {
 } from "@commonfabric/async/async-local-store";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { isDeno } from "@commonfabric/platform/env";
+import type { LLMRequestSigner } from "@commonfabric/llm";
 import { getLogger } from "@commonfabric/logger";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 
@@ -213,6 +214,7 @@ import {
   stampSpeculationRunContext,
 } from "./speculation/overlay-destination.ts";
 import { flattenBuilderArtifacts } from "./storage-preflight.ts";
+import { signFirstPartyHttpRequest } from "./toolshed-http-auth.ts";
 import {
   type CfcInstrumentationHooks,
   ExtendedStorageTransaction,
@@ -507,6 +509,18 @@ export interface ExperimentalOptions {
    * lists.
    */
   cfcPatternReclassification?: boolean | undefined;
+
+  /**
+   * Store a document's CFC envelope in version 3, whose label map is a tree
+   * holding each label and each path prefix once
+   * (`docs/specs/cfc-stored-envelope.md`, "The tree form"), wherever the
+   * persist path would store version 2. A stored envelope of an earlier
+   * version is rewritten in version 3 on its document's next persist.
+   * Defaults to off; off, the persist path writes versions 1 and 2 and
+   * leaves a stored version 3 as it is while its labels are unchanged. Every
+   * build reading a space has to read version 3 before one turns this on.
+   */
+  cfcLabelTableEnvelopes?: boolean | undefined;
 
   /**
    * Compile a pattern factory call bound to a `const` as a named sub-pattern
@@ -1437,6 +1451,7 @@ const externalObservationPosture = (
   state.triggerReadGating,
   state.decomposedEnvelopes,
   state.contentAddressedLabels,
+  state.labelTableEnvelopes,
   state.policyEvaluationMode,
   state.labelMetadataProtectionMode,
   state.declaredMonotonicityMode,
@@ -3075,6 +3090,9 @@ export class Runtime {
     wrapped.setCfcTriggerReadGating(this.cfcTriggerReadGating);
     wrapped.setCfcDecomposedEnvelopes(this.cfcDecomposedEnvelopes);
     wrapped.setCfcContentAddressedLabels(this.cfcContentAddressedLabels);
+    wrapped.setCfcLabelTableEnvelopes(
+      this.experimental.cfcLabelTableEnvelopes === true,
+    );
     wrapped.setCfcPolicyEvaluationMode(this.cfcPolicyEvaluation);
     wrapped.setCfcLabelMetadataProtectionMode(this.cfcLabelMetadataProtection);
     wrapped.setCfcDeclaredMonotonicityMode(this.cfcDeclaredMonotonicity);
@@ -5267,17 +5285,7 @@ export class Runtime {
    */
   async loadProfileDelegations(): Promise<number> {
     if (this.storageManager.addDelegationChain === undefined) return 0;
-    const home = this.getHomeSpaceCell();
-    const profiles = home.key("defaultPattern").key("profiles").asSchema(
-      profileLinkListSchema,
-    );
-    await profiles.sync();
-    const links = profiles.get();
-    if (!Array.isArray(links)) return 0;
-    const spaces = links.flatMap((link) => {
-      const space = link.getAsNormalizedFullLink().space;
-      return space === home.space ? [] : [space];
-    });
+    const spaces = await this.homeProfileSpaces();
     // The records are read together, so that their reads reach the server
     // holding Home as one request rather than as a round trip per profile.
     const recorded = await Promise.all(
@@ -5296,14 +5304,36 @@ export class Runtime {
   }
 
   /**
-   * The delegations the Home space records over `space`, as their bytes,
-   * oldest first: the one the space issued to this key when it was created
-   * to own itself, and any added beside it since. Empty for a space Home
-   * records none for. Each is a copy, the caller's to keep or change.
+   * The spaces of the profiles in the Home space's `profiles` list, other
+   * than the Home space itself, in the list's order.
    */
-  async recordedDelegations(space: MemorySpace): Promise<Uint8Array[]> {
+  async homeProfileSpaces(): Promise<MemorySpace[]> {
+    const home = this.getHomeSpaceCell();
+    const profiles = home.key("defaultPattern").key("profiles").asSchema(
+      profileLinkListSchema,
+    );
+    await profiles.sync();
+    const links = profiles.get();
+    if (!Array.isArray(links)) return [];
+    return links.flatMap((link) => {
+      const space = link.getAsNormalizedFullLink().space;
+      return space === home.space ? [] : [space];
+    });
+  }
+
+  /**
+   * The delegations `from`, the Home space by default, records over `space`,
+   * as their bytes, oldest first: the one the space issued to this key when
+   * it was created to own itself, and any added beside it since. Empty for a
+   * space `from` records none for. Each is a copy, the caller's to keep or
+   * change.
+   */
+  async recordedDelegations(
+    space: MemorySpace,
+    from: MemorySpace = this.getHomeSpaceCell().space,
+  ): Promise<Uint8Array[]> {
     const record = this.getCell(
-      this.getHomeSpaceCell().space,
+      from,
       delegationsCause(space),
       delegationRecordSchema,
     );
@@ -5729,6 +5759,24 @@ export class Runtime {
   llmEndpointFor(space: MemorySpace): URL | undefined {
     const host = this.mappedHostFor(space) ?? this.#patternApiUrl;
     return host === undefined ? undefined : new URL("/api/ai/llm", host);
+  }
+
+  /**
+   * How a pattern in `space` makes a model call: to the endpoint
+   * {@link llmEndpointFor} names, signed with this runtime's key, for
+   * the toolshed's model routes to verify.
+   */
+  llmCallOptionsFor(
+    space: MemorySpace,
+  ): { endpoint?: URL; sign: LLMRequestSigner } {
+    return {
+      endpoint: this.llmEndpointFor(space),
+      sign: (request) =>
+        signFirstPartyHttpRequest({
+          ...request,
+          signer: this.storageManager.as,
+        }),
+    };
   }
 
   /**

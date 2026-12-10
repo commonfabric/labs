@@ -489,24 +489,33 @@ test("bash tool allows curl to localhost through the sandbox shell runtime", asy
   }]);
 });
 
-test("bash tool denies curl to non-localhost targets before sandbox execution", async () => {
-  const sandbox = new FakeSandboxRuntime();
-  const context = createContext(sandbox, "/workspace/old");
+test("bash tool hands a command naming any host to the sandbox, whose network decides what it reaches", async () => {
+  const refused =
+    "curl: (7) Failed to connect to example.com port 443: Network is unreachable\n";
+  const sandbox = new FakeSandboxRuntime([{
+    stdout: "",
+    stderr: refused,
+    exitCode: 7,
+  }]);
+  const context = createContext(sandbox);
   const output = await bashTool.invoke(context, {
     command: "curl https://example.com",
-    cwd: "/workspace/new",
   });
 
-  assertEquals(output, {
-    outputId: "run-1:bash:1",
-    stdout: "",
-    stderr:
-      "bash command denied: curl host example.com is not allowed from cf-harness bash: curl may name only localhost, a 127.x or ::1 address, or host.docker.internal, and a service that does not answer at one of those is out of this sandbox's reach",
-    exitCode: 126,
-    cwd: "/workspace/new",
-  });
-  assertEquals(sandbox.calls, []);
-  assertEquals(context.currentDir, "/workspace/new");
+  assertEquals(output.stderr, refused);
+  assertEquals(output.exitCode, 7);
+  assertEquals(stripCfcInvocationContexts(sandbox.calls), [{
+    type: "runShell",
+    request: {
+      command: [
+        '__cf_harness_cwd_marker="__CF_HARNESS_CWD__run-1:bash:1__"',
+        'trap \'__cf_harness_status=$?; trap - EXIT; { printf "%s%s" "$__cf_harness_cwd_marker" "$(pwd)" || true; }; exit "$__cf_harness_status"\' EXIT',
+        "curl https://example.com",
+      ].join("\n"),
+      cwd: "/workspace",
+      timeoutMs: undefined,
+    },
+  }]);
 });
 
 test("bash tool updates currentDir in enforce mode from observed CFC stdout", async () => {
@@ -532,6 +541,53 @@ test("bash tool updates currentDir in enforce mode from observed CFC stdout", as
   assertEquals(output.cwd, "/workspace/repo");
   assertEquals(context.currentDir, "/workspace/repo");
   assertEquals(output.stdout, `raw public\n${cwdMarker}/workspace/repo`);
+});
+
+test("bash tool takes currentDir in enforce mode only from stdout whose label fits the read ceiling", async () => {
+  const caveat = {
+    type: CFC_ATOM_TYPE.Caveat,
+    kind: CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+    source: { type: CFC_ATOM_TYPE.Resource, class: "WebPage" },
+  };
+  const cwdAfter = async (
+    ceiling: string[],
+    label: CfcSandboxResult["stdout"]["label"] = {
+      confidentiality: ["public"],
+    },
+    cfcReadCaveatKinds: string[] = [],
+  ) => {
+    const outputId = createToolOutputId("run-1", "bash", 1);
+    const cwdMarker = `__CF_HARNESS_CWD__${outputId}__`;
+    const context = Object.assign(
+      createContext(
+        new FakeSandboxRuntime([{
+          stdout: `${cwdMarker}/workspace/repo`,
+          stderr: "",
+          exitCode: 0,
+          cfcResult: observedCfcResult(`${cwdMarker}/workspace/repo`, {
+            stdoutLabel: label,
+          }),
+        }]),
+        "/workspace",
+        new FakeProcessRunner(),
+        "enforce-explicit",
+      ),
+      { cfcReadMaxConfidentiality: ceiling, cfcReadCaveatKinds },
+    );
+    const output = await bashTool.invoke(context, { command: "cd repo" });
+    assertEquals(context.currentDir, output.cwd);
+    return output.cwd;
+  };
+
+  assertEquals(await cwdAfter(["public"]), "/workspace/repo");
+  assertEquals(await cwdAfter(["other"]), "/workspace");
+  // The run's observation policy admits a caveat of a kind it lists.
+  const caveated = { confidentiality: [caveat] };
+  assertEquals(
+    await cwdAfter(["other"], caveated, [caveat.kind]),
+    "/workspace/repo",
+  );
+  assertEquals(await cwdAfter(["other"], caveated), "/workspace");
 });
 
 const BROWSER_LEASE = {
@@ -1566,7 +1622,7 @@ test({
               "/workspace/skills/deno-memory-profiler/scripts/memory.ts",
             CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "sandbox",
           },
-          stdinText: scriptSource,
+          stdin: scriptSource,
           timeoutMs: 60000,
         },
       }]);
@@ -1765,7 +1821,7 @@ test({
               "/workspace/skills/agent-browser/scripts/capture-workflow.sh",
             CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "sandbox",
           },
-          stdinText: scriptSource,
+          stdin: scriptSource,
           timeoutMs: 60000,
         },
       }]);
@@ -1892,7 +1948,7 @@ test({
           CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "host",
           AGENT_BROWSER_CDP: "http://localhost:9362",
         },
-        stdinText: scriptSource,
+        stdin: scriptSource,
         timeoutMs: 60000,
       });
       assertEquals(executions[0].executionTarget, "host");
@@ -2323,6 +2379,7 @@ test("edit_file applies exact replacements and returns a unified diff", async ()
   assertEquals(output, {
     outputId: "run-1:edit_file:1",
     path: "/workspace/notes/log.txt",
+    rawOutcome: true,
     editsApplied: 1,
     replacements: 1,
     oldDigest: await digestText(original),
@@ -2351,7 +2408,7 @@ test("edit_file applies exact replacements and returns a unified diff", async ()
   }
   assertEquals(calls[1].request.args, ["/workspace/notes/log.txt"]);
   assertEquals(calls[1].request.cwd, "/workspace");
-  assertEquals(calls[1].request.stdinText, edited);
+  assertEquals(calls[1].request.stdin, edited);
   assertEquals(
     sandbox.calls[1]?.request.cfcInvocationContext?.toolId,
     "edit_file",
@@ -2413,15 +2470,11 @@ test("edit_file labels write stdin with internal read CFC labels", async () => {
     throw new Error("expected successful edit_file output");
   }
   assertEquals(output.outputId, "run-1:edit_file:1");
-  assertEquals(output.cfcResult?.stdout.label, {
-    confidentiality: ["did:key:file-secret", "did:key:verified-file"],
-  });
-  assertEquals(output.cfcResult?.stdout.policy, "observed");
-  if (output.cfcResult?.stdout.policy !== "observed") {
-    throw new Error("expected observed CFC stdout");
-  }
+  expect(output.outcomeLabel?.confidentiality).toEqual(
+    expect.arrayContaining(["did:key:file-secret", "did:key:verified-file"]),
+  );
   assertEquals(
-    output.cfcResult.stdout.segments.map((segment) => segment.text).join(""),
+    output.diff,
     [
       "--- /workspace/notes/secret.txt",
       "+++ /workspace/notes/secret.txt",
@@ -2443,36 +2496,11 @@ test("edit_file labels write stdin with internal read CFC labels", async () => {
         },
         {
           path: ["stdin"],
-          label: { confidentiality: ["did:key:file-secret"] },
+          label: { confidentiality: ["did:key:file-secret", "public"] },
         },
       ],
     },
   );
-});
-
-test("edit_file omits CFC result when either internal read is unmediated", async () => {
-  const original = "alpha\nbeta\n";
-  const edited = "alpha\nBETA\n";
-  const sandbox = new FakeSandboxRuntime([
-    { stdout: original, stderr: "", exitCode: 0 },
-    { stdout: "", stderr: "", exitCode: 0 },
-    {
-      stdout: edited,
-      stderr: "",
-      exitCode: 0,
-      cfcResult: observedCfcResult(edited),
-    },
-  ]);
-
-  const output = await editFileTool.invoke(createContext(sandbox), {
-    path: "notes/secret.txt",
-    edits: [{ oldText: "beta\n", newText: "BETA\n" }],
-  });
-
-  if ("ok" in output) {
-    throw new Error("expected successful edit_file output");
-  }
-  assertEquals("cfcResult" in output, false);
 });
 
 test("edit_file returns separate hunks for distant edits", async () => {
@@ -2623,6 +2651,7 @@ test("write_file tool supports append mode and passes content over stdin", async
     outputId: "run-1:write_file:1",
     path: "/workspace/notes/log.txt",
     mode: "append",
+    rawOutcome: true,
   });
   assertEquals(stripCfcInvocationContexts(sandbox.calls)[0], {
     type: "runShell",
@@ -2658,7 +2687,7 @@ test("write_file tool supports append mode and passes content over stdin", async
       ].join("\n"),
       args: ["/workspace/notes/log.txt", "append", "true"],
       cwd: "/workspace",
-      stdinText: "line one\n",
+      stdin: "line one\n",
     },
   });
   assertEquals(
@@ -2758,7 +2787,7 @@ test("write_file uses the cwd established by an earlier bash call", async () => 
       ].join("\n"),
       args: ["/workspace/repo/notes/log.txt", "replace", "false"],
       cwd: "/workspace/repo",
-      stdinText: "line one\n",
+      stdin: "line one\n",
     },
   });
   assertEquals(
@@ -2783,6 +2812,7 @@ test("write_file tool returns a recoverable permission_denied result", async () 
     outputId: "run-1:write_file:1",
     path: "/workspace/notes/log.txt",
     ok: false,
+    rawOutcome: true,
     error: {
       type: "cf-harness.structured-file-tool-error",
       code: "permission_denied",
@@ -2990,7 +3020,7 @@ test("view_image tool shows a frame whose caveat only the run's observation poli
   ]);
   expect(withheld).toMatchObject({
     ok: false,
-    error: { code: "permission_denied" },
+    error: { code: "withheld" },
   });
 });
 

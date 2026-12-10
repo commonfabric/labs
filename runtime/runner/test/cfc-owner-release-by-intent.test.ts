@@ -419,7 +419,7 @@ describe("cfc-owner-release-by-intent", () => {
           {
             value: { title: "sealed" },
             cfc: {
-              version: 3,
+              version: 4,
               schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
               labelMap: { version: 1, entries: [] },
             },

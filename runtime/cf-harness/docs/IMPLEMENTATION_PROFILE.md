@@ -81,13 +81,18 @@ The four §18.2.7 obligations that are this package's:
   optional expiry. No revocation or tombstoning exists and handle metadata is
   unlabeled.
 - **How stdout/stderr are prevented from bypassing the trusted runtime.** Raw
-  streams return with the CFC result `runsc` reports for the call and are
-  withheld from model context when that result reports tainted output. The
-  driver carries the invocation context and the result on descriptors it opens
-  itself, so there is no registration to check: an enforcing run with no CFC
-  policy fails at startup rather than degrading silently, and a call that names
-  a sandbox session is refused in an enforcing mode, because a session's result
-  cannot vouch for everything that reaches the call's output.
+  streams return with the CFC result `runsc` reports for the call, which gives
+  each stream and the exit status the label of the call's final taint. Each
+  reaches the model only where that label fits the run's read ceiling and
+  observation policy (`disposeCfcSandboxResult`, §18.3); otherwise the model
+  gets an opaque handle. A taint whose label the harness cannot read, such as
+  one holding atoms the runner does not recognize, withholds all three as
+  opaque; a taint not in runsc's shape at all denies them. The driver carries
+  the invocation context and the result on descriptors it opens itself, so there
+  is no registration to check: an enforcing run with no CFC policy fails at
+  startup rather than degrading silently, and a call that names a sandbox
+  session is refused in an enforcing mode, because a session's result cannot
+  vouch for everything that reaches the call's output.
 
 The obligation-by-obligation working, with the code each answer rests on, is in
 [`docs/history/packages/cf-harness/cfc-profile-conformance-gap-2026-09-03.md`](../../../docs/history/packages/cf-harness/cfc-profile-conformance-gap-2026-09-03.md).
@@ -174,9 +179,19 @@ dependency readiness.
   runner's commit boundary — not the writer — decides whether the derived join
   fits. A refusal reaches the caller as a typed failure carrying the refusal
   code and the boundary's structured detail, with no label atom in its message.
-- Network: explicit in configuration but still provisional. Sandboxed `bash`
-  applies a direct-`curl` destination guard; `web_fetch` and web child profiles
-  have their own bounded request policies.
+- Network: the sandbox's network is what limits its destinations, so the limit
+  holds for every program in it, at the address actually connected to; the
+  `bash` tool inspects no command's text. What the network grants is set per
+  launch (deviation 3). A run that forwards no host port and names no network
+  has a loopback of its own and nothing more. A Linux run that forwards host
+  ports (`CFC_VM_FORWARD_PORTS`) and names no network reaches those ports of the
+  host's loopback and nothing else. A launch that sets
+  `CF_HARNESS_DOCKER_NETWORK_MODE=bridge` grants the internet beside any
+  forwarded ports, as the host reaches it, the host's other addresses and its
+  local network included; on macOS only such a run reaches forwarded host ports.
+  A launch that sets it to `host` gives the sandbox the host's own network, the
+  internet included. `web_fetch` and web child profiles run on the host, under
+  their own bounded request policies.
 - Gateway attribution: OpenAI-compatible requests carry bounded `x-cf-harness-*`
   and `User-Agent` provenance fields. These contain operational origin labels,
   not prompts, tool content, secrets, or personal identifiers. The Codex
@@ -190,6 +205,31 @@ dependency readiness.
   the full artifact's JSON pointer without copying the withheld value. The
   console may join those records for retrospective display; resume and replay
   continue to read only the model-facing transcript.
+- Sandboxed steps: `write_file`, `edit_file`, `view_image`, and a `web_fetch`
+  call that saves a picture decide what the model sees from what the sandbox
+  released (`src/tools/sandbox-exit-status.ts`), not from the raw result, as CFC
+  §18.2.4 and AH-CFC-6 require. Under a CFC result, a step's exit status is
+  released only where the sandbox observed it under a label the run's read
+  ceiling and observation policy admit; a step the sandbox observed ending with
+  no exit status is a released failure. Where the tool goes on to use what a
+  successful step printed, as `edit_file`'s reads and `view_image`'s read do,
+  that output must be observed on the same terms too, and the tool works on the
+  text the sandbox released; where the sandbox released only the start of it,
+  the tool reports a failure that says so. A failure's error output is released
+  only where the sandbox observed it too, the joined label still fits, and the
+  tool shows it. With no CFC result, the raw exit status is released only to a
+  run in `disabled` or `observe` mode with no read ceiling. A result that
+  reveals an outcome, success or failure, carries the label of everything that
+  outcome depends on as `outcomeLabel`; the prompt loop adds that label to the
+  run's model context (AH-CFC-7) and keeps the field out of the model-facing
+  output. Where a step's outcome was not released, the tool runs no later step
+  and returns a `withheld` result. That result keeps the raw exit status and the
+  sandbox's CFC result in its tool-output artifact, and carries the label of
+  whatever the model can infer from being told it, such as an earlier step's
+  outcome or a web page's caveats. The prompt loop shows it to the model as a
+  typed denial whose handle names that artifact, and records a denied policy
+  event (§18.2.4.2, AH-CFC-11); it never reads as a failure, and the run's
+  failure records do not count it as one.
 
 ## Parent and child surfaces
 
@@ -376,11 +416,16 @@ placeholders resolve only at the SQLite query boundary.
    it. Owners: Loom plus the cf-harness/CFC integration. Retirement: real
    sidecar evidence is present for every exposed observation and enforcing-mode
    adapter suites pass without opaque-output regressions.
-3. **Provisional network policy.** The package-default `sandbox` network, which
-   on the Linux default `pasta` gives egress and the host, and the shell `curl`
-   guard are integration mechanisms, not a complete destination capability
-   system. Owner: `cf-harness`. Retirement: network authority is represented and
-   enforced as an explicit profile across sandbox and dedicated web tools.
+3. **Network authority is a launch-wide grant.** The sandbox's network limits
+   every program in it, but what it grants is one setting for the whole launch:
+   the host ports it forwards, and the internet under `bridge`. No grant names a
+   destination, none is made per run or per child profile, and sandbox egress
+   passes through no intent, commit-point check or egress record. A `bridge` run
+   reaches the internet as the host does, the host's other addresses and its
+   local network included, and on macOS every host port any run on the machine
+   forwards into the VM. Owner: `cf-harness`. Retirement: network authority is
+   represented and enforced as an explicit, destination-bound profile per run,
+   across sandbox and dedicated web tools.
 4. **Incomplete opaque-reference boundary.** Address handles cover cell
    addresses but not the reserved value-handle form. Denial-path messages are
    not swapped, and cross-agent transfer exists only across an explicit

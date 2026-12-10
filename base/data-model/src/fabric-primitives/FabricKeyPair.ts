@@ -6,7 +6,11 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 
 import { BaseFabricPrimitive, VALUE_TAG } from "@/fabric-bases";
 import { BLESSING_TOKEN } from "@/fabric-bases/blessing.ts";
-import { hasOnlyKeys, ProblematicValue } from "@/codec-common";
+import {
+  hasOnlyKeys,
+  ProblematicValue,
+  UnencodableValueError,
+} from "@/codec-common";
 import { BaseNonterminalCodec } from "@/codec-interface/BaseNonterminalCodec.ts";
 import { BaseTerminalCodec } from "@/codec-interface/BaseTerminalCodec.ts";
 import { CODEC_TYPE_TAGS } from "@/codec-interface/codec-type-tags.ts";
@@ -302,15 +306,16 @@ export class FabricKeyPair extends BaseFabricPrimitive {
       /**
        * @inheritDoc
        *
-       * @throws If `value` holds handles, that state having no representation
-       *   in this format.
+       * @throws `UnencodableValueError` if `value` holds handles, that state
+       *   having no representation in this format.
        */
       encode(
         value: FabricKeyPair,
         _env: LiveEnvironment,
       ): FabricKeyPairMaterialState {
         if (!value.hasMaterial) {
-          throw new Error(
+          throw new UnencodableValueError(
+            "unwritable-state",
             "Cannot encode a key pair that holds handles: a `CryptoKey` has " +
               "no JSON representation.",
           );

@@ -3,7 +3,7 @@ import {
   type CfcAtom,
   type CfcModulePolicyRefAtom,
 } from "@commonfabric/api/cfc";
-import type { FabricValue } from "@commonfabric/data-model";
+import { type FabricValue, taggedHashStringOf } from "@commonfabric/data-model";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import {
   isObjectNotArray,
@@ -179,9 +179,18 @@ export type ExchangeEvalContext = {
   /**
    * Integrity evidence available to rule guards BEYOND the label's own
    * integrity (boundary-minted facts, consumed-read integrity). The guard
-   * pool is `label.integrity ∪ ctx.integrity`.
+   * pool is `label.integrity ∪ ctx.integrity`, less the evidence about a web
+   * page that does not name `currentValue` (`dropUnboundWebPageEvidence()`).
    */
   readonly integrity?: readonly CfcAtom[];
+
+  /**
+   * The value being released, which evidence about a web page must name in
+   * its `valueRef`, as `cfcValueRef()` spells it, to count
+   * (`dropUnboundWebPageEvidence()`). Absent, no evidence about a web page
+   * counts.
+   */
+  readonly currentValue?: FabricValue;
 
   /** Boundary-context atoms minted for this evaluation site (B5). */
   readonly boundary?: readonly CfcAtom[];
@@ -812,8 +821,40 @@ const applyRuleMatch = (
 };
 
 /**
+ * The reference to `value` that evidence about it names in its `valueRef`:
+ * the value's content hash, tagged with its algorithm.
+ */
+export const cfcValueRef = (value: FabricValue): string =>
+  taggedHashStringOf(value);
+
+/**
+ * `integrity` without the evidence about a web page that does not name
+ * `currentValue` in its `valueRef` (spec §8.10.5): every value fetched from
+ * an origin, or read on a site, names one `Resource{class: "WebPage"}`
+ * source, so such evidence counts only on the value it names. Every atom
+ * whose `source` is a web page is evidence about it. With no current value,
+ * none is kept. Atoms about any other source are kept as they are.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/120
+export const dropUnboundWebPageEvidence = (
+  integrity: readonly CfcAtom[],
+  currentValue: FabricValue | undefined,
+): CfcAtom[] => {
+  let reference: string | undefined;
+  return integrity.filter((atom) =>
+    !isObjectNotArray(atom) || !isObjectNotArray(atom.source) ||
+    atom.source.type !== CFC_ATOM_TYPE.Resource ||
+    atom.source.class !== "WebPage" ||
+    (currentValue !== undefined &&
+      atom.valueRef === (reference ??= cfcValueRef(currentValue)))
+  );
+};
+
+/**
  * Runs every snapshot rule over `label` to a fueled fixpoint and returns
- * the rewritten label (or the ORIGINAL on fuel exhaustion, flagged).
+ * the rewritten label (or the ORIGINAL on fuel exhaustion, flagged). The
+ * guards match the label's integrity and `ctx.integrity`, less the evidence
+ * about a web page that does not name `ctx.currentValue` (spec §8.10.5).
  *
  * Determinism: records and rules evaluate in canonical (id) order; matches
  * apply in label order (drop-rule matches back-to-front so earlier removals
@@ -915,10 +956,10 @@ export const evaluateExchangeRules = (
     };
   }
 
-  const availableIntegrity = [
-    ...(label.integrity ?? []),
-    ...(ctx.integrity ?? []),
-  ];
+  const availableIntegrity = dropUnboundWebPageEvidence(
+    [...(label.integrity ?? []), ...(ctx.integrity ?? [])],
+    ctx.currentValue,
+  );
 
   let confidentiality: readonly CfcConfClause[] =
     (label.confidentiality as readonly CfcConfClause[]).map(

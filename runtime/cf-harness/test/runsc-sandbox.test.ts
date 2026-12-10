@@ -7,6 +7,7 @@ import {
 } from "@std/assert";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 
 import {
   assertRunscCfcPolicyForMode,
@@ -15,8 +16,6 @@ import {
   defaultDarwinCfcVmStore,
   executableOnPath,
   hiddenPathMasksForTestingOnly,
-  PASTA_ARGS,
-  PASTA_FORWARDING_HOSTS_FILE,
   PASTA_HOSTS_FILE,
   PASTA_ROOT_ARGS,
   pastaArgs,
@@ -244,11 +243,9 @@ test("resolveRunscSandboxConfig defaults to the cfc-vm image on macOS", async ()
     c.rootfs,
     darwinCfcVmRootfs(defaultDarwinCfcVmStore("/Users/someone")),
   );
-  // The docker runtime defaults to `bridge`; the runsc runtime's default is
-  // the runsc spelling of the same posture, so a run that names no network
-  // mode gets the same reach on either runtime. `none` here would leave a
-  // chat session on runsc without the network the docker session has.
-  assertEquals(c.networkMode, "sandbox");
+  // A configuration that names no network reaches nothing outside the
+  // sandbox.
+  assertEquals(c.networkMode, "none");
   assertEquals(c.runscBinary, join(bin, "runsc"));
   assertEquals(c.cfcPolicyPath, undefined);
 });
@@ -466,7 +463,7 @@ test("RunscSandboxRuntime runs a call as one container with the CFC transport on
   const globals = argv.slice(0, runAt);
   assert(globals.includes("--cfc"), "policy configured, so --cfc is passed");
   assertEquals(globals[globals.indexOf("--cfc-policy") + 1], "/policy.json");
-  assert(globals.includes("--network=sandbox"), "the default network mode");
+  assert(globals.includes("--network=none"), "the default network mode");
   assert(globals.includes("--overlay2=root:memory"));
   const sub = argv.slice(runAt + 1);
   assertEquals(sub[sub.indexOf("--cfc-invocation-context-fd") + 1], "3");
@@ -819,9 +816,10 @@ test("a session is refused in an enforcing mode, before anything runs", async ()
 
 test("an observing session call carries its own CFC context in and result out", async () => {
   const runner = new FakeRunscRunner();
+  const alice = { type: CFC_ATOM_TYPE.User, subject: "did:key:alice" };
   runner.resultTaint = {
     string: "{conf: User(did:key:alice), integ: ∅}",
-    xattrJSON: { confidentiality: [{ subject: "did:key:alice" }] },
+    xattrJSON: { confidentiality: [alice] },
   };
   const runtime = new RunscSandboxRuntime(config(), runner);
   const result = await runtime.runShell({
@@ -844,11 +842,9 @@ test("an observing session call carries its own CFC context in and result out", 
     JSON.parse(runner.execContexts[0]).cfcEnforcementMode,
     "observe",
   );
-  // And the exec's own result decided the verdict: confidential, so opaque.
-  assertEquals(result.cfcResult?.stdout.policy, "opaque");
-  assertEquals(result.cfcResult?.stdout.label, {
-    confidentiality: [{ subject: "did:key:alice" }],
-  });
+  // And the exec's own result carries the label the output is reported under.
+  assertEquals(result.cfcResult?.stdout.policy, "observed");
+  assertEquals(result.cfcResult?.stdout.label, { confidentiality: [alice] });
   // The session container itself was started with no context: nothing seeds
   // the container's own labels, each call brings its own.
   assert(!runner.spawns[0].args.includes("--cfc-invocation-context-fd"));
@@ -958,7 +954,7 @@ test("RunscSandboxRuntime describes itself with its mounts and session support",
   assertEquals(d.cfc?.runtimeRequested, true);
   assertEquals(d.cfc?.invocationContextTransport, "fd");
   // The audit record names the network mode, as the Docker record does.
-  assertEquals(d.cfc?.networkMode, "sandbox");
+  assertEquals(d.cfc?.networkMode, "none");
   const mounts = d.cfc?.mounts ?? [];
   assertEquals(mounts.map((m) => m.sandboxPath), [
     "/workspace",
@@ -2258,16 +2254,26 @@ const UNSHARE = "/opt/util-linux/bin/unshare";
 /** The `setpriv` that ties what pasta runs to pasta; nothing is there. */
 const SETPRIV = "/opt/util-linux/bin/setpriv";
 
-/** A configuration with pasta's network, as the Linux default's is. */
+/**
+ * A configuration with pasta's network, as the Linux default's is for a run
+ * that forwards host ports or is granted the internet.
+ */
 const pastaConfig = (
   overrides: Partial<Parameters<typeof resolveRunscSandboxConfig>[0]> = {},
-) => config({ networkHelper: PASTA, setpriv: SETPRIV, ...overrides });
+) =>
+  config({
+    networkMode: "sandbox",
+    networkHelper: PASTA,
+    setpriv: SETPRIV,
+    ...overrides,
+  });
 
 /**
  * A runner that hands the fake what a command run under pasta runs, and
  * keeps every command it was given as it was given, with the spec of each
  * container started and the request that started it. Pasta is to be given
- * `pastaOwnArgs` first, {@link PASTA_ARGS} unless the case says otherwise.
+ * `pastaOwnArgs` first, what a run that forwards no port and is not granted
+ * the internet gives it unless the case says otherwise.
  */
 class UnderPasta implements ProcessRunner {
   readonly fake = new FakeRunscRunner();
@@ -2281,7 +2287,7 @@ class UnderPasta implements ProcessRunner {
    * Constructs an instance that expects pasta to be given `pastaOwnArgs`
    * first.
    */
-  constructor(pastaOwnArgs: readonly string[] = PASTA_ARGS) {
+  constructor(pastaOwnArgs: readonly string[] = pastaArgs([], false)) {
     this.#pastaOwnArgs = pastaOwnArgs;
   }
 
@@ -2356,7 +2362,7 @@ class UnderPasta implements ProcessRunner {
 const rootOf = (args: readonly string[]): string =>
   args[args.indexOf("--root") + 1];
 
-test("under pasta, a call starts its container in pasta's namespace, on that namespace as runsc's host network, with a hosts file naming the host", async () => {
+test("under pasta, a call starts its container in pasta's namespace, on that namespace as runsc's host network, with a hosts file naming the container's loopback as the host", async () => {
   const runner = new UnderPasta();
   const c = pastaConfig({ unshare: UNSHARE });
   const runtime = new RunscSandboxRuntime(c, runner);
@@ -2386,7 +2392,10 @@ test("under pasta, a call starts its container in pasta's namespace, on that nam
     options: ["rbind", "ro"],
   });
   assertEquals(await Deno.readTextFile(hosts.source), PASTA_HOSTS_FILE);
-  assertMatch(PASTA_HOSTS_FILE, /^10\.0\.2\.2\thost\.docker\.internal$/m);
+  // Pasta listens there on each forwarded port, and the gateway does not
+  // lead to the host.
+  assertMatch(PASTA_HOSTS_FILE, /^127\.0\.0\.1\thost\.docker\.internal$/m);
+  assert(!PASTA_HOSTS_FILE.includes("10.0.2.2"));
   // The gateway is the container's resolver, whatever the rootfs holds.
   const resolv = spec.mounts.find((m: { destination: string }) =>
     m.destination === "/etc/resolv.conf"
@@ -2453,17 +2462,10 @@ test("under pasta, a call's stderr is given from after the line its shell writes
   ]);
 });
 
-test("under pasta, a call that forwards host ports gives pasta those ports alone, takes the host off the gateway, and names the container's loopback as the host", async () => {
+test("under pasta, a call that is not granted the internet gives pasta the forwarded host ports alone and no outward interface", async () => {
   const forwarding = [
-    "--config-net",
     "--quiet",
     "-4",
-    "-a",
-    "10.0.2.15",
-    "-n",
-    "24",
-    "-g",
-    "10.0.2.2",
     "-t",
     "none",
     "-u",
@@ -2472,11 +2474,12 @@ test("under pasta, a call that forwards host ports gives pasta those ports alone
     "8000,9000",
     "-U",
     "none",
-    "--no-map-gw",
-    "--dns-forward",
-    "10.0.2.2",
+    "--no-dhcp",
+    "--no-ndp",
+    "--no-dhcpv6",
+    "--no-ra",
   ];
-  assertEquals(pastaArgs([8000, 9000]), forwarding);
+  assertEquals(pastaArgs([8000, 9000], false), forwarding);
   // Listed twice, forwarded once.
   const c = pastaConfig({ forwardedHostPorts: [8000, 9000, 8000] });
   assertEquals(c.forwardedHostPorts, [8000, 9000]);
@@ -2488,25 +2491,78 @@ test("under pasta, a call that forwards host ports gives pasta those ports alone
 
   assertEquals(result.exitCode, 0);
   assertEquals(runner.given[0].command, PASTA);
-  const hosts = JSON.parse(runner.specs[0]).mounts.find((
-    m: { destination: string },
-  ) => m.destination === "/etc/hosts");
-  assertEquals(
-    await Deno.readTextFile(hosts.source),
-    PASTA_FORWARDING_HOSTS_FILE,
-  );
-  assertMatch(
-    PASTA_FORWARDING_HOSTS_FILE,
-    /^127\.0\.0\.1\thost\.docker\.internal$/m,
-  );
-  assert(!PASTA_FORWARDING_HOSTS_FILE.includes("10.0.2.2"));
+  assertEquals(runner.pastaFlags, [[]]);
 });
 
-test("under pasta, a call that forwards an empty list of host ports reaches no port of the host's loopback", () => {
-  const args = pastaArgs([]);
+test("under pasta, a call granted the internet gives pasta an outward interface whose gateway answers DNS and does not lead to the host", async () => {
+  const granted = [
+    "--quiet",
+    "-4",
+    "-t",
+    "none",
+    "-u",
+    "none",
+    "-T",
+    "8000",
+    "-U",
+    "none",
+    "--config-net",
+    "-a",
+    "10.0.2.15",
+    "-n",
+    "24",
+    "-g",
+    "10.0.2.2",
+    "--no-map-gw",
+    "--dns-forward",
+    "10.0.2.2",
+  ];
+  assertEquals(pastaArgs([8000], true), granted);
+  const c = pastaConfig({ forwardedHostPorts: [8000], internet: true });
+  assertEquals(c.internet, true);
+  const runner = new UnderPasta(granted);
 
-  assertEquals(args[args.indexOf("-T") + 1], "none");
-  assert(args.includes("--no-map-gw"));
+  const result = await new RunscSandboxRuntime(c, runner).runShell({
+    command: "echo hi",
+  });
+
+  assertEquals(result.exitCode, 0);
+  assertEquals(runner.pastaFlags, [[]]);
+});
+
+test("under pasta, a call that forwards an empty list of host ports reaches no port of the host's loopback, with or without the internet", () => {
+  for (const internet of [false, true]) {
+    const args = pastaArgs([], internet);
+
+    assertEquals(args[args.indexOf("-T") + 1], "none");
+    assertEquals(args.includes("--config-net"), internet);
+  }
+});
+
+test("a configuration refuses an internet grant its network cannot honor, and a `sandbox` network on macOS without one", () => {
+  // Linux's own `sandbox` network, without pasta, is loopback alone.
+  for (const networkMode of ["none", "host", "sandbox"] as const) {
+    assertThrows(
+      () => config({ networkMode, internet: true }),
+      Error,
+      "an internet grant is honored by pasta's network and the macOS VM's " +
+        `alone, and this configuration names neither: the \`${networkMode}\` ` +
+        "network, with no pasta",
+    );
+  }
+  assertEquals(config({ networkMode: "sandbox" }).internet, undefined);
+  // The macOS VM's network reaches the internet, so it has to be granted.
+  assertThrows(
+    () => config({ networkMode: "sandbox", platform: "darwin" }),
+    Error,
+    "on macOS the `sandbox` network is the VM's, which reaches the " +
+      "internet, and this configuration does not grant the internet",
+  );
+  assertEquals(
+    config({ networkMode: "sandbox", platform: "darwin", internet: true })
+      .internet,
+    true,
+  );
 });
 
 test("a configuration refuses forwarded host ports where no pasta would forward them, and a port that is not a port number", () => {
@@ -2562,7 +2618,7 @@ test("under pasta, root keeps root in a network namespace alone and a mount name
 test("under pasta, a call is refused, starting nothing, where no setpriv was given", async () => {
   const runner = new UnderPasta();
   const runtime = new RunscSandboxRuntime(
-    config({ networkHelper: PASTA, unshare: UNSHARE }),
+    config({ networkMode: "sandbox", networkHelper: PASTA, unshare: UNSHARE }),
     runner,
   );
 

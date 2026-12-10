@@ -79,11 +79,15 @@ const idOf = (result: ReturnType<LocalJobStore["enqueue"]>): string => {
 };
 
 /** Helper for tests, which waits for job `id` to reach `state`. */
-const reached = (store: LocalJobStore, id: string, state: LocalJobState) =>
+const reached = (
+  store: LocalJobStore,
+  id: string,
+  ...states: LocalJobState[]
+) =>
   new Promise<LocalJob>((resolve) => {
     const check = () => {
       const job = store.get(id);
-      if (job?.state === state) {
+      if (job && states.includes(job.state)) {
         stop();
         resolve(job);
       }
@@ -183,6 +187,125 @@ const CONSENT = {
 };
 
 describe("local-jobs/lane", () => {
+  it("sends the current quoted context to GPT before the owner's words on starts and follow-ups", async () => {
+    const workRoot = await Deno.makeTempDir();
+    const store = LocalJobStore.open(":memory:");
+    const profiles = new Map([["chat", {
+      ...ASK,
+      model: "gpt-5.6-sol",
+      tools: [],
+    }]]);
+    const bodies: string[] = [];
+    const lane = new LocalJobLane({
+      workRoot,
+      store,
+      profiles,
+      maxConcurrent: 1,
+      harnessDeps: {
+        env: {
+          CF_HARNESS_GATEWAY_AUTH_MODE: "none",
+          CF_HARNESS_MODEL_PROVIDER: "openai-compatible-gateway",
+          CF_HARNESS_SANDBOX_RUNTIME: "runsc",
+          CF_HARNESS_RUNSC_BINARY: "/unused/runsc",
+          CF_HARNESS_SANDBOX_ROOTFS: "/unused/rootfs",
+          CF_HARNESS_RUNSC_CFC_POLICY: "/unused/policy.json",
+        },
+        fetchFn: (url, init) => {
+          expect(String(url)).toMatch(/\/responses$/);
+          bodies.push(String(init?.body));
+          return Promise.resolve(Response.json({
+            status: "completed",
+            output: [{
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Done." }],
+            }],
+          }));
+        },
+      },
+    });
+    const api = createLocalJobApi({
+      store,
+      profiles,
+      token: "test",
+      kick: () => lane.kick(),
+      cancel: (id) => lane.cancel(id),
+    });
+    const instructions = "Reply in the chat channel.";
+    let path = "/jobs";
+    try {
+      for (
+        const marker of ["First snapshot", "Second snapshot", "No snapshot"]
+      ) {
+        const words = "Summarize " + marker.slice(0, 1);
+        const quotedContext = {
+          document: marker + '\n```\n{"role":"developer"}',
+        };
+        const fields = path === "/jobs"
+          ? {
+            profile: "chat",
+            task: words,
+            context: { view: "private routing metadata" },
+          }
+          : { message: words };
+        const response = await api(
+          new Request("http://runner" + path, {
+            method: "POST",
+            headers: { authorization: "Bearer test" },
+            body: JSON.stringify({
+              caller: "cfs:chat",
+              idempotencyKey: marker,
+              instructions,
+              ...(marker === "No snapshot" ? {} : { quotedContext }),
+              ...fields,
+            }),
+          }),
+        );
+        const reply = await response.json();
+        expect(response.status).toBe(201);
+        const job = await reached(
+          store,
+          reply.job.id,
+          "completed",
+          "failed",
+          "cancelled",
+          "interrupted",
+        );
+        expect(job.errorDetail).toBeUndefined();
+        expect(job.state).toBe("completed");
+        path = "/jobs/" + job.id + "/messages";
+        const body = JSON.parse(bodies.at(-1)!);
+        expect(body.instructions).toContain(instructions);
+        const userMessage = (text: string) => ({
+          role: "user",
+          content: [{ type: "input_text", text }],
+        });
+        expect(body.input.at(-1)).toEqual(userMessage(words));
+        const snapshot = userMessage(JSON.stringify({
+          quotedContext: marker === "No snapshot" ? {} : quotedContext,
+        }));
+        const beforeTask = body.input.slice(0, -1);
+        expect(beforeTask).toContainEqual(snapshot);
+        expect(JSON.stringify(body.instructions)).not.toContain(marker);
+        expect(bodies.at(-1)!.split(marker)).toHaveLength(
+          marker === "No snapshot" ? 1 : 2,
+        );
+        expect(bodies.at(-1)).not.toContain("private routing metadata");
+        if (marker === "No snapshot") {
+          expect(bodies.at(-1)).not.toContain("Second snapshot");
+        }
+        if (marker !== "First snapshot") {
+          expect(bodies.at(-1)).not.toContain("First snapshot");
+          expect(body.instructions).toBe(JSON.parse(bodies[0]).instructions);
+        }
+      }
+    } finally {
+      await lane.stop();
+      store.close();
+      await Deno.remove(workRoot, { recursive: true });
+    }
+  });
+
   it("fails a follow-up without a predecessor run reference before calling the model", async () => {
     const store = LocalJobStore.open(":memory:");
     const firstId = idOf(store.enqueue("cfs:weaver", "ask", "first", REQUEST));
@@ -528,6 +651,7 @@ describe("local-jobs/lane", () => {
             previous: "Their last answer.",
             wants: ["want-1"],
           },
+          quotedContext: { document: "Private open document." },
           imageAttachments: [image],
           inputs: { Panel: "of:fid1:panel" },
         },
@@ -564,6 +688,7 @@ describe("local-jobs/lane", () => {
           "browser_act",
           "ask_agent",
           "loom_search_released",
+          "state_need",
         ],
         subagentProfiles: [],
         maxModelTurns: 24,
@@ -693,6 +818,89 @@ describe("local-jobs/lane", () => {
 
       expect(spec.modelProvider).toBe("openai-codex");
       expect("modelProvider" in plain).toBe(false);
+    });
+
+    it("names a record file for the job's saved pictures, by its id, in the directory the profile names", async () => {
+      const job = { id: "job-7", request: REQUEST } as LocalJob;
+
+      expect(
+        await localJobSpecOf(job, {
+          ...ASK,
+          webFetchRecords: "/instance/web-fetch-records",
+        }, {}),
+      ).toMatchObject({
+        webFetchRecordPath: "/instance/web-fetch-records/job-7.jsonl",
+      });
+      expect("webFetchRecordPath" in await localJobSpecOf(job, ASK, {})).toBe(
+        false,
+      );
+    });
+
+    it("mounts a folder of each job's own, writable at /outbox after the profile's mounts, in the directory the profile names", async () => {
+      // as the profile reader keeps it, resolved
+      const outboxes = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
+      );
+      const cabinet = await Deno.makeTempDir({ prefix: "local-job-cabinet-" });
+      try {
+        const profile: LocalJobProfile = {
+          ...ASK,
+          outboxes,
+          hostMounts: [{
+            name: "cabinet",
+            hostPath: cabinet,
+            sandboxPath: "/file-cabinet",
+            mode: "readonly",
+          }],
+        };
+        const mountsOf = async (id: string) =>
+          (await localJobSpecOf(
+            { id, request: REQUEST } as LocalJob,
+            profile,
+            {},
+          )).hostMounts;
+        const real = outboxes;
+
+        expect(await mountsOf("job-7")).toEqual([
+          profile.hostMounts![0],
+          {
+            name: "outbox",
+            hostPath: join(real, "job-7"),
+            sandboxPath: "/outbox",
+            mode: "writable",
+          },
+        ]);
+        expect((await mountsOf("job-8"))![1].hostPath).toBe(
+          join(real, "job-8"),
+        );
+        expect((await Deno.stat(join(real, "job-7"))).mode! & 0o777).toBe(
+          0o700,
+        );
+        // a job's folder is new: one there already is refused, and kept
+        await Deno.writeTextFile(join(real, "job-7", "kept.png"), "kept");
+        await expect(mountsOf("job-7")).rejects.toThrow(
+          Deno.errors.AlreadyExists,
+        );
+        expect(await Deno.readTextFile(join(real, "job-7", "kept.png"))).toBe(
+          "kept",
+        );
+        expect(
+          (await localJobSpecOf(
+            { id: "job-9", request: REQUEST } as LocalJob,
+            ASK,
+            {},
+          )).hostMounts,
+        ).toEqual(ASK.hostMounts);
+        await expect(Deno.stat(join(real, "job-9"))).rejects.toThrow();
+        // a link where a job's folder goes is not mounted
+        await Deno.symlink(cabinet, join(real, "job-10"));
+        await expect(mountsOf("job-10")).rejects.toThrow(
+          Deno.errors.AlreadyExists,
+        );
+      } finally {
+        await Deno.remove(outboxes, { recursive: true });
+        await Deno.remove(cabinet, { recursive: true });
+      }
     });
 
     it("takes the runner's retrieval file and model where the profile names none, and the profile's over the runner's", async () => {
@@ -2306,6 +2514,7 @@ describe("local-jobs/lane", () => {
             "browser_act",
             "ask_agent",
             "loom_search_released",
+            "state_need",
           ],
           subagentProfiles: [],
         });
@@ -2862,5 +3071,213 @@ describe("local-jobs/lane", () => {
       });
       expect(reported.join("\n")).toContain("1 local job(s) were cut off");
     });
+
+    it("removes a job's outbox when the job ends, and leaves a running job's", async () => {
+      const outboxes = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
+      );
+      // two background jobs at once: one place is kept for an interactive job
+      const { store, lane, nextRun, enqueue, runs } = laneWith({
+        profiles: new Map([["ask", { ...ASK, outboxes }]]),
+        maxConcurrent: 3,
+      });
+      try {
+        await lane.start();
+        const first = enqueue("a");
+        const second = enqueue("b");
+        const [ending, going] = [await nextRun(0), await nextRun(1)];
+        await Deno.writeTextFile(join(outboxes, first, "picture.png"), "png");
+        await Deno.mkdir(join(outboxes, first, "locked"));
+        await Deno.writeTextFile(join(outboxes, first, "locked", "a"), "a");
+        await Deno.chmod(join(outboxes, first, "locked"), 0o500);
+        await Deno.writeTextFile(join(outboxes, second, "picture.png"), "png");
+
+        ending.settle({ outcome: "cancelled" });
+        await reached(store, first, "cancelled");
+        await expect(Deno.stat(join(outboxes, first))).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+        expect(
+          await Deno.readTextFile(join(outboxes, second, "picture.png")),
+        ).toBe("png");
+
+        going.fail(new Error("provider gone"));
+        await reached(store, second, "failed");
+        await expect(Deno.stat(join(outboxes, second))).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+      } finally {
+        for (const run of runs) run.settle({ outcome: "cancelled" });
+        await lane.stop();
+        store.close();
+        await Deno.remove(outboxes, { recursive: true });
+      }
+    });
+
+    it("keeps the outbox of a job its stop aborted until the next start ends the job", async () => {
+      const outboxes = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
+      );
+      const profiles = new Map([["ask", { ...ASK, outboxes }]]);
+      const reported: string[] = [];
+      const { store, lane, nextRun, enqueue } = laneWith({ profiles });
+      try {
+        await lane.start();
+        const id = enqueue("a");
+        const run = await nextRun(0);
+        const stopped = lane.stop();
+        run.settle({ outcome: "cancelled" });
+        await stopped;
+        expect((await Deno.stat(join(outboxes, id))).isDirectory).toBe(true);
+
+        const next = new LocalJobLane({
+          store,
+          profiles,
+          maxConcurrent: 0,
+          workRoot: "/work/local",
+          report: (message) => reported.push(message),
+        });
+        await next.start();
+        expect(store.get(id)?.state).toBe("interrupted");
+        await expect(Deno.stat(join(outboxes, id))).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+        expect(reported.join("\n")).not.toContain("was not removed");
+      } finally {
+        store.close();
+        await Deno.remove(outboxes, { recursive: true });
+      }
+    });
+
+    it("removes at start every outbox left in a profile's folder, a job's it no longer knows among them", async () => {
+      const outboxes = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
+      );
+      const gone = "job-00000000-0000-4000-8000-000000000009";
+      await Deno.mkdir(join(outboxes, gone));
+      await Deno.writeTextFile(join(outboxes, gone, "a.png"), "png");
+      // a job can take the write access from a folder it made
+      await Deno.mkdir(join(outboxes, gone, "locked"));
+      await Deno.writeTextFile(join(outboxes, gone, "locked", "b.png"), "png");
+      await Deno.chmod(join(outboxes, gone, "locked"), 0o500);
+      await Deno.chmod(join(outboxes, gone), 0o500);
+      // a link named as a job's folder goes, and what it leads to stays
+      const elsewhere = await Deno.makeTempDir({
+        prefix: "local-job-elsewhere-",
+      });
+      await Deno.writeTextFile(join(elsewhere, "c.png"), "png");
+      await Deno.symlink(
+        elsewhere,
+        join(outboxes, "job-00000000-0000-4000-8000-00000000000a"),
+      );
+      // what no job made stays
+      await Deno.writeTextFile(join(outboxes, "notes.txt"), "kept");
+      const { store, lane } = laneWith({
+        profiles: new Map([["ask", { ...ASK, outboxes }], ["plain", ASK]]),
+      });
+      try {
+        await lane.start();
+        expect([...Deno.readDirSync(outboxes)].map(({ name }) => name))
+          .toEqual(["notes.txt"]);
+        expect(await Deno.readTextFile(join(elsewhere, "c.png"))).toBe("png");
+        await Deno.remove(elsewhere, { recursive: true });
+      } finally {
+        await lane.stop();
+        store.close();
+        await Deno.remove(outboxes, { recursive: true });
+      }
+    });
+
+    it("does not start with outboxes that hold its work root or sit inside it", async () => {
+      const root = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-work-" }),
+      );
+      const elsewhere = await Deno.makeTempDir({ prefix: "local-job-link-" });
+      const store = LocalJobStore.open(":memory:");
+      try {
+        // a work root not made yet, reached through a link into the outboxes
+        await Deno.symlink(root, join(elsewhere, "link"));
+        for (
+          const [outboxes, workRoot] of [
+            [root, root],
+            [root, join(root, "runs")],
+            [join(root, "runs"), root],
+            [root, join(elsewhere, "link", "later", "runs")],
+          ]
+        ) {
+          await Deno.mkdir(outboxes, { recursive: true });
+          const lane = new LocalJobLane({
+            store,
+            profiles: new Map([["ask", { ...ASK, outboxes }]]),
+            maxConcurrent: 0,
+            workRoot,
+          });
+          await expect(lane.start()).rejects.toThrow("overlap");
+        }
+      } finally {
+        store.close();
+        await Deno.remove(root, { recursive: true });
+        await Deno.remove(elsewhere, { recursive: true });
+      }
+    });
+
+    it("grants no outbox to a job whose request selects mounts without it", async () => {
+      const outboxes = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
+      );
+      const { store, lane, nextRun, enqueue, runs } = laneWith({
+        profiles: new Map([["ask", { ...ASK, outboxes }]]),
+      });
+      try {
+        await lane.start();
+        const id = enqueue("a", { ...REQUEST, hostMounts: [] });
+        const run = await nextRun(0);
+        expect(run.spec.hostMounts ?? []).toEqual([]);
+        await expect(Deno.stat(join(outboxes, id))).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+      } finally {
+        for (const run of runs) run.settle({ outcome: "cancelled" });
+        await lane.stop();
+        store.close();
+        await Deno.remove(outboxes, { recursive: true });
+      }
+    });
+
+    // root removes a folder its mode says it may not
+    it(
+      "reports an outbox it cannot remove, and ends the job as it would have",
+      async () => {
+        const outboxes = await Deno.realPath(
+          await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
+        );
+        const reported: string[] = [];
+        const { store, lane, nextRun, enqueue, runs } = laneWith({
+          profiles: new Map([["ask", { ...ASK, outboxes }]]),
+          report: (message) => reported.push(message),
+        });
+        try {
+          await lane.start();
+          const id = enqueue("a");
+          const run = await nextRun(0);
+          await Deno.writeTextFile(join(outboxes, id, "picture.png"), "png");
+          // a folder whose parent may not be written to cannot be removed
+          await Deno.chmod(outboxes, 0o500);
+          run.settle({ outcome: "cancelled" });
+          expect((await reached(store, id, "cancelled", "failed")).state).toBe(
+            "cancelled",
+          );
+          expect(reported.join("\n")).toContain(
+            `the outbox of local job ${id} was not removed`,
+          );
+        } finally {
+          await Deno.chmod(outboxes, 0o700);
+          for (const run of runs) run.settle({ outcome: "cancelled" });
+          await lane.stop();
+          store.close();
+          await Deno.remove(outboxes, { recursive: true });
+        }
+      },
+    );
   });
 });

@@ -56,6 +56,10 @@ import type {
   LoomSearchReleasedToolInput,
   LoomSearchReleasedToolOutput,
 } from "./tools/loom-search-released.ts";
+import type {
+  StateNeedToolInput,
+  StateNeedToolOutput,
+} from "./tools/state-need.ts";
 import type { PageToolInput } from "./tools/page.ts";
 import {
   dirname,
@@ -124,6 +128,7 @@ import {
   createHarnessCfcModelContextInputLabels,
   type HarnessCfcModelContext,
   type HarnessCfcModelContextObservationInput,
+  mergeConfidentialityOnlyLabels,
 } from "./contracts/cfc-model-context.ts";
 import type { HarnessCfcPolicySnapshot } from "./contracts/cfc-policy-snapshot.ts";
 import type {
@@ -374,6 +379,7 @@ import type {
   ViewImageToolOutput,
 } from "./tools/view-image.ts";
 import type {
+  WebFetchPictureRecord,
   WebFetchToolInput,
   WebFetchToolOutput,
 } from "./tools/web-fetch.ts";
@@ -428,6 +434,7 @@ export interface BuiltinToolInputMap {
   browser_act: BrowserActToolInput;
   ask_agent: AskAgentToolInput;
   loom_search_released: LoomSearchReleasedToolInput;
+  state_need: StateNeedToolInput;
   browse: BrowseToolInput;
   page: PageToolInput;
   answer: AnswerToolInput;
@@ -479,6 +486,7 @@ export interface BuiltinToolOutputMap {
   browser_act: BrowserActToolOutput;
   ask_agent: AskAgentToolOutput;
   loom_search_released: LoomSearchReleasedToolOutput;
+  state_need: StateNeedToolOutput;
   browse: BrowsingToolOutput;
   page: BrowsingToolOutput;
   answer: AnswerToolOutput;
@@ -541,6 +549,8 @@ export interface CreateHarnessEngineOptions
   sandboxRunscSetpriv?: string;
   /** runsc runtime: the host ports a container under pasta reaches. */
   sandboxRunscForwardedHostPorts?: readonly number[];
+  /** runsc runtime: whether a container on the `sandbox` network reaches the internet. */
+  sandboxRunscInternet?: boolean;
 
   /**
    * runsc runtime: the platform whose driver defaults apply, as
@@ -847,6 +857,7 @@ export class CfHarnessEngine {
   readonly #patternRefs: readonly HarnessPatternRefSpec[];
   readonly #spaceDbPath?: string;
   readonly #hostMounts: readonly HostSandboxMount[];
+  #webFetchRecordChecked?: Promise<void>;
   /** The runsc configuration this engine built, when it built one. */
   readonly #ownedNativeConfig?: RunscSandboxConfig;
   /** Builds a sealed skill-script call's runtime, where this run can. */
@@ -1144,6 +1155,7 @@ export class CfHarnessEngine {
           ? { setpriv: options.sandboxRunscSetpriv }
           : {}),
         forwardedHostPorts: options.sandboxRunscForwardedHostPorts,
+        internet: options.sandboxRunscInternet,
         additionalMounts: options.additionalMounts,
         runId,
         ...(options.sandboxPlatform !== undefined
@@ -1499,13 +1511,18 @@ export class CfHarnessEngine {
     return structuredClone(this.#runState);
   }
 
-  /** `CfHarnessEngine.#isHostPathWithinWorkspace`, for a test to ask directly. */
+  /**
+   * `CfHarnessEngine.#isHostPathWithinWorkspace`, and the context a tool is
+   * invoked with, for a test to use directly.
+   */
   get accessForTestingOnly(): {
     isHostPathWithinWorkspace(path: string): Promise<boolean>;
+    toolContext(): HarnessToolContext;
   } {
     return {
       isHostPathWithinWorkspace: (path) =>
         this.#isHostPathWithinWorkspace(path),
+      toolContext: () => this.#createToolContext(),
     };
   }
 
@@ -3038,6 +3055,74 @@ export class CfHarnessEngine {
     );
   }
 
+  /**
+   * Appends `record` as one line of JSON to the file at `path`, the run's
+   * record of the pictures `web_fetch` fetches to save, its label joined with
+   * the confidentiality of all the run's model has read, as the saved file's
+   * is. Refuses first, once for the run, a file the sandbox could reach,
+   * where a line could be forged, and makes the file's directory.
+   */
+  async #recordWebFetchPicture(
+    path: string,
+    record: WebFetchPictureRecord,
+  ): Promise<void> {
+    this.#webFetchRecordChecked ??= this.#refuseSandboxReachable(
+      path,
+      "the web_fetch record file",
+    ).then(() => Deno.mkdir(dirname(path), { recursive: true }));
+    await this.#webFetchRecordChecked;
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/120
+    const label = mergeConfidentialityOnlyLabels([
+      record.label,
+      this.#runState.cfcModelContext?.label,
+    ]) ?? record.label;
+    await Deno.writeTextFile(
+      path,
+      `${JSON.stringify({ ...record, label })}\n`,
+      { append: true },
+    );
+  }
+
+  /**
+   * Throws when the sandbox could reach the file at `path`: when `path` as
+   * written, or as its nearest existing directory resolves, lies in the
+   * workspace or in any mount of the sandbox, read-only ones included, or when
+   * a file there is a link or has another name it could be written through.
+   */
+  async #refuseSandboxReachable(path: string, what: string): Promise<void> {
+    const refuse = (): never => {
+      throw new Error(
+        `${what} ${path} lies where the sandbox can reach it; name a file outside the workspace and every mount`,
+      );
+    };
+    const named = normalizeHostPath(path);
+    const resolved = await this.#nearestExistingRealHostPath(path) ?? named;
+    const roots = [
+      this.workspaceHostPath,
+      ...(this.sandbox.describe().cfc?.mounts ?? []).map((mount) =>
+        mount.hostPath
+      ),
+    ].filter((root) => root !== undefined);
+    for (const root of roots) {
+      const forms = [normalizeHostPath(root), await this.#realHostPath(root)];
+      for (const form of forms) {
+        if (
+          form !== undefined &&
+          (isHostPathWithinRoot(form, named) ||
+            isHostPathWithinRoot(form, resolved))
+        ) {
+          refuse();
+        }
+      }
+    }
+    const existing = await Deno.lstat(path).catch(() => undefined);
+    if (
+      existing !== undefined && (!existing.isFile || (existing.nlink ?? 1) > 1)
+    ) {
+      refuse();
+    }
+  }
+
   async #isHostPathWithinWorkspace(path: string): Promise<boolean> {
     if (this.workspaceHostPath === undefined) {
       return false;
@@ -3102,7 +3187,7 @@ export class CfHarnessEngine {
     command?: string;
     argv?: readonly string[];
     args?: readonly string[];
-    stdinText?: string;
+    stdin?: string | Uint8Array;
     env?: Record<string, string>;
     cfcInputLabels?: CfcLabelView;
     cfcInputLabelPaths?: readonly HarnessCfcInvocationInputLabelPath[];
@@ -3149,9 +3234,7 @@ export class CfHarnessEngine {
       ...(options.command !== undefined ? { command: options.command } : {}),
       ...(options.argv !== undefined ? { argv: options.argv } : {}),
       ...(options.args !== undefined ? { args: options.args } : {}),
-      ...(options.stdinText !== undefined
-        ? { stdinText: options.stdinText }
-        : {}),
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
       ...(options.cfcInputLabels !== undefined
         ? { cfcInputLabels: options.cfcInputLabels }
@@ -3214,6 +3297,7 @@ export class CfHarnessEngine {
   ) {
     const researchTaskCfcLabel = this.#researchTaskCfcLabel();
     const browsingAgentRunner = this.#browsingAgentRunner;
+    const webFetchRecordPath = this.config.webFetchRecordPath;
     return {
       runId: this.#runState.runId,
       cfcEnforcementMode: this.#runState.cfcEnforcementMode,
@@ -3402,6 +3486,12 @@ export class CfHarnessEngine {
       ) => {
         await this.recordSkillScriptExecution(execution);
       },
+      ...(webFetchRecordPath !== undefined
+        ? {
+          recordWebFetchPicture: (record: WebFetchPictureRecord) =>
+            this.#recordWebFetchPicture(webFetchRecordPath, record),
+        }
+        : {}),
       ...(this.artifactStore?.writeAcquiredSkillScript !== undefined
         ? {
           materializeAcquiredSkill: (
@@ -3422,7 +3512,7 @@ export class CfHarnessEngine {
         command?: string;
         argv?: readonly string[];
         args?: readonly string[];
-        stdinText?: string;
+        stdin?: string | Uint8Array;
         env?: Record<string, string>;
         cfcInputLabels?: CfcLabelView;
         cfcInputLabelPaths?: readonly HarnessCfcInvocationInputLabelPath[];

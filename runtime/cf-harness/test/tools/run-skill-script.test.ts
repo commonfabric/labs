@@ -551,7 +551,7 @@ describe("run-skill-script", () => {
         const output = await run({ path: "scripts/a.ts", args: ["x"] });
 
         expect(output.argv).toEqual(["deno", "run", "-", "x"]);
-        expect(sandbox.calls[0]?.stdinText).toBe("console.log(1);\n");
+        expect(sandbox.calls[0]?.stdin).toBe("console.log(1);\n");
       });
 
       it("runs a script with no permission flags when its shebang does not run Deno", async () => {
@@ -651,7 +651,7 @@ describe("run-skill-script", () => {
 
         expect(output.error).toBeUndefined();
         expect(output.status).toBe("executed");
-        expect(sandbox.calls[0]?.stdinText).toBe(source);
+        expect(sandbox.calls[0]?.stdin).toBe(source);
       });
 
       it("runs a script whose only import is inside a block comment left open", async () => {
@@ -672,7 +672,7 @@ describe("run-skill-script", () => {
 
         expect(output.runtime).toBe("shebang");
         expect(output.argv).toEqual(["bash", "-s", "--", "one"]);
-        expect(sandbox.calls[0]?.stdinText).toBe(source);
+        expect(sandbox.calls[0]?.stdin).toBe(source);
       });
 
       it("returns `unsupported_runtime` for interpreters other than a bare Bash", async () => {
@@ -798,7 +798,7 @@ describe("run-skill-script", () => {
           sealedSandboxRuntime: () => sealed,
         });
         expect(output.status).toBe("executed");
-        expect(sealed.calls.map((call) => call.stdinText)).toEqual([
+        expect(sealed.calls.map((call) => call.stdin)).toEqual([
           "console.log(1);\n",
         ]);
         expect(sandbox.calls).toEqual([]);

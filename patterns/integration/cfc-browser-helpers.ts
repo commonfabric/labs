@@ -925,7 +925,9 @@ export async function readCfInputValue(
  * cell controller; that method runs the pending callback at once rather than
  * waiting the timer out. Without the blur the write waits out the debounce
  * instead, which a caller clicking a submit control on the next line does not
- * wait for.
+ * wait for. The blur issues the write and does not wait for it to land, so a
+ * handler behind such a control that reads the bound cell can still run before
+ * the write has, and read what the cell held before.
  *
  * There is no `commit()` to call on this host: `cf-input` declares one and
  * `cf-textarea` does not.

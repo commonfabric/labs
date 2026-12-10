@@ -491,7 +491,9 @@ describe("hash-conformance", () => {
       expect(entry.requires).toEqual({ propertyCount: count });
     });
 
-    it("returns entries requiring the length of a symbol's key and a depth past their floors", () => {
+    it("returns entries requiring a depth past its floor, and nothing for a symbol's key past its limit", () => {
+      // A key past the `fvj1:` format's limit has no text, so a patch puts it,
+      // and hashing it asks nothing of a reader's guarantees.
       const floors = SIZE_FLOORS_FOR_TESTING_ONLY;
       const key = "x".repeat(floors.symbolKeyLength + 1);
       const deep = () => {
@@ -508,8 +510,11 @@ describe("hash-conformance", () => {
         ]),
       ).cases;
 
+      expect(entries[0].patches).toEqual([
+        { at: [], put: { registeredSymbol: key } },
+      ]);
       expect(entries.map((entry: FixtureEntry) => entry.requires)).toEqual([
-        { symbolKeyLength: floors.symbolKeyLength + 1 },
+        undefined,
         { depth: floors.depth + 1 },
       ]);
     });

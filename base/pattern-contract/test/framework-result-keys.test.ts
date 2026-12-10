@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 
 import {
+  ACTIVITY,
   CHIP_UI,
   FRAMEWORK_RESULT_KEYS,
   FS,
@@ -30,6 +31,7 @@ describe("framework-result-keys", () => {
       TESTS,
       VIEWS,
       SUGGESTIONS,
+      ACTIVITY,
     ]).toEqual([
       "$TYPE",
       "$NAME",
@@ -40,6 +42,7 @@ describe("framework-result-keys", () => {
       "$TESTS",
       "$VIEWS",
       "$SUGGESTIONS",
+      "$ACTIVITY",
     ]);
   });
 
@@ -57,6 +60,7 @@ describe("framework-result-keys", () => {
       "$TESTS",
       "$VIEWS",
       "$SUGGESTIONS",
+      "$ACTIVITY",
     ]);
   });
 });

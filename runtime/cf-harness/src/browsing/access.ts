@@ -10,6 +10,7 @@ import type {
 } from "../contracts/browser-host.ts";
 import type { BrowsingReceipt } from "../contracts/browsing-receipt.ts";
 import type { BrowsingStandingGrant } from "./agents.ts";
+import type { Need, NeedSchema } from "./needs.ts";
 import type { BrowsingScopeRecord } from "./scope-record.ts";
 import { BrowsingSessions } from "./sessions.ts";
 import type { TypedAnswerSchema } from "./typed-answer.ts";
@@ -97,6 +98,20 @@ export type BrowsingAccess =
     role: "consent-checker";
     sessions: BrowsingSessions;
     answer: BrowsingAnswerSlot;
+  }
+  | {
+    /**
+     * The finder answers with `{ found: true, value }` or with
+     * `{ found: false }`. `answer` accepts a value that fits its need's schema
+     * once code has brought it to its need's level, and records the value as
+     * the finder wrote it; `state_need` reduces and checks it again. Its
+     * slot's own schema is not used.
+     */
+    role: "finder";
+    sessions: BrowsingSessions;
+    answer: BrowsingAnswerSlot;
+    need: Need;
+    schema: NeedSchema;
   };
 
 /** What an embedder supplies for the main agent's browsing. */
@@ -129,7 +144,6 @@ export interface MainBrowsingInputs {
  * the words of the want the standing grant names. A job runs at most one
  * want, so more than one standing grant counts as none.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const mainBrowsingAccess = (
   host: HarnessBrowserHost,
   inputs: MainBrowsingInputs,

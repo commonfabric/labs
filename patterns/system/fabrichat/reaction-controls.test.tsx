@@ -33,6 +33,8 @@ import {
 import { FabriChatRoomCore } from "./room.tsx";
 import type { ChatProfile, ProfileCell } from "./schemas.tsx";
 
+type RoomArg = Parameters<typeof FabriChatRoomCore>[0];
+
 /** A profile and the gesture that attests its initializing actor. */
 interface ProfileFixture {
   /** The profile's live reference. */
@@ -87,26 +89,43 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
     message,
     kind: "group" as const,
     inThread: false,
-    composer: new Writable.perSession<ComposerState>({}),
+    composer: new Writable.perUser<ComposerState>({}),
     places: new Writable({}),
     cannotWrite: false,
-    rowFacts: {},
   };
+  // Each row is given what a room with the row's profile knows of its reader,
+  // as the room gives its own rows.
+  const unowned = new Writable<ChatProfile>({ name: "Unattested" });
+  const unresolved = new Writable<ChatProfile>();
   const row = FabriChatMessageRow({
     ...rowState,
     myProfile: selected.key("profile"),
+    viewer: FabriChatRoomCore(
+      {
+        messages,
+        myProfile: selected.key("profile"),
+        about: { kind: "group" },
+      } as RoomArg,
+    ).rowViewer,
   });
   const originalRow = FabriChatMessageRow({
     ...rowState,
     myProfile: setup.original.profile,
+    viewer: room.rowViewer,
   });
   const unownedRow = FabriChatMessageRow({
     ...rowState,
-    myProfile: new Writable<ChatProfile>({ name: "Unattested" }),
+    myProfile: unowned,
+    viewer: FabriChatRoomCore(
+      { messages, myProfile: unowned, about: { kind: "group" } } as RoomArg,
+    ).rowViewer,
   });
   const unresolvedRow = FabriChatMessageRow({
     ...rowState,
-    myProfile: new Writable<ChatProfile>(),
+    myProfile: unresolved,
+    viewer: FabriChatRoomCore(
+      { messages, myProfile: unresolved, about: { kind: "group" } } as RoomArg,
+    ).rowViewer,
   });
   return {
     [TESTS]: [
@@ -195,10 +214,16 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     myProfile: ownProfile.profile,
     kind: "group",
     inThread: false,
-    composer: new Writable.perSession<ComposerState>({}),
+    composer: new Writable.perUser<ComposerState>({}),
     places: new Writable({}),
     cannotWrite: false,
-    rowFacts: {},
+    viewer: FabriChatRoomCore(
+      {
+        messages,
+        myProfile: ownProfile.profile,
+        about: { kind: "group" },
+      } as RoomArg,
+    ).rowViewer,
   });
   return {
     [TESTS]: [

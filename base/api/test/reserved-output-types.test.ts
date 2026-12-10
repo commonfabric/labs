@@ -1,5 +1,8 @@
 import { expect } from "@std/expect";
 import type {
+  ACTIVITY as ACTIVITY_TYPE,
+  Activity,
+  AuthoredByCurrentUser,
   CHIP_UI as CHIP_UI_TYPE,
   FactoryInput,
   FS as FS_TYPE,
@@ -16,6 +19,7 @@ import type {
   VIEWS as VIEWS_TYPE,
   VNode,
   Writable,
+  WriteAuthorizedBy,
 } from "@commonfabric/api";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -36,6 +40,7 @@ declare const CHIP_UI: typeof CHIP_UI_TYPE;
 declare const FS: typeof FS_TYPE;
 declare const VIEWS: typeof VIEWS_TYPE;
 declare const SUGGESTIONS: typeof SUGGESTIONS_TYPE;
+declare const ACTIVITY: typeof ACTIVITY_TYPE;
 
 /**
  * A group of facts a host may draw natively, and the field offering it. The
@@ -64,6 +69,11 @@ declare const addItem: Stream<AddItemEvent>;
 declare const suggestionCell: Writable<Suggestion>;
 declare const readonlySuggestion: ReadonlyCell<Suggestion>;
 declare const reactiveSuggestions: FactoryInput<ReadonlyCell<Suggestion>[]>;
+/** A handler that reports what it did, named by the rows it may write. */
+declare const reportClaim: Stream<{ day: string }>;
+declare const activityRows: Writable<
+  AuthoredByCurrentUser<WriteAuthorizedBy<Activity, typeof reportClaim>>[]
+>;
 
 function reservedOutputTypeChecks() {
   // Every reserved key with a correct shape, beside the author's own field.
@@ -218,6 +228,20 @@ function reservedOutputTypeChecks() {
     payload: { name: "Cake" },
   };
 
+  // [ACTIVITY] holds rows the handler their type names pushed, labeled with
+  // whoever ran it.
+  const activityList = pattern(() => ({
+    [ACTIVITY]: activityRows,
+    count: 3,
+  }));
+
+  // A row holds the pattern's words and a time, so a bare string is not one.
+  const activityStrings = pattern(() => ({
+    // @ts-expect-error [ACTIVITY] holds Activity rows, not strings
+    [ACTIVITY]: ["claimed the Tuesday pickup"],
+    count: 3,
+  }));
+
   return {
     valid,
     reactive,
@@ -239,6 +263,8 @@ function reservedOutputTypeChecks() {
     reactiveSuggestionList,
     inlineSuggestions,
     badSuggestionAct,
+    activityList,
+    activityStrings,
   };
 }
 

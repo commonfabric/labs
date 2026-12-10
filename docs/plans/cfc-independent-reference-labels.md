@@ -333,14 +333,12 @@ and 3. What it leaves behind:
   template over a list's items, names no attempt and is no witness, at a
   reference slot or at a value, however trusted the declaring code
   (`asWitnessEvidence`, §15.4). The member sits beside the ones the
-  envelope's version defines
-  and is no version of its own, which is the second deviation from the first
-  draft's "bump to version 3": a version this build's predecessors do not
-  know makes every labeled document unreadable to them, where a member they
-  do not read leaves the document readable and is dropped by a writer that
-  rewrites the envelope without knowing it, which is the conservative
-  outcome (`docs/specs/cfc-stored-envelope.md`). Envelopes that hold no such
-  stamp are written byte for byte as before.
+  envelope's version defines and is no version of its own: a version this
+  build's predecessors do not know makes every labeled document unreadable
+  to them, where a member they do not read leaves the document readable and
+  is dropped by a writer that rewrites the envelope without knowing it,
+  which is the conservative outcome (`docs/specs/cfc-stored-envelope.md`).
+  Envelopes that hold no such stamp are written byte for byte as before.
 - A document stored before this stage is read as it stands and is not
   rewritten for it. Its link entries keep their atoms and the copies beneath
   them as conservative restrictions until the pointer at each slot is
@@ -464,9 +462,9 @@ What it carries that this plan reuses, lifted by hand:
 - the prose of its `docs/specs/cfc-references.md` as the seed of the live
   document that describes a link slot's label after stage 1.
 
-What it carries that this plan does not take: the version-3 envelope with a
-per-slot `referenceAcquisition` marker and the readiness classification built
-on it; refusing legacy references in a precise mode; the Home published
+What it carries that this plan does not take: an envelope version of its own
+with a per-slot `referenceAcquisition` marker and the readiness classification
+built on it; refusing legacy references in a precise mode; the Home published
 contract change and its migration protocol; worker acquisition tokens and the
 event dispatch-context version. Each of those follows from treating a legacy
 reference as unresolved rather than as a conservative restriction, which the
