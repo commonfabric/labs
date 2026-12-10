@@ -189,11 +189,11 @@ full owner of the space, able to change the ACL and to issue, list, and revoke
 invitations. The access is fixed by the issuer's signed `create` body and held
 by the service; neither the join link nor the redemption request carries it.
 Redemption only raises access: an identity that already holds the invited access
-or more keeps what it has. An identity the grant to every principal (`*`) admits
-holds no entry of its own, and so is no member of the space; redemption gives it
-one at the invited access where that grant is the invited access, and none where
-the grant is stronger, since an entry of its own would replace the grant's
-access.
+or more keeps what it has. An identity admitted only by the grant to every
+principal (`*`) holds no entry of its own, and so is no member of the space;
+redemption gives it one at the invited access where that grant is the invited
+access, and none where the grant is stronger, since an entry of its own would
+replace the grant's access.
 
 An invitation made for one person may carry a `suggestedProfile`: the name, and
 optionally the picture, its issuer knows that person by, for the person to keep,
