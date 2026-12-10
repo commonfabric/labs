@@ -133,7 +133,11 @@ screen. A defect in any layer shows here, at a size where it can be found.
   if a count requires it.
 - **Tests.** A subscriber that applies every delta holds exactly what a
   fresh read returns, after each event of M3.1's sequences. Viewers of one
-  label class share one computation.
+  viewer class, as VIEW-52 defines it, share one computation of the tally
+  window. A viewer's own mark is a query with the viewer as its parameter
+  (VIEW-61), read from that viewer's rows, and is shared with nobody: two
+  viewers of one viewer class who cast different marks each receive their
+  own mark and never the other's.
 - **Done when.** Three subscribers converge after every event.
 
 ### M3.6 A minimal server host
@@ -190,8 +194,11 @@ screen. A defect in any layer shows here, at a size where it can be found.
 - The four shared-edit targets hold at median and at the 95th percentile.
 - The three server rows hold, and their counts hold at 100, 1,000, and
   10,000 rows of unrelated history.
-- Rows written per vote equal the handler's own writes plus one log record,
-  with index and change-index entries counted apart.
+- For a vote committed alone, rows written to relation tables equal the
+  handler's own writes, and beside them the commit writes the one log
+  record of its batch and the vote's `events` row, with index and
+  change-index entries counted apart. For a burst, the count is taken for
+  the batch as a whole (T-STORE-2).
 - No figure is more than five times its floor, or the cause is recorded.
 - The record states what the slice does not exercise: no compiler, one
   space, one server, one hand-written template.

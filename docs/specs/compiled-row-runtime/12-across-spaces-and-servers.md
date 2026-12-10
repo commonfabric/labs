@@ -154,8 +154,11 @@ struct Lease {
   row the grant does not cover.
 - **XSPACE-21.** A lease is signed with a key its holder cannot derive. The
   mirror verifies the signature when a lease is installed and at each
-  extension, and each read checks the stored expiry against the reading
-  server's clock less a stated allowance for skew.
+  extension. A read is served only while the reading server's clock, plus
+  a stated allowance for skew, is before the stored expiry. A reading
+  server whose clock trails the source's by the whole allowance therefore
+  stops at or before the expiry on the source's clock, and never after
+  it.
 - **XSPACE-22.** The source maintains the exported projection as a view
   whose consumer is the mirror, and pushes each committed change with its
   rows and their labels. Applying a change needs no call back to the source.
@@ -367,7 +370,9 @@ Label identifiers are local to a space
   than the grant's grantee, for an export the grant does not name, and with
   a ceiling wider than the grant's, are each refused, and the reading server
   receives no row. A lease whose signature or expiry was altered is not
-  used. A request with no viewer proof is refused.
+  used. A request with no viewer proof is refused. With the reading
+  server's clock behind the source's by the whole skew allowance, a read
+  made when the source's clock reaches the expiry is unavailable.
 - **T-XSPACE-8. Revocation.** Over a socket with 25 ms of delay each way: a
   read during the delay, a pushed change that arrives after the revocation,
   and a revocation message that is dropped. In each case the reader is shown

@@ -103,9 +103,11 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   were found.
 - **STORE-6.** The plan declares the indexes: one for each key a view
   selects or orders on, one inverse index for each reference column, and one
-  on the owner column. Every index is led by the label class, so a viewer's
-  read seeks once per class the viewer may read and never reads an index
-  entry of a class that is withheld from it.
+  on the owner column. Each of these is led by the label class, so a
+  viewer's read seeks once per class the viewer may read and never reads an
+  index entry of a class that is withheld from it. The partial index on
+  `expiry` is the one index with no label class. Only the engine's expiry
+  sweep reads it (VIEW-38), and no viewer's read does.
 - **STORE-7.** A field's value is stored once per row version: in its
   column or in the packed column, never both. No index stores a copy of the
   row.
@@ -570,8 +572,11 @@ after the database is closed and reopened.
   as one batch and one at a time. The rows, labels, refusals, outcomes, and
   rule firings are identical.
 - **T-STORE-2. Counts at commit.** One hundred queued events perform one
-  transaction and one sync. Rows written per event equal the handler's own
-  writes plus the batch's one log record. Bytes written per row change are
+  transaction and one sync. The count is taken for the batch as a whole:
+  the rows it writes to relation tables equal the sum of its handlers' own
+  writes, and beside them it writes one log record in all and one `events`
+  row for each event. Index entries and change-index entries are counted
+  apart. Bytes written per row change are
   reported as STORE-33 says, from the binding's counters. No table outside
   STORE-26 is written.
 - **T-STORE-3. Partitions.** An event that writes a space-partition row
@@ -594,7 +599,8 @@ after the database is closed and reopened.
   reaches stable media. On macOS the pragmas of STORE-50 are set on every
   connection.
 - **T-STORE-8. Bounded log.** The write-ahead log stays under its bound
-  across 100,000 commits with readers active.
+  across 100,000 commits, with read transactions of the length a request
+  takes (STORE-53) open on other connections throughout.
 - **T-STORE-9. Window reads.** A window of 50 through an index reads a
   number of rows and pages proportional to 50 at 100, 1,000, and 10,000
   rows, and decodes no row it does not return.

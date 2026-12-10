@@ -87,7 +87,10 @@ M1.5. M1.9 needs all of them.
 - **Rules.** Each value carries a label. Each run has one branch label that
   only grows. A result, a write, an outbox entry, and a fault each carry
   it. It is written for clarity and not for speed, and it shares no code
-  with the executor beyond the `ir` and `oplib` crates.
+  with the executor beyond the `ir`, `oplib`, and `kernel` crates. It joins
+  labels and decides flows by calling the kernel, and holds no join or
+  lattice of its own. Until M1.7 has merged the join, the tests that
+  depend on one wait.
 - **Tests.** T-LABEL-1 on generated functions: an early return, an
   assignment in one arm, an assertion, and fuel, each depending on a value
   the caller may not read.
@@ -101,12 +104,18 @@ M1.5. M1.9 needs all of them.
 - **Rules.** It is written from the specification and not from a compiler.
   It checks a whole plan: row types across query edges, field identifiers
   against stored slots, the origin of every reference, and that each
-  handler's declared reads, writes, and effects cover its body. Where it
+  handler's declared reads, writes, creations, removals, sent events,
+  effects, and reads of context values cover its body and the body of
+  every function it calls, with the fields it writes through each
+  reference it takes (CORE-41, CORE-42, PLAN-45). A function that is not a
+  handler declares none of these. Where it
   does not yet check a label derivation, it marks the function so that its
   labels are computed dynamically.
 - **Tests.** A mutation suite: for each check, a valid plan with one
-  mutation that breaks that check is rejected for that reason. T-DATA-3.
-  T-LABEL-8.
+  mutation that breaks that check is rejected for that reason. It includes
+  one mutation each for an undeclared write, creation, removal, sent event,
+  effect, and read of a context value, placed in the handler's body and
+  again in a helper two calls down. T-DATA-3. T-LABEL-8.
 
 ### M1.6 The correspondence gate for Rust
 

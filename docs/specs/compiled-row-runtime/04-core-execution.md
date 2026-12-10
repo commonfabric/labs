@@ -261,8 +261,9 @@ source.
 - **CORE-41.** A function that is not a handler contains no write, no
   creation, no outbox entry, no sent event, no read of time, and no draw of
   entropy.
-- **CORE-42.** A handler's declared reads, writes, creations, sent events,
-  and effects cover its body and the bodies of every function it calls. The
+- **CORE-42.** A handler's declared reads, writes, creations, removals,
+  sent events, effects, and context values cover its body and the bodies of
+  every function it calls (PLAN-45). The
   fields it writes through each reference it takes are declared
   (LABEL-45).
 - **CORE-43.** A view's declared inputs cover every relation that its
@@ -564,8 +565,9 @@ part of the execution profile.
 ### The four tests
 
 Four tests hold the compiler, the executor, and every optimization to the
-reference. [Verification](14-verification.md) owns their harnesses and
-lists what each must cover. All four use one differential harness.
+reference. They are the four of the six tests in
+[Verification](14-verification.md) that concern the core alone.
+Verification owns their harnesses and lists what each must cover. All four use one differential harness.
 
 **The differential harness.** It generates typed functions of the
 representation, runs each in the reference interpreter and in the executor

@@ -170,7 +170,7 @@ written.
    import inputs.
 4. It compares labels and gives a verdict.
 5. It compares what the two engines show.
-6. It sets the engine mark.
+6. It sets the engine mark, as LIFE-54 orders it for a space in use.
 
 - **LIFE-26.** The importer reads real databases of today's runtime. Its
   types are the existing store's types, and its tests run against copies of
@@ -273,6 +273,20 @@ and a case that shows it:
   import tool reports, for a set of spaces to import, every link that would
   cross engines afterward, and the set is widened until the report is
   empty.
+- **LIFE-54.** A space that is in use moves in this order. Today's runtime
+  stops admitting events for the space, runs every event it has admitted
+  to an outcome, and syncs. The importer reads a copy taken at that
+  position, so the import holds every committed event and no other. The
+  equivalence check of LIFE-35 runs. The directory then sets the engine
+  mark and changes which engine answers for the space, in one transaction.
+  An event that arrives between the stop and the switch is refused with an
+  outcome that tells the client to send it again. If the import or the
+  check fails, admission resumes on today's runtime and the mark is not
+  set.
+- **LIFE-55.** After the mark is set, a space does not move back. The
+  original database is kept, unwritten, for a stated period, and is used
+  only for comparison. A defect found after the switch is repaired on this
+  engine, by a new plan or by a recovery (LIFE-24).
 
 ### Tools
 
@@ -306,7 +320,7 @@ and a case that shows it:
 | Readiness is counted per accepted callback and not per whole pattern | LIFE-44 | T-LIFE-9 | B-136 |
 | An importer and the live handlers produce different rows from the same events | LIFE-37 | T-LIFE-7 | B-137 |
 | An import leaves a sequence where the next value collides with an imported one | LIFE-32, and system-minted identity (D5) | T-LIFE-7 | B-138, A-023 |
-| A value shaped like a capability is imported as one | LIFE-30, LIFE-47 | T-LIFE-6 | B-139 |
+| A value shaped like a capability is imported as one | LIFE-30 | T-LIFE-6 | B-139 |
 | A label comparison with no baseline accepts a downgrade | LIFE-33 | T-LIFE-6 | B-140 |
 | A bridge emits an address the old reference parser refuses | LIFE-47, LIFE-52 | T-LIFE-11 | B-141 |
 | A fingerprint maps two different values to one | LIFE-31 | T-LIFE-6 | B-142 |
@@ -377,7 +391,11 @@ and a case that shows it:
   parser.
 - **T-LIFE-12. Engine mark.** A link from an imported space to a space not
   yet imported reads as unavailable, and the import tool listed it
-  beforehand.
+  beforehand. A space is moved while a client sends events: every event
+  admitted before the stop is in the import, an event sent between the
+  stop and the switch runs once, on the new engine, and no event runs on
+  both. A move whose check fails leaves the space served by today's
+  runtime with no mark set. After a mark is set, no command clears it.
 
 ## Interfaces to other modules
 

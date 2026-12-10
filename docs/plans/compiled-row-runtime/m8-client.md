@@ -62,8 +62,10 @@ M8.7 last.
 
 ### M8.4 Pending events
 
-- [ ] **Goal.** Every handler runs locally in the core on a gesture, its
-      writes are shown as pending, and the server's outcome replaces them.
+- [ ] **Goal.** A handler whose lookups the client holds runs locally in
+      the core on a gesture, its writes are shown as pending, and the
+      server's outcome replaces them. Any other event is sent and shown as
+      in flight until the server's frame arrives (CLIENT-49, CLIENT-50).
 - **Read first.** Client and rendering: "Pending events".
 - **Files owned.** `runtime/row-client/src/pending/`.
 - **Rules.** The local run uses the same plan and the same core as the
@@ -93,6 +95,10 @@ M8.7 last.
   Labels and policy: LABEL-25 to LABEL-28.
 - **Files owned.** `runtime/row-client/src/trusted/` and the matching
   checks in `runtime/core/kernel/`, under the correspondence gate.
+- **Tests.** T-CLIENT-16, in a browser: a guest that tries to fetch a URL
+  is blocked by the browser. After a confidential value is delivered to a
+  guest, a message from it to a less restricted destination is refused. A
+  guest that sends events faster than the cap is held to the cap.
 
 ### M8.7 The figures
 
@@ -105,4 +111,5 @@ M8.7 last.
 - M8.1 passes.
 - Every end-to-end target holds on compiled patterns in browsers.
 - The WebAssembly build is within its size and start budget.
-- M8.6 is merged, or recorded as waiting for its rulings.
+- M8.6 is merged with T-CLIENT-16 passing in a browser, or recorded as
+  waiting for its rulings.

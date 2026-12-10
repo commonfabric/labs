@@ -40,15 +40,27 @@ M10.6 last.
 - **Tests to write.**
   - A mirror read equals a direct read of the source at the mirror's
     position, for each viewer class.
+  - A parked view over a mirror is not returned as current after the
+    mirror's position advances (VIEW-31, VIEW-32).
   - A server that presents no valid proof of its identity gets nothing. A
     lease names its grantee and resource, and another server cannot use it.
-  - A revocation sent while a read, a pushed delta, or a fenced commit is
-    in flight: the read after the revocation is acknowledged is refused,
-    and a commit that relied on the revoked grant does not commit.
-  - A lease that expires without renewal makes the mirror unreadable, and
-    the reader sees a refusal and not stale rows.
-  - A refusal, a missing source, and an unreachable server reach the reader
-    as three different results, none of them empty.
+  - A revocation sent while a read or a pushed delta is in flight: after
+    the revocation is acknowledged the reader is shown nothing from the
+    mirror, a delta that arrives afterward is discarded, and a view over
+    the mirror is computed again as unavailable.
+  - A revocation that races a fenced commit, in both orders. A commit
+    whose confirmed position precedes the revocation is admitted. A commit
+    that would be confirmed after the revocation is refused (T-XSPACE-9).
+  - A lease that expires without renewal removes the mirror's rows, and the
+    reader sees the source as unavailable and not stale rows. With the
+    reading server's clock set behind the source's by the whole skew
+    allowance, no read succeeds after the source's clock passes the
+    lease's expiry (XSPACE-21).
+  - A source that refuses reaches the reader as a refusal. A missing
+    binding, a space that does not exist, a lapsed lease, and an
+    unreachable server each reach the reader as unavailable. Neither result
+    is zero rows, and the reader can tell a refusal from unavailable
+    (XSPACE-1, T-XSPACE-1).
   - A read across 20 remote spaces sends its requests concurrently, counted
     at the proxy.
   - Per-field integrity and provenance survive the crossing.
@@ -76,8 +88,10 @@ M10.6 last.
 - **Read first.** Across spaces and servers: "Pushdown", "Contracts at
   binding", "Labels across a boundary".
 - **Files owned.** `runtime/core/exec/src/remote/`.
-- **Tests.** Records and bytes crossing for a query with two matches over
-  10,000 rows are proportional to two, counted at the proxy.
+- **Tests.** T-XSPACE-4. With two matching rows held fixed, the same bound
+  query runs against a source of 100 rows and of 10,000 rows. Rows read at
+  the source, records crossing, and bytes on the wire, counted at the
+  proxy, are the same at both sizes.
 
 ### M10.4 Mirrors and leases
 

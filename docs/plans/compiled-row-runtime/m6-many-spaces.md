@@ -40,7 +40,8 @@ time. M6.6 needs all of them.
   - A read through a binding into another space equals a direct read of
     that space at the same position, for each viewer class.
   - A refusal in the source reaches the reader as a refusal. A source that
-    does not exist reaches it as missing. Neither reads as empty.
+    does not exist reaches it as unavailable, the result XSPACE-1 names.
+    Neither reads as empty.
   - A field is matched by its permanent identifier. A source whose field
     order differs gives the same result.
   - A bound query with parameters reads, in the source, a number of rows
@@ -51,8 +52,14 @@ time. M6.6 needs all of them.
     space.
   - A rule in one space fired by a commit in another runs once per
     triggering change, under the rule's principal, within its budget.
-  - A commit to two spaces is applied to both or to neither after a crash
-    at each step.
+  - Two overlapped commits, A's batch and B's batch that names it as a
+    dependency, with a crash at each step: nothing of either is released
+    to a session, a sink, or another space before both are durable
+    (XSPACE-12). After recovery, B's batch is kept where A's durable
+    position reached the named position and is discarded from its prior
+    values where it did not, and A's durable batch stays (XSPACE-13). A
+    discard does not pass beyond one space (XSPACE-14). A rule whose batch
+    was discarded fires again, once, with an unused ingress identifier.
   - The recomputation test holds for a view that joins two spaces, across
     a park and a wake of either.
 - **Done when.** Each fails for the reason it states.
@@ -100,15 +107,24 @@ time. M6.6 needs all of them.
 
 ### M6.5 Threads and fairness
 
-- [ ] **Goal.** Spaces are assigned to sequencer threads. Reads run on
-      other threads against a durable root. One busy space does not delay
+- [ ] **Goal.** A space with queued work is one entry on a shared run
+      queue, and any space worker may take it. A flag on the space keeps two
+      workers from running it together, and no thread is dedicated to a
+      space (SERVER-1). One turn of a space is one batch, after which the
+      space goes to the back of the queue (SERVER-2). Reads run on other
+      threads against a durable root. One busy space does not delay
       another's commits beyond a stated bound.
 - **Read first.** Server host: "The process", "The sequencer's queue",
   "Faults".
 - **Files owned.** `runtime/core/server/src/runtime/`.
-- **Tests.** With one space under a sustained burst, another space's
-  single-event latency stays within a stated factor of its idle figure. A
-  fault in one space's handler leaves every other space serving.
+- **Tests.** T-SERVER-2: with 93 spaces open, one space is sent events
+  whose handlers use their whole fuel, without pause, and the 95th
+  percentile of a durable event in each other space stays within a stated
+  multiple of its value with the busy space idle. The test's second case,
+  with one space running a migration, needs
+  [M11](m11-lifecycle-and-rewrite.md) and is run there. A count shows that
+  the number of space workers does not grow with the number of open spaces.
+  A fault in one space's handler leaves every other space serving.
 
 ### M6.6 The figures, and Gate A's record
 

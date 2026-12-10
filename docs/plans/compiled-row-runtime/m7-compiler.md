@@ -43,9 +43,13 @@ counts a compiled plan has to match.
 - **Files owned.** `base/pattern-compiler/test/harness/`.
 - **Rules.** A lowering that meets a construct it does not handle fails
   with a diagnostic that names the construct and its location. The harness
-  has a fixture for every kind of expression and statement in the
-  language's definition, and fails if the lowering has a case with no
-  fixture.
+  has a fixture for every syntax kind of TypeScript and JSX, declarations
+  and JSX forms included, and for every member of the standard-library
+  types, as T-PLAN-1 requires. A fixture for a form inside the language
+  compiles and passes plain evaluation. A fixture for a form outside it
+  fails with an error of the stated class at the stated location. The
+  harness fails if a syntax kind, a library member, or a case of the
+  lowering has no fixture.
 - **Tests to write first.** A source with every helper renamed and every
   declaration reordered compiles to a plan with the same behavior. A source
   whose policy is given through an unresolved constant fails. An imported
@@ -58,9 +62,20 @@ counts a compiled plan has to match.
       statements, and policy types lower to the plan's relation, field, and
       policy sections.
 - **Files owned.** `base/pattern-compiler/src/lower/declarations/`.
-- **Rules.** Field identifiers are permanent and assigned by the compiler
-  from the recorded history of the pattern, never by position. A policy is
-  emitted in the portable policy representation or the compile fails.
+- **Read first.** Compiler and plan: "The lock", PLAN-8 to PLAN-12.
+- **Rules.** The identifier of a relation, a field, a site, and an export
+  comes from the pattern's committed lock and never from a position, a
+  name, a line, or a column. A declaration new to the lock gets an
+  identifier as PLAN-9 states. An identifier that has been in a lock is
+  never given to another declaration, and a removed declaration's
+  identifier stays in the lock as retired (PLAN-10). A compile that would
+  change the lock fails unless it is asked to update it (PLAN-11). A policy
+  is emitted in the portable policy representation or the compile fails.
+- **Tests.** T-PLAN-16 and T-LIFE-1: renaming a field without updating the
+  lock fails, with the lock updated stored rows read under the new name, a
+  removed field's identifier is not given to a new field, reformatting a
+  module changes no site, and a compiler change that would renumber an
+  unchanged pattern fails.
 
 ### M7.3 Expressions and derived values
 
@@ -125,13 +140,23 @@ counts a compiled plan has to match.
 
 - [ ] **Goal.** The four workload patterns compile from source, pass every
       meaning test their hand-written plans pass, and hold Gate A's targets.
-      The census reports, for every pattern in the tree, whether it
-      compiles.
+      The census runs the whole compiler over every pattern that
+      `deno task cfcheck` compiles and reports what PLAN-71 to PLAN-75
+      require.
 - **Role.** One implementer, and the measurer for the record.
+- **Read first.** Compiler and plan: "The census".
 - **Rules.** Each compiled plan's counts are printed beside the
   hand-written plan's. A compiled plan that reads more rows than the
   hand-written one is a finding against the compiler and not against the
-  source.
+  source. The census reports per module, and not one result per pattern:
+  accepted or rejected, each rejected construct by class, and the other
+  counts PLAN-74 lists. It counts each executable body exactly once,
+  nested ones included (PLAN-72). It fails when it is given no files, and
+  states which directories it read (PLAN-73). For each accepted module it
+  runs the plan verifier and the plain-evaluation test, so a module counts
+  as accepted only when its plan runs and agrees with its source
+  (PLAN-75).
+- **Tests.** T-PLAN-12.
 
 ## Gate
 
@@ -141,4 +166,6 @@ counts a compiled plan has to match.
   hand-written plans', or the record says which and why.
 - The compiler has no case that emits a placeholder, and the harness proves
   it by fixture.
-- The census is recorded.
+- The census is recorded, with its counts per module and per executable
+  body, and every module it counts as accepted passed the verifier and
+  plain evaluation.

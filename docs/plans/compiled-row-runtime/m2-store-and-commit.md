@@ -32,13 +32,20 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
 - **Files owned.** `runtime/core/store/src/schema/` and
   `runtime/core/store/src/binding/`.
 - **Rules.** The fields a plan selects, orders, or joins on are table
-  columns, and so are the label identifiers. Each index is led by the label
-  class. Each reference column has an inverse index. A sync reaches stable
-  media: on macOS the binding sets `fullfsync`. The write-ahead log is
-  checkpointed so that it stays bounded.
-- **Tests.** A window read uses the index and reads a number of rows
-  proportional to the rows returned, at three sizes. The write-ahead log
-  stays under a stated bound across 100,000 commits.
+  columns, and so are the label identifiers. Each index that answers a
+  viewer's read is led by the label class: the declared indexes, the
+  inverse index of each reference column, and the owner index. The partial
+  index on `expiry` is read only by the engine's expiry sweep and has no
+  label class (STORE-6). A sync reaches stable media: on macOS the binding
+  sets `fullfsync`. The write-ahead log is checkpointed so that it stays
+  bounded.
+- **Tests.** T-STORE-9: a window of 50 through an index reads a number of
+  rows and of pages proportional to 50 at 100, 1,000, and 10,000 rows, and
+  decodes no row it does not return, with rows and pages counted at the
+  binding and decodes counted at the decoder. T-STORE-8: the write-ahead
+  log stays under its stated bound across 100,000 commits while read
+  transactions of the length a request takes are open on other
+  connections throughout.
 
 ### M2.2 Events
 
@@ -65,9 +72,12 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
   nothing but its outcome. The log record holds the prior value of each row
   changed, and there is no second table of superseded rows.
 - **Tests.** A batch gives the same rows, labels, refusals, and outcomes as
-  the same events committed one at a time. Rows written per event equal the
-  handler's own writes plus the batch's one log record. One hundred queued
-  events perform one sync.
+  the same events committed one at a time. T-STORE-2, counted for the
+  whole batch: the rows a batch writes to relation tables equal the sum of
+  its handlers' own writes, and beside them the batch writes one log record
+  in all and one `events` row for each event. Index entries and
+  change-index entries are counted apart. One hundred queued events perform
+  one transaction and one sync.
 
 ### M2.4 The memory image
 
@@ -86,15 +96,20 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
 
 ### M2.5 The dictionary and the policies
 
-- [ ] **Goal.** Label identifiers, their atoms and clauses, and policies
-      are stored in the space's database and loaded on open.
+- [ ] **Goal.** Label identifiers, their atoms and clauses, policies, and
+      grants are stored in the space's database and loaded on open.
 - **Read first.**
   [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md):
   LABEL-1 to LABEL-8.
 - **Files owned.** `runtime/core/store/src/labels/`, with the kernel's
   in-memory form from M1.7.
 - **Tests.** T-LABEL-3. No identifier has a placeholder meaning after a
-  reopen.
+  reopen. T-STORE-11: a set of flow and clearance decisions that depend on
+  the dictionary, on a declared policy, and on a grant and a revocation is
+  taken, the database is closed and reopened, and every decision is the
+  same. A policy or a grant written in the same transaction as the first
+  row that uses it is present after a crash at that transaction's fault
+  points, or the row is absent too (STORE-12).
 
 ### M2.6 Parking and waking
 
@@ -103,9 +118,12 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
       needs.
 - **Read first.** Store and commit: parking and waking.
 - **Files owned.** `runtime/core/store/src/park/`.
-- **Tests.** After a park the process holds no memory for the space, by
-  measurement and not by a counter the store reports. A wake reads a number
-  of pages that is the same at three history sizes.
+- **Tests.** T-STORE-12. After a park the process holds no memory for the
+  space, by measurement and not by a counter the store reports, and no file
+  descriptor and no lock. A wake reads a number of pages that is the same
+  at three history sizes. A wake that is made to fail at each of its steps
+  leaves the space parked, with no lock held, no connection open, and
+  nothing in memory, and a retry succeeds (STORE-59).
 
 ### M2.7 Recovery
 
@@ -113,10 +131,16 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
       step of admission, of a batch, of a park, and of a checkpoint.
 - **Read first.** Store and commit: recovery.
 - **Files owned.** `runtime/core/store/tests/crash/` and the fault points.
-- **Tests.** For each fault point: the process is killed there, the
+- **Tests.** T-STORE-13. For each fault point of STORE-61, which include
+  each step of a park and a checkpoint: the process is killed there, the
   database is reopened, every acknowledged event is present, no
   unacknowledged event is half applied, and the next event gets a fresh
-  ingress identifier.
+  ingress identifier. After each reopen the positions in `meta` and
+  `partitions` equal those of the last record in `batch_log` (STORE-63),
+  and the space is either fully open or parked. The write-ahead log is cut
+  at every byte offset of its last frame, and every earlier commit is
+  readable. A complete frame that is corrupted is reported as an error and
+  is not skipped (STORE-62).
 
 ### M2.8 The store's figures
 
@@ -131,8 +155,9 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
 - Every test passes after a close and reopen as well as in a running
   process.
 - Every crash point recovers.
-- The counts hold: one transaction and one sync per batch, and rows written
-  per event equal the handler's writes plus one log record, with index and
-  change-index entries counted apart.
+- The counts hold for a batch as a whole: one transaction and one sync, rows
+  written to relation tables equal to the sum of the handlers' writes, one
+  log record for the batch, and one `events` row for each event, with index
+  and change-index entries counted apart.
 - The durable event and the wake are within five times their floors, or the
   cause is recorded.

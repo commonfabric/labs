@@ -42,7 +42,10 @@ the same number of rows to open as a room with 120.
 
 ### M5.1 Tests for composition
 
-- [ ] **Goal.** T-DATA-4 to T-DATA-14 exist and fail against M4's engine.
+- [ ] **Goal.** T-DATA-4 to T-DATA-21 exist. Those a package below names
+      fail against M4's engine. The others (T-DATA-4, T-DATA-5, T-DATA-13,
+      T-DATA-16, and T-DATA-19 to T-DATA-21) are written here too, and each
+      either fails or is recorded as already passing.
 - **Role.** Tester.
 - **Files owned.** `runtime/core/tests/composition/`.
 - **Tests to write.**
@@ -60,10 +63,12 @@ the same number of rows to open as a room with 120.
     an override each read the same as a stored field, and the reader's plan
     is the same in all three cases.
   - A bound input whose shape does not match is refused when it is bound.
-  - A refused or missing source reads as a refusal and never as an empty
-    result.
+  - A refused source reads as a refusal. A missing binding and a source
+    space that does not exist read as unavailable (XSPACE-1). An empty
+    source reads as empty. The reader tells the three apart (T-DATA-11).
   - A recursive shape with a cycle terminates and returns each row once.
-- **Done when.** Each fails for the reason it states.
+- **Done when.** Each test a package below names fails for the reason it
+  states, and the record lists which of the others already pass.
 
 ### M5.2 Instances and bindings
 
@@ -77,7 +82,7 @@ the same number of rows to open as a room with 120.
 - **Rules.** A bound query is evaluated at its source with the reader's
   parameters. Nothing is fetched whole and filtered at the reader. A field
   is matched by its permanent identifier and never by position.
-- **Tests.** T-DATA-9, T-DATA-10. A bound query over 10,000 rows with two
+- **Tests.** T-DATA-10, T-DATA-18. A bound query over 10,000 rows with two
   matches sends two rows, counted at the source.
 
 ### M5.3 State owned by a row
@@ -91,8 +96,8 @@ the same number of rows to open as a room with 120.
 - **Rules.** The owner of a derived element is traced to the stored rows it
   came from. A plan whose owner cannot be traced is refused by the
   verifier.
-- **Tests.** T-DATA-4 to T-DATA-6. Rows read to show 50 messages with state
-  are the same at 120 and 10,000 messages.
+- **Tests.** T-DATA-7, T-DATA-8, T-DATA-15. Rows read to show 50 messages
+  with state are the same at 120 and 10,000 messages.
 
 ### M5.4 Collections of instances
 
@@ -101,8 +106,8 @@ the same number of rows to open as a room with 120.
       plan and running one query per plan.
 - **Read first.** Data model: "Collections of instances".
 - **Files owned.** The grouped-read operator in `runtime/core/exec/`.
-- **Tests.** T-DATA-7. Queries run for a list of 50 elements of three plans
-  number three and not fifty.
+- **Tests.** T-DATA-6, T-DATA-12. Queries run for a list of 50 elements of
+  three plans number three and not fifty.
 
 ### M5.5 Where a value comes from
 
@@ -116,7 +121,7 @@ the same number of rows to open as a room with 120.
 - **Rules.** A reader declares nothing. A column with no override costs
   nothing more than a stored column. The first override of a column
   replans its readers and rebuilds its maintained views once.
-- **Tests.** T-DATA-8, T-DATA-11 to T-DATA-13. A relation with no overrides
+- **Tests.** T-DATA-9, T-DATA-11, T-DATA-14. A relation with no overrides
   reads the same number of rows as before this package. The first override
   of a column is followed by one rebuild, counted.
 
@@ -132,7 +137,7 @@ the same number of rows to open as a room with 120.
 - **Files owned.** The write-admission check in `runtime/core/kernel/`,
   under the correspondence gate, and the declaration check in
   `runtime/core/verify/`.
-- **Tests.** T-LABEL-14.
+- **Tests.** T-LABEL-14, T-DATA-17.
 
 ### M5.7 The room's plan and figures
 

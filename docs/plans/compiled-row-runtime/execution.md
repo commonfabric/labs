@@ -109,9 +109,16 @@ A subagent's statement that something works is not one of these.
 - One pull request per work package, into the milestone's integration
   branch, kept small enough to review.
 - The integration branch merges into `main` when the milestone's gate holds.
-  New code sits in new packages that nothing in production imports, so it
-  can merge without a flag until
-  [M12](m12-cutover.md).
+  New code sits in new packages and new files that nothing in production
+  imports, so it can merge without a flag until
+  [M12](m12-cutover.md). Three planned kinds of work touch existing
+  packages before then, and each stays out of production's reach. A
+  binding for an existing component ([M8](m8-client.md)) changes the
+  component only where today's renderer sees no difference. An adapter in a
+  tool ([M11](m11-lifecycle-and-rewrite.md)) is a new module that the tool
+  selects only for a space the directory marks as on this engine. A
+  rewritten pattern (M11) is a new file beside its original, and the
+  original stays the one today's runtime loads.
 - A new workspace package follows `.claude/rules/workspace-packages.md`.
 - Each pull request is reviewed through the `cf-review` skill before it is
   opened and again by a reviewer subagent after.
@@ -142,8 +149,10 @@ Every figure follows the rules in
 [Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#how-a-figure-is-taken).
 In practice:
 
-1. A milestone has one benchmark work package. It adds the milestone's
-   benchmarks to the one results script and adds nothing else.
+1. A milestone's benchmarks belong to the measurement lane. They may be
+   split over several work packages, each owning its own benchmark files.
+   Every one of them adds its benchmarks to the one results script, and a
+   benchmark work package changes no engine code.
 2. The measurer runs the script at the integration branch's head, on the
    reference machine, and writes a record under
    `docs/history/development/performance/` with the header that
@@ -182,7 +191,8 @@ Stop, report, and wait when any of these happens. Do not choose and go on.
 - A test from the failure-mode tables cannot be made to pass without
   changing what the specification says the system does.
 - A change would touch a package that production imports, before
-  [M12](m12-cutover.md).
+  [M12](m12-cutover.md), and is not one of the three planned kinds that
+  "Pull requests" lists.
 - Anything would be published, deployed, or run against a space that holds
   real data.
 

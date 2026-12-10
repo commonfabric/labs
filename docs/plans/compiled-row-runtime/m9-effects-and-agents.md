@@ -36,9 +36,19 @@ M9.5 and M9.6 need M9.4. M9.7 last.
 - **Tests to write.**
   - A request whose label does not flow to the sink's ceiling is never
     sent. The sink's record is empty.
+  - A request that passes the commit check and is then held before
+    dispatch: the sink's ceiling is tightened, the principal's grant is
+    revoked, the request expires, or it is canceled. In each case the
+    dispatcher's second check (EFFECT-11, step 2) stops it, and the sink's
+    record is empty.
   - A crash at each step between writing the outbox row and recording the
     response sends the request at most once to a sink that deduplicates by
-    key, and the response is recorded once.
+    key, with the same idempotency key each time, and the response is
+    recorded once.
+  - The same crashes against a sink that does not honor idempotency keys.
+    A restart that finds an attempt reserved and no egress record fences
+    the request, sends nothing again, shows it to the space's owner, and
+    records a response of kind `unknown` (EFFECT-12).
   - A derived request with no consumer sends nothing. With a consumer it
     sends once per distinct digest. Two viewers of one label class share
     one request.
@@ -71,23 +81,36 @@ M9.5 and M9.6 need M9.4. M9.7 last.
 - **Read first.** Effects and agents: "Sinks".
   `docs/development/DEPENDENCIES.md` before adding a dependency.
 - **Files owned.** `runtime/core/server/src/connectors/`.
-- **Rules.** A connector runs outside the core and passes bytes. Keys and
-  credentials are configuration and are never in a plan or a row.
+- **Rules.** A connector runs outside the core and passes bytes.
+  Credentials and API keys are configuration. The server host adds them at
+  the send step, and they are never in a plan or a row. An idempotency key
+  is not a credential: it is minted by the core, stored in the request's
+  row and in the attempt record (EFFECT-10, EFFECT-11), and sent again
+  unchanged after a crash.
 
 ### M9.4 Requests from derived values
 
 - [ ] **Goal.** A derived value that issues a request compiles to three
-      nodes: the request with its digest, a rule that writes an outbox row
-      when the request has a consumer and no response exists, and a
-      response relation keyed by instance, call site, and digest.
+      nodes: the request with its digest, a rule that fires when the
+      request has a consumer and no response row exists, and a response
+      relation. The rule writes a response row in state `pending` and the
+      outbox row in one commit, so a second firing finds the pending row
+      and enqueues nothing. A response row is keyed by the instance, the
+      call site, the digest, the label class of the request, and the
+      freshness bucket where the call site declares one.
 - **Needs.** The ruling.
 - **Read first.** Effects and agents: "Requests from derived values".
 - **Files owned.** The lowering in `base/pattern-compiler/` and the rule
   template in `runtime/core/exec/`.
 - **Rules.** Only a repeatable effect is admitted in derived position
   (D14). An effect that changes the world is issued from a handler. Who is
-  charged for a request that a view triggered is the owner's decision, and
-  nothing here assumes an answer.
+  charged for a request that a view triggered is configuration (EFFECT-53),
+  and a request with no payer configured is not issued.
+- **Tests.** Two viewers of different label classes whose requests have the
+  same payload hold two response rows, and neither reads the other's. A
+  call site with a freshness interval reads a new row when the bucket
+  changes. Demand that fires the rule twice before the response arrives
+  enqueues one request.
 
 ### M9.5 Streaming
 

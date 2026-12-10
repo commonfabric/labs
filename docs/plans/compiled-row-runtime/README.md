@@ -46,8 +46,11 @@ milestones 0 to 6.
       across spaces, and waking parked spaces.
 - [ ] **Gate A.** Every target in
       [Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
-      holds on hand-written plans, apart from the targets across servers. The
-      result is recorded, and a person decides whether the work continues.
+      holds on hand-written plans, apart from the targets across servers.
+      Those need a second server host and are decided at
+      [M10](m10-two-servers.md)'s gate, as the specification's gate says.
+      The result is recorded, and a person decides whether the work
+      continues.
 - [ ] [The language lane](language-lane.md), beside M0 to M6. The language
       survey, the strict checker, the static flow check with its diagnostics
       for patterns on today's runtime, and the language's definition. It
@@ -71,7 +74,7 @@ milestones 0 to 6.
 
 | Lane | Milestones | Needs |
 | --- | --- | --- |
-| Measurement | M0, then the benchmark work package of each milestone | Today's runtime, then each milestone's output |
+| Measurement | M0, then the benchmark work packages of each milestone | Today's runtime, then each milestone's output |
 | Core | M1, M2, M3, M4, M5, M6 in order | The lane's previous milestone |
 | Language | The language lane, then M7 | Nothing, then Gate A |
 | Client | The browser part of M3, then M8 | The entry points from M1 |
@@ -87,8 +90,11 @@ These come from
 [the lessons record](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md).
 [How to execute this plan](execution.md) gives the procedure for each.
 
-1. **One slice at a time.** A milestone's later work packages do not start
-   until its first slice passes its meaning tests and holds its targets.
+1. **One slice at a time.** In a milestone that builds a workload, which is
+   M3 and every milestone after it, the later work packages do not start
+   until the first slice passes its meaning tests and holds its targets.
+   M0, M1, M2, and the language lane build no workload. Their work packages
+   run in the order, and at the same time, that each of those files states.
 2. **Meaning before speed.** No latency is reported for a workload before the
    paired-worlds test, the recomputation test, and the batch test pass for
    it.

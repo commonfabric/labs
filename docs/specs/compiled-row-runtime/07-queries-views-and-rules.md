@@ -247,8 +247,8 @@ or a computed predicate, with the source row's labels.
   | The position of each mirror of another space the view reads | [Across spaces and servers](12-across-spaces-and-servers.md) |
 
 - **VIEW-32.** The plan verifier checks that the declared set covers every
-  read in the view's operators and functions, and rejects a plan whose set
-  omits one.
+  read in the view's operators and functions, and every other row of the
+  table that applies to the view, and rejects a plan whose set omits one.
 - **VIEW-33.** A viewer's time zone and locale are parameters of a query
   and not ambient state. Two viewers in different time zones read two
   parameter bindings of one view.
@@ -595,7 +595,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   permutation of the order its input changes arrive in.
 - **T-VIEW-13. The input set.** A plan whose declared input set omits a
   relation that one of the view's functions reads is rejected by the
-  verifier.
+  verifier. So is one that omits the next expiry where the rows read carry
+  one, or the position of a mirror the view reads.
 - **T-VIEW-14. Reordering.** Generated queries return the same result with
   each rewrite on and off. No plan choice scans a relation to count it.
 - **T-VIEW-15. Rules.** Per-occurrence firings of a batch equal those of
@@ -627,8 +628,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   the next delta reflect the revocation.
 - **T-VIEW-20. Time.** A view that reads the date changes at the bucket's
   edge with no write. A row with an expiry leaves every maintained window
-  that holds it at its expiry. Two viewers in different time zones do not
-  share a binding.
+  and every parked view that holds it at its expiry. Two viewers in
+  different time zones do not share a binding.
 
 ## Interfaces to other modules
 

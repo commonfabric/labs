@@ -19,7 +19,7 @@ not all end where the targets end.
 ## Work packages
 
 Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
-0.5 needs 0.1 and 0.2. 0.7 needs 0.6. 0.8 needs all of them.
+0.5 needs 0.1, 0.2, and 0.3. 0.7 needs 0.6. 0.8 needs all of them.
 
 ### M0.1 The harness runs under the target conditions
 
@@ -43,13 +43,18 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       runtime that starts at the gesture or navigation and ends when the
       stated viewers' screens show the result.
       [The vote-burst benchmark](../../../patterns/integration/lunch-poll-vote-burst.bench.ts)
-      runs at ten voters and ten options with server execution on, and ends
-      when the last browser shows the correct winner.
-- **Read first.** TGT-2, TGT-17, the "Workloads" table.
+      is the starting point for the vote and is not itself the control: it
+      drives worker clients with no browser and ends when the vote rows
+      arrive. The control runs ten voters and ten options with server
+      execution on, each viewer in its own browser, and its timer stops
+      when the last browser's rendered page shows the correct winner.
+- **Read first.** TGT-2, TGT-3, TGT-6, TGT-17, the "Workloads" table.
 - **Files owned.** The benchmark files under `patterns/integration/` for
   Lunch Poll, FabriChat, Home, and Topics.
-- **Tests.** Each scenario asserts the displayed result, and fails if the
-  display is wrong when its timer stops.
+- **Tests.** Each scenario asserts the displayed result, read from the
+  rendered page, and fails if the display is wrong when its timer stops.
+  T-TGT-8: each viewer is a distinct browser. T-TGT-7: a scenario yields
+  at least 300 samples before a 95th percentile is printed for it.
 - **Out of scope.** Fixing the product. A scenario that cannot run under the
   conditions is reported with its failure.
 - **Done when.** One scenario per row of the end-to-end table runs to its
@@ -85,16 +90,19 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Done when.** A pull request that touches only `runtime/core/` runs the
   Rust checks and no more of the existing lanes than its change requires.
 
-### M0.5 Controls recorded
+### M0.5 Controls measured
 
-- [ ] **Goal.** A record under `docs/history/development/performance/` holds
-      today's runtime's figure for every end-to-end target and every server
-      operation with a counterpart, at one commit, with median, 95th
-      percentile, and sample counts.
-- **Read first.** TGT-1, TGT-6, TGT-8, TGT-11, TGT-12.
+- [ ] **Goal.** Today's runtime's figure for every end-to-end target and
+      every server operation with a counterpart is taken at one commit,
+      with median, 95th percentile, and sample counts, by benchmarks that
+      the results script of M0.8 runs.
+- **Read first.** TGT-1, TGT-6, TGT-8, TGT-11, TGT-12, TGT-37.
 - **Role.** Measurer.
-- **Done when.** The record exists, is listed in `docs/history/INDEX.md`,
-  and says for each figure what it exercises and what it leaves out.
+- **Rules.** This package writes no record of its own. A figure is held in
+  one record (TGT-37), and for the controls that record is M0.8's.
+- **Done when.** Every control runs from one command under the stated
+  conditions, and the measurer has written, for each figure, what it
+  exercises and what it leaves out, in the form M0.8's record takes.
 
 ### M0.6 The reference machine
 
@@ -117,35 +125,86 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Read first.** "Floors", TGT-18 to TGT-20, and both "What the budgets
   leave" sections, whose arithmetic the floors test.
 - **Files owned.** `runtime/core/floors/`.
-- **Floors to write.** A 50-row window of 10,000 rows by an index, in
-  SQLite and in memory. A filter and a window as one pass over columns. A
-  two-hop walk over 2,000 rows by array index. A check of 1,000 label
-  identifiers against a memo table. One transaction that writes one row and
-  one log record, with one sync. One transaction that writes 100 rows and
-  one log record, with one sync. Opening a database file and reading the
-  pages for one indexed lookup. Loading 10,000 rows from SQLite into column
-  arrays. Minting 1,000 identifiers. Applying 50 row deltas to a list of
-  elements in a browser.
+- **Floors to write.**
+
+  | Floor | The operation, written by hand |
+  | --- | --- |
+  | F1 | A 50-row window of 10,000 rows by an index, in SQLite and in memory |
+  | F2 | A filter and a window as one pass over columns, over 200 rows and over 1,000 |
+  | F3 | A two-hop walk over 2,000 rows by array index, within one set of arrays and across two |
+  | F4 | A check of 1,000 label identifiers against a memo table |
+  | F5 | One event: a function that reads one row, looks up one pair of labels in the memo table, writes one row, and adjusts one tally |
+  | F6 | One transaction that writes one row and one log record, with one sync |
+  | F7 | One transaction that writes 100 rows and one log record, with one sync |
+  | F8 | Two transactions in two database files, each with one sync, the second started when the first is durable |
+  | F9 | Opening a database file and reading the pages for one indexed lookup, for one file and for 100 files in parallel |
+  | F10 | Loading 10,000 rows from SQLite into column arrays |
+  | F11 | Comparing two stored positions |
+  | F12 | Reading 50 entries by key range from an index of 10,000 entries and applying them to a 50-row window |
+  | F13 | One keyed lookup in each of 100 sets of arrays, on parallel threads |
+  | F14 | Minting 1,000 identifiers |
+  | F15 | Applying 50 row deltas to a list of elements in a browser |
+  | F16 | An empty request and response over the injected 50 ms round trip, between a browser and a server and between two server processes |
+
+- **The floor of each target.** Every row of the target tables has a floor
+  or a sum of floors (TGT-18). The results script prints the sum beside
+  the target and fails for a target row this table does not map.
+
+  | Target | Its floor |
+  | --- | --- |
+  | Cold open of an existing Home or room | F16 + F9 + F1 in SQLite + F15 |
+  | First-time Home creation | F16 + F14 + F7 + F15 |
+  | Shared edit, second viewer | F16 + F5 + F6 + F15 |
+  | Shared edit, local feedback | F5 in the WebAssembly build + F15 |
+  | Shared edit, durable confirmation | F16 + F5 + F6 |
+  | Shared edit, convergence | F16 + F5 + F6 + F15 |
+  | One event | F5 |
+  | One event through the durable commit | F5 + F6 |
+  | A burst of 100 concurrent events | 100 × F5 + F7 |
+  | A two-hop join or walk over 2,000 rows | F3 within one set of arrays |
+  | The CFC check of 800 reads and 200 writes | F4 |
+  | A 50-row window of a maintained view | F1 in memory |
+  | A board summary of about 200 rows | F2 over 200 rows |
+  | A parked view that has not changed | F11 |
+  | A parked view brought up to date with 50 changes | F12 |
+  | A cold view read once over 1,000 rows | F2 over 1,000 rows |
+  | Waking a space parked on disk | F9 for one file + F1 in SQLite |
+  | A join across two spaces | F3 across two sets of arrays |
+  | A rule fired across spaces, through both commits | 2 × F5 + F8 |
+  | A summary from 100 spaces in parallel | F13 |
+  | The same with all 100 spaces parked | F9 for 100 files |
+  | A read from a mirror under a current lease | F1 in memory |
+  | A write on a remote server, until a local view is updated and committed | Half of F16 between servers + F5 + F6 |
+  | A read that reaches 1 to 20 remote spaces | F16 between servers + F13 over 20 |
+  | The same with the remote spaces parked | F16 between servers + F9 for 20 files |
+  | A commit that depends on remote state being current | F16 between servers + F5 + F6 |
+
 - **Tests.** Each floor asserts its own result against a naive computation.
 - **Done when.** Each floor reports a median and a 95th percentile from at
-  least 300 samples.
+  least 300 samples, and every target row has its floor in the table
+  above.
 
 ### M0.8 The results script, and the M0 record
 
 - [ ] **Goal.** One script runs every control and every floor at one commit
       and writes one table. The milestone's record is that table with its
-      notes.
-- **Read first.** TGT-11, TGT-12, T-TGT-1.
+      notes, and it is the one record that holds M0's figures (TGT-37).
+- **Read first.** TGT-11, TGT-12, TGT-37, T-TGT-1.
 - **Files owned.** The results script and its output format.
-- **Tests.** T-TGT-1: the script fails if a target row lacks a floor, or
-  lacks a control where one exists.
-- **Done when.** The record is written and indexed.
+- **Tests.** T-TGT-1: the script fails if a target row lacks a floor or
+  its sum of floors from M0.7's table, lacks a control where one exists,
+  or lacks its counts. A row for today's runtime carries the counts that
+  runtime can report, and names each count it cannot.
+- **Done when.** The record is under
+  `docs/history/development/performance/`, is listed in
+  `docs/history/INDEX.md`, and says for each figure what it exercises and
+  what it leaves out.
 
 ## Gate
 
 - Every end-to-end target has a control under the stated conditions, and
   every server target has a control or a recorded reason.
-- Every read and write target has a floor.
+- Every target has a floor or a stated sum of floors, by M0.7's table.
 - The reference machine is chosen and its sync is verified.
 - The owner has read the floors against the targets. A target whose floor
   already misses it is changed in the specification, or the design that

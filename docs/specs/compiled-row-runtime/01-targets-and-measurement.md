@@ -332,7 +332,10 @@ transaction with one sync.
 
 - **TGT-18.** Every read and write target has a floor, run to a median and a
   95th percentile in the native build and, for what a browser does, in the
-  WebAssembly build.
+  WebAssembly build. A target that combines operations, such as a cold open
+  or a read across servers, has as its floor a stated sum of the floors of
+  its parts and of its injected round trips. The implementation plan holds
+  the table that maps every target to its floors.
 - **TGT-19.** Every engine figure is printed beside its floor.
 - **TGT-20.** An engine figure more than five times its floor is investigated
   before anything is built on it. A target missed while its counts of work
@@ -390,7 +393,7 @@ same way a latency is.
 
 | Operation | Count that is fixed |
 | --- | --- |
-| Any event | Rows written equal the handler's own writes plus one batch log record. Index entries and change-index entries are counted apart and are proportional to the rows written. |
+| Any event | Counted for its batch as a whole: rows written to relation tables equal the sum of the handlers' own writes, and beside them the batch writes one log record in all and one `events` row for each event. Index entries and change-index entries are counted apart and are proportional to the rows written. |
 | A batch | One database transaction and one sync |
 | A read of a window | Rows read are proportional to the rows returned |
 | A parked view that is current | No row read |
@@ -417,8 +420,10 @@ several times as long, and a figure taken there is reported as not durable.
 
 ## The gate
 
-Work after the first milestone starts only if all of these hold. The
-implementation plan says which milestone each condition closes.
+Work past Gate A of
+[the implementation plan](../../plans/compiled-row-runtime/README.md), which
+follows the milestone for many spaces, starts only if all of these hold. The
+plan says which milestone each condition closes.
 
 - The recomputing evaluator and the incremental one agree on every workload,
   the paired-worlds test finds no observation that differs, a batch agrees
@@ -427,7 +432,11 @@ implementation plan says which milestone each condition closes.
 - For every read target, the read after a write and another viewer's first
   read hold it as well as the repeated read does.
 - Every target in this module holds at median and at the 95th percentile,
-  under the stated conditions.
+  under the stated conditions. The targets across servers need a second
+  server host, which is built later than the rest. They are decided at the
+  gate of the milestone that builds it, and nothing that depends on a
+  second server is built before that gate holds. Every other target is
+  decided at the plan's Gate A.
 - Each target holds as unrelated history grows by a factor of ten and of one
   hundred with the visible window fixed.
 - Every count of work holds under TGT-21.
@@ -480,8 +489,8 @@ separately. The implementation plan's attribution step measures this.
 ## Tests
 
 - **T-TGT-1.** The results script runs every benchmark at one commit and
-  writes one table. It fails if a row lacks a floor, a control where one
-  exists, or its counts.
+  writes one table. It fails if a row lacks a floor or its stated sum of
+  floors, a control where one exists, or its counts.
 - **T-TGT-2.** For each read benchmark, the harness asserts that the sample
   set contains first reads, reads after a write, and reads by another viewer,
   and reports them separately.

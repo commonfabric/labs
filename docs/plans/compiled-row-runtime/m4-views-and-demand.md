@@ -31,8 +31,11 @@ answers differently.
 
 1. M4.1 extends the recomputation harness first.
 2. M4.2 to M4.6 own different modules and run at the same time.
-3. M4.7 is done per operator, only where M4.8's counts show a need.
-4. M4.8 takes the figures, before and after each change of M4.7.
+3. M4.8 writes the board's plan and takes a first set of counts and
+   figures on the engine as M4.2 to M4.6 leave it.
+4. M4.7 is done per operator, only where those counts show a need. M4.8's
+   counts are taken again after each change of M4.7, and its final figures
+   after the last.
 
 ## Work packages
 
@@ -41,15 +44,18 @@ answers differently.
 - [ ] **Goal.** The recomputation test of
       [Verification](../../specs/compiled-row-runtime/14-verification.md)
       runs for any view in a plan: after every event of a generated
-      sequence, the view's rows, order, and labels equal the recomputing
-      evaluator's, for every viewer class.
+      sequence, the view's rows, order, labels, and refusals equal the
+      recomputing evaluator's, for every viewer class (T-VIEW-1).
 - **Role.** Tester.
 - **Files owned.** `runtime/core/tests/recompute/`.
 - **Rules.** Sequences include inserts, updates that move a row across a
   window's edge, deletes, a write to a relation the view reads only through
-  a reference, a grant and a revocation, a park and a wake at every point,
-  a date change, and more rows than any window holds. Sizes include one
-  more than each bound the implementation has.
+  a reference, a change of a row's label, a grant and a revocation, an
+  expiry, a second viewer of a served class arriving, a park and a wake at
+  every point, a restart, a date change, and more rows than any window
+  holds. Sizes include one more than each bound the implementation has. A
+  read the recomputing evaluator refuses for a viewer class is a refusal in
+  the faster form too, and a returned row in its place fails the test.
 - **Tests to write first.** A top-1 window over 257 rows after 256 of them
   are lowered and the space is parked and woken. A per-user list after a
   membership row it reads through a reference is added. A grouped count
@@ -94,28 +100,42 @@ answers differently.
       everything each view depends on: every relation an operator or a
       function reads, directly or through a reference or a binding; the
       override marks of those columns; the policy and grant positions where
-      access decides membership; and the time bucket where the view reads
-      one.
+      access decides membership; the time bucket where the view reads one;
+      the next expiry among the rows read; and the position of each mirror
+      of another space the view reads. This is the whole table of VIEW-31.
 - **Read first.** Queries, views, and rules: a view's inputs, invalidation.
 - **Files owned.** The input-set check in `runtime/core/verify/` and the
   invalidation module in `runtime/core/exec/`.
 - **Rules.** A parked view records one position per member of the set. A
   write to any member is considered, by key range where the operator has
   one.
-- **Tests.** M4.1's membership case. A plan whose declared set omits a
-  relation one of its functions reads is rejected by the verifier.
+- **Tests.** M4.1's membership case. T-VIEW-13: a plan whose declared set
+  omits a relation one of its functions reads is rejected by the verifier,
+  and so is one that omits the expiry of rows that carry one or the
+  position of a mirror it reads. T-VIEW-20: a parked view that holds a row
+  with an expiry stops returning it at the expiry, with no write. A parked
+  view whose only changed input is a mirror's position is not returned as
+  current: the verifier and the position comparison of VIEW-34 are tested
+  here with a mirror position advanced by the test, and the same case runs
+  against a real mirror in [M10](m10-two-servers.md).
 
 ### M4.5 Demand
 
-- [ ] **Goal.** A view is computed while it has a consumer: a subscriber, a
-      rule, or another view with a consumer. When the last consumer goes,
-      its work stops and its memory is released.
+- [ ] **Goal.** A view is maintained while it has a consumer: a subscriber,
+      a rule, or another view with a consumer. When the last consumer goes,
+      its work stops and the view is parked: it keeps its state and its
+      positions for the grace period, in a cache bounded in bytes. Its
+      memory is released when it becomes cold, which is when the cache
+      drops it, the grace period ends, or the space parks (VIEW-43).
 - **Read first.** Queries, views, and rules: demand.
 - **Files owned.** The demand module of `runtime/core/exec/`.
-- **Tests.** A commit to a relation with no consumer performs no view work,
-  counted. A subscriber that disconnects without unsubscribing is removed.
-  Memory after the last consumer leaves returns to the level before the
-  first arrived.
+- **Tests.** T-VIEW-10. A commit to a relation with no consumer performs no
+  view work, counted. A subscriber that disconnects without unsubscribing
+  is removed. A commit does no work for a parked view. A consumer that
+  returns within the grace period reads the parked state, by T-VIEW-7's
+  counts. Memory after the last consumer leaves and the view has become
+  cold returns to the level before the first arrived, measured from outside
+  the executor, for each of the three ways a view becomes cold.
 
 ### M4.6 Parking with views
 
@@ -152,8 +172,10 @@ answers differently.
   [the language lane](language-lane.md)'s L.1. Targets and measurement:
   TGT-1, TGT-2, TGT-7.
 - **Files owned.** `runtime/core/workloads/topics/`.
-- **Rules.** Each read is reported three ways: first read with nothing
-  cached, read after a relevant write, and repeated identical read. The
+- **Rules.** Each read is reported as TGT-1 requires: the first read with
+  nothing cached, the read after a relevant write, and the first read by
+  another viewer of the same label classes. A repeated identical read is a
+  fourth row, labeled as one, and no target rests on it. The
   detail timer stops when the body and the comments are on screen. Seeded
   data is written by the handlers. Two creates sent together both succeed
   with distinct identities, and a viewer who may not read a backlink's
@@ -165,8 +187,8 @@ answers differently.
 
 - M4.1 passes for every view in the Lunch Poll and Topics plans, in both
   builds.
-- The read targets hold on a first read with nothing cached and on a read
-  after a relevant write.
+- The read targets hold on a first read with nothing cached, on a read
+  after a relevant write, and on another viewer's first read.
 - Rows read, pages read, and bytes sent are flat across 100, 1,000, and
   10,000 rows of unrelated history.
 - A parked space holds no memory, by measurement.

@@ -35,22 +35,46 @@ M11.1's parity harness exists.
 - **Files owned.** `runtime/core/tests/lifecycle/` and the parity harness
   under `patterns/`.
 - **Tests to write.**
+  - The second case of T-SERVER-2: while one space runs a migration, the
+    95th percentile of every other space's commits stays within its bound.
   - A field added, renamed, and removed across three plan versions: rows
     written under each version read correctly under the last.
   - A plan upgrade on a populated space keeps the state of every site whose
-    identity is unchanged, and is refused, with nothing changed, when it
-    would drop state without a migration.
+    identifier is unchanged. State owned through a site the new plan lacks
+    is kept for the retention period, is counted in the upgrade's report,
+    and is read by nothing (LIFE-11). The upgrade is refused, with nothing
+    changed, for each reason LIFE-12 lists: an identifier used with an
+    incompatible type and no migration function, a loosened label, a
+    changed export that a bound consumer does not accept, a missing or
+    foreign lock, a migration function that fails verification, and a
+    version of the function representation the core lacks.
   - An upgrade that raises an integrity floor verifies existing rows or
     checks them at read. It never treats them as meeting the new floor.
   - Undo restores a value as a fresh write under the join of its old label
     and the location's declared label. It never restores a label.
   - A branch tests a tightened policy without changing the main line, and a
     revocation on the main line applies in the branch.
+  - A merge replays the branch's events on the main line in order, through
+    the ordinary commit path. An event that is refused there is reported
+    with its outcome, the events after it still run, and no row state is
+    merged (LIFE-23).
+  - A recovery writes rows back to their values at an earlier position,
+    leaves revocations in place, and leaves out rows whose expiry has
+    passed. When one row would fail a floor raised since, the whole
+    recovery is refused with a report and nothing is written (LIFE-24).
   - An imported space gives, for each pattern, the rows its handlers would
     have written from the same events. Identities are kept byte for byte.
     Each label is compared with the original's and the difference is
     reported with a verdict.
+  - For a stated set of viewers with different access, each value the
+    source pattern's result exposes on the copy, read through today's
+    runtime, equals what the corresponding view returns on the new engine
+    (LIFE-35). The comparison is against the source and never against the
+    import's own output.
   - An import runs on a copy, offline, and can be repeated.
+  - An import made to fail at each of its steps leaves the copy marked as
+    not imported and the original byte for byte as it was, and sets no
+    engine mark. A retry after the failure succeeds (LIFE-38).
 - **Done when.** Each fails for the reason it states.
 
 ### M11.2 Field evolution and plan upgrades
@@ -76,7 +100,12 @@ M11.1's parity harness exists.
 - **Files owned.** `runtime/core/import/`.
 - **Rules.** The importer never writes to the space it reads. A value it
   cannot represent stops the import with the value's location. It imports
-  nothing as a capability because it looks like one.
+  nothing as a capability because it looks like one. Its report holds the
+  label verdicts and the result of the equivalence check of LIFE-35 for
+  the stated viewers, and an import whose check finds a difference is not
+  marked as imported. A failure at any step marks the copy as not imported
+  and leaves the original unchanged (LIFE-38).
+- **Tests.** T-LIFE-5, T-LIFE-6, T-LIFE-7.
 
 ### M11.5 The tools
 
@@ -85,7 +114,9 @@ M11.1's parity harness exists.
 - **Read first.** Lifecycle and migration: "Tools".
 - **Files owned.** Adapters in `runtime/cli/`, `runtime/state-inspector/`,
   and `runtime/fuse/`.
-- **Rules.** `deno task check-command-docs` and
+- **Rules.** An adapter is selected only for a space the directory marks as
+  on this engine, so a space on today's runtime takes its existing path
+  unchanged. `deno task check-command-docs` and
   `deno task check-completion-slots` hold after each change.
 
 ### M11.6 The patterns
@@ -99,9 +130,11 @@ M11.1's parity harness exists.
 - **One package per pattern or small group.** Each brief names the
   original, its tests, the census's findings for it, and the parity
   harness's command.
-- **Rules.** A rewrite keeps every decision about who may act and who may
-  see. Where the original's behavior was a defect, the rewrite fixes it and
-  the pull request says so. A pattern that needs something the language
+- **Rules.** A rewrite is a new file beside its original, and the original
+  stays the one today's runtime loads until the space moves. A rewrite
+  keeps every decision about who may act and who may see. Where the
+  original's behavior was a defect, the rewrite fixes it and the pull
+  request says so. A pattern that needs something the language
   lacks stops and goes to the owner. It is not worked around.
 - **Baselines.** `deno task check-baselines-append-only` and
   `deno task check-pattern-tiers` hold.
@@ -112,5 +145,6 @@ M11.1's parity harness exists.
 - Every pattern is rewritten and passes its original's tests, or is
   retired by decision.
 - A copy of each of the team's real spaces imports with a report the owner
-  has read.
+  has read. Each report shows the equivalence check of LIFE-35 passing for
+  its stated viewers.
 - The tools work against an imported space.

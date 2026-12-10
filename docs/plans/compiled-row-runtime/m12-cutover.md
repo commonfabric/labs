@@ -16,10 +16,13 @@ the spaces being moved use.
 ## Why cutover is per space
 
 A space is served by one engine at a time. Moving one space is an import, a
-check, and a change of which engine answers for it, and it can be undone by
-pointing the space back at its untouched original. Moving everything at once
-has no such step back. The order is therefore: a rehearsal on copies, then
-spaces whose owners agree, then the rest, then removal.
+check, and a change of which engine answers for it. Until that change the
+original serves the space, and a failed import or a failed check leaves the
+space where it was. The change itself sets the engine mark, which is never
+cleared (LIFE-45), so after it there is no moving back. Moving one space at
+a time limits a mistake at that step to one space. The order is therefore:
+a rehearsal on copies, then spaces whose owners agree, then the rest, then
+removal.
 
 ## Work packages
 
@@ -61,12 +64,23 @@ something others depend on. Each is confirmed by the owner before it runs.
 
 ### M12.4 Spaces move
 
-- [ ] **Goal.** Spaces move in groups the owner chooses. For each: the
-      original is made read-only, imported, checked by M12.1's script, and
-      served by the new engine. The original is kept.
-- **Rules.** A space whose check shows a difference does not move. Moving
-  back is pointing the space at its original, and anything written in
-  between is reported and not silently lost.
+- [ ] **Goal.** Spaces move in groups the owner chooses, each by the steps
+      of LIFE-54. The original is kept.
+- **Read first.** Lifecycle and migration: "Import", "One engine per
+  space".
+- **Rules.** For each space, in order: today's runtime stops admitting
+  events for it, runs every event it has admitted to an outcome, and
+  syncs. The importer reads a copy taken at that position. M12.1's script
+  checks the import. The directory then sets the engine mark and changes
+  which engine answers for the space in one transaction. An event that
+  arrives between the stop and the switch is refused with an outcome that
+  tells the client to send it again, and it runs once, on the new engine.
+  A space whose import fails or whose check shows a difference does not
+  move: admission resumes on today's runtime, and no mark is set. After
+  the mark is set there is no moving back (LIFE-55). The original database
+  is kept, unwritten, for comparison, and a defect found afterward is
+  repaired on the new engine.
+- **Tests.** T-LIFE-12.
 
 ### M12.5 Live documentation
 
@@ -91,9 +105,19 @@ something others depend on. Each is confirmed by the owner before it runs.
 
 ### M12.7 The plan is archived
 
-- [ ] **Goal.** This plan moves to `docs/history/` with its milestone
-      records, and the specification's status changes from proposal to a
-      description of the system.
+- [ ] **Goal.** This plan is archived with its milestone records, and the
+      specification's status changes from proposal to a description of the
+      system.
+- **Read first.** `docs/README.md`, "Moving a document from live to
+  historical". `docs/history/README.md`.
+- **Rules.** The plan's directory moves with `git mv` to
+  `docs/history/plans/compiled-row-runtime/`. Each moved file gets the
+  metadata header. Links to the plan from elsewhere in the repository are
+  repointed, links inside the moved files are fixed, and the plan's entry
+  in `docs/plans/README.md` is removed. `docs/history/INDEX.md` gets a
+  single-line entry that covers the directory.
+  `deno task check-docs-history-index` and `deno task docs-links --orphan`
+  hold afterward.
 
 ## Gate
 

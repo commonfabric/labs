@@ -24,8 +24,11 @@ compiler exists.
 ## Work packages
 
 L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1 and
-L.4. L.6 can start with L.2. L.7 needs L.1 and
-[M3](m3-one-vote.md). L.8 needs L.3, and L.9 needs L.8.
+L.4. L.6 can start with L.2. L.7 needs L.1 and, for
+each workload, the hand-written plan of the milestone that builds it:
+[M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the
+board, and [M5](m5-rows-and-composition.md) for the room and the Home. L.8
+needs L.3, and L.9 needs L.8.
 
 ### L.1 Four patterns written in the language
 
@@ -85,11 +88,25 @@ L.4. L.6 can start with L.2. L.7 needs L.1 and
 
 - [ ] **Goal.** The checker has run over every pattern that
       `deno task cfcheck` compiles, and a record says how large the rewrite
-      is.
-- **Read first.** Compiler and plan: the census.
+      is. This is the census of the checker alone. The census with the
+      whole compiler, in which an accepted module is one whose plan
+      verifies and agrees with its source (PLAN-75), is
+      [M7](m7-compiler.md)'s.
+- **Read first.** Compiler and plan: the census, PLAN-71 to PLAN-74.
 - **Role.** Measurer for the run; an implementer for the script.
-- **What the record counts.** Patterns and modules accepted whole. For the
-  rest, each rejected construct by kind. Fields redirected after the fact
+- **Rules.** The record says "accepted by the checker" and never
+  "accepted" or "compiles", because no plan exists yet. The script has no
+  classifier of its own (PLAN-71). It counts each executable body exactly
+  once, including a handler or a derived value declared inside a pattern
+  function (PLAN-72). It fails when it is given no files, and its report
+  names the directories it read (PLAN-73).
+- **Tests.** T-PLAN-12: on a fixture with a known number of bodies, the
+  script's total equals an independent count.
+- **What the record counts.** Per module, as PLAN-74 lists: whether the
+  checker accepts it whole, and the number of executable bodies it holds
+  and how many of them the checker accepts, beside the count of whole
+  modules and never in its place. For the rest, each rejected construct by
+  kind. Fields redirected after the fact
   that their owner's types do not declare as references. Handlers that
   write a field they were passed and not its row. Sub-patterns with state
   applied to a derived collection. Keys built from strings. Lists encoded in
@@ -128,17 +145,22 @@ L.4. L.6 can start with L.2. L.7 needs L.1 and
 
 ### L.7 Plain evaluation of the workloads
 
-- [ ] **Goal.** For each workload, the derived values in L.1's source are
-      run as ordinary JavaScript over arrays of the rows a viewer may read,
-      and compared with what the hand-written plan of that workload returns
-      to the same viewer.
+- [ ] **Goal.** For each of the four workloads that L.1 wrote, the derived
+      values in L.1's source are run as ordinary JavaScript over arrays of
+      the rows a viewer may read, and compared with what the hand-written
+      plan of that workload returns to the same viewer.
 - **Read first.**
   [Verification](../../specs/compiled-row-runtime/14-verification.md), the
   plain-evaluation test.
 - **Files owned.** The plain-evaluation harness in `base/pattern-compiler/`.
-- **Done when.** Each hand-written plan in M3 to M6 agrees with its source
-  on a generated sequence of events. This holds the hand-written plans to
-  the meaning of the source before a compiler exists.
+- **Out of scope.** The operations of [M6](m6-many-spaces.md) across
+  spaces. They have no pattern source in L.1, and M6 holds them with the
+  recomputation and paired-worlds tests.
+- **Done when.** The hand-written plans of M3, M4, and M5 each agree with
+  their source on a generated sequence of events. The check for a workload
+  runs as soon as its milestone has the plan, and the package is done when
+  the fourth agrees. This holds the hand-written plans to the meaning of
+  the source before a compiler exists.
 
 ### L.8 The static flow check for handler writes
 
