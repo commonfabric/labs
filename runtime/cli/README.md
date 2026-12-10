@@ -1822,12 +1822,17 @@ prints one line on stderr, and ends the command with exit status 3, as a refused
 too, and refuses a piece off it with the same status.
 
 `--json` prints the receipt on stdout as JSON in place of the success line:
-`piece`, `patternIdentity`, `symbol`, `revisionId`, `seq`, and `origin` when the
-update records one. `cf piece getsrc --json` prints the source state the saved
-files were read at under the same names, without `revisionId` for a piece that
-keeps no source log and without `origin` for a detached one. The state is read
-once and the files are those of the pattern it names, so the identity it prints
-is the pin for a later `setsrc --expect` over those files.
+`piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,
+`origin` when the update records one, and `refresh`, which is
+`{ "status": "completed" }`, or `{ "status": "failed", "warning": … }` when the
+piece did not start after the commit. A receipt on stdout means the source was
+committed, whatever the exit status: a failed refresh exits 1 over a durable
+commit, so a caller that retries on a non-zero exit reads the receipt first.
+`cf piece getsrc --json` prints the source state the saved files were read at
+under the same names, without `revisionId` for a piece that keeps no source log
+and without `origin` for a detached one. The state is read once and the files
+are those of the pattern it names, so the identity it prints is the pin for a
+later `setsrc --expect` over those files.
 
 Preflight uses setup's stored-argument validation: optional fields holding
 `undefined` count as absent, and unreadable linked values defer to reactive

@@ -2855,7 +2855,7 @@ with exit status 3. --json prints the update's receipt as JSON.`),
   )
   .option(
     "--json",
-    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, and origin when the piece follows one.",
+    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status.",
     { conflicts: ["check"] },
   )
   .arguments("<main:string>")
@@ -6254,6 +6254,9 @@ export function parseRevisionPin(spec: string): string | null {
 /**
  * The receipt `piece setsrc --json` prints, named as
  * `cf piece inspect --pattern-identity --json` names a piece's source pin.
+ * `refresh` is the receipt's own: a receipt is printed only for a committed
+ * update, and `refresh.status` says whether the running piece came back up
+ * after it.
  */
 export function setsrcReceiptJson(update: PieceSourceUpdate): {
   piece: string;
@@ -6262,6 +6265,7 @@ export function setsrcReceiptJson(update: PieceSourceUpdate): {
   revisionId: string;
   seq: number;
   origin?: string;
+  refresh: PieceSourceUpdate["refresh"];
 } {
   return {
     piece: update.pieceId,
@@ -6270,6 +6274,7 @@ export function setsrcReceiptJson(update: PieceSourceUpdate): {
     revisionId: update.revisionId,
     seq: update.seq,
     ...(update.origin === undefined ? {} : { origin: update.origin }),
+    refresh: update.refresh,
   };
 }
 

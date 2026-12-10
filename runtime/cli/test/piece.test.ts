@@ -3647,8 +3647,22 @@ describe("cli piece parsing", () => {
         revisionId: "revision-2",
         seq: 12,
         origin: "system:origin.tsx",
+        refresh: { status: "completed" },
       });
       expect(exitCodes).toEqual([]);
+    });
+
+    it("renders the receipt of a commit whose refresh failed with that refresh, and exits 1", async () => {
+      const { rendered, exitCodes } = await applyAsJson({
+        status: "failed",
+        warning: "dependency unavailable",
+      });
+
+      expect(JSON.parse(rendered[0])).toMatchObject({
+        revisionId: "revision-2",
+        refresh: { status: "failed", warning: "dependency unavailable" },
+      });
+      expect(exitCodes).toEqual([1]);
     });
   });
 
