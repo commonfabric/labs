@@ -75,9 +75,9 @@
     .py-0\.5 { padding-block: 0.125rem; } .py-1\.5 { padding-block: 0.375rem; } .py-2 { padding-block: 0.5rem; }
     .pt-1 { padding-top: 0.25rem; } .pb-1\.5 { padding-bottom: 0.375rem; } .mb-1 { margin-bottom: 0.25rem; } .mb-2 { margin-bottom: 0.5rem; } .mt-0\.5 { margin-top: 0.125rem; } .mt-1 { margin-top: 0.25rem; } .mt-2 { margin-top: 0.5rem; }
     .space-y-0\.5 > * + * { margin-top: 0.125rem; } .space-y-1 > * + * { margin-top: 0.25rem; } .space-y-1\.5 > * + * { margin-top: 0.375rem; }
-    .space-y-2 > * + * { margin-top: 0.5rem; } .space-y-2\.5 > * + * { margin-top: 0.625rem; } .space-y-3 > * + * { margin-top: 0.75rem; }
+    .space-y-2 > * + * { margin-top: 0.5rem; } .space-y-2\.5 > * + * { margin-top: 0.625rem; } .space-y-3 > * + * { margin-top: 0.75rem; } .space-y-3\.5 > * + * { margin-top: 0.875rem; }
     .space-y-4 > * + * { margin-top: 1rem; } .space-y-5 > * + * { margin-top: 1.25rem; } .space-y-6 > * + * { margin-top: 1.5rem; } .space-y-8 > * + * { margin-top: 2rem; }
-    .text-xs { font-size: 12px; line-height: 1.2rem; } .text-sm { font-size: 0.875rem; line-height: 1.35rem; } .text-lg { font-size: 1.125rem; line-height: 1.6rem; } .text-2xl { font-size: 1.5rem; line-height: 2rem; }
+    .text-xs { font-size: 12px; line-height: 1.2rem; } .text-sm { font-size: 0.875rem; line-height: 1.35rem; } .text-base { font-size: 1rem; line-height: 1.5rem; } .text-lg { font-size: 1.125rem; line-height: 1.6rem; } .text-2xl { font-size: 1.5rem; line-height: 2rem; }
     .font-medium { font-weight: 500; } .font-semibold { font-weight: 600; } .font-bold { font-weight: 700; }
     .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
     .leading-relaxed { line-height: 1.625; } .tracking-tight { letter-spacing: -0.02em; } .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -86,7 +86,7 @@
     .border-r-2 { border-right-width: 2px; border-right-style: solid; } .border-dashed { border-style: dashed; }
     .border-\[var\(--border\)\] { border-color: var(--border); } .border-\[var\(--card-border\)\] { border-color: var(--card-border); } .border-\[var\(--foreground\)\] { border-color: var(--foreground); }
     .bg-\[var\(--background\)\] { background: var(--background); } .bg-\[var\(--card\)\] { background: var(--card); } .bg-\[var\(--content\)\] { background: var(--content); }
-    .text-\[var\(--foreground\)\] { color: var(--foreground); } .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); } .text-\[var\(--primary\)\] { color: var(--primary); } .text-\[var\(--success\)\] { color: var(--success); } .text-\[var\(--warning\)\] { color: var(--warning); } .text-\[var\(--error\)\] { color: var(--error); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); } .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); } .text-\[var\(--primary\)\] { color: var(--primary); } .text-\[var\(--link\)\] { color: var(--link); } .text-\[var\(--chart-2\)\] { color: var(--chart-2); } .text-\[var\(--success\)\] { color: var(--success); } .text-\[var\(--warning\)\] { color: var(--warning); } .text-\[var\(--error\)\] { color: var(--error); }
     .accent-\[var\(--primary\)\] { accent-color: var(--primary); }
     .relative { position: relative; } .absolute { position: absolute; } .sticky { position: sticky; } .top-0 { top: 0; } .bottom-0 { bottom: 0; } .top-4 { top: 1rem; }
     .overflow-hidden { overflow: hidden; } .overflow-x-auto { overflow-x: auto; }
@@ -94,7 +94,7 @@
       body { padding: 1.5rem; }
       .sm\:p-6 { padding: 1.5rem; } .sm\:p-7 { padding: 1.75rem; }
       .sm\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .sm\:text-sm { font-size: 0.875rem; line-height: 1.35rem; } .sm\:text-base { font-size: 1rem; line-height: 1.5rem; }
+      .sm\:text-sm { font-size: 0.875rem; line-height: 1.35rem; } .sm\:text-base { font-size: 1rem; line-height: 1.5rem; } .sm\:text-lg { font-size: 1.125rem; line-height: 1.6rem; }
       .sm\:text-xl { font-size: 1.25rem; line-height: 1.75rem; } .sm\:text-3xl { font-size: 1.875rem; line-height: 2.25rem; }
     }
     @media (min-width: 768px) {
@@ -264,6 +264,40 @@
     .dot-p3 { background: var(--chart-3); }
     .dot-p4 { background: var(--chart-4); }
     .dot-win { background: var(--success); }
+    .shift-card {
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      border-inline-start: 3px solid var(--primary);
+      border-radius: 0.625rem;
+    }
+    .compare-card {
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      border-radius: 0.625rem;
+    }
+    .compare-card[hidden] {
+      display: none;
+    }
+    .proto-pane {
+      background: color-mix(in srgb, var(--warning) 8%, var(--card));
+      border: 1px solid color-mix(in srgb, var(--warning) 36%, var(--card-border));
+      border-radius: 0.5rem;
+    }
+    .spec-pane {
+      background: color-mix(in srgb, var(--success) 8%, var(--card));
+      border: 1px solid color-mix(in srgb, var(--success) 38%, var(--card-border));
+      border-radius: 0.5rem;
+    }
+    .badge-spec {
+      background: color-mix(in srgb, var(--primary) 15%, transparent);
+      border: 1px solid color-mix(in srgb, var(--primary) 46%, transparent);
+      color: var(--primary);
+    }
+    .badge-lesson {
+      background: color-mix(in srgb, var(--warning) 15%, transparent);
+      border: 1px solid color-mix(in srgb, var(--warning) 46%, transparent);
+      color: var(--warning);
+    }
   </style>
 </head>
 <body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-3 sm:p-6">
@@ -271,13 +305,13 @@
     <!-- HERO HEADER -->
     <header class="chapter-card p-5 sm:p-7 space-y-4">
       <div class="flex flex-wrap items-center gap-2 text-xs">
-        <span class="px-2.5 py-0.5 rounded-full badge-win font-semibold">Unified Architecture Blueprint • Verified Pure-TSX WASM Engine</span>
-        <span class="px-2.5 py-0.5 rounded-full badge-measured font-mono font-semibold">@commonfabric/compiled-runtime • 33 suites / 310 steps + 12 Rust unit tests</span>
-        <span class="font-mono text-[var(--muted-foreground)]">docs/plans/compiled-relational-runtime.md</span>
+        <span class="px-2.5 py-0.5 rounded-full badge-win font-semibold">Unified Architecture Blueprint • Verified Pure-TSX WASM Engine + PR #10481 Next-Gen Spec</span>
+        <span class="px-2.5 py-0.5 rounded-full badge-measured font-mono font-semibold">@commonfabric/compiled-runtime • 33 suites / 345 steps + 16 Rust unit tests</span>
+        <span class="font-mono text-[var(--muted-foreground)]">PR #10472 (5ad56154d4) → PR #10481 (docs/specs/compiled-row-runtime/)</span>
       </div>
       <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">The Compiled Relational Runtime: Top-to-Bottom Architecture Explainer</h1>
       <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed max-w-4xl">
-        Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. Backed by the working, verified <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> implementation (<code class="font-mono">33</code> Deno test suites / <code class="font-mono">310</code> steps + <code class="font-mono">12</code> Rust unit tests, compiling all <code class="font-mono">6</code> self-contained untrusted <code class="font-mono">.tsx</code> app modules into <code class="font-mono">117</code> <code class="font-mono">.wasm</code>-verified <code class="font-mono">TypedSsaFunction</code>s and <code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s executed 100% through a pattern-agnostic <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + <code class="font-mono">DemandIvmEngine</code> with zero use-case-specific host code, mechanically enforced by <code class="font-mono">purity-gate.test.ts</code>) measured on Apple M5 Max under <code class="font-mono">enforce-strict</code> CFC, real WAL <code class="font-mono">fdatasync</code>, and <code class="font-mono">50 ms</code> client and WAN RTTs, this explainer walks every layer—from pure <code class="font-mono">.tsx</code> compilation and the zero-<code class="font-mono">unsafe</code> safe-Rust SSA VM down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, server-driven cold loads, and <code class="font-mono">&lt;TrustedSurface&gt;</code> verification.
+        Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. Grounded in the working, verified <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> prototype (<code class="font-mono">33</code> Deno test suites / <code class="font-mono">345</code> steps + <code class="font-mono">16</code> Rust unit tests, compiling <code class="font-mono">298.7 KB</code> across all <code class="font-mono">6</code> self-contained untrusted <code class="font-mono">.tsx</code> app modules into <code class="font-mono">120</code> <code class="font-mono">.wasm</code>-verified <code class="font-mono">TypedSsaFunction</code>s, <code class="font-mono">52</code> relations/statements, <code class="font-mono">177</code> <code class="font-mono">GraphOperator</code>s, <code class="font-mono">22</code> <code class="font-mono">UiSurfaceManifest</code>s, and <code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s executed 100% through a pattern-agnostic <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + <code class="font-mono">DemandIvmEngine</code> with zero use-case-specific host code, mechanically enforced by <code class="font-mono">purity-gate.test.ts</code>), this explainer walks every layer—from pure <code class="font-mono">.tsx</code> compilation and the <code class="font-mono">#![forbid(unsafe_code)]</code> safe-Rust SSA VM inner modules (<code class="font-mono">core_types</code>, <code class="font-mono">verifier</code>, <code class="font-mono">vm</code>, <code class="font-mono">lthash</code>, isolated behind a thin <code class="font-mono">#[unsafe(no_mangle)]</code> WASM C-ABI arena export shim in <code class="font-mono">rust/lib.rs</code>) down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, live bundled Lit <code class="font-mono">cf-*</code> UI rendering, <code class="font-mono">&lt;TrustedSurface&gt;</code> verification, why we moved off <code class="font-mono">main</code>'s dynamic architecture, and how <strong>PR #10481 (<code class="font-mono">compiled-row-runtime</code>)</strong> turns every prototype lesson into the clean-slate production specification.
       </p>
 
       <!-- Proposal Legend Strip -->
@@ -319,7 +353,8 @@
           <option value="#ch8">8. Rebaseable Optimism &amp; &lt;50 µs &lt;TrustedSurface&gt;</option>
           <option value="#ch9">9. Split Monotone Planes, Undo vs. §8.12.10 &amp; Evolution</option>
           <option value="#ch10">10. Interactive Simulator, Tradeoffs &amp; Phase 0 Gates</option>
-          <option value="#ch11">11. 4-Arm Factor Attribution &amp; 24 Clean-Slate Lessons</option>
+          <option value="#ch11">11. 4-Arm Attribution, 6 Shifts Off main &amp; 26 Lessons</option>
+          <option value="#ch12">12. Next: PR #10481 Row-Runtime Spec</option>
         </select>
       </div>
     </header>
@@ -339,7 +374,8 @@
         <a class="toc-link" href="#ch8">8. Rebaseable Optimism &amp; Trusted UI</a>
         <a class="toc-link" href="#ch9">9. Timeline Planes, Undo/PITR &amp; Evolution</a>
         <a class="toc-link" href="#ch10">10. Simulator, Tradeoffs &amp; Process Rules</a>
-        <a class="toc-link" href="#ch11">11. 4-Arm Attribution &amp; 24 Lessons</a>
+        <a class="toc-link" href="#ch11">11. Attribution, 6 Shifts &amp; 26 Lessons</a>
+        <a class="toc-link" href="#ch12">12. Next: PR #10481 Row-Runtime Spec</a>
       </nav>
 
       <main class="lg:col-span-9 space-y-8 min-w-0">
@@ -425,7 +461,7 @@
                 <text x="28" y="136" fill="var(--foreground)" font-size="12" font-weight="700">Per-Space Safe-Rust Actor (Server / Attested Confidential Enclave — ~20k–25k LOC Core Security TCB)</text>
 
                 <rect x="28" y="146" width="182" height="62" rx="6" fill="var(--card)" stroke="var(--border)"/>
-                <text x="38" y="165" fill="var(--chart-2)" font-size="12" font-weight="700">Zero-Unsafe SSA VM (~3k)</text>
+                <text x="38" y="165" fill="var(--chart-2)" font-size="12" font-weight="700">#![forbid(unsafe)] Core VM</text>
                 <text x="38" y="181" fill="var(--foreground)" font-size="12">Single sequencer • CapSlots</text>
                 <text x="38" y="197" fill="var(--muted-foreground)" font-size="12">Dual (pc_conf, pc_integ) regs</text>
 
@@ -551,7 +587,7 @@
                   <td>Safe-Rust <code class="font-mono">.wasm</code> Core &amp; SSA VM (<code class="font-mono">WasmCoreEngine</code>)</td>
                   <td class="font-mono">~450 KB JS eval + &gt;2M LOC V8/SES + 230–355 µs crossings</td>
                   <td class="font-mono">&lt;128 KiB .wasm • O(1) arena</td>
-                  <td class="text-[var(--success)] font-mono font-bold">126.56 KiB (129,597 B) .wasm • 1.125 MiB steady linear memory (0 B growth across 10,000 calls) • 10.08 KiB V8 wrapper</td>
+                  <td class="text-[var(--success)] font-mono font-bold">125.05 KiB (128,049 B) .wasm • 1.125 MiB steady linear memory (0 B growth across 10,000 calls) • 10.08 KiB V8 wrapper</td>
                 </tr>
                 <tr>
                   <td>Single-Space Lifecycle (<code class="font-mono">N=100 → 10,000</code>, <code class="font-mono">K=50</code>)</td>
@@ -597,7 +633,7 @@
           <div class="sub-box p-3.5 space-y-2 overflow-x-auto text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="font-semibold text-sm">4. Self-Contained <code class="font-mono">.tsx</code> Apps → <code class="font-mono">SpaceHost</code> + Safe-Rust <code class="font-mono">.wasm</code> + <code class="font-mono">DemandIvmEngine</code> (<code class="font-mono">runFaithfulPatternsBenchmark()</code>, Enforced by <code class="font-mono">purity-gate.test.ts</code>)</div>
-              <span class="px-2 py-0.5 rounded-full badge-measured font-mono font-semibold">6 Pure .tsx Modules → 117 .wasm Functions • 0 Legacy Nodes • 0 Host App Code</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured font-mono font-semibold">6 Pure .tsx Modules (298.7 KB) → 120 .wasm Fns • 52 Relations • 177 Ops • 22 Surfaces • 0 Legacy</span>
             </div>
             <table class="data-table">
               <thead>
@@ -605,9 +641,9 @@
               </thead>
               <tbody>
                 <tr>
-                  <td>AOT Compile + Safe-Rust <code class="font-mono">.wasm</code> <code class="font-mono">PlanVerifier</code> (all 6 <code class="font-mono">.tsx</code> modules, 276.1 KB source)</td>
+                  <td>AOT Compile + Safe-Rust <code class="font-mono">.wasm</code> <code class="font-mono">PlanVerifier</code> (all 6 <code class="font-mono">.tsx</code> modules, <code class="font-mono">298.7 KB</code> / <code class="font-mono">298,704 B</code> source)</td>
                   <td class="text-[var(--success)] font-mono font-bold">111.9–137.6 ms compile • 15.2–18.2 ms verify</td>
-                  <td class="font-mono">6 self-contained .tsx apps (relations + views + handlers + UiNode JSX) → 117 .wasm functions, 0 LegacyCompartmentNodes</td>
+                  <td class="font-mono">6 self-contained .tsx apps (52 relations/statements, 177 GraphOperators, 22 UiSurfaceManifests) → 120 .wasm functions, 0 LegacyCompartmentNodes</td>
                 </tr>
                 <tr>
                   <td><code class="font-mono">Topics</code> <code class="font-mono">K=50</code> active board open (<code class="font-mono">4,222 → 5,229</code> real &amp; <code class="font-mono">250 → 1,257</code> synthetic) &amp; <code class="font-mono">top/45</code> detail</td>
@@ -632,6 +668,11 @@
               </tbody>
             </table>
           </div>
+
+          <!-- Candid Prototype Measurement Boundaries Note -->
+          <div class="warn-box p-3.5 text-xs leading-relaxed">
+            <strong>Candid Measurement Scope in PR #10472 &amp; Why PR #10481 Tightens Every Gate:</strong> The prototype timings above were recorded in-process on Apple M5 Max and combine real on-disk SQLite WAL (<code class="font-mono">PRAGMA synchronous = FULL</code>, <code class="font-mono">~0.095–0.42 ms</code> per write without macOS <code class="font-mono">PRAGMA fullfsync = ON</code>, vs. <code class="font-mono">~3.93–4.04 ms</code> with physical <code class="font-mono">F_FULLFSYNC</code>), cached <code class="font-mono">Maintained</code> <code class="font-mono">viewerCache</code> hits (<code class="font-mono">1.5–4.5 µs</code> / <code class="font-mono">0.24 ms</code> vs. <code class="font-mono">307–659 ms</code> uncached first/post-write reads when crossing <code class="font-mono">8,447</code> per-row JS↔WASM calls at <code class="font-mono">4,222</code> topics), and simulated <code class="font-mono">50 ms</code> RTT constants in Slice C/D harnesses. Independent reviews of PR #10472 caught every one of those measurement seams—directly shaping the 26 lessons in <a href="#ch11" class="text-[var(--link)] font-semibold">Chapter 11</a> and the <code class="font-mono">M0</code>–<code class="font-mono">M12</code> real-socket, 3-browser, <code class="font-mono">fullfsync</code>, once-per-batch Rust core specification in <a href="#ch12" class="text-[var(--link)] font-semibold">Chapter 12 (PR #10481)</a>.
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -641,13 +682,13 @@
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 1 • AUTHORING &amp; COMPILATION</span>
-              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">6 Pure .tsx Apps → 117 .wasm Fns (0 Legacy, 0 Host App Code) • 289-Module Census: 95.79% → 98.91% Direct+SSA</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">6 Pure .tsx Apps (298.7 KB) → 120 .wasm Fns • 52 Relations • 177 Ops • 22 Surfaces (0 Legacy)</span>
             </div>
             <h2 id="h-ch1" class="text-lg sm:text-xl font-bold">Pure Self-Contained TypeScript + JSX Lowered Ahead of Time to a Verified <code class="font-mono">PlanBundle</code></h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            Every pattern is a <strong>100% self-contained, untrusted TypeScript + JSX module</strong> (<code class="font-mono">deno check</code> passes directly against <code class="font-mono">src/stdlib/pattern-dsl.ts</code>, which throws unconditionally if ever invoked in host JS) lowered ahead of time into a content-hashed <strong><code class="font-mono">PlanBundle</code></strong>—making every relation schema, declarative confidentiality class (<code class="font-mono">defineConfClass</code>), cross-space <code class="font-mono">wish</code> relation (<code class="font-mono">defineWishRelation</code>), compositional <code class="font-mono">GraphIr</code> view pipeline, <code class="font-mono">&lt;TrustedSurface&gt;</code> binding, declarative <code class="font-mono">UiNode</code> JSX template, and <code class="font-mono">.wasm</code> <code class="font-mono">TypedSsaFunction</code> static data hosted by a completely pattern-agnostic <code class="font-mono">SpaceHost</code> (enforced by <code class="font-mono">test/purity-gate.test.ts</code>). Across all six Common Fabric modules (<code class="font-mono">profile-home.tsx</code>, <code class="font-mono">topics.tsx</code>, <code class="font-mono">topic-detail.tsx</code>, <code class="font-mono">lunch-poll.tsx</code>, <code class="font-mono">fabrichat-manager.tsx</code>, <code class="font-mono">fabrichat-room.tsx</code>), <code class="font-mono">compilePatternSource()</code> lowers <strong><code class="font-mono">117</code> <code class="font-mono">.wasm</code>-verified SSA functions</strong> with <strong><code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s</strong> and zero host-side derived-view wrappers. Across the wider repository, an automated AST census (<code class="font-mono">runPatternCorpusCensus</code>) over <strong>289 non-test pattern modules</strong> (<code class="font-mono">2,114</code> callbacks/bodies) confirms <strong><code class="font-mono">95.79%</code> (<code class="font-mono">2,025 / 2,114</code>)</strong> lower directly, rising to <strong><code class="font-mono">98.91%</code> (<code class="font-mono">2,091 / 2,114</code>)</strong> with deterministic handler <code class="font-mono">Date.now()</code> / <code class="font-mono">Math.random()</code> lowering.
+            Every pattern is a <strong>100% self-contained, untrusted TypeScript + JSX module</strong> (<code class="font-mono">deno check</code> passes directly against <code class="font-mono">src/stdlib/pattern-dsl.ts</code>, which throws unconditionally if ever invoked in host JS) lowered ahead of time into a content-hashed <strong><code class="font-mono">PlanBundle</code></strong>—making every relation schema, declarative confidentiality class (<code class="font-mono">defineConfClass</code>), cross-space <code class="font-mono">wish</code> relation (<code class="font-mono">defineWishRelation</code>), compositional <code class="font-mono">GraphIr</code> view pipeline, <code class="font-mono">&lt;TrustedSurface&gt;</code> binding, declarative <code class="font-mono">UiNode</code> JSX template, and <code class="font-mono">.wasm</code> <code class="font-mono">TypedSsaFunction</code> static data hosted by a completely pattern-agnostic <code class="font-mono">SpaceHost</code> (enforced by <code class="font-mono">test/purity-gate.test.ts</code>). Across all six Common Fabric modules (<code class="font-mono">298,704 B</code> / <code class="font-mono">291.70 KiB</code> of <code class="font-mono">.tsx</code> source: <code class="font-mono">profile-home.tsx</code> [<code class="font-mono">15</code> fns], <code class="font-mono">lunch-poll.tsx</code> [<code class="font-mono">24</code> fns], <code class="font-mono">topics.tsx</code> [<code class="font-mono">23</code> fns], <code class="font-mono">topic-detail.tsx</code> [<code class="font-mono">5</code> fns], <code class="font-mono">fabrichat-room.tsx</code> [<code class="font-mono">44</code> fns], and <code class="font-mono">fabrichat-manager.tsx</code> [<code class="font-mono">9</code> fns]), <code class="font-mono">compilePatternSource()</code> lowers <strong><code class="font-mono">120</code> <code class="font-mono">.wasm</code>-verified <code class="font-mono">TypedSsaFunction</code>s</strong>, <strong><code class="font-mono">52</code> relations/statements</strong>, <strong><code class="font-mono">177</code> <code class="font-mono">GraphOperator</code>s</strong>, and <strong><code class="font-mono">22</code> <code class="font-mono">UiSurfaceManifest</code>s</strong> with <strong><code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s</strong> and zero host-side derived-view wrappers. Across the wider repository, an AST feasibility scan (<code class="font-mono">runPatternCorpusCensus</code>) over <strong>289 non-test pattern modules</strong> (<code class="font-mono">2,114</code> callbacks/bodies) classified <strong><code class="font-mono">95.79%</code> (<code class="font-mono">2,025 / 2,114</code>)</strong> as free of dynamic blockers (<code class="font-mono">98.91%</code> with deterministic handler <code class="font-mono">Date.now()</code> / <code class="font-mono">Math.random()</code> lowering; see Chapters 11 &amp; 12 for why full clean-slate compilation rewrites patterns in standard TS).
           </p>
 
           <div class="sub-box p-3.5 space-y-2.5 text-xs" data-code-group="ch1">
@@ -662,19 +703,33 @@
               </div>
             </div>
             <div class="code-tab-panel" data-panel="ch1-a">
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/topics.tsx (100% self-contained TSX; 0 host wrapper code!)
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/topics.tsx (23 .wasm functions; hardened lattice &amp; per-stratum counters)
 import {
   assert, bindUiState, callerHasClearance, capHandleId, defineConfClass,
   defineHandler, defineRelation, defineStatement, defineView, defineWishRelation,
-  i64ToUtf8, isNull, mintCap, pattern, regexExtractAll, scan,
-  strCodepointSlice, strSplitAt, strSplitCount, strTrim, UI, uiState,
+  i64ToUtf8, isNull, mintCap, pattern, regexExtractAll, scan, strTrim, UI,
 } from "../src/stdlib/pattern-dsl.ts";
 
 export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
-export const WishedProfiles = defineWishRelation("wishedProfiles", {
-  spaceAlias: "#profile", wishQuery: "#profile", viewName: "profileFaces", primaryKey: "principalDid",
-  columns: { profileId: "utf8", principalDid: "utf8", name: "utf8", avatar: "utf8", bio: "utf8" },
+export const PRIVATE_NOTE_CONF = defineConfClass(2, ["owner-private"]);
+// Joined stratum for personal .uhot notes/crossrefs referencing team-eng entities:
+export const TEAM_PRIVATE_NOTE_CONF = defineConfClass(3, ["team-eng", "owner-private"]);
+
+// Separate confidential counter table so team-eng writes never mutate shared Public Counters
+// after assert(callerHasClearance(TEAM_CONF), ...) raises exit_taint_conf!
+const TeamCounters = defineRelation("teamCounters", {
+  relationId: 17, primaryKey: "counterKey", skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF, declaredConfId: TEAM_CONF,
+  writeAuthorizedPrincipals: ["*"], columns: { counterKey: "utf8", nextValue: "i64" },
 });
+function allocTeamCounter(counterKey: string): number {
+  let nextValue = 1;
+  if (TeamCounters.has(counterKey)) nextValue = TeamCounters.get(counterKey).nextValue + 1;
+  const tm = TeamGate.has("init") ? TeamGate.get("init").mark : "";
+  TeamCounters.set(counterKey + tm, { counterKey, nextValue }, TEAM_CONF);
+  return nextValue;
+}
+
 export const Topics = defineRelation("topics", {
   relationId: 10, primaryKey: "entityId", skipPolicy: "audited",
   sharedPartitionMaxExistenceConfId: TEAM_CONF, writeAuthorizedPrincipals: ["*"], stampAuthoredByCaller: true,
@@ -684,18 +739,6 @@ export const Topics = defineRelation("topics", {
     createdAt: "utf8", lastActivityAt: "utf8", lastActivitySeq: "i64",
     commentCount: "i64", linkCount: "i64", isTeamOnly: "bool", archived: "bool",
   },
-});
-export const TopicCrossrefs = defineStatement("crossrefs", {
-  relationId: 13, primaryKey: "stmtId", skipPolicy: "audited",
-  sharedPartitionMaxExistenceConfId: TEAM_CONF, announcedAcrossSpaces: true,
-  writeAuthorizedPrincipals: ["*"], stampAuthoredByCaller: true,
-  columns: {
-    stmtId: "utf8", subjectCap: "cap_read", targetCap: "cap_read",
-    sourceTopicId: "utf8", sourceEntityId: "utf8", sourceTitle: "utf8",
-    targetTopicId: "utf8", targetEntityId: "utf8", issuerDid: "utf8",
-    stmtKind: "utf8", confidentialityTag: "utf8", excerpt: "utf8", payload: "utf8",
-  },
-  statementKeyColumns: { subject: "subjectCap", target: "targetCap", issuer: "issuerDid", id: "stmtId", payload: "payload" },
 });
 
 // Unforgeable systemBindings (callerDid, spaceDid, nowMs, nowIso) — zero caller-spoofable author or timestamp args!
@@ -712,14 +755,12 @@ export const submitTopic = defineHandler("submitTopic", {
   returnType: "utf8", maxFuel: 45_000,
 }, ({ callerDid, spaceDid, nowMs, nowIso, title, body, isTeamOnly }) =&gt; {
   assert(WishedProfiles.has(callerDid), "CFC_REPRESENTATION_REQUIRED", "Create a #profile first");
+  const nextSeq = allocCounter("topic_seq"); // Allocated BEFORE teamOnly clearance branch!
   const teamOnly = !isNull(isTeamOnly) &amp;&amp; isTeamOnly;
   if (teamOnly) assert(callerHasClearance(TEAM_CONF), "CFC_CLEARANCE_DENIED", "Requires team clearance");
-
-  const nextSeq = allocCounter("topic_seq"); // Userland transactional counter in .wasm
   const shortName = i64ToUtf8(nextSeq);
   const topicCap = mintCap(spaceDid, "topic", "read"); // Opaque of:fid1:... capability
   const entityId = capHandleId(topicCap);
-  TopicNames.set(shortName, { shortName, entityId, numericId: nextSeq }, 0);
   // Writes public or TEAM_CONF row + extracts @top/N prose mentions via Thompson NFA inside .wasm!
   syncProseMentions(entityId, shortName, strTrim(title), topicCap, teamOnly, callerDid, body ?? "", "body");
   return entityId;
@@ -731,14 +772,10 @@ export const activeTopicsWindow = defineView(
 );</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-b" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/lunch-poll.tsx — 100% of vote counting, sorting, winner selection,
-// civil-day rollover (Howard Hinnant civil_from_days), and #profile joins run in GraphIr + .wasm!
-export const WishedProfiles = defineWishRelation("wishedProfiles", {
-  spaceAlias: "#profile", wishQuery: "#profile", viewName: "profileFaces", primaryKey: "principalDid",
-  columns: { profileId: "utf8", principalDid: "utf8", name: "utf8", avatar: "utf8", bio: "utf8" },
-});
-
-export const rankedOptionsView = defineView("rankedOptionsView", {
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/lunch-poll.tsx (24 .wasm functions) — Interactive voting cards bind to
+// stable insertion-ordered optionsListView (.topK("order", "asc", 100)) so cards never jump under the pointer in ~1 ms
+// mid-click, while rankedOptionsView and pollWinnerView project live rankings separately!
+export const optionsListView = defineView("optionsListView", {
   params: [
     { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
     { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
@@ -768,69 +805,42 @@ export const rankedOptionsView = defineView("rankedOptionsView", {
       ],
     });
 
-  // Fewest reds wins first, then most greens, most yellows, and earliest insertion order:
   return scan(Options)
+    .leftJoin(WishedProfiles, "addedByDid", "principalDid", { rightPrefix: "adder" })
     .leftJoin(tallies, "id", "optionId")
     .map((row) =&gt; ({
-      ...row,
+      id: row.id, title: row.title, order: row.order,
       greens: row.greens ?? 0, yellows: row.yellows ?? 0, reds: row.reds ?? 0,
       totalVotes: row.totalVotes ?? 0, viewerVote: row.viewerVote ?? "", voterChips: row.voterChips ?? "",
       rankScore: (1000 - (row.reds ?? 0)) * 1000000000 + (row.greens ?? 0) * 1000000
-        + (row.yellows ?? 0) * 1000 + (1000 - row.order),
-    }))
-    .topK("rankScore", "desc", 100);
-});
-
-export const pollWinnerView = defineView("pollWinnerView", {
-  params: [
-    { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
-    { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
-    { name: "tzOffsetMin", kind: "i64", systemBinding: "tzOffsetMin" },
-  ],
-}, ({ nowMs, tzOffsetMin }) =&gt;
-  scan(Options)
-    .leftJoin(
-      scan(Votes)
-        .filter((v) =&gt; formatCivilDayKey(v.castAt, tzOffsetMin) === formatCivilDayKey(nowMs, tzOffsetMin))
-        .map((v) =&gt; ({
-          optionId: v.optionId,
-          greenOne: v.voteType === "green" ? 1 : 0,
-          yellowOne: v.voteType === "yellow" ? 1 : 0,
-          redOne: v.voteType === "red" ? 1 : 0,
-        }))
-        .aggregate({
-          groupBy: ["optionId"],
-          measures: [
-            { name: "greens", kind: "sum_i64", valueColumn: "greenOne" },
-            { name: "yellows", kind: "sum_i64", valueColumn: "yellowOne" },
-            { name: "reds", kind: "sum_i64", valueColumn: "redOne" },
-            { name: "totalVotes", kind: "count" },
-          ],
-        }),
-      "id",
-      "optionId",
-    )
-    .map((row) =&gt; ({
-      id: row.id,
-      title: row.title,
-      totalVotes: row.totalVotes ?? 0,
-      rankScore: (1000 - (row.reds ?? 0)) * 1000000000 + (row.greens ?? 0) * 1000000
         + (row.yellows ?? 0) * 1000 + (row.order &lt; 999 ? 999 - row.order : 0),
     }))
-    .filter((r) =&gt; r.totalVotes &gt; 0)
-    .topK("rankScore", "desc", 1),
-);</code></pre>
+    .topK("order", "asc", 100); // Stable insertion order for &lt;cf-each view={optionsListView} key="id"&gt;!
+});
+
+// Separate live ranking &amp; winner views sort by rankScore ("fewest reds, then most greens, most yellows"):
+export const rankedOptionsView = defineView("rankedOptionsView", { /* same tallies -&gt; .topK("rankScore", "desc", 100) */ });
+export const pollWinnerView = defineView("pollWinnerView", { /* .filter(r =&gt; r.totalVotes &gt; 0).topK("rankScore", "desc", 1) */ });</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-c" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/fabrichat-room.tsx — Pure .wasm access checks, Unicode grapheme
-// single-emoji validation, and narrow-waist topK(50) before 5-way leftJoin!
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/fabrichat-room.tsx (44 .wasm functions) — Joined TEAM_OWNER_PRIVATE_CONF
+// ceiling on .uhot UserCatalog, separate TeamChatCounters, and narrow-waist topK(50) before 5-way leftJoin!
 export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
 export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
+export const TEAM_OWNER_PRIVATE_CONF = defineConfClass(3, ["team-eng", "owner-private"]);
+
+const TeamChatCounters = defineRelation("teamChatCounters", {
+  relationId: 29, primaryKey: "counterKey", skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF, declaredConfId: TEAM_CONF,
+  writeAuthorizedPrincipals: ["*"], columns: { counterKey: "utf8", nextValue: "i64" },
+});
 
 export const UserCatalog = defineRelation("userCatalog", {
   relationId: 23, primaryKey: "catalogKey", skipPolicy: "audited",
-  declaredConfId: OWNER_PRIVATE_CONF, sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
-  ownerColumn: "ownerDid", recipientColumn: "ownerDid",
+  ownerColumn: "ownerDid",
+  declaredConfId: OWNER_PRIVATE_CONF,
+  // Personal .uhot catalog rows referencing team-eng rooms join ["team-eng", "owner-private"]:
+  sharedPartitionMaxExistenceConfId: TEAM_OWNER_PRIVATE_CONF,
   writeAuthorizedPrincipals: ["*"], stampAuthoredByCaller: true,
   columns: { catalogKey: "utf8", ownerDid: "utf8", roomId: "utf8", roomCap: "cap_read", state: "utf8", lastTitle: "utf8" },
 });
@@ -870,7 +880,11 @@ export const roomMainMessagesView = defineView("roomMainMessagesView", {
               <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// Emitted by compilePatternSource({ file: "patterns/topics.tsx", sourceText }) -&gt; SpaceHost
 {
   "planHash": "blake3:9c4a...",
-  "confClasses": [{ "id": 1, "atoms": ["team-eng"] }, { "id": 2, "atoms": ["owner-private"] }],
+  "confClasses": [
+    { "id": 1, "atoms": ["team-eng"] },
+    { "id": 2, "atoms": ["owner-private"] },
+    { "id": 3, "atoms": ["team-eng", "owner-private"] }
+  ],
   "wishBindings": [{ "alias": "#profile", "query": "#profile", "viewName": "profileFaces", "relationId": 3 }],
   "legacyNodes": [], // strictWasmIsolation: true rejects any bundle with legacyNodes.length &gt; 0!
   "relations": [
@@ -884,9 +898,9 @@ export const roomMainMessagesView = defineView("roomMainMessagesView", {
   "surfaces": [{
     "surfaceId": "surface_1",
     "initialUiState": { "viewMode": "board", "selectedTopicId": "top/1" },
-    "uiTree": { "kind": "element", "tag": "div", "children": [/* Declarative UiNode AST (repeat, cond, uiState) */] }
+    "uiTree": { "kind": "element", "tag": "cf-theme", "children": [/* 22 UiSurfaceManifests across all 6 apps */] }
   }],
-  "functions": [/* 117 .wasm-verified TypedSsaFunctions across all 6 pure .tsx modules */]
+  "functions": [/* 120 .wasm-verified TypedSsaFunctions (52 relations/statements, 177 GraphOperators) across 6 modules */]
 }</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-e" hidden>
@@ -1005,13 +1019,13 @@ if (verdict.classification === "reactive-write-refactor") {
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 2 • EXECUTION SUBSTRATE &amp; ENCLAVE TCB</span>
-              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Measured: 125.05 KiB .wasm (0 unsafe) • 117 Fns Verified in 15.2 ms • 1.125 MiB Arena (0 B growth) • PlanBundleRuntime (strictWasmIsolation)</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Measured: 125.05 KiB .wasm (#![forbid(unsafe_code)] inner core) • 120 Fns Verified in 15.2 ms • 1.125 MiB Arena (0 B growth)</span>
             </div>
-            <h2 id="h-ch2" class="text-lg sm:text-xl font-bold">Pattern-Agnostic <code class="font-mono">PlanBundleRuntime</code>, Linear-Time Verifier &amp; Zero-<code class="font-mono">unsafe</code> Safe-Rust SSA VM</h2>
+            <h2 id="h-ch2" class="text-lg sm:text-xl font-bold">Pattern-Agnostic <code class="font-mono">PlanBundleRuntime</code>, Linear-Time Verifier &amp; <code class="font-mono">#![forbid(unsafe_code)]</code> Safe-Rust Core SSA VM</h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            Both pattern authors and the AOT compiler are completely untrusted, and <strong>zero pattern business logic runs in host TypeScript</strong>. Every <code class="font-mono">PlanBundle</code> loads into a pattern-agnostic <strong><code class="font-mono">PlanBundleRuntime</code></strong> (<code class="font-mono">strictWasmIsolation: true</code>, zero imports from <code class="font-mono">patterns/</code>), which rejects any <code class="font-mono">LegacyCompartmentNode</code> and runs the <strong>Safe-Rust <code class="font-mono">.wasm</code> Plan Verifier</strong> (<code class="font-mono">15.2 ms</code> total across all <code class="font-mono">117</code> functions in the 6 apps), proving SSA register type safety, capability origins, fuel bounds, declared write sets, and CFC §8.9.1 flow derivations. Verified handlers and view <code class="font-mono">filter</code>/<code class="font-mono">map_project</code> kernels execute 100% inside the <strong>zero-<code class="font-mono">unsafe</code> safe-Rust SSA Bytecode VM</strong> (<code class="font-mono">#![forbid(unsafe_code)]</code>, <strong><code class="font-mono">128,049 B = 125.05 KiB</code></strong> <code class="font-mono">.wasm</code>, <code class="font-mono">1.125 MiB</code> steady arena with <code class="font-mono">0 B</code> growth)—suspending cleanly via <code class="font-mono">StepError::NeedsTuple</code> on <code class="font-mono">read_tuple</code>/<code class="font-mono">tuple_exists</code> so the host resolves only <code class="font-mono">O(1)</code> point keys rather than loading whole tables into WASM RAM.
+            Both pattern authors and the AOT compiler are completely untrusted, and <strong>zero pattern business logic runs in host TypeScript</strong>. Every <code class="font-mono">PlanBundle</code> loads into a pattern-agnostic <strong><code class="font-mono">PlanBundleRuntime</code></strong> (<code class="font-mono">strictWasmIsolation: true</code>, zero imports from <code class="font-mono">patterns/</code>), which rejects any <code class="font-mono">LegacyCompartmentNode</code> and runs the <strong>Safe-Rust <code class="font-mono">.wasm</code> Plan Verifier</strong> (<code class="font-mono">15.2 ms</code> total across all <code class="font-mono">120</code> functions in the 6 apps), checking SSA register type safety, capability origins, fuel bounds, declared write sets, and CFC §8.9.1 flow derivations. Under Rust 2024, <strong><code class="font-mono">#![forbid(unsafe_code)]</code></strong> is enforced across every inner engine module (<code class="font-mono">core_types</code>, <code class="font-mono">verifier</code>, <code class="font-mono">vm</code>, <code class="font-mono">lthash</code>), isolated behind a thin outer <code class="font-mono">#[unsafe(no_mangle)]</code> WASM C-ABI arena export shim (<code class="font-mono">rust/lib.rs</code>, <code class="font-mono">#![deny(unsafe_op_in_unsafe_fn)]</code>). The resulting <strong><code class="font-mono">128,049 B = 125.05 KiB</code></strong> <code class="font-mono">.wasm</code> binary (<code class="font-mono">1.125 MiB</code> steady arena with <code class="font-mono">0 B</code> growth) executes all verified handlers and view kernels—suspending cleanly via <code class="font-mono">StepError::NeedsTuple</code> on <code class="font-mono">read_tuple</code>/<code class="font-mono">tuple_exists</code> so the host resolves only <code class="font-mono">O(1)</code> point keys rather than copying whole tables into WASM linear memory.
           </p>
 
           <div class="sub-box p-3.5 space-y-2.5 text-xs" data-code-group="ch2">
@@ -1045,7 +1059,7 @@ write_tuple(rel: 22 /* Votes */, key: r_vote_key, slots: [/* voteKey, callerDid,
 ret(r_status) // rowsVisited === 1 at both N = 100 and N = 10,000!</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch2-b" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. Zero-unsafe O(1) on-demand point read suspension in runtime/compiled-runtime/rust/vm.rs:
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// 1. #![forbid(unsafe_code)] O(1) on-demand point read suspension in runtime/compiled-runtime/rust/vm.rs:
 None =&gt; match self.input.base_tuples.get_by_ref(relation_id, pk) {
     Some(t) =&gt; clone_tuple(t),
     None =&gt; {
@@ -1129,7 +1143,7 @@ self.overlay.insert((relation_id, pk_owned), OverlayEntry::Written(tuple));</cod
               </div>
               <div class="why-win-box p-2.5">
                 <span class="px-2 py-0.5 rounded badge-win font-semibold">Why P2 + P4's Safe-Rust SSA VM Wins</span>
-                <p class="mt-1 text-[var(--muted-foreground)]">Once relational joins, binary scans, and CFC run natively in Rust, scalar pattern logic is &lt;3% of CPU. A ~3k-LOC zero-<code class="font-mono">unsafe</code> SSA VM gives bit-exact cross-platform determinism (canonical <code class="font-mono">f64</code> NaNs), native <code class="font-mono">CapSlot</code> + <code class="font-mono">u32</code> label registers, 1 shared browser <code class="font-mono">.wasm</code>, and zero throwaway rewrite from Phase 0 onward.</p>
+                <p class="mt-1 text-[var(--muted-foreground)]">Once relational joins, binary scans, and CFC run natively in Rust, scalar pattern logic is &lt;3% of CPU. A ~3k-LOC <code class="font-mono">#![forbid(unsafe_code)]</code> inner core SSA VM (behind a thin <code class="font-mono">#[unsafe(no_mangle)]</code> WASM C-ABI arena shim) gives bit-exact cross-platform determinism (canonical <code class="font-mono">f64</code> NaNs), native <code class="font-mono">CapSlot</code> + <code class="font-mono">u32</code> label registers, 1 shared <code class="font-mono">125.05 KiB</code> <code class="font-mono">.wasm</code>, and zero throwaway rewrite.</p>
               </div>
             </div>
           </div>
@@ -1544,7 +1558,9 @@ export const Inbox = defineRelation("inbox", {
   columns: { id: "utf8", kind: "utf8", title: "utf8", resourceId: "utf8", fromPrincipalDid: "utf8", toPrincipalDid: "utf8", status: "utf8", deliveredAt: "utf8", roomId: { kind: "utf8", nullable: true } },
 });
 // On queryView({ verifyOwnerSlotIntegrity: true }), PlanBundleRuntime inspects per-slot IntegRecordIds
-// on ownerPrincipalSlot tables and redacts any avatar/picture slot lacking authored-by(rowOwnerDid).</code></pre>
+// on ownerPrincipalSlot tables and redacts any avatar/picture slot lacking authored-by(rowOwnerDid).
+// For incomparable confidential strata (e.g. ["team-eng", "owner-private"] on .uhot notes/catalogs),
+// write ceilings compute slotTargetMaxConf = joinConf(declaredFloor, maxExistenceCeiling).</code></pre>
             </div>
           </div>
 
@@ -1836,12 +1852,12 @@ const parallelRes = await this.#transport.callParallelRpcs(serverCalls, input.co
 
           <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             <div class="sub-box p-3 space-y-1">
-              <div class="font-semibold">Hybrid Lit <code class="font-mono">cf-*</code> Bridge</div>
-              <p class="text-[var(--muted-foreground)]">Plain HTML uses <code class="font-mono">importNode</code> + typed-array slot commands; the ~120 stateful Lit components (<code class="font-mono">cf-input</code>, CodeMirror 6 <code class="font-mono">cf-code-editor</code>) bind in-process to <code class="font-mono">SlotBindingHandle&lt;T&gt;</code> on the shared <code class="font-mono">.wasm</code> VM with <code class="font-mono">@virtualFor</code> keyset windows.</p>
+              <div class="font-semibold">Hybrid Lit <code class="font-mono">cf-*</code> Bridge (<code class="font-mono">/assets/cf-ui.js</code>)</div>
+              <p class="text-[var(--muted-foreground)]">Live bundled <code class="font-mono">@commonfabric/ui</code> Lit <code class="font-mono">cf-*</code> Web Components (<code class="font-mono">ES2022</code> target) render real Shadow-DOM elements across Home, Lunch Poll, Topics, and FabriChat—handling <code class="font-mono">cf-input</code> <code class="font-mono">detail.value</code> + <code class="font-mono">:focus-within</code> / post-submit shadow <code class="font-mono">&lt;input&gt;</code> sync, <code class="font-mono">cf-chip</code> click deduplication, and active <code class="font-mono">surfaceId</code> preservation across mutations. Auditing the bundle proved <code class="font-mono">~520 KB</code> of its <code class="font-mono">~780 KB</code> minified size came from a single <code class="font-mono">isCellHandle</code> import in <code class="font-mono">cell-controller.ts</code> (<code class="font-mono">→ ~200 KB</code> once decoupled).</p>
             </div>
             <div class="sub-box p-3 space-y-1">
               <div class="font-semibold">Two-Lane Flush &amp; §18.4 Gate</div>
-              <p class="text-[var(--muted-foreground)]">Local gestures flush on the synchronous microtask lane (preserving <code class="font-mono">focus()</code>, <code class="font-mono">showModal()</code>, IME carets); remote deltas coalesce on <code class="font-mono">rAF</code>. <code class="font-mono">O(1)</code> client render cache separates <code class="font-mono">display</code>, <code class="font-mono">remote_load</code>, and <code class="font-mono">text_integrity</code>.</p>
+              <p class="text-[var(--muted-foreground)]">Local gestures flush on the synchronous microtask lane (preserving <code class="font-mono">focus()</code>, <code class="font-mono">showModal()</code>, IME carets, and active <code class="font-mono">surfaceId</code> selection); remote deltas coalesce on <code class="font-mono">rAF</code> gated monotonically by <code class="font-mono">(spaceId, viewerContext, headSeq)</code>. <code class="font-mono">O(1)</code> client render cache separates <code class="font-mono">display</code>, <code class="font-mono">remote_load</code>, and <code class="font-mono">text_integrity</code>.</p>
             </div>
             <div class="sub-box p-3 space-y-1">
               <div class="font-semibold">Network-Sealed <code class="font-mono">&lt;cf-iframe&gt;</code></div>
@@ -2176,25 +2192,28 @@ for (const doc of input.snapshot) {
               <div class="sub-box p-3"><div class="font-semibold">8. Non-Ratcheting A/B</div><p class="text-[var(--muted-foreground)] mt-0.5">≥5 interleaved A/B pairs; never raise latency ceilings to get green CI—push to compile time or revert.</p></div>
             </div>
             <div class="why-win-box p-3.5 text-xs leading-relaxed">
-              <strong>Phase 0 Gate — PASSED (<code class="font-mono">@commonfabric/compiled-runtime</code>, <code class="font-mono">33</code> test suites / <code class="font-mono">310</code> steps + <code class="font-mono">12</code> Rust unit tests):</strong> Verified 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover + crash drill), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + <code class="font-mono">4,222 → 5,229</code>-topic board invariance + §8.17 backlinks), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 4-server 50 ms WAN federated join/pull/push/revocation), all <strong>6 self-contained untrusted <code class="font-mono">.tsx</code> app modules executing 100% inside <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> (<code class="font-mono">117</code> verified SSA functions, <code class="font-mono">0</code> legacy nodes, <code class="font-mono">0</code> host app code guarded by <code class="font-mono">purity-gate.test.ts</code>)</strong>, and the <strong>289-file AST lowering census (<code class="font-mono">95.79%</code> direct+SSA, <code class="font-mono">98.91%</code> with handler <code class="font-mono">Date.now()</code>/<code class="font-mono">Math.random()</code> lowering)</strong>.
+              <strong>Phase 0 Gate — PASSED (<code class="font-mono">@commonfabric/compiled-runtime</code>, <code class="font-mono">33</code> test suites / <code class="font-mono">345</code> steps + <code class="font-mono">16</code> Rust unit tests):</strong> Verified 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover + crash drill), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + <code class="font-mono">4,222 → 5,229</code>-topic board invariance + §8.17 backlinks), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 4-server 50 ms WAN federated join/pull/push/revocation), all <strong>6 self-contained untrusted <code class="font-mono">.tsx</code> app modules (<code class="font-mono">298.7 KB</code>) executing 100% inside <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> (<code class="font-mono">120</code> verified SSA functions, <code class="font-mono">52</code> relations/statements, <code class="font-mono">177</code> <code class="font-mono">GraphOperator</code>s, <code class="font-mono">22</code> <code class="font-mono">UiSurfaceManifest</code>s, <code class="font-mono">0</code> legacy nodes, <code class="font-mono">0</code> host app code guarded by <code class="font-mono">purity-gate.test.ts</code>)</strong>, and the <strong>289-file AST feasibility scan (<code class="font-mono">95.79%</code> direct+SSA, <code class="font-mono">98.91%</code> with handler <code class="font-mono">Date.now()</code>/<code class="font-mono">Math.random()</code> lowering)</strong>.
+            </div>
+            <div class="warn-box p-3.5 text-xs leading-relaxed">
+              <strong>How Simulator Curves Relate to PR #10481's <code class="font-mono">M0</code>–<code class="font-mono">M12</code> Measurement Harness:</strong> In the interactive simulator above, <code class="font-mono">@commonfabric/compiled-runtime</code> reflects PR #10472's in-process Apple M5 Max runs (including <code class="font-mono">Maintained</code> <code class="font-mono">viewerCache</code> hits, SQLite WAL <code class="font-mono">PRAGMA synchronous = FULL</code> without macOS <code class="font-mono">PRAGMA fullfsync = ON</code>, and parameterized RTT constants). As detailed in <a href="#ch11" class="text-[var(--link)] font-semibold">Chapter 11</a> and <a href="#ch12" class="text-[var(--link)] font-semibold">Chapter 12</a>, PR #10481 replaces in-process harnesses with <code class="font-mono">M0</code> real-browser <code class="font-mono">main</code> controls, socket-injected network delay, <code class="font-mono">PRAGMA fullfsync = ON</code> durable batches, <code class="font-mono">≥ 200</code> samples per p95, separate cold / post-write / new-viewer read reporting, and hand-written Rust <code class="font-mono">≤ 5×</code> physical floors.
             </div>
           </div>
         </section>
 
         <!-- ================================================================ -->
-        <!-- CHAPTER 11: 4-ARM FACTOR ATTRIBUTION & 12 IMPLEMENTATION LESSONS -->
+        <!-- CHAPTER 11: 4-ARM ATTRIBUTION, 6 SHIFTS OFF MAIN & 26 LESSONS    -->
         <!-- ================================================================ -->
-        <section id="ch11" aria-labelledby="h-ch11" class="chapter-card p-5 sm:p-7 space-y-5">
+        <section id="ch11" aria-labelledby="h-ch11" class="chapter-card p-5 sm:p-7 space-y-6">
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 11 • EMPIRICAL ATTRIBUTION &amp; CLEAN-SLATE LESSONS</span>
-              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Apple M5 Max • 7 Interleaved Rounds • N = 100 &amp; N = 10,000</span>
+              <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 11 • EMPIRICAL ATTRIBUTION, WHY WE MOVED OFF MAIN &amp; PROTOTYPE LESSONS</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">Apple M5 Max • 4-Arm Attribution • 6 Structural Shifts • 26 Clean-Slate Lessons</span>
             </div>
-            <h2 id="h-ch11" class="text-lg sm:text-xl font-bold">4-Arm Factor Attribution &amp; 24 Clean-Slate Implementation Lessons</h2>
+            <h2 id="h-ch11" class="text-lg sm:text-xl font-bold">4-Arm Factor Attribution, Six Structural Shifts Off <code class="font-mono">main</code> &amp; 26 Clean-Slate Implementation Lessons</h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            Running <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> end-to-end across Slices A–D and all six pure <code class="font-mono">.tsx</code> applications isolated both <em>where</em> the speedup comes from (via interleaved 4-arm factor attribution at <code class="font-mono">N = 100</code> and <code class="font-mono">N = 10,000</code>) and <strong>16 concrete implementation lessons</strong> that a clean-slate production build should adopt from day one.
+            Running <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> end-to-end across Slices A–D, all six pure <code class="font-mono">.tsx</code> applications, the live Lit <code class="font-mono">cf-*</code> browser demo, and three independent code-and-probe reviews isolated <em>where</em> the order-of-magnitude speedup comes from (via interleaved 4-arm factor attribution at <code class="font-mono">N = 100</code> and <code class="font-mono">N = 10,000</code>), proved <strong>six structural reasons why Common Fabric moved off <code class="font-mono">main</code>'s dynamic cell architecture</strong>, confirmed which design elements held up under stress, and surfaced <strong>26 concrete implementation lessons</strong> for the clean-slate build.
           </p>
 
           <div class="sub-box p-3.5 space-y-2 overflow-x-auto text-xs">
@@ -2213,14 +2232,14 @@ for (const doc of input.snapshot) {
                 <tr>
                   <td><strong>Arm B:</strong> Raw single-row SQLite WAL write (<code class="font-mono">WITHOUT ROWID</code>)</td>
                   <td class="font-mono font-semibold">0.095 / 0.128 ms</td>
-                  <td><code class="font-mono">O(1)</code> floor</td>
+                  <td><code class="font-mono">O(1)</code> floor (<code class="font-mono">~3.93 ms</code> with macOS <code class="font-mono">fullfsync = ON</code>, amortized across batches)</td>
                   <td>Proves raw SQLite durability is not the bottleneck—structural overhead above storage is.</td>
                 </tr>
                 <tr>
                   <td><strong>Arm C:</strong> Unfused <code class="font-mono">Cold</code> binary tuple scan + <code class="font-mono">SplitCfcEngine</code></td>
                   <td class="font-mono font-semibold text-[var(--error)]">22.06 / 22.66 ms</td>
                   <td>Linear <code class="font-mono">O(N)</code> scan (<code class="font-mono">21.8×</code> slower than Arm D at <code class="font-mono">10,000</code> rows)</td>
-                  <td>Binary tuples + fast CFC alone cannot beat <code class="font-mono">O(N)</code> scans; incremental IVM is mandatory.</td>
+                  <td>Binary tuples + fast CFC alone cannot beat <code class="font-mono">O(N)</code> scans; indexed/maintained views are mandatory.</td>
                 </tr>
                 <tr>
                   <td><strong>Arm D:</strong> Compiled <code class="font-mono">WasmCoreEngine</code> + <code class="font-mono">SplitCfcEngine</code> + WAL + IVM</td>
@@ -2232,8 +2251,171 @@ for (const doc of input.snapshot) {
             </table>
           </div>
 
+          <!-- MAJOR NEW SECTION: WHY WE MOVED OFF WHAT MAIN DOES -->
+          <div class="space-y-4">
+            <div class="space-y-1">
+              <div class="text-xs font-mono font-semibold text-[var(--success)]">POSITIVE ARCHITECTURAL FINDINGS • EMPIRICAL CONTRAST AGAINST <code class="font-mono">main</code></div>
+              <h3 class="text-base sm:text-lg font-bold">Why We Moved Off What <code class="font-mono">main</code> Does — Six Structural Shifts &amp; What Held Up</h3>
+              <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+                Every pathological slowdown on <code class="font-mono">main</code> traces back to a single root assumption: treating a pattern as opaque dynamic JavaScript whose structure, dependencies, and CFC labels can only be discovered <em>while executing it</em>. Moving structure ahead of time eliminates six compounding taxes at once:
+              </p>
+            </div>
+
+            <!-- FIGURE 11.1: INLINE SVG COMPARISON OF MAIN VS COMPILED ARCHITECTURE -->
+            <figure class="space-y-2">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 820 316" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg11-title">
+                  <title id="svg11-title">Six structural shifts moving off today's dynamic cell runtime on main to ahead-of-time compiled relational plans</title>
+                  <!-- Left Column Header: Today on main -->
+                  <rect x="12" y="12" width="372" height="292" rx="10" fill="var(--card)" stroke="var(--error)" stroke-width="1.5"/>
+                  <text x="24" y="34" fill="var(--error)" font-size="12" font-weight="700">What main Does Today (97%–99.9% Non-Pattern CPU)</text>
+
+                  <rect x="24" y="44" width="348" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="32" y="59" fill="var(--foreground)" font-size="11.5" font-weight="600">1. Per-Cell JS Proxies, Schema Walks &amp; O(N) Sub-Pieces</text>
+                  <text x="32" y="73" fill="var(--muted-foreground)" font-size="11">83,133 schema nodes/read • 5,504 sinks @ 30 msgs • 22 s wake</text>
+
+                  <rect x="24" y="86" width="348" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="32" y="101" fill="var(--foreground)" font-size="11.5" font-weight="600">2. Client OCC Storms &amp; Persisted computed:/[UI] Docs</text>
+                  <text x="32" y="115" fill="var(--muted-foreground)" font-size="11">1,608 retries (11.6 s burst) • 86.96% stored docs are derived</text>
+
+                  <rect x="24" y="128" width="348" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="32" y="143" fill="var(--foreground)" font-size="11.5" font-weight="600">3. Forensic Read-Journal &amp; Path-Wildcard CFC Scans</text>
+                  <text x="32" y="157" fill="var(--muted-foreground)" font-size="11">prepare.ts path replay per commit • 620 ms–1.4 s worker proofs</text>
+
+                  <rect x="24" y="170" width="348" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="32" y="185" fill="var(--foreground)" font-size="11.5" font-weight="600">4. Unrestricted Monolithic Cell&lt;T[]&gt; &amp; Lift Writes</text>
+                  <text x="32" y="199" fill="var(--muted-foreground)" font-size="11">Opaque closures block SQL indexing &amp; static CFC diagnostics</text>
+
+                  <rect x="24" y="212" width="348" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="32" y="227" fill="var(--foreground)" font-size="11.5" font-weight="600">5. Target-Mutating Arrays &amp; Raw String / DID Keys</text>
+                  <text x="32" y="241" fill="var(--muted-foreground)" font-size="11">target.backlinks[] contention • key collisions &amp; baked names</text>
+
+                  <rect x="24" y="254" width="348" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="32" y="269" fill="var(--foreground)" font-size="11.5" font-weight="600">6. 4-RTT wish() Waterfalls &amp; Per-Row FFI Crossings</text>
+                  <text x="32" y="283" fill="var(--muted-foreground)" font-size="11">200+ ms discovery delay • 8,447 WASM calls = 125 ms cold scan</text>
+
+                  <!-- Arrows -->
+                  <line x1="388" y1="62" x2="430" y2="62" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+                  <line x1="388" y1="104" x2="430" y2="104" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+                  <line x1="388" y1="146" x2="430" y2="146" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+                  <line x1="388" y1="188" x2="430" y2="188" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+                  <line x1="388" y1="230" x2="430" y2="230" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+                  <line x1="388" y1="272" x2="430" y2="272" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+                  <!-- Right Column Header: Compiled Architecture -->
+                  <rect x="434" y="12" width="374" height="292" rx="10" fill="var(--card)" stroke="var(--success)" stroke-width="1.6"/>
+                  <text x="446" y="34" fill="var(--success)" font-size="12" font-weight="700">Compiled Relational / Row Architecture (PR #10472 → #10481)</text>
+
+                  <rect x="446" y="44" width="350" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="454" y="59" fill="var(--success)" font-size="11.5" font-weight="700">1. AOT Relational DAGs + Closed Statically Typed IR</text>
+                  <text x="454" y="73" fill="var(--muted-foreground)" font-size="11">O(1) operators • 0 per-row closures • instant B-tree cold wake</text>
+
+                  <rect x="446" y="86" width="350" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="454" y="101" fill="var(--success)" font-size="11.5" font-weight="700">2. Single-Writer Batch Sequencer + 0 Stored Derivations</text>
+                  <text x="454" y="115" fill="var(--muted-foreground)" font-size="11">0 OCC rollbacks • 1 WAL sync/batch (11.69 ms) • &lt;1 frame overlay</text>
+
+                  <rect x="446" y="128" width="350" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="454" y="143" fill="var(--success)" font-size="11.5" font-weight="700">3. Split ConfClassId + IntegRecord + (vis, key, id) Indexes</text>
+                  <text x="454" y="157" fill="var(--muted-foreground)" font-size="11">31.57 B/row • un-interned viewer ceilings • O(K) cleared seeks</text>
+
+                  <rect x="446" y="170" width="350" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="454" y="185" fill="var(--success)" font-size="11.5" font-weight="700">4. Clean Legal-TS Subset + Agent-Skill Corpus Rewrite</text>
+                  <text x="454" y="199" fill="var(--muted-foreground)" font-size="11">Runs as plain JS arrays in tests • compile-time CFC flow errors</text>
+
+                  <rect x="446" y="212" width="350" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="454" y="227" fill="var(--success)" font-size="11.5" font-weight="700">5. Stand-Off Statements + System-Minted 32B Identities</text>
+                  <text x="454" y="241" fill="var(--muted-foreground)" font-size="11">0 target writes • EntityId &amp; Principal • structural duck typing</text>
+
+                  <rect x="446" y="254" width="350" height="36" rx="5" fill="var(--content)" stroke="var(--card-border)"/>
+                  <text x="454" y="269" fill="var(--success)" font-size="11.5" font-weight="700">6. 1-RTT First-Screen, 0-RTT Mirrors &amp; Batch Core Entry</text>
+                  <text x="454" y="283" fill="var(--muted-foreground)" font-size="11">Enter Rust core once/batch over columnar rows (beats AOT WASM!)</text>
+                </svg>
+              </div>
+              <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 11.1 — The six structural shifts that replace <code class="font-mono">main</code>'s dynamic runtime tax with static relational plans, single-writer batch commits, visibility-led indexes, and once-per-batch Rust core execution.</figcaption>
+            </figure>
+
+            <!-- 6 DETAILED STRUCTURAL SHIFT CARDS -->
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed">
+              <div class="shift-card p-3.5 space-y-1.5">
+                <div class="font-bold text-sm text-[var(--foreground)]">Shift 1 — Off Per-Cell Reactive JS Proxies, <code class="font-mono">ts-transformers</code> &amp; Schema Walks → AOT Relational DAGs + Closed Typed IR</div>
+                <p class="text-[var(--muted-foreground)]">
+                  <strong>Why <code class="font-mono">main</code> stalls:</strong> <code class="font-mono">main</code> spends <code class="font-mono">97%–99.9%</code> of CPU outside pattern code—walking <code class="font-mono">83,133</code> JSON Schema nodes just to read 2 scalars per row, running <code class="font-mono">5,700–11,600</code> reactive traversals per chat send, spawning a live sub-piece per <code class="font-mono">.map()</code> item (<code class="font-mono">5,504</code> VDOM sinks at 30 messages), taking <code class="font-mono">22 s</code> to reopen a parked board, and hitting <code class="font-mono">70 s</code> &amp; <code class="font-mono">471 MB</code> heap at 200 Topics without concurrency caps.
+                </p>
+                <p class="text-[var(--foreground)]">
+                  <strong>What replaces it:</strong> Static relational operators + closed statically typed functions produce <code class="font-mono">O(1)</code> operators fixed by source text (independent of <code class="font-mono">N</code>), zero per-row JS closures, and instant B-tree cold wakes.
+                </p>
+              </div>
+
+              <div class="shift-card p-3.5 space-y-1.5">
+                <div class="font-bold text-sm text-[var(--foreground)]">Shift 2 — Off Client OCC Retry Storms &amp; Stored <code class="font-mono">computed:</code>/<code class="font-mono">[UI]</code> Docs → Single-Writer Batch Sequencer + Zero Stored Derivations</div>
+                <p class="text-[var(--muted-foreground)]">
+                  <strong>Why <code class="font-mono">main</code> stalls:</strong> Client-driven read-set OCC produces <code class="font-mono">11.6 s</code> settle latency and <code class="font-mono">1,608</code> retries on a <code class="font-mono">10×10 = 100</code> Lunch Poll burst (<code class="font-mono">server-exec</code> off), <code class="font-mono">648</code> rejected derived-document commits when 5 viewers watch one space, and <code class="font-mono">2.29M</code>-commit scope-disagreement write storms—with <code class="font-mono">86.96%</code> of stored documents (<code class="font-mono">1.38M / 2.22M</code>) consisting of disposable <code class="font-mono">computed:</code> and <code class="font-mono">[UI]</code> VDOM trees.
+                </p>
+                <p class="text-[var(--foreground)]">
+                  <strong>What replaces it:</strong> One single-writer server sequencer per space (<code class="font-mono">0</code> read-set OCC rollbacks, <code class="font-mono">1</code> WAL sync per batch, <code class="font-mono">11.69 ms</code> for 100 votes), <code class="font-mono">0</code> persisted derived documents, and <code class="font-mono">&lt; 1 frame</code> local handler overlay prediction.
+                </p>
+              </div>
+
+              <div class="shift-card p-3.5 space-y-1.5">
+                <div class="font-bold text-sm text-[var(--foreground)]">Shift 3 — Off Forensic Read-Journal &amp; Path-Wildcard CFC Scans → Split <code class="font-mono">ConfClassId</code> + <code class="font-mono">IntegRecord</code> + Visibility-Led Indexes <code class="font-mono">(vis, key, id)</code></div>
+                <p class="text-[var(--muted-foreground)]">
+                  <strong>Why <code class="font-mono">main</code> stalls:</strong> Recording every proxy read path and replaying <code class="font-mono">prepare.ts</code> (~14.9k LOC) + SHA-256 envelope digests on every commit burns <code class="font-mono">23 ms</code> per wide commit and <code class="font-mono">620 ms–1.4 s</code> on worker producer proofs, while post-filtering unindexed rows scans arbitrary history.
+                </p>
+                <p class="text-[var(--foreground)]">
+                  <strong>What replaces it:</strong> Low-cardinality syntactic CNF <code class="font-mono">ConfClassId</code>s (keeping viewer sink ceilings un-interned at the boundary to prevent <code class="font-mono">2^V</code> closure blowup!), separate <code class="font-mono">IntegRecord</code> provenance (<code class="font-mono">31.57 B/row</code> at 10k rows), and visibility-led indexes <code class="font-mono">(vis_class, key, id)</code> + narrow-waist windows delivering <code class="font-mono">O(K)</code> reads even across <code class="font-mono">5,000+</code> uncleared rows.
+                </p>
+              </div>
+
+              <div class="shift-card p-3.5 space-y-1.5">
+                <div class="font-bold text-sm text-[var(--foreground)]">Shift 4 — Off Emulating Unrestricted Dynamic <code class="font-mono">Cell&lt;T[]&gt;</code> → Rewriting Patterns (via an Agent Skill) in a Clean Legal-TS Subset</div>
+                <p class="text-[var(--muted-foreground)]">
+                  <strong>Why <code class="font-mono">main</code> stalls:</strong> Monolithic mutable <code class="font-mono">Cell&lt;T[]&gt;</code> arrays, reactive <code class="font-mono">lift</code> side-effect writes, and arbitrary JS closures preclude SQLite indexing, hide implicit CFC leaks until runtime refusal, and force per-row host↔WASM boundary crossings (<code class="font-mono">8,447</code> calls = <code class="font-mono">125 ms</code>).
+                </p>
+                <p class="text-[var(--foreground)]">
+                  <strong>What replaces it:</strong> A strict legal-TypeScript relational subset (<code class="font-mono">PerSpace</code>/<code class="font-mono">PerUser</code>/<code class="font-mono">PerSession</code>/<code class="font-mono">PerRow</code> + standard JS array methods) that runs directly as plain JS arrays in unit tests, reports static CFC flow errors at the offending write with read-chain line numbers, and lets an agent skill rewrite the ~289-pattern corpus against each original pattern's tests.
+                </p>
+              </div>
+
+              <div class="shift-card p-3.5 space-y-1.5">
+                <div class="font-bold text-sm text-[var(--foreground)]">Shift 5 — Off Target-Mutating Arrays &amp; String Keys/DIDs → Stand-Off <code class="font-mono">Statement</code>s + System-Minted Identities + Structural Duck Typing</div>
+                <p class="text-[var(--muted-foreground)]">
+                  <strong>Why <code class="font-mono">main</code> stalls:</strong> Pushing backlinks or reactions into <code class="font-mono">target.backlinks[]</code> requires target write authority and triggers multi-user write conflicts; string keys (<code class="font-mono">"Alice Chen"</code>), raw <code class="font-mono">did:key:...</code> strings, and hand-numbered <code class="font-mono">relationId: 19</code> slots cause collisions, stale baked display names, and brittle cross-pattern coupling.
+                </p>
+                <p class="text-[var(--foreground)]">
+                  <strong>What replaces it:</strong> Zero-target-write multi-issuer <code class="font-mono">Statement</code>s across social space and per-user partitions (CFC §8.17 <code class="font-mono">fail</code> vs. <code class="font-mono">skip</code> per contribution class), system-minted 32-byte <code class="font-mono">EntityId</code> and <code class="font-mono">Principal</code> identities, context-seeded <code class="font-mono">deriveId</code>, pass-without-read <code class="font-mono">Opaque&lt;T&gt;</code>, and structural duck-typed cross-pattern binding.
+                </p>
+              </div>
+
+              <div class="shift-card p-3.5 space-y-1.5">
+                <div class="font-bold text-sm text-[var(--foreground)]">Shift 6 — Off Multi-RTT <code class="font-mono">wish()</code> Waterfalls &amp; Per-Row FFI → 1-RTT First-Screen, <code class="font-mono">0</code>-RTT Mirrors &amp; Once-Per-Batch Core Entry</div>
+                <p class="text-[var(--muted-foreground)]">
+                  <strong>Why <code class="font-mono">main</code> &amp; per-row FFI stall:</strong> Client <code class="font-mono">wish()</code> waterfalls spend <code class="font-mono">4 × 50 ms = 200 ms</code> before rendering begins. And our prototype A/B experiment proved a crucial negative result: <strong>AOT-compiling pattern functions directly to WebAssembly gave virtually zero end-to-end gain over the bytecode interpreter (<code class="font-mono">97.84 ms</code> vs. <code class="font-mono">98.87 ms</code>) while bloating <code class="font-mono">.wasm</code> <code class="font-mono">2.6×</code> (<code class="font-mono">125.05 KiB → 328 KiB</code>)</strong>!
+                </p>
+                <p class="text-[var(--foreground)]">
+                  <strong>What replaces it:</strong> Static 1-RTT server first-screen closure, <code class="font-mono">0</code>-RTT grant-leased mirrors, and entering the unified Rust core <strong>once per batch or query over columnar memory</strong> (where hand-written columnar execution takes <code class="font-mono">&lt; 2 ms</code> vs. <code class="font-mono">125 ms</code> across <code class="font-mono">8,447</code> per-row FFI calls).
+                </p>
+              </div>
+            </div>
+
+            <!-- WHAT HELD UP CALLOUT BOX -->
+            <div class="why-win-box p-4 space-y-2 text-xs leading-relaxed">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="font-bold text-sm">What Held Up in Our PR #10472 Prototype (Verified by Independent Reviews &amp; Kept in PR #10481)</div>
+                <span class="px-2 py-0.5 rounded-full badge-win font-mono font-semibold">lessons.md • "What held up" (B-157..B-170, A-018..A-027)</span>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                <div>• <strong>Authored TSX drives live application meaning (<code class="font-mono">B-157</code>):</strong> Changing a ranking expression in <code class="font-mono">lunch-poll.tsx</code> alone changed the live winner across views with zero host edits.</div>
+                <div>• <strong>Relational rows + multi-issuer statements (<code class="font-mono">B-158</code>, <code class="font-mono">B-163</code>–<code class="font-mono">165</code>):</strong> Owned rows, stand-off statements with issuers, declarative query views, and row-writing handlers cleanly expressed all 6 apps.</div>
+                <div>• <strong>Durable SQLite restart + 2-browser live sync (<code class="font-mono">B-159</code>–<code class="font-mono">161</code>):</strong> Room membership survived SQLite close/reopen, live deltas synced across two real browsers, and <code class="font-mono">33</code> suites / <code class="font-mono">345</code> steps + <code class="font-mono">16</code> Rust tests passed.</div>
+                <div>• <strong>CNF label interner + byte-exact replay (<code class="font-mono">B-162</code>, <code class="font-mono">B-167</code>–<code class="font-mono">169</code>):</strong> Disjunctive alternatives &amp; expiry worked across mixed-author cases; compiled functions replayed byte-for-byte identically across builds; static label facts discharged runtime checks.</div>
+                <div>• <strong>4-arm attribution (<code class="font-mono">A-027</code>, <code class="font-mono">A-234</code>–<code class="font-mono">237</code>):</strong> Proved storage is not the bottleneck (<code class="font-mono">0.095 ms</code>) and binary tuples + fast CFC still scan linearly (<code class="font-mono">22.06 ms</code>) without indexed/maintained views (<code class="font-mono">1.01 ms</code>).</div>
+                <div>• <strong><code class="font-mono">10,000</code>-row scaling fixes (<code class="font-mono">A-018</code>–<code class="font-mono">020</code>):</strong> Checking viewer ceilings at the boundary without interning (<code class="font-mono">O(1)</code> classes vs. <code class="font-mono">2^V</code>), releasing memory via <code class="font-mono">evictToCold()</code> on park, and lazy lookups inside views.</div>
+              </div>
+            </div>
+          </div>
+
           <div class="space-y-2.5">
-            <h3 class="text-sm sm:text-base font-bold">16 Clean-Slate Implementation Lessons (From Slices A–D, Heap Profiling &amp; Pure-TSX SpaceHost Isolation)</h3>
+            <h3 class="text-sm sm:text-base font-bold">26 Clean-Slate Implementation Lessons (From Slices A–D, Heap Profiling, Pure-TSX SpaceHost Isolation &amp; Review Probes)</h3>
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">1. Stop Reactive-Write AST at JSX Events</div>
@@ -2248,12 +2430,12 @@ for (const doc of input.snapshot) {
                 <p class="text-[var(--muted-foreground)]">Compile-time <code class="font-mono">rowMode: "cleared"</code> checks must inspect the joined <code class="font-mono">tableKind === "statement"</code> (<code class="font-mono">Statement</code>/<code class="font-mono">AspectDef</code>), not the left-hand base <code class="font-mono">Relation</code> (which defaults to <code class="font-mono">"forbidden"</code>).</p>
               </div>
               <div class="sub-box p-3 space-y-1">
-                <div class="font-semibold">4. Rust 2024 #![forbid(unsafe_code)] Split</div>
-                <p class="text-[var(--muted-foreground)]">Under <code class="font-mono">rustc 1.93+</code> Edition 2024, <code class="font-mono">#[unsafe(no_mangle)]</code> is required on exports. Isolate a <code class="font-mono">~200</code>-LOC <code class="font-mono">cdylib</code> arena shim and keep <code class="font-mono">core_types</code>, <code class="font-mono">verifier</code>, <code class="font-mono">vm</code>, and <code class="font-mono">lthash</code> 100% <code class="font-mono">#![forbid(unsafe_code)]</code>.</p>
+                <div class="font-semibold">4. Rust 2024 #![forbid(unsafe_code)] Inner Core Split</div>
+                <p class="text-[var(--muted-foreground)]">Under <code class="font-mono">rustc 1.93+</code> Edition 2024, C-ABI exports require <code class="font-mono">#[unsafe(no_mangle)]</code>. Enforce <code class="font-mono">#![forbid(unsafe_code)]</code> across every inner engine module (<code class="font-mono">core_types</code>, <code class="font-mono">verifier</code>, <code class="font-mono">vm</code>, <code class="font-mono">lthash</code>) behind a thin outer <code class="font-mono">rust/lib.rs</code> (<code class="font-mono">#![deny(unsafe_op_in_unsafe_fn)]</code>) WASM arena export shim.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">5. SortedMap &amp; Static Faults (&lt;128 KiB .wasm)</div>
-                <p class="text-[var(--muted-foreground)]"><code class="font-mono">HashMap</code>/<code class="font-mono">BTreeMap</code>, <code class="font-mono">format!()</code>, and unconditional <code class="font-mono">#[derive(Debug)]</code> bloat <code class="font-mono">.wasm</code> past <code class="font-mono">190 KiB</code>. <code class="font-mono">SortedMap&lt;K, V&gt;</code>, <code class="font-mono">&amp;'static str</code>/<code class="font-mono">Cow&lt;'static, str&gt;</code> faults, and <code class="font-mono">#[cfg_attr(test, derive(Debug))]</code> hold the full <code class="font-mono">.wasm</code> (including NFA regex, UTF-8 grapheme segmentation, and verified SSA cache) at <code class="font-mono">126.56 KiB</code> (<code class="font-mono">129,597 B</code>).</p>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">HashMap</code>/<code class="font-mono">BTreeMap</code>, <code class="font-mono">format!()</code>, and unconditional <code class="font-mono">#[derive(Debug)]</code> bloat <code class="font-mono">.wasm</code> past <code class="font-mono">190 KiB</code>. <code class="font-mono">SortedMap&lt;K, V&gt;</code>, <code class="font-mono">&amp;'static str</code>/<code class="font-mono">Cow&lt;'static, str&gt;</code> faults, and <code class="font-mono">#[cfg_attr(test, derive(Debug))]</code> hold the full <code class="font-mono">.wasm</code> (including NFA regex, UTF-8 grapheme segmentation, and verified SSA cache) at <code class="font-mono">125.05 KiB</code> (<code class="font-mono">128,049 B</code>).</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">6. Userland Counters + Opaque of:fid1:... Caps</div>
@@ -2268,28 +2450,28 @@ for (const doc of input.snapshot) {
                 <p class="text-[var(--muted-foreground)]"><code class="font-mono">sharedPartitionMaxExistenceConfId</code> is strictly a partition-routing gate (<code class="font-mono">userSeq</code> vs. <code class="font-mono">space</code>). Never stamp it onto <code class="font-mono">header.declaredConfId</code>, or <code class="font-mono">Public</code> rows inside a space-max board get tainted with <code class="font-mono">Space(Board)</code>.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
-                <div class="font-semibold">9. Narrow-Waist top_k mat &amp; Wake Ownership</div>
-                <p class="text-[var(--muted-foreground)]">Capping <code class="font-mono">top_k(K)</code> <code class="font-mono">mat</code> checkpoints to <code class="font-mono">max(4K, 256)</code> tuples saved <code class="font-mono">~77 ms</code> on <code class="font-mono">10k</code> cold wake, and letting <code class="font-mono">DemandIvmEngine.pull()</code> drive <code class="font-mono">wakeFromCold()</code> ensures Regime 5 uses checkpoint + tail replay.</p>
+                <div class="font-semibold">9. Narrow-Waist top_k mat &amp; Exact Index Seeks</div>
+                <p class="text-[var(--muted-foreground)]">Avoiding full-table serialization saved <code class="font-mono">~77 ms</code> on <code class="font-mono">10k</code> cold wake, while review <code class="font-mono">L-54</code> proved truncated <code class="font-mono">max(4K, 256)</code> checkpoints can return stale winners after top-row demotions—motivating exact visibility-led SQLite <code class="font-mono">(vis_class, key, id)</code> index seeks.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">10. viewerCache, distinct Norm &amp; Lazy Slots</div>
-                <p class="text-[var(--muted-foreground)]">Frontier-guarded <code class="font-mono">viewerCache</code> drops <code class="font-mono">Maintained</code> pulls from <code class="font-mono">0.29 ms → 1.5 µs</code>; <code class="font-mono">distinct</code> normalizes <code class="font-mono">(createdSeq: 0, opIdx: 0)</code>; and <code class="font-mono">Cold</code> <code class="font-mono">1k</code>-row scans need Rust <code class="font-mono">readBinaryTupleSlot</code> filtering to beat the <code class="font-mono">~3.4 ms</code> JS FFI floor.</p>
+                <p class="text-[var(--muted-foreground)]">Frontier-guarded <code class="font-mono">viewerCache</code> drops repeated <code class="font-mono">Maintained</code> pulls from <code class="font-mono">0.29 ms → 1.5 µs</code>; <code class="font-mono">distinct</code> normalizes <code class="font-mono">(createdSeq: 0, opIdx: 0)</code>; and <code class="font-mono">Cold</code> <code class="font-mono">1k</code>-row scans need columnar Rust filtering rather than per-row JS FFI.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">11. macOS fsync vs F_FULLFSYNC &amp; Fail-Closed</div>
-                <p class="text-[var(--muted-foreground)]">Match <code class="font-mono">PRAGMA fullfsync = ON</code> (<code class="font-mono">~4.04 ms</code>) vs <code class="font-mono">fsync()</code> (<code class="font-mono">~0.42 ms</code>) in storage A/B runs; store <code class="font-mono">appliedCheckpointWalOffset</code> for direct MMR seek; keep <code class="font-mono">isParkedCold() === true</code> on <code class="font-mono">EnclavePageAuthenticationError</code>.</p>
+                <p class="text-[var(--muted-foreground)]">Match <code class="font-mono">PRAGMA fullfsync = ON</code> (<code class="font-mono">~3.93–4.04 ms</code>) vs <code class="font-mono">fsync()</code> (<code class="font-mono">~0.42 ms</code>) in storage A/B runs and amortize physical syncs across sequencer batches; keep <code class="font-mono">isParkedCold() === true</code> on <code class="font-mono">EnclavePageAuthenticationError</code>.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">12. Cross-Actor ConfClassId Wire Re-Stamping</div>
-                <p class="text-[var(--muted-foreground)]"><code class="font-mono">ConfClassId: u32</code> integers are local to each actor's <code class="font-mono">ConfClassInterner</code>. Every cross-space and federated <code class="font-mono">ZSetDelta</code> ships a per-frame <code class="font-mono">wireLabelIdx</code> dictionary and re-stamps <code class="font-mono">CFT1</code> <code class="font-mono">16 B</code> slot directories on arrival.</p>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">ConfClassId: u32</code> integers are local to each actor's <code class="font-mono">ConfClassInterner</code>. Every cross-space and federated frame translates field-by-field labels via a wire dictionary rather than comparing raw <code class="font-mono">u32</code> IDs across interners.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">13. Evict to O(K) on parkCold()</div>
-                <p class="text-[var(--muted-foreground)]"><code class="font-mono">SpaceActor.parkCold()</code> must call <code class="font-mono">DemandIvmEngine.evictToCold()</code> right after saving the <code class="font-mono">max(4K, 256)</code> <code class="font-mono">mat</code> checkpoint so <code class="font-mono">COLD</code> spaces drop to <code class="font-mono">9.66 KiB/space</code> and wake into <code class="font-mono">533.8 KiB</code> <code class="font-mono">O(K)</code> heap rather than <code class="font-mono">13.19 MiB</code> unpruned <code class="font-mono">scan</code> maps.</p>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">SpaceActor.parkCold()</code> must call <code class="font-mono">evictToCold()</code> right after persisting state so <code class="font-mono">COLD</code> spaces drop to <code class="font-mono">9.66–10.10 KiB/space</code> and wake into <code class="font-mono">506–534 KiB</code> <code class="font-mono">O(K)</code> heap rather than <code class="font-mono">13.19 MiB</code> unpruned <code class="font-mono">scan</code> maps.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">14. Pure .tsx Isolation, NeedsTuple &amp; Magic-Sets</div>
-                <p class="text-[var(--muted-foreground)]">Untrusted <code class="font-mono">.tsx</code> patterns must import a zero-host-execution DSL (<code class="font-mono">pattern-dsl.ts</code>) and run 100% through a pattern-agnostic <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> (<code class="font-mono">strictWasmIsolation: true</code>), using <code class="font-mono">StepError::NeedsTuple</code> for <code class="font-mono">O(1)</code> <code class="font-mono">.wasm</code> point reads and Magic-Sets key pushdown across terminal <code class="font-mono">left_aspect_join</code> views (cutting <code class="font-mono">4,222</code>-topic hub backlinks to <code class="font-mono">39.4 µs</code>).</p>
+                <p class="text-[var(--muted-foreground)]">Untrusted <code class="font-mono">.tsx</code> patterns run 100% through a pattern-agnostic host (<code class="font-mono">strictWasmIsolation: true</code>), using <code class="font-mono">StepError::NeedsTuple</code> for <code class="font-mono">O(1)</code> point reads and Magic-Sets key pushdown across terminal <code class="font-mono">left_aspect_join</code> views (cutting <code class="font-mono">4,222</code>-topic hub backlinks to <code class="font-mono">39.4 µs</code>).</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">15. Sink Boundary Ceilings ≠ Data ConfClasses</div>
@@ -2305,31 +2487,364 @@ for (const doc of input.snapshot) {
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">18. No Authoring relationId — Structural Duck Typing</div>
-                <p class="text-[var(--muted-foreground)]">Remove <code class="font-mono">relationId</code> from the authoring DSL: integer table slots are strictly bundle-local compiler assignments, while cross-pattern / cross-space bindings (<code class="font-mono">wish</code>, <code class="font-mono">Cell&lt;Row[]&gt;</code>) match by structural duck typing via <code class="font-mono">ProjectionLayoutCache</code> (<code class="font-mono">O(1)</code> <code class="font-mono">fieldName + kind</code> mapping).</p>
+                <p class="text-[var(--muted-foreground)]">Remove <code class="font-mono">relationId</code> from the authoring DSL: integer table slots are strictly bundle-local compiler assignments (backed by a per-pattern <code class="font-mono">.lock</code> file for column lineage), while cross-pattern / cross-space bindings match by structural duck typing via <code class="font-mono">ProjectionLayoutCache</code>.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">19. Opaque Principal &amp; Profile Caps (No Raw DIDs)</div>
-                <p class="text-[var(--muted-foreground)]">Do not store baked display strings (<code class="font-mono">addedByName: "Alice"</code>) or expose plaintext <code class="font-mono">did:key:...</code> strings to untrusted <code class="font-mono">.wasm</code>. Represent <code class="font-mono">caller</code>, <code class="font-mono">viewer</code>, and person references as opaque <code class="font-mono">PrincipalCap</code> / <code class="font-mono">ComparableCap&lt;Profile&gt;</code> handles joined live against <code class="font-mono">#profile</code>.</p>
+                <p class="text-[var(--muted-foreground)]">Do not store baked display strings (<code class="font-mono">addedByName: "Alice"</code>) or expose plaintext <code class="font-mono">did:key:...</code> strings to untrusted <code class="font-mono">.wasm</code>. Represent <code class="font-mono">caller</code>, <code class="font-mono">viewer</code>, and person references as opaque <code class="font-mono">Principal</code> / <code class="font-mono">ComparableCap&lt;Profile&gt;</code> values joined live against <code class="font-mono">#profile</code>.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">20. Ban id: "utf8", Idempotent deriveId &amp; Opaque&lt;T&gt;</div>
-                <p class="text-[var(--muted-foreground)]">Disallow <code class="font-mono">utf8</code> primary keys and <code class="font-mono">Cap → Utf8</code> extraction by default: require <code class="font-mono">EntityId&lt;T&gt;</code>, derived idempotently inside <code class="font-mono">derive</code> via <code class="font-mono">deriveId(seedCap, tag)</code> with an implicit <code class="font-mono">(spaceSecret, planOperatorUid)</code> context seed, plus <code class="font-mono">Opaque&lt;T&gt;</code> (<code class="font-mono">cap_opaque</code>) pass-without-read handles carrying only <code class="font-mono">linkConfId</code> and zero payload taint.</p>
+                <p class="text-[var(--muted-foreground)]">Disallow <code class="font-mono">utf8</code> primary keys and <code class="font-mono">Cap → Utf8</code> extraction: require system-minted <code class="font-mono">EntityId&lt;T&gt;</code>, derived idempotently inside <code class="font-mono">derive</code> via <code class="font-mono">deriveId(seedCap, tag)</code> with an implicit <code class="font-mono">(spaceSecret, siteId)</code> context seed, plus <code class="font-mono">Opaque&lt;T&gt;</code> pass-without-read handles carrying only <code class="font-mono">linkConfId</code> and zero payload taint.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">21. UI CellController Decoupling &amp; SlotBindingHandle</div>
-                <p class="text-[var(--muted-foreground)]">Replacing <code class="font-mono">instanceof CellHandle</code> in <code class="font-mono">cell-controller.ts</code> with <code class="font-mono">Symbol.for("cf.slotBinding")</code> cuts <code class="font-mono">~520 KB</code> (<code class="font-mono">hash-wasm</code> + <code class="font-mono">runtime-client</code> + <code class="font-mono">memory/v2</code>) from the 64-component Lit <code class="font-mono">cf-*</code> bundle (<code class="font-mono">~780 KB → ~200 KB</code>), while reading <code class="font-mono">cf-input</code> <code class="font-mono">detail.value</code> and deduplicating <code class="font-mono">cf-click</code>/<code class="font-mono">click</code> gives glitch-free <code class="font-mono">SlotBindingHandle</code> reactivity.</p>
+                <p class="text-[var(--muted-foreground)]">Replacing <code class="font-mono">instanceof CellHandle</code> in <code class="font-mono">cell-controller.ts</code> with a zero-runtime-dep handle contract cuts <code class="font-mono">~520 KB</code> (<code class="font-mono">hash-wasm</code> + <code class="font-mono">runtime-client</code> + <code class="font-mono">memory/v2</code>) from the 64-component Lit <code class="font-mono">cf-*</code> bundle (<code class="font-mono">~780 KB → ~200 KB</code>), while <code class="font-mono">cf-input</code> <code class="font-mono">detail.value</code> + <code class="font-mono">:focus-within</code> sync and <code class="font-mono">cf-chip</code> deduplication give glitch-free reactivity.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
-                <div class="font-semibold">22. Two-World Noninterference &amp; Verifier Label Proofs</div>
-                <p class="text-[var(--muted-foreground)]">Early returns inside secret branches, one-arm variable mutations, <code class="font-mono">assert()</code> fault codes, and caller-visible <code class="font-mono">fuelUsed</code>/skip counts leak implicit flows unless <code class="font-mono">PlanVerifier</code> checks branch-region coverage, <code class="font-mono">select</code> taints untaken arms, <code class="font-mono">SsaVm</code> carries <code class="font-mono">exit_taint_conf</code>, and two-world noninterference tests gate every program.</p>
+                <div class="font-semibold">22. Monotone Branch Label &amp; Paired-Worlds Proofs</div>
+                <p class="text-[var(--muted-foreground)]">Early returns inside secret branches, one-arm variable mutations, <code class="font-mono">assert()</code> fault codes, and caller-visible <code class="font-mono">fuelUsed</code>/skip counts leak implicit flows under <code class="font-mono">pc_push</code>/<code class="font-mono">pc_pop</code> unless control flow is structured, the run's branch label only grows (<code class="font-mono">D12</code>), every observation carries a label, and paired-worlds noninterference tests gate every slice.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">23. Active View Leases, Indirect Reads &amp; Restart Catalogs</div>
-                <p class="text-[var(--muted-foreground)]"><code class="font-mono">SpaceHost</code> must hold active <code class="font-mono">Maintained</code> leases on mounted views, invalidate views on indirect <code class="font-mono">.wasm</code> <code class="font-mono">declaredReadRelations</code> changes, persist monotonic <code class="font-mono">event_nonce</code> and dynamic <code class="font-mono">ConfClassId</code>/<code class="font-mono">IntegRecord</code> tables in SQLite across restarts, and store a <code class="font-mono">(truncated, cutoff)</code> refill watermark on <code class="font-mono">max(4K, 256)</code> <code class="font-mono">top_k</code> checkpoints.</p>
+                <p class="text-[var(--muted-foreground)]">Hold active <code class="font-mono">Maintained</code> leases while subscribers exist, track indirect helper relation reads for view invalidation, and persist monotonic event identity plus dynamic <code class="font-mono">ConfClassId</code>/<code class="font-mono">IntegRecord</code> and policy dictionaries in SQLite so close-and-reopen restarts never lose joined labels or reuse entity IDs.</p>
               </div>
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">24. Next-Round Method: 1 Slice E2E, Socket RTT &amp; ≥200 Samples</div>
-                <p class="text-[var(--muted-foreground)]">Record <code class="font-mono">main</code> controls first with <code class="font-mono">PRAGMA fullfsync = ON</code>; prove one end-to-end 3-browser slice over socket-injected RTT before building a compiler or custom store; report first read, read-after-write, and second-viewer first read separately from cached hits (<code class="font-mono">≥ 200</code> samples for p95); and require zero silent compiler drops across existing <code class="font-mono">patterns/</code>.</p>
+                <p class="text-[var(--muted-foreground)]">Record <code class="font-mono">main</code> controls first with <code class="font-mono">PRAGMA fullfsync = ON</code>; prove one end-to-end 3-browser slice over socket-injected RTT before building a compiler; report first read, read-after-write, and second-viewer first read separately from cached hits (<code class="font-mono">≥ 200</code> samples for p95); and require compile errors (never silent drops) outside the language.</p>
+              </div>
+              <div class="sub-box p-3 space-y-1">
+                <div class="font-semibold">25. Incomparable Lattice Joins (<code class="font-mono">team-eng ⊔ owner-private</code>) &amp; Per-Stratum Counters</div>
+                <p class="text-[var(--muted-foreground)]"><code class="font-mono">AssertTrue</code> raising <code class="font-mono">exit_taint_conf</code> forbids mutating public counters inside confidential handlers (requiring separate <code class="font-mono">TeamCounters</code> / <code class="font-mono">TeamChatCounters</code>), while personal <code class="font-mono">.uhot</code> notes or catalog rows referencing <code class="font-mono">team-eng</code> entities must join <code class="font-mono">["team-eng", "owner-private"]</code> and compute <code class="font-mono">slotTargetMaxConf = joinConf(declaredFloor, maxExistenceCeiling)</code>.</p>
+              </div>
+              <div class="sub-box p-3 space-y-1">
+                <div class="font-semibold">26. Single-Entry Batch Core vs. Per-Row WASM FFI (<code class="font-mono">8,447</code> Calls = <code class="font-mono">125 ms</code>) &amp; AOT Null Result</div>
+                <p class="text-[var(--muted-foreground)]">Profiling the uncached <code class="font-mono">4,222</code>-topic board read exposed <code class="font-mono">125 ms</code> across <code class="font-mono">8,447</code> per-row JS→WASM calls + <code class="font-mono">37 ms</code> tuple decoding (vs. <code class="font-mono">&lt; 2 ms</code> hand-written columnar floor), while direct AOT WASM function codegen gave zero gain (<code class="font-mono">97.84 ms</code> vs. <code class="font-mono">98.87 ms</code>) and <code class="font-mono">2.6×</code> <code class="font-mono">.wasm</code> bloat (<code class="font-mono">125 → 328 KiB</code>)—proving the host must enter Rust <strong>once per batch</strong> over columnar memory.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- CHAPTER 12: WHERE THIS GOES NEXT — PR #10481 SPECIFICATION       -->
+        <!-- ================================================================ -->
+        <section id="ch12" aria-labelledby="h-ch12" class="chapter-card p-5 sm:p-7 space-y-6">
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 12 • CLEAN-SLATE SPECIFICATION &amp; EXECUTION PLAN (PR #10481)</span>
+              <span class="px-2 py-0.5 rounded-full badge-spec text-xs font-mono font-semibold">docs/specs/compiled-row-runtime/ • Modules 00–15 • Decisions D1–D21 • Milestones M0–M12</span>
+            </div>
+            <h2 id="h-ch12" class="text-lg sm:text-xl font-bold">Where This Goes Next: What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes and Why</h2>
+          </div>
+
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            PR #10472 (<code class="font-mono">@commonfabric/compiled-runtime</code>) served as the architectural Pathfinder: its ~112k-line prototype proved that pure TSX patterns compiled to relational plans with split CFC labels and maintained views achieve <code class="font-mono">100×+</code> gains, while four independent reviews and empirical probes cataloged every seam (<code class="font-mono">lessons.md</code> <code class="font-mono">L-1</code>–<code class="font-mono">L-69</code> across Ledgers <code class="font-mono">A</code>–<code class="font-mono">D</code>). <strong>PR #10481 (<code class="font-mono">docs/specs/compiled-row-runtime/</code>, Modules <code class="font-mono">00</code>–<code class="font-mono">15</code> + <code class="font-mono">docs/plans/compiled-row-runtime/</code>, Milestones <code class="font-mono">M0</code>–<code class="font-mono">M12</code>)</strong> translates those exact findings into a clean-slate, zero-legacy specification governed by 21 architectural decisions (<code class="font-mono">D1</code>–<code class="font-mono">D21</code>): <strong>one Rust library (<code class="font-mono">runtime/core/</code>) entered once per batch, read, or frame on both server and browser, while hosts carry only bytes and hold no semantic meaning (<code class="font-mono">D1</code>)</strong>.
+          </p>
+
+          <!-- FIGURE 12.1: ARCHITECTURE EVOLUTION DIAGRAM (PR #10472 -> PR #10481) -->
+          <figure class="space-y-2">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 820 310" class="w-full min-w-[680px] h-auto" role="img" aria-labelledby="svg12-title">
+                <title id="svg12-title">Architectural evolution from PR 10472 prototype with TypeScript host and per-row WASM FFI to PR 10481 unified Rust core entered once per batch</title>
+                <!-- Left: PR #10472 Prototype -->
+                <rect x="12" y="14" width="356" height="282" rx="10" fill="var(--card)" stroke="var(--warning)" stroke-width="1.5"/>
+                <text x="24" y="36" fill="var(--warning)" font-size="12" font-weight="700">PR #10472 Prototype (@commonfabric/compiled-runtime)</text>
+
+                <rect x="24" y="48" width="332" height="48" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="32" y="65" fill="var(--foreground)" font-size="11.5" font-weight="700">Custom Throw-On-Call DSL (pattern-dsl.ts)</text>
+                <text x="32" y="82" fill="var(--muted-foreground)" font-size="11">defineRelation + hand relationIds • string PKs/DIDs • no plain-JS run</text>
+
+                <rect x="24" y="104" width="332" height="62" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="32" y="121" fill="var(--foreground)" font-size="11.5" font-weight="700">TS Host (SpaceHost + DemandIvm + SplitCfc) ↔ .wasm SsaVm</text>
+                <text x="32" y="137" fill="var(--muted-foreground)" font-size="11">• Per-row JS↔WASM FFI (8,447 calls = 125 ms + 37 ms decode)</text>
+                <text x="32" y="153" fill="var(--muted-foreground)" font-size="11">• Flat jump SSA with pc_push/pc_pop stack narrowing (L-30/L-31)</text>
+
+                <rect x="24" y="174" width="332" height="52" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="32" y="191" fill="var(--foreground)" font-size="11.5" font-weight="700">3 Store Backends &amp; Truncated max(4K, 256) Checkpoints</text>
+                <text x="32" y="208" fill="var(--muted-foreground)" font-size="11">InMemory + SqliteTupleStore + custom MmrSlottedTupleStore (L-52/L-54)</text>
+
+                <rect x="24" y="234" width="332" height="50" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="32" y="251" fill="var(--foreground)" font-size="11.5" font-weight="700">Client &amp; Coexistence Seams</text>
+                <text x="32" y="268" fill="var(--muted-foreground)" font-size="11">cf-ui pulling ~520 KB runtime-client • BridgeMembrane + LegacyNodes</text>
+
+                <!-- Center Evolution Arrow -->
+                <rect x="375" y="118" width="70" height="66" rx="8" fill="var(--sidebar)" stroke="var(--primary)"/>
+                <text x="383" y="138" fill="var(--primary)" font-size="11" font-weight="700">L-1..L-69</text>
+                <text x="384" y="153" fill="var(--foreground)" font-size="10.5">D1..D21</text>
+                <line x1="383" y1="168" x2="435" y2="168" stroke="var(--primary)" stroke-width="2" marker-end="url(#arr)"/>
+
+                <!-- Right: PR #10481 Clean-Slate Specification -->
+                <rect x="452" y="14" width="356" height="282" rx="10" fill="var(--card)" stroke="var(--success)" stroke-width="1.6"/>
+                <text x="464" y="36" fill="var(--success)" font-size="12" font-weight="700">PR #10481 Spec (compiled-row-runtime, D1–D21)</text>
+
+                <rect x="464" y="48" width="332" height="52" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="472" y="65" fill="var(--success)" font-size="11.5" font-weight="700">Standard TypeScript + JSX + Static CFC Checker (D3, D18)</text>
+                <text x="472" y="81" fill="var(--muted-foreground)" font-size="11">PerSpace/PerUser/PerSession/PerRow • .lock lineage • runs as plain JS!</text>
+
+                <rect x="464" y="108" width="332" height="114" rx="6" fill="var(--sidebar)" stroke="var(--primary)" stroke-width="1.4"/>
+                <text x="472" y="125" fill="var(--primary)" font-size="11.5" font-weight="700">One Unified Rust Core: runtime/core/ (Entered Once / Batch!)</text>
+                <text x="472" y="142" fill="var(--foreground)" font-size="11">• ir (structured Block/if/switch/loop, monotone branch label D12)</text>
+                <text x="472" y="158" fill="var(--foreground)" font-size="11">• oplib (pinned NFD/CJK) • kernel (from commonfabric/specs D9)</text>
+                <text x="472" y="174" fill="var(--foreground)" font-size="11">• verify (whole-plan + labels) + independent reference oracle (CORE-1)</text>
+                <text x="472" y="190" fill="var(--foreground)" font-size="11">• store: SQLite WAL sole store (D10) + (vis_class, key, id) indexes</text>
+                <text x="472" y="206" fill="var(--foreground)" font-size="11">  + FTS5 &amp; sqlite-vec (D21) + persistent columnar RelationImage</text>
+
+                <rect x="464" y="230" width="332" height="54" rx="6" fill="var(--content)" stroke="var(--card-border)"/>
+                <text x="472" y="247" fill="var(--success)" font-size="11.5" font-weight="700">Native Rust Server (D15) + Browser Worker .wasm + Cutover</text>
+                <text x="472" y="263" fill="var(--muted-foreground)" font-size="11">Zero-dep cf-* handles • local .wasm handler overlay • row-bound Ed25519</text>
+                <text x="472" y="277" fill="var(--muted-foreground)" font-size="11">&lt;TrustedSurface&gt; • restore journal • 1-time cutover (D19, M0–M12)</text>
+              </svg>
+            </div>
+            <figcaption class="text-xs text-[var(--muted-foreground)]">Figure 12.1 — How PR #10481 eliminates the TS-host/per-row-FFI split, custom storage formats, and coexistence bridge tax by consolidating execution, CFC, SQLite WAL, visibility-led views, and FTS5/<code class="font-mono">sqlite-vec</code> search inside one dual-target Rust core (<code class="font-mono">runtime/core/</code>).</figcaption>
+          </figure>
+
+          <!-- INTERACTIVE FILTERABLE 10-SHIFT COMPARISON EXPLORER -->
+          <div class="sub-box p-4 space-y-3.5 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="space-y-0.5">
+                <div class="font-bold text-sm">Interactive Architectural Delta Explorer: PR #10472 Prototype → PR #10481 Specification</div>
+                <div id="ch12-count-readout" class="text-[var(--muted-foreground)] font-mono">Showing all 10 architectural shifts across Modules 00–15</div>
+              </div>
+              <div class="flex flex-wrap gap-1.5" role="group" aria-label="Filter PR 10481 architectural shifts">
+                <button type="button" class="pill-toggle ch12-filter-btn" data-ch12-filter="all" aria-pressed="true">All 10 Shifts</button>
+                <button type="button" class="pill-toggle ch12-filter-btn" data-ch12-filter="core-lang" aria-pressed="false">Core &amp; Language (3)</button>
+                <button type="button" class="pill-toggle ch12-filter-btn" data-ch12-filter="cfc-sec" aria-pressed="false">CFC &amp; Security (2)</button>
+                <button type="button" class="pill-toggle ch12-filter-btn" data-ch12-filter="storage-views" aria-pressed="false">Storage, Views &amp; Search (3)</button>
+                <button type="button" class="pill-toggle ch12-filter-btn" data-ch12-filter="client-rollout" aria-pressed="false">Client, Federation &amp; Rollout (2)</button>
+              </div>
+            </div>
+
+            <div id="ch12-cards" class="space-y-3">
+              <!-- Card 1 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="core-lang">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">1. Execution Boundary &amp; Independent Oracle</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D1 • D15 • Module 04 (CORE-1..21)</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-32, L-35, L-36</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">TypeScript <code class="font-mono">SpaceHost</code> + <code class="font-mono">DemandIvmEngine</code> crossed FFI into <code class="font-mono">.wasm</code> <code class="font-mono">SsaVm</code> once or twice <em>per row</em> (<code class="font-mono">8,447</code> calls = <code class="font-mono">125 ms</code> + <code class="font-mono">37 ms</code> tuple decode on a cold 4,222-topic read), while the TS reference interpreter mirrored VM structure and ran on two production paths.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong>One Rust library (<code class="font-mono">runtime/core/</code>)</strong> compiles natively into a dedicated Rust server process (<code class="font-mono">runtime/core/server</code>, <code class="font-mono">D15</code>) and as <code class="font-mono">.wasm</code> for the browser worker (<code class="font-mono">D1</code>). Hosts pass message bytes and enter the core <strong>once per batch, read, or frame</strong>; an independently authored <code class="font-mono">reference</code> interpreter crate (<code class="font-mono">CORE-1</code>, excluded from production builds) defines ground-truth semantics.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 2 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="core-lang">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">2. Authoring Surface, System-Minted Identity &amp; Row-Owned State</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D2–D8 • Modules 02 &amp; 05 (LANG-2, LANG-5)</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-16..L-22</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">Custom throw-on-call <code class="font-mono">pattern-dsl.ts</code> (<code class="font-mono">defineRelation</code>, custom query chain builders, hand-numbered <code class="font-mono">relationId</code>s), caller/author string primary keys and <code class="font-mono">did:key:...</code> strings, newline-packed lists in handlers, and no per-row sub-pattern state.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong>Standard TypeScript types + JavaScript array methods</strong> (<code class="font-mono">PerSpace</code>/<code class="font-mono">PerUser</code>/<code class="font-mono">PerSession</code>, <code class="font-mono">.filter</code>, <code class="font-mono">.map</code>, <code class="font-mono">.toSorted</code>, <code class="font-mono">===</code> on system-minted 32-byte <code class="font-mono">EntityId</code>s and first-class <code class="font-mono">Principal</code> values from event context) that <strong>execute directly as plain JavaScript in unit tests (<code class="font-mono">LANG-2</code>, <code class="font-mono">LANG-5</code>)</strong>, plus <strong>row-owned sub-pattern state (<code class="font-mono">D8</code>, <code class="font-mono">PerRow</code> relation keyed by <code class="font-mono">owner</code>)</strong>.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 3 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="core-lang">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">3. Schema Lineage (<code class="font-mono">.lock</code>) vs. Cross-Pattern Structural Composition</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D7 • D20 • Modules 03, 05 &amp; 13</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-18, L-25, L-28, L-68</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">Authors assigned numeric <code class="font-mono">relationId</code>s by hand across files, <code class="font-mono">planHash</code> included file names and diagnostics without recomputation at load, and column renames lacked a persistent source-tracked lineage file.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]">A <strong>committed per-pattern <code class="font-mono">.lock</code> file</strong> assigns permanent <code class="font-mono">FieldId</code>s (enabling zero-rewrite column renames within a pattern's lineage) and permanent <code class="font-mono">SiteId</code>s (keeping derived entity identities stable across source edits), paired with <strong>structural duck-typed cross-pattern binding</strong> translating reader→source <code class="font-mono">FieldId</code>s at bind time.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 4 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="cfc-sec">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">4. Structured Control-Flow IR &amp; Monotone Branch-Label Soundness</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D4 • D12 • Modules 03 &amp; 04</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-30, L-31, L-37</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">Flat jump SSA with <code class="font-mono">pc_push</code>/<code class="font-mono">pc_pop</code> stack narrowing left implicit-flow leaks on early <code class="font-mono">return</code>s under secret branches, registers mutated in only one arm, loop <code class="font-mono">break</code>/<code class="font-mono">continue</code>, and unlabeled caller-visible fault codes, fuel counts, and skip audit counts.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong>Structured typed control-flow IR (<code class="font-mono">Block</code> / <code class="font-mono">if</code> / <code class="font-mono">switch</code> / <code class="font-mono">loop</code>) with one strictly growing per-run branch label (<code class="font-mono">D12</code>, never popped; narrowing admitted only with a proof)</strong>, uniform labels on every caller-observable output/fault/existence test, and strict time+memory fuel bounds.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 5 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="cfc-sec">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">5. Spec-Derived Rust CFC Kernel &amp; Compile-Time Static Flow Diagnostics</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D9 • D18 • Modules 03 &amp; 08 (LABEL-88)</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-3, L-33, L-39, L-40, L-69</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">TS host adapter delegated to <code class="font-mono">@commonfabric/runner/cfc</code> outside correspondence checks, held dynamic label/policy tables in process memory (lost across SQLite restarts), cached decisions under constant epochs, and caught forbidden flows only at runtime.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong>Rust CFC <code class="font-mono">kernel</code> written directly from <code class="font-mono">commonfabric/specs</code> pseudocode (<code class="font-mono">D9</code>)</strong> under <code class="font-mono">check-cfc-correspondence</code> (explicit spec rulings gated before build, SQLite-persisted label/policy dictionaries, whole-plan label verification, <code class="font-mono">(source, dest, policyPos, grantPos)</code> memo keys) <strong>plus compile-time static CFC flow checking (<code class="font-mono">D18</code>)</strong> reporting forbidden writes with read-chain source locations on today's patterns first.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 6 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="storage-views">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">6. Sole SQLite WAL Durable Store &amp; Lock-Free Columnar <code class="font-mono">RelationImage</code></div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D10 • Module 06 (STORE-1..78)</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-11, L-49..L-52</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">Maintained three stores (<code class="font-mono">InMemory</code>, <code class="font-mono">SqliteTupleStore</code> without macOS <code class="font-mono">fullfsync</code>, and custom <code class="font-mono">MmrSlottedTupleStore</code> with custom page crypto &amp; <code class="font-mono">LtHash</code>), touched five tables per row write, and kept event counters in RAM across restarts.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong>SQLite WAL is the sole durable store (<code class="font-mono">D10</code>)</strong> (<code class="font-mono">PRAGMA fullfsync = ON</code> on macOS, one transaction and physical sync per sequencer batch, filter/sort columns key-encoded directly in SQLite, large blobs &amp; undo pre-images out-of-line, durable restart-safe event identity) paired in both server and browser builds with a <strong>lock-free persistent chunked columnar <code class="font-mono">RelationImage</code> (<code class="font-mono">PMap</code>/<code class="font-mono">PVec</code>)</strong>.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 7 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="storage-views">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">7. Recomputing Oracle, Visibility-Led Indexes <code class="font-mono">(vis_class, key, id)</code> &amp; Earned IVM</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D11 • Module 07 (STORE-6, STORE-73, T-VIEW-1)</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-53..L-58</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">Custom IVM released leases on mount, used <code class="font-mono">max(4K, 256)</code> truncated window checkpoints that returned wrong winners or empty results after wake + top-row demotions (<code class="font-mono">L-54</code>), dropped spilled aggregate retractions, and missed indirect function reads.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong>A recomputing evaluator defines every view (<code class="font-mono">D11</code>)</strong>; every SQLite index is led by its precomputed <strong>visibility class <code class="font-mono">(vis_class, key, id)</code> (<code class="font-mono">STORE-6</code>, <code class="font-mono">STORE-73</code>)</strong> so windows seek full exact indexes with zero truncation cliffs; durable <code class="font-mono">derived_&lt;view&gt;</code> tables and incremental operators are added one operator at a time only when work counts require them and verified against recomputation on generated traces (<code class="font-mono">T-VIEW-1</code>).</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 8 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="storage-views">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">8. Built-In Confidentiality-Partitioned Full-Text (FTS5) &amp; Vector (<code class="font-mono">sqlite-vec</code>) Search</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D21 • New Module 15 (SEARCH-1..38)</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">New Engine Capability</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">No full-text relevance ranking or vector nearest-neighbor search in the runtime; patterns were limited to exact/prefix scan filters or regex extraction.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong><code class="font-mono">searchText</code> (SQLite FTS5 + pinned Unicode NFD/CJK tokenizer in <code class="font-mono">oplib</code> + deterministic <code class="font-mono">f64</code> BM25)</strong> and <strong><code class="font-mono">nearest</code> + <code class="font-mono">embed</code> (<code class="font-mono">Vector&lt;"sink"&gt;</code> + <code class="font-mono">sqlite-vec</code> compiled into <code class="font-mono">runtime/core</code>)</strong>, partitioned by contribution confidentiality class (<code class="font-mono">search_stats</code> &amp; <code class="font-mono">(idx, conf)</code> vector partitions, <code class="font-mono">secure-delete</code> + incremental vacuum) so relevance scores and neighbors leak zero withheld row/token counts and match plain-JS reference definitions bit-for-bit (<code class="font-mono">SEARCH-5</code>).</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 9 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="client-rollout">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">9. Browser <code class="font-mono">.wasm</code> Handler Prediction, Zero-Dep <code class="font-mono">cf-*</code> UI &amp; Row-Bound <code class="font-mono">&lt;TrustedSurface&gt;</code></div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D1 • Module 09</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-46, L-63, L-64 &amp; UI Audit</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]"><code class="font-mono">@commonfabric/ui</code> initially pulled <code class="font-mono">~520 KB</code> of <code class="font-mono">runtime-client</code>/<code class="font-mono">hash-wasm</code> through <code class="font-mono">cell-controller.ts</code>; client optimism used hand-written TS predictors in-process; demo server built and verified its own gesture attestations.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong><code class="font-mono">runtime/ui</code> moves onto a zero-runtime-dep handle interface first</strong> (retiring cell-only components under a hard whole-client JS + <code class="font-mono">.wasm</code> cold-open byte ceiling); real compiled handlers execute locally inside the browser worker <code class="font-mono">.wasm</code> over a <code class="font-mono">RelationImage</code> overlay for <code class="font-mono">&lt; 1 frame</code> prediction; and <strong><code class="font-mono">&lt;TrustedSurface&gt;</code> shell nonces + Ed25519 gesture signatures bind directly to the exact rendered row identity and disclosed slot digests</strong>.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 10 -->
+              <div class="compare-card p-3.5 space-y-2" data-ch12-cat="client-rollout">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-sm">10. Sequential Cross-Space Rules, Restore Journal, One-Time Cutover &amp; <code class="font-mono">M0</code>–<code class="font-mono">M12</code> Gates</div>
+                  <div class="flex flex-wrap gap-1.5 font-mono">
+                    <span class="px-2 py-0.5 rounded badge-spec font-semibold">D2 • D17 • D19 • Modules 10–14</span>
+                    <span class="px-2 py-0.5 rounded badge-lesson font-semibold">Motivated by L-1..L-15, L-62, L-66..L-68</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 leading-relaxed">
+                  <div class="proto-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--warning)]">PR #10472 Prototype</div>
+                    <p class="text-[var(--muted-foreground)]">Built pieces of every subsystem simultaneously alongside a coexistence <code class="font-mono">BridgeMembrane</code> and <code class="font-mono">LegacyCompartmentNode</code>s, tested federation across single-process objects, and lacked a server-directory outbox restore journal.</p>
+                  </div>
+                  <div class="spec-pane p-2.5 space-y-1">
+                    <div class="font-semibold text-[var(--success)]">PR #10481 Specification &amp; Why</div>
+                    <p class="text-[var(--foreground)]"><strong>Sequential durable cross-space triggers</strong> (zero pre-<code class="font-mono">fsync</code> dirty reads), a <strong>server-directory restore journal</strong> preventing backup restores from re-firing non-repeatable outbox effects, <strong>one-time deployment cutover (<code class="font-mono">D19</code>, zero legacy bridge tax)</strong>, and <strong>slice-by-slice gated milestones (<code class="font-mono">M0</code>–<code class="font-mono">M12</code> + parallel <code class="font-mono">language-lane</code>)</strong> where meaning tests pass <em>before</em> any latency is measured.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- MILESTONE EXECUTION PLAN & MEANING-FIRST GATES -->
+          <div class="alt-box p-4 space-y-3 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm">PR #10481 Execution Roadmap (<code class="font-mono">docs/plans/compiled-row-runtime/</code>): Slice-by-Slice Milestones &amp; Meaning-Before-Speed Rule</div>
+              <span class="px-2 py-0.5 rounded-full badge-win font-mono font-semibold">6 Parallel Lanes • Gate A Before Compiler Emit</span>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div class="sub-box p-3 space-y-1">
+                <div class="font-semibold text-[var(--primary)]">1. <code class="font-mono">M0</code> → <code class="font-mono">M1</code>–<code class="font-mono">M6</code> → <code class="font-mono">Gate A</code> (Hand-Written Plans First)</div>
+                <p class="text-[var(--muted-foreground)]"><strong><code class="font-mono">M0</code></strong> records real-browser <code class="font-mono">main</code> controls (<code class="font-mono">fullfsync = ON</code>) and hand-written Rust <code class="font-mono">≤ 5×</code> physical floors with zero engine code. <strong><code class="font-mono">M1</code>–<code class="font-mono">M2</code></strong> build the dual-target Cargo workspace, independent reference interpreter, verifier, CFC kernel, and SQLite + <code class="font-mono">RelationImage</code> store. <strong><code class="font-mono">M3</code></strong> proves one durable vote across 3 real browsers over socket-injected RTT, followed by <strong><code class="font-mono">M4</code></strong> (views, demand, FTS5/<code class="font-mono">sqlite-vec</code> search), <strong><code class="font-mono">M5</code></strong> (<code class="font-mono">PerRow</code> composition &amp; first screen), and <strong><code class="font-mono">M6</code></strong> (multi-space server) to pass <strong>Gate A</strong> on hand-written plans.</p>
+              </div>
+              <div class="sub-box p-3 space-y-1">
+                <div class="font-semibold text-[var(--chart-2)]">2. Parallel <code class="font-mono">Language Lane</code> → <code class="font-mono">M7</code>–<code class="font-mono">M12</code> Cutover</div>
+                <p class="text-[var(--muted-foreground)]">Alongside <code class="font-mono">M0</code>–<code class="font-mono">M6</code>, the <strong>Language Lane</strong> completes the corpus survey, strict TS subset checker, and <strong>static CFC flow checker (<code class="font-mono">D18</code>)</strong> delivering compile-time diagnostics on today's patterns first. Once Gate A holds, <strong><code class="font-mono">M7</code></strong> lands plan lowering &amp; plain-JS equivalence, <strong><code class="font-mono">M8</code></strong> binds decoupled <code class="font-mono">cf-*</code> templates &amp; row-bound <code class="font-mono">&lt;TrustedSurface&gt;</code>, <strong><code class="font-mono">M9</code>–<code class="font-mono">M10</code></strong> add connectors/agents &amp; two-server federation, <strong><code class="font-mono">M11</code></strong> rewrites patterns against their original tests, and <strong><code class="font-mono">M12</code></strong> executes the one-time cutover and deletes the legacy packages.</p>
+              </div>
+              <div class="why-win-box p-3 space-y-1">
+                <div class="font-semibold">3. Four Mandatory Gates Before Any Latency Figure</div>
+                <p class="text-[var(--muted-foreground)]">From <code class="font-mono">M3</code> onward, no timing is reported for any slice until four meaning tests pass on the production SQLite store: (1) <strong>Paired-Worlds Noninterference</strong> (less-cleared viewer sees byte-identical wire bytes across two worlds differing in secret data), (2) <strong>Random-Trace Recomputation (<code class="font-mono">T-VIEW-1</code>)</strong>, (3) <strong>Batch-vs-Single Event Equivalence</strong>, and (4) <strong>Close-and-Reopen SQLite Restart</strong>—with every number emitted by one results script beside its control and floor.</p>
               </div>
             </div>
           </div>
@@ -2680,6 +3195,30 @@ for (const doc of input.snapshot) {
     simRttSlider.addEventListener("input", renderSim);
     simCold.addEventListener("change", renderSim);
     loadSimCat("client");
+
+    // --- Chapter 12 PR #10481 Architectural Delta Filter Explorer ---
+    const ch12Btns = Array.from(document.querySelectorAll(".ch12-filter-btn"));
+    const ch12Cards = Array.from(document.querySelectorAll("#ch12-cards .compare-card"));
+    const ch12Readout = document.getElementById("ch12-count-readout");
+    const CH12_LABELS = {
+      "all": "Showing all 10 architectural shifts across Modules 00–15",
+      "core-lang": "Showing 3 of 10 shifts • Unified Rust Core, Plain-JS Pattern Language & .lock Lineage",
+      "cfc-sec": "Showing 2 of 10 shifts • Monotone Structured IR, Spec-Derived CFC Kernel & Static Flow Diagnostics",
+      "storage-views": "Showing 3 of 10 shifts • Sole SQLite WAL + RelationImage, (vis_class, key, id) Views & FTS5/sqlite-vec Search",
+      "client-rollout": "Showing 2 of 10 shifts • Decoupled cf-* Client + Row-Bound TrustedSurface & M0–M12 Cutover Plan"
+    };
+    ch12Btns.forEach(btn => {
+      btn.addEventListener("click", () => {
+        const cat = btn.dataset.ch12Filter;
+        ch12Btns.forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+        ch12Cards.forEach(card => {
+          card.hidden = cat !== "all" && card.dataset.ch12Cat !== cat;
+        });
+        if (ch12Readout) {
+          ch12Readout.textContent = CH12_LABELS[cat] || CH12_LABELS.all;
+        }
+      });
+    });
   </script>
 </body>
 </html>

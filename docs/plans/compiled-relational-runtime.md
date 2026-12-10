@@ -37,11 +37,13 @@ attestation**.
      manifests, and `UiSurfaceManifest` templates.
    - **`TypedSSA`**: deterministic, fuel-bounded SSA bytecode for pure scalar
      kernels and handlers, verified in `< 1 ms` by a `~2k`-LOC linear-time
-     **Plan Verifier** and executed by a **`~3k`-LOC zero-`unsafe` safe-Rust SSA
-     Bytecode VM** (native on the server, **one shared cached `.wasm`** in the
-     browser, keeping `~400k` LOC of Wasmtime/Cranelift JIT out of the enclave
-     TCB). Any unmigrated dynamic JavaScript callback wraps in a per-node
-     **Legacy Compartment Node** so existing patterns run during transition.
+     **Plan Verifier** and executed by a **`~3k`-LOC safe-Rust SSA Bytecode VM**
+     (`#![forbid(unsafe_code)]` across the inner verifier, VM, tuple-codec, and
+     `LtHash` core modules/crates behind a minimal FFI/WASM export shim; native
+     on the server and **one shared cached `.wasm`** in the browser, keeping
+     `~400k` LOC of Wasmtime/Cranelift JIT out of the enclave TCB). Any
+     unmigrated dynamic JavaScript callback wraps in a per-node **Legacy
+     Compartment Node** so existing patterns run during transition.
 2. **Separate owned records from issuer-owned statements in named universes.**
    Replace contended mutable arrays with single-owner typed **Records**
    (`Relation<T>`) and multi-issuer stand-off **Statements** (`Statement<R>`,
@@ -234,7 +236,7 @@ flowchart TD
   SRC["Legal TypeScript + JSX (pattern / computed / handler + Relation / Statement / Rule)"] --> COMP["Untrusted AOT Compiler (oxc_parser + warm tsgo, <15 ms)"]
   COMP --> BUNDLE["Content-Addressed PlanBundle (GraphIR + TypedSSA + UiSurfaceManifest + Legacy Nodes)"]
   BUNDLE --> VER["Trusted Linear-Time Plan & Flow Verifier (~2k LOC Rust, <1 ms)"]
-  VER --> VM["Zero-Unsafe Safe-Rust SSA Bytecode VM (~3k LOC, ~100 ns load) & Per-Space Actor"]
+  VER --> VM["Safe-Rust SSA Bytecode VM (Forbid-Unsafe Core, ~3k LOC, ~100 ns load) & Per-Space Actor"]
   VM <--> CFC["Split Interned CFC Adapter (ConfClassId + IntegRecord Slices + TrustGate -> Spec Kernel)"]
   VM <--> IVM["Demand-Driven IVM (Tier-1 MVCC Join Probes & EffectiveMask + Tier-2 Keyset/LeftJoin)"]
   VM <--> FED["Cross-Space & Federated Mesh (Zero-Copy Local Actors | QUIC Leased Mirrors & 1-RTT SubPlan Pulls)"]
@@ -294,7 +296,7 @@ The authoring language therefore stays **legal TypeScript and JSX**:
      operators, outboxes, rules, `UiSurfaceManifest` templates, and static label
      equations) and **`TypedSSA`** bytecode for scalar functions and handlers.
 
-### 1.2 Untrusted compiler, `~2k`-LOC verifier, and zero-`unsafe` safe-Rust SSA VM
+### 1.2 Untrusted compiler, `~2k`-LOC verifier, and safe-Rust SSA VM
 
 Rather than compiling every pattern to WebAssembly and pulling Wasmtime +
 Cranelift (`~350k–500k` LOC, cold JIT compilation latency, `4 GB` guard-page
@@ -307,17 +309,19 @@ server and enclave trusted computing base (TCB):
   enumeration), fuel bounds, handler read/write set covers, and conservative or
   spec-derived flow-label equations (acting as the trusted flow-precision
   component under CFC §8.9.1).
-- **Zero-`unsafe` safe-Rust SSA Bytecode VM (`~3k–4.5k` LOC, `~100 ns` plan
-  load):** Executes verified `TypedSSA` directly over descriptor-indexed binary
-  tuples, kernel-owned opaque capability slot tables, an in-transaction
-  write-back overlay (preserving read-your-own-writes inside loops and rolling
-  back both tuple writes and `allocate_seq` counter allocations on turn fault),
-  and lightweight SSA register `(conf_id, integ_ref)` sidecars with explicit
-  `pc_push` / `pc_pop` instructions. Every core Rust module (`core_types`,
-  `verifier`, `vm`, `lthash`) enforces `#![forbid(unsafe_code)]`; under Rust
-  Edition 2024, only the outer WASM `cdylib` symbol shim uses
-  `#[unsafe(no_mangle)]` over safe arena byte buffers with zero raw pointer
-  dereferences.
+- **Safe-Rust SSA Bytecode VM (`~3k–4.5k` LOC, `#![forbid(unsafe_code)]` inner
+  core behind a minimal FFI shim, `~100 ns` plan load):** Executes verified
+  `TypedSSA` directly over descriptor-indexed binary tuples, kernel-owned opaque
+  capability slot tables, an in-transaction write-back overlay (preserving
+  read-your-own-writes inside loops and rolling back both tuple writes and
+  `allocate_seq` counter allocations on turn fault), and lightweight SSA
+  register `(conf_id, integ_ref)` sidecars with explicit `pc_push` / `pc_pop`
+  instructions. Every inner core Rust module/crate (`core_types`, `verifier`,
+  `vm`, `lthash`) enforces `#![forbid(unsafe_code)]`; under Rust Edition 2024,
+  only the minimal outer FFI/WASM `cdylib` export shim
+  (`#![deny(unsafe_op_in_unsafe_fn)]`) uses `#[unsafe(no_mangle)]` over safe
+  arena byte buffers (alongside the server build's isolated SQLite FFI binding)
+  with zero raw pointer dereferences in verification or execution logic.
   - On the **server / enclave**, the VM runs natively inside the Rust space
     worker crate with canonical `f64` NaN normalization and zero GC pauses.
   - In the **browser**, that exact Rust VM compiles once into **one shared,
@@ -1348,67 +1352,97 @@ full compiler migration or custom MMR disk storage:
 ## 9. Incremental execution discipline & design invariants for clean-slate implementation
 
 To ensure every claimed latency, noninterference, and scaling invariant holds
-end to end without premature breadth, implementation follows eight mandatory
-engineering rules:
+end to end without premature breadth, clean-slate `compiled-row-runtime`
+implementation follows nine mandatory engineering and architectural invariants:
 
-1. **Controls first on named hardware with confirmed media flush:** Record
-   `main` for each target workload under identical conditions in the real
-   multi-runtime browser harness at one pinned commit on named reference
-   hardware, confirming durable flushes reach stable media (`PRAGMA fullfsync =
-   ON` on macOS/APFS).
-2. **One vertical slice at a time, end to end:** Start with hand-written
-   TypeScript plans for a single end-to-end slice (keyed vote cast and recast
+1. **Controls and hand-written floors first on named hardware with confirmed
+   media flush:** Record `main` controls and engine-free hand-written floors for
+   each target workload under identical conditions in the real multi-runtime
+   browser harness at one pinned commit on named reference hardware, confirming
+   durable flushes reach stable media (`PRAGMA fullfsync = ON` on macOS/APFS)
+   and verifying every invariant across database close and reopen.
+2. **One vertical slice at a time, meaning before speed:** Start with
+   hand-written plans for a single end-to-end slice (keyed vote cast and recast
    across three real browser viewers over an injected transport-socket delay).
-   Do not start a second slice, a compiler, or a native/WASM executor until the
-   first slice holds every end-to-end target.
-3. **Two mandatory correctness gates before reporting any latency:**
+   Do not start a second workload slice or compiler lowering until the current
+   slice passes its meaning gates and holds every end-to-end target:
    - *Two-World Noninterference Gate:* Run pairs of worlds differing only in
      data a viewer is not cleared to read, requiring bit-identical observations
-     for that viewer across return values, refusals, fault codes, fuel, work
-     counters, and caller-visible audit records.
-   - *Random-Trace Recomputation Oracle:* Require 100% agreement between the
-     incremental evaluator and a from-scratch full-recomputation evaluator after
-     every step of generated event sequences covering insert, delete, relabel,
-     grant revocation, embargo expiry, process restart, and a second viewer
-     joining.
-4. **Strict measurement & reporting discipline:**
+     for that viewer across return values, uniform refusals, fault codes, fuel,
+     work counters, and caller-visible audit records.
+   - *Random-Trace Recomputation & Batch Equivalence Oracles:* Require 100%
+     agreement between incremental evaluation, single-event commits, batched
+     commits, and a from-scratch full-recomputation evaluator across generated
+     sequences covering insert, delete, relabel, grant revocation, embargo
+     expiry, process restart, and a second viewer joining.
+3. **Strict external measurement & reporting discipline:**
    - Report **first cold read**, **read after a write**, and **a second
      viewer's first read** as headline rows, with repeated identical reads
      labeled separately as cache hits.
-   - Inject network RTT on real sockets between processes/contexts (never by
-     adding constants to in-process timers), instrument actual round trips,
-     rows scanned, and media syncs, collect `>= 200` samples before quoting a
-     95th percentile, and emit every published figure from a single script.
-5. **Existing pattern API, zero silent drops, and runnable legacy fallback:**
-   Target the existing Common Fabric pattern API (including parameterized
-   instantiation and per-row sub-plans for stateful rows); every construct the
-   compiler does not lower must emit a hard diagnostic or a runnable
-   `LegacyCompartmentNode` (`0` silent placeholders across the repository
-   pattern corpus, with census numbers produced by running the real compiler).
-   Never expose bundle-local `relationId` slots, plaintext DIDs, baked display
-   names, or `utf8` ambient-authority primary keys in authored patterns: use
-   structural duck typing (`ProjectionLayoutCache`), opaque `PrincipalCap` /
-   `EntityId<T>` handles (with context-seeded `deriveId(seedCap, tag)` in pure
-   derives), and `Opaque<T>` (`cap_opaque`) pass-without-read handles.
-6. **Verified label derivations & durable space catalogs:** Keep the compiler
-   outside the TCB by checking static label-region coverage and conservative
-   joins in `PlanVerifier` (joining branch labels into untaken arms, early
-   returns, and `assert` faults), separate sink `boundaryCeilingOnly` ceilings
-   from `dataClassIds` (avoiding $2^V$ viewer closure blowup), re-stamp wire
-   label dictionaries across space boundaries, and persist monotonic event
-   nonces plus dynamically interned `ConfClassId`/`IntegRecordId` catalogs
-   durably across restarts.
-7. **In-memory warm columns, output-delta push, and cutoff-backed `top_k`
-   checkpoints:** Hold active demand leases on mounted views, serve warm reads
-   from in-memory column arrays, push output deltas to subscribers, track
-   indirect kernel `declaredReadRelations` in invalidation graphs, and store a
-   `(truncated, cutoffWatermark)` continuation on `max(4K, 256)`-capped `top_k`
-   checkpoints so demoting or deleting top candidates refills accurately from
-   authoritative data.
-8. **Defer breadth until one server holds every target:** Defer the custom
-   Single-WAL MMR store, Rust/WASM bytecode VM, multi-server WAN federation,
-   enclave page encryption, `BridgeMembrane`, and live schema evolution until
-   one server holds every single-server latency, noninterference, and
-   recomputation gate end to end, and keep live plan documents strictly
-   forward-looking while archiving point-in-time experiment records in
-   `docs/history/`.
+   - Inject network RTT on real sockets between processes and browser contexts
+     (never by adding constants to in-process timers), count round trips, host↔
+     core entries, rows scanned, and media syncs via instrumentation *outside*
+     the code under test, collect `>= 200` samples before quoting a 95th
+     percentile, and emit every published figure from a single results script.
+4. **Unified native/WASM Rust core entered once per batch over a persistent
+   columnar memory image:** Build the engine as one `#![forbid(unsafe_code)]`
+   Rust core library (isolated behind minimal WASM export and server SQLite FFI
+   shims) compiled natively for the server host and to WebAssembly for the
+   browser worker. Hosts carry bytes and hold no semantic logic, entering the
+   core once per batch, read, gesture, or frame over a persistent chunked
+   columnar memory image (`Arc`-shared `CHUNK_ROWS` column chunks with direct
+   slot indices for loaded references) so execution never crosses a host↔WASM
+   boundary per row.
+5. **Plain-JS-meaning TypeScript + JSX authoring, committed `.lock` lineage, and
+   structural cross-pattern binding:** Author patterns in strictly typed
+   TypeScript and JSX whose expressions carry their plain-JavaScript meaning—
+   declaring row state via types and standard collection methods rather than
+   emulating mutable monolithic `Cell<T[]>` arrays or per-element sub-pieces,
+   with zero silent compiler drops (every unsupported construct or unresolved
+   policy constant is a hard compile error, and no behavior depends on
+   identifier spellings). The core mints every entity identity, exposes
+   first-class `Principal` references whose write admission is decided by
+   integrity at commit, models per-row sub-pattern state as `owner`-keyed
+   relations within a single plan, pins intra-pattern `FieldId` and `SiteId`
+   lineage in a committed `.lock` file beside pattern source (upgrading all
+   instances of a pattern in a space together), and binds across patterns by
+   symbol-resolved structural duck typing.
+6. **Structured control-flow IR, strictly growing branch labels, spec-pseudocode
+   Rust CFC kernel, and static flow diagnostics:** Lower functions into a
+   single-pass-verifiable structured control-flow IR carrying one strictly
+   growing per-run branch label across all branches, early returns, and fault
+   paths; isolate per-stratum confidential sequence allocators and explicit
+   incomparable lattice joins (such as `team ⊔ personal`) in durably persisted
+   space label dictionaries (keeping sink ceilings separate from interned data
+   classes and re-stamping cross-space labels field by field); implement the CFC
+   kernel in Rust directly from the `commonfabric/specs` pseudocode under
+   `check-cfc-correspondence`; and run static compile-time CFC flow checking
+   that reports forbidden writes alongside their tainting read chains
+   (explaining runtime refusals from the same source locations).
+7. **Single SQLite WAL store, visibility-led indexes, recompute-first views, and
+   clearance-partitioned `FTS5` + `sqlite-vec` search:** Persist each space in a
+   single file-backed SQLite WAL database (`PRAGMA fullfsync = ON` on macOS)
+   with visibility-class-led indexes `(vis_class, key, id)` that seek full
+   authoritative orderings per cleared visibility class (eliminating truncated
+   window checkpoints and refill watermarks). Define every query and view by a
+   canonical from-scratch recomputing evaluator—adding incremental maintenance
+   operator by operator only where instrumented work counts require it—and build
+   ranked full-text search and embedding nearest-neighbor search directly into
+   the space's SQLite file through clearance-partitioned `FTS5` and `sqlite-vec`
+   indexes returning what their plain-JavaScript definitions return.
+8. **Decoupled `cf-*` UI handle contract, whole-client cold-open byte ceilings,
+   and row-bound `<TrustedSurface>` attestations:** Move kept
+   `@commonfabric/ui` `cf-*` Web Components onto a zero-runtime-dependency
+   handle and service contract (importing none of `runner`, `runtime-client`, or
+   `html`, preserving IME composition and debounce state, and delivering human
+   gestures unshaped under per-principal bounds while releasing view deltas on a
+   frame tick), enforce hard CI byte ceilings across the whole cold-open client
+   payload (shell JavaScript + kept `cf-*` bundle + `.wasm` binary), and verify
+   `<TrustedSurface>` gestures at `head` against row-bound versions, canonical
+   disclosure digests, and single-use nonces and signatures.
+9. **Defer breadth until one server holds every target:** Defer custom
+   non-SQLite storage formats, multi-server WAN federation, enclave page
+   encryption, and witness quorum protocols until one server holds every
+   single-server latency, noninterference, and recomputation gate end to end on
+   SQLite, and keep live plan documents strictly forward-looking while archiving
+   point-in-time experiment records in `docs/history/`.
