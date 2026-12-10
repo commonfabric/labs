@@ -10167,10 +10167,14 @@ export class SpaceServer implements TransactionSealDestination {
     // Only an idle park offers the runtime on (serving-loop.md §1,
     // "Parking"): the loop settled, nothing was queued, and no session
     // demanded anything, so the runtime holds a served state a successor
-    // can take up as it stands.
+    // can take up as it stands. A runtime whose sessions read spaces at the
+    // owner's own toolshed is not offered: the next tenure reads the site
+    // table again, and its sessions would stay where this one's table put
+    // them (serving-loop.md §2, "A space hosted by the owner's own toolshed").
     const offerRuntime = reason === "idle" && wasActive &&
       this.#runtime !== undefined &&
-      this.#options.retainParkedRuntime !== undefined;
+      this.#options.retainParkedRuntime !== undefined &&
+      (this.#ownerHosts === undefined || this.#ownerHosts.size === 0);
     this.#active = false;
     this.#parkRequested = true;
     this.#nextRest.resolve();

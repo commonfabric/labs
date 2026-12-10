@@ -228,6 +228,16 @@ describe("owner-space-hosts", () => {
       expect([...hosts.keys()]).toEqual([hostedSpace]);
     });
 
+    it("returns no row placing the owner's home itself, which is read before any row applies", () => {
+      const hosts = ownerSpaceHostsFromSiteTable(
+        [{ did: alice, host: HOST_ORIGIN }],
+        alice,
+        origins,
+      );
+
+      expect(hosts.size).toBe(0);
+    });
+
     it("returns no spaces for a table that is not an array", () => {
       expect(ownerSpaceHostsFromSiteTable(undefined, alice, origins).size)
         .toBe(0);
@@ -339,6 +349,8 @@ describe("owner-space-hosts", () => {
     let servingRuntime: Runtime | undefined;
     let activations: ArrivalLog<string>;
     let waveCycles: ArrivalLog<void>;
+    /** The reasons the served space parked for, in order. */
+    let parks: ArrivalLog<string>;
     /** Each origin a serving runtime dialed for an owner-hosted space. */
     let dialed: string[];
     let releaseServerExecution: () => void;
@@ -360,7 +372,7 @@ describe("owner-space-hosts", () => {
     };
 
     /** A host on the deployment allowing `allowed` as space host origins. */
-    const newHost = (allowed: string): ExecutorHost => {
+    const newHost = (allowed: string, idleParkMs = 600_000): ExecutorHost => {
       const host = new ExecutorHost({
         server: deployment,
         route: {
@@ -395,7 +407,10 @@ describe("owner-space-hosts", () => {
             },
           });
         },
-        policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
+        policy: { flushDeadlineMs: 5_000, idleParkMs },
+        onSpaceParked: (space, reason) => {
+          if (space === servedSpace) parks.record(reason);
+        },
         onWaveCycle: (space) => {
           if (space === servedSpace) waveCycles.record();
         },
@@ -476,10 +491,13 @@ describe("owner-space-hosts", () => {
       );
       const cancel = demand.sink(() => {});
       cleanups.push(cancel);
+      demandingClient = runtime;
       await activations.reached(1);
       return servingRuntime!;
     };
     let cleanups: (() => void)[];
+    /** The client whose demand activated the served space. */
+    let demandingClient: Runtime | undefined;
 
     /** Reads the note in the hosted space through `runtime`. */
     const readNote = async (runtime: Runtime): Promise<unknown> => {
@@ -556,6 +574,7 @@ describe("owner-space-hosts", () => {
       servingRuntime = undefined;
       activations = new ArrivalLog();
       waveCycles = new ArrivalLog();
+      parks = new ArrivalLog();
       dialed = [];
 
       // The hosted space on Alice's toolshed: her note, and a row of her
@@ -706,6 +725,49 @@ describe("owner-space-hosts", () => {
       const serving = await activateServed();
 
       expect(await readNote(serving)).toBeUndefined();
+      expect(dialed).toEqual([]);
+    });
+
+    it("keeps no runtime that read a space at the owner's own toolshed once it parks idle", async () => {
+      await createHome(alice, [{ did: hostedSpace, host: HOST_ORIGIN }]);
+      const host = newHost(HOST_ORIGIN, 0);
+      const serving = await activateServed();
+      expect(await readNote(serving)).toBe("alice's note");
+
+      for (const cancel of cleanups.splice(0)) cancel();
+      await demandingClient!.dispose();
+      await parks.matching((reason) => reason === "idle");
+
+      expect(host.stats().parkedRuntimes.retained).toBe(0);
+    });
+
+    it("keeps a runtime that read no space at the owner's own toolshed once it parks idle", async () => {
+      await createHome(alice, []);
+      const host = newHost(HOST_ORIGIN, 0);
+      await activateServed();
+
+      for (const cancel of cleanups.splice(0)) cancel();
+      await demandingClient!.dispose();
+      await parks.matching((reason) => reason === "idle");
+
+      expect(host.stats().parkedRuntimes.retained).toBe(1);
+    });
+
+    it("throws for a host installed for a space the runtime already read through the route", async () => {
+      await createHome(alice, []);
+      newHost(HOST_ORIGIN);
+      const serving = await activateServed();
+      await readNote(serving);
+
+      expect(() =>
+        serving.storageManager.installOwnerSpaceHosts!(
+          ownerSpaceHostsFromSiteTable(
+            [{ did: hostedSpace, host: HOST_ORIGIN }],
+            alice,
+            originsOf(HOST_ORIGIN),
+          ),
+        )
+      ).toThrow("was opened before its owner's site table placed it");
       expect(dialed).toEqual([]);
     });
 

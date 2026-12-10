@@ -56,7 +56,9 @@ export type LoopbackPlane =
  * plane: the sessions of the spaces the runtime reads across, and a session
  * signed by a key other than the manager's own, the genesis of a space the
  * serving runtime creates signed by that space's key. A manager with a
- * route and no home space routes every session.
+ * route and no home space routes every session. A space the served space's
+ * owner's own toolshed hosts (`installOwnerSpaceHosts()`) is read there
+ * instead of through the route.
  */
 export type LoopbackOptions = Omit<Options, "memoryHost" | "spaceHostMap"> & {
   route?: Pick<RouteOptions, "createTransport">;
@@ -150,6 +152,9 @@ class LoopbackSessionFactory implements SessionFactory {
    */
   #ownerHosts: OwnerSpaceHosts | undefined;
 
+  /** Every space this factory has opened a session in. */
+  readonly #opened = new Set<MemorySpace>();
+
   readonly #onServerFrame?: (frame: string) => void;
   readonly #clientInfo: Readonly<ClientInfo>;
 
@@ -184,8 +189,21 @@ class LoopbackSessionFactory implements SessionFactory {
     this.#clientInfo = createClientInfo(clientBuild);
   }
 
-  /** Installs the hosts that sessions opened from now on dial. */
+  /**
+   * Installs the hosts that sessions opened from now on dial. A space the
+   * factory has already opened a session in stays where that session reads
+   * it, so a host for one is refused: a runtime kept from an earlier tenure
+   * read it under that tenure's site table, through the route.
+   */
   installOwnerSpaceHosts(hosts: OwnerSpaceHosts): void {
+    for (const space of hosts.keys()) {
+      if (space !== this.#home && this.#opened.has(space as MemorySpace)) {
+        throw new Error(
+          `space ${space} was opened before its owner's site table placed ` +
+            "it on their own toolshed",
+        );
+      }
+    }
     this.#ownerHosts = hosts;
   }
 
@@ -268,6 +286,7 @@ class LoopbackSessionFactory implements SessionFactory {
     // with its reason. `signal` aborts once the provider has no more use for
     // the session, which ends the dial.
     const host = this.#ownerHostFor(space);
+    this.#opened.add(space);
     const client = await MemoryClient.connect({
       transport: this.#transport(space, signer, host?.address),
       signal,

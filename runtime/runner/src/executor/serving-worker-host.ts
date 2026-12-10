@@ -629,6 +629,12 @@ export class ServingWorkerPool {
         `\`spareWorkers\` is ${spareWorkers}; a pool keeps none or more`,
       );
     }
+    if (options.spaceHostOrigins !== undefined && options.route === undefined) {
+      throw new Error(
+        "a serving worker pool given space host origins needs a route to " +
+          "each space's owner, as each worker's host does",
+      );
+    }
     if (options.heapLimitMb !== undefined) {
       assertServingThreadHeapLimit(options.heapLimitMb);
     }

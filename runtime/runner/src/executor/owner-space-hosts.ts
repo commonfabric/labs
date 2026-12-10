@@ -92,7 +92,8 @@ export function parseSpaceHostOrigins(
  * its toolshed must answer as. The table's last row for a space with a valid
  * origin decides, as it does for a browser's runtime; a space whose deciding
  * row names any other origin, the deployment's own among them, is not hosted
- * by the owner's toolshed, and is read where it would be without the table.
+ * by the owner's toolshed, and is read where it would be without the table,
+ * as is the owner's home itself.
  */
 export function ownerSpaceHostsFromSiteTable(
   table: unknown,
@@ -103,6 +104,9 @@ export function ownerSpaceHostsFromSiteTable(
   for (const row of Array.isArray(table) ? table : []) {
     const space = row?.did;
     if (typeof space !== "string" || !space.startsWith("did:")) continue;
+    // The table lives in the owner's home, which is read where the
+    // deployment reads it before any of the table's rows apply.
+    if (space === owner) continue;
     const read = readHttpOrigin(row.host, "space host");
     if ("refused" in read) continue;
     latest.set(space as MemorySpace, read.origin);
