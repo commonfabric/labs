@@ -171,12 +171,21 @@ createRoot(document.querySelector("#root")!).render(
   it("writes the bundle every guest bundle is built as", async () => {
     // `check-iframe-bundles` rebuilds a generated wrapper's bundle with the
     // shared build rather than with this script, so the two have to agree
-    // byte for byte.
+    // byte for byte. The guest declares a disposable with `using`, which a
+    // build lowering to an earlier language version writes differently.
 
     await inTemporaryDirectory("pattern-iframe-bundle-", async (directory) => {
       const { contract, guest, out, script } = await writeFixture(
         directory,
         `{ name: "BundledGuest" }`,
+      );
+      await Deno.writeTextFile(
+        guest,
+        `{
+  using _ = { [Symbol.dispose]() { document.title = "done"; } };
+  document.body.textContent = "guest";
+}
+`,
       );
 
       const result = await generate(contract, guest, out);
