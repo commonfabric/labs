@@ -2,11 +2,16 @@
 
 This is the canonical reference for building Common Fabric patterns.
 
+What a pattern does when nobody said otherwise is in
+[`pattern-defaults.md`](pattern-defaults.md): reuse, verbs, `[FS]`,
+`[SUGGESTIONS]`, `[ACTIVITY]`, scope, identity, and when to draw with
+`cf-iframe`. Read it before planning. This guide covers how to work, and does
+not repeat it.
+
 ## Core Working Style
 
 - Plan before building. Scale the plan to the problem size.
 - Start simple and keep the first implementation runnable.
-- Reuse suitable indexed patterns and available data before authoring new behavior.
 - Prefer one source file per small pattern. Compose patterns to achieve a larger
   goal; file organization does not determine component boundaries.
 - Iterate through `Sketch -> Run -> Verify -> Improve`.
