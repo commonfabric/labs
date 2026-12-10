@@ -116,7 +116,8 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       and a test confirms that the call reaches stable media.
 - **Read first.** "Reference hardware", TGT-10, T-TGT-5.
 - **Files owned.** A document under `docs/development/` that names the
-  machine and gives the procedure, and the test.
+  machine and gives the procedure, and the test. The [qualification procedure](../../development/compiled-row-reference-hardware.md)
+  describes the candidate probe and independent device evidence.
 - **Out of scope.** Choosing the machine. The owner chooses. This package
   proposes candidates with their measured sync times.
 - **Done when.** The owner has chosen, and the test passes on that machine.
