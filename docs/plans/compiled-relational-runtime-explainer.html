@@ -150,6 +150,12 @@
       border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border));
       border-radius: 0.5rem;
     }
+    .pr10481-box {
+      background: color-mix(in srgb, var(--chart-2) 8%, var(--content));
+      border: 1px solid color-mix(in srgb, var(--chart-2) 38%, var(--border));
+      border-inline-start: 3px solid var(--chart-2);
+      border-radius: 0.625rem;
+    }
     .badge-p1 {
       background: color-mix(in srgb, var(--chart-1) 16%, transparent);
       border: 1px solid color-mix(in srgb, var(--chart-1) 46%, transparent);
@@ -669,9 +675,23 @@
             </table>
           </div>
 
-          <!-- Candid Prototype Measurement Boundaries Note -->
-          <div class="warn-box p-3.5 text-xs leading-relaxed">
-            <strong>Candid Measurement Scope in PR #10472 &amp; Why PR #10481 Tightens Every Gate:</strong> The prototype timings above were recorded in-process on Apple M5 Max and combine real on-disk SQLite WAL (<code class="font-mono">PRAGMA synchronous = FULL</code>, <code class="font-mono">~0.095–0.42 ms</code> per write without macOS <code class="font-mono">PRAGMA fullfsync = ON</code>, vs. <code class="font-mono">~3.93–4.04 ms</code> with physical <code class="font-mono">F_FULLFSYNC</code>), cached <code class="font-mono">Maintained</code> <code class="font-mono">viewerCache</code> hits (<code class="font-mono">1.5–4.5 µs</code> / <code class="font-mono">0.24 ms</code> vs. <code class="font-mono">307–659 ms</code> uncached first/post-write reads when crossing <code class="font-mono">8,447</code> per-row JS↔WASM calls at <code class="font-mono">4,222</code> topics), and simulated <code class="font-mono">50 ms</code> RTT constants in Slice C/D harnesses. Independent reviews of PR #10472 caught every one of those measurement seams—directly shaping the 26 lessons in <a href="#ch11" class="text-[var(--link)] font-semibold">Chapter 11</a> and the <code class="font-mono">M0</code>–<code class="font-mono">M12</code> real-socket, 3-browser, <code class="font-mono">fullfsync</code>, once-per-batch Rust core specification in <a href="#ch12" class="text-[var(--link)] font-semibold">Chapter 12 (PR #10481)</a>.
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 01 • D17, D21 • M0</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Real multi-process browser &amp; socket harness (<code class="font-mono">TGT-2</code>, <code class="font-mono">TGT-3</code>, <code class="font-mono">M0</code>):</strong> Replaces PR #10472's in-process harness + parameterized RTT constants with real browser sessions, separate server processes, socket-injected delay, macOS <code class="font-mono">PRAGMA fullfsync = ON</code> (<code class="font-mono">~3.93 ms</code> physical flush amortized across batches vs. <code class="font-mono">~0.095–0.42 ms</code> unbatched <code class="font-mono">synchronous = FULL</code>), and <code class="font-mono">≥ 200</code> samples per <code class="font-mono">p95</code>.
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Three distinct read figures, external work counters &amp; Rust <code class="font-mono">≤ 5×</code> floors (<code class="font-mono">L-6</code>, <code class="font-mono">L-8</code>, <code class="font-mono">L-12</code>):</strong> Reports <strong>first cold read</strong>, <strong>read after a relevant write</strong>, and <strong>a new viewer's first read</strong> separately from repeated <code class="font-mono">viewerCache</code> hits (<code class="font-mono">1.5–4.5 µs</code> cached vs. <code class="font-mono">307–659 ms</code> uncached per-row JS↔WASM scans in PR #10472, <a href="#ch11" class="text-[var(--link)] font-semibold">Ch. 11</a>); counts round trips, core entries, and decoded rows <em>outside</em> the code under test; benchmarks engine-free hand-written Rust floors (<code class="font-mono">≤ 5×</code> floor rule); and adds targets for built-in <strong>FTS5 full-text &amp; <code class="font-mono">sqlite-vec</code> vector search (<code class="font-mono">D21</code>)</strong>.
+              </div>
+            </div>
           </div>
         </section>
 
@@ -1010,6 +1030,25 @@ if (verdict.classification === "reactive-write-refactor") {
               </div>
             </div>
           </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 02 &amp; 03 • D2–D4, D8, D18</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Standard TypeScript that runs as plain JavaScript (<code class="font-mono">D3</code>, <code class="font-mono">LANG-2</code>, <code class="font-mono">LANG-5</code>) instead of throw-on-call <code class="font-mono">pattern-dsl.ts</code>:</strong> Authors declare state via TypeScript types (<code class="font-mono">PerSpace&lt;T[]&gt;</code>, <code class="font-mono">PerUser</code>, <code class="font-mono">PerSession</code>, <code class="font-mono">Statement</code>) and write standard JS array methods (<code class="font-mono">.filter</code>, <code class="font-mono">.map</code>, <code class="font-mono">.toSorted</code>, <code class="font-mono">.find</code>, <code class="font-mono">===</code>) that execute directly over plain JS arrays in unit tests—with zero hand-numbered <code class="font-mono">relationId</code>s, zero fuel settings, and compile errors (never silent drops, <code class="font-mono">L-24</code>) on unsupported syntax.
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Clean rewrite (<code class="font-mono">D2</code>, zero <code class="font-mono">LegacyCompartmentNode</code>s), <code class="font-mono">PerRow</code> state (<code class="font-mono">D8</code>), <code class="font-mono">.lock</code> lineage &amp; static CFC flow checking (<code class="font-mono">D18</code>):</strong> Drops dual-engine SES compartment nodes in favor of rewriting patterns against their originals' tests; models per-item sub-pattern state as an <code class="font-mono">owner</code>-keyed relation inside one plan (<code class="font-mono">D8</code>); tracks permanent intra-pattern <code class="font-mono">FieldId</code>s/<code class="font-mono">SiteId</code>s in a committed <code class="font-mono">.lock</code> file while binding across patterns by structural duck typing; and checks CFC flows statically at compile time (<code class="font-mono">D18</code>), reporting forbidden writes with their tainting read chains on today's patterns first.
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -1144,6 +1183,25 @@ self.overlay.insert((relation_id, pk_owned), OverlayEntry::Written(tuple));</cod
               <div class="why-win-box p-2.5">
                 <span class="px-2 py-0.5 rounded badge-win font-semibold">Why P2 + P4's Safe-Rust SSA VM Wins</span>
                 <p class="mt-1 text-[var(--muted-foreground)]">Once relational joins, binary scans, and CFC run natively in Rust, scalar pattern logic is &lt;3% of CPU. A ~3k-LOC <code class="font-mono">#![forbid(unsafe_code)]</code> inner core SSA VM (behind a thin <code class="font-mono">#[unsafe(no_mangle)]</code> WASM C-ABI arena shim) gives bit-exact cross-platform determinism (canonical <code class="font-mono">f64</code> NaNs), native <code class="font-mono">CapSlot</code> + <code class="font-mono">u32</code> label registers, 1 shared <code class="font-mono">125.05 KiB</code> <code class="font-mono">.wasm</code>, and zero throwaway rewrite.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 04 • D1, D12, D15 • CORE-1..21</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Whole engine in one dual-target Rust workspace (<code class="font-mono">runtime/core/</code>, <code class="font-mono">D1</code>, <code class="font-mono">D15</code>), entered once per batch/read/frame:</strong> Moves operators, views, storage, and the CFC kernel out of TypeScript into a single Rust library compiled natively for the Rust server process and to <code class="font-mono">.wasm</code> for the browser worker—eliminating per-row JS↔WASM crossings (<code class="font-mono">8,447</code> calls = <code class="font-mono">125 ms</code> on cold 4,222-topic reads) and <code class="font-mono">NeedsTuple</code> host ping-pong.
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Structured control-flow IR, strictly growing branch label (<code class="font-mono">D12</code>), whole-plan verifier &amp; independent <code class="font-mono">reference</code> oracle (<code class="font-mono">CORE-1</code>):</strong> Replaces flat jump SSA + <code class="font-mono">pc_push</code>/<code class="font-mono">pc_pop</code> stack narrowing (<code class="font-mono">L-30</code> early-return / one-arm implicit-flow leaks) with single-pass structured <code class="font-mono">Block</code>/<code class="font-mono">if</code>/<code class="font-mono">switch</code>/<code class="font-mono">loop</code> whose branch label <strong>only grows</strong>, verifies whole-plan schema/policy/label invariants, meters both CPU and allocated bytes, checks <code class="font-mono">exec</code> against an unshipped independent <code class="font-mono">reference</code> crate, and defers confidential-enclave hardware attestation out of v1.
               </div>
             </div>
           </div>
@@ -1318,6 +1376,25 @@ const nextSeq = partition.kind === "space"
               <strong>P3</strong> contributed cross-space <code class="font-mono">notice</code>s and reader <code class="font-mono">accepted(by:)</code> rules, but an unpartitioned shared index would let any member write a <code class="font-mono">User(Mallory)</code> statement about a public record and break every <code class="font-mono">fail</code>-mode reader. <strong>P1</strong> solved that DoS/oracle by routing statements above <code class="font-mono">sharedPartitionMaxExistenceConf</code> into <code class="font-mono">.uhot</code> partitions and type-checking <code class="font-mono">skipPolicy</code> in TS. <strong>P4</strong> caught that possessing an entity handle must never grant an ambient global list of referrers—requiring explicit statement-collection handles (<strong>named universes</strong>)—while <strong>P2</strong> added composite <code class="font-mono">(src, dst, issuer)</code> keys and depth-1 <code class="font-mono">Trait</code> adapters. Combining all four closes every authority, privacy, and DoS gap.
             </p>
           </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 05 &amp; 08 • D5, D6, D13</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>References designate and carry no write rights (<code class="font-mono">D6</code>), backed by core-minted 32-byte identities (<code class="font-mono">D5</code>, <code class="font-mono">DATA-1</code>, <code class="font-mono">DATA-56</code>):</strong> Replaces capability rights (<code class="font-mono">WriteCap</code>/<code class="font-mono">ReadCap</code>/<code class="font-mono">ComparableCap</code>), caller-chosen string keys (<code class="font-mono">id: "utf8"</code>), <code class="font-mono">capHandleId</code> string extraction, and raw <code class="font-mono">did:key:...</code> strings with core-minted 32-byte identities (<code class="font-mono">creates</code> never overwrite existing rows) plus pure designation references and first-class <code class="font-mono">Principal</code> values whose write admission is decided by CFC integrity requirements at commit (gated on a CFC spec ruling).
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Unshaped human gestures vs. paced machine ingress (<code class="font-mono">D13</code>) &amp; frame-tick delta release:</strong> Delivers human gestures without a ~1 Hz per-pattern cap (bounding per principal while keeping machine and <code class="font-mono">&lt;cf-iframe&gt;</code> guest events rate-capped) and releases cleared view deltas on a frame tick rather than holding mixed plans for a fixed delay <code class="font-mono">W</code>.
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -1454,6 +1531,25 @@ impl LtHash {
               <div class="why-win-box p-2.5">
                 <span class="px-2 py-0.5 rounded badge-win font-semibold">Why TupleStore (SQLite → MMR+Slotted) Wins</span>
                 <p class="mt-1 text-[var(--muted-foreground)]">Staging Phase 0 on SQLite isolates algorithmic gains in weeks, while production/enclaves get P2's Single-WAL MMR (<code class="font-mono">50–100×</code> less CoW write amplification via batch flush), <code class="font-mono">1 µs</code> <code class="font-mono">BLAKE3-LtHash</code>, AEAD pages, and P1's 4-tier tuple layout.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 06 • D10 • STORE-1..78</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>SQLite WAL is the sole durable store (<code class="font-mono">D10</code>, <code class="font-mono">STORE-1</code>–<code class="font-mono">3</code>) — drops custom Single-WAL MMR, <code class="font-mono">BLAKE3-LtHash</code>, AEAD pages &amp; <code class="font-mono">2f+1</code> witness quorums:</strong> Consolidates PR #10472's three store backends into <strong>one file-backed SQLite WAL database per space</strong> (<code class="font-mono">PRAGMA fullfsync = ON</code> on macOS, one transaction and physical sync per sequencer batch), deferring any custom storage format, hash chain, or page encryption until SQLite misses a measured target.
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Byte-ordered selection columns, visibility-led indexes <code class="font-mono">(v_x1, key, id)</code>, out-of-line blobs &amp; lock-free <code class="font-mono">RelationImage</code> (<code class="font-mono">STORE-4</code>–<code class="font-mono">8</code>, <code class="font-mono">STORE-69</code>):</strong> Stores filter/sort/reference columns in byte-comparable key encodings led by each index's precomputed visibility class (packing non-indexed fields into <code class="font-mono">rest</code> and moving large blobs/undo pre-images out of line), paired in both native and <code class="font-mono">.wasm</code> builds with a persistent chunked columnar <code class="font-mono">RelationImage</code> (<code class="font-mono">PMap</code>/<code class="font-mono">PVec</code>).
               </div>
             </div>
           </div>
@@ -1621,6 +1717,25 @@ export const Inbox = defineRelation("inbox", {
               <strong>P3</strong> interned whole labels into one <code class="font-mono">label</code> table, which explodes to <code class="font-mono">O(N)</code> when rows carry <code class="font-mono">fetchedAt</code> or <code class="font-mono">valueDigest</code> atoms. <strong>P1</strong> invented <code class="font-mono">TrustGate</code> CNF and <code class="font-mono">ExpiryTimerWheel</code> factoring, but used fixed bitsets for integrity that overflow 64 bits on parameterized atoms. <strong>P2</strong> solved both with split <code class="font-mono">ConfClassId</code> + sorted <code class="font-mono">u32</code> <code class="font-mono">IntegRecord</code> slices and no pre-exchange <code class="font-mono">Expires</code> absorption, while <strong>P4</strong> anchored cache-miss evaluation and pre-diff attempted writes (§8.10.2.1) directly to <code class="font-mono">spec-snapshot.json</code> pure Kernel functions.
             </p>
           </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 08 • D9, D18 • LABEL-1..88</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Clean-room Rust CFC <code class="font-mono">kernel</code> from <code class="font-mono">commonfabric/specs</code> pseudocode (<code class="font-mono">D9</code>), owned inside <code class="font-mono">runtime/core/</code> (<code class="font-mono">CORE-8</code>):</strong> Replaces TypeScript <code class="font-mono">SplitCfcEngine</code> + <code class="font-mono">@commonfabric/runner/cfc</code> calls with a Rust kernel written under <code class="font-mono">check-cfc-correspondence</code> that computes lattices and clearances inside the core from <strong>SQLite-persisted</strong> label and policy dictionaries (<code class="font-mono">L-39</code>, surviving restarts) rather than host-supplied lattice tables.
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Position-keyed memos, separated value vs. visibility labels &amp; gated spec rulings (<code class="font-mono">L-3</code>, <code class="font-mono">L-40</code>, <code class="font-mono">L-43</code>, <code class="font-mono">L-44</code>):</strong> Keys boundary memos on <code class="font-mono">(source, dest, policyPos, grantPos)</code>, keeps field value labels distinct from row existence and index visibility classes so secret fields never hide readable sibling projections, omits hidden-row counts from caller-visible skip audit records, and blocks implementation of any semantic gap until its <code class="font-mono">commonfabric/specs</code> ruling lands.
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -1758,6 +1873,25 @@ const parallelRes = await this.#transport.callParallelRpcs(serverCalls, input.co
               Pure textbook DBSP materializes full join arrangements in RAM (<code class="font-mono">4×–6×</code> memory overhead); <strong>P1</strong> replaced foreign-key/aspect arrangements with stateless MVCC index delta probes against pre/post-commit roots. <strong>P2</strong> added the exact non-commutativity split, <code class="font-mono">&gt;64</code>-bucket spill, <code class="font-mono">f64</code> sum ban, Magic-Sets key push-down (<code class="font-mono">0.2×</code> promotion), and <code class="font-mono">viewer_tz_bucket</code> midnight-rollover frontiers. <strong>P4</strong> added contributor-label multiplicity refcounts (so retracting the last secret row lowers the aggregate's label!), atomic <code class="font-mono">pin-snapshot + cursor</code> handoff, and eviction-proof §8.9.2 trigger journals. Extending static plans to ship <code class="font-mono">SubPlanProjection</code>s and leased mirrors over QUIC unlocks <code class="font-mono">100×–600×</code> speedups across federated servers.
             </p>
           </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 07, 12 &amp; 15 • D11, D21</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Recompute-first views (<code class="font-mono">D11</code>) &amp; full <code class="font-mono">(vis_class, key, id)</code> index seeks instead of <code class="font-mono">max(4K, 256)</code> checkpoints (<code class="font-mono">L-54</code>):</strong> Every view's meaning is defined by a recomputing evaluator over <code class="font-mono">RelationImage</code> and full visibility-led SQLite indexes (eliminating the <code class="font-mono">256</code>-row wake demotion bug and <code class="font-mono">64</code>-stratum <code class="font-mono">EffectiveMask</code> spill retraction bug); durable <code class="font-mono">derived_&lt;view&gt;</code> tables and incremental operators are added one operator at a time only when work counts require them and <code class="font-mono">T-VIEW-1</code> random-trace checks pass.
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Built-in SQLite <code class="font-mono">FTS5</code> + <code class="font-mono">sqlite-vec</code> search (<code class="font-mono">D21</code>, Module <code class="font-mono">15</code>) &amp; sequential multi-process federation (Module <code class="font-mono">12</code>):</strong> Adds contribution-class-partitioned BM25 text search (<code class="font-mono">searchText</code>) and vector nearest-neighbor search (<code class="font-mono">nearest</code> + <code class="font-mono">embed</code>) inside the space's SQLite file, requires sequential durable commits before cross-space rules fire (zero pre-<code class="font-mono">fsync</code> dirty reads), translates labels field by field, propagates foreign refusals as refusals (<code class="font-mono">L-59</code>), and verifies federation across separate OS processes with in-flight revocations (<code class="font-mono">M10</code>).
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -1870,6 +2004,25 @@ const parallelRes = await this.#transport.callParallelRpcs(serverCalls, input.co
             <p class="text-[var(--muted-foreground)]">
               <strong>P3</strong> rejected server HTML rendering and <strong>P2</strong> restricted SSR to anonymous public views—both assuming a warm cached client <code class="font-mono">.wasm</code>. On a true cold load with empty browser storage at <code class="font-mono">50 ms</code> RTT, shifting transitive query resolution and bound-slot / authenticated DSD rendering onto the serving node removes an entire round trip and decouples first interactive paint from <code class="font-mono">.wasm</code> boot, while <strong>P2's</strong> <code class="font-mono">SlotBindingHandle&lt;T&gt;</code> avoids rewriting <code class="font-mono">@commonfabric/ui</code>.
             </p>
+          </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 09 • D1 • CLIENT-1..79</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Resolved First Frame (<code class="font-mono">CLIENT-59</code>) as starting point — drops Mode C streamed Declarative Shadow DOM SSR:</strong> Avoids maintaining server/browser DOM parity across ~120 Lit <code class="font-mono">cf-*</code> components by returning one <code class="font-mono">first</code> response carrying plans, window rows, support rows, and a pre-evaluated hole change list (applied before the <code class="font-mono">.wasm</code> worker boots, omitted on warm SPA transitions, and generation-ordered against concurrent WebSocket frames via <code class="font-mono">CLIENT-79</code>).
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Upfront <code class="font-mono">runtime/ui</code> handle decoupling, pre-<code class="font-mono">M1</code> cold-open byte ceiling (<code class="font-mono">CORE-17</code>, <code class="font-mono">CLIENT-12</code>) &amp; verb-only <code class="font-mono">cf-iframe</code> (<code class="font-mono">CLIENT-74</code>–<code class="font-mono">78</code>):</strong> Moves kept <code class="font-mono">cf-*</code> components onto a zero-runtime-dep handle interface first (fixing IME composition &amp; reset inside <code class="font-mono">CLIENT-11</code> and retiring cell-only widgets), sets hard compressed <code class="font-mono">.wasm</code> + JS byte caps in <code class="font-mono">M0</code>, and removes direct guest SQLite access from <code class="font-mono">&lt;cf-iframe&gt;</code> (guests persist state strictly via verbs under a monotone frame label).
+              </div>
+            </div>
           </div>
         </section>
 
@@ -1987,6 +2140,25 @@ for (const target of attestation.disclosedTargets) {
               <strong>P3</strong> recomputed disclosure queries from <code class="font-mono">hist</code> at <code class="font-mono">renderSeq</code>, while P1's first draft used a small commit-count undo ring—which wraps in seconds if 500,000 unrelated chat messages arrive while a person reads a disclosure for 10 minutes! <strong>P4</strong> materialized a full <code class="font-mono">RenderRef</code> review tree into a separate review space on every review to satisfy literal §6.3.1 wording. Updating CFC §6.3/§18.4 to recognize <strong>P1/P2's <code class="font-mono">lastChangeSeq &lt;= renderSeq</code> check at <code class="font-mono">head</code></strong> + server-computed <code class="font-mono">DisclosurePayload</code> + <strong>P4's §§6.2–6.5 single-use gesture keys</strong> achieves <code class="font-mono">&lt; 50 µs</code> verification with zero extra review writes and zero busy-space timeout cliff.
             </p>
           </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 09 • CLIENT-42..51, 65..80</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Local handler execution in the browser <code class="font-mono">.wasm</code> worker (<code class="font-mono">CLIENT-43</code>–<code class="font-mono">50</code>) instead of hand-written TS predictors:</strong> Predicts gestures by running the actual compiled handler inside the browser worker's Rust core over <code class="font-mono">Confirmed + Pending</code> rows + window-bounded <em>support rows</em>, re-running dependent pending handlers when server frames touch their read sets and rekeying provisional creations by <code class="font-mono">(siteId, ordinal)</code> (<code class="font-mono">CLIENT-46</code>).
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Spec-exact <code class="font-mono">&lt;TrustedSurface&gt;</code> review tree first + row-bound shell nonces &amp; Ed25519 signatures (<code class="font-mono">CLIENT-65</code>–<code class="font-mono">80</code>):</strong> Follows CFC §6 / §18.4 materialized review trees until the point-witness disclosure ruling lands, requires Ed25519 signatures from the shell outside pattern DOM (never server-built defaults, <code class="font-mono">L-46</code>), and binds server-issued nonces in SQLite's monotone plane to <code class="font-mono">(instance, owningRow, templateHash, actionNode, positions)</code> so approving one list item cannot authorize an identical-looking sibling row (<code class="font-mono">CLIENT-80</code>).
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -2102,6 +2274,25 @@ for (const doc of input.snapshot) {
 }</code></pre>
             </div>
           </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 10 &amp; 13 • D2, D19, D20 • LIFE-1..55</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>One-time deployment cutover (<code class="font-mono">D2</code>, <code class="font-mono">D19</code>) — drops <code class="font-mono">BridgeMembrane</code> and dual-engine coexistence:</strong> Switches the deployment once (<code class="font-mono">M12</code>) with zero legacy bridge in the engine; an ordinary client transition tool carries data best-effort for owner-selected patterns (<code class="font-mono">T-LIFE-7</code>: carried rows match fresh handler commits under a transition principal), and today's replaced runtime packages are removed (<code class="font-mono">T-LIFE-12</code>).
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Committed <code class="font-mono">.lock</code> lineage (<code class="font-mono">LIFE-1</code>–<code class="font-mono">11</code>), space-wide pattern upgrades (<code class="font-mono">D20</code>) &amp; server-directory restore journal:</strong> Tracks permanent <code class="font-mono">FieldId</code>s/<code class="font-mono">SiteId</code>s in git-committed <code class="font-mono">.lock</code> files, upgrades all instances of a pattern in a space together via <code class="font-mono">~1 ms</code> background migration turns, and records backup restores in a <strong>server-directory restore journal</strong> (fencing outbox deliveries so restored spaces never re-fire non-repeatable external effects, <code class="font-mono">L-66</code>, without a <code class="font-mono">2f+1</code> witness quorum in v1).
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -2194,8 +2385,24 @@ for (const doc of input.snapshot) {
             <div class="why-win-box p-3.5 text-xs leading-relaxed">
               <strong>Phase 0 Gate — PASSED (<code class="font-mono">@commonfabric/compiled-runtime</code>, <code class="font-mono">33</code> test suites / <code class="font-mono">345</code> steps + <code class="font-mono">16</code> Rust unit tests):</strong> Verified 100% differential oracle agreement against <code class="font-mono">main</code> (<code class="font-mono">enforce-strict</code>, <code class="font-mono">spec-snapshot.json</code>) and an independent full-recomputation evaluator across <strong>Slice A</strong> (<code class="font-mono">LunchPoll</code> burst + TZ midnight rollover + crash drill), <strong>Slice B</strong> (<code class="font-mono">Topics</code> 100→10k across all 5 pull states + <code class="font-mono">4,222 → 5,229</code>-topic board invariance + §8.17 backlinks), <strong>Slice C</strong> (Cold-open Modes A vs. B vs. C at 50 ms RTT), <strong>Slice D</strong> (100-space co-hosted fan-out + 4-server 50 ms WAN federated join/pull/push/revocation), all <strong>6 self-contained untrusted <code class="font-mono">.tsx</code> app modules (<code class="font-mono">298.7 KB</code>) executing 100% inside <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> (<code class="font-mono">120</code> verified SSA functions, <code class="font-mono">52</code> relations/statements, <code class="font-mono">177</code> <code class="font-mono">GraphOperator</code>s, <code class="font-mono">22</code> <code class="font-mono">UiSurfaceManifest</code>s, <code class="font-mono">0</code> legacy nodes, <code class="font-mono">0</code> host app code guarded by <code class="font-mono">purity-gate.test.ts</code>)</strong>, and the <strong>289-file AST feasibility scan (<code class="font-mono">95.79%</code> direct+SSA, <code class="font-mono">98.91%</code> with handler <code class="font-mono">Date.now()</code>/<code class="font-mono">Math.random()</code> lowering)</strong>.
             </div>
-            <div class="warn-box p-3.5 text-xs leading-relaxed">
-              <strong>How Simulator Curves Relate to PR #10481's <code class="font-mono">M0</code>–<code class="font-mono">M12</code> Measurement Harness:</strong> In the interactive simulator above, <code class="font-mono">@commonfabric/compiled-runtime</code> reflects PR #10472's in-process Apple M5 Max runs (including <code class="font-mono">Maintained</code> <code class="font-mono">viewerCache</code> hits, SQLite WAL <code class="font-mono">PRAGMA synchronous = FULL</code> without macOS <code class="font-mono">PRAGMA fullfsync = ON</code>, and parameterized RTT constants). As detailed in <a href="#ch11" class="text-[var(--link)] font-semibold">Chapter 11</a> and <a href="#ch12" class="text-[var(--link)] font-semibold">Chapter 12</a>, PR #10481 replaces in-process harnesses with <code class="font-mono">M0</code> real-browser <code class="font-mono">main</code> controls, socket-injected network delay, <code class="font-mono">PRAGMA fullfsync = ON</code> durable batches, <code class="font-mono">≥ 200</code> samples per p95, separate cold / post-write / new-viewer read reporting, and hand-written Rust <code class="font-mono">≤ 5×</code> physical floors.
+          </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 14 &amp; Plan • D17 • M0–M12</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>Hand-written plans through <code class="font-mono">Gate A</code> (<code class="font-mono">M0</code>–<code class="font-mono">M6</code>) <em>before</em> compiler lowering (<code class="font-mono">M7</code>):</strong> Rather than building every subsystem and compiler pass at once (<code class="font-mono">L-1</code>; note the simulator above reflects PR #10472's in-process <code class="font-mono">viewerCache</code> + parameterized-RTT runs), <code class="font-mono">M0</code> records real-browser <code class="font-mono">main</code> controls (<code class="font-mono">PRAGMA fullfsync = ON</code>) and hand-written Rust <code class="font-mono">≤ 5×</code> floors with zero engine code, <code class="font-mono">M3</code> proves one 3-browser durable vote over socket-injected RTT, and <code class="font-mono">M1</code>–<code class="font-mono">M6</code> must pass <strong>Gate A</strong> on hand-written plans while the <code class="font-mono">Language Lane</code> ships static CFC flow diagnostics on today's patterns in parallel.
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Four mandatory meaning-before-speed gates &amp; one results script (Module <code class="font-mono">14</code>, <code class="font-mono">L-2</code>, <code class="font-mono">L-4</code>):</strong> No timing is taken for any slice until <strong>Paired-Worlds Noninterference</strong>, <strong>Random-Trace Recomputation (<code class="font-mono">T-VIEW-1</code>)</strong>, <strong>Batch-vs-Single Equivalence</strong>, and <strong>Close-and-Reopen SQLite Restart</strong> pass on the production store—and every published table comes directly from one reproducible script beside its control and floor (<code class="font-mono">≥ 200</code> samples per <code class="font-mono">p95</code>).
+              </div>
             </div>
           </div>
         </section>
@@ -2520,6 +2727,25 @@ for (const doc of input.snapshot) {
               <div class="sub-box p-3 space-y-1">
                 <div class="font-semibold">26. Single-Entry Batch Core vs. Per-Row WASM FFI (<code class="font-mono">8,447</code> Calls = <code class="font-mono">125 ms</code>) &amp; AOT Null Result</div>
                 <p class="text-[var(--muted-foreground)]">Profiling the uncached <code class="font-mono">4,222</code>-topic board read exposed <code class="font-mono">125 ms</code> across <code class="font-mono">8,447</code> per-row JS→WASM calls + <code class="font-mono">37 ms</code> tuple decoding (vs. <code class="font-mono">&lt; 2 ms</code> hand-written columnar floor), while direct AOT WASM function codegen gave zero gain (<code class="font-mono">97.84 ms</code> vs. <code class="font-mono">98.87 ms</code>) and <code class="font-mono">2.6×</code> <code class="font-mono">.wasm</code> bloat (<code class="font-mono">125 → 328 KiB</code>)—proving the host must enter Rust <strong>once per batch</strong> over columnar memory.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- PR #10481 LAYER DELTA -->
+          <div class="pr10481-box p-4 space-y-2.5 text-xs leading-relaxed">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Ledgers A–D → Modules 00–15</span>
+                <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div class="sub-box p-3">
+                • <strong>From prose field notes to <code class="font-mono">838+</code> ledgered findings mapped 1:1 to requirements &amp; CI tests:</strong> PR #10481 turns all 26 lessons above plus four independent review/probe passes into <code class="font-mono">lessons.md</code> (<code class="font-mono">L-1</code>–<code class="font-mono">L-69</code>) and Ledgers <code class="font-mono">A</code>–<code class="font-mono">D</code>, requiring every failure mode at the bottom of Modules <code class="font-mono">01</code>–<code class="font-mono">15</code> to cite its ledger evidence, a numbered requirement (<code class="font-mono">CORE-*</code>, <code class="font-mono">STORE-*</code>, <code class="font-mono">VIEW-*</code>, <code class="font-mono">LABEL-*</code>, <code class="font-mono">CLIENT-*</code>, <code class="font-mono">SEARCH-*</code>, <code class="font-mono">LIFE-*</code>), and a named test (<code class="font-mono">T-*</code>).
+              </div>
+              <div class="sub-box p-3">
+                • <strong>Explore all 10 cross-cutting changes next:</strong> <a href="#ch12" class="text-[var(--link)] font-semibold">Chapter 12</a> immediately below synthesizes these per-layer deltas into an interactive side-by-side architectural map across <code class="font-mono">runtime/core/</code>, the pattern language, CFC, SQLite + <code class="font-mono">FTS5</code>/<code class="font-mono">sqlite-vec</code>, the browser client, and the <code class="font-mono">M0</code>–<code class="font-mono">M12</code> rollout.
               </div>
             </div>
           </div>
