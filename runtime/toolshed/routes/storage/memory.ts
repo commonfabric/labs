@@ -143,7 +143,8 @@ export async function openMemory(
   // Phase-7 implicit-OWNER blanket is retired (the serving identity never
   // writes into users' home spaces; served writes ride the wave's §2b
   // delegated carriage under the acting user). Behind the memory router each
-  // toolshed identity the directory lists is a delegating principal too: a
+  // toolshed identity the directory lists, but for one listed
+  // `delegating: false`, is a delegating principal too: a
   // crossing from the toolshed serving another space opens its session, with
   // the same binding, as that toolshed's identity. OFF the flag the
   // delegating class is empty, and the process identity is an OWNER-class
@@ -158,7 +159,8 @@ export async function openMemory(
     serverExecution: serverExecutionOn,
     // Behind the memory router each toolshed has an identity of its own, and
     // the directory lists them: a crossing from another toolshed arrives as
-    // a session of that toolshed's identity.
+    // a session of that toolshed's identity. `listsToolshed` answers only
+    // for those not listed `delegating: false`.
     ...(routerPolicy !== undefined
       ? { listsPeer: (did: string) => routerPolicy.listsToolshed(did) }
       : {}),
@@ -178,9 +180,10 @@ export async function openMemory(
       );
     } else if (memoryAclPrincipals.isDelegatingPeer !== undefined) {
       console.log(
-        "Memory: each toolshed the memory router's directory lists is a " +
-          "DELEGATING memory principal too (crossings from the toolshed " +
-          "serving another space; docs/specs/memory-v2/routed-mode-a.md)",
+        "Memory: each toolshed the memory router's directory lists, but for " +
+          "one it lists `delegating: false`, is a DELEGATING memory " +
+          "principal too (crossings from the toolshed serving another " +
+          "space; docs/specs/memory-v2/routed-mode-a.md)",
       );
     }
     if (memoryAclPrincipals.serviceDids.includes(identity.did())) {

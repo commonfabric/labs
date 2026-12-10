@@ -262,6 +262,47 @@ describe("v2-server-session-open-proofs", () => {
     }
   });
 
+  it("refuses the writes of a session opened through a chain once its principal becomes a delegating peer that only reads", async () => {
+    let reads = false;
+    const server = createServer("memory://proofs-peer-made-reading", {
+      mode: "enforce",
+      delegations: true,
+      isDelegatingPeer: (principal) =>
+        reads && principal === bob.did() && "reads",
+    });
+    try {
+      await initializeSelfOwnedSpace(server);
+      const harness = await connect(server);
+      const opened = await openSession(harness, bob.did(), [
+        await spaceToAlice(),
+        await aliceToBob(),
+      ]);
+      expectExists(opened.ok, opened.error?.message ?? "");
+      const before = await transactSet(
+        harness,
+        opened.ok.sessionId,
+        "of:doc:before",
+        { n: 1 },
+        1,
+      );
+
+      reads = true;
+      const after = await transactSet(
+        harness,
+        opened.ok.sessionId,
+        "of:doc:after",
+        { n: 2 },
+        2,
+      );
+
+      expect(before.error).toBeUndefined();
+      expect(after.ok).toBeUndefined();
+      expect(after.error?.message).toContain("only reads");
+    } finally {
+      await server.close();
+    }
+  });
+
   it("admits a principal the access list does not name through a chain from the owner, with the owner's capability", async () => {
     const server = createServer("memory://proofs-chain-of-one", {
       mode: "enforce",

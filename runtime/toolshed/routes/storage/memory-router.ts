@@ -191,7 +191,9 @@ export class MemoryRouterPolicy {
     // A toolshed listed `delegating: false` holds spaces without joining the
     // delegating class here: a person's own toolshed, which the deployment
     // reaches for that person's spaces and trusts with nothing else.
-    const delegating = new Set<string>();
+    // A DID listed more than once is delegating only if no entry for it says
+    // `delegating: false`.
+    const withheld = new Set<string>();
     const sheds = directory.toolsheds.map((entry) => {
       const shed = routedObject(entry);
       requireRouted(
@@ -199,9 +201,10 @@ export class MemoryRouterPolicy {
           (shed.delegating === undefined ||
             typeof shed.delegating === "boolean"),
       );
-      if (shed.delegating !== false) delegating.add(shed.did);
+      if (shed.delegating === false) withheld.add(shed.did);
       return shed.did;
     });
+    const delegating = new Set(sheds.filter((did) => !withheld.has(did)));
     requireRouted(sheds.filter((did) => did === identity.did()).length === 1);
     // A toolshed's identity is of the delegating class and a router's must
     // not be, so a directory that lists a router as a toolshed is refused.
