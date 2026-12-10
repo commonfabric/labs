@@ -68,7 +68,11 @@ something others depend on. Each is confirmed by the owner before it runs.
       of LIFE-54. The original is kept.
 - **Read first.** Lifecycle and migration: "Import", "One engine per
   space".
-- **Rules.** For each space, in order: today's runtime stops admitting
+- **Rules.** A group of M12.3 moves whole or not at all: admission stops
+  for every member before any is imported, the marks and the routing of
+  all members change in one directory transaction, and if any member's
+  import or check fails, every member resumes on today's runtime and no
+  mark is set. For each space, in order: today's runtime stops admitting
   events for it, runs every event it has admitted to an outcome, and
   syncs. The importer reads a copy taken at that position. M12.1's script
   checks the import. The directory then sets the engine mark and changes
@@ -76,7 +80,8 @@ something others depend on. Each is confirmed by the owner before it runs.
   arrives between the stop and the switch is refused with an outcome that
   tells the client to send it again, and it runs once, on the new engine.
   A space whose import fails or whose check shows a difference does not
-  move: admission resumes on today's runtime, and no mark is set. After
+  move, and neither does the rest of its group: admission resumes on
+  today's runtime, and no mark is set. After
   the mark is set there is no moving back (LIFE-55). The original database
   is kept, unwritten, for comparison, and a defect found afterward is
   repaired on the new engine.

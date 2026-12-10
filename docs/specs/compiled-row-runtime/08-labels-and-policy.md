@@ -278,8 +278,9 @@ timing the engine reports, and an audit record.
   value of a row.
 - **LABEL-89.** A verdict given at compile time is the kernel's answer over
   declared labels (CORE-99). A site whose decision depends on a row's
-  label, a grant, or the acting principal is checked at commit, whatever
-  the compiler reported.
+  label, a grant, the acting principal, the label of an argument, a time
+  such as an expiry, or the ceiling of a sink, or whose derivation is
+  `Dynamic`, is checked at commit, whatever the compiler reported.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical

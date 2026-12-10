@@ -282,7 +282,11 @@ and a case that shows it:
   An event that arrives between the stop and the switch is refused with an
   outcome that tells the client to send it again. If the import or the
   check fails, admission resumes on today's runtime and the mark is not
-  set.
+  set. Spaces that link to each other (LIFE-48) move as one group:
+  admission stops for every member before any is imported, the marks and
+  the routing of all members change in one directory transaction, and if
+  any member's import or check fails, every member resumes on today's
+  runtime and no mark is set.
 - **LIFE-55.** After the mark is set, a space does not move back. The
   original database is kept, unwritten, for a stated period, and is used
   only for comparison. A defect found after the switch is repaired on this
@@ -395,7 +399,9 @@ and a case that shows it:
   admitted before the stop is in the import, an event sent between the
   stop and the switch runs once, on the new engine, and no event runs on
   both. A move whose check fails leaves the space served by today's
-  runtime with no mark set. After a mark is set, no command clears it.
+  runtime with no mark set. In a group of two linked spaces, a failed check
+  of one leaves both served by today's runtime with no mark set. After a
+  mark is set, no command clears it.
 
 ## Interfaces to other modules
 

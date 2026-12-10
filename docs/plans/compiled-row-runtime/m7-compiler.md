@@ -28,8 +28,9 @@ counts a compiled plan has to match.
 1. M7.1 first.
 2. M7.2 to M7.5 by construct, at the same time, each owning its lowering
    module and its fixtures.
-3. M7.6, M7.7, and M7.8 after M7.2.
-4. M7.9 last.
+3. M7.6 and M7.7 after M7.2.
+4. M7.8 after M7.3 to M7.7.
+5. M7.9 last.
 
 ## Work packages
 

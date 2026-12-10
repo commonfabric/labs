@@ -183,10 +183,16 @@ needs L.3, and L.9 needs L.8.
   [M1.7](m1-core-foundations.md) has it. `base/` imports nothing from
   `runtime/` for this. The check tracks, for each write, what influenced
   the value, the destination, and whether the write runs, through helper
-  calls. A site is an error only when every path to it is refused. A site
-  whose decision depends on a row's label, a grant, or the caller compiles
-  and keeps its check at run time. The diagnostics start as reports that do
-  not fail a build, and the owner decides when a refused site fails it.
+  calls. A site gets a static verdict only when none of the conditions of
+  PLAN-78's last row holds: no term depends on a row's label, a grant, the
+  acting principal, the label of an argument, a time such as an expiry, or
+  the ceiling of a sink, and none is `Dynamic`. Any other site compiles and
+  keeps its check at run time. A site refused on every path is a compile
+  error, and a site refused on some paths is a notice (PLAN-80). One thing
+  is staged: for a pattern that was in the tree before the check,
+  `deno task cfcheck` prints the error and does not fail until the owner
+  has read L.8's record and turns the failure on. For any other pattern,
+  and in the check's own tests, the error fails the compile.
 - **Tests.** T-PLAN-19 and T-PLAN-20, written first. The three cases of
   T-PLAN-19 are the acceptance test: a public write that happens only when
   a private row exists is reported with both locations, a permitted write
@@ -214,12 +220,14 @@ needs L.3, and L.9 needs L.8.
   acting principal, that is the author.
 - **Tests.** T-PLAN-22. For T-PLAN-19's third case, the refusal printed by
   the test runner names the lookup and the write.
-- **Done when.** L.8's record is extended with the sites found in queries.
+- **Done when.** A new record under `docs/history/`, with the metadata
+  header and an index entry, lists the sites found in queries and links to
+  L.8's record. L.8's record is not edited.
 
 ## Gate
 
-- The static flow check passes its three acceptance cases, and its record
-  over the tree exists.
+- The static flow check passes T-PLAN-19's three acceptance cases,
+  T-PLAN-20, and T-PLAN-22, and its records over the tree exist.
 - The four workload patterns are written in the language with nothing
   encoded around it.
 - The census finds no existing pattern that needs something the language, a

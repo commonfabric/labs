@@ -2,7 +2,7 @@
 status: historical
 created: 2026-12-09
 archived: 2026-12-09
-reason: "Ledger of every review finding posted on the compiled relational runtime prototype (pull request #10472) as of 2026-12-09; evidence for the lessons record beside it."
+reason: "Ledger of every review finding posted on the compiled relational runtime prototype (pull request #10472) as of 2026-12-09, and one comment posted on 2026-12-10; evidence for the lessons record beside it."
 ---
 
 # Ledger B: review findings on commonfabric/labs#10472 ("compiled relational runtime")
