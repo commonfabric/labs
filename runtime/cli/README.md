@@ -1816,10 +1816,14 @@ point that left the pattern as it was, such as a detach, passes it. From that
 read until the update commits, any write to the piece's source refuses the
 update, even one that left the piece on the pinned pattern, since the
 transaction that commits compares all of the source state it read. Both hold in
-this process and on a serving deployment alike. A refused update writes nothing,
+this process and on every serving deployment. A refused update writes nothing,
 prints one line on stderr, and ends the command with exit status 3, as a refused
-`follow` does, so a script can tell it from a failure. `--check` takes the pin
-too, and refuses a piece off it with the same status.
+`follow` does, so a script can tell it from a failure. One exception: a serving
+deployment that runs a runtime from before `setsrc --expect` existed still
+refuses an update whose source another write changed inside its window, but
+answers `setup-failed`, which the command reports as a failure with exit status
+
+1. `--check` takes the pin too, and refuses a piece off it with exit status 3.
 
 `--json` prints the receipt on stdout as JSON in place of the success line:
 `piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,

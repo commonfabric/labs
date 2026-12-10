@@ -349,7 +349,9 @@ unless `start` is `false` the verb names the root of a piece's space instance
 as its demand so the cycle after derives it. The requester's instance of a
 scoped piece derives when the requester demands it. Another write that moves the
 piece's source after the update read it and before it commits refuses the
-update `source-moved` too, whether or not the request pinned it.
+update `source-moved` too, whether or not the request pinned it. A serving
+runtime from before that refusal was named refuses such an update all the same,
+as `setup-failed`.
 
 ### Following an origin
 
@@ -434,6 +436,10 @@ change the piece's space instance. Neither `setsrc` nor `follow` changes a
 piece's source in the command's process under the flag.
 With `--expect` the command sends its pin as `expectedPattern`, and answers a
 `source-moved` refusal as a client-side update answers a piece off its pin.
+Every deployment that serves `setsrc` enforces the pin; one whose runtime
+predates the `source-moved` name for a write that lands inside the update's
+window answers that case `setup-failed`, which the command reports as a failure
+rather than as a refused pin.
 `cf piece setsrc --origin <origin>` sends the origin with the program to a
 memory server that advertises `patternLifecycleOrigins`. Against one that does
 not, it refuses as `origin-unsupported` before sending, since such a server

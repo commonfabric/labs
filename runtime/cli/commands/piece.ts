@@ -2788,7 +2788,9 @@ export const piece = targetOptions(
 inspect --pattern-identity --json' or 'cf piece getsrc --json' reports it): a
 piece on another pattern when the update reads it, or whose source any other
 write changes between that read and the commit, is refused, writing nothing,
-with exit status 3. --json prints the update's receipt as JSON.`),
+with exit status 3. A serving deployment whose runtime predates this refuses the
+second case as a failure, with exit status 1. --json prints the update's
+receipt as JSON.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
