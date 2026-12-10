@@ -1425,8 +1425,9 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
 
   /**
    * Reads what the invitation `link` carries shows before it is redeemed, as
-   * the worker's principal, and whether that principal holds access to its
-   * space already. Redeems nothing.
+   * the worker's principal, and whether that principal is a member of its
+   * space already, through an access-list entry of its own rather than the
+   * grant to every principal (`"*"`). Redeems nothing.
    */
   async previewSpaceInvite(link: string): Promise<SpaceInvitePreviewResponse> {
     return await this.#conn.request<RequestType.SpaceInvitePreview>({
@@ -1437,8 +1438,9 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
 
   /**
    * Redeems the invitation `link` carries as the worker's principal, unless
-   * it holds access to the space already, and joins the user's Home to the
-   * space by the kind the invitation names. Resolves with the space and what
+   * it is a member of the space already, through an access-list entry of its
+   * own rather than the grant to every principal (`"*"`), and joins the
+   * user's Home to the space by the kind the invitation names. Resolves with the space and what
    * joining decided, or why it was refused.
    */
   async joinSpaceInvite(link: string): Promise<SpaceInviteJoinResponse> {
