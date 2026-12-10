@@ -12,6 +12,7 @@ import {
   DEFAULT_SERVING_WORKER_HEAP_LIMIT_MB,
   DEFAULT_SPARE_SERVING_WORKERS,
   ensureSpaceRootsFromEnv,
+  holderOriginsFromEnv,
   MIN_SERVING_WORKER_HEAP_LIMIT_MB,
   ownerRoutingFromEnv,
   serverExecutionPolicyFromEnv,
@@ -876,6 +877,57 @@ describe("startServerExecutionHost with the store read-through on", () => {
       await stopServerExecutionHost();
       await server.close();
     }
+  });
+});
+
+describe("holderOriginsFromEnv()", () => {
+  const memoryUrl = new URL("http://localhost:8000");
+
+  it("returns `undefined` when the setting is unset or blank", () => {
+    expect(holderOriginsFromEnv(envOf({}), memoryUrl)).toBeUndefined();
+    expect(
+      holderOriginsFromEnv(
+        envOf({ SERVER_EXECUTION_HOLDER_ORIGINS: " " }),
+        memoryUrl,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("returns the listed origins, allowing those and no other", () => {
+    using _log = stub(console, "log");
+    const origins = holderOriginsFromEnv(
+      envOf({
+        SERVER_EXECUTION_HOLDER_ORIGINS:
+          "https://*.hosts.example, http://10.0.0.5:8000",
+      }),
+      memoryUrl,
+    )!;
+
+    expect(origins.configured).toEqual([
+      "https://*.hosts.example",
+      "http://10.0.0.5:8000",
+    ]);
+    expect(origins.allows(new URL("https://a.hosts.example"))).toBe(true);
+    expect(origins.allows(new URL("http://10.0.0.5:8000"))).toBe(true);
+    expect(origins.allows(new URL("http://10.0.0.6:8000"))).toBe(false);
+  });
+
+  it("throws for a value that lists something other than an origin", () => {
+    expect(() =>
+      holderOriginsFromEnv(
+        envOf({ SERVER_EXECUTION_HOLDER_ORIGINS: "holder.example" }),
+        memoryUrl,
+      )
+    ).toThrow(/SERVER_EXECUTION_HOLDER_ORIGINS is refused/);
+  });
+
+  it("throws when owner routing has no memory endpoint to route through", () => {
+    expect(() =>
+      holderOriginsFromEnv(
+        envOf({ SERVER_EXECUTION_HOLDER_ORIGINS: "https://holder.example" }),
+        undefined,
+      )
+    ).toThrow(/needs owner routing/);
   });
 });
 

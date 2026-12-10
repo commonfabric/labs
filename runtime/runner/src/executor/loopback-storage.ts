@@ -191,25 +191,18 @@ class LoopbackSessionFactory implements SessionFactory {
   }
 
   /**
-   * Where a session on `space` signed by `signer` reads a space its owner
-   * records as held by their own toolshed: that toolshed's origin. A space
-   * recorded with an address the deployment does not allow, and a session
-   * signed by any key but the manager's own, which only a genesis is, are
-   * refused, since nothing is created there and no other route reaches it
-   * (serving-loop.md §2, "A space held by the owner's own toolshed"). A space
-   * not recorded, and the served space itself, return `undefined`.
+   * Where a session on `space` reads a space its owner records as held by
+   * their own toolshed: that toolshed's origin. A space recorded with an
+   * address the deployment does not allow is refused, since no other route
+   * may reach it (serving-loop.md §2, "A space held by the owner's own
+   * toolshed"). A space not recorded, and the served space itself, return
+   * `undefined`.
    */
-  #holderFor(space: MemorySpace, signer: Signer): URL | undefined {
+  #holderFor(space: MemorySpace): URL | undefined {
     const holder = space === this.#home ? undefined : this.#holders?.get(space);
     if (holder === undefined) return undefined;
     if ("refused" in holder) {
       throw new Error(`space ${space} cannot be read: ${holder.refused}`);
-    }
-    if (signer.did() !== this.#as.did()) {
-      throw new Error(
-        `space ${space} is held by its owner's own toolshed, where a ` +
-          "serving runtime creates nothing",
-      );
     }
     return holder.address;
   }
@@ -281,7 +274,7 @@ class LoopbackSessionFactory implements SessionFactory {
     // holder dials once, so a holder that cannot be reached fails the open
     // with its reason. `signal` aborts once the provider has no more use for
     // the session, which ends the dial.
-    const holder = this.#holderFor(space, signer);
+    const holder = this.#holderFor(space);
     const client = await MemoryClient.connect({
       transport: this.#transport(space, signer, holder),
       signal,

@@ -560,6 +560,17 @@ describe("space-holders", () => {
       releaseServerExecution();
     });
 
+    it("throws for a host given holder origins and no route", () => {
+      expect(() =>
+        new ExecutorHost({
+          server: deployment,
+          holderOrigins: originsOf(HOLDER_ORIGIN),
+          serviceIdentity: serviceSigner.did(),
+          createRuntime: () => Promise.reject(new Error("not reached")),
+        })
+      ).toThrow(/needs a route/);
+    });
+
     it("reads a cell and runs a SQLite query in the owner's recorded space at its holder, and creates no store for it on the deployment", async () => {
       await createHome(alice, { [heldSpace]: { address: HOLDER_ORIGIN } });
       newHost(HOLDER_ORIGIN);
