@@ -165,8 +165,9 @@ author's.
 
 The note tells what its members did under the `"[ACTIVITY]"` key of its result,
 so a host can let the other members of a shared space hear about an edit without
-reading the note or diffing it. The key is a plain string any pattern may use
-for the same purpose, not a runtime symbol like `[UI]` or `[NAME]`.
+reading the note or diffing it. That key is a plain string. The reserved key for
+the same rows is `ACTIVITY` from `commonfabric`, written `[ACTIVITY]` as `[UI]`
+and `[NAME]` are, and a host may read either.
 
 Each row is `{ body, doneAt }`. `body` says what was done to the note, by its
 title as it stood then, and never who did it. `doneAt` is the handler's clock in

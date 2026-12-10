@@ -19,6 +19,7 @@ import type {
   VIEWS as VIEWS_TYPE,
   VNode,
   Writable,
+  WriteAuthorizedBy,
 } from "@commonfabric/api";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -68,7 +69,11 @@ declare const addItem: Stream<AddItemEvent>;
 declare const suggestionCell: Writable<Suggestion>;
 declare const readonlySuggestion: ReadonlyCell<Suggestion>;
 declare const reactiveSuggestions: FactoryInput<ReadonlyCell<Suggestion>[]>;
-declare const activityRows: Writable<AuthoredByCurrentUser<Activity>[]>;
+/** A handler that reports what it did, named by the rows it may write. */
+declare const reportClaim: Stream<{ day: string }>;
+declare const activityRows: Writable<
+  AuthoredByCurrentUser<WriteAuthorizedBy<Activity, typeof reportClaim>>[]
+>;
 
 function reservedOutputTypeChecks() {
   // Every reserved key with a correct shape, beside the author's own field.
@@ -223,7 +228,8 @@ function reservedOutputTypeChecks() {
     payload: { name: "Cake" },
   };
 
-  // [ACTIVITY] holds rows a handler pushed, labeled with whoever ran it.
+  // [ACTIVITY] holds rows the handler their type names pushed, labeled with
+  // whoever ran it.
   const activityList = pattern(() => ({
     [ACTIVITY]: activityRows,
     count: 3,

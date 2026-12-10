@@ -5022,15 +5022,21 @@ export type FsProjection =
  *
  * A row holds the pattern's words for the act and never who acted, because a
  * pattern cannot be trusted to name the actor. The handler that performs the
- * act pushes the row, and a pattern that types its rows
- * `AuthoredByCurrentUser<Activity>` has the runtime label each one with the
- * principal whose handler run wrote it. A host reads the actor from that
- * label, and may drop a row that carries none.
+ * act pushes the row, and the pattern types its rows
+ * `AuthoredByCurrentUser<WriteAuthorizedBy<Activity, typeof thatHandler>>`,
+ * or `WritePolicyAnyOf` naming each handler when several push rows. The
+ * runtime then labels each row with the principal whose handler run wrote it.
+ * A row type that names no writer carries no label, and the type of
+ * `[ACTIVITY]` cannot require one: a host reads the actor from the label, and
+ * may drop a row that has none.
  */
 export interface Activity {
   /** What was done, without who did it. */
   body: string;
-  /** When it was done, by the clock of the handler that wrote the row. */
+  /**
+   * When it was done, by the clock of the handler that wrote the row, which
+   * a handler reads at one-second resolution.
+   */
   doneAt: FabricEpochNsec;
 }
 
