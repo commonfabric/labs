@@ -58,6 +58,7 @@ import type {
   ServingWorkerPolicy,
   WorkerHeartbeat,
 } from "./serving-port-protocol.ts";
+import type { HolderOrigins } from "./space-holders.ts";
 import {
   emptyServingLoopStats,
   registerServingLoopStatsProvider,
@@ -178,6 +179,13 @@ export type ServingWorkerPoolOptions = {
    * sessions with the key that crosses.
    */
   route?: URL;
+
+  /**
+   * The origins at which a space's owner may record their own toolshed as
+   * holding some of their spaces (`ExecutorHostOptions.holderOrigins`), which
+   * each worker's host is given.
+   */
+  holderOrigins?: HolderOrigins;
 
   /**
    * The compile workers this process shares, which every serving worker's
@@ -1290,6 +1298,9 @@ export class ServingWorkerPool {
       ensureSpaceRoots: this.#options.ensureSpaceRoots,
       experimental: this.#options.experimental,
       route: this.#options.route?.href,
+      ...(this.#options.holderOrigins === undefined
+        ? {}
+        : { holderOrigins: this.#options.holderOrigins.configured }),
       compileOnHost: this.#options.moduleCompiler !== undefined,
       compileCacheDir: this.#options.compileCacheDir,
       runBeacon: started.beacon,

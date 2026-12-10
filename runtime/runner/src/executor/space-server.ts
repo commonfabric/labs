@@ -76,6 +76,13 @@ import {
 
 import type { HostMemoryServer } from "./host-memory-server.ts";
 import type { RoutedPlane, RouteOptions } from "./routed-plane.ts";
+import {
+  heldSpaceWriteRefusal,
+  type HolderOrigins,
+  readSpaceHolders,
+  refusingHeldSpaces,
+  type SpaceHolders,
+} from "./space-holders.ts";
 import { routedWaveCommitSink } from "./routed-wave-sink.ts";
 import type {
   ParkedRuntimeHandle,
@@ -627,6 +634,16 @@ export type SpaceServerOptions = {
    * this process's server.
    */
   route?: RoutedPlane;
+
+  /**
+   * The origins at which the deployment lets a space's owner record their
+   * own toolshed as holding some of their spaces (serving-loop.md §2, "A
+   * space held by the owner's own toolshed"). Present, each tenure reads the
+   * record in its space's owner's home before anything else runs, reads each
+   * recorded space at its holder, and writes into none. Absent, no record is
+   * read.
+   */
+  holderOrigins?: HolderOrigins;
 
   /** Fired on each successfully committed wave — the host's
    * failure-streak reset signal (real served progress, as opposed to an
@@ -2160,6 +2177,12 @@ export class SpaceServer implements TransactionSealDestination {
     runtime.storageManager.installForeignScopedReadGrant?.(
       foreignScopedReadGrant,
     );
+    // Before anything runs, so no session opens in a recorded space through
+    // the route, which would place it on the deployment.
+    this.#holders = await this.#readSpaceHolders(runtime);
+    if (this.#holders !== undefined) {
+      runtime.storageManager.installSpaceHolders?.(this.#holders);
+    }
     // MINOR-2: fold from where this runtime's demand-root counters stand —
     // 0 on a fresh runtime, and wherever the last tenure folded them to on
     // one retained across an idle park.
@@ -2211,7 +2234,10 @@ export class SpaceServer implements TransactionSealDestination {
     // it when the tenure ends, and a batch still in flight at a park then
     // fails foreign, since a disposed scope refuses every call, and the
     // event replays on the next tenure.
-    const routeScope = this.#options.route?.scope();
+    const plainScope = this.#options.route?.scope();
+    const routeScope = plainScope === undefined || this.#holders === undefined
+      ? plainScope
+      : refusingHeldSpaces(plainScope, this.#holders);
     const routed = routeScope === undefined
       ? sink
       : routedWaveCommitSink(sink, routeScope, space, this.#options.stats);
@@ -2480,6 +2506,9 @@ export class SpaceServer implements TransactionSealDestination {
    * engine the memory server closes once the tenure has ended. */
   readonly #foreignEngines = new Map<MemorySpace, Engine.Engine>();
 
+  /** The spaces the tenure's owner records as held by their own toolshed. */
+  #holders: SpaceHolders | undefined;
+
   #foreignEngineFor(space: MemorySpace): Engine.Engine {
     const engine = this.#foreignEngines.get(space);
     if (engine === undefined) {
@@ -2496,6 +2525,35 @@ export class SpaceServer implements TransactionSealDestination {
     return engine;
   }
 
+  /**
+   * The spaces the tenure's space's owner records as held by their own
+   * toolshed, read in the owner's home through `runtime`, or `undefined`
+   * where the deployment allows no holder or the space has no owner. A record
+   * that cannot be read leaves the tenure with none, and the space's reads
+   * go where they go without one.
+   */
+  async #readSpaceHolders(
+    runtime: Runtime,
+  ): Promise<SpaceHolders | undefined> {
+    const { holderOrigins, server, engine, space } = this.#options;
+    if (holderOrigins === undefined) return undefined;
+    const owner = server.resolveSpaceOwner(engine, space);
+    if (owner === undefined) return undefined;
+    try {
+      return await readSpaceHolders(
+        runtime,
+        owner as MemorySpace,
+        holderOrigins,
+      );
+    } catch (error) {
+      logger.warn("space-holders-unread", () => [
+        `space ${space}: the holders its owner records could not be read`,
+        error,
+      ]);
+      return undefined;
+    }
+  }
+
   /** Resolve the co-hosted engines for a closing wave's foreign spaces
    * (Phase 5): same host, same process — store sequencing, not a
    * network await (protocol.md §2b). Failure is isolated PER SPACE
@@ -2510,6 +2568,13 @@ export class SpaceServer implements TransactionSealDestination {
   async #resolveForeignEngines(wave: WaveAccumulator): Promise<void> {
     for (const space of wave.foreignSpaces) {
       if (this.#foreignEngines.has(space)) continue;
+      // A space its owner's own toolshed holds has no engine here, and
+      // resolving one would create its store.
+      const heldElsewhere = heldSpaceWriteRefusal(this.#holders, space);
+      if (heldElsewhere !== undefined) {
+        wave.failForeignSpace(space, heldElsewhere);
+        continue;
+      }
       try {
         this.#foreignEngines.set(
           space,

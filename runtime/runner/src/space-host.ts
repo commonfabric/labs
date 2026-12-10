@@ -91,6 +91,18 @@ export type SpaceHostRegistration =
     reason: Exclude<SpaceHostRefusalReason, "known-different-host">;
   };
 
+/**
+ * Where a serving runtime reads a space its owner records as held by their
+ * own toolshed (`executor/space-holders.ts`): the holder's origin, or why the
+ * space is not read at all.
+ */
+export type SpaceHolder =
+  | { readonly address: URL }
+  | { readonly refused: string };
+
+/** The spaces an owner's record names, each with where it is read. */
+export type SpaceHolders = ReadonlyMap<string, SpaceHolder>;
+
 /** The refusals {@link normalizeSpaceHost} reports, worded for what it checks. */
 interface OriginRuleMessages {
   invalid: string;

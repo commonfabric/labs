@@ -31,9 +31,13 @@ import {
 import {
   createSignedSessionOpenAuth,
   MEMORY_FIRST_HANDSHAKE_ATTEMPTS,
+  storageAddressForHost,
+  toSpaceWebSocketAddress,
+  WebSocketTransport,
 } from "../storage/v2-remote-session.ts";
 import type { RouteOptions } from "./routed-plane.ts";
 import { runInServingContext } from "./serving-context.ts";
+import type { SpaceHolders } from "./space-holders.ts";
 
 /**
  * Where a loopback session connects: the memory server reached in-process,
@@ -120,6 +124,12 @@ class LoopbackSessionFactory implements SessionFactory {
   /** The manager's own signer, which every session but a genesis is signed by. */
   readonly #as: Signer;
 
+  /**
+   * The spaces the served space's owner records as held by their own
+   * toolshed, once installed (`LoopbackStorageManager.installSpaceHolders`).
+   */
+  #holders: SpaceHolders | undefined;
+
   readonly #onServerFrame?: (frame: string) => void;
   readonly #clientInfo: Readonly<ClientInfo>;
 
@@ -152,6 +162,35 @@ class LoopbackSessionFactory implements SessionFactory {
     this.#clientInfo = createClientInfo(clientBuild);
   }
 
+  /** Installs the holders sessions opened from now on are dialed by. */
+  installSpaceHolders(holders: SpaceHolders): void {
+    this.#holders = holders;
+  }
+
+  /**
+   * Where a session on `space` signed by `signer` reads a space its owner
+   * records as held by their own toolshed: that toolshed's origin. A space
+   * recorded with an address the deployment does not allow, and a session
+   * signed by any key but the manager's own, which only a genesis is, are
+   * refused, since nothing is created there and no other route reaches it
+   * (serving-loop.md §2, "A space held by the owner's own toolshed"). A space
+   * not recorded, and the served space itself, return `undefined`.
+   */
+  #holderFor(space: MemorySpace, signer: Signer): URL | undefined {
+    const holder = space === this.#home ? undefined : this.#holders?.get(space);
+    if (holder === undefined) return undefined;
+    if ("refused" in holder) {
+      throw new Error(`space ${space} cannot be read: ${holder.refused}`);
+    }
+    if (signer.did() !== this.#as.did()) {
+      throw new Error(
+        `space ${space} is held by its owner's own toolshed, where a ` +
+          "serving runtime creates nothing",
+      );
+    }
+    return holder.address;
+  }
+
   /**
    * The route a session on `space` signed by `signer` takes to the space's
    * owner, if any: with a route, every session but the home space's own,
@@ -169,13 +208,22 @@ class LoopbackSessionFactory implements SessionFactory {
 
   /**
    * The transport of a session on `space` signed by `signer`: the route's to
-   * the space's owner where `#routeFor` routes it, the plane's otherwise.
+   * the space's owner where `#routeFor` routes it, the plane's otherwise,
+   * and the holder's, which dials once, for a space at `holder`.
    * Each server frame is taken in the serving context and reported AFTER
    * the session has taken it.
    */
-  #transport(space: MemorySpace, signer: Signer): MemoryClient.Transport {
+  #transport(
+    space: MemorySpace,
+    signer: Signer,
+    holder: URL | undefined,
+  ): MemoryClient.Transport {
     const route = this.#routeFor(space, signer);
-    const inner = route !== undefined
+    const inner = holder !== undefined
+      ? new WebSocketTransport(
+        toSpaceWebSocketAddress(storageAddressForHost(holder), space),
+      )
+      : route !== undefined
       ? route.createTransport(space)
       : "createTransport" in this.#plane
       ? this.#plane.createTransport()
@@ -208,15 +256,18 @@ class LoopbackSessionFactory implements SessionFactory {
     signal?: AbortSignal,
   ) {
     // A routed session dials the owner over the network, with the handshake
-    // attempts the routed plane gives its own sessions. `signal` aborts once
-    // the provider has no more use for the session, which ends the dial.
+    // attempts the routed plane gives its own sessions; a session at a
+    // holder dials once, so a holder that cannot be reached fails the open
+    // with its reason. `signal` aborts once the provider has no more use for
+    // the session, which ends the dial.
+    const holder = this.#holderFor(space, signer);
     const client = await MemoryClient.connect({
-      transport: this.#transport(space, signer),
+      transport: this.#transport(space, signer, holder),
       signal,
       client: this.#clientInfo,
       instanceNames: this.#instanceNames,
       syncCidReferences: this.#syncCidReferences,
-      ...(this.#routeFor(space, signer) === undefined
+      ...(holder !== undefined || this.#routeFor(space, signer) === undefined
         ? {}
         : { firstHandshakeAttempts: MEMORY_FIRST_HANDSHAKE_ATTEMPTS }),
     });
@@ -267,6 +318,9 @@ class LoopbackSessionFactory implements SessionFactory {
  * constructs and disposes it with the runtime.
  */
 export class LoopbackStorageManager extends StorageManager {
+  /** The factory of this manager's sessions. */
+  #sessions: LoopbackSessionFactory | undefined;
+
   static connect(
     plane: LoopbackPlane,
     options: LoopbackOptions,
@@ -277,22 +331,36 @@ export class LoopbackStorageManager extends StorageManager {
     onServerFrame?: (frame: string) => void,
   ): LoopbackStorageManager {
     const { route, ...rest } = options;
-    return new LoopbackStorageManager(
+    const sessions = new LoopbackSessionFactory(
+      plane,
+      route,
+      rest.servingHomeSpace,
+      rest.as,
+      onServerFrame,
+      rest.clientBuild,
+    );
+    const manager = new LoopbackStorageManager(
       {
         ...rest,
         // Placeholder: the loopback session factory never resolves a
         // storage address against this.
         memoryHost: new URL("memory://loopback"),
       },
-      new LoopbackSessionFactory(
-        plane,
-        route,
-        rest.servingHomeSpace,
-        rest.as,
-        onServerFrame,
-        rest.clientBuild,
-      ),
+      sessions,
     );
+    manager.#sessions = sessions;
+    return manager;
+  }
+
+  /**
+   * Installs the spaces the served space's owner records as held by their
+   * own toolshed: each session opened from then on in a recorded space reads
+   * it there, or is refused with the reason its record is
+   * (`readSpaceHolders()`). Installed before the serving runtime reads any
+   * space but its own and its owner's home.
+   */
+  installSpaceHolders(holders: SpaceHolders): void {
+    this.#sessions?.installSpaceHolders(holders);
   }
 
   /**

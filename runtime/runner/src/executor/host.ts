@@ -45,6 +45,7 @@ import {
   ParkedServingRuntime,
 } from "./parked-runtime.ts";
 import { RoutedPlane, type RouteOptions } from "./routed-plane.ts";
+import type { HolderOrigins } from "./space-holders.ts";
 import { type RunEvent, runEventKey } from "./run-beacon.ts";
 import { runInServingContext } from "./serving-context.ts";
 import {
@@ -214,6 +215,13 @@ export type ExecutorHostOptions = {
    */
   route?: RouteOptions;
 
+  /**
+   * The origins at which a space's owner may record their own toolshed as
+   * holding some of their spaces, forwarded to every SpaceServer this host
+   * builds (`SpaceServerOptions.holderOrigins`). Given only with a route.
+   */
+  holderOrigins?: HolderOrigins;
+
   /** DIAGNOSTIC (tests): forwarded to every SpaceServer this host
    * builds, with the space it serves — see `SpaceServerOptions`. */
   onWaveCycle?: (space: MemorySpace) => void;
@@ -357,6 +365,15 @@ export class ExecutorHost {
 
   constructor(options: ExecutorHostOptions) {
     this.#options = options;
+    // Without a route, an event append into a recorded space goes to this
+    // process's server, past the refusal the route's scope carries.
+    if (options.holderOrigins !== undefined && options.route === undefined) {
+      throw new Error(
+        "an ExecutorHost given holder origins needs a route to each space's " +
+          "owner (serving-loop.md §2, \"A space held by the owner's own " +
+          'toolshed")',
+      );
+    }
     this.#route = options.route === undefined
       ? undefined
       : new RoutedPlane(options.route);
@@ -961,6 +978,9 @@ export class ExecutorHost {
           ? { createWaveCommitSink: this.#options.createWaveCommitSink }
           : {}),
         ...(this.#route === undefined ? {} : { route: this.#route }),
+        ...(this.#options.holderOrigins === undefined
+          ? {}
+          : { holderOrigins: this.#options.holderOrigins }),
         onParked: (reason) => {
           parked = true;
           try {
