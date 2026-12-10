@@ -1828,6 +1828,10 @@ The implementation evidence for this table is concentrated in:
   same result cell.
 - `PieceController.setPattern` uses the previous identity as a concurrency
   guard and validates backward-compatible pattern and retained-input schemas.
+  A caller that pins `expectedPattern` to the pattern it read
+  (`cf piece setsrc --expect`) is refused by name, as
+  `PieceSourceChangedError`, when the piece is off that pattern at the read or
+  when another write moves it before the commit.
   It can bypass both checks through `dangerouslyAllowIncompatibleSchema`;
   because the checks are all the loaded previous pattern feeds, the override
   also lets the edit proceed when that pattern cannot be loaded.

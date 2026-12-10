@@ -347,7 +347,9 @@ does, committed directly, with the piece not started here. A piece the loop runs
 is swapped by its pointer watcher; a piece nothing runs waits for demand, and
 unless `start` is `false` the verb names the root of a piece's space instance
 as its demand so the cycle after derives it. The requester's instance of a
-scoped piece derives when the requester demands it.
+scoped piece derives when the requester demands it. Another write that moves the
+piece's source after the update read it and before it commits refuses the
+update `source-moved` too, whether or not the request pinned it.
 
 ### Following an origin
 
@@ -430,6 +432,8 @@ that advertises `patternLifecycleScopes`. Against one that does not, the
 command refuses as `scope-unsupported` before sending, since such a server would
 change the piece's space instance. Neither `setsrc` nor `follow` changes a
 piece's source in the command's process under the flag.
+With `--expect` the command sends its pin as `expectedPattern`, and answers a
+`source-moved` refusal as a client-side update answers a piece off its pin.
 `cf piece setsrc --origin <origin>` sends the origin with the program to a
 memory server that advertises `patternLifecycleOrigins`. Against one that does
 not, it refuses as `origin-unsupported` before sending, since such a server
