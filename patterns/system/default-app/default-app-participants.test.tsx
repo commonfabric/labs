@@ -14,7 +14,8 @@ import {
   hasText,
   propValue,
 } from "../../tools/test-support/vnode-helpers.ts";
-import DefaultApp, { joinAsViewer } from "./default-app.tsx";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
+import DefaultApp from "./default-app.tsx";
 
 type TestProfile = Confidential<
   { name?: string; avatar?: string },
