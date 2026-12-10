@@ -111,8 +111,10 @@ that space's queue.
   matched to its verb by identifier. It runs under the new plan if the
   verb's argument contract still accepts it, and is otherwise refused with
   an outcome that tells the client to load the new plan.
-- **LIFE-15.** All instances of a pattern in a space run one version. An
-  upgrade moves them together.
+- **LIFE-15.** All instances of a pattern in a space run one version of its
+  plan. An upgrade is one event and moves them together. No instance names
+  a plan of its own, and none is upgraded or held back alone, so a space
+  holds one layout of the pattern's relations and one set of its handlers.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -361,7 +363,9 @@ and a case that shows it:
   unchanged export still reads, a consumer bound to an incompatibly changed
   export caused the upgrade to be refused, a pending event for a changed
   verb is refused with the stated outcome, and a replay of the log runs old
-  events under the old plan.
+  events under the old plan. With three instances of the pattern in the
+  space, all three run the new plan after the one upgrade event, and no
+  command upgrades one of them alone (LIFE-15).
 - **T-LIFE-5. Import of a real space.** A copy of a real space of each
   workload pattern is imported. Identifiers are byte for byte those of the
   source. The equivalence check passes for three viewers with different
@@ -433,15 +437,6 @@ Every row is also in
 
 ## Open questions
 
-- **One version per space.** LIFE-15 upgrades every instance of a pattern in
-  a space together, so a space holds one layout of that pattern's relations
-  and one set of handlers, and an upgrade is one event. The alternative is
-  a version per instance: each instance names its own plan, as each piece
-  names its own source today, and two instances of one pattern in a space
-  can differ. That lets one instance be upgraded or held back alone. It
-  costs a relation layout per version in use, queries over all instances
-  that read every layout, and a migration that can stop halfway. Whether
-  two versions of one pattern must ever run in one space is not decided.
 - **Who writes the parity map,** and how an original test written against
   today's interfaces is shown to have a faithful counterpart.
 - **The retention of the batch log** sets how far undo and recovery reach,

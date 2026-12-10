@@ -48,6 +48,8 @@ M11.1's parity harness exists.
     changed export that a bound consumer does not accept, a missing or
     foreign lock, a migration function that fails verification, and a
     version of the function representation the core lacks.
+  - One upgrade event moves every instance of a pattern in a space to the
+    new plan, and no command upgrades one instance alone (LIFE-15).
   - An upgrade that raises an integrity floor verifies existing rows or
     checks them at read. It never treats them as meeting the new floor.
   - Undo restores a value as a fresh write under the join of its old label
