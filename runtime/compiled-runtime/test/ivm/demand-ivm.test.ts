@@ -1101,7 +1101,7 @@ describe("demand-ivm", () => {
         paramTypes: ["tuple"],
         returnType: "bool",
         registerCount: 5,
-        maxFuel: 7,
+        maxFuel: 9,
         declaredReadRelations: [],
         declaredWriteRelations: [],
         instructions: [
@@ -1115,9 +1115,11 @@ describe("demand-ivm", () => {
           },
           { op: "const_i64", dst: 2, value: 0n },
           { op: "eq", dst: 3, lhs: 1, rhs: 2 },
-          { op: "branch_if_not", condReg: 3, targetPc: 6 },
+          { op: "pc_push", condReg: 3 },
+          { op: "branch_if_not", condReg: 3, targetPc: 7 },
           { op: "const_bool", dst: 4, value: false },
           { op: "const_bool", dst: 4, value: true },
+          { op: "pc_pop" },
           { op: "ret", src: 4 },
         ],
       };
@@ -1589,6 +1591,973 @@ describe("demand-ivm", () => {
         stagedOutboxIntents: [],
       });
       expect(receivedSeqs).toEqual([2, 3, 4]);
+    });
+  });
+
+  describe("relational DAG composition, left_join, multi-measure aggregate, and parameterized kernels", () => {
+    it("evaluates left_join with cleared matches, rightColumnDefaults on zero cleared matches, and incremental +1/-1 updates", () => {
+      const store = new InMemoryTupleStore(SPACE_MAIN);
+      const cfc = new SplitCfcEngine();
+      const ivm = new DemandIvmEngine(store, cfc);
+      store.registerSchema(makeSchema(1, "messages", "forbidden"));
+      store.registerSchema(makeSchema(2, "profiles", "audited"));
+
+      const aliceConf = cfc.confInterner.intern([cfcAtom.user(ALICE)]);
+      const integMsg = cfc.integTable.internAtoms(["msg-integ", "shared"]);
+      const integProf = cfc.integTable.internAtoms(["prof-integ", "shared"]);
+      const integShared = cfc.integTable.meetBranchPc(integMsg, integProf);
+
+      ivm.registerView({
+        viewId: "v:left-join",
+        planHash: "blake3:lj",
+        rootOperatorId: "lj",
+        operators: [
+          { kind: "scan", operatorId: "scanMsgs", relationId: 1 },
+          { kind: "scan", operatorId: "scanProfs", relationId: 2 },
+          {
+            kind: "left_join",
+            operatorId: "lj",
+            leftInputId: "scanMsgs",
+            rightInputId: "scanProfs",
+            leftKeySlot: 1,
+            rightKeySlot: 0,
+            rightColumnDefaults: ["", "Anonymous", 0n],
+          },
+        ],
+      });
+      ivm.acquireLease("v:left-join");
+
+      ivm.commitWave({
+        eventId: "lj-seed",
+        actorDid: ALICE,
+        timeSec: 1000,
+        partition: { kind: "space" },
+        deltas: [
+          {
+            relationId: 1,
+            tuple: makeTuple(1, "m1", ["m1", ALICE, "Hello"], {
+              derivedConfId: PUBLIC_CONF_ID,
+              derivedIntegId: integMsg,
+            }),
+            weight: 1,
+          },
+          {
+            relationId: 1,
+            tuple: makeTuple(1, "m2", ["m2", "did:key:z6MkCarol", "Hi"], {
+              derivedConfId: PUBLIC_CONF_ID,
+              derivedIntegId: integMsg,
+            }),
+            weight: 1,
+          },
+          {
+            relationId: 2,
+            tuple: makeTuple(2, "p-alice", [ALICE, "Alice Priv", 1n], {
+              derivedConfId: aliceConf,
+              derivedIntegId: integProf,
+            }),
+            weight: 1,
+          },
+        ],
+        stagedOutboxIntents: [],
+      });
+
+      // In fail mode, Bob is refused because Alice's matching profile stratum is uncleared.
+      const bobFail = ivm.pull("v:left-join", { actorContext: actor(BOB) });
+      expect(bobFail.status).toBe("refused");
+      if (bobFail.status === "refused") {
+        expect(bobFail.reason).toBe("UNCLEARED_CONTRIBUTING_STRATUM");
+      }
+
+      // Alice sees her matched profile on m1 (joined conf, met integ) and defaults on m2.
+      const aliceRes = ivm.pull("v:left-join", { actorContext: actor(ALICE) });
+      expect(aliceRes.status).toBe("ok");
+      if (aliceRes.status === "ok") {
+        expect(aliceRes.rows).toHaveLength(2);
+        expect(aliceRes.rows[0].primaryKey).toBe("m1\0p-alice");
+        expect(aliceRes.rows[0].values).toEqual([
+          "m1",
+          ALICE,
+          "Hello",
+          ALICE,
+          "Alice Priv",
+          1n,
+        ]);
+        expect(aliceRes.rows[0].confId).toBe(aliceConf);
+        expect(aliceRes.rows[0].integId).toBe(integShared);
+
+        expect(aliceRes.rows[1].primaryKey).toBe("m2\0__null__");
+        expect(aliceRes.rows[1].values).toEqual([
+          "m2",
+          "did:key:z6MkCarol",
+          "Hi",
+          "",
+          "Anonymous",
+          0n,
+        ]);
+        expect(aliceRes.rows[1].confId).toBe(PUBLIC_CONF_ID);
+        expect(aliceRes.rows[1].integId).toBe(integMsg);
+      }
+
+      // In cleared mode, Bob skips Alice's private profile and receives defaults for m1 too.
+      const bobCleared = ivm.pull("v:left-join", {
+        actorContext: actor(BOB),
+        rowModeOverride: "cleared",
+      });
+      expect(bobCleared.status).toBe("ok");
+      if (bobCleared.status === "ok") {
+        expect(bobCleared.rows.map((r) => r.primaryKey)).toEqual([
+          "m1\0__null__",
+          "m2\0__null__",
+        ]);
+        expect(bobCleared.rows[0].values).toEqual([
+          "m1",
+          ALICE,
+          "Hello",
+          "",
+          "Anonymous",
+          0n,
+        ]);
+        expect(bobCleared.rows[0].confId).toBe(PUBLIC_CONF_ID);
+        expect(bobCleared.rows[0].integId).toBe(integMsg);
+        expect(bobCleared.skipAuditRecord?.skippedStrataCount).toBe(1);
+      }
+
+      // Adding a public profile for Carol updates m2 incrementally from __null__ to matched.
+      ivm.commitWave({
+        eventId: "lj-carol-prof",
+        actorDid: BOB,
+        timeSec: 1001,
+        partition: { kind: "space" },
+        deltas: [{
+          relationId: 2,
+          tuple: makeTuple(2, "p-carol", ["did:key:z6MkCarol", "Carol", 2n], {
+            derivedConfId: PUBLIC_CONF_ID,
+            derivedIntegId: integProf,
+          }),
+          weight: 1,
+        }],
+        stagedOutboxIntents: [],
+      });
+
+      const bobAfterInsert = ivm.pull("v:left-join", {
+        actorContext: actor(BOB),
+        rowModeOverride: "cleared",
+      });
+      expect(bobAfterInsert.status).toBe("ok");
+      if (bobAfterInsert.status === "ok") {
+        expect(bobAfterInsert.rows.map((r) => r.primaryKey)).toEqual([
+          "m1\0__null__",
+          "m2\0p-carol",
+        ]);
+        expect(bobAfterInsert.rows[1].values).toEqual([
+          "m2",
+          "did:key:z6MkCarol",
+          "Hi",
+          "did:key:z6MkCarol",
+          "Carol",
+          2n,
+        ]);
+        expect(bobAfterInsert.rows[1].integId).toBe(integShared);
+      }
+    });
+
+    it("computes all 8 multi-measure aggregate kinds with deterministic string_agg ordering, distinct deduplication, and CFC §8.17 strata", () => {
+      const store = new InMemoryTupleStore(SPACE_MAIN);
+      const cfc = new SplitCfcEngine();
+      const ivm = new DemandIvmEngine(store, cfc);
+      store.registerSchema(makeSchema(1, "lunchOrders", "audited"));
+
+      const aliceConf = cfc.confInterner.intern([cfcAtom.user(ALICE)]);
+
+      ivm.registerView({
+        viewId: "v:multi-agg",
+        planHash: "blake3:multi-agg",
+        rootOperatorId: "agg",
+        operators: [
+          { kind: "scan", operatorId: "scan", relationId: 1 },
+          {
+            kind: "aggregate",
+            operatorId: "agg",
+            inputId: "scan",
+            groupBySlots: [1],
+            aggKind: "count",
+            measures: [
+              { name: "totalCount", kind: "count" },
+              { name: "qtySum", kind: "sum_i64", valueSlot: 2 },
+              { name: "costSum", kind: "sum_decimal128", valueSlot: 3 },
+              { name: "minQty", kind: "min_i64", valueSlot: 2 },
+              { name: "maxQty", kind: "max_i64", valueSlot: 2 },
+              { name: "minDish", kind: "min_utf8", valueSlot: 4 },
+              { name: "maxDish", kind: "max_utf8", valueSlot: 4 },
+              {
+                name: "allDishes",
+                kind: "string_agg",
+                valueSlot: 4,
+                separator: " | ",
+              },
+              {
+                name: "uniqueDishes",
+                kind: "string_agg",
+                valueSlot: 4,
+                separator: ", ",
+                distinct: true,
+              },
+            ],
+            rowMode: "cleared",
+          },
+        ],
+      });
+      ivm.acquireLease("v:multi-agg");
+
+      const row1 = makeTuple(
+        1,
+        "o1",
+        [
+          "o1",
+          "team-a",
+          2n,
+          { kind: "decimal128", mantissa: 1250n, scale: 2 },
+          "Tacos",
+        ],
+        { createdSeq: 2, opIdx: 0 },
+      );
+      const row2 = makeTuple(
+        1,
+        "o2",
+        [
+          "o2",
+          "team-a",
+          5n,
+          { kind: "decimal128", mantissa: 875n, scale: 2 },
+          "Burrito",
+        ],
+        { createdSeq: 1, opIdx: 0 },
+      );
+      const row3Dup = makeTuple(
+        1,
+        "o3",
+        [
+          "o3",
+          "team-a",
+          1n,
+          { kind: "decimal128", mantissa: 500n, scale: 2 },
+          "Tacos",
+        ],
+        { createdSeq: 3, opIdx: 0 },
+      );
+      const row4Priv = makeTuple(
+        1,
+        "o4",
+        [
+          "o4",
+          "team-a",
+          10n,
+          { kind: "decimal128", mantissa: 9900n, scale: 2 },
+          "Avocado Toast",
+        ],
+        { createdSeq: 1, opIdx: 1, derivedConfId: aliceConf },
+      );
+      const rowEmptyStr = makeTuple(
+        1,
+        "o5",
+        [
+          "o5",
+          "team-empty",
+          null,
+          { kind: "decimal128", mantissa: 0n, scale: 2 },
+          "",
+        ],
+        { createdSeq: 4, opIdx: 0 },
+      );
+      const rowNullStr = makeTuple(
+        1,
+        "o6",
+        ["o6", "team-null", null, null, null],
+        { createdSeq: 5, opIdx: 0 },
+      );
+
+      ivm.commitWave({
+        eventId: "ma-seed",
+        actorDid: ALICE,
+        timeSec: 1000,
+        partition: { kind: "space" },
+        deltas: [
+          { relationId: 1, tuple: row1, weight: 1 },
+          { relationId: 1, tuple: row2, weight: 1 },
+          { relationId: 1, tuple: row3Dup, weight: 1 },
+          { relationId: 1, tuple: row4Priv, weight: 1 },
+          { relationId: 1, tuple: rowEmptyStr, weight: 1 },
+          { relationId: 1, tuple: rowNullStr, weight: 1 },
+        ],
+        stagedOutboxIntents: [],
+      });
+
+      // Bob sees only public strata in (createdSeq, opIdx, primaryKey) order:
+      // row2 (seq 1: Burrito), row1 (seq 2: Tacos), row3Dup (seq 3: Tacos).
+      const bobRes = ivm.pull("v:multi-agg", { actorContext: actor(BOB) });
+      expect(bobRes.status).toBe("ok");
+      if (bobRes.status === "ok") {
+        const teamA = bobRes.rows.find((r) => r.values[0] === "team-a")!;
+        expect(teamA.values).toEqual([
+          "team-a",
+          3n,
+          8n,
+          { kind: "decimal128", mantissa: 2625n, scale: 2 },
+          1n,
+          5n,
+          "Burrito",
+          "Tacos",
+          "Burrito | Tacos | Tacos",
+          "Burrito, Tacos",
+        ]);
+        const teamEmpty = bobRes.rows.find(
+          (r) => r.values[0] === "team-empty",
+        )!;
+        expect(teamEmpty.values).toEqual([
+          "team-empty",
+          1n,
+          0n,
+          { kind: "decimal128", mantissa: 0n, scale: 2 },
+          null,
+          null,
+          "",
+          "",
+          "",
+          "",
+        ]);
+        const teamNull = bobRes.rows.find((r) => r.values[0] === "team-null")!;
+        expect(teamNull.values).toEqual([
+          "team-null",
+          1n,
+          0n,
+          { kind: "decimal128", mantissa: 0n, scale: 0 },
+          null,
+          null,
+          null,
+          null,
+          "",
+          "",
+        ]);
+        expect(bobRes.skipAuditRecord?.skippedStrataCount).toBe(1);
+      }
+
+      // Alice sees her private row4Priv (seq 1, opIdx 1: Avocado Toast) included.
+      const aliceRes = ivm.pull("v:multi-agg", { actorContext: actor(ALICE) });
+      expect(aliceRes.status).toBe("ok");
+      if (aliceRes.status === "ok") {
+        const teamA = aliceRes.rows.find((r) => r.values[0] === "team-a")!;
+        expect(teamA.values).toEqual([
+          "team-a",
+          4n,
+          18n,
+          { kind: "decimal128", mantissa: 12525n, scale: 2 },
+          1n,
+          10n,
+          "Avocado Toast",
+          "Tacos",
+          "Burrito | Avocado Toast | Tacos | Tacos",
+          "Burrito, Avocado Toast, Tacos",
+        ]);
+      }
+
+      // Retracting row2 ("Burrito") updates min_utf8, max_i64, and string_agg cleanly.
+      ivm.commitWave({
+        eventId: "ma-retract",
+        actorDid: ALICE,
+        timeSec: 1001,
+        partition: { kind: "space" },
+        deltas: [{ relationId: 1, tuple: row2, weight: -1 }],
+        stagedOutboxIntents: [],
+      });
+      const bobAfterRetract = ivm.pull("v:multi-agg", {
+        actorContext: actor(BOB),
+      });
+      expect(bobAfterRetract.status).toBe("ok");
+      if (bobAfterRetract.status === "ok") {
+        const teamA = bobAfterRetract.rows.find(
+          (r) => r.values[0] === "team-a",
+        )!;
+        expect(teamA.values).toEqual([
+          "team-a",
+          2n,
+          3n,
+          { kind: "decimal128", mantissa: 1750n, scale: 2 },
+          1n,
+          2n,
+          "Tacos",
+          "Tacos",
+          "Tacos | Tacos",
+          "Tacos",
+        ]);
+      }
+    });
+
+    it("composes multi-stage DAG pipelines: scan -> aggregate -> top_k, options left_join -> map_project -> top_k, distinct -> aggregate, and left_aspect_join -> map_project", () => {
+      const store = new InMemoryTupleStore(SPACE_MAIN);
+      const cfc = new SplitCfcEngine();
+      const ivm = new DemandIvmEngine(store, cfc);
+      store.registerSchema(makeSchema(1, "options", "forbidden"));
+      store.registerSchema(makeSchema(2, "votes", "audited"));
+      store.registerSchema(makeSchema(3, "reactions", "audited"));
+      store.registerSchema(makeSchema(4, "notes", "audited", "statement"));
+
+      const aliceConf = cfc.confInterner.intern([cfcAtom.user(ALICE)]);
+
+      // Pipeline 1: scan(votes) -> aggregate(count) -> top_k(1) winner.
+      ivm.registerView({
+        viewId: "v:poll-winner",
+        planHash: "blake3:winner",
+        rootOperatorId: "winner",
+        operators: [
+          { kind: "scan", operatorId: "scanVotes", relationId: 2 },
+          {
+            kind: "aggregate",
+            operatorId: "tally",
+            inputId: "scanVotes",
+            groupBySlots: [1],
+            aggKind: "count",
+            rowMode: "cleared",
+          },
+          {
+            kind: "top_k",
+            operatorId: "winner",
+            inputId: "tally",
+            orderBySlot: 1,
+            direction: "desc",
+            limit: 1,
+          },
+        ],
+      });
+
+      // Pipeline 2: scan(options) left_join (scan(votes) -> aggregate) -> map_project -> top_k(3).
+      const formatScoreFn: TypedSsaFunction = {
+        name: "doubleScore",
+        role: "kernel",
+        paramTypes: ["tuple"],
+        returnType: "i64",
+        registerCount: 4,
+        maxFuel: 32,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "tuple" },
+          {
+            op: "tuple_get",
+            dst: 1,
+            tupleReg: 0,
+            slotId: 4,
+            expectedType: "i64",
+          },
+          { op: "const_i64", dst: 2, value: 10n },
+          { op: "mul_i64", dst: 3, lhs: 1, rhs: 2 },
+          { op: "ret", src: 3 },
+        ],
+      };
+
+      ivm.registerView({
+        viewId: "v:poll-board",
+        planHash: "blake3:board",
+        rootOperatorId: "rank",
+        functions: [formatScoreFn],
+        operators: [
+          { kind: "scan", operatorId: "scanOpts", relationId: 1 },
+          { kind: "scan", operatorId: "scanVotes", relationId: 2 },
+          {
+            kind: "aggregate",
+            operatorId: "tally",
+            inputId: "scanVotes",
+            groupBySlots: [1],
+            aggKind: "count",
+            rowMode: "cleared",
+          },
+          {
+            kind: "left_join",
+            operatorId: "lj",
+            leftInputId: "scanOpts",
+            rightInputId: "tally",
+            leftKeySlot: 0,
+            rightKeySlot: 0,
+            rightColumnDefaults: ["", 0n],
+          },
+          {
+            kind: "map_project",
+            operatorId: "proj",
+            inputId: "lj",
+            projectFn: "doubleScore",
+            preservedSlots: [0, 1, 4],
+          },
+          {
+            kind: "top_k",
+            operatorId: "rank",
+            inputId: "proj",
+            orderBySlot: 3,
+            direction: "desc",
+            limit: 3,
+          },
+        ],
+      });
+
+      // Pipeline 3: scan(reactions) -> distinct([emoji, reactor]) -> aggregate(count + string_agg).
+      ivm.registerView({
+        viewId: "v:reaction-tally",
+        planHash: "blake3:react",
+        rootOperatorId: "aggReact",
+        operators: [
+          { kind: "scan", operatorId: "scanReact", relationId: 3 },
+          {
+            kind: "distinct",
+            operatorId: "dedupReact",
+            inputId: "scanReact",
+            keySlots: [1, 2],
+          },
+          {
+            kind: "aggregate",
+            operatorId: "aggReact",
+            inputId: "dedupReact",
+            groupBySlots: [0],
+            aggKind: "count",
+            measures: [
+              { name: "uniqueCount", kind: "count" },
+              {
+                name: "reactors",
+                kind: "string_agg",
+                valueSlot: 1,
+                separator: ",",
+              },
+            ],
+            rowMode: "cleared",
+          },
+        ],
+      });
+
+      // Pipeline 4: scan(options) -> left_aspect_join(notes, "one") -> map_project.
+      const optCapA: CapabilityRef = {
+        kind: "cap",
+        right: "read",
+        handleId: "cap:opt-a",
+        targetSpaceDid: SPACE_MAIN,
+        linkConfId: PUBLIC_CONF_ID,
+        linkIntegId: EMPTY_INTEG_ID,
+      };
+      const optCapB: CapabilityRef = {
+        kind: "cap",
+        right: "read",
+        handleId: "cap:opt-b",
+        targetSpaceDid: SPACE_MAIN,
+        linkConfId: PUBLIC_CONF_ID,
+        linkIntegId: EMPTY_INTEG_ID,
+      };
+
+      ivm.registerView({
+        viewId: "v:aspect-project",
+        planHash: "blake3:aspect-proj",
+        rootOperatorId: "projAspect",
+        nativeProjections: {
+          summarizeNote: (t) => {
+            const noteText = typeof t.values[3] === "string"
+              ? t.values[3]
+              : "no-note";
+            return makeTuple(t.relationId, t.primaryKey, [
+              t.values[0],
+              `${t.values[1]} (${noteText})`,
+            ]);
+          },
+        },
+        operators: [
+          { kind: "scan", operatorId: "scanOpts", relationId: 1 },
+          {
+            kind: "left_aspect_join",
+            operatorId: "laj",
+            leftInputId: "scanOpts",
+            statementRelationId: 4,
+            leftCapSlot: 2,
+            cardinality: "one",
+            acceptScope: "anySpaceMember",
+            rowMode: "cleared",
+          },
+          {
+            kind: "map_project",
+            operatorId: "projAspect",
+            inputId: "laj",
+            projectFn: "summarizeNote",
+          },
+        ],
+      });
+
+      for (
+        const id of [
+          "v:poll-winner",
+          "v:poll-board",
+          "v:reaction-tally",
+          "v:aspect-project",
+        ]
+      ) {
+        ivm.acquireLease(id);
+      }
+
+      const vB3Priv = makeTuple(2, "vb3", ["vb3", "opt-b"], {
+        derivedConfId: aliceConf,
+      });
+
+      ivm.commitWave({
+        eventId: "dag-seed",
+        actorDid: ALICE,
+        timeSec: 1000,
+        partition: { kind: "space" },
+        deltas: [
+          // Options: opt-a, opt-b, opt-c (0 votes!)
+          {
+            relationId: 1,
+            tuple: makeTuple(1, "opt-a", ["opt-a", "Pizza", optCapA]),
+            weight: 1,
+          },
+          {
+            relationId: 1,
+            tuple: makeTuple(1, "opt-b", ["opt-b", "Sushi", optCapB]),
+            weight: 1,
+          },
+          {
+            relationId: 1,
+            tuple: makeTuple(1, "opt-c", ["opt-c", "Salad", null]),
+            weight: 1,
+          },
+          // Votes: opt-a has 2 public; opt-b has 1 public + 2 Alice-private
+          {
+            relationId: 2,
+            tuple: makeTuple(2, "va1", ["va1", "opt-a"]),
+            weight: 1,
+          },
+          {
+            relationId: 2,
+            tuple: makeTuple(2, "va2", ["va2", "opt-a"]),
+            weight: 1,
+          },
+          {
+            relationId: 2,
+            tuple: makeTuple(2, "vb1", ["vb1", "opt-b"]),
+            weight: 1,
+          },
+          {
+            relationId: 2,
+            tuple: makeTuple(2, "vb2", ["vb2", "opt-b"], {
+              derivedConfId: aliceConf,
+            }),
+            weight: 1,
+          },
+          { relationId: 2, tuple: vB3Priv, weight: 1 },
+          // Reactions: duplicate (fire, bob) + (fire, alice-private)
+          {
+            relationId: 3,
+            tuple: makeTuple(3, "r1", ["r1", "fire", "bob"]),
+            weight: 1,
+          },
+          {
+            relationId: 3,
+            tuple: makeTuple(3, "r2", ["r2", "fire", "bob"]),
+            weight: 1,
+          },
+          {
+            relationId: 3,
+            tuple: makeTuple(3, "r3", ["r3", "fire", "alice"], {
+              derivedConfId: aliceConf,
+            }),
+            weight: 1,
+          },
+          // Aspect note on optCapA
+          {
+            relationId: 4,
+            tuple: makeTuple(4, "n1", [optCapA, optCapA, "Wood-fired"], {
+              issuerDid: BOB,
+            }),
+            weight: 1,
+          },
+        ],
+        stagedOutboxIntents: [],
+      });
+
+      // 1. Poll winner (`scan -> aggregate -> top_k(1)`): Alice sees opt-b (3n), Bob sees opt-a (2n)!
+      const aliceWinner = ivm.pull("v:poll-winner", {
+        actorContext: actor(ALICE),
+      });
+      expect(aliceWinner.status).toBe("ok");
+      if (aliceWinner.status === "ok") {
+        expect(aliceWinner.rows).toHaveLength(1);
+        expect(aliceWinner.rows[0].values).toEqual(["opt-b", 3n]);
+      }
+
+      const bobWinner = ivm.pull("v:poll-winner", { actorContext: actor(BOB) });
+      expect(bobWinner.status).toBe("ok");
+      if (bobWinner.status === "ok") {
+        expect(bobWinner.rows).toHaveLength(1);
+        expect(bobWinner.rows[0].values).toEqual(["opt-a", 2n]);
+        expect(bobWinner.skipAuditRecord?.skippedStrataCount).toBe(1);
+      }
+
+      // 2. Poll board (`left_join -> map_project -> top_k(3)`): includes 0-vote opt-c!
+      const bobBoard = ivm.pull("v:poll-board", { actorContext: actor(BOB) });
+      expect(bobBoard.status).toBe("ok");
+      if (bobBoard.status === "ok") {
+        expect(bobBoard.rows.map((r) => r.values)).toEqual([
+          ["opt-a", "Pizza", 2n, 20n],
+          ["opt-b", "Sushi", 1n, 10n],
+          ["opt-c", "Salad", 0n, 0n],
+        ]);
+      }
+
+      // Incremental +1/-1 delta propagation flips Alice's winner from opt-b to opt-a!
+      ivm.commitWave({
+        eventId: "dag-retract",
+        actorDid: ALICE,
+        timeSec: 1001,
+        partition: { kind: "space" },
+        deltas: [
+          { relationId: 2, tuple: vB3Priv, weight: -1 },
+          {
+            relationId: 2,
+            tuple: makeTuple(2, "va3", ["va3", "opt-a"]),
+            weight: 1,
+          },
+        ],
+        stagedOutboxIntents: [],
+      });
+      const aliceWinnerAfter = ivm.pull("v:poll-winner", {
+        actorContext: actor(ALICE),
+      });
+      expect(aliceWinnerAfter.status).toBe("ok");
+      if (aliceWinnerAfter.status === "ok") {
+        expect(aliceWinnerAfter.rows[0].values).toEqual(["opt-a", 3n]);
+      }
+
+      // 3. Reaction deduplication + tally (`scan -> distinct -> aggregate`):
+      const bobReact = ivm.pull("v:reaction-tally", {
+        actorContext: actor(BOB),
+      });
+      expect(bobReact.status).toBe("ok");
+      if (bobReact.status === "ok") {
+        expect(bobReact.rows[0].values).toEqual(["fire", 1n, "bob"]);
+      }
+      const aliceReact = ivm.pull("v:reaction-tally", {
+        actorContext: actor(ALICE),
+      });
+      expect(aliceReact.status).toBe("ok");
+      if (aliceReact.status === "ok") {
+        expect(aliceReact.rows[0].values).toEqual(["fire", 2n, "alice,bob"]);
+      }
+
+      // 4. `scan -> left_aspect_join -> map_project` preserves aspectMatch and projects slot:
+      const aspectProj = ivm.pull("v:aspect-project", {
+        actorContext: actor(BOB),
+      });
+      expect(aspectProj.status).toBe("ok");
+      if (aspectProj.status === "ok") {
+        expect(aspectProj.rows.map((r) => r.values)).toEqual([
+          ["opt-a", "Pizza (Wood-fired)"],
+          ["opt-b", "Sushi (no-note)"],
+          ["opt-c", "Salad (no-note)"],
+        ]);
+        expect(aspectProj.rows[0].aspectMatch?.value).toBe("Wood-fired");
+        expect(aspectProj.rows[1].aspectMatch).toBeNull();
+      }
+    });
+
+    it("passes parameterized kernelArgs (sliced to paramTypes.length - 1), scans externalRelations, and fingerprints both in frontier cache", () => {
+      const store = new InMemoryTupleStore(SPACE_MAIN);
+      const cfc = new SplitCfcEngine();
+      const ivm = new DemandIvmEngine(store, cfc);
+      store.registerSchema(makeSchema(1, "messages", "audited"));
+      store.registerSchema(makeSchema(2, "foreignProfiles", "audited"));
+
+      // 2-arg filter `(row, roomId)` + 1-arg filter `(row)` + 2-arg projection `(row, prefix)`
+      const filterRoomFn: TypedSsaFunction = {
+        name: "filterRoom",
+        role: "kernel",
+        paramTypes: ["tuple", "utf8"],
+        returnType: "bool",
+        registerCount: 4,
+        maxFuel: 32,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "tuple" },
+          {
+            op: "tuple_get",
+            dst: 1,
+            tupleReg: 0,
+            slotId: 1,
+            expectedType: "utf8",
+          },
+          { op: "load_arg", dst: 2, argIndex: 1, expectedType: "utf8" },
+          { op: "eq", dst: 3, lhs: 1, rhs: 2 },
+          { op: "ret", src: 3 },
+        ],
+      };
+
+      const filterNonEmptyFn: TypedSsaFunction = {
+        name: "filterNonEmpty",
+        role: "kernel",
+        paramTypes: ["tuple"],
+        returnType: "bool",
+        registerCount: 5,
+        maxFuel: 32,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "tuple" },
+          {
+            op: "tuple_get",
+            dst: 1,
+            tupleReg: 0,
+            slotId: 3,
+            expectedType: "utf8",
+          },
+          { op: "const_utf8", dst: 2, value: "" },
+          { op: "eq", dst: 3, lhs: 1, rhs: 2 },
+          { op: "not_bool", dst: 4, src: 3 },
+          { op: "ret", src: 4 },
+        ],
+      };
+
+      const tagRoomFn: TypedSsaFunction = {
+        name: "tagRoom",
+        role: "kernel",
+        paramTypes: ["tuple", "utf8", "utf8"],
+        returnType: "utf8",
+        registerCount: 4,
+        maxFuel: 32,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "tuple" },
+          {
+            op: "tuple_get",
+            dst: 1,
+            tupleReg: 0,
+            slotId: 3,
+            expectedType: "utf8",
+          },
+          { op: "load_arg", dst: 2, argIndex: 2, expectedType: "utf8" },
+          { op: "str_concat", dst: 3, lhs: 2, rhs: 1 },
+          { op: "ret", src: 3 },
+        ],
+      };
+
+      ivm.registerView({
+        viewId: "v:room-window",
+        planHash: "blake3:room",
+        rootOperatorId: "proj",
+        functions: [filterRoomFn, filterNonEmptyFn, tagRoomFn],
+        operators: [
+          { kind: "scan", operatorId: "scanMsgs", relationId: 1 },
+          {
+            kind: "filter",
+            operatorId: "fltRoom",
+            inputId: "scanMsgs",
+            predicateFn: "filterRoom",
+          },
+          {
+            kind: "filter",
+            operatorId: "fltBody",
+            inputId: "fltRoom",
+            predicateFn: "filterNonEmpty",
+          },
+          { kind: "scan", operatorId: "scanForeign", relationId: 2 },
+          {
+            kind: "left_join",
+            operatorId: "ljProf",
+            leftInputId: "fltBody",
+            rightInputId: "scanForeign",
+            leftKeySlot: 2,
+            rightKeySlot: 0,
+            rightColumnDefaults: ["", "Guest"],
+          },
+          {
+            kind: "map_project",
+            operatorId: "proj",
+            inputId: "ljProf",
+            projectFn: "tagRoom",
+            preservedSlots: [0, 5],
+          },
+        ],
+      });
+      ivm.acquireLease("v:room-window");
+
+      ivm.commitWave({
+        eventId: "rw-seed",
+        actorDid: ALICE,
+        timeSec: 1000,
+        partition: { kind: "space" },
+        deltas: [
+          {
+            relationId: 1,
+            tuple: makeTuple(1, "m1", ["m1", "r1", ALICE, "Hello R1"]),
+            weight: 1,
+          },
+          {
+            relationId: 1,
+            tuple: makeTuple(1, "m2", ["m2", "r2", BOB, "Hello R2"]),
+            weight: 1,
+          },
+        ],
+        stagedOutboxIntents: [],
+      });
+
+      const extV1: readonly StoredTuple[] = [
+        makeTuple(2, "fp-a", [ALICE, "Alice Foreign"], { createdSeq: 10 }),
+      ];
+
+      // 1. Initial parameterized pull for room "r1" with external foreign profiles.
+      const r1First = ivm.pull("v:room-window", {
+        actorContext: actor(ALICE),
+        kernelArgs: [{ value: "r1" }, { value: "[R1] " }],
+        externalRelations: { 2: extV1 },
+      });
+      expect(r1First.status).toBe("ok");
+      expect(r1First.frontierHit).toBe(false);
+      if (r1First.status === "ok") {
+        expect(r1First.rows.map((r) => r.values)).toEqual([
+          ["m1", "Alice Foreign", "[R1] Hello R1"],
+        ]);
+      }
+
+      // 2. Repeat pull with identical kernelArgs + externalRelations hits O(1) frontier cache!
+      const hitCounters = createWorkCounters();
+      const r1Hit = ivm.pull("v:room-window", {
+        actorContext: actor(ALICE),
+        kernelArgs: [{ value: "r1" }, { value: "[R1] " }],
+        externalRelations: { 2: extV1 },
+        counters: hitCounters,
+      });
+      expect(r1Hit.frontierHit).toBe(true);
+      expect(hitCounters.rowsVisited).toBe(0);
+
+      // 3. Distinct kernelArgs ("r2") never returns stale "r1" cached rows!
+      const r2Res = ivm.pull("v:room-window", {
+        actorContext: actor(ALICE),
+        kernelArgs: [{ value: "r2" }, { value: "[R2] " }],
+        externalRelations: { 2: extV1 },
+      });
+      expect(r2Res.frontierHit).toBe(false);
+      if (r2Res.status === "ok") {
+        expect(r2Res.rows.map((r) => r.values)).toEqual([
+          ["m2", "Guest", "[R2] Hello R2"],
+        ]);
+      }
+
+      // 4. Updating externalRelations invalidates fingerprint and reflects new foreign profile!
+      const extV2: readonly StoredTuple[] = [
+        makeTuple(2, "fp-a", [ALICE, "Alice Renamed"], { createdSeq: 11 }),
+      ];
+      const r1UpdatedExt = ivm.pull("v:room-window", {
+        actorContext: actor(ALICE),
+        kernelArgs: [{ value: "r1" }, { value: "[R1] " }],
+        externalRelations: { 2: extV2 },
+      });
+      expect(r1UpdatedExt.frontierHit).toBe(false);
+      if (r1UpdatedExt.status === "ok") {
+        expect(r1UpdatedExt.rows.map((r) => r.values)).toEqual([
+          ["m1", "Alice Renamed", "[R1] Hello R1"],
+        ]);
+      }
     });
   });
 });

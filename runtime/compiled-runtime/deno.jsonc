@@ -8,7 +8,7 @@
     "build-wasm": "deno run --frozen --allow-read --allow-write=./artifacts,/tmp,/var/folders --allow-run=rustc --allow-env ./scripts/build-wasm.ts",
     "check": "deno check .",
     "demo": "deno run --frozen --v8-flags=--expose-gc --allow-net=127.0.0.1 --allow-read --allow-write=/tmp,/var/folders --allow-ffi --allow-env ./demo/server.ts",
-    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-read --allow-write=/tmp,/var/folders --allow-ffi --allow-env test/**/*.test.ts",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --v8-flags=--expose-gc --allow-read --allow-write=/tmp,/var/folders --allow-ffi --allow-env test/**/*.test.ts",
     "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test"
   },
   "imports": {

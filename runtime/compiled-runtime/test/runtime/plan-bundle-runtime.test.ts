@@ -8,7 +8,10 @@ import {
   SplitCfcEngine,
 } from "../../src/cfc/mod.ts";
 import { DemandIvmEngine, InMemoryTupleStore } from "../../src/ivm/mod.ts";
-import { PlanBundleRuntime } from "../../src/runtime/mod.ts";
+import {
+  computeTimeZoneOffsetMinutes,
+  PlanBundleRuntime,
+} from "../../src/runtime/mod.ts";
 import {
   type CapabilityRef,
   type ColumnDescriptor,
@@ -22,7 +25,11 @@ import {
   TrustedSurfaceIntegrityError,
   TrustedSurfacePolicyError,
 } from "../../src/ui/mod.ts";
-import { isCapabilityRef, WasmCoreEngine } from "../../src/vm/mod.ts";
+import {
+  encodeBinaryTuple,
+  isCapabilityRef,
+  WasmCoreEngine,
+} from "../../src/vm/mod.ts";
 
 const ALICE_DID = "did:key:z6MkAliceRuntimeTest";
 const BOB_DID = "did:key:z6MkBobRuntimeTest";
@@ -490,6 +497,7 @@ describe("PlanBundleRuntime", () => {
             {
               name: "deleteItem",
               ssaFunctionName: "fn_delete_item",
+              authoredByTupleChecks: [{ relationId: 10, keyParam: "itemId" }],
               params: [{ name: "itemId", kind: "utf8", optional: false }],
             },
           ],
@@ -560,7 +568,7 @@ describe("PlanBundleRuntime", () => {
             runtime.getProjectedTuple("items", itemId)?.record.score,
           ).toBe(15n);
 
-          // Non-author deletion on `stampAuthoredByCaller` fails closed.
+          // Non-author deletion under `authoredByTupleChecks` fails closed.
           expect(() =>
             runtime.dispatchHandler("deleteItem", {
               callerDid: BOB_DID,
@@ -678,43 +686,28 @@ describe("PlanBundleRuntime", () => {
         }
       });
 
-      it("enforces `OwnerProtectedProfileWrite`, `adminMetaCheck` (`IsAdmin`), `requiredIntegFloor`, `spaceAccessCheck`, and `representsCallerCheck`", async () => {
+      it("enforces `bundle.confClasses`, `requiredClearanceConfId`, `requiredIntegFloor`, `caller_has_clearance`, clearance-filtered `relation_keys`, `tuple_author_did`, and `foreignSource` read-only protection", async () => {
         const profileRuntime = await PlanBundleRuntime.create({
           bundle: buildProfileBundle(),
-          spaceDid: "did:key:space:profiles",
+          spaceDid: "did:key:space:profiles-wish",
         });
 
-        const metaSchema: RelationSchema = {
+        const recordsSchema: RelationSchema = {
           relationId: 1,
           descriptorId: 1,
-          name: "meta",
+          name: "records",
           tableKind: "relation",
           primaryKeyFieldUids: [1],
-          columns: [col(0, "key", "utf8"), col(1, "val", "utf8")],
+          columns: [col(0, "id", "utf8"), col(1, "body", "utf8")],
           skipPolicy: "audited",
-          sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
+          sharedPartitionMaxExistenceConfId: 1,
           announcedAcrossSpaces: false,
           writeAuthorizedPrincipals: ["*"],
+          stampAuthoredByCaller: true,
         };
-        const membersSchema: RelationSchema = {
-          relationId: 2,
-          descriptorId: 1,
-          name: "members",
-          tableKind: "relation",
-          primaryKeyFieldUids: [1],
-          columns: [
-            col(0, "memberKey", "utf8"),
-            col(1, "principalDid", "utf8"),
-            col(2, "accessLevel", "utf8"),
-          ],
-          skipPolicy: "audited",
-          sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
-          announcedAcrossSpaces: false,
-          writeAuthorizedPrincipals: ["*"],
-          stampRepresentsCaller: true,
-        };
+
         const badgesSchema: RelationSchema = {
-          relationId: 3,
+          relationId: 2,
           descriptorId: 1,
           name: "badges",
           tableKind: "relation",
@@ -726,65 +719,28 @@ describe("PlanBundleRuntime", () => {
           writeAuthorizedPrincipals: ["*"],
         };
 
-        const writeKvFn = (name: string, relId: number): TypedSsaFunction => ({
-          name,
-          role: "handler",
-          paramTypes: ["utf8", "utf8"],
-          returnType: "utf8",
-          registerCount: 2,
-          maxFuel: 100,
-          declaredReadRelations: [],
-          declaredWriteRelations: [relId],
-          instructions: [
-            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
-            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" },
-            {
-              op: "write_tuple",
-              relationId: relId,
-              keyReg: 0,
-              slotValues: [
-                { slotId: 0, reg: 0 },
-                { slotId: 1, reg: 1 },
-              ],
-              targetMaxConfId: PUBLIC_CONF_ID,
-            },
-            { op: "ret", src: 1 },
+        const wishedProfilesSchema: RelationSchema = {
+          relationId: 3,
+          descriptorId: 1,
+          name: "wishedProfiles",
+          tableKind: "relation",
+          primaryKeyFieldUids: [1],
+          columns: [
+            col(0, "principalDid", "utf8"),
+            col(1, "name", "utf8"),
           ],
-        });
-
-        const joinRoomFn: TypedSsaFunction = {
-          name: "fn_join_room",
-          role: "handler",
-          paramTypes: ["utf8", "utf8"],
-          returnType: "utf8",
-          registerCount: 5,
-          maxFuel: 100,
-          declaredReadRelations: [],
-          declaredWriteRelations: [2],
-          instructions: [
-            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" }, // roomId
-            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" }, // callerDid
-            { op: "const_utf8", dst: 2, value: ":" },
-            { op: "str_concat", dst: 3, lhs: 0, rhs: 2 },
-            { op: "str_concat", dst: 3, lhs: 3, rhs: 1 },
-            { op: "const_utf8", dst: 4, value: "READ" },
-            {
-              op: "write_tuple",
-              relationId: 2,
-              keyReg: 3,
-              slotValues: [
-                { slotId: 0, reg: 3 },
-                { slotId: 1, reg: 1 },
-                { slotId: 2, reg: 4 },
-              ],
-              targetMaxConfId: PUBLIC_CONF_ID,
-            },
-            { op: "ret", src: 3 },
-          ],
+          skipPolicy: "audited",
+          sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
+          announcedAcrossSpaces: false,
+          writeAuthorizedPrincipals: [],
+          foreignSource: {
+            spaceAlias: "profile",
+            viewName: "profiles",
+          },
         };
 
-        const postInRoomFn: TypedSsaFunction = {
-          name: "fn_post_in_room",
+        const adminWriteFn: TypedSsaFunction = {
+          name: "fn_admin_write",
           role: "handler",
           paramTypes: ["utf8", "utf8"],
           returnType: "utf8",
@@ -803,30 +759,158 @@ describe("PlanBundleRuntime", () => {
                 { slotId: 0, reg: 0 },
                 { slotId: 1, reg: 1 },
               ],
+              targetMaxConfId: 1,
+            },
+            { op: "ret", src: 1 },
+          ],
+        };
+
+        const mintBadgeFn: TypedSsaFunction = {
+          name: "fn_mint_badge",
+          role: "handler",
+          paramTypes: ["utf8", "utf8"],
+          returnType: "utf8",
+          registerCount: 2,
+          maxFuel: 100,
+          declaredReadRelations: [],
+          declaredWriteRelations: [2],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" },
+            {
+              op: "write_tuple",
+              relationId: 2,
+              keyReg: 0,
+              slotValues: [
+                { slotId: 0, reg: 0 },
+                { slotId: 1, reg: 1 },
+              ],
               targetMaxConfId: PUBLIC_CONF_ID,
             },
             { op: "ret", src: 1 },
           ],
         };
 
-        const roomBundle = makeBaseBundle({
-          patternName: "RoomAndAdminSpace",
-          relations: [metaSchema, membersSchema, badgesSchema],
+        const checkClearanceAndScanFn: TypedSsaFunction = {
+          name: "fn_check_clearance_and_scan",
+          role: "handler",
+          paramTypes: ["utf8"],
+          returnType: "utf8",
+          registerCount: 6,
+          maxFuel: 200,
+          declaredReadRelations: [1],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+            { op: "caller_has_clearance", dst: 1, confId: 1 },
+            { op: "const_utf8", dst: 2, value: "cleared:" },
+            { op: "const_utf8", dst: 3, value: "public:" },
+            {
+              op: "select",
+              dst: 4,
+              condReg: 1,
+              whenTrueReg: 2,
+              whenFalseReg: 3,
+            },
+            {
+              op: "relation_keys",
+              dst: 5,
+              relationId: 1,
+              prefixReg: 0,
+              limit: 10,
+            },
+            { op: "str_concat", dst: 5, lhs: 4, rhs: 5 },
+            { op: "ret", src: 5 },
+          ],
+        };
+
+        const inspectAuthorsAndWishFn: TypedSsaFunction = {
+          name: "fn_inspect_authors_and_wish",
+          role: "handler",
+          paramTypes: ["utf8", "utf8"],
+          returnType: "utf8",
+          registerCount: 9,
+          maxFuel: 250,
+          declaredReadRelations: [1, 3],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" }, // recordKey
+            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" }, // profileKey
+            { op: "tuple_author_did", dst: 2, relationId: 1, keyReg: 0 },
+            { op: "tuple_exists", dst: 3, relationId: 3, keyReg: 1 },
+            {
+              op: "assert_true",
+              condReg: 3,
+              errorCode: "PROFILE_MISSING",
+              message: "caller lacks wished profile",
+            },
+            { op: "tuple_author_did", dst: 4, relationId: 3, keyReg: 1 },
+            { op: "const_utf8", dst: 5, value: "|" },
+            { op: "const_utf8", dst: 6, value: "" },
+            {
+              op: "relation_keys",
+              dst: 7,
+              relationId: 3,
+              prefixReg: 6,
+              limit: 10,
+            },
+            { op: "str_concat", dst: 8, lhs: 2, rhs: 5 },
+            { op: "str_concat", dst: 8, lhs: 8, rhs: 4 },
+            { op: "str_concat", dst: 8, lhs: 8, rhs: 5 },
+            { op: "str_concat", dst: 8, lhs: 8, rhs: 7 },
+            { op: "ret", src: 8 },
+          ],
+        };
+
+        const illegalForeignWriteFn: TypedSsaFunction = {
+          name: "fn_illegal_foreign_write",
+          role: "handler",
+          paramTypes: ["utf8", "utf8"],
+          returnType: "utf8",
+          registerCount: 2,
+          maxFuel: 100,
+          declaredReadRelations: [],
+          declaredWriteRelations: [3],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" },
+            {
+              op: "write_tuple",
+              relationId: 3,
+              keyReg: 0,
+              slotValues: [
+                { slotId: 0, reg: 0 },
+                { slotId: 1, reg: 1 },
+              ],
+              targetMaxConfId: PUBLIC_CONF_ID,
+            },
+            { op: "ret", src: 0 },
+          ],
+        };
+
+        const bundle = makeBaseBundle({
+          patternName: "DeclarativePrimitivesSpace",
+          confClasses: [
+            { id: 1, atoms: ["team-eng"] },
+            { id: 2, atoms: ["ops-admin"] },
+          ],
+          wishBindings: [{ alias: "profile", query: "#profile" }],
+          relations: [recordsSchema, badgesSchema, wishedProfilesSchema],
           functions: [
-            writeKvFn("fn_retitle", 1),
-            writeKvFn("fn_mint_badge", 3),
-            joinRoomFn,
-            postInRoomFn,
+            adminWriteFn,
+            mintBadgeFn,
+            checkClearanceAndScanFn,
+            inspectAuthorsAndWishFn,
+            illegalForeignWriteFn,
           ],
           handlers: [
             {
-              name: "retitleAsAdmin",
-              ssaFunctionName: "fn_retitle",
-              adminMetaCheck: { relationId: 1, metaKey: "hostDid", slotId: 1 },
-              requiredIntegFloor: ["IsAdmin"],
+              name: "adminWrite",
+              ssaFunctionName: "fn_admin_write",
+              requiredClearanceConfId: 2,
               params: [
-                { name: "key", kind: "utf8", optional: false },
-                { name: "title", kind: "utf8", optional: false },
+                { name: "id", kind: "utf8", optional: false },
+                { name: "body", kind: "utf8", optional: false },
               ],
             },
             {
@@ -839,11 +923,15 @@ describe("PlanBundleRuntime", () => {
               ],
             },
             {
-              name: "joinWithProfile",
-              ssaFunctionName: "fn_join_room",
-              representsCallerCheck: { companionProfileSpace: "profile" },
+              name: "scanByPrefix",
+              ssaFunctionName: "fn_check_clearance_and_scan",
+              params: [{ name: "prefix", kind: "utf8", optional: false }],
+            },
+            {
+              name: "inspectAuthorsAndWish",
+              ssaFunctionName: "fn_inspect_authors_and_wish",
               params: [
-                { name: "roomId", kind: "utf8", optional: false },
+                { name: "recordKey", kind: "utf8", optional: false },
                 {
                   name: "callerDid",
                   kind: "utf8",
@@ -853,29 +941,23 @@ describe("PlanBundleRuntime", () => {
               ],
             },
             {
-              name: "postMessage",
-              ssaFunctionName: "fn_post_in_room",
-              spaceAccessCheck: {
-                memberRelationId: 2,
-                roomIdParam: "roomId",
-                accessSlotId: 2,
-                minLevel: "WRITE",
-              },
+              name: "illegalForeignWrite",
+              ssaFunctionName: "fn_illegal_foreign_write",
               params: [
-                { name: "roomId", kind: "utf8", optional: false },
-                { name: "body", kind: "utf8", optional: false },
+                { name: "principalDid", kind: "utf8", optional: false },
+                { name: "name", kind: "utf8", optional: false },
               ],
             },
           ],
         });
 
-        const roomRuntime = await PlanBundleRuntime.create({
-          bundle: roomBundle,
+        const runtime = await PlanBundleRuntime.create({
+          bundle,
           companionSpaces: { profile: profileRuntime },
         });
 
         try {
-          // OwnerProtectedProfileWrite: Bob cannot edit Alice's profile.
+          // `ownerKeyParam` on profile space: Bob cannot overwrite Alice's profile.
           expect(() =>
             profileRuntime.dispatchHandler("editProfile", {
               callerDid: BOB_DID,
@@ -883,108 +965,182 @@ describe("PlanBundleRuntime", () => {
             })
           ).toThrow("CFC_OWNER_PROTECTED_WRITE");
 
-          // Alice creates her verified profile; Bob has none yet.
+          // Alice registers her verified profile; Bob has none.
           profileRuntime.dispatchHandler("editProfile", {
             callerDid: ALICE_DID,
             args: { name: "Alice Chen", avatar: "🦊" },
           });
-          expect(
-            profileRuntime.representedPrincipalOf("profiles", ALICE_DID),
-          ).toBe(ALICE_DID);
 
-          // `representsCallerCheck`: Alice passes, Bob (no profile) fails.
-          const joinRes = roomRuntime.dispatchHandler("joinWithProfile", {
-            callerDid: ALICE_DID,
-            args: { roomId: "room-1" },
-          });
-          expect(joinRes.returnValue).toBe(`room-1:${ALICE_DID}`);
-
+          // `requiredClearanceConfId: 2` (`ops-admin`): Bob without clearance is denied.
           expect(() =>
-            roomRuntime.dispatchHandler("joinWithProfile", {
+            runtime.dispatchHandler("adminWrite", {
               callerDid: BOB_DID,
-              args: { roomId: "room-1" },
+              args: { id: "rec-admin", body: "Unauthorized" },
             })
-          ).toThrow("CFC_REPRESENTATION_REQUIRED");
+          ).toThrow("CFC_CLEARANCE_DENIED");
 
-          // `spaceAccessCheck`: Alice currently has "READ", which is < "WRITE",
-          // and Charlie has no membership at all.
+          // Alice with `["ops-admin", "team-eng"]` succeeds.
+          const adminRes = runtime.dispatchHandler("adminWrite", {
+            callerDid: ALICE_DID,
+            callerClearanceAtoms: ["ops-admin", "team-eng"],
+            args: { id: "rec-admin", body: "Approved Policy" },
+          });
+          expect(adminRes.returnValue).toBe("Approved Policy");
+
+          // `requiredIntegFloor`: requires attested external-identity integrity atom.
           expect(() =>
-            roomRuntime.dispatchHandler("postMessage", {
+            runtime.dispatchHandler("mintVerifiedBadge", {
               callerDid: ALICE_DID,
-              args: { roomId: "room-1", body: "Need WRITE access" },
+              args: { principalDid: ALICE_DID, badge: "gh:alice" },
             })
-          ).toThrow("CFC_SPACE_ACCESS_DENIED");
+          ).toThrow("CFC_INTEGRITY_FLOOR_UNMET");
 
-          expect(() =>
-            roomRuntime.dispatchHandler("postMessage", {
-              callerDid: CHARLIE_DID,
-              args: { roomId: "room-1", body: "Not a member" },
-            })
-          ).toThrow("CFC_SPACE_ACCESS_DENIED");
+          expect(
+            runtime.dispatchHandler("mintVerifiedBadge", {
+              callerDid: VERIFIER_DID,
+              callerIntegAtoms: ["cfc-loom-verified-external-identity"],
+              args: { principalDid: ALICE_DID, badge: "gh:alice" },
+            }).returnValue,
+          ).toBe("gh:alice");
 
-          // Upgrade Alice to OWNER and seed hostDid = ALICE_DID.
-          roomRuntime.seedTuples([
+          // Seed public and `team-eng` (`confId: 1`) records with prefix `"rec-"`.
+          // Notice `records` has `sharedPartitionMaxExistenceConfId: 1`, so only
+          // explicitly public rows (`declaredConfId: 0`) vs `confId: 1` rows differ:
+          // let's also commit a row without `issuerDid` in `encodedBytes` to verify
+          // `#hydrateTupleIssuerDid` derives `authored-by` from `integTable`!
+          runtime.seedTuples([
             {
-              relation: "members",
-              primaryKey: `room-1\0${ALICE_DID}`,
-              values: [`room-1\0${ALICE_DID}`, ALICE_DID, "OWNER"],
-              actorDid: ALICE_DID,
+              relation: "records",
+              primaryKey: "rec-secret-b",
+              values: ["rec-secret-b", "Team Secret B"],
+              actorDid: BOB_DID,
+              confId: 1,
             },
             {
-              relation: "meta",
-              primaryKey: "hostDid",
-              values: ["hostDid", ALICE_DID],
+              relation: "records",
+              primaryKey: "other-key",
+              values: ["other-key", "Unmatched Prefix"],
               actorDid: ALICE_DID,
+              confId: 1,
             },
           ]);
 
-          expect(
-            roomRuntime.dispatchHandler("postMessage", {
-              callerDid: ALICE_DID,
-              args: { roomId: "room-1", body: "Hello from OWNER" },
-            }).returnValue,
-          ).toBe("Hello from OWNER");
+          // Insert a raw tuple lacking `issuerDid` in its `CFT1` header while carrying
+          // `derivedIntegId` for `CHARLIE_DID` in `cfcEngine.integTable`.
+          const charlieIntegId = runtime.cfcEngine.integTable.internRecord({
+            valueBound: [{ kind: "authored-by", subject: CHARLIE_DID }],
+          });
+          const publicHeader = {
+            declaredConfId: PUBLIC_CONF_ID,
+            declaredIntegId: charlieIntegId,
+            derivedConfId: PUBLIC_CONF_ID,
+            derivedIntegId: charlieIntegId,
+            shapeConfId: PUBLIC_CONF_ID,
+            linkCarriedConfId: PUBLIC_CONF_ID,
+          };
+          const rawNoIssuer = {
+            relationId: 1,
+            descriptorId: 1,
+            primaryKey: "rec-public-a",
+            createdSeq: 10,
+            opIdx: 0,
+            updatedSeq: 10,
+            header: publicHeader,
+            slots: [
+              {
+                slotId: 0,
+                confId: PUBLIC_CONF_ID,
+                integId: charlieIntegId,
+                lastSlotWriteSeq: 10,
+              },
+              {
+                slotId: 1,
+                confId: PUBLIC_CONF_ID,
+                integId: charlieIntegId,
+                lastSlotWriteSeq: 10,
+              },
+            ],
+            values: ["rec-public-a", "Public Announcement"],
+          };
+          runtime.tupleStore.commitWave({
+            eventId: "ev-raw-no-issuer",
+            actorDid: CHARLIE_DID,
+            timeSec: 1_700_000_000,
+            partition: { kind: "space" },
+            deltas: [
+              {
+                relationId: 1,
+                tuple: {
+                  ...rawNoIssuer,
+                  encodedBytes: encodeBinaryTuple(
+                    rawNoIssuer,
+                    recordsSchema.columns,
+                  ),
+                },
+                weight: 1,
+              },
+            ],
+            stagedOutboxIntents: [],
+          });
 
-          // `adminMetaCheck`: Alice (host) succeeds; Bob fails even if spoofing callerIntegAtoms.
-          expect(
-            roomRuntime.dispatchHandler("retitleAsAdmin", {
-              callerDid: ALICE_DID,
-              args: { key: "title", title: "Official Board" },
-            }).returnValue,
-          ).toBe("Official Board");
+          // Uncleared caller Charlie sees `caller_has_clearance(1) === false` and
+          // `relation_keys` ONLY enumerates `"rec-public-a"` (confidential rows withheld!).
+          const unclearedCounters = createWorkCounters();
+          const unclearedScan = runtime.dispatchHandler("scanByPrefix", {
+            callerDid: CHARLIE_DID,
+            args: { prefix: "rec-" },
+            counters: unclearedCounters,
+          });
+          expect(unclearedScan.returnValue).toBe("public:rec-public-a");
+          expect(unclearedCounters.indexSeeks).toBeGreaterThanOrEqual(1);
 
+          // Cleared caller Alice (`["team-eng"]`) sees `caller_has_clearance(1) === true`
+          // and `relation_keys` enumerates all UTF-8 sorted `"rec-*"` keys!
+          const clearedScan = runtime.dispatchHandler("scanByPrefix", {
+            callerDid: ALICE_DID,
+            callerClearanceAtoms: ["team-eng"],
+            args: { prefix: "rec-" },
+          });
+          expect(clearedScan.returnValue).toBe(
+            "cleared:rec-admin\nrec-public-a\nrec-secret-b",
+          );
+
+          // `tuple_author_did` resolves hydrated `CHARLIE_DID` on `"rec-public-a"` AND
+          // `ALICE_DID` on `foreignSource` `wishedProfiles`, plus `relation_keys` on `foreignSource`.
+          const authorRes = runtime.dispatchHandler("inspectAuthorsAndWish", {
+            callerDid: ALICE_DID,
+            args: { recordKey: "rec-public-a" },
+          });
+          expect(authorRes.returnValue).toBe(
+            `${CHARLIE_DID}|${ALICE_DID}|${ALICE_DID}`,
+          );
+
+          // Bob lacks a `wishedProfiles` entry in the companion profile space.
           expect(() =>
-            roomRuntime.dispatchHandler("retitleAsAdmin", {
+            runtime.dispatchHandler("inspectAuthorsAndWish", {
               callerDid: BOB_DID,
-              args: { key: "title", title: "Hijacked Board" },
-              callerIntegAtoms: ["IsAdmin"],
+              args: { recordKey: "rec-public-a" },
             })
-          ).toThrow("CFC_INTEGRITY_FLOOR_UNMET");
+          ).toThrow("PROFILE_MISSING");
 
-          // `requiredIntegFloor`: requires explicit Loom external-identity integrity atom.
+          // Writing to a `foreignSource` relation fails closed with `CFC_FOREIGN_WRITE_FORBIDDEN`.
+          const seqBeforeForeignWrite = runtime.tupleStore.headSeq();
           expect(() =>
-            roomRuntime.dispatchHandler("mintVerifiedBadge", {
+            runtime.dispatchHandler("illegalForeignWrite", {
               callerDid: ALICE_DID,
-              args: { principalDid: ALICE_DID, badge: "gh:alice" },
+              args: { principalDid: ALICE_DID, name: "Overwrite Foreign" },
             })
-          ).toThrow("CFC_INTEGRITY_FLOOR_UNMET");
-
-          expect(
-            roomRuntime.dispatchHandler("mintVerifiedBadge", {
-              callerDid: VERIFIER_DID,
-              args: { principalDid: ALICE_DID, badge: "gh:alice" },
-              callerIntegAtoms: ["cfc-loom-verified-external-identity"],
-            }).returnValue,
-          ).toBe("gh:alice");
+          ).toThrow("CFC_FOREIGN_WRITE_FORBIDDEN");
+          expect(runtime.tupleStore.headSeq()).toBe(seqBeforeForeignWrite);
         } finally {
-          roomRuntime.close();
+          runtime.close();
           profileRuntime.close();
         }
       });
     });
 
     describe("queryView()", () => {
-      it("executes WASM `filter`, `map_project` (`MakeTuple`), `top_k`, and `left_aspect_join` views with companion profile resolution and per-slot `profileFace` integrity filtering", async () => {
+      it("executes WASM `filter`, `map_project` (`MakeTuple`), `top_k`, `left_join` over `foreignSource` wished relations, and `left_aspect_join` views", async () => {
         const profileRuntime = await PlanBundleRuntime.create({
           bundle: buildProfileBundle(),
           spaceDid: "did:key:space:profiles-view-test",
@@ -1037,11 +1193,42 @@ describe("PlanBundleRuntime", () => {
           },
         };
 
+        const wishedProfilesSchema: RelationSchema = {
+          relationId: 3,
+          descriptorId: 1,
+          name: "wishedProfiles",
+          tableKind: "relation",
+          primaryKeyFieldUids: [1],
+          columns: [
+            col(0, "principalDid", "utf8"),
+            col(1, "name", "utf8"),
+            col(2, "avatar", "utf8", true),
+          ],
+          skipPolicy: "audited",
+          sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
+          announcedAcrossSpaces: false,
+          writeAuthorizedPrincipals: [],
+          foreignSource: {
+            spaceAlias: "profile",
+            viewName: "profiles",
+          },
+        };
+
         const projectedColumns: readonly ColumnDescriptor[] = [
           col(0, "id", "utf8"),
           col(1, "authorDid", "utf8"),
           col(2, "headline", "utf8"),
           col(3, "boostedVotes", "i64"),
+        ];
+
+        const joinedTopColumns: readonly ColumnDescriptor[] = [
+          col(0, "id", "utf8"),
+          col(1, "authorDid", "utf8"),
+          col(2, "headline", "utf8"),
+          col(3, "boostedVotes", "i64"),
+          col(4, "profilePrincipalDid", "utf8", true),
+          col(5, "authorName", "utf8"),
+          col(6, "authorAvatar", "utf8", true),
         ];
 
         const filterOpenFn: TypedSsaFunction = {
@@ -1161,9 +1348,11 @@ describe("PlanBundleRuntime", () => {
 
         const topicsBundle = makeBaseBundle({
           patternName: "TopicsWasmIvmSpace",
-          relations: [topicsSchema, crossrefsSchema],
+          wishBindings: [{ alias: "profile", query: "#profile" }],
+          relations: [topicsSchema, crossrefsSchema, wishedProfilesSchema],
           operators: [
             { kind: "scan", operatorId: "op_scan", relationId: 1 },
+            { kind: "scan", operatorId: "op_scan_profiles", relationId: 3 },
             {
               kind: "filter",
               operatorId: "op_filter",
@@ -1177,9 +1366,18 @@ describe("PlanBundleRuntime", () => {
               projectFn: "fn_project_topic_summary",
             },
             {
+              kind: "left_join",
+              operatorId: "op_join_author",
+              leftInputId: "op_project",
+              rightInputId: "op_scan_profiles",
+              leftKeySlot: 1,
+              rightKeySlot: 0,
+              rightColumnDefaults: [null, "Anonymous", null],
+            },
+            {
               kind: "top_k",
               operatorId: "op_topk",
-              inputId: "op_project",
+              inputId: "op_join_author",
               orderBySlot: 3,
               direction: "desc",
               limit: 2,
@@ -1219,10 +1417,8 @@ describe("PlanBundleRuntime", () => {
               name: "topOpenTopics",
               rootOperatorId: "op_topk",
               baseRelationId: 1,
-              outputColumns: projectedColumns,
-              companionProfileSlots: [
-                { didOrCapSlot: 1, targetPrefix: "author" },
-              ],
+              outputColumns: joinedTopColumns,
+              keyLookupSlot: 0,
             },
             {
               name: "openTopicByKey",
@@ -1263,7 +1459,7 @@ describe("PlanBundleRuntime", () => {
           ]);
 
           // Updating `name` only (`avatar` omitted -> unchanged) preserves Bob's
-          // `integId` on `avatar`, so `verifyOwnerSlotIntegrity` filters `avatar` to `null`!
+          // `integId` on `avatar`, so `verifyOwnerSlotIntegrity` filters `avatar` to `null`.
           profileRuntime.dispatchHandler("editProfile", {
             callerDid: ALICE_DID,
             args: { name: "Alice Chen" },
@@ -1304,8 +1500,8 @@ describe("PlanBundleRuntime", () => {
             {
               relation: "topics",
               primaryKey: "topic-1",
-              values: ["topic-1", cap1, ALICE_DID, "WASM SsaVm", "open", 20n],
-              actorDid: ALICE_DID,
+              values: ["topic-1", cap1, CHARLIE_DID, "WASM SsaVm", "open", 20n],
+              actorDid: CHARLIE_DID,
             },
             {
               relation: "topics",
@@ -1347,8 +1543,8 @@ describe("PlanBundleRuntime", () => {
           expect(topRes.status).toBe("ok");
           expect(topRes.demandState).toBe("Maintained");
           expect(topRes.records.length).toBe(2);
-          // `topic-2` (closed) filtered out in WASM; `topic-3` (150) > `topic-1` (120, earlier opIdx than topic-4);
-          // `companionProfileSlots` resolved `authorName` ("Alice Chen") and filtered spoofed `authorAvatar` to `null`!
+          // `topic-3` joins Alice's wished profile (`authorName: "Alice Chen"`, spoofed `authorAvatar: null`);
+          // `topic-1` (authored by unprofiled Charlie) falls back to `left_join` default `"Anonymous"`.
           expect(topRes.records[0]).toMatchObject({
             id: "topic-3",
             headline: "[OPEN] Demand IVM",
@@ -1360,13 +1556,22 @@ describe("PlanBundleRuntime", () => {
             id: "topic-1",
             headline: "[OPEN] WASM SsaVm",
             boostedVotes: 120n,
+            authorName: "Anonymous",
+            authorAvatar: null,
           });
 
-          // Subsequent pull with unchanged frontier hits the `Maintained` cache.
+          // Subsequent pull with unchanged local and remote frontiers hits the `Maintained` cache.
           const cachedTopRes = topicsRuntime.queryView("topOpenTopics", {
             viewerDid: BOB_DID,
           });
           expect(cachedTopRes.frontierHit).toBe(true);
+
+          // Keyed post-filter lookup works on non-linear `left_join -> top_k` views too.
+          const keyedJoinLookup = topicsRuntime.queryView("topOpenTopics", {
+            viewerDid: BOB_DID,
+            lookupKey: "topic-1",
+          });
+          expect(keyedJoinLookup.records.map((r) => r.id)).toEqual(["topic-1"]);
 
           // `O(1)` Magic-Sets point lookup on `openTopicByKey`.
           const pointCounters = createWorkCounters();
@@ -1412,7 +1617,6 @@ describe("PlanBundleRuntime", () => {
             "Depends on WASM SsaVm kernel",
           ]);
           expect(topic1Row?.aspectMatches?.[0]?.issuerDid).toBe(BOB_DID);
-          // Outgoing subject `topic-3` is NOT falsely matched as a target in `refin`!
           expect(topic3Row?.aspectMatches).toEqual([]);
         } finally {
           topicsRuntime.close();
@@ -1420,7 +1624,297 @@ describe("PlanBundleRuntime", () => {
         }
       });
 
-      it("isolates `recipientPrincipalSlot` per-user `.uhot` partitions, enforces `confidentialityAtomsById` clearances, and hydrates integrity claims across cold SQLite restarts", async () => {
+      it("evaluates parameterized views with `tzOffsetMin` IANA timezone bindings, `viewerDid`, and multi-measure `aggregate` operators", async () => {
+        const winterEpochMs = Date.UTC(2026, 0, 15, 2, 30, 0);
+        expect(computeTimeZoneOffsetMinutes(winterEpochMs, "UTC")).toBe(0);
+        expect(
+          computeTimeZoneOffsetMinutes(winterEpochMs, "Asia/Tokyo"),
+        ).toBe(540);
+        expect(
+          computeTimeZoneOffsetMinutes(winterEpochMs, "America/Los_Angeles"),
+        ).toBe(-480);
+        expect(
+          computeTimeZoneOffsetMinutes(winterEpochMs, "Invalid/Zone"),
+        ).toBe(0);
+
+        const eventsSchema: RelationSchema = {
+          relationId: 1,
+          descriptorId: 1,
+          name: "events",
+          tableKind: "relation",
+          primaryKeyFieldUids: [1],
+          columns: [
+            col(0, "eventId", "utf8"),
+            col(1, "ownerDid", "utf8"),
+            col(2, "epochMinUtc", "i64"),
+            col(3, "points", "i64"),
+            col(4, "venue", "utf8"),
+          ],
+          skipPolicy: "audited",
+          sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
+          announcedAcrossSpaces: false,
+          writeAuthorizedPrincipals: ["*"],
+        };
+
+        // Filter events matching `viewerDid` and `points >= minPoints`.
+        const filterViewerMinPointsFn: TypedSsaFunction = {
+          name: "fn_filter_viewer_min_points",
+          role: "kernel",
+          paramTypes: ["tuple", "utf8", "i64", "i64"],
+          returnType: "bool",
+          registerCount: 8,
+          maxFuel: 150,
+          declaredReadRelations: [],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "tuple" },
+            { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" }, // viewerDid
+            { op: "load_arg", dst: 2, argIndex: 3, expectedType: "i64" }, // minPoints
+            {
+              op: "tuple_get",
+              dst: 3,
+              tupleReg: 0,
+              slotId: 1,
+              expectedType: "utf8",
+            },
+            {
+              op: "tuple_get",
+              dst: 4,
+              tupleReg: 0,
+              slotId: 3,
+              expectedType: "i64",
+            },
+            { op: "eq", dst: 5, lhs: 3, rhs: 1 },
+            { op: "le_i64", dst: 6, lhs: 2, rhs: 4 },
+            { op: "and_bool", dst: 7, lhs: 5, rhs: 6 },
+            { op: "ret", src: 7 },
+          ],
+        };
+
+        // Project `(eventId, localDayIndex, points, venue)` using `tzOffsetMin`.
+        const projectLocalDayFn: TypedSsaFunction = {
+          name: "fn_project_local_day",
+          role: "kernel",
+          paramTypes: ["tuple", "utf8", "i64", "i64"],
+          returnType: "tuple",
+          registerCount: 9,
+          maxFuel: 150,
+          declaredReadRelations: [],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "tuple" },
+            { op: "load_arg", dst: 1, argIndex: 2, expectedType: "i64" }, // tzOffsetMin
+            {
+              op: "tuple_get",
+              dst: 2,
+              tupleReg: 0,
+              slotId: 0,
+              expectedType: "utf8",
+            },
+            {
+              op: "tuple_get",
+              dst: 3,
+              tupleReg: 0,
+              slotId: 2,
+              expectedType: "i64",
+            },
+            {
+              op: "tuple_get",
+              dst: 4,
+              tupleReg: 0,
+              slotId: 3,
+              expectedType: "i64",
+            },
+            {
+              op: "tuple_get",
+              dst: 5,
+              tupleReg: 0,
+              slotId: 4,
+              expectedType: "utf8",
+            },
+            { op: "add_i64", dst: 6, lhs: 3, rhs: 1 },
+            { op: "const_i64", dst: 7, value: 1440n },
+            { op: "div_i64", dst: 8, lhs: 6, rhs: 7 },
+            {
+              op: "make_tuple",
+              dst: 0,
+              relationId: 1,
+              keyReg: 2,
+              slotValues: [
+                { slotId: 0, reg: 2 },
+                { slotId: 1, reg: 8 },
+                { slotId: 2, reg: 4 },
+                { slotId: 3, reg: 5 },
+              ],
+            },
+            { op: "ret", src: 0 },
+          ],
+        };
+
+        const viewParams = [
+          {
+            name: "viewerDid",
+            kind: "utf8" as const,
+            optional: false,
+            systemBinding: "viewerDid" as const,
+          },
+          {
+            name: "tzOffsetMin",
+            kind: "i64" as const,
+            optional: false,
+            systemBinding: "tzOffsetMin" as const,
+          },
+          {
+            name: "minPoints",
+            kind: "i64" as const,
+            optional: false,
+          },
+        ];
+
+        const bundle = makeBaseBundle({
+          patternName: "TimezoneAggregateSpace",
+          relations: [eventsSchema],
+          operators: [
+            { kind: "scan", operatorId: "op_scan", relationId: 1 },
+            {
+              kind: "filter",
+              operatorId: "op_filter",
+              inputId: "op_scan",
+              predicateFn: "fn_filter_viewer_min_points",
+            },
+            {
+              kind: "map_project",
+              operatorId: "op_day",
+              inputId: "op_filter",
+              projectFn: "fn_project_local_day",
+            },
+            {
+              kind: "aggregate",
+              operatorId: "op_agg",
+              inputId: "op_day",
+              groupBySlots: [1],
+              aggKind: "count",
+              measures: [
+                { name: "visitCount", kind: "count" },
+                { name: "totalPoints", kind: "sum_i64", valueSlot: 2 },
+                { name: "minPoints", kind: "min_i64", valueSlot: 2 },
+                { name: "maxPoints", kind: "max_i64", valueSlot: 2 },
+                {
+                  name: "venues",
+                  kind: "string_agg",
+                  valueSlot: 3,
+                  separator: " | ",
+                  distinct: true,
+                },
+              ],
+              rowMode: "cleared",
+            },
+          ],
+          functions: [filterViewerMinPointsFn, projectLocalDayFn],
+          views: [
+            {
+              name: "dailyStats",
+              rootOperatorId: "op_agg",
+              baseRelationId: 1,
+              params: viewParams,
+              outputColumns: [
+                col(0, "localDay", "i64"),
+                col(1, "visitCount", "i64"),
+                col(2, "totalPoints", "i64"),
+                col(3, "minPoints", "i64"),
+                col(4, "maxPoints", "i64"),
+                col(5, "venues", "utf8"),
+              ],
+            },
+          ],
+        });
+
+        const runtime = await PlanBundleRuntime.create({
+          bundle,
+          nowMs: winterEpochMs,
+        });
+        try {
+          // Day 10 at 02:00 UTC (`14_520` min) and Day 10 at 20:00 UTC (`15_600` min).
+          runtime.seedTuples([
+            {
+              relation: "events",
+              primaryKey: "e1",
+              values: ["e1", ALICE_DID, 14_520n, 30n, "Ramen House"],
+              actorDid: ALICE_DID,
+            },
+            {
+              relation: "events",
+              primaryKey: "e2",
+              values: ["e2", ALICE_DID, 15_600n, 50n, "Taco Stand"],
+              actorDid: ALICE_DID,
+            },
+            {
+              relation: "events",
+              primaryKey: "e3",
+              values: ["e3", ALICE_DID, 15_610n, 5n, "Low Score Cafe"],
+              actorDid: ALICE_DID,
+            },
+            {
+              relation: "events",
+              primaryKey: "e4",
+              values: ["e4", BOB_DID, 15_600n, 90n, "Bob Bistro"],
+              actorDid: BOB_DID,
+            },
+          ]);
+
+          // In UTC (`tzOffsetMin = 0`), both `e1` and `e2` fall on `localDay = 10` (`e3` < 10 filtered out; `e4` is Bob's).
+          const utcStats = runtime.queryView("dailyStats", {
+            viewerDid: ALICE_DID,
+            timeZone: "UTC",
+            params: { minPoints: 10 },
+          });
+          expect(utcStats.status).toBe("ok");
+          expect(utcStats.records).toEqual([
+            {
+              localDay: 10n,
+              visitCount: 2n,
+              totalPoints: 80n,
+              minPoints: 30n,
+              maxPoints: 50n,
+              venues: "Ramen House | Taco Stand",
+            },
+          ]);
+
+          // In `"America/Los_Angeles"` (`tzOffsetMin = -480`), `e1` (`02:00 UTC` -> prev day `18:00 PST`)
+          // shifts to `localDay = 9`, splitting into two day groups!
+          const laStats = runtime.queryView("dailyStats", {
+            viewerDid: ALICE_DID,
+            timeZone: "America/Los_Angeles",
+            params: { minPoints: 10 },
+          });
+          expect(laStats.status).toBe("ok");
+          const sortedLa = [...laStats.records].sort(
+            (a, b) => Number(a.localDay) - Number(b.localDay),
+          );
+          expect(sortedLa).toEqual([
+            {
+              localDay: 9n,
+              visitCount: 1n,
+              totalPoints: 30n,
+              minPoints: 30n,
+              maxPoints: 30n,
+              venues: "Ramen House",
+            },
+            {
+              localDay: 10n,
+              visitCount: 1n,
+              totalPoints: 50n,
+              minPoints: 50n,
+              maxPoints: 50n,
+              venues: "Taco Stand",
+            },
+          ]);
+        } finally {
+          runtime.close();
+        }
+      });
+
+      it("isolates `recipientPrincipalSlot` per-user `.uhot` partitions, enforces `confClasses` clearances, and hydrates integrity claims across cold SQLite restarts", async () => {
         const tempDir = await Deno.makeTempDir({
           prefix: "plan-bundle-runtime-test-",
         });
@@ -1496,6 +1990,7 @@ describe("PlanBundleRuntime", () => {
 
         const bundle = makeBaseBundle({
           patternName: "IsolatedPartitionsSpace",
+          confClasses: [{ id: 1, atoms: ["team-eng"] }],
           relations: [inboxSchema, docsSchema],
           operators: [
             { kind: "scan", operatorId: "scan_inbox", relationId: 1 },
@@ -1539,23 +2034,19 @@ describe("PlanBundleRuntime", () => {
           bundle,
           spaceDid: "did:key:space:persist-test",
           dbPath,
-          confidentialityAtomsById: { 1: ["team-eng"] },
         });
         try {
-          // Deliver offer from Alice to Bob -> routes exclusively to Bob's `.uhot` partition!
           runtime1.dispatchHandler("sendOffer", {
             callerDid: ALICE_DID,
             args: {
               offerId: "offer-1",
               toDid: BOB_DID,
-              title: "Join FabriChat Room",
+              title: "Join Workspace Room",
             },
           });
           expect(runtime1.tupleStore.headSeq()).toBe(0);
           expect(runtime1.tupleStore.userHeadSeq(BOB_DID)).toBe(1);
 
-          // Bob sees the offer; Alice and anonymous viewers see 0 offers;
-          // Alice attempting to pass `includeUserPartitionDid: BOB_DID` is refused!
           expect(
             runtime1.queryView("myInbox", { viewerDid: BOB_DID }).records,
           ).toEqual([
@@ -1563,7 +2054,7 @@ describe("PlanBundleRuntime", () => {
               offerId: "offer-1",
               fromDid: ALICE_DID,
               toDid: BOB_DID,
-              title: "Join FabriChat Room",
+              title: "Join Workspace Room",
             },
           ]);
           expect(
@@ -1582,7 +2073,6 @@ describe("PlanBundleRuntime", () => {
             })
           ).toThrow("CFC_USER_PARTITION_ISOLATION");
 
-          // Seed a `team-eng` (`confId: 1`) doc and a public (`confId: 0`) doc.
           runtime1.seedTuples([
             {
               relation: "docs",
@@ -1600,8 +2090,6 @@ describe("PlanBundleRuntime", () => {
             },
           ]);
 
-          // Note: `docsSchema` has `sharedPartitionMaxExistenceConfId: 1`, so
-          // default row `declaredConfId` is 1 unless cleared with `["team-eng"]`.
           expect(
             runtime1.queryView("teamDocs", {
               viewerDid: CHARLIE_DID,
@@ -1622,12 +2110,11 @@ describe("PlanBundleRuntime", () => {
           runtime1.close();
         }
 
-        // Reopen the same on-disk SQLite DB with a brand-new `SplitCfcEngine`!
+        // Reopen the same on-disk SQLite DB relying purely on declarative `bundle.confClasses`.
         const runtime2 = await PlanBundleRuntime.create({
           bundle,
           spaceDid: "did:key:space:persist-test",
           dbPath,
-          confidentialityAtomsById: { 1: ["team-eng"] },
         });
         try {
           expect(runtime2.tupleStore.headSeq()).toBeGreaterThan(0);

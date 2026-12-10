@@ -2646,14 +2646,20 @@ export class MmrSlottedTupleStore implements TupleStore {
     }
 
     let offset = 0;
+    let truncatedAtOffset: number | undefined;
     let prevHash: Uint8Array = this.#lastFrameHash.slice();
     while (offset < tailBytes.length) {
-      const { frame, nextOffset } = decodeWalFrame(
+      const outcome = decodeWalFrame(
         tailBytes,
         offset,
         prevHash,
         this.#enclaveKey,
       );
+      if (outcome.kind === "truncated_tail") {
+        truncatedAtOffset = offset;
+        break;
+      }
+      const { frame, nextOffset } = outcome;
       prevHash = frame.frameHash;
       offset = nextOffset;
       if (frame.walSeq <= this.#appliedCheckpointSeq) {
@@ -2664,6 +2670,12 @@ export class MmrSlottedTupleStore implements TupleStore {
         frame.committedSeq,
         frame.walSeq,
         frame.frameHash,
+      );
+    }
+    if (truncatedAtOffset !== undefined) {
+      Deno.truncateSync(
+        this.#walPath,
+        this.#appliedCheckpointWalOffset + truncatedAtOffset,
       );
     }
   }
@@ -3224,14 +3236,22 @@ function buildWalFrame(
   return { frameBytes, frameHash };
 }
 
+type WalFrameDecodeOutcome =
+  | {
+    readonly kind: "frame";
+    readonly frame: DecodedWalFrame;
+    readonly nextOffset: number;
+  }
+  | { readonly kind: "truncated_tail" };
+
 function decodeWalFrame(
   walBytes: Uint8Array,
   offset: number,
   expectedPrevHash: Uint8Array,
   enclaveKey: Uint8Array | undefined,
-): { readonly frame: DecodedWalFrame; readonly nextOffset: number } {
+): WalFrameDecodeOutcome {
   if (offset + WAL_HEADER_BYTES > walBytes.length) {
-    throw new Error(`Truncated WAL frame header at offset ${offset}`);
+    return { kind: "truncated_tail" };
   }
   const header = walBytes.subarray(offset, offset + WAL_HEADER_BYTES);
   if (
@@ -3263,7 +3283,7 @@ function decodeWalFrame(
   }
   const payloadEnd = offset + WAL_HEADER_BYTES + payloadLen;
   if (payloadEnd > walBytes.length) {
-    throw new Error(`Truncated WAL payload at walSeq=${walSeq}`);
+    return { kind: "truncated_tail" };
   }
   const payload = walBytes.subarray(offset + WAL_HEADER_BYTES, payloadEnd);
   const payloadHash = blake3(payload, { dkLen: 32 });
@@ -3274,6 +3294,7 @@ function decodeWalFrame(
     dkLen: 32,
   });
   return {
+    kind: "frame",
     frame: {
       partitionKind: partCode === 0 ? "space" : "user",
       walSeq,

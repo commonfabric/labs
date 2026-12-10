@@ -18,16 +18,16 @@ import {
   EMPTY_INTEG_ID,
   PUBLIC_CONF_ID,
   SplitCfcEngine,
-} from "../cfc/mod.ts";
+} from "../src/cfc/mod.ts";
 import {
   CoHostedActorPool,
   FederatedMesh,
   FederatedServerNode,
   SimulatedRttTransport,
   SpaceActor,
-} from "../federation/mod.ts";
-import { AutonomousRuleEngine } from "../ivm/mod.ts";
-import { SqliteTupleStore } from "../store/mod.ts";
+} from "../src/federation/mod.ts";
+import { AutonomousRuleEngine } from "../src/ivm/mod.ts";
+import { SqliteTupleStore } from "../src/store/mod.ts";
 import {
   type CapabilityRef,
   type ConfClassId,
@@ -38,8 +38,8 @@ import {
   type SeqNo,
   type StoredTuple,
   type TypedSsaFunction,
-} from "../types.ts";
-import { encodeBinaryTuple } from "../vm/mod.ts";
+} from "../src/types.ts";
+import { encodeBinaryTuple } from "../src/vm/mod.ts";
 
 const ALICE = "did:key:z6MkSliceDAlice";
 const BOB = "did:key:z6MkSliceDBob";

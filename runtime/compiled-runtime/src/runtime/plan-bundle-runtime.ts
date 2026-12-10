@@ -2,14 +2,16 @@
  * Pattern-agnostic runtime engine (`PlanBundleRuntime`) executing ahead-of-time
  * compiled `PlanBundle` artifacts with zero privileged host pattern code:
  * load-time WASM verification, `<TrustedSurface>` attestation and `< 50 µs`
- * point-witness verification, declarative CFC access and integrity gates,
- * Safe-Rust `.wasm` `SsaVm` handler execution with `O(1)` `tupleResolver`
- * lookups, `DemandIvmEngine` `.wasm` view evaluation, and atomic WAL commits.
+ * point-witness verification, declarative CFC confidentiality/integrity gates,
+ * Safe-Rust `.wasm` `SsaVm` handler execution with `O(1)` `tupleResolver` and
+ * clearance-filtered `relationKeysResolver` lookups, cross-space `wish`
+ * `foreignSource` projection, `DemandIvmEngine` `.wasm` view evaluation, and
+ * atomic WAL commits.
  */
 
 import type { CfcAtom } from "@commonfabric/api/cfc";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
-import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { utf8Compare } from "@commonfabric/text/utf8";
 
 import {
   type ActorContext,
@@ -17,7 +19,6 @@ import {
   type BoundaryProfile,
   createRowLabelHeader,
   EMPTY_INTEG_ID,
-  type IntegRecordTable,
   PUBLIC_CONF_ID,
   SplitCfcEngine,
 } from "../cfc/mod.ts";
@@ -29,6 +30,7 @@ import {
   StatementUniverseManager,
   type ViewDefinition,
   type ViewOutputRow,
+  type ViewPullOptions,
 } from "../ivm/mod.ts";
 import { SqliteTupleStore } from "../store/mod.ts";
 import {
@@ -72,9 +74,15 @@ import {
   encodeBinaryTuple,
   isCapabilityRef,
   type VmLatticeConfig,
+  type VmRelationKeyScanResult,
   type VmSidecarValue,
   WasmCoreEngine,
 } from "../vm/mod.ts";
+import {
+  authoredByAtom,
+  readPrincipalClaimFromInteg,
+  representsPrincipalAtom,
+} from "./entity-id.ts";
 
 const SEED_WAVE_CHUNK_SIZE = 512;
 
@@ -151,7 +159,8 @@ export interface PlanBundleRuntimeOptions {
 
   /**
    * Optional mapping from declarative `ConfClassId` (`>= 1`) to confidentiality
-   * atom strings interned into `cfcEngine.confInterner` at load time.
+   * atom strings interned into `cfcEngine.confInterner` at load time,
+   * supplementing or overriding `bundle.confClasses`.
    */
   readonly confidentialityAtomsById?: Readonly<
     Record<number, readonly string[]>
@@ -171,6 +180,12 @@ export interface DispatchHandlerInput {
 
   /** Optional execution timestamp in milliseconds. */
   readonly nowMs?: number;
+
+  /** Optional IANA timezone identifier for `tzOffsetMin` system bindings. */
+  readonly timeZone?: string;
+
+  /** Optional explicit UTC offset in minutes overriding `timeZone`. */
+  readonly tzOffsetMin?: number;
 
   /** Optional deterministic event identifier for `seeded_rand_u64` / `mint_cap`. */
   readonly eventId?: string;
@@ -231,6 +246,15 @@ export interface QueryViewInput {
 
   /** Quantized viewer timezone bucket (`"UTC"` by default). */
   readonly viewerTzBucket?: string;
+
+  /** Named parameter bindings aligned with `ViewManifest.params`. */
+  readonly params?: Readonly<Record<string, ScalarValue>>;
+
+  /** Optional IANA timezone identifier for `tzOffsetMin` system bindings. */
+  readonly timeZone?: string;
+
+  /** Optional explicit UTC offset in minutes overriding `timeZone`. */
+  readonly tzOffsetMin?: number;
 
   /** Optional point-lookup key for keyed view queries. */
   readonly lookupKey?: string;
@@ -401,71 +425,69 @@ interface CachedVmLattice {
   readonly config: VmLatticeConfig;
 }
 
-/** Constructs the canonical `authored-by` kernel integrity claim atom. */
-function authoredByAtom(principalDid: string): CfcAtom {
-  return {
-    kind: "authored-by",
-    subject: principalDid,
-  };
-}
-
-/** Constructs the canonical `represents-principal` kernel integrity claim atom. */
-function representsPrincipalAtom(principalDid: string): CfcAtom {
-  return {
-    kind: "represents-principal",
-    subject: principalDid,
-  };
-}
-
-/** Constructs an `is-admin` kernel integrity claim atom scoped to `spaceDid`. */
-function isAdminAtom(spaceDid: string, hostPrincipalDid: string): CfcAtom {
-  return {
-    kind: "is-admin",
-    space: spaceDid,
-    subject: hostPrincipalDid,
-  };
-}
-
 /**
- * Extracts the unique principal `subject` of a two-key `{ kind, subject }`
- * integrity claim atom from `integTable.atomsOf(integId)`, or `undefined`.
+ * Computes the signed local-minus-UTC offset in minutes at `epochMs` for an
+ * IANA `timeZone` identifier (`-480` for `"America/Los_Angeles"` in winter,
+ * `540` for `"Asia/Tokyo"`, `0` for `"UTC"` or unrecognized identifiers).
  */
-function readPrincipalClaimFromInteg(
-  integTable: IntegRecordTable,
-  integId: IntegRecordId,
-  kind: "authored-by" | "represents-principal",
-): string | undefined {
-  if (integId === EMPTY_INTEG_ID) {
-    return undefined;
+export function computeTimeZoneOffsetMinutes(
+  epochMs: number,
+  timeZone: string | undefined,
+): number {
+  if (
+    timeZone === undefined ||
+    timeZone.length === 0 ||
+    timeZone === "UTC" ||
+    timeZone === "Etc/UTC" ||
+    timeZone === "Z"
+  ) {
+    return 0;
   }
-  let matchedSubject: string | undefined;
-  for (const atom of integTable.atomsOf(integId)) {
-    if (!isObjectNotArray(atom)) {
-      continue;
-    }
-    if (Object.keys(atom).length !== 2) {
-      continue;
-    }
-    if (
-      atom.kind === kind &&
-      typeof atom.subject === "string" &&
-      atom.subject.length > 0
-    ) {
-      if (matchedSubject !== undefined && matchedSubject !== atom.subject) {
-        return undefined;
+  try {
+    const truncatedMs = Math.floor(epochMs / 1000) * 1000;
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(truncatedMs));
+    let year = 1970;
+    let month = 1;
+    let day = 1;
+    let hour = 0;
+    let minute = 0;
+    let second = 0;
+    for (const part of parts) {
+      switch (part.type) {
+        case "year":
+          year = Number(part.value);
+          break;
+        case "month":
+          month = Number(part.value);
+          break;
+        case "day":
+          day = Number(part.value);
+          break;
+        case "hour":
+          hour = Number(part.value) % 24;
+          break;
+        case "minute":
+          minute = Number(part.value);
+          break;
+        case "second":
+          second = Number(part.value);
+          break;
       }
-      matchedSubject = atom.subject;
     }
+    const localAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+    return Math.round((localAsUtcMs - truncatedMs) / 60_000);
+  } catch {
+    return 0;
   }
-  return matchedSubject;
-}
-
-/** Maps a room/space access level string to its monotonic numeric rank. */
-function accessLevelRank(level: ScalarValue | undefined): number {
-  if (level === "OWNER") return 3;
-  if (level === "WRITE") return 2;
-  if (level === "READ") return 1;
-  return 0;
 }
 
 /** Maps an SSA capability parameter type to its corresponding capability right. */
@@ -493,6 +515,44 @@ function extractPrincipalDid(
     return value.handleId;
   }
   return undefined;
+}
+
+/** Coerces a caller-supplied scalar to match `expectedKind` when compatible. */
+function coerceScalarForKind(
+  candidate: ScalarValue,
+  expectedKind: SsaValueType,
+): ScalarValue {
+  if (expectedKind === "i64") {
+    if (typeof candidate === "number" && Number.isInteger(candidate)) {
+      return BigInt(candidate);
+    }
+    if (typeof candidate === "string" && /^-?\d+$/.test(candidate.trim())) {
+      return BigInt(candidate.trim());
+    }
+  } else if (expectedKind === "f64") {
+    if (typeof candidate === "bigint") {
+      return Number(candidate);
+    }
+    if (
+      typeof candidate === "string" &&
+      candidate.trim().length > 0 &&
+      Number.isFinite(Number(candidate))
+    ) {
+      return Number(candidate);
+    }
+  } else if (expectedKind === "bool") {
+    if (candidate === "true") return true;
+    if (candidate === "false") return false;
+  } else if (expectedKind === "utf8") {
+    if (
+      typeof candidate === "number" ||
+      typeof candidate === "bigint" ||
+      typeof candidate === "boolean"
+    ) {
+      return String(candidate);
+    }
+  }
+  return candidate;
 }
 
 /** Compares two `ScalarValue`s structurally, handling `Uint8Array` and `bigint`. */
@@ -524,25 +584,6 @@ function isPositionalValues(
   values: readonly ScalarValue[] | Readonly<Record<string, ScalarValue>>,
 ): values is readonly ScalarValue[] {
   return Array.isArray(values);
-}
-
-/** Formats a companion column name under `targetPrefix`. */
-function formatCompanionColumnKey(
-  targetPrefix: string,
-  columnName: string,
-): string {
-  if (targetPrefix.length === 0) {
-    return columnName;
-  }
-  if (
-    targetPrefix.endsWith("_") ||
-    targetPrefix.endsWith(".") ||
-    targetPrefix.endsWith(":")
-  ) {
-    return `${targetPrefix}${columnName}`;
-  }
-  const head = columnName.charAt(0).toUpperCase();
-  return `${targetPrefix}${head}${columnName.slice(1)}`;
 }
 
 /** Collects the upstream `GraphOperator` DAG reachable from `rootOperatorId`. */
@@ -578,6 +619,7 @@ function collectReachableOperators(
         visit(op.leftInputId);
         break;
       case "inner_join":
+      case "left_join":
         visit(op.leftInputId);
         visit(op.rightInputId);
         break;
@@ -638,6 +680,8 @@ export class PlanBundleRuntime {
   readonly #functionsByName = new Map<string, TypedSsaFunction>();
   readonly #handlersByName = new Map<string, HandlerManifest>();
   readonly #viewsByName = new Map<string, ViewManifest>();
+  readonly #foreignRelIdsByView = new Map<string, readonly RelationId[]>();
+  readonly #viewsUsingCallerClearance = new Set<string>();
   readonly #keyedViewIds = new Set<string>();
   readonly #trustedSurfacesById = new Map<string, UiSurfaceManifest>();
   readonly #confIdMap = new Map<ConfClassId, ConfClassId>([
@@ -732,14 +776,31 @@ export class PlanBundleRuntime {
         view.rootOperatorId,
       );
       const kernelNames = new Set<string>();
+      const foreignRelIdsSet = new Set<RelationId>();
+
       for (const op of viewOps) {
         if (op.kind === "filter") {
           kernelNames.add(op.predicateFn);
         } else if (op.kind === "map_project") {
           kernelNames.add(op.projectFn);
+        } else if (op.kind === "scan") {
+          if (
+            this.#relationsById.get(op.relationId)?.foreignSource !== undefined
+          ) {
+            foreignRelIdsSet.add(op.relationId);
+          }
+        } else if (op.kind === "left_aspect_join") {
+          if (
+            this.#relationsById.get(op.statementRelationId)?.foreignSource !==
+              undefined
+          ) {
+            foreignRelIdsSet.add(op.statementRelationId);
+          }
         }
       }
+
       const viewFns: TypedSsaFunction[] = [];
+      let usesCallerClearance = false;
       for (const fnName of kernelNames) {
         const fn = this.#functionsByName.get(fnName);
         if (fn === undefined) {
@@ -747,7 +808,24 @@ export class PlanBundleRuntime {
             `View ${view.name} references unknown TypedSsaFunction ${fnName}`,
           );
         }
-        viewFns.push(fn);
+        for (const relId of fn.declaredReadRelations) {
+          if (this.#relationsById.get(relId)?.foreignSource !== undefined) {
+            foreignRelIdsSet.add(relId);
+          }
+        }
+        if (
+          fn.instructions.some((inst) => inst.op === "caller_has_clearance")
+        ) {
+          usesCallerClearance = true;
+        }
+        viewFns.push(this.#remapFunctionConfIds(fn));
+      }
+
+      if (foreignRelIdsSet.size > 0) {
+        this.#foreignRelIdsByView.set(view.name, [...foreignRelIdsSet]);
+      }
+      if (usesCallerClearance) {
+        this.#viewsUsingCallerClearance.add(view.name);
       }
 
       this.#ivmEngine.registerView({
@@ -870,10 +948,11 @@ export class PlanBundleRuntime {
 
   /**
    * Dispatches a compiled handler by name: enforces `<TrustedSurface>`,
-   * declarative CFC access/integrity preconditions, executes the handler inside
-   * Safe-Rust `.wasm` `SsaVm` with `O(1)` `tupleResolver` point lookups, runs
-   * §8.10.2.1 commit verification, routes shared vs. per-user partitions, and
-   * commits deltas atomically to the WAL.
+   * declarative CFC clearance and integrity preconditions, executes the handler
+   * inside Safe-Rust `.wasm` `SsaVm` with `O(1)` `tupleResolver` and
+   * clearance-filtered `relationKeysResolver` lookups, runs §8.10.2.1 commit
+   * verification, routes shared vs. per-user partitions, and commits deltas
+   * atomically to the WAL.
    */
   dispatchHandler(
     handlerName: string,
@@ -894,6 +973,8 @@ export class PlanBundleRuntime {
 
     const nowMs = input.nowMs ?? this.#nowMs;
     const nowSec = Math.floor(nowMs / 1000);
+    const tzOffsetMin = input.tzOffsetMin ??
+      computeTimeZoneOffsetMinutes(nowMs, input.timeZone);
     const eventId = input.eventId ??
       `ev:${this.#bundle.patternName}:${handlerName}:${++this.#eventCounter}`;
     const counters = input.counters ?? createWorkCounters();
@@ -911,7 +992,7 @@ export class PlanBundleRuntime {
       );
     }
 
-    // Step 2: Declarative CFC & access preconditions.
+    // Step 2: Declarative CFC clearance, ownership, and integrity preconditions.
     if (manifest.ownerKeyParam !== undefined) {
       const providedOwner = verifiedBoundArgs[manifest.ownerKeyParam] ??
         rawArgs[manifest.ownerKeyParam];
@@ -928,31 +1009,30 @@ export class PlanBundleRuntime {
       }
     }
 
-    if (manifest.representsCallerCheck !== undefined) {
-      this.#verifyRepresentsCaller(
-        manifest.representsCallerCheck.companionProfileSpace,
-        input.callerDid,
-        counters,
+    const clearedConfIds = this.#computeClearedBundleConfIds(
+      input.callerDid,
+      input.callerClearanceAtoms,
+      nowSec,
+      counters,
+    );
+    if (
+      manifest.requiredClearanceConfId !== undefined &&
+      manifest.requiredClearanceConfId !== PUBLIC_CONF_ID
+    ) {
+      const requiredConfId = this.#resolveConfId(
+        manifest.requiredClearanceConfId,
       );
-    }
-
-    if (manifest.spaceAccessCheck !== undefined) {
-      this.#verifySpaceAccess(
-        manifest.spaceAccessCheck,
-        input.callerDid,
-        rawArgs,
-        verifiedBoundArgs,
-        counters,
-      );
+      if (!clearedConfIds.includes(requiredConfId)) {
+        throw new Error(
+          `CFC_CLEARANCE_DENIED: caller lacks required clearance for handler ${handlerName}`,
+        );
+      }
     }
 
     const callerIntegId = this.#buildAndVerifyCallerIntegrity(
       manifest,
-      func,
       input.callerDid,
       input.callerIntegAtoms,
-      nowSec,
-      counters,
     );
 
     if (manifest.authoredByTupleChecks !== undefined) {
@@ -970,6 +1050,8 @@ export class PlanBundleRuntime {
           keyStr,
           input.callerDid,
           counters,
+          input.callerClearanceAtoms,
+          nowMs,
         );
         const author = existing !== undefined
           ? this.#authoredPrincipalOfTuple(existing)
@@ -990,6 +1072,7 @@ export class PlanBundleRuntime {
       input.callerDid,
       callerIntegId,
       nowMs,
+      tzOffsetMin,
       eventId,
       rawArgs,
       verifiedBoundArgs,
@@ -1006,8 +1089,27 @@ export class PlanBundleRuntime {
       commitSeq: nextSpaceSeq,
       args: boundArgs,
       lattice,
+      callerDid: input.callerDid,
+      clearedConfIds,
       tupleResolver: (relId, pk) =>
-        this.#resolveTupleForActor(relId, pk, input.callerDid, counters),
+        this.#resolveTupleForActor(
+          relId,
+          pk,
+          input.callerDid,
+          counters,
+          input.callerClearanceAtoms,
+          nowMs,
+        ),
+      relationKeysResolver: (relId, prefix, limit) =>
+        this.#resolveRelationKeysForActor(
+          relId,
+          prefix,
+          limit,
+          input.callerDid,
+          input.callerClearanceAtoms,
+          nowMs,
+          counters,
+        ),
     });
     const wasmExecUs = (performance.now() - t0) * 1000;
 
@@ -1070,6 +1172,11 @@ export class PlanBundleRuntime {
       if (schema === undefined) {
         throw new Error(
           `Unknown relationId ${rawWritten.relationId} written by handler ${handlerName}`,
+        );
+      }
+      if (schema.foreignSource !== undefined) {
+        throw new Error(
+          `CFC_FOREIGN_WRITE_FORBIDDEN: relation ${schema.name} is a read-only foreign wish source`,
         );
       }
 
@@ -1145,8 +1252,13 @@ export class PlanBundleRuntime {
           scalarValuesEqual(val, existing.values[slotIdx]);
 
         const slotConfId = confInterner.joinConf(
-          rawSlot?.confId ?? existing?.slots[slotIdx]?.confId ?? PUBLIC_CONF_ID,
-          col.declaredConfId ?? PUBLIC_CONF_ID,
+          rawWritten.header.declaredConfId,
+          confInterner.joinConf(
+            rawSlot?.confId ?? existing?.slots[slotIdx]?.confId ??
+              PUBLIC_CONF_ID,
+            col.declaredConfId ?? PUBLIC_CONF_ID,
+            counters,
+          ),
           counters,
         );
         const slotIntegId = isUnchanged && existing !== undefined &&
@@ -1219,9 +1331,7 @@ export class PlanBundleRuntime {
       }
 
       const header = createRowLabelHeader({
-        declaredConfId: rawWritten.header.declaredConfId !== PUBLIC_CONF_ID
-          ? rawWritten.header.declaredConfId
-          : schema.sharedPartitionMaxExistenceConfId,
+        declaredConfId: rawWritten.header.declaredConfId,
         declaredIntegId: writerSlotIntegId,
         derivedConfId: confInterner.joinConf(
           derivedConfId,
@@ -1272,6 +1382,11 @@ export class PlanBundleRuntime {
           `Unknown relationId ${del.relationId} deleted by handler ${handlerName}`,
         );
       }
+      if (schema.foreignSource !== undefined) {
+        throw new Error(
+          `CFC_FOREIGN_WRITE_FORBIDDEN: relation ${schema.name} is a read-only foreign wish source`,
+        );
+      }
 
       let partition: CommitWaveInput["partition"] = { kind: "space" };
       let existing = this.#store.getTuple(del.relationId, del.primaryKey, {
@@ -1296,20 +1411,6 @@ export class PlanBundleRuntime {
           throw new Error(
             `CFC_OWNER_PROTECTED_WRITE: principal ${input.callerDid} cannot delete row owned by ${
               String(ownerVal)
-            }`,
-          );
-        }
-      }
-      if (
-        schema.stampAuthoredByCaller === true &&
-        manifest.adminMetaCheck === undefined &&
-        manifest.spaceAccessCheck?.minLevel !== "OWNER"
-      ) {
-        const author = this.#authoredPrincipalOfTuple(existing);
-        if (author !== input.callerDid) {
-          throw new Error(
-            `CFC_AUTHORSHIP_VIOLATION: principal ${input.callerDid} cannot delete tuple authored by ${
-              author ?? "none"
             }`,
           );
         }
@@ -1365,9 +1466,9 @@ export class PlanBundleRuntime {
 
   /**
    * Evaluates a compiled `ViewManifest` through `DemandIvmEngine.pull()`,
-   * projecting named output records, enforcing optional per-slot
-   * `ownerPrincipalSlot` writer integrity (`profileFace`), and resolving
-   * `companionProfileSlots` across `companionSpaces`.
+   * binding typed view parameters and system bindings, importing cleared
+   * cross-space `foreignSource` relations, projecting named output records, and
+   * enforcing optional per-slot `ownerPrincipalSlot` writer integrity.
    */
   queryView(viewName: string, options: QueryViewInput = {}): QueryViewResult {
     const viewManifest = this.#viewsByName.get(viewName);
@@ -1413,17 +1514,83 @@ export class PlanBundleRuntime {
         options.viewerClearanceAtoms,
       );
 
+    const tzOffsetMin = options.tzOffsetMin ??
+      computeTimeZoneOffsetMinutes(
+        nowMs,
+        options.timeZone ?? options.viewerTzBucket,
+      );
+    const effectiveTzBucket = options.viewerTzBucket ??
+      (options.timeZone !== undefined
+        ? `${options.timeZone}:${tzOffsetMin}`
+        : options.tzOffsetMin !== undefined
+        ? `offset:${options.tzOffsetMin}`
+        : undefined);
+
+    const kernelArgs = this.#bindViewParams(
+      viewManifest,
+      viewerPrincipal,
+      nowMs,
+      tzOffsetMin,
+      options.params,
+    );
+
+    const foreignRelIds = this.#foreignRelIdsByView.get(viewName);
+    let externalRelations:
+      | Record<number, readonly StoredTuple[]>
+      | undefined;
+    let remoteFrontiers: Record<string, SeqNo> | undefined;
+
+    if (foreignRelIds !== undefined && foreignRelIds.length > 0) {
+      externalRelations = {};
+      remoteFrontiers = {};
+      for (const relId of foreignRelIds) {
+        const schema = this.#relationsById.get(relId);
+        if (schema?.foreignSource === undefined) continue;
+        externalRelations[relId] = this.#fetchForeignRelationTuples(
+          schema,
+          viewerPrincipal,
+          options.viewerClearanceAtoms,
+          nowMs,
+          counters,
+        );
+        const companion = this.#companionSpaces[
+          schema.foreignSource.spaceAlias
+        ];
+        if (companion !== undefined) {
+          remoteFrontiers[companion.spaceDid] = companion.tupleStore.headSeq();
+        }
+      }
+    }
+
+    const usesCallerClearance = this.#viewsUsingCallerClearance.has(viewName);
+    const isContextParameterized = (kernelArgs !== undefined &&
+      kernelArgs.length > 0) ||
+      externalRelations !== undefined ||
+      usesCallerClearance;
+    const clearedConfIds = isContextParameterized
+      ? this.#computeClearedBundleConfIds(
+        viewerPrincipal,
+        options.viewerClearanceAtoms,
+        nowSec,
+        counters,
+        actorContext,
+        boundary,
+      )
+      : undefined;
+
     const keyedViewId = `${viewName}__by_key`;
     const useKeyedSubView = options.lookupKey !== undefined &&
+      viewManifest.keyLookupSlot === 0 &&
       this.#keyedViewIds.has(keyedViewId);
     const targetViewId = useKeyedSubView ? keyedViewId : viewName;
 
     const pullRes = this.#ivmEngine.pull(targetViewId, {
       actorContext,
       boundary,
-      ...(options.viewerTzBucket !== undefined
-        ? { viewerTzBucket: options.viewerTzBucket }
+      ...(effectiveTzBucket !== undefined
+        ? { viewerTzBucket: effectiveTzBucket }
         : {}),
+      ...(remoteFrontiers !== undefined ? { remoteFrontiers } : {}),
       ...(effectiveUserPartitionDid !== undefined
         ? { includeUserPartitionDid: effectiveUserPartitionDid }
         : {}),
@@ -1437,6 +1604,12 @@ export class PlanBundleRuntime {
         ? { lookupKey: options.lookupKey }
         : {}),
       ...(options.queryId !== undefined ? { queryId: options.queryId } : {}),
+      ...(kernelArgs !== undefined ? { kernelArgs } : {}),
+      ...(externalRelations !== undefined ? { externalRelations } : {}),
+      ...(isContextParameterized && viewerPrincipal !== undefined
+        ? { callerDid: viewerPrincipal }
+        : {}),
+      ...(clearedConfIds !== undefined ? { clearedConfIds } : {}),
       counters,
     });
 
@@ -1454,16 +1627,16 @@ export class PlanBundleRuntime {
     }
 
     let sourceRows = pullRes.rows;
-    if (
-      options.lookupKey !== undefined &&
-      viewManifest.keyLookupSlot !== undefined
-    ) {
-      const slot = viewManifest.keyLookupSlot;
+    if (options.lookupKey !== undefined) {
+      const slot = viewManifest.keyLookupSlot ?? 0;
+      const targetKey = options.lookupKey;
       sourceRows = sourceRows.filter(
         (r) =>
-          (slot === 0 && r.primaryKey === options.lookupKey) ||
-          extractPrincipalDid(r.values[slot]) === options.lookupKey ||
-          String(r.values[slot] ?? "") === options.lookupKey,
+          (slot === 0 &&
+            (r.primaryKey === targetKey ||
+              r.primaryKey.startsWith(`${targetKey}\0`))) ||
+          extractPrincipalDid(r.values[slot]) === targetKey ||
+          String(r.values[slot] ?? "") === targetKey,
       );
     }
 
@@ -1475,7 +1648,8 @@ export class PlanBundleRuntime {
 
       if (
         options.verifyOwnerSlotIntegrity === true &&
-        baseSchema?.ownerPrincipalSlot !== undefined
+        baseSchema?.ownerPrincipalSlot !== undefined &&
+        baseSchema.foreignSource === undefined
       ) {
         effectiveValues = this.#filterRowByOwnerSlotIntegrity(
           baseSchema,
@@ -1503,25 +1677,6 @@ export class PlanBundleRuntime {
           record[col.name] = effectiveValues[col.slotId];
         } else {
           record[col.name] = null;
-        }
-      }
-
-      if (viewManifest.companionProfileSlots !== undefined) {
-        for (const companionSpec of viewManifest.companionProfileSlots) {
-          const targetDid = extractPrincipalDid(
-            effectiveValues[companionSpec.didOrCapSlot],
-          );
-          if (targetDid !== undefined) {
-            this.#populateCompanionProfileFields(
-              record,
-              targetDid,
-              companionSpec.targetPrefix,
-              viewerPrincipal,
-              options.viewerClearanceAtoms,
-              nowMs,
-              counters,
-            );
-          }
         }
       }
 
@@ -1703,9 +1858,7 @@ export class PlanBundleRuntime {
       }
 
       const header = createRowLabelHeader({
-        declaredConfId: rowConfId !== PUBLIC_CONF_ID
-          ? rowConfId
-          : schema.sharedPartitionMaxExistenceConfId,
+        declaredConfId: rowConfId,
         declaredIntegId: defaultIntegId,
         derivedConfId: confInterner.joinConf(
           derivedConfId,
@@ -1839,6 +1992,21 @@ export class PlanBundleRuntime {
       );
     }
 
+    if (schema.foreignSource !== undefined) {
+      const foreignTuple = this.#fetchForeignRelationTuples(
+        schema,
+        viewerDid,
+        options.viewerClearanceAtoms,
+        options.nowMs ?? this.#nowMs,
+        counters,
+        primaryKey,
+      )[0];
+      if (foreignTuple === undefined) {
+        return undefined;
+      }
+      return this.#projectTupleForViewer(schema, foreignTuple, options);
+    }
+
     let tuple: StoredTuple | undefined;
     if (schema.recipientPrincipalSlot !== undefined) {
       if (viewerDid === undefined) {
@@ -1892,7 +2060,15 @@ export class PlanBundleRuntime {
     }
 
     let rawTuples: readonly StoredTuple[];
-    if (schema.recipientPrincipalSlot !== undefined) {
+    if (schema.foreignSource !== undefined) {
+      rawTuples = this.#fetchForeignRelationTuples(
+        schema,
+        viewerDid,
+        options.viewerClearanceAtoms,
+        options.nowMs ?? this.#nowMs,
+        counters,
+      );
+    } else if (schema.recipientPrincipalSlot !== undefined) {
       if (viewerDid === undefined) {
         return [];
       }
@@ -1954,7 +2130,7 @@ export class PlanBundleRuntime {
       this.#cfcEngine.integTable,
       integId,
       "authored-by",
-    );
+    ) ?? (slotId === undefined ? tuple.issuerDid : undefined);
   }
 
   /**
@@ -1999,7 +2175,10 @@ export class PlanBundleRuntime {
     this.#store.close();
   }
 
-  /** Helper mapping declarative `ConfClassId`s onto interned runtime IDs. */
+  /**
+   * Helper for constructor and `dispatchHandler()`, which maps declarative
+   * `ConfClassId`s onto interned runtime IDs.
+   */
   #resolveConfId(declId: ConfClassId): ConfClassId {
     if (declId === PUBLIC_CONF_ID) {
       return PUBLIC_CONF_ID;
@@ -2018,11 +2197,17 @@ export class PlanBundleRuntime {
     return this.#confIdMap.get(declId) ?? declId;
   }
 
-  /** Helper remapping declarative `ConfClassId`s on a `RelationSchema`. */
+  /**
+   * Helper for constructor, which remaps declarative `ConfClassId`s on a
+   * `RelationSchema`.
+   */
   #remapSchemaConfIds(schema: RelationSchema): RelationSchema {
     const sharedMax = this.#resolveConfId(
       schema.sharedPartitionMaxExistenceConfId,
     );
+    const declaredRowConf = schema.declaredConfId !== undefined
+      ? this.#resolveConfId(schema.declaredConfId)
+      : undefined;
     const columns: ColumnDescriptor[] = schema.columns.map((col) =>
       col.declaredConfId !== undefined
         ? { ...col, declaredConfId: this.#resolveConfId(col.declaredConfId) }
@@ -2030,12 +2215,18 @@ export class PlanBundleRuntime {
     );
     return {
       ...schema,
+      ...(declaredRowConf !== undefined
+        ? { declaredConfId: declaredRowConf }
+        : {}),
       sharedPartitionMaxExistenceConfId: sharedMax,
       columns,
     };
   }
 
-  /** Helper remapping `targetMaxConfId` fields inside an SSA function if needed. */
+  /**
+   * Helper for constructor and `dispatchHandler()`, which remaps declarative
+   * `ConfClassId`s inside `TypedSsaFunction` instructions.
+   */
   #remapFunctionConfIds(func: TypedSsaFunction): TypedSsaFunction {
     let changed = false;
     const remapped = func.instructions.map((inst) => {
@@ -2049,13 +2240,22 @@ export class PlanBundleRuntime {
           changed = true;
           return { ...inst, targetMaxConfId: mapped };
         }
+      } else if (inst.op === "caller_has_clearance") {
+        const mapped = this.#resolveConfId(inst.confId);
+        if (mapped !== inst.confId) {
+          changed = true;
+          return { ...inst, confId: mapped };
+        }
       }
       return inst;
     });
     return changed ? { ...func, instructions: remapped } : func;
   }
 
-  /** Helper resolving a `RelationSchema` by symbolic name or numeric ID. */
+  /**
+   * Helper for `seedTuples()` and projected reads, which resolves a
+   * `RelationSchema` by symbolic name or numeric ID.
+   */
   #requireRelationSchema(nameOrId: string | RelationId): RelationSchema {
     const schema = typeof nameOrId === "number"
       ? this.#relationsById.get(nameOrId)
@@ -2094,7 +2294,11 @@ export class PlanBundleRuntime {
     if (clearanceAtoms === undefined || clearanceAtoms.length === 0) {
       return base;
     }
-    const extraConfId = this.#cfcEngine.confInterner.intern(clearanceAtoms);
+    const extraConfId = this.#cfcEngine.confInterner.intern(
+      clearanceAtoms,
+      undefined,
+      { boundaryCeilingOnly: true },
+    );
     const ceilingConfId = this.#cfcEngine.confInterner.joinConf(
       base.ceilingConfId ?? PUBLIC_CONF_ID,
       extraConfId,
@@ -2107,8 +2311,58 @@ export class PlanBundleRuntime {
   }
 
   /**
-   * Helper executing `<TrustedSurface>` chrome rendering attestation and
-   * `< 50 µs` server live witness cone verification.
+   * Helper for `dispatchHandler()` and `queryView()`, which computes the sorted
+   * list of `ConfClassId`s cleared for `(principalDid, clearanceAtoms)`.
+   */
+  #computeClearedBundleConfIds(
+    principalDid: string | undefined,
+    clearanceAtoms: readonly string[] | undefined,
+    nowSec: number,
+    counters?: WorkCounters,
+    actorContextOverride?: ActorContext,
+    boundaryOverride?: BoundaryProfile,
+  ): readonly ConfClassId[] {
+    const actorContext = actorContextOverride ??
+      this.#makeActorContext(principalDid, nowSec);
+    const displayBoundary = boundaryOverride ??
+      this.#buildDisplayBoundary(principalDid, clearanceAtoms);
+    const dataClasses = this.#cfcEngine.confInterner.dataClassIds;
+    const permittedActual = new Set<ConfClassId>([PUBLIC_CONF_ID]);
+
+    for (const actualId of dataClasses) {
+      if (actualId === PUBLIC_CONF_ID) continue;
+      const verdict = this.#cfcEngine.checkBoundary(
+        {
+          exchangedConfId: actualId,
+          derivedIntegId: EMPTY_INTEG_ID,
+          boundary: displayBoundary,
+          actorContext,
+        },
+        counters,
+      );
+      if (verdict.permitted) {
+        permittedActual.add(actualId);
+      }
+    }
+
+    const cleared = new Set<ConfClassId>(permittedActual);
+    const confCount = this.#cfcEngine.confInterner.size;
+    for (const [declId, actualId] of this.#confIdMap) {
+      if (declId <= PUBLIC_CONF_ID) continue;
+      if (
+        permittedActual.has(actualId) &&
+        (declId >= confCount || permittedActual.has(declId))
+      ) {
+        cleared.add(declId);
+      }
+    }
+
+    return [...cleared].sort((a, b) => a - b);
+  }
+
+  /**
+   * Helper for `dispatchHandler()`, which executes `<TrustedSurface>` chrome
+   * rendering attestation and `< 50 µs` server live witness cone verification.
    */
   #verifyTrustedGesture(
     spec: NonNullable<HandlerManifest["trustedSurface"]>,
@@ -2181,199 +2435,19 @@ export class PlanBundleRuntime {
   }
 
   /**
-   * Helper verifying that `callerDid` holds a `represents-principal` profile
-   * record inside the named companion space.
-   */
-  #verifyRepresentsCaller(
-    companionSpaceKey: string,
-    callerDid: string,
-    counters: WorkCounters,
-  ): void {
-    const companion = this.#companionSpaces[companionSpaceKey];
-    if (companion === undefined) {
-      throw new Error(
-        `CFC_REPRESENTATION_REQUIRED: companion space ${companionSpaceKey} is not connected`,
-      );
-    }
-    for (const rel of companion.bundle.relations) {
-      const direct = companion.tupleStore.getTuple(rel.relationId, callerDid, {
-        counters,
-      });
-      if (
-        direct !== undefined &&
-        companion.#representedPrincipalOfTuple(rel, direct) === callerDid
-      ) {
-        return;
-      }
-      if (rel.stampRepresentsCaller === true) {
-        for (
-          const row of companion.tupleStore.scanRelation(rel.relationId, {
-            counters,
-          })
-        ) {
-          if (companion.#representedPrincipalOfTuple(rel, row) === callerDid) {
-            return;
-          }
-        }
-      }
-    }
-    throw new Error(
-      `CFC_REPRESENTATION_REQUIRED: caller ${callerDid} lacks a verified represents-principal record in companion space ${companionSpaceKey}`,
-    );
-  }
-
-  /**
-   * Helper checking `spaceAccessCheck` membership and minimum access level
-   * (`OWNER > WRITE > READ`) in `O(1)` point lookups.
-   */
-  #verifySpaceAccess(
-    check: NonNullable<HandlerManifest["spaceAccessCheck"]>,
-    callerDid: string,
-    rawArgs: Readonly<Record<string, ScalarValue>>,
-    verifiedBoundArgs: Readonly<Record<string, ScalarValue>>,
-    counters: WorkCounters,
-  ): void {
-    const roomVal = verifiedBoundArgs[check.roomIdParam] ??
-      rawArgs[check.roomIdParam];
-    const roomId = extractPrincipalDid(roomVal);
-    const candidateKeys: string[] = [];
-    if (roomId !== undefined) {
-      candidateKeys.push(
-        `${roomId}\0${callerDid}`,
-        `${roomId}:${callerDid}`,
-        JSON.stringify([roomId, callerDid]),
-      );
-    }
-    candidateKeys.push(callerDid);
-
-    let memberTuple: StoredTuple | undefined;
-    for (const pk of candidateKeys) {
-      memberTuple = this.#resolveTupleForActor(
-        check.memberRelationId,
-        pk,
-        callerDid,
-        counters,
-      );
-      if (memberTuple !== undefined) {
-        break;
-      }
-    }
-    if (memberTuple === undefined) {
-      throw new Error(
-        `CFC_SPACE_ACCESS_DENIED: principal ${callerDid} has no membership in relation ${check.memberRelationId}`,
-      );
-    }
-    const actualLevel = memberTuple.values[check.accessSlotId];
-    if (accessLevelRank(actualLevel) < accessLevelRank(check.minLevel)) {
-      throw new Error(
-        `CFC_SPACE_ACCESS_DENIED: principal ${callerDid} access ${
-          String(actualLevel)
-        } is below required ${check.minLevel}`,
-      );
-    }
-  }
-
-  /**
-   * Helper interning the caller's `IntegRecordId` and enforcing
-   * `adminMetaCheck` (`IsAdmin`) and `requiredIntegFloor`.
+   * Helper for `dispatchHandler()`, which interns the caller's `IntegRecordId`
+   * and enforces `manifest.requiredIntegFloor`.
    */
   #buildAndVerifyCallerIntegrity(
     manifest: HandlerManifest,
-    func: TypedSsaFunction,
     callerDid: string,
     callerIntegAtoms: readonly string[] | undefined,
-    nowSec: number,
-    counters: WorkCounters,
   ): IntegRecordId {
-    const hereditary: CfcAtom[] = [];
-    for (const atom of callerIntegAtoms ?? []) {
-      if (
-        manifest.adminMetaCheck !== undefined &&
-        (atom === "IsAdmin" ||
-          atom === "is-admin" ||
-          atom.startsWith("cfc-is-admin:"))
-      ) {
-        // Admin authority under `adminMetaCheck` is kernel-minted only.
-        continue;
-      }
-      hereditary.push(atom);
-    }
-
-    let hostDid: string | undefined;
-    let adminStructAtom: CfcAtom | undefined;
-    let adminScopedTag: string | undefined;
-
-    if (manifest.adminMetaCheck !== undefined) {
-      const metaCheck = manifest.adminMetaCheck;
-      const metaTuple = this.#resolveTupleForActor(
-        metaCheck.relationId,
-        metaCheck.metaKey,
-        callerDid,
-        counters,
-      );
-      const rawHost = metaTuple?.values[metaCheck.slotId];
-      hostDid = typeof rawHost === "string" && rawHost.length > 0
-        ? rawHost
-        : undefined;
-      const targetHost = hostDid ?? "__no_host__";
-      adminStructAtom = isAdminAtom(this.#spaceDid, targetHost);
-      adminScopedTag = `cfc-is-admin:${this.#spaceDid}:${targetHost}`;
-
-      if (hostDid !== undefined && callerDid === hostDid) {
-        hereditary.push(
-          adminStructAtom,
-          adminScopedTag,
-          "IsAdmin",
-          "is-admin",
-        );
-      }
-    }
-
+    const hereditary: CfcAtom[] = [...(callerIntegAtoms ?? [])];
     const callerIntegId = this.#cfcEngine.integTable.internRecord({
-      hereditary,
+      ...(hereditary.length > 0 ? { hereditary } : {}),
       valueBound: [authoredByAtom(callerDid)],
     });
-
-    if (
-      manifest.adminMetaCheck !== undefined &&
-      adminStructAtom !== undefined &&
-      adminScopedTag !== undefined
-    ) {
-      const floorSatisfied = this.#cfcEngine.integTable.satisfiesRequiredFloor(
-        callerIntegId,
-        [adminStructAtom, adminScopedTag],
-      );
-      const targetRelId = func.declaredWriteRelations[0] ??
-        manifest.adminMetaCheck.relationId;
-      const targetSchema = this.#relationsById.get(targetRelId) ??
-        this.#bundle.relations[0];
-      const commitVerdict = targetSchema !== undefined
-        ? this.#cfcEngine.verifyCommitAttempt(
-          {
-            actorContext: this.#makeActorContext(callerDid, nowSec),
-            pcConfId: PUBLIC_CONF_ID,
-            pcIntegId: callerIntegId,
-            writes: [{
-              relation: targetSchema,
-              slotId: 0,
-              writtenConfId: PUBLIC_CONF_ID,
-              writtenIntegId: callerIntegId,
-              targetMaxConfId: targetSchema.sharedPartitionMaxExistenceConfId,
-              requiredIntegFloor: [adminScopedTag],
-            }],
-          },
-          counters,
-        )
-        : { permitted: floorSatisfied };
-
-      if (!floorSatisfied || !commitVerdict.permitted) {
-        throw new Error(
-          `CFC_INTEGRITY_FLOOR_UNMET: handler ${manifest.name} requires IsAdmin for host ${
-            hostDid ?? "none"
-          } (caller=${callerDid})`,
-        );
-      }
-    }
 
     if (
       manifest.requiredIntegFloor !== undefined &&
@@ -2413,14 +2487,15 @@ export class PlanBundleRuntime {
   }
 
   /**
-   * Helper binding `HandlerManifest.params` into positional `VmSidecarValue[]`,
-   * enforcing unforgeable kernel system bindings.
+   * Helper for `dispatchHandler()`, which binds `HandlerManifest.params` into
+   * positional `VmSidecarValue[]` while enforcing unforgeable system bindings.
    */
   #bindHandlerArgs(
     manifest: HandlerManifest,
     callerDid: string,
     callerIntegId: IntegRecordId,
     nowMs: number,
+    tzOffsetMin: number,
     eventId: string,
     rawArgs: Readonly<Record<string, ScalarValue>>,
     verifiedBoundArgs: Readonly<Record<string, ScalarValue>>,
@@ -2436,6 +2511,7 @@ export class PlanBundleRuntime {
             callerDid,
             callerIntegId,
             nowMs,
+            tzOffsetMin,
             eventId,
           ),
         });
@@ -2465,12 +2541,7 @@ export class PlanBundleRuntime {
         );
       }
 
-      const coerced = param.kind === "i64" &&
-          typeof candidate === "number" &&
-          Number.isInteger(candidate)
-        ? BigInt(candidate)
-        : candidate;
-
+      const coerced = coerceScalarForKind(candidate, param.kind);
       const argConfId = isCapabilityRef(coerced)
         ? coerced.linkConfId
         : PUBLIC_CONF_ID;
@@ -2483,25 +2554,100 @@ export class PlanBundleRuntime {
     return out;
   }
 
+  /**
+   * Helper for `queryView()`, which binds `ViewManifest.params` into positional
+   * `ViewPullOptions["kernelArgs"]`.
+   */
+  #bindViewParams(
+    viewManifest: ViewManifest,
+    viewerPrincipal: string | undefined,
+    nowMs: number,
+    tzOffsetMin: number,
+    rawParams: Readonly<Record<string, ScalarValue>> | undefined,
+  ): ViewPullOptions["kernelArgs"] {
+    const paramSpecs = viewManifest.params;
+    if (paramSpecs === undefined || paramSpecs.length === 0) {
+      return undefined;
+    }
+
+    const viewerDid = viewerPrincipal ?? "";
+    const out: {
+      readonly confId?: ConfClassId;
+      readonly integId?: IntegRecordId;
+      readonly value: ScalarValue;
+    }[] = [];
+
+    for (const param of paramSpecs) {
+      if (param.systemBinding !== undefined) {
+        out.push({
+          confId: PUBLIC_CONF_ID,
+          integId: EMPTY_INTEG_ID,
+          value: this.#resolveSystemBinding(
+            param,
+            viewerDid,
+            EMPTY_INTEG_ID,
+            nowMs,
+            tzOffsetMin,
+            `view:${viewManifest.name}`,
+          ),
+        });
+        continue;
+      }
+
+      const candidate = rawParams !== undefined &&
+          Object.hasOwn(rawParams, param.name)
+        ? rawParams[param.name]
+        : undefined;
+
+      if (param.optional && (candidate === undefined || candidate === null)) {
+        out.push({
+          confId: PUBLIC_CONF_ID,
+          integId: EMPTY_INTEG_ID,
+          value: null,
+        });
+        continue;
+      }
+
+      if (candidate === undefined) {
+        throw new Error(
+          `Missing required parameter ${param.name} for view ${viewManifest.name}`,
+        );
+      }
+
+      const coerced = coerceScalarForKind(candidate, param.kind);
+      out.push({
+        confId: isCapabilityRef(coerced) ? coerced.linkConfId : PUBLIC_CONF_ID,
+        integId: isCapabilityRef(coerced)
+          ? coerced.linkIntegId
+          : EMPTY_INTEG_ID,
+        value: coerced,
+      });
+    }
+
+    return out;
+  }
+
   /** Helper computing an unforgeable kernel `systemBinding` value. */
   #resolveSystemBinding(
     param: HandlerParamDescriptor,
-    callerDid: string,
-    callerIntegId: IntegRecordId,
+    principalDid: string,
+    principalIntegId: IntegRecordId,
     nowMs: number,
+    tzOffsetMin: number,
     eventId: string,
   ): ScalarValue {
     switch (param.systemBinding) {
       case "callerDid":
-        return callerDid;
+      case "viewerDid":
+        return principalDid;
       case "callerCap":
         return {
           kind: "cap",
           right: capRightForSsaType(param.kind),
-          handleId: callerDid,
+          handleId: principalDid,
           targetSpaceDid: this.#spaceDid,
           linkConfId: PUBLIC_CONF_ID,
-          linkIntegId: callerIntegId,
+          linkIntegId: principalIntegId,
         };
       case "spaceDid":
         return this.#spaceDid;
@@ -2515,6 +2661,12 @@ export class PlanBundleRuntime {
         return BigInt(nowMs) * 1_000_000n;
       case "nowIso":
         return new Date(nowMs).toISOString();
+      case "tzOffsetMin":
+        return param.kind === "f64"
+          ? tzOffsetMin
+          : param.kind === "utf8"
+          ? String(tzOffsetMin)
+          : BigInt(tzOffsetMin);
       case "eventId":
         return eventId;
       case undefined:
@@ -2523,16 +2675,262 @@ export class PlanBundleRuntime {
   }
 
   /**
-   * Helper performing `O(1)` point-read resolution across the shared space
-   * partition and `actorDid`'s isolated `.uhot` partition when applicable.
+   * Helper for cross-space `wish` imports, which evaluates a companion space's
+   * view under `(viewerDid, viewerClearanceAtoms)` and projects cleared rows
+   * into `StoredTuple`s conforming to `schema`.
+   */
+  #fetchForeignRelationTuples(
+    schema: RelationSchema,
+    viewerDid: string | undefined,
+    viewerClearanceAtoms: readonly string[] | undefined,
+    nowMs: number,
+    counters?: WorkCounters,
+    lookupKey?: string,
+  ): readonly StoredTuple[] {
+    if (schema.foreignSource === undefined) {
+      return [];
+    }
+    const companion = this.#companionSpaces[schema.foreignSource.spaceAlias];
+    if (companion === undefined) {
+      return [];
+    }
+
+    const res = companion.queryView(schema.foreignSource.viewName, {
+      viewerDid,
+      viewerClearanceAtoms,
+      ...(lookupKey !== undefined ? { lookupKey } : {}),
+      verifyOwnerSlotIntegrity: true,
+      rowMode: "cleared",
+      nowMs,
+      counters,
+    });
+    if (res.status !== "ok") {
+      return [];
+    }
+
+    const companionView = companion.bundle.views?.find(
+      (v) => v.name === schema.foreignSource!.viewName,
+    );
+    const companionBaseRel = companionView !== undefined
+      ? companion.bundle.relations.find(
+        (r) => r.relationId === companionView.baseRelationId,
+      )
+      : companion.bundle.relations[0];
+
+    const pkUid = schema.primaryKeyFieldUids[0];
+    const pkCol =
+      (pkUid !== undefined
+        ? schema.columns.find((c) => c.fieldUid === pkUid)
+        : undefined) ?? schema.columns[0];
+
+    const confInterner = this.#cfcEngine.confInterner;
+    const out: StoredTuple[] = [];
+
+    for (let rowIdx = 0; rowIdx < res.rows.length; rowIdx++) {
+      const viewRow = res.rows[rowIdx];
+      const record = res.records[rowIdx] ?? {};
+
+      const mappedConfId = viewRow.confId === PUBLIC_CONF_ID
+        ? PUBLIC_CONF_ID
+        : confInterner.intern(
+          companion.cfcEngine.confInterner.clausesOf(viewRow.confId),
+          counters,
+        );
+
+      const values: ScalarValue[] = [];
+      for (const col of schema.columns) {
+        let val: ScalarValue;
+        if (Object.hasOwn(record, col.name)) {
+          val = record[col.name];
+        } else if (col.slotId < viewRow.values.length) {
+          val = viewRow.values[col.slotId];
+        } else {
+          val = col.defaultValue ?? null;
+        }
+        if (
+          col.kind === "i64" &&
+          typeof val === "number" &&
+          Number.isInteger(val)
+        ) {
+          val = BigInt(val);
+        }
+        values.push(val);
+      }
+
+      const rawPkVal = pkCol !== undefined ? values[pkCol.slotId] : undefined;
+      const extractedPk = extractPrincipalDid(rawPkVal) ??
+        (rawPkVal !== null && rawPkVal !== undefined
+          ? String(rawPkVal)
+          : undefined);
+      const tuplePk = lookupKey !== undefined &&
+          (extractedPk === lookupKey ||
+            viewRow.primaryKey === lookupKey ||
+            viewRow.primaryKey.startsWith(`${lookupKey}\0`))
+        ? lookupKey
+        : extractedPk !== undefined && extractedPk.length > 0
+        ? extractedPk
+        : viewRow.primaryKey;
+
+      const representedDid = readPrincipalClaimFromInteg(
+        companion.cfcEngine.integTable,
+        viewRow.integId,
+        "represents-principal",
+      ) ??
+        (companionBaseRel !== undefined
+          ? (companion.representedPrincipalOf(companionBaseRel.name, tuplePk) ??
+            (viewRow.primaryKey !== tuplePk
+              ? companion.representedPrincipalOf(
+                companionBaseRel.name,
+                viewRow.primaryKey,
+              )
+              : undefined))
+          : undefined);
+
+      const authoredDid = readPrincipalClaimFromInteg(
+        companion.cfcEngine.integTable,
+        viewRow.integId,
+        "authored-by",
+      ) ??
+        (companionBaseRel !== undefined
+          ? (companion.authoredPrincipalOf(companionBaseRel.name, tuplePk) ??
+            (viewRow.primaryKey !== tuplePk
+              ? companion.authoredPrincipalOf(
+                companionBaseRel.name,
+                viewRow.primaryKey,
+              )
+              : undefined))
+          : undefined);
+
+      const issuerDid = representedDid ?? authoredDid;
+      const mappedIntegId = issuerDid !== undefined
+        ? this.#internWriterInteg(
+          issuerDid,
+          undefined,
+          representedDid !== undefined,
+        )
+        : EMPTY_INTEG_ID;
+
+      let linkCarriedConfId = PUBLIC_CONF_ID;
+      const slots: TupleSlotMeta[] = [];
+      for (const col of schema.columns) {
+        const slotVal = values[col.slotId];
+        const slotConf = confInterner.joinConf(
+          mappedConfId,
+          col.declaredConfId ?? PUBLIC_CONF_ID,
+          counters,
+        );
+        if (isCapabilityRef(slotVal)) {
+          linkCarriedConfId = confInterner.joinConf(
+            linkCarriedConfId,
+            slotVal.linkConfId,
+            counters,
+          );
+        }
+        slots.push({
+          slotId: col.slotId,
+          confId: slotConf,
+          integId: mappedIntegId,
+          lastSlotWriteSeq: viewRow.createdSeq,
+        });
+      }
+
+      const derivedConfId = confInterner.joinConf(
+        mappedConfId,
+        linkCarriedConfId,
+        counters,
+      );
+      const header = createRowLabelHeader({
+        declaredConfId: mappedConfId,
+        declaredIntegId: mappedIntegId,
+        derivedConfId,
+        derivedIntegId: mappedIntegId,
+        shapeConfId: mappedConfId,
+        linkCarriedConfId,
+      });
+
+      const logicalTuple: Omit<StoredTuple, "encodedBytes"> = {
+        relationId: schema.relationId,
+        descriptorId: schema.descriptorId,
+        primaryKey: tuplePk,
+        createdSeq: viewRow.createdSeq,
+        opIdx: viewRow.opIdx,
+        updatedSeq: viewRow.createdSeq,
+        header,
+        slots,
+        values,
+        ...(issuerDid !== undefined ? { issuerDid } : {}),
+        writerPlanHash: companion.planHash,
+      };
+
+      out.push({
+        ...logicalTuple,
+        encodedBytes: encodeBinaryTuple(logicalTuple, schema.columns),
+      });
+    }
+
+    return out;
+  }
+
+  /**
+   * Helper for `.wasm` `tupleResolver`, which ensures `tuple.issuerDid` and its
+   * `CFT1` binary header carry the kernel-attested `authored-by` principal DID.
+   */
+  #hydrateTupleIssuerDid(
+    schema: RelationSchema | undefined,
+    tuple: StoredTuple,
+  ): StoredTuple {
+    if (tuple.issuerDid !== undefined && tuple.issuerDid.length > 0) {
+      return tuple;
+    }
+    const derivedAuthor = this.#authoredPrincipalOfTuple(tuple);
+    if (derivedAuthor === undefined || derivedAuthor.length === 0) {
+      return tuple;
+    }
+    const withIssuer: Omit<StoredTuple, "encodedBytes"> = {
+      relationId: tuple.relationId,
+      descriptorId: tuple.descriptorId,
+      primaryKey: tuple.primaryKey,
+      createdSeq: tuple.createdSeq,
+      opIdx: tuple.opIdx,
+      updatedSeq: tuple.updatedSeq,
+      header: tuple.header,
+      slots: tuple.slots,
+      values: tuple.values,
+      issuerDid: derivedAuthor,
+      ...(tuple.writerPlanHash !== undefined
+        ? { writerPlanHash: tuple.writerPlanHash }
+        : {}),
+    };
+    return {
+      ...withIssuer,
+      encodedBytes: encodeBinaryTuple(withIssuer, schema?.columns),
+    };
+  }
+
+  /**
+   * Helper for `dispatchHandler()`, which performs `O(1)` point-read resolution
+   * across `foreignSource`, the shared space partition, and `actorDid`'s
+   * isolated `.uhot` partition when applicable.
    */
   #resolveTupleForActor(
     relationId: RelationId,
     primaryKey: string,
     actorDid: string | undefined,
     counters?: WorkCounters,
+    actorClearanceAtoms?: readonly string[],
+    nowMs?: number,
   ): StoredTuple | undefined {
     const schema = this.#relationsById.get(relationId);
+    if (schema?.foreignSource !== undefined) {
+      return this.#fetchForeignRelationTuples(
+        schema,
+        actorDid,
+        actorClearanceAtoms,
+        nowMs ?? this.#nowMs,
+        counters,
+        primaryKey,
+      )[0];
+    }
     if (schema?.recipientPrincipalSlot !== undefined) {
       if (actorDid === undefined) {
         return undefined;
@@ -2541,17 +2939,18 @@ export class PlanBundleRuntime {
         userPartitionDid: actorDid,
         counters,
       });
-      if (userTuple !== undefined) {
-        this.#ensureTupleLabelsHydrated(schema, userTuple);
+      if (userTuple === undefined) {
+        return undefined;
       }
-      return userTuple;
+      this.#ensureTupleLabelsHydrated(schema, userTuple);
+      return this.#hydrateTupleIssuerDid(schema, userTuple);
     }
     const shared = this.#store.getTuple(relationId, primaryKey, { counters });
     if (shared !== undefined) {
       if (schema !== undefined) {
         this.#ensureTupleLabelsHydrated(schema, shared);
       }
-      return shared;
+      return this.#hydrateTupleIssuerDid(schema, shared);
     }
     if (actorDid === undefined) {
       return undefined;
@@ -2560,17 +2959,180 @@ export class PlanBundleRuntime {
       userPartitionDid: actorDid,
       counters,
     });
-    if (fallback !== undefined && schema !== undefined) {
+    if (fallback === undefined) {
+      return undefined;
+    }
+    if (schema !== undefined) {
       this.#ensureTupleLabelsHydrated(schema, fallback);
     }
-    return fallback;
+    return this.#hydrateTupleIssuerDid(schema, fallback);
   }
 
-  /** Helper reading a tuple from shared storage (or key-derived user partition). */
+  /**
+   * Helper for `.wasm` `relationKeysResolver`, which enumerates primary keys
+   * matching `prefix` in UTF-8 order while filtering out any rows for which
+   * `actorDid` lacks display clearance.
+   */
+  #resolveRelationKeysForActor(
+    relationId: RelationId,
+    prefix: string,
+    limit: number,
+    actorDid: string | undefined,
+    actorClearanceAtoms: readonly string[] | undefined,
+    nowMs: number,
+    counters: WorkCounters,
+  ): VmRelationKeyScanResult {
+    const schema = this.#relationsById.get(relationId);
+    if (schema === undefined) {
+      return { keys: [] };
+    }
+
+    const seeksBefore = counters.indexSeeks;
+    const confInterner = this.#cfcEngine.confInterner;
+    const integTable = this.#cfcEngine.integTable;
+
+    if (schema.foreignSource !== undefined) {
+      const foreignTuples = this.#fetchForeignRelationTuples(
+        schema,
+        actorDid,
+        actorClearanceAtoms,
+        nowMs,
+        counters,
+      );
+      if (counters.indexSeeks === seeksBefore) {
+        counters.indexSeeks += 1;
+      }
+      if (limit <= 0) {
+        return { keys: [], confId: PUBLIC_CONF_ID, integId: EMPTY_INTEG_ID };
+      }
+      const matched = foreignTuples
+        .filter((t) => t.primaryKey.startsWith(prefix))
+        .sort((a, b) => utf8Compare(a.primaryKey, b.primaryKey));
+
+      const keys: string[] = [];
+      let joinedConf = PUBLIC_CONF_ID;
+      let metInteg: IntegRecordId | undefined;
+      for (const tuple of matched) {
+        if (keys.length >= limit) break;
+        if (
+          keys.length > 0 &&
+          keys[keys.length - 1] === tuple.primaryKey
+        ) {
+          continue;
+        }
+        keys.push(tuple.primaryKey);
+        joinedConf = confInterner.joinConf(
+          joinedConf,
+          tuple.header.derivedConfId,
+          counters,
+        );
+        metInteg = metInteg === undefined
+          ? tuple.header.derivedIntegId
+          : integTable.meetBranchPc(metInteg, tuple.header.derivedIntegId);
+      }
+      return {
+        keys,
+        confId: joinedConf,
+        integId: metInteg ?? EMPTY_INTEG_ID,
+      };
+    }
+
+    let candidates: readonly StoredTuple[];
+    if (schema.recipientPrincipalSlot !== undefined) {
+      if (actorDid === undefined) {
+        candidates = [];
+      } else {
+        candidates = this.#store.scanUserPartition(
+          relationId,
+          actorDid,
+          counters,
+        );
+      }
+    } else {
+      const includeUserDid = actorDid !== undefined &&
+          this.#store.userHeadSeq(actorDid) > 0
+        ? actorDid
+        : undefined;
+      candidates = this.#store.scanRelation(relationId, {
+        ...(includeUserDid !== undefined
+          ? { includeUserPartitionDid: includeUserDid }
+          : {}),
+        counters,
+      });
+    }
+
+    if (counters.indexSeeks === seeksBefore) {
+      counters.indexSeeks += 1;
+    }
+    if (limit <= 0) {
+      return { keys: [], confId: PUBLIC_CONF_ID, integId: EMPTY_INTEG_ID };
+    }
+
+    const sortedCandidates = [...candidates].sort((a, b) =>
+      utf8Compare(a.primaryKey, b.primaryKey)
+    );
+    const readOptions: ProjectedReadOptions = {
+      viewerDid: actorDid,
+      viewerClearanceAtoms: actorClearanceAtoms,
+      nowMs,
+      counters,
+    };
+
+    const keys: string[] = [];
+    let joinedConf = PUBLIC_CONF_ID;
+    let metInteg: IntegRecordId | undefined;
+
+    for (const tuple of sortedCandidates) {
+      if (keys.length >= limit) break;
+      if (!tuple.primaryKey.startsWith(prefix)) continue;
+      if (
+        this.#projectTupleForViewer(schema, tuple, readOptions) === undefined
+      ) {
+        continue;
+      }
+      keys.push(tuple.primaryKey);
+      const existenceConf = confInterner.joinConf(
+        tuple.header.declaredConfId,
+        confInterner.joinConf(
+          tuple.header.shapeConfId,
+          tuple.header.linkCarriedConfId,
+          counters,
+        ),
+        counters,
+      );
+      const rowConf = confInterner.joinConf(
+        existenceConf,
+        tuple.header.derivedConfId,
+        counters,
+      );
+      joinedConf = confInterner.joinConf(joinedConf, rowConf, counters);
+      metInteg = metInteg === undefined
+        ? tuple.header.derivedIntegId
+        : integTable.meetBranchPc(metInteg, tuple.header.derivedIntegId);
+    }
+
+    return {
+      keys,
+      confId: joinedConf,
+      integId: metInteg ?? EMPTY_INTEG_ID,
+    };
+  }
+
+  /** Helper reading a tuple from foreign, shared, or key-derived user storage. */
   #lookupTupleAnyActor(
     schema: RelationSchema,
     primaryKey: string,
   ): StoredTuple | undefined {
+    if (schema.foreignSource !== undefined) {
+      return this.#fetchForeignRelationTuples(
+        schema,
+        undefined,
+        undefined,
+        this.#nowMs,
+        undefined,
+        primaryKey,
+      )[0];
+    }
     const shared = this.#store.getTuple(schema.relationId, primaryKey);
     if (shared !== undefined) {
       return shared;
@@ -2627,25 +3189,49 @@ export class PlanBundleRuntime {
   #exportVmLattice(nowSec: number, counters?: WorkCounters): VmLatticeConfig {
     const confInterner = this.#cfcEngine.confInterner;
     const integTable = this.#cfcEngine.integTable;
-    const confCount = confInterner.size;
+    const dataClasses = confInterner.dataClassIds;
+    const dataConfCount = dataClasses.length;
     const integCount = integTable.recordCount;
 
     if (
       this.#cachedLattice !== undefined &&
-      this.#cachedLattice.confCount === confCount &&
+      this.#cachedLattice.confCount === dataConfCount &&
       this.#cachedLattice.integCount === integCount &&
       this.#cachedLattice.nowSec === nowSec
     ) {
       return this.#cachedLattice.config;
     }
 
+    // Close `dataClassIds` under `joinConf` without touching viewer boundary ceilings.
+    const closedSet = new Set<ConfClassId>(dataClasses);
+    const closedList = [...dataClasses];
+    for (let i = 0; i < closedList.length; i++) {
+      if (closedList[i] === PUBLIC_CONF_ID) continue;
+      for (let j = 0; j < i; j++) {
+        if (closedList[j] === PUBLIC_CONF_ID) continue;
+        const joined = confInterner.joinConf(
+          closedList[i],
+          closedList[j],
+          counters,
+        );
+        if (!closedSet.has(joined)) {
+          closedSet.add(joined);
+          closedList.push(joined);
+        }
+      }
+    }
+
     const confJoins: [ConfClassId, ConfClassId, ConfClassId][] = [];
     const confFlows: [ConfClassId, ConfClassId, boolean][] = [];
-    for (let a = 1; a < confCount; a++) {
-      for (let b = a + 1; b < confCount; b++) {
+    for (let i = 0; i < closedList.length; i++) {
+      const a = closedList[i];
+      if (a === PUBLIC_CONF_ID) continue;
+      for (let j = i + 1; j < closedList.length; j++) {
+        const b = closedList[j];
+        if (b === PUBLIC_CONF_ID) continue;
         confJoins.push([a, b, confInterner.joinConf(a, b, counters)]);
       }
-      for (let dst = 0; dst < confCount; dst++) {
+      for (const dst of closedList) {
         if (a === dst) continue;
         confFlows.push([
           a,
@@ -2695,7 +3281,12 @@ export class PlanBundleRuntime {
     }
 
     const config: VmLatticeConfig = { confJoins, confFlows, integMeets };
-    this.#cachedLattice = { confCount, integCount, nowSec, config };
+    this.#cachedLattice = {
+      confCount: confInterner.dataClassIds.length,
+      integCount,
+      nowSec,
+      config,
+    };
     return config;
   }
 
@@ -2735,8 +3326,9 @@ export class PlanBundleRuntime {
   }
 
   /**
-   * Helper setting any output slot on an `ownerPrincipalSlot` relation whose
-   * per-slot `integId` lacks `authored-by(rowOwnerDid)` to `null`.
+   * Helper for `queryView()`, which sets any output slot on an
+   * `ownerPrincipalSlot` relation whose per-slot `integId` lacks
+   * `authored-by(rowOwnerDid)` to `null`.
    */
   #filterRowByOwnerSlotIntegrity(
     baseSchema: RelationSchema,
@@ -2749,7 +3341,10 @@ export class PlanBundleRuntime {
     if (baseSchema.ownerPrincipalSlot === undefined) {
       return rowValues;
     }
-    const stored = this.#store.getTuple(baseSchema.relationId, primaryKey, {
+    const basePk = primaryKey.includes("\0")
+      ? primaryKey.slice(0, primaryKey.indexOf("\0"))
+      : primaryKey;
+    const stored = this.#store.getTuple(baseSchema.relationId, basePk, {
       ...(userPartitionDid !== undefined ? { userPartitionDid } : {}),
       counters,
     });
@@ -2783,48 +3378,6 @@ export class PlanBundleRuntime {
       }
     }
     return copy;
-  }
-
-  /**
-   * Helper populating `companionProfileSlots` onto `record` from connected
-   * `companionSpaces` under viewer clearance and `authored-by` verification.
-   */
-  #populateCompanionProfileFields(
-    record: Record<string, ScalarValue>,
-    targetDid: string,
-    targetPrefix: string,
-    viewerDid: string | undefined,
-    viewerClearanceAtoms: readonly string[] | undefined,
-    nowMs: number,
-    counters: WorkCounters,
-  ): void {
-    for (const companion of Object.values(this.#companionSpaces)) {
-      for (const rel of companion.bundle.relations) {
-        if (
-          rel.ownerPrincipalSlot === undefined &&
-          rel.stampRepresentsCaller !== true
-        ) {
-          continue;
-        }
-        const projected = companion.getProjectedTuple(rel.name, targetDid, {
-          viewerDid,
-          viewerClearanceAtoms,
-          verifyOwnerSlotIntegrity: rel.ownerPrincipalSlot !== undefined,
-          nowMs,
-          counters,
-        });
-        if (projected === undefined) {
-          continue;
-        }
-        for (const col of rel.columns) {
-          const outKey = formatCompanionColumnKey(targetPrefix, col.name);
-          if (!Object.hasOwn(record, outKey)) {
-            record[outKey] = projected.values[col.slotId] ?? null;
-          }
-        }
-        return;
-      }
-    }
   }
 
   /** Helper checking viewer clearance and projecting one `StoredTuple`. */
@@ -2990,6 +3543,7 @@ export class PlanBundleRuntime {
     const claimsByIntegId = new Map<IntegRecordId, HydratedIntegClaim>();
 
     for (const schema of this.#relationsById.values()) {
+      if (schema.foreignSource !== undefined) continue;
       const rows = this.#store.scanRelation(schema.relationId);
       for (const tuple of rows) {
         maxConfId = Math.max(
@@ -3109,19 +3663,33 @@ export class PlanBundleRuntime {
     const dbPath = options.dbPath ?? ":memory:";
     const cfcEngine = options.cfcEngine ?? new SplitCfcEngine();
 
-    // Intern declarative confidentiality class mappings in ascending ID order.
+    // Merge declarative `bundle.confClasses` with `options.confidentialityAtomsById`
+    // overrides and intern in ascending ID order.
     const confIdMap = new Map<ConfClassId, ConfClassId>([
       [PUBLIC_CONF_ID, PUBLIC_CONF_ID],
     ]);
+    const mergedConfAtoms = new Map<number, readonly string[]>();
+    for (const spec of bundle.confClasses ?? []) {
+      if (spec.id > PUBLIC_CONF_ID) {
+        mergedConfAtoms.set(spec.id, spec.atoms);
+      }
+    }
     if (options.confidentialityAtomsById !== undefined) {
-      const sortedEntries = Object.entries(options.confidentialityAtomsById)
-        .map(([k, atoms]): readonly [number, readonly string[]] => [
-          Number(k),
-          atoms,
-        ])
-        .sort(([a], [b]) => a - b);
+      for (
+        const [k, atoms] of Object.entries(options.confidentialityAtomsById)
+      ) {
+        const declId = Number(k);
+        if (declId > PUBLIC_CONF_ID) {
+          mergedConfAtoms.set(declId, atoms);
+        }
+      }
+    }
+
+    if (mergedConfAtoms.size > 0) {
+      const sortedEntries = [...mergedConfAtoms.entries()].sort(
+        ([a], [b]) => a - b,
+      );
       for (const [declId, atoms] of sortedEntries) {
-        if (declId <= PUBLIC_CONF_ID) continue;
         while (cfcEngine.confInterner.size < declId) {
           const padSlot = cfcEngine.confInterner.size;
           const padded = cfcEngine.confInterner.intern([
@@ -3148,6 +3716,14 @@ export class PlanBundleRuntime {
         }
       }
     }
+    for (const handler of bundle.handlers ?? []) {
+      if (
+        handler.requiredClearanceConfId !== undefined &&
+        handler.requiredClearanceConfId > maxDeclaredConfId
+      ) {
+        maxDeclaredConfId = handler.requiredClearanceConfId;
+      }
+    }
     for (const fn of bundle.functions) {
       for (const inst of fn.instructions) {
         if (
@@ -3157,6 +3733,11 @@ export class PlanBundleRuntime {
           inst.targetMaxConfId > maxDeclaredConfId
         ) {
           maxDeclaredConfId = inst.targetMaxConfId;
+        } else if (
+          inst.op === "caller_has_clearance" &&
+          inst.confId > maxDeclaredConfId
+        ) {
+          maxDeclaredConfId = inst.confId;
         }
       }
     }
@@ -3165,7 +3746,9 @@ export class PlanBundleRuntime {
       const minted = cfcEngine.confInterner.intern([
         `cfc-bundle-conf:${nextSlot}`,
       ]);
-      confIdMap.set(nextSlot, minted);
+      if (!confIdMap.has(nextSlot)) {
+        confIdMap.set(nextSlot, minted);
+      }
     }
 
     const store = new SqliteTupleStore({ spaceDid, dbPath });

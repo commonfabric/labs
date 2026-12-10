@@ -5,6 +5,8 @@
  * (`SimulatedRttTransport`).
  */
 
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+
 import {
   type ActorContext,
   type BoundaryProfile,
@@ -31,6 +33,7 @@ import type {
   ConfClassId,
   IntegRecordId,
   RelationId,
+  RelationSchema,
   ScalarValue,
   SeqNo,
   SlotId,
@@ -766,6 +769,113 @@ function extractJoinKey(value: ScalarValue | undefined): string | undefined {
   return undefined;
 }
 
+function hasSchemaOf(
+  store: TupleStore,
+): store is TupleStore & {
+  schemaOf(id: RelationId): RelationSchema | undefined;
+} {
+  return "schemaOf" in store && typeof store.schemaOf === "function";
+}
+
+function hasRegisteredSchemas(
+  store: TupleStore,
+): store is TupleStore & {
+  registeredSchemas(): readonly RelationSchema[];
+} {
+  return (
+    "registeredSchemas" in store &&
+    typeof store.registeredSchemas === "function"
+  );
+}
+
+function isScalarRecord(
+  value: ScalarValue,
+): value is { readonly [key: string]: ScalarValue } {
+  return (
+    isObjectNotArray(value) &&
+    !(value instanceof Uint8Array) &&
+    !isCapabilityRef(value)
+  );
+}
+
+/** Resolves a registered `RelationSchema` from any `TupleStore` implementation. */
+function lookupStoreRelationSchema(
+  store: TupleStore,
+  relationId: RelationId,
+): RelationSchema | undefined {
+  if (hasSchemaOf(store)) {
+    return store.schemaOf(relationId);
+  }
+  if (hasRegisteredSchemas(store)) {
+    return store.registeredSchemas().find((s) => s.relationId === relationId);
+  }
+  return undefined;
+}
+
+/**
+ * Recursively redacts embedded `CapabilityRef` labels inside `value` for
+ * cross-space delivery so source-local `linkConfId` / `linkIntegId` values
+ * never leak unredacted into a target space.
+ */
+function redactScalarValueForCrossSpace(
+  value: ScalarValue,
+  sourceInterner: ConfClassInterner,
+  targetInterner: ConfClassInterner,
+  mode: CrossSpaceRedactionMode,
+  counters?: WorkCounters,
+): ScalarValue {
+  if (isCapabilityRef(value)) {
+    const redactedSrcConf = sourceInterner.redactForCrossSpace(
+      value.linkConfId,
+      mode,
+      counters,
+    );
+    const targetLinkConf = redactedSrcConf === PUBLIC_CONF_ID
+      ? PUBLIC_CONF_ID
+      : targetInterner.intern(
+        sourceInterner.clausesOf(redactedSrcConf),
+        counters,
+      );
+    return {
+      ...value,
+      linkConfId: targetLinkConf,
+      linkIntegId: EMPTY_INTEG_ID,
+    };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const mapped = value.map((item) => {
+      const next = redactScalarValueForCrossSpace(
+        item,
+        sourceInterner,
+        targetInterner,
+        mode,
+        counters,
+      );
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? mapped : value;
+  }
+  if (isScalarRecord(value)) {
+    let changed = false;
+    const out: Record<string, ScalarValue> = {};
+    for (const [k, fieldVal] of Object.entries(value)) {
+      const next = redactScalarValueForCrossSpace(
+        fieldVal,
+        sourceInterner,
+        targetInterner,
+        mode,
+        counters,
+      );
+      if (next !== fieldVal) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : value;
+  }
+  return value;
+}
+
 /**
  * Translates a `ConfClassId` from `sourceInterner` to `targetInterner` via
  * canonical `InternedConfClause`s, caching per `(sourceSpaceDid, sourceConfId)`.
@@ -998,19 +1108,17 @@ export class CoHostedActorPool {
           input.counters,
         );
 
-        if (joinedConf !== PUBLIC_CONF_ID) {
-          const check = localActor.cfcEngine.checkBoundary(
-            {
-              exchangedConfId: joinedConf,
-              derivedIntegId: foreignTuple.header.derivedIntegId,
-              boundary,
-              actorContext: input.viewerContext,
-            },
-            input.counters,
-          );
-          if (!check.permitted) {
-            continue;
-          }
+        const check = localActor.cfcEngine.checkBoundary(
+          {
+            exchangedConfId: joinedConf,
+            derivedIntegId: foreignTuple.header.derivedIntegId,
+            boundary,
+            actorContext: input.viewerContext,
+          },
+          input.counters,
+        );
+        if (!check.permitted) {
+          continue;
         }
 
         let projectedForeignValues: ScalarValue[] | undefined;
@@ -1027,7 +1135,7 @@ export class CoHostedActorPool {
           ...(projectedForeignValues !== undefined
             ? { projectedForeignValues }
             : {}),
-          effectiveConfId: joinedConf,
+          effectiveConfId: check.effectiveConfId,
           effectiveIntegId: foreignTuple.header.derivedIntegId,
         });
       }
@@ -1135,6 +1243,16 @@ export class CoHostedActorPool {
       };
     });
 
+    const redactedValues: ScalarValue[] = input.sourceTuple.values.map((v) =>
+      redactScalarValueForCrossSpace(
+        v,
+        sourceActor.confInterner,
+        targetActor.confInterner,
+        mode,
+        input.counters,
+      )
+    );
+
     const logicalTargetTuple: Omit<StoredTuple, "encodedBytes"> = {
       relationId: input.targetRelationId,
       descriptorId: input.sourceTuple.descriptorId,
@@ -1151,7 +1269,7 @@ export class CoHostedActorPool {
         linkCarriedConfId: PUBLIC_CONF_ID,
       }),
       slots: redactedSlots,
-      values: input.sourceTuple.values,
+      values: redactedValues,
       ...(input.sourceTuple.issuerDid !== undefined
         ? { issuerDid: input.sourceTuple.issuerDid }
         : {}),
@@ -1209,10 +1327,116 @@ export class CoHostedActorPool {
       };
     }
 
+    const effectiveActorDid = input.actorDid ?? input.sourceSpaceDid;
+    const targetSchema = lookupStoreRelationSchema(
+      targetActor.store,
+      input.targetRelationId,
+    );
+    if (targetSchema === undefined) {
+      return {
+        status: "refused",
+        hopCount: input.hopCount,
+        visitedSpaceDids: nextVisited,
+        redactedConfId: targetRedactedConfId,
+        ruleFireResults: [],
+        elapsedMs: performance.now() - startMs,
+        reason:
+          `target relation ${input.targetRelationId} is not registered in ${input.targetSpaceDid}`,
+      };
+    }
+    if (targetSchema.tableKind !== "statement") {
+      return {
+        status: "refused",
+        hopCount: input.hopCount,
+        visitedSpaceDids: nextVisited,
+        redactedConfId: targetRedactedConfId,
+        ruleFireResults: [],
+        elapsedMs: performance.now() - startMs,
+        reason:
+          `target relation ${input.targetRelationId} must have tableKind "statement", got "${targetSchema.tableKind}"`,
+      };
+    }
+    if (!targetSchema.announcedAcrossSpaces) {
+      return {
+        status: "refused",
+        hopCount: input.hopCount,
+        visitedSpaceDids: nextVisited,
+        redactedConfId: targetRedactedConfId,
+        ruleFireResults: [],
+        elapsedMs: performance.now() - startMs,
+        reason:
+          `target statement relation ${input.targetRelationId} does not admit cross-space notices`,
+      };
+    }
+    const writeAuth = targetSchema.writeAuthorizedPrincipals;
+    if (
+      !writeAuth.includes("*") && !writeAuth.includes(effectiveActorDid)
+    ) {
+      return {
+        status: "refused",
+        hopCount: input.hopCount,
+        visitedSpaceDids: nextVisited,
+        redactedConfId: targetRedactedConfId,
+        ruleFireResults: [],
+        elapsedMs: performance.now() - startMs,
+        reason:
+          `principal ${effectiveActorDid} is not authorized to write statement relation ${input.targetRelationId}`,
+      };
+    }
+    if (
+      !targetActor.confInterner.canFlowStructural(
+        targetRedactedConfId,
+        targetSchema.sharedPartitionMaxExistenceConfId,
+        input.nowSec,
+        input.counters,
+      )
+    ) {
+      return {
+        status: "refused",
+        hopCount: input.hopCount,
+        visitedSpaceDids: nextVisited,
+        redactedConfId: targetRedactedConfId,
+        ruleFireResults: [],
+        elapsedMs: performance.now() - startMs,
+        reason:
+          `statement notice confidentiality (${targetRedactedConfId}) exceeds sharedPartitionMaxExistenceConfId (${targetSchema.sharedPartitionMaxExistenceConfId})`,
+      };
+    }
+    const commitVerdict = targetActor.cfcEngine.verifyCommitAttempt(
+      {
+        actorContext: {
+          viewerPrincipal: effectiveActorDid,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: targetActor.policyEpoch,
+          grantEpoch: 1,
+          nowSec: input.nowSec,
+        },
+        writes: [{
+          relation: targetSchema,
+          writtenConfId: targetRedactedConfId,
+          writtenIntegId: EMPTY_INTEG_ID,
+          targetMaxConfId: targetSchema.sharedPartitionMaxExistenceConfId,
+        }],
+      },
+      input.counters,
+    );
+    if (!commitVerdict.permitted) {
+      return {
+        status: "refused",
+        hopCount: input.hopCount,
+        visitedSpaceDids: nextVisited,
+        redactedConfId: targetRedactedConfId,
+        ruleFireResults: [],
+        elapsedMs: performance.now() - startMs,
+        reason: commitVerdict.refusedReasons.join("; "),
+      };
+    }
+
     const wave: CommitWaveInput = {
       eventId:
         `cross-space-notice:${input.sourceSpaceDid}:${input.targetSpaceDid}:${input.hopCount}`,
-      actorDid: input.actorDid ?? input.sourceSpaceDid,
+      actorDid: effectiveActorDid,
       timeSec: input.nowSec,
       partition: { kind: "space" },
       deltas: [{
@@ -1290,7 +1514,8 @@ export class CoHostedActorPool {
         const rowConf = tuple.header.derivedConfId;
         if (
           rowConf === PUBLIC_CONF_ID &&
-          boundary.requiredIntegAtoms === undefined
+          (boundary.requiredIntegAtoms?.length ?? 0) === 0 &&
+          viewerContext.trustsFlowPrecisionVerifier
         ) {
           summaries.push(tuple);
           continue;

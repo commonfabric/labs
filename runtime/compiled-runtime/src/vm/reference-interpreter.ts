@@ -31,13 +31,17 @@ import {
   PUBLIC_CONF,
 } from "./tuple-codec.ts";
 import type {
+  ExecuteFunctionInput,
   VerifyResult,
   VmDeletedKey,
   VmExecutionInput,
   VmExecutionOutput,
   VmLatticeConfig,
+  VmRelationKeyScanEntry,
   VmSidecarValue,
 } from "./wasm-vm.ts";
+
+export type { ExecuteFunctionInput };
 
 const MAX_ALLOWED_FUEL = 50_000;
 const MAX_TUPLE_RESOLUTION_ITERATIONS = 128;
@@ -82,7 +86,16 @@ export function verifySsaFunctionReference(
     };
   }
 
+  const n = func.instructions.length;
   const regCount = func.registerCount;
+  if (n > 8192 || regCount > 4096 || n * regCount > 2_000_000) {
+    return {
+      ok: false,
+      code: "FunctionComplexityExceeded",
+      message:
+        "function exceeds verifier instruction or register complexity bounds",
+    };
+  }
   const regTypes: (SsaValueType | undefined)[] = new Array(regCount);
   const readRels = new Set(func.declaredReadRelations);
   const writeRels = new Set(func.declaredWriteRelations);
@@ -166,7 +179,11 @@ export function verifySsaFunctionReference(
           message: "argIndex out of bounds",
         };
       }
-    } else if (inst.op === "regex_extract" || inst.op === "regex_extract_all") {
+    } else if (
+      inst.op === "regex_extract" ||
+      inst.op === "regex_extract_all" ||
+      inst.op === "regex_match"
+    ) {
       try {
         compileRegexReference(inst.pattern);
       } catch (err) {
@@ -200,12 +217,42 @@ export function verifySsaFunctionReference(
           message: "kernel cannot execute mutation instructions",
         };
       }
-    } else if (inst.op === "read_tuple" || inst.op === "tuple_exists") {
+    } else if (
+      inst.op === "read_tuple" ||
+      inst.op === "tuple_exists" ||
+      inst.op === "tuple_author_did"
+    ) {
       if (!readRels.has(inst.relationId)) {
         return {
           ok: false,
           code: "UndeclaredRelationRead",
           message: "relation not in declaredReadRelations",
+        };
+      }
+    } else if (inst.op === "relation_keys") {
+      if (func.role !== "handler") {
+        return {
+          ok: false,
+          code: "KernelMutationForbidden",
+          message: "relation_keys is only allowed in handler functions",
+        };
+      }
+      if (!readRels.has(inst.relationId)) {
+        return {
+          ok: false,
+          code: "UndeclaredRelationRead",
+          message: "relation not in declaredReadRelations",
+        };
+      }
+      if (
+        !Number.isInteger(inst.limit) ||
+        inst.limit < 0 ||
+        inst.limit > 10_000
+      ) {
+        return {
+          ok: false,
+          code: "InvalidScanLimit",
+          message: "relation_keys limit must be <= 10000",
         };
       }
     } else if (inst.op === "make_tuple") {
@@ -288,7 +335,6 @@ export function verifySsaFunctionReference(
     }
   }
 
-  const n = func.instructions.length;
   const visitedDepth: (number | undefined)[] = new Array(n);
   const visitedAssigned: (boolean[] | undefined)[] = new Array(n);
   const queue: number[] = [0];
@@ -498,24 +544,14 @@ export function executeSsaFunctionReference(
 ): VmExecutionOutput {
   const onDemandReads = input.onDemandReads ??
     (input.tupleResolver !== undefined);
-  if (!onDemandReads) {
-    const outcome = executeSsaFunctionOnceReference(input, false);
-    if (outcome.kind === "done") {
-      return outcome.output;
-    }
-    return makeFaultOutput(
-      input,
-      "NeedsTuple",
-      `missing tuple (${outcome.relationId}, ${outcome.primaryKey})`,
-      outcome.fuelUsed,
-    );
-  }
-
   const workingBaseTuples: StoredTuple[] = [...(input.baseTuples ?? [])];
   const workingKnownMissing: {
     readonly relationId: RelationId;
     readonly primaryKey: string;
   }[] = [...(input.knownMissingKeys ?? [])];
+  const workingRelationKeyScans: VmRelationKeyScanEntry[] = [
+    ...(input.relationKeyScans ?? []),
+  ];
 
   for (let iter = 0; iter <= MAX_TUPLE_RESOLUTION_ITERATIONS; iter++) {
     const outcome = executeSsaFunctionOnceReference(
@@ -523,19 +559,52 @@ export function executeSsaFunctionReference(
         ...input,
         baseTuples: workingBaseTuples,
         knownMissingKeys: workingKnownMissing,
+        relationKeyScans: workingRelationKeyScans,
       },
-      true,
+      onDemandReads,
     );
     if (outcome.kind === "done") {
       return outcome.output;
     }
-    if (input.tupleResolver === undefined) {
-      return makeFaultOutput(
-        input,
-        "NeedsTuple",
-        `missing tuple (${outcome.relationId}, ${outcome.primaryKey})`,
-        outcome.fuelUsed,
+    if (outcome.kind === "needs_tuple") {
+      if (!onDemandReads || input.tupleResolver === undefined) {
+        return makeFaultOutput(
+          input,
+          "NeedsTuple",
+          `missing tuple (${outcome.relationId}, ${outcome.primaryKey})`,
+          outcome.fuelUsed,
+        );
+      }
+      if (iter === MAX_TUPLE_RESOLUTION_ITERATIONS) {
+        return makeFaultOutput(
+          input,
+          "TupleResolutionLimitExceeded",
+          "exceeded 128 on-demand tuple resolution iterations",
+          outcome.fuelUsed,
+        );
+      }
+      const resolved = input.tupleResolver(
+        outcome.relationId,
+        outcome.primaryKey,
       );
+      if (resolved !== undefined) {
+        workingBaseTuples.push(resolved);
+        if (
+          resolved.relationId !== outcome.relationId ||
+          resolved.primaryKey !== outcome.primaryKey
+        ) {
+          workingKnownMissing.push({
+            relationId: outcome.relationId,
+            primaryKey: outcome.primaryKey,
+          });
+        }
+      } else {
+        workingKnownMissing.push({
+          relationId: outcome.relationId,
+          primaryKey: outcome.primaryKey,
+        });
+      }
+      continue;
     }
     if (iter === MAX_TUPLE_RESOLUTION_ITERATIONS) {
       return makeFaultOutput(
@@ -545,27 +614,19 @@ export function executeSsaFunctionReference(
         outcome.fuelUsed,
       );
     }
-    const resolved = input.tupleResolver(
+    const scanRes = input.relationKeysResolver?.(
       outcome.relationId,
-      outcome.primaryKey,
-    );
-    if (resolved !== undefined) {
-      workingBaseTuples.push(resolved);
-      if (
-        resolved.relationId !== outcome.relationId ||
-        resolved.primaryKey !== outcome.primaryKey
-      ) {
-        workingKnownMissing.push({
-          relationId: outcome.relationId,
-          primaryKey: outcome.primaryKey,
-        });
-      }
-    } else {
-      workingKnownMissing.push({
-        relationId: outcome.relationId,
-        primaryKey: outcome.primaryKey,
-      });
-    }
+      outcome.prefix,
+      outcome.limit,
+    ) ?? { keys: [] };
+    workingRelationKeyScans.push({
+      relationId: outcome.relationId,
+      prefix: outcome.prefix,
+      limit: outcome.limit,
+      keys: scanRes.keys,
+      confId: scanRes.confId ?? PUBLIC_CONF,
+      integId: scanRes.integId ?? EMPTY_INTEG,
+    });
   }
 
   return makeFaultOutput(
@@ -583,6 +644,13 @@ type ReferenceStepOutcome =
     readonly fuelUsed: number;
     readonly relationId: RelationId;
     readonly primaryKey: string;
+  }
+  | {
+    readonly kind: "needs_relation_keys";
+    readonly fuelUsed: number;
+    readonly relationId: RelationId;
+    readonly prefix: string;
+    readonly limit: number;
   };
 
 function executeSsaFunctionOnceReference(
@@ -619,6 +687,8 @@ function executeSsaFunctionOnceReference(
       readonly kind: "deleted";
       readonly relationId: number;
       readonly primaryKey: string;
+      readonly confId: ConfClassId;
+      readonly integId: IntegRecordId;
     }
   >();
   const baseMap = new Map<string, StoredTuple>();
@@ -735,7 +805,8 @@ function executeSsaFunctionOnceReference(
         case "add_i64":
         case "sub_i64":
         case "mul_i64":
-        case "div_i64": {
+        case "div_i64":
+        case "rem_i64": {
           const l = requireReg(regs, inst.lhs);
           const r = requireReg(regs, inst.rhs);
           const lv = asBigInt64(l.value);
@@ -747,7 +818,7 @@ function executeSsaFunctionOnceReference(
             out = BigInt.asIntN(64, lv - rv);
           } else if (inst.op === "mul_i64") {
             out = BigInt.asIntN(64, lv * rv);
-          } else {
+          } else if (inst.op === "div_i64") {
             if (rv === 0n) {
               throw new VmFaultError(
                 "DivisionByZero",
@@ -755,6 +826,11 @@ function executeSsaFunctionOnceReference(
               );
             }
             out = BigInt.asIntN(64, lv / rv);
+          } else {
+            if (rv === 0n) {
+              throw new VmFaultError("DivisionByZero", "rem_i64 by zero");
+            }
+            out = BigInt.asIntN(64, lv % rv);
           }
           regs[inst.dst] = {
             confId: applyPcConf(lattice.joinConf(l.confId, r.confId)),
@@ -811,6 +887,20 @@ function executeSsaFunctionOnceReference(
             confId: applyPcConf(lattice.joinConf(l.confId, r.confId)),
             integId: applyPcInteg(lattice.meetInteg(l.integId, r.integId)),
             value: inst.op === "lt_i64" ? lv < rv : lv <= rv,
+          };
+          pc += 1;
+          break;
+        }
+        case "lt_f64":
+        case "le_f64": {
+          const l = requireReg(regs, inst.lhs);
+          const r = requireReg(regs, inst.rhs);
+          const lv = canonicalizeF64(asNumber(l.value));
+          const rv = canonicalizeF64(asNumber(r.value));
+          regs[inst.dst] = {
+            confId: applyPcConf(lattice.joinConf(l.confId, r.confId)),
+            integId: applyPcInteg(lattice.meetInteg(l.integId, r.integId)),
+            value: inst.op === "lt_f64" ? lv < rv : lv <= rv,
           };
           pc += 1;
           break;
@@ -888,13 +978,16 @@ function executeSsaFunctionOnceReference(
           break;
         }
         case "regex_extract":
-        case "regex_extract_all": {
+        case "regex_extract_all":
+        case "regex_match": {
           const s = requireReg(regs, inst.src);
           const text = asString(s.value);
           const prog = compileRegexReference(inst.pattern);
           const matched = inst.op === "regex_extract"
             ? regexExtractNfaReference(prog, text)
-            : regexExtractAllNfaReference(prog, text);
+            : inst.op === "regex_extract_all"
+            ? regexExtractAllNfaReference(prog, text)
+            : regexMatchNfaReference(prog, text);
           regs[inst.dst] = {
             confId: applyPcConf(s.confId),
             integId: applyPcInteg(s.integId),
@@ -1162,6 +1255,7 @@ function executeSsaFunctionOnceReference(
           const kr = requireReg(regs, inst.keyReg);
           const pk = asString(kr.value);
           const existenceConf = applyPcConf(kr.confId);
+          const existenceInteg = applyPcInteg(kr.integId);
           if (!lattice.canFlowConf(existenceConf, inst.targetMaxConfId)) {
             throw new VmFaultError(
               "ConfidentialControlFlowLeak",
@@ -1172,6 +1266,8 @@ function executeSsaFunctionOnceReference(
             kind: "deleted",
             relationId: inst.relationId,
             primaryKey: pk,
+            confId: existenceConf,
+            integId: existenceInteg,
           });
           pc += 1;
           break;
@@ -1247,7 +1343,14 @@ function executeSsaFunctionOnceReference(
         }
         case "branch_if_not": {
           const cr = requireReg(regs, inst.condReg);
-          pc = asBoolean(cr.value) ? pc + 1 : inst.targetPc;
+          const cond = asBoolean(cr.value);
+          if (!lattice.canFlowConf(cr.confId, pcConf)) {
+            throw new VmFaultError(
+              "UnprotectedSecretBranch",
+              "branch_if_not on confidential condition requires pc_push",
+            );
+          }
+          pc = cond ? pc + 1 : inst.targetPc;
           break;
         }
         case "arg_is_null": {
@@ -1345,12 +1448,271 @@ function executeSsaFunctionOnceReference(
           pc += 1;
           break;
         }
-        case "is_single_emoji": {
+        case "i64_to_f64": {
           const s = requireReg(regs, inst.src);
           regs[inst.dst] = {
             confId: applyPcConf(s.confId),
             integId: applyPcInteg(s.integId),
-            value: isSingleEmojiReference(asString(s.value)),
+            value: canonicalizeF64(Number(asBigInt64(s.value))),
+          };
+          pc += 1;
+          break;
+        }
+        case "f64_to_i64": {
+          const s = requireReg(regs, inst.src);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: f64ToI64SatReference(canonicalizeF64(asNumber(s.value))),
+          };
+          pc += 1;
+          break;
+        }
+        case "str_grapheme_count": {
+          const s = requireReg(regs, inst.src);
+          const [count] = graphemeScanReference(asString(s.value), undefined);
+          regs[inst.dst] = {
+            confId: applyPcConf(s.confId),
+            integId: applyPcInteg(s.integId),
+            value: count,
+          };
+          pc += 1;
+          break;
+        }
+        case "str_grapheme_at": {
+          const s = requireReg(regs, inst.src);
+          const ir = requireReg(regs, inst.indexReg);
+          const text = asString(s.value);
+          const idx = asBigInt64(ir.value);
+          let cluster = "";
+          if (
+            text.length > 0 && idx >= 0n &&
+            idx <= BigInt(Number.MAX_SAFE_INTEGER)
+          ) {
+            cluster = graphemeScanReference(text, Number(idx))[1];
+          }
+          regs[inst.dst] = {
+            confId: applyPcConf(lattice.joinConf(s.confId, ir.confId)),
+            integId: applyPcInteg(lattice.meetInteg(s.integId, ir.integId)),
+            value: cluster,
+          };
+          pc += 1;
+          break;
+        }
+        case "str_codepoint_slice": {
+          const s = requireReg(regs, inst.src);
+          const st = requireReg(regs, inst.startReg);
+          const en = requireReg(regs, inst.endReg);
+          const chars = Array.from(asString(s.value).toWellFormed());
+          const startIdx = asBigInt64(st.value);
+          const endIdx = asBigInt64(en.value);
+          const len = BigInt(chars.length);
+          const sPos = startIdx < 0n
+            ? 0
+            : Number(startIdx > len ? len : startIdx);
+          const ePos = endIdx < 0n ? 0 : Number(endIdx > len ? len : endIdx);
+          const sliced = ePos <= sPos ? "" : chars.slice(sPos, ePos).join("");
+          const c1 = lattice.joinConf(s.confId, st.confId);
+          const c2 = lattice.joinConf(c1, en.confId);
+          const i1 = lattice.meetInteg(s.integId, st.integId);
+          const i2 = lattice.meetInteg(i1, en.integId);
+          regs[inst.dst] = {
+            confId: applyPcConf(c2),
+            integId: applyPcInteg(i2),
+            value: sliced,
+          };
+          pc += 1;
+          break;
+        }
+        case "str_index_of": {
+          const s = requireReg(regs, inst.src);
+          const nr = requireReg(regs, inst.needleReg);
+          const hay = asString(s.value).toWellFormed();
+          const needle = asString(nr.value).toWellFormed();
+          let charIdx = 0n;
+          if (needle.length > 0) {
+            const u16Idx = hay.indexOf(needle);
+            charIdx = u16Idx < 0
+              ? -1n
+              : BigInt(Array.from(hay.slice(0, u16Idx)).length);
+          }
+          regs[inst.dst] = {
+            confId: applyPcConf(lattice.joinConf(s.confId, nr.confId)),
+            integId: applyPcInteg(lattice.meetInteg(s.integId, nr.integId)),
+            value: charIdx,
+          };
+          pc += 1;
+          break;
+        }
+        case "str_replace_all": {
+          const s = requireReg(regs, inst.src);
+          const fr = requireReg(regs, inst.fromReg);
+          const tr = requireReg(regs, inst.toReg);
+          const srcText = asString(s.value).toWellFormed();
+          const fromText = asString(fr.value).toWellFormed();
+          const toText = asString(tr.value).toWellFormed();
+          const replaced = fromText.length === 0
+            ? srcText
+            : srcText.split(fromText).join(toText);
+          const c1 = lattice.joinConf(s.confId, fr.confId);
+          const c2 = lattice.joinConf(c1, tr.confId);
+          const i1 = lattice.meetInteg(s.integId, fr.integId);
+          const i2 = lattice.meetInteg(i1, tr.integId);
+          regs[inst.dst] = {
+            confId: applyPcConf(c2),
+            integId: applyPcInteg(i2),
+            value: replaced,
+          };
+          pc += 1;
+          break;
+        }
+        case "relation_keys": {
+          const pr = requireReg(regs, inst.prefixReg);
+          const prefix = asString(pr.value).toWellFormed();
+          const scan = input.relationKeyScans?.find(
+            (entry) =>
+              entry.relationId === inst.relationId &&
+              entry.prefix === prefix &&
+              entry.limit === inst.limit,
+          );
+          if (scan === undefined) {
+            return {
+              kind: "needs_relation_keys",
+              fuelUsed,
+              relationId: inst.relationId,
+              prefix,
+              limit: inst.limit,
+            };
+          }
+          let conf = lattice.joinConf(scan.confId ?? PUBLIC_CONF, pr.confId);
+          let integ = lattice.meetInteg(
+            scan.integId ?? EMPTY_INTEG,
+            pr.integId,
+          );
+          const keySet = new Set<string>();
+          for (const rawKey of scan.keys) {
+            const key = rawKey.toWellFormed();
+            if (key.startsWith(prefix)) {
+              const ov = overlay.get(tupleMapKey(inst.relationId, key));
+              if (ov?.kind !== "deleted") {
+                keySet.add(key);
+              }
+            }
+          }
+          for (const entry of overlay.values()) {
+            if (entry.kind === "written") {
+              if (
+                entry.tuple.relationId === inst.relationId &&
+                entry.tuple.primaryKey.startsWith(prefix)
+              ) {
+                conf = lattice.joinConf(conf, entry.tuple.header.shapeConfId);
+                integ = lattice.meetInteg(
+                  integ,
+                  entry.tuple.header.derivedIntegId,
+                );
+                keySet.add(entry.tuple.primaryKey);
+              }
+            } else if (
+              entry.relationId === inst.relationId &&
+              entry.primaryKey.startsWith(prefix)
+            ) {
+              conf = lattice.joinConf(conf, entry.confId);
+              integ = lattice.meetInteg(integ, entry.integId);
+            }
+          }
+          const sortedKeys = Array.from(keySet).sort(compareUtf8Bytes);
+          if (sortedKeys.length > inst.limit) {
+            sortedKeys.length = inst.limit;
+          }
+          const extraFuel = sortedKeys.length;
+          if (extraFuel > fuelRemaining) {
+            return {
+              kind: "done",
+              output: makeFaultOutput(
+                input,
+                "FuelExhausted",
+                "instruction fuel exhausted",
+                input.func.maxFuel,
+              ),
+            };
+          }
+          fuelRemaining -= extraFuel;
+          fuelUsed += extraFuel;
+          regs[inst.dst] = {
+            confId: applyPcConf(conf),
+            integId: applyPcInteg(integ),
+            value: sortedKeys.join("\n"),
+          };
+          pc += 1;
+          break;
+        }
+        case "tuple_author_did": {
+          const kr = requireReg(regs, inst.keyReg);
+          const pk = asString(kr.value);
+          const mapKey = tupleMapKey(inst.relationId, pk);
+          const ov = overlay.get(mapKey);
+          if (ov !== undefined) {
+            if (ov.kind === "written") {
+              regs[inst.dst] = {
+                confId: applyPcConf(
+                  lattice.joinConf(kr.confId, ov.tuple.header.shapeConfId),
+                ),
+                integId: applyPcInteg(
+                  lattice.meetInteg(kr.integId, ov.tuple.header.derivedIntegId),
+                ),
+                value: input.callerDid ?? "",
+              };
+            } else {
+              regs[inst.dst] = {
+                confId: applyPcConf(lattice.joinConf(kr.confId, ov.confId)),
+                integId: applyPcInteg(
+                  lattice.meetInteg(kr.integId, ov.integId),
+                ),
+                value: "",
+              };
+            }
+            pc += 1;
+            break;
+          }
+          const foundTuple = baseMap.get(mapKey);
+          if (
+            foundTuple === undefined && onDemandReads &&
+            !knownMissingSet.has(mapKey)
+          ) {
+            return {
+              kind: "needs_tuple",
+              fuelUsed,
+              relationId: inst.relationId,
+              primaryKey: pk,
+            };
+          }
+          if (foundTuple !== undefined) {
+            regs[inst.dst] = {
+              confId: applyPcConf(
+                lattice.joinConf(kr.confId, foundTuple.header.shapeConfId),
+              ),
+              integId: applyPcInteg(
+                lattice.meetInteg(kr.integId, foundTuple.header.derivedIntegId),
+              ),
+              value: foundTuple.issuerDid ?? "",
+            };
+          } else {
+            regs[inst.dst] = {
+              confId: applyPcConf(kr.confId),
+              integId: applyPcInteg(kr.integId),
+              value: "",
+            };
+          }
+          pc += 1;
+          break;
+        }
+        case "caller_has_clearance": {
+          const cleared = inst.confId === 0 ||
+            (input.clearedConfIds?.includes(inst.confId) ?? false);
+          regs[inst.dst] = {
+            confId: applyPcConf(PUBLIC_CONF),
+            integId: pcInteg ?? EMPTY_INTEG,
+            value: cleared,
           };
           pc += 1;
           break;
@@ -1829,23 +2191,93 @@ function lowercaseUtf8Reference(text: string): string {
   return out;
 }
 
-function isJsTrimWhitespaceCp(cp: number): boolean {
+function f64ToI64SatReference(v: number): bigint {
+  if (Number.isNaN(v)) {
+    return 0n;
+  }
+  if (v >= 9_223_372_036_854_775_808) {
+    return MAX_I64;
+  }
+  if (v <= -9_223_372_036_854_775_808) {
+    return MIN_I64;
+  }
+  return BigInt(Math.trunc(v));
+}
+
+function isRegionalIndicatorCp(cp: number): boolean {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+function isGraphemeExtendCp(cp: number): boolean {
   return (
-    (cp >= 0x0009 && cp <= 0x000d) ||
-    cp === 0x0020 ||
-    cp === 0x00a0 ||
-    cp === 0x1680 ||
-    (cp >= 0x2000 && cp <= 0x200a) ||
-    cp === 0x2028 ||
-    cp === 0x2029 ||
-    cp === 0x202f ||
-    cp === 0x205f ||
-    cp === 0x3000 ||
-    cp === 0xfeff
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+    (cp >= 0xe0020 && cp <= 0xe007f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
   );
 }
 
-function isEmojiPictographicBase(cp: number): boolean {
+function graphemeScanReference(
+  text: string,
+  targetIdx: number | undefined,
+): [bigint, string] {
+  const chars = Array.from(text.toWellFormed());
+  const n = chars.length;
+  let i = 0;
+  let count = 0;
+  while (i < n) {
+    const start = i;
+    const cp = chars[i].codePointAt(0)!;
+    i += 1;
+    if (cp === 0x000d) {
+      if (i < n && chars[i].codePointAt(0)! === 0x000a) {
+        i += 1;
+      }
+    } else if (cp === 0x000a) {
+      // Standalone LF forms a single cluster.
+    } else if (isRegionalIndicatorCp(cp)) {
+      if (i < n && isRegionalIndicatorCp(chars[i].codePointAt(0)!)) {
+        i += 1;
+      }
+    } else {
+      while (true) {
+        while (i < n && isGraphemeExtendCp(chars[i].codePointAt(0)!)) {
+          i += 1;
+        }
+        if (
+          i + 1 < n &&
+          chars[i].codePointAt(0)! === 0x200d &&
+          chars[i + 1] !== "\r" &&
+          chars[i + 1] !== "\n"
+        ) {
+          const nextCp = chars[i + 1].codePointAt(0)!;
+          i += 2;
+          if (
+            isRegionalIndicatorCp(nextCp) &&
+            i < n &&
+            isRegionalIndicatorCp(chars[i].codePointAt(0)!)
+          ) {
+            i += 1;
+          }
+          continue;
+        }
+        break;
+      }
+    }
+    if (targetIdx === count) {
+      return [BigInt(count + 1), chars.slice(start, i).join("")];
+    }
+    count += 1;
+  }
+  return [BigInt(count), ""];
+}
+
+function isExtendedPictographicCp(cp: number): boolean {
   return (
     cp === 0x00a9 ||
     cp === 0x00ae ||
@@ -1853,85 +2285,30 @@ function isEmojiPictographicBase(cp: number): boolean {
     cp === 0x2049 ||
     cp === 0x2122 ||
     cp === 0x2139 ||
-    (cp >= 0x2194 && cp <= 0x21aa) ||
-    (cp >= 0x2300 && cp <= 0x23ff) ||
+    (cp >= 0x2194 && cp <= 0x2199) ||
+    (cp >= 0x21a9 && cp <= 0x21aa) ||
+    (cp >= 0x231a && cp <= 0x231b) ||
+    cp === 0x2328 ||
+    cp === 0x23cf ||
+    (cp >= 0x23e9 && cp <= 0x23f3) ||
+    (cp >= 0x23f8 && cp <= 0x23fa) ||
     cp === 0x24c2 ||
-    (cp >= 0x25aa && cp <= 0x25fe) ||
+    (cp >= 0x25aa && cp <= 0x25ab) ||
+    cp === 0x25b6 ||
+    cp === 0x25c0 ||
+    (cp >= 0x25fb && cp <= 0x25fe) ||
     (cp >= 0x2600 && cp <= 0x27bf) ||
     (cp >= 0x2934 && cp <= 0x2935) ||
     (cp >= 0x2b05 && cp <= 0x2b07) ||
     (cp >= 0x2b1b && cp <= 0x2b1c) ||
-    (cp >= 0x2b50 && cp <= 0x2b55) ||
+    cp === 0x2b50 ||
+    cp === 0x2b55 ||
     cp === 0x3030 ||
     cp === 0x303d ||
     cp === 0x3297 ||
     cp === 0x3299 ||
     (cp >= 0x1f000 && cp <= 0x1faff)
   );
-}
-
-function isSingleEmojiReference(text: string): boolean {
-  if (text.length === 0) {
-    return false;
-  }
-  // Convert through UTF-8 scalar values so lone UTF-16 surrogates match WASM wire decoding.
-  const normalized = text.toWellFormed();
-  const cps: number[] = [];
-  for (const ch of normalized) {
-    const cp = ch.codePointAt(0)!;
-    if (cp <= 0x20 || isJsTrimWhitespaceCp(cp)) {
-      return false;
-    }
-    cps.push(cp);
-  }
-  const first = cps[0];
-  if (first >= 0x1f1e6 && first <= 0x1f1ff) {
-    return cps.length === 2 && cps[1] >= 0x1f1e6 && cps[1] <= 0x1f1ff;
-  }
-  if (first === 0x23 || first === 0x2a || (first >= 0x30 && first <= 0x39)) {
-    return (cps.length === 2 && cps[1] === 0x20e3) ||
-      (cps.length === 3 && cps[1] === 0xfe0f && cps[2] === 0x20e3);
-  }
-  let i = 0;
-  while (true) {
-    const base = cps[i];
-    if (base === undefined || !isEmojiPictographicBase(base)) {
-      return false;
-    }
-    i += 1;
-    if (cps[i] === 0xfe0f) {
-      i += 1;
-    }
-    const mod = cps[i];
-    if (mod !== undefined && mod >= 0x1f3fb && mod <= 0x1f3ff) {
-      i += 1;
-      if (cps[i] === 0xfe0f) {
-        i += 1;
-      }
-    }
-    if (
-      base === 0x1f3f4 && cps[i] !== undefined && cps[i] >= 0xe0020 &&
-      cps[i] <= 0xe007e
-    ) {
-      while (
-        cps[i] !== undefined && cps[i] >= 0xe0020 && cps[i] <= 0xe007e
-      ) {
-        i += 1;
-      }
-      if (cps[i] !== 0xe007f) {
-        return false;
-      }
-      i += 1;
-    }
-    if (i === cps.length) {
-      return true;
-    }
-    if (cps[i] === 0x200d) {
-      i += 1;
-      continue;
-    }
-    return false;
-  }
 }
 
 function getInstSpec(inst: SsaInstruction): InstSpec {
@@ -1953,6 +2330,7 @@ function getInstSpec(inst: SsaInstruction): InstSpec {
     case "sub_i64":
     case "mul_i64":
     case "div_i64":
+    case "rem_i64":
       return {
         dst: [inst.dst, "i64"],
         srcs: [[inst.lhs, "i64"], [inst.rhs, "i64"]],
@@ -1977,6 +2355,12 @@ function getInstSpec(inst: SsaInstruction): InstSpec {
         dst: [inst.dst, "bool"],
         srcs: [[inst.lhs, "i64"], [inst.rhs, "i64"]],
       };
+    case "lt_f64":
+    case "le_f64":
+      return {
+        dst: [inst.dst, "bool"],
+        srcs: [[inst.lhs, "f64"], [inst.rhs, "f64"]],
+      };
     case "and_bool":
     case "or_bool":
       return {
@@ -1993,26 +2377,59 @@ function getInstSpec(inst: SsaInstruction): InstSpec {
     case "str_len_utf16":
     case "utf8_to_i64":
     case "str_split_count":
+    case "str_grapheme_count":
       return { dst: [inst.dst, "i64"], srcs: [[inst.src, "utf8"]] };
     case "str_slice_utf16":
       return {
         dst: [inst.dst, "utf8"],
         srcs: [[inst.src, "utf8"], [inst.start, "i64"], [inst.end, "i64"]],
       };
+    case "str_codepoint_slice":
+      return {
+        dst: [inst.dst, "utf8"],
+        srcs: [[inst.src, "utf8"], [inst.startReg, "i64"], [
+          inst.endReg,
+          "i64",
+        ]],
+      };
     case "regex_extract":
     case "regex_extract_all":
     case "str_trim":
     case "str_to_lower":
       return { dst: [inst.dst, "utf8"], srcs: [[inst.src, "utf8"]] };
+    case "regex_match":
+      return { dst: [inst.dst, "bool"], srcs: [[inst.src, "utf8"]] };
     case "i64_to_utf8":
       return { dst: [inst.dst, "utf8"], srcs: [[inst.src, "i64"]] };
+    case "i64_to_f64":
+      return { dst: [inst.dst, "f64"], srcs: [[inst.src, "i64"]] };
+    case "f64_to_i64":
+      return { dst: [inst.dst, "i64"], srcs: [[inst.src, "f64"]] };
     case "str_split_at":
+    case "str_grapheme_at":
       return {
         dst: [inst.dst, "utf8"],
         srcs: [[inst.src, "utf8"], [inst.indexReg, "i64"]],
       };
-    case "is_single_emoji":
-      return { dst: [inst.dst, "bool"], srcs: [[inst.src, "utf8"]] };
+    case "str_index_of":
+      return {
+        dst: [inst.dst, "i64"],
+        srcs: [[inst.src, "utf8"], [inst.needleReg, "utf8"]],
+      };
+    case "str_replace_all":
+      return {
+        dst: [inst.dst, "utf8"],
+        srcs: [[inst.src, "utf8"], [inst.fromReg, "utf8"], [
+          inst.toReg,
+          "utf8",
+        ]],
+      };
+    case "relation_keys":
+      return { dst: [inst.dst, "utf8"], srcs: [[inst.prefixReg, "utf8"]] };
+    case "tuple_author_did":
+      return { dst: [inst.dst, "utf8"], srcs: [[inst.keyReg, "utf8"]] };
+    case "caller_has_clearance":
+      return { dst: [inst.dst, "bool"], srcs: [] };
     case "cap_narrow":
       return {
         dst: [inst.dst, capRightToSsaType(inst.targetRight)],
@@ -2219,6 +2636,7 @@ interface CharMatcher {
   readonly kind: "literal" | "any_non_nl" | "class";
   readonly ch?: string;
   readonly negated?: boolean;
+  readonly pictographic?: boolean;
   readonly ranges?: readonly (readonly [number, number])[];
   readonly singles?: readonly number[];
 }
@@ -2258,7 +2676,7 @@ class RegexParser {
   #pos = 0;
 
   constructor(pattern: string) {
-    this.#chars = Array.from(pattern);
+    this.#chars = Array.from(pattern.toWellFormed());
   }
 
   get done(): boolean {
@@ -2341,6 +2759,9 @@ class RegexParser {
       return { kind: "anchor_end" };
     }
     if (c === "(") {
+      if (this.#peek() === "?" && this.#chars[this.#pos + 1] === ":") {
+        this.#pos += 2;
+      }
       const inner = this.parseAlt();
       if (this.#next() !== ")") {
         throw new Error("unclosed '(' group");
@@ -2356,41 +2777,78 @@ class RegexParser {
     return { kind: "matcher", matcher: { kind: "literal", ch: c } };
   }
 
+  #parseUnicodeProperty(): void {
+    if (this.#next() !== "{") {
+      throw new Error("expected '{' after \\p");
+    }
+    const start = this.#pos;
+    while (true) {
+      const ch = this.#next();
+      if (ch === undefined) {
+        break;
+      }
+      if (ch === "}") {
+        const prop = this.#chars.slice(start, this.#pos - 1).join("");
+        if (prop === "Emoji" || prop === "Extended_Pictographic") {
+          return;
+        }
+        throw new Error("unsupported Unicode property escape");
+      }
+    }
+    throw new Error("unclosed \\p{...} property escape");
+  }
+
   #parseEscape(): RegexAst {
     const esc = this.#next();
     if (esc === undefined) {
       throw new Error("trailing backslash in regex");
     }
-    if (esc === "d") {
+    if (esc === "d" || esc === "D") {
       return {
         kind: "matcher",
         matcher: {
           kind: "class",
-          negated: false,
+          negated: esc === "D",
+          pictographic: false,
           ranges: [[48, 57]],
           singles: [],
         },
       };
     }
-    if (esc === "w") {
+    if (esc === "w" || esc === "W") {
       return {
         kind: "matcher",
         matcher: {
           kind: "class",
-          negated: false,
+          negated: esc === "W",
+          pictographic: false,
           ranges: [[65, 90], [97, 122], [48, 57]],
           singles: [95],
         },
       };
     }
-    if (esc === "s") {
+    if (esc === "s" || esc === "S") {
       return {
         kind: "matcher",
         matcher: {
           kind: "class",
-          negated: false,
+          negated: esc === "S",
+          pictographic: false,
           ranges: [],
           singles: [32, 9, 10, 13],
+        },
+      };
+    }
+    if (esc === "p" || esc === "P") {
+      this.#parseUnicodeProperty();
+      return {
+        kind: "matcher",
+        matcher: {
+          kind: "class",
+          negated: esc === "P",
+          pictographic: true,
+          ranges: [],
+          singles: [],
         },
       };
     }
@@ -2409,6 +2867,7 @@ class RegexParser {
     if (negated) {
       this.#next();
     }
+    let pictographic = false;
     const ranges: [number, number][] = [];
     const singles: number[] = [];
     let first = true;
@@ -2421,7 +2880,7 @@ class RegexParser {
       if (c === "]" && !first) {
         return {
           kind: "matcher",
-          matcher: { kind: "class", negated, ranges, singles },
+          matcher: { kind: "class", negated, pictographic, ranges, singles },
         };
       }
       first = false;
@@ -2437,6 +2896,11 @@ class RegexParser {
           singles.push(95);
         } else if (esc === "s") {
           singles.push(32, 9, 10, 13);
+        } else if (esc === "p") {
+          this.#parseUnicodeProperty();
+          pictographic = true;
+        } else if (esc === "P") {
+          throw new Error("negated \\P{...} not supported in character class");
         } else {
           const resolved = esc === "n"
             ? "\n"
@@ -2459,7 +2923,22 @@ class RegexParser {
             if (escEnd === undefined) {
               throw new Error("invalid range escape");
             }
-            endCh = escEnd;
+            if (
+              escEnd === "d" ||
+              escEnd === "w" ||
+              escEnd === "s" ||
+              escEnd === "p" ||
+              escEnd === "P"
+            ) {
+              throw new Error("invalid character range");
+            }
+            endCh = escEnd === "n"
+              ? "\n"
+              : escEnd === "r"
+              ? "\r"
+              : escEnd === "t"
+              ? "\t"
+              : escEnd;
           }
           const lo = c.codePointAt(0)!;
           const hi = endCh.codePointAt(0)!;
@@ -2541,7 +3020,8 @@ function charMatcherMatches(matcher: CharMatcher, ch: string): boolean {
     return ch !== "\n";
   }
   const cp = ch.codePointAt(0)!;
-  let hit = matcher.singles?.includes(cp) ?? false;
+  let hit = (matcher.pictographic === true && isExtendedPictographicCp(cp)) ||
+    (matcher.singles?.includes(cp) ?? false);
   if (!hit && matcher.ranges !== undefined) {
     for (const [lo, hi] of matcher.ranges) {
       if (cp >= lo && cp <= hi) {
@@ -2647,8 +3127,13 @@ function regexFindCharsReference(
   return bestMatch;
 }
 
+function regexMatchNfaReference(program: NfaProgram, text: string): boolean {
+  const chars = Array.from(text.toWellFormed());
+  return regexFindCharsReference(program, chars) !== undefined;
+}
+
 function regexExtractNfaReference(program: NfaProgram, text: string): string {
-  const chars = Array.from(text);
+  const chars = Array.from(text.toWellFormed());
   const bestMatch = regexFindCharsReference(program, chars);
   return bestMatch !== undefined
     ? chars.slice(bestMatch[0], bestMatch[1]).join("")
@@ -2659,7 +3144,7 @@ function regexExtractAllNfaReference(
   program: NfaProgram,
   text: string,
 ): string {
-  const chars = Array.from(text);
+  const chars = Array.from(text.toWellFormed());
   const seenMatches = new Set<string>();
   const results: string[] = [];
   let offset = 0;

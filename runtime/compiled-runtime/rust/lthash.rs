@@ -26,7 +26,18 @@ const CHUNK_LEN: usize = 1024;
 pub const LTHASH_LANES: usize = 1024;
 pub const LTHASH_BYTES: usize = LTHASH_LANES * 2;
 
-#[inline]
+const ROUND_SCHEDULE: [[usize; 6]; 8] = [
+    [0, 4, 8, 12, 0, 1],
+    [1, 5, 9, 13, 2, 3],
+    [2, 6, 10, 14, 4, 5],
+    [3, 7, 11, 15, 6, 7],
+    [0, 5, 10, 15, 8, 9],
+    [1, 6, 11, 12, 10, 11],
+    [2, 7, 8, 13, 12, 13],
+    [3, 4, 9, 14, 14, 15],
+];
+
+#[inline(never)]
 fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
     state[d] = (state[d] ^ state[a]).rotate_right(16);
@@ -38,15 +49,11 @@ fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my:
     state[b] = (state[b] ^ state[c]).rotate_right(7);
 }
 
+#[inline(never)]
 fn round(state: &mut [u32; 16], m: &[u32; 16]) {
-    g(state, 0, 4, 8, 12, m[0], m[1]);
-    g(state, 1, 5, 9, 13, m[2], m[3]);
-    g(state, 2, 6, 10, 14, m[4], m[5]);
-    g(state, 3, 7, 11, 15, m[6], m[7]);
-    g(state, 0, 5, 10, 15, m[8], m[9]);
-    g(state, 1, 6, 11, 12, m[10], m[11]);
-    g(state, 2, 7, 8, 13, m[12], m[13]);
-    g(state, 3, 4, 9, 14, m[14], m[15]);
+    for &[a, b, c, d, ix, iy] in &ROUND_SCHEDULE {
+        g(state, a, b, c, d, m[ix], m[iy]);
+    }
 }
 
 fn permute(m: &mut [u32; 16]) {
@@ -141,6 +148,7 @@ impl Output {
         ))
     }
 
+    #[inline(never)]
     fn root_output_bytes(&self, out: &mut [u8]) {
         let mut output_block_counter: u64 = 0;
         let mut offset = 0usize;
@@ -200,6 +208,7 @@ impl ChunkState {
         }
     }
 
+    #[inline(never)]
     fn update(&mut self, mut input: &[u8]) {
         while !input.is_empty() {
             if self.block_len as usize == BLOCK_LEN {
@@ -301,6 +310,7 @@ impl Blake3Hasher {
         self.push_stack(new_cv);
     }
 
+    #[inline(never)]
     pub fn update(&mut self, mut input: &[u8]) {
         while !input.is_empty() {
             if self.chunk_state.len() == CHUNK_LEN {
@@ -316,6 +326,7 @@ impl Blake3Hasher {
         }
     }
 
+    #[inline(never)]
     pub fn finalize_xof(&self, out: &mut [u8]) {
         let mut output = self.chunk_state.output();
         let mut parent_nodes_remaining = self.cv_stack_len as usize;
@@ -333,15 +344,15 @@ impl Blake3Hasher {
 }
 
 /// Computes a 32-byte BLAKE3 hash of `input`.
+#[inline(never)]
 pub fn blake3_hash(input: &[u8]) -> [u8; 32] {
-    let mut hasher = Blake3Hasher::new();
-    hasher.update(input);
     let mut out = [0u8; 32];
-    hasher.finalize_xof(&mut out);
+    blake3_xof(input, &mut out);
     out
 }
 
 /// Computes an arbitrary-length BLAKE3 XOF output into `out`.
+#[inline(never)]
 pub fn blake3_xof(input: &[u8], out: &mut [u8]) {
     let mut hasher = Blake3Hasher::new();
     hasher.update(input);
@@ -349,6 +360,7 @@ pub fn blake3_xof(input: &[u8], out: &mut [u8]) {
 }
 
 /// Formats `bytes` as lowercase hexadecimal.
+#[inline(never)]
 pub fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -359,8 +371,8 @@ pub fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 2,048-byte homomorphic `BLAKE3-LtHash` accumulator (`1,024` lanes of `u16`
-/// wrapping modular addition/subtraction).
+/// 2,048-byte homomorphic `BLAKE3-LtHash` multiset accumulator (`1,024` lanes
+/// of `u16` wrapping modular addition/subtraction).
 #[derive(Clone)]
 pub struct LtHash {
     lanes: [u16; LTHASH_LANES],
@@ -388,17 +400,21 @@ impl LtHash {
         }
     }
 
-    /// Adds `canonical_bytes` into the set accumulator in `O(|canonical_bytes|)`.
+    /// Adds `canonical_bytes` into the multiset accumulator in
+    /// `O(|canonical_bytes|)`. Repeated additions of identical bytes accumulate
+    /// multiplicities modularly across lanes rather than deduplicating.
     pub fn add_element(&mut self, canonical_bytes: &[u8]) {
         self.update_element(canonical_bytes, true);
     }
 
-    /// Removes `canonical_bytes` from the set accumulator in `O(|canonical_bytes|)`.
+    /// Removes one multiplicity of `canonical_bytes` from the multiset
+    /// accumulator in `O(|canonical_bytes|)`.
     pub fn remove_element(&mut self, canonical_bytes: &[u8]) {
         self.update_element(canonical_bytes, false);
     }
 
     /// Returns the 32-byte BLAKE3 digest of the 2,048-byte lane state.
+    #[inline(never)]
     pub fn digest_bytes(&self) -> [u8; 32] {
         let mut state_bytes = [0u8; LTHASH_BYTES];
         for (i, lane) in self.lanes.iter().enumerate() {

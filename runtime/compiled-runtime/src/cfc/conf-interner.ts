@@ -230,6 +230,8 @@ export class ConfClassInterner {
   readonly #hasExpiryById: boolean[] = [false];
   readonly #hasTrustGateById: boolean[] = [false];
   readonly #hasReadFailedById: boolean[] = [false];
+  readonly #isDataClassById: boolean[] = [true];
+  readonly #dataClassIds: ConfClassId[] = [PUBLIC_CONF_ID];
   readonly #idByDigestKey = new Map<string, ConfClassId[]>([["", [0]]]);
   readonly #joinCache = new Map<number, ConfClassId>();
   readonly #joinOverflowCache = new Map<string, ConfClassId>();
@@ -257,6 +259,17 @@ export class ConfClassInterner {
     return this.#clausesById.length;
   }
 
+  /** Interned data confidentiality classes (excluding viewer display ceilings). */
+  get dataClassIds(): readonly ConfClassId[] {
+    return this.#dataClassIds;
+  }
+
+  /** Returns `true` when `confId` is used as a data label rather than solely a sink ceiling. */
+  isDataClass(confId: ConfClassId): boolean {
+    this.#assertKnownId(confId);
+    return this.#isDataClassById[confId];
+  }
+
   /**
    * Interns a CNF clause list into a compact `ConfClassId`.
    *
@@ -267,6 +280,7 @@ export class ConfClassInterner {
   intern(
     clauses: readonly InternedConfClause[],
     counters?: WorkCounters,
+    options?: { readonly boundaryCeilingOnly?: boolean },
   ): ConfClassId {
     if (clauses.length === 0) {
       return PUBLIC_CONF_ID;
@@ -310,6 +324,13 @@ export class ConfClassInterner {
         if (
           this.#clausesMatch(this.#clausesById[candidateId], orderedClauses)
         ) {
+          if (
+            options?.boundaryCeilingOnly !== true &&
+            !this.#isDataClassById[candidateId]
+          ) {
+            this.#isDataClassById[candidateId] = true;
+            this.#dataClassIds.push(candidateId);
+          }
           return candidateId;
         }
       }
@@ -334,6 +355,11 @@ export class ConfClassInterner {
     this.#hasExpiryById.push(hasExpiry);
     this.#hasTrustGateById.push(hasTrustGate);
     this.#hasReadFailedById.push(hasReadFailed);
+    const isData = options?.boundaryCeilingOnly !== true;
+    this.#isDataClassById.push(isData);
+    if (isData) {
+      this.#dataClassIds.push(id);
+    }
     if (candidates !== undefined) {
       candidates.push(id);
     } else {
@@ -510,7 +536,12 @@ export class ConfClassInterner {
     const combined: InternedConfClause[] = [];
     for (const clause of clausesA) combined.push(clause);
     for (const clause of clausesB) combined.push(clause);
-    return this.intern(combined, counters);
+    const ceilingOnly = !this.#isDataClassById[a] || !this.#isDataClassById[b];
+    return this.intern(
+      combined,
+      counters,
+      ceilingOnly ? { boundaryCeilingOnly: true } : undefined,
+    );
   }
 
   /**

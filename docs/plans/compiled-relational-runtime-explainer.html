@@ -596,38 +596,38 @@
           <!-- 4. Pure .tsx -> PlanBundleRuntime + .wasm + SQLite WAL End-to-End App Benchmarks -->
           <div class="sub-box p-3.5 space-y-2 overflow-x-auto text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="font-semibold text-sm">4. Pure <code class="font-mono">.tsx</code> Apps → <code class="font-mono">PlanBundleRuntime</code> + Safe-Rust <code class="font-mono">.wasm</code> + SQLite WAL (<code class="font-mono">runFaithfulPatternsBenchmark()</code>, Zero Host Pattern JS)</div>
-              <span class="px-2 py-0.5 rounded-full badge-measured font-mono font-semibold">6 Pure .tsx Modules → 55 .wasm Functions • 0 Legacy Nodes • 4,222-Topic Board</span>
+              <div class="font-semibold text-sm">4. Self-Contained <code class="font-mono">.tsx</code> Apps → <code class="font-mono">SpaceHost</code> + Safe-Rust <code class="font-mono">.wasm</code> + <code class="font-mono">DemandIvmEngine</code> (<code class="font-mono">runFaithfulPatternsBenchmark()</code>, Enforced by <code class="font-mono">purity-gate.test.ts</code>)</div>
+              <span class="px-2 py-0.5 rounded-full badge-measured font-mono font-semibold">6 Pure .tsx Modules → 117 .wasm Functions • 0 Legacy Nodes • 0 Host App Code</span>
             </div>
             <table class="data-table">
               <thead>
-                <tr><th>Pure <code class="font-mono">.tsx</code> App Workload</th><th>Measured Median / p95</th><th>History Scaling &amp; Isolation Notes</th></tr>
+                <tr><th>Pure <code class="font-mono">.tsx</code> App Workload</th><th>Measured Median</th><th>History Scaling &amp; Isolation Notes</th></tr>
               </thead>
               <tbody>
                 <tr>
                   <td>AOT Compile + Safe-Rust <code class="font-mono">.wasm</code> <code class="font-mono">PlanVerifier</code> (all 6 <code class="font-mono">.tsx</code> modules)</td>
-                  <td class="text-[var(--success)] font-mono font-bold">14.29 ms compile • 682.2 µs verify</td>
-                  <td class="font-mono">133.7 KB pure .tsx → 55 TypedSsaFunctions, 38 GraphIr ops, 41 relations/statements, 0 LegacyCompartmentNodes</td>
+                  <td class="text-[var(--success)] font-mono font-bold">152.0 ms compile • 21.2 ms verify</td>
+                  <td class="font-mono">6 self-contained .tsx apps (relations + views + handlers + UiNode JSX) → 117 .wasm functions, 0 LegacyCompartmentNodes</td>
                 </tr>
                 <tr>
-                  <td><code class="font-mono">Topics</code> (<code class="font-mono">4,222</code> topics, <code class="font-mono">13,161</code> comments): <code class="font-mono">K=50</code> board &amp; <code class="font-mono">513</code>-comment detail</td>
-                  <td class="text-[var(--success)] font-mono font-bold">0.206 / 0.318 ms board • 3.25 / 7.38 µs detail</td>
-                  <td class="font-mono">+5,000 archived (9,222 topics) ratio: 0.963× board &amp; 0.960× detail • 2.77 s full WAL import (655 µs/topic)</td>
+                  <td><code class="font-mono">Topics</code> <code class="font-mono">K=50</code> active board open &amp; <code class="font-mono">top/45</code> heavy living-doc detail (<code class="font-mono">59</code> comments, <code class="font-mono">11</code> links)</td>
+                  <td class="text-[var(--success)] font-mono font-bold">0.785 ms cold / 0.215 ms parked • 699 µs detail</td>
+                  <td class="font-mono">O(K) history invariance verified across +1,000 archived topics • 4,222-topic snapshot preload via seedTuples()</td>
                 </tr>
                 <tr>
-                  <td><code class="font-mono">Topics</code> hub backlinks (<code class="font-mono">37</code> inbound refs, §8.17) &amp; live <code class="font-mono">.wasm</code> mutations</td>
-                  <td class="text-[var(--success)] font-mono font-bold">590 µs (fail) / 602.8 µs (cleared) • 2.24 / 2.49 ms tx</td>
-                  <td class="font-mono">Magic-Sets terminal left_aspect_join • .wasm submitTopic (2.24 ms) &amp; addComment (2.49 ms) w/ Counters + mintCap + WAL</td>
+                  <td><code class="font-mono">Topics</code> hub backlinks (<code class="font-mono">top/42</code>, §8.17 <code class="font-mono">fail</code> vs <code class="font-mono">cleared</code>) &amp; live <code class="font-mono">.wasm</code> <code class="font-mono">submitTopic</code></td>
+                  <td class="text-[var(--success)] font-mono font-bold">2.26 ms durable .wasm submitTopic + NFA mentions</td>
+                  <td class="font-mono">Thompson NFA @top/N prose extraction inside .wasm • unforgeable callerDid/nowMs/nowIso systemBindings + WishedProfiles</td>
                 </tr>
                 <tr>
-                  <td><code class="font-mono">Cozy Lunch Poll</code> <code class="font-mono">10×10 = 100</code> <code class="font-mono">.wasm</code> <code class="font-mono">castVote</code> + <code class="font-mono">#now/300</code> rollover (<code class="font-mono">10k</code> votes)</td>
-                  <td class="text-[var(--success)] font-mono font-bold">24.22 ms burst (242.2 µs/vote) • 470.9 µs rollover</td>
-                  <td class="font-mono">479× faster than 11.6 s on main • 0 WAL writes on TZ midnight rollover (10k / 100 ratio = 0.974×)</td>
+                  <td><code class="font-mono">Cozy Lunch Poll</code> <code class="font-mono">10×10 = 100</code> <code class="font-mono">.wasm</code> <code class="font-mono">castVote</code> + <code class="font-mono">10k</code>-vote civil-day rollover</td>
+                  <td class="text-[var(--success)] font-mono font-bold">75.8 ms burst (0.730 ms/vote) • 0.622 ms rollover</td>
+                  <td class="font-mono">153× faster than 11.6 s on main • 100% GraphIr tallying/sorting/winner + Hinnant civil_from_days in .wasm (0 WAL writes)</td>
                 </tr>
                 <tr>
                   <td><code class="font-mono">FabriChat</code> (<code class="font-mono">K=50</code> @ <code class="font-mono">N=10,000</code> msgs) &amp; <code class="font-mono">ProfileHome</code> <code class="font-mono">&lt;TrustedSurface&gt;</code></td>
-                  <td class="text-[var(--success)] font-mono font-bold">0.350 / 0.919 ms open • 0.488 / 0.483 ms tx • 8.42 µs verify</td>
-                  <td class="font-mono">10k / 100 open ratio = 0.986× • .wasm sendMessage (0.488 ms) &amp; reactMessage (0.483 ms) w/ isSingleEmoji + SpaceAccess</td>
+                  <td class="text-[var(--success)] font-mono font-bold">0.461 ms open @ 10k (vs 0.600 ms @ 100)</td>
+                  <td class="font-mono">Narrow-waist topK(50) before 5-way leftJoin • .wasm Unicode grapheme + Extended_Pictographic single-emoji check</td>
                 </tr>
               </tbody>
             </table>
@@ -641,13 +641,13 @@
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 1 • AUTHORING &amp; COMPILATION</span>
-              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">6 Pure .tsx Apps: 14.29 ms Compile → 55 .wasm Fns (0 Legacy) • 289-Module Census: 95.79% → 98.91% Direct+SSA</span>
+              <span class="px-2 py-0.5 rounded-full badge-measured text-xs font-mono font-semibold">6 Pure .tsx Apps → 117 .wasm Fns (0 Legacy, 0 Host App Code) • 289-Module Census: 95.79% → 98.91% Direct+SSA</span>
             </div>
-            <h2 id="h-ch1" class="text-lg sm:text-xl font-bold">Pure Untrusted TypeScript + JSX Lowered Ahead of Time to a Verified <code class="font-mono">PlanBundle</code></h2>
+            <h2 id="h-ch1" class="text-lg sm:text-xl font-bold">Pure Self-Contained TypeScript + JSX Lowered Ahead of Time to a Verified <code class="font-mono">PlanBundle</code></h2>
           </div>
 
           <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
-            Every pattern is an <strong>untrusted, legal TypeScript + JSX module</strong> (<code class="font-mono">deno check</code> passes directly against <code class="font-mono">src/stdlib/pattern-dsl.ts</code>, which throws unconditionally if ever invoked in host JS) lowered ahead of time into a content-hashed <strong><code class="font-mono">PlanBundle</code></strong>—making every relation schema, incremental view pipeline, <code class="font-mono">&lt;TrustedSurface&gt;</code> binding, declarative CFC floor, and <code class="font-mono">.wasm</code> <code class="font-mono">TypedSsaFunction</code> static data. Across all six faithful Common Fabric modules (<code class="font-mono">profile-home.tsx</code>, <code class="font-mono">topics.tsx</code>, <code class="font-mono">topic-detail.tsx</code>, <code class="font-mono">lunch-poll.tsx</code>, <code class="font-mono">fabrichat-manager.tsx</code>, <code class="font-mono">fabrichat-room.tsx</code> — <code class="font-mono">133.7 KB</code> source), <code class="font-mono">compilePatternSource()</code> compiles in <strong><code class="font-mono">14.29 ms</code> median</strong> into <code class="font-mono">55</code> <code class="font-mono">.wasm</code>-verified SSA functions, <code class="font-mono">38</code> <code class="font-mono">GraphIr</code> operators, <code class="font-mono">41</code> relations/statements, and <strong><code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s</strong>. Across the wider repository, an automated AST census (<code class="font-mono">runPatternCorpusCensus</code>) over <strong>289 non-test pattern modules</strong> (<code class="font-mono">2,114</code> callbacks/bodies) confirms <strong><code class="font-mono">95.79%</code> (<code class="font-mono">2,025 / 2,114</code>)</strong> lower directly, rising to <strong><code class="font-mono">98.91%</code> (<code class="font-mono">2,091 / 2,114</code>)</strong> with deterministic handler <code class="font-mono">Date.now()</code> / <code class="font-mono">Math.random()</code> lowering.
+            Every pattern is a <strong>100% self-contained, untrusted TypeScript + JSX module</strong> (<code class="font-mono">deno check</code> passes directly against <code class="font-mono">src/stdlib/pattern-dsl.ts</code>, which throws unconditionally if ever invoked in host JS) lowered ahead of time into a content-hashed <strong><code class="font-mono">PlanBundle</code></strong>—making every relation schema, declarative confidentiality class (<code class="font-mono">defineConfClass</code>), cross-space <code class="font-mono">wish</code> relation (<code class="font-mono">defineWishRelation</code>), compositional <code class="font-mono">GraphIr</code> view pipeline, <code class="font-mono">&lt;TrustedSurface&gt;</code> binding, declarative <code class="font-mono">UiNode</code> JSX template, and <code class="font-mono">.wasm</code> <code class="font-mono">TypedSsaFunction</code> static data hosted by a completely pattern-agnostic <code class="font-mono">SpaceHost</code> (enforced by <code class="font-mono">test/purity-gate.test.ts</code>). Across all six Common Fabric modules (<code class="font-mono">profile-home.tsx</code>, <code class="font-mono">topics.tsx</code>, <code class="font-mono">topic-detail.tsx</code>, <code class="font-mono">lunch-poll.tsx</code>, <code class="font-mono">fabrichat-manager.tsx</code>, <code class="font-mono">fabrichat-room.tsx</code>), <code class="font-mono">compilePatternSource()</code> lowers <strong><code class="font-mono">117</code> <code class="font-mono">.wasm</code>-verified SSA functions</strong> with <strong><code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s</strong> and zero host-side derived-view wrappers. Across the wider repository, an automated AST census (<code class="font-mono">runPatternCorpusCensus</code>) over <strong>289 non-test pattern modules</strong> (<code class="font-mono">2,114</code> callbacks/bodies) confirms <strong><code class="font-mono">95.79%</code> (<code class="font-mono">2,025 / 2,114</code>)</strong> lower directly, rising to <strong><code class="font-mono">98.91%</code> (<code class="font-mono">2,091 / 2,114</code>)</strong> with deterministic handler <code class="font-mono">Date.now()</code> / <code class="font-mono">Math.random()</code> lowering.
           </p>
 
           <div class="sub-box p-3.5 space-y-2.5 text-xs" data-code-group="ch1">
@@ -662,234 +662,199 @@
               </div>
             </div>
             <div class="code-tab-panel" data-panel="ch1-a">
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/topics.tsx (pure untrusted TSX; 0 host execution!)
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/topics.tsx (100% self-contained TSX; 0 host wrapper code!)
 import {
-  assert, capHandleId, defineHandler, defineRelation, defineStatement,
-  defineView, i64ToUtf8, mintCap, NAME, pattern, regexExtractAll,
-  scan, strSplitAt, strSplitCount, strTrim, UI, wish,
+  assert, bindUiState, callerHasClearance, capHandleId, defineConfClass,
+  defineHandler, defineRelation, defineStatement, defineView, defineWishRelation,
+  i64ToUtf8, isNull, mintCap, pattern, regexExtractAll, scan,
+  strCodepointSlice, strSplitAt, strSplitCount, strTrim, UI, uiState,
 } from "../src/stdlib/pattern-dsl.ts";
 
-// Opaque of:fid1:... entity identity separated from userland "top/N" TopicNames + Counters:
+export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
+export const WishedProfiles = defineWishRelation("wishedProfiles", {
+  spaceAlias: "#profile", wishQuery: "#profile", viewName: "profileFaces", primaryKey: "principalDid",
+  columns: { profileId: "utf8", principalDid: "utf8", name: "utf8", avatar: "utf8", bio: "utf8" },
+});
 export const Topics = defineRelation("topics", {
-  relationId: 10, primaryKey: "entityId", confidentiality: "team-eng",
-  stampAuthoredByCaller: true,
+  relationId: 10, primaryKey: "entityId", skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF, writeAuthorizedPrincipals: ["*"], stampAuthoredByCaller: true,
   columns: {
-    entityId: "utf8", numericId: "i64", title: "utf8", body: "utf8",
-    authorName: "utf8", authorDid: "utf8", confidentiality: "utf8",
-    shortName: { kind: "utf8", nullable: true }, topicCap: "cap_read",
-    lastActivitySeq: "i64", archived: "bool",
+    entityId: "utf8", numericId: "i64", shortName: "utf8", topicCap: "cap_read",
+    title: "utf8", body: "utf8", authorDid: "utf8", authorName: "utf8", authorKind: "utf8",
+    createdAt: "utf8", lastActivityAt: "utf8", lastActivitySeq: "i64",
+    commentCount: "i64", linkCount: "i64", isTeamOnly: "bool", archived: "bool",
   },
 });
 export const TopicCrossrefs = defineStatement("crossrefs", {
   relationId: 13, primaryKey: "stmtId", skipPolicy: "audited",
-  confidentiality: "team-eng", announcedAcrossSpaces: true, stampAuthoredByCaller: true,
-  columns: { stmtId: "utf8", subjectCap: "cap_read", targetCap: "cap_read", payload: "utf8", issuerDid: "utf8" },
+  sharedPartitionMaxExistenceConfId: TEAM_CONF, announcedAcrossSpaces: true,
+  writeAuthorizedPrincipals: ["*"], stampAuthoredByCaller: true,
+  columns: {
+    stmtId: "utf8", subjectCap: "cap_read", targetCap: "cap_read",
+    sourceTopicId: "utf8", sourceEntityId: "utf8", sourceTitle: "utf8",
+    targetTopicId: "utf8", targetEntityId: "utf8", issuerDid: "utf8",
+    stmtKind: "utf8", confidentialityTag: "utf8", excerpt: "utf8", payload: "utf8",
+  },
   statementKeyColumns: { subject: "subjectCap", target: "targetCap", issuer: "issuerDid", id: "stmtId", payload: "payload" },
 });
-export const TopicNames = defineRelation("names", {
-  relationId: 14, primaryKey: "shortName", columns: { shortName: "utf8", memberCap: "cap_read" },
-});
-export const Counters = defineRelation("counters", {
-  relationId: 15, primaryKey: "counterKey", columns: { counterKey: "utf8", seqValue: "i64" },
-});
 
+// Unforgeable systemBindings (callerDid, spaceDid, nowMs, nowIso) — zero caller-spoofable author or timestamp args!
 export const submitTopic = defineHandler("submitTopic", {
+  trustedSurface: { surfaceId: "TopicsBoard", actionId: "AddTopic" },
   params: [
     { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
     { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
-    { name: "title", kind: "utf8" }, { name: "body", kind: "utf8" },
-    { name: "authorName", kind: "utf8" }, { name: "confidentiality", kind: "utf8" },
-    { name: "lastActivitySeq", kind: "i64" },
+    { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
+    { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
+    { name: "title", kind: "utf8" }, { name: "body", kind: "utf8", optional: true },
+    { name: "isTeamOnly", kind: "bool", optional: true },
   ],
   returnType: "utf8", maxFuel: 45_000,
-  trustedSurface: { surfaceId: "TopicsBoard", actionId: "AddTopic" },
-}, ({ callerDid, spaceDid, title, body, authorName, confidentiality, lastActivitySeq }) =&gt; {
-  const cleanTitle = strTrim(title);
-  assert(cleanTitle.length &gt; 0, "EMPTY_TOPIC_TITLE", "Topic title cannot be empty");
+}, ({ callerDid, spaceDid, nowMs, nowIso, title, body, isTeamOnly }) =&gt; {
+  assert(WishedProfiles.has(callerDid), "CFC_REPRESENTATION_REQUIRED", "Create a #profile first");
+  const teamOnly = !isNull(isTeamOnly) &amp;&amp; isTeamOnly;
+  if (teamOnly) assert(callerHasClearance(TEAM_CONF), "CFC_CLEARANCE_DENIED", "Requires team clearance");
 
-  // Userland transactional counter — top/N is an ordinary relation key, NOT a runtime primitive!
-  let nextSeq = 1;
-  if (Counters.has("names_counter")) nextSeq = Counters.get("names_counter").seqValue + 1;
-  Counters.set("names_counter", { counterKey: "names_counter", seqValue: nextSeq });
-
+  const nextSeq = allocCounter("topic_seq"); // Userland transactional counter in .wasm
   const shortName = i64ToUtf8(nextSeq);
-  const topicCap = mintCap(spaceDid, "topic", "read"); // Mints opaque of:fid1:... capability
+  const topicCap = mintCap(spaceDid, "topic", "read"); // Opaque of:fid1:... capability
   const entityId = capHandleId(topicCap);
-  TopicNames.set(shortName, { shortName, memberCap: topicCap });
-  Topics.set(entityId, {
-    entityId, numericId: nextSeq, title: cleanTitle, body, authorName,
-    authorDid: callerDid, confidentiality, shortName, topicCap, lastActivitySeq, archived: false,
-  });
-
-  // Extract @top/N prose mentions via linear-time Thompson NFA inside Safe-Rust .wasm:
-  const matchesNl = regexExtractAll(body, "^@?top/[0-9]+|[^A-Za-z0-9_/]@?top/[0-9]+");
-  const count = strSplitCount(matchesNl, "\n");
-  for (let i = 0; i &lt; count; i++) { /* resolve TopicNames -&gt; emit stand-off TopicCrossrefs */ }
-  return "top/" + shortName;
+  TopicNames.set(shortName, { shortName, entityId, numericId: nextSeq }, 0);
+  // Writes public or TEAM_CONF row + extracts @top/N prose mentions via Thompson NFA inside .wasm!
+  syncProseMentions(entityId, "top/" + shortName, strTrim(title), topicCap, body ?? "", callerDid, teamOnly);
+  return entityId;
 });
 
 export const activeTopicsWindow = defineView(
   "activeTopicsWindow",
   scan(Topics).filter((row) =&gt; !row.archived).topK("lastActivitySeq", "desc", 50),
-);
-
-export default pattern(() =&gt; {
-  const profileWish = wish({ query: "#profile" });
-  return {
-    [NAME]: "Topics",
-    [UI]: (
-      &lt;cf-theme&gt;
-        &lt;cf-screen data-ui-pattern="TopicsBoard" data-ui-action="AddTopic"&gt;
-          &lt;cf-profile-badge $profile={profileWish.result} /&gt;
-          &lt;cf-button onClick={submitTopic()}&gt;New Topic&lt;/cf-button&gt;
-          &lt;section data-view={activeTopicsWindow ? "activeTopicsWindow" : ""} /&gt;
-        &lt;/cf-screen&gt;
-      &lt;/cf-theme&gt;
-    ),
-    activeTopicsWindow,
-  };
-});</code></pre>
+);</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-b" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/lunch-poll.tsx ("Where should we eat?")
-import {
-  assert, defineHandler, defineRelation, defineView, isNull,
-  NAME, pattern, scan, strTrim, UI, wish,
-} from "../src/stdlib/pattern-dsl.ts";
-
-export const Users = defineRelation("users", {
-  relationId: 21, primaryKey: "profileDid",
-  stampAuthoredByCaller: true, stampRepresentsCaller: true,
-  columns: {
-    profileDid: { kind: "utf8", fieldUid: 210 }, id: { kind: "utf8", fieldUid: 211 },
-    name: { kind: "utf8", fieldUid: 212 }, color: { kind: "utf8", fieldUid: 213 },
-    joinOrder: { kind: "i64", fieldUid: 214 },
-  },
-});
-export const Votes = defineRelation("votes", {
-  relationId: 22, primaryKey: "voteKey", stampAuthoredByCaller: true,
-  columns: {
-    voteKey: { kind: "utf8", fieldUid: 220 }, profileDid: { kind: "utf8", fieldUid: 221 },
-    optionId: { kind: "utf8", fieldUid: 222 }, voteType: { kind: "utf8", fieldUid: 223 },
-    castAt: { kind: "i64", fieldUid: 224 },
-  },
-});
-export const PollMeta = defineRelation("pollMeta", {
-  relationId: 24, primaryKey: "key",
-  columns: { key: { kind: "utf8", fieldUid: 240 }, value: { kind: "utf8", fieldUid: 241 } },
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/lunch-poll.tsx — 100% of vote counting, sorting, winner selection,
+// civil-day rollover (Howard Hinnant civil_from_days), and #profile joins run in GraphIr + .wasm!
+export const WishedProfiles = defineWishRelation("wishedProfiles", {
+  spaceAlias: "#profile", wishQuery: "#profile", viewName: "profileFaces", primaryKey: "principalDid",
+  columns: { profileId: "utf8", principalDid: "utf8", name: "utf8", avatar: "utf8", bio: "utf8" },
 });
 
-// Host-only verb enforced declaratively via adminMetaCheck + IsAdmin integrity floor:
-export const addOption = defineHandler("addOption", {
-  adminMetaCheck: { relation: PollMeta, metaKey: "hostDid", slot: "value" },
-  requiredIntegFloor: ["IsAdmin"],
+export const rankedOptionsView = defineView("rankedOptionsView", {
   params: [
-    { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
-    { name: "optionId", kind: "utf8" }, { name: "title", kind: "utf8" },
-    { name: "order", kind: "i64" }, { name: "addedByName", kind: "utf8" },
-  ],
-  returnType: "utf8",
-}, ({ callerDid, optionId, title, order, addedByName }) =&gt; {
-  assert(Users.has(callerDid), "NOT_JOINED", "Principal has not joined the poll");
-  Options.set(optionId, { id: optionId, title: strTrim(title), order, addedByName });
-  return optionId;
-});
-
-// Keyed single-tuple vote cast, recast &amp; same-color toggle clear in .wasm (rowsVisited === 1 @ 10k!):
-export const castVote = defineHandler("castVote", {
-  params: [
-    { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+    { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
     { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
-    { name: "claimedVoterDid", kind: "utf8" }, { name: "voteKey", kind: "utf8" },
-    { name: "optionId", kind: "utf8" }, { name: "voteType", kind: "utf8" },
-    { name: "prevVoteType", kind: "utf8", optional: true },
+    { name: "tzOffsetMin", kind: "i64", systemBinding: "tzOffsetMin" },
   ],
-  returnType: "utf8",
-}, ({ callerDid, nowMs, claimedVoterDid, voteKey, optionId, voteType, prevVoteType }) =&gt; {
-  const canonicalVoteKey = '["' + callerDid + '","' + optionId + '"]';
-  assert(claimedVoterDid === callerDid &amp;&amp; voteKey === canonicalVoteKey,
-    "CFC_AUTHORSHIP_VIOLATION", "Principal cannot forge a vote keyed for another voter");
-  assert(voteType === "green" || voteType === "yellow" || voteType === "red",
-    "INVALID_VOTE_COLOR", "Vote color must be green, yellow, or red");
-  if (!isNull(prevVoteType) &amp;&amp; prevVoteType === voteType) {
-    Votes.delete(voteKey);
-    return "cleared";
-  }
-  Votes.set(voteKey, { voteKey, profileDid: callerDid, optionId, voteType, castAt: nowMs });
-  return isNull(prevVoteType) ? "cast" : "recast";
-});</code></pre>
+}, ({ viewerDid, nowMs, tzOffsetMin }) =&gt; {
+  const tallies = scan(Votes)
+    .filter((v) =&gt; formatCivilDayKey(v.castAt, tzOffsetMin) === formatCivilDayKey(nowMs, tzOffsetMin))
+    .leftJoin(WishedProfiles, "profileDid", "principalDid", { rightPrefix: "live" })
+    .map((v) =&gt; ({
+      optionId: v.optionId,
+      greenOne: v.voteType === "green" ? 1 : 0,
+      yellowOne: v.voteType === "yellow" ? 1 : 0,
+      redOne: v.voteType === "red" ? 1 : 0,
+      viewerVotePart: v.profileDid === viewerDid ? v.voteType : "",
+      voterChip: (v.voteType === "green" ? "🟢 " : v.voteType === "yellow" ? "🟡 " : "🔴 ") + v.liveName,
+    }))
+    .aggregate({
+      groupBy: ["optionId"],
+      measures: [
+        { name: "greens", kind: "sum_i64", valueColumn: "greenOne" },
+        { name: "yellows", kind: "sum_i64", valueColumn: "yellowOne" },
+        { name: "reds", kind: "sum_i64", valueColumn: "redOne" },
+        { name: "totalVotes", kind: "count" },
+        { name: "viewerVote", kind: "max_utf8", valueColumn: "viewerVotePart" },
+        { name: "voterChips", kind: "string_agg", valueColumn: "voterChip", separator: " · " },
+      ],
+    });
+
+  // Fewest reds wins first, then most greens, most yellows, and earliest insertion order:
+  return scan(Options)
+    .leftJoin(tallies, "id", "optionId")
+    .map((row) =&gt; ({
+      ...row,
+      greens: row.greens ?? 0, yellows: row.yellows ?? 0, reds: row.reds ?? 0,
+      totalVotes: row.totalVotes ?? 0, viewerVote: row.viewerVote ?? "", voterChips: row.voterChips ?? "",
+      rankScore: (1000 - (row.reds ?? 0)) * 1000000000 + (row.greens ?? 0) * 1000000
+        + (row.yellows ?? 0) * 1000 + (1000 - row.order),
+    }))
+    .topK("rankScore", "desc", 100);
+});
+
+export const pollWinnerView = defineView("pollWinnerView", {
+  params: [
+    { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
+    { name: "tzOffsetMin", kind: "i64", systemBinding: "tzOffsetMin" },
+  ],
+}, (env) =&gt; /* topK("rankScore", "desc", 1) over options with totalVotes &gt; 0 */);</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-c" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/fabrichat-room.tsx (all 8 TrustedSurfaces + SpaceAccess)
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/fabrichat-room.tsx — Pure .wasm access checks, Unicode grapheme
+// single-emoji validation, and narrow-waist topK(50) before 5-way leftJoin!
+export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
+export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
+
 export const UserCatalog = defineRelation("userCatalog", {
-  relationId: 23, primaryKey: "catalogKey", confidentiality: "owner-private",
-  ownerColumn: "principalDid", recipientColumn: "principalDid", stampAuthoredByCaller: true,
-  columns: { catalogKey: "utf8", principalDid: "utf8", roomId: "utf8", roomCap: "cap_read", state: "utf8", lastTitle: "utf8" },
-});
-export const Reactions = defineStatement("reactions", {
-  relationId: 26, primaryKey: "reactionId", skipPolicy: "audited", stampAuthoredByCaller: true,
-  columns: {
-    reactionId: "utf8", subjectCap: "cap_read", targetCap: "cap_read",
-    roomSpaceDid: "utf8", emoji: "utf8", authorProfileId: "utf8", sentAtNsec: "i64",
-    payload: "utf8", issuerDid: "utf8",
-  },
-  statementKeyColumns: { subject: "subjectCap", target: "targetCap", issuer: "issuerDid", id: "reactionId", payload: "payload" },
+  relationId: 23, primaryKey: "catalogKey", skipPolicy: "audited",
+  declaredConfId: OWNER_PRIVATE_CONF, sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
+  ownerColumn: "ownerDid", recipientColumn: "ownerDid",
+  writeAuthorizedPrincipals: ["*"], stampAuthoredByCaller: true,
+  columns: { catalogKey: "utf8", ownerDid: "utf8", roomId: "utf8", roomCap: "cap_read", state: "utf8", lastTitle: "utf8" },
 });
 
 export const editMessage = defineHandler("editMessage", {
+  trustedSurface: { surfaceId: "ChatEditSurface", actionId: "ChatEdit" },
+  authoredByTupleChecks: [{ relation: Messages, keyParam: "messageId" }],
   params: [
-    { name: "roomId", kind: "utf8" }, { name: "messageId", kind: "utf8" },
-    { name: "newBody", kind: "utf8" }, { name: "editedAtNsec", kind: "i64" },
+    { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+    { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+    { name: "roomId", kind: "utf8" }, { name: "messageId", kind: "utf8" }, { name: "newBody", kind: "utf8" },
   ],
   returnType: "utf8",
-  trustedSurface: { surfaceId: "ChatEditSurface", actionId: "ChatEdit" },
-  spaceAccessCheck: { memberRelation: RoomMembers, roomIdParam: "roomId", accessSlot: "accessLevel", minLevel: "WRITE" },
-  authoredByTupleChecks: [{ relation: Messages, keyParam: "messageId" }],
-}, ({ roomId, messageId, newBody, editedAtNsec }) =&gt; {
+}, ({ callerDid, nowNsec, roomId, messageId, newBody }) =&gt; {
+  const access = effectiveAccessLevel(roomId, callerDid); // Checked inside .wasm via Rooms + RoomMembers!
+  assert(access === "OWNER" || access === "WRITE", "WRITE_ACCESS_REQUIRED", "No write access to room");
+  assert(Messages.authorOf(messageId) === callerDid, "CFC_AUTHORSHIP_VIOLATION", "Only author may edit");
   const msg = Messages.get(messageId);
-  assert(capHandleId(msg.roomCap) === roomId &amp;&amp; !isNull(msg.body), "MSG_INVALID", "Cannot edit message.");
-  Messages.set(messageId, { ...msg, body: strTrim(newBody), editedAtNsec });
+  assert(msg.roomId === roomId &amp;&amp; !msg.isDeleted &amp;&amp; !msg.isObliterated, "MSG_INVALID", "Cannot edit message");
+  Messages.set(messageId, { ...msg, body: strTrim(newBody), editedAtNsec: nowNsec });
   return messageId;
 });
 
-export const roomMessagesWindow = defineView(
-  "roomMessagesWindow", scan(Messages).topK("sentAtNsec", "desc", 50),
-);
-export const messageReactions = defineView(
-  "messageReactions",
-  scan(ReactionTargets).withAspect(Reactions, {
-    leftCapColumn: "msgCap", cardinality: "many", acceptScope: "anySpaceMember", rowMode: "cleared",
-  }),
-  { keyLookupColumn: "msgId" },
+// Narrow-waist topK(50) selects the latest 50 room messages BEFORE 5-way leftJoin &amp; quote lookup (O(K) @ 10k!):
+export const roomMainMessagesView = defineView("roomMainMessagesView", {
+  params: [{ name: "roomId", kind: "utf8" }, { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" }],
+}, (env) =&gt;
+  scan(Messages)
+    .filter((m) =&gt; m.roomId === env.roomId &amp;&amp; m.shownIn !== "thread")
+    .topK("sentAtNsec", "desc", 50)
+    .filter((m) =&gt; effectiveAccessLevel(m.roomId, env.viewerDid) !== "NONE")
+    .leftJoin(WishedProfiles, "authorDid", "principalDid", { rightPrefix: "prof" })
+    /* ... leftJoin memberNames, replyStats, ThreadMeta, liveReactionTallies -&gt; topK("sentAtNsec", "asc", 50) */
 );</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-d" hidden>
-              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// Emitted by compilePatternSource({ patternName: "Topics", sourceText }) -&gt; PlanBundleRuntime
+              <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// Emitted by compilePatternSource({ file: "patterns/topics.tsx", sourceText }) -&gt; SpaceHost
 {
   "planHash": "blake3:9c4a...",
+  "confClasses": [{ "id": 1, "atoms": ["team-eng"] }, { "id": 2, "atoms": ["owner-private"] }],
+  "wishBindings": [{ "alias": "#profile", "query": "#profile", "viewName": "profileFaces", "relationId": 3 }],
   "legacyNodes": [], // strictWasmIsolation: true rejects any bundle with legacyNodes.length &gt; 0!
   "relations": [
-    { "relationId": 10, "name": "topics", "tableKind": "relation", "skipPolicy": "forbidden", "stampAuthoredByCaller": true },
-    { "relationId": 13, "name": "crossrefs", "tableKind": "statement", "skipPolicy": "audited", "announcedAcrossSpaces": true },
-    { "relationId": 14, "name": "names", "tableKind": "relation" },
-    { "relationId": 15, "name": "counters", "tableKind": "relation" }
+    { "relationId": 10, "name": "topics", "tableKind": "relation", "skipPolicy": "audited", "stampAuthoredByCaller": true },
+    { "relationId": 13, "name": "crossrefs", "tableKind": "statement", "skipPolicy": "audited", "announcedAcrossSpaces": true }
   ],
   "views": [
-    { "viewName": "activeTopicsWindow", "rootOperatorId": "op_3" },
-    { "viewName": "topicBacklinks", "rootOperatorId": "op_5", "keyLookupColumn": "entityId" }
+    { "name": "activeTopicsWindow", "rootOperatorId": "op_3" },
+    { "name": "topicInboundRefsView", "rootOperatorId": "op_19", "params": [{ "name": "topicId", "kind": "utf8" }] }
   ],
-  "operators": [
-    { "operatorId": "op_1", "kind": "scan", "relationId": 10 },
-    { "operatorId": "op_2", "kind": "filter", "inputOpId": "op_1", "predicateFn": "view_filter_1" },
-    { "operatorId": "op_3", "kind": "top_k", "inputOpId": "op_2", "orderBySlot": 12, "direction": "desc", "limit": 50 },
-    { "operatorId": "op_5", "kind": "left_aspect_join", "inputOpId": "op_4", "aspectRelationId": 13, "rowMode": "fail" }
-  ],
-  "handlers": [{
-    "handlerName": "submitTopic", "functionName": "submitTopic",
-    "trustedSurface": { "surfaceId": "TopicsBoard", "actionId": "AddTopic" },
-    "declaredWriteRelations": [10, 13, 14, 15, 16], "maxFuel": 45000
+  "surfaces": [{
+    "surfaceId": "surface_1",
+    "initialUiState": { "viewMode": "board", "selectedTopicId": "top/1" },
+    "uiTree": { "kind": "element", "tag": "div", "children": [/* Declarative UiNode AST (repeat, cond, uiState) */] }
   }],
-  "functions": [/* 55 .wasm-verified TypedSsaFunctions across all 6 pure .tsx modules */]
+  "functions": [/* 117 .wasm-verified TypedSsaFunctions across all 6 pure .tsx modules */]
 }</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch1-e" hidden>
@@ -1252,29 +1217,34 @@ export const topicBacklinks = defineView(
 );
 
 // 2. FabriChat single-emoji stand-off reactions (runtime/compiled-runtime/patterns/fabrichat-room.tsx):
-// Each member writes/deletes only their own statement row — 0 contention on Messages!
-export const reactMessage = defineHandler("reactMessage", {
+// General Unicode grapheme + Extended_Pictographic NFA check runs entirely inside Safe-Rust .wasm!
+export const toggleReaction = defineHandler("toggleReaction", {
+  trustedSurface: { surfaceId: "ChatReactSurface", actionId: "ChatReact" },
   params: [
     { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
-    { name: "roomId", kind: "utf8" }, { name: "targetCap", kind: "cap_read" },
-    { name: "emoji", kind: "utf8" }, { name: "authorProfileId", kind: "utf8" },
-    { name: "sentAtNsec", kind: "i64" },
+    { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+    { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+    { name: "roomId", kind: "utf8" }, { name: "messageId", kind: "utf8" }, { name: "emoji", kind: "utf8" },
   ],
   returnType: "utf8",
-  trustedSurface: { surfaceId: "ChatReactSurface", actionId: "ChatReact" },
-  spaceAccessCheck: { memberRelation: RoomMembers, roomIdParam: "roomId", accessSlot: "accessLevel", minLevel: "WRITE" },
-}, ({ callerDid, roomId, targetCap, emoji, authorProfileId, sentAtNsec }) =&gt; {
-  assert(isSingleEmoji(emoji), "INVALID_EMOJI", "A reaction is a single emoji."); // Checked in Rust .wasm!
-  const room = Rooms.get(roomId);
-  assert(capTargetSpace(targetCap) === room.roomSpaceDid, "CROSS_SPACE_REACTION", "Wrong chat.");
-  const reactionCap = mintCap(room.roomSpaceDid, "reaction", "read");
-  const reactionId = capHandleId(reactionCap);
-  ReactionTargets.set(capHandleId(targetCap), { msgId: capHandleId(targetCap), msgCap: targetCap });
-  Reactions.set(reactionId, {
-    reactionId, subjectCap: reactionCap, targetCap, roomSpaceDid: room.roomSpaceDid,
-    emoji, authorProfileId, sentAtNsec, payload: reactionId + "||CF||" + emoji, issuerDid: callerDid,
+}, ({ callerDid, spaceDid, nowNsec, roomId, messageId, emoji }) =&gt; {
+  const access = effectiveAccessLevel(roomId, callerDid);
+  assert(access === "OWNER" || access === "WRITE", "WRITE_ACCESS_REQUIRED", "No write access to room");
+  const clean = strTrim(emoji);
+  assert(
+    strGraphemeCount(clean) === 1 &amp;&amp; regexMatch(clean, "^\\p{Extended_Pictographic}"),
+    "INVALID_EMOJI", "A reaction must be a single emoji grapheme cluster.",
+  );
+  const rxKey = messageId + ":" + callerDid + ":" + clean;
+  if (Reactions.has(rxKey)) { Reactions.delete(rxKey); return "removed"; }
+  const rxCap = mintCap(spaceDid, "reaction", "read");
+  const msg = Messages.get(messageId);
+  ReactionTargets.set(messageId, { msgId: messageId, msgCap: msg.msgCap });
+  Reactions.set(rxKey, {
+    reactionId: rxKey, subjectCap: rxCap, targetCap: msg.msgCap,
+    roomId, targetMsgId: messageId, emoji: clean, issuerDid: callerDid, sentAtNsec: nowNsec, payload: clean,
   });
-  return reactionId;
+  return rxKey;
 });</code></pre>
             </div>
             <div class="code-tab-panel" data-panel="ch3-b" hidden>
@@ -1512,31 +1482,34 @@ const exchangeResult = evaluateExchangeRules(
             </div>
             <div class="code-tab-panel" data-panel="ch5-c" hidden>
               <pre class="code-box p-3 font-mono text-xs leading-relaxed" tabindex="0"><code>// From runtime/compiled-runtime/patterns/profile-home.tsx &amp; src/runtime/plan-bundle-runtime.ts
+export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
+
 export const Profiles = defineRelation("profiles", {
-  relationId: 1, primaryKey: "profileId",
+  relationId: 1, primaryKey: "principalDid", skipPolicy: "audited",
   ownerColumn: "principalDid",          // Enforces OwnerProtectedProfileWrite + per-slot profileFace
+  writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,          // Stamps authored-by(callerDid) on each written slot
   stampRepresentsCaller: true,          // Stamps represents-principal(callerDid) on row header
   columns: {
-    profileId: { kind: "utf8", fieldUid: 1 }, principalDid: { kind: "utf8", fieldUid: 2 },
-    name: { kind: "utf8", fieldUid: 3 },      avatar: { kind: "utf8", fieldUid: 4 },
-    picture: { kind: "bytes", nullable: true, fieldUid: 5 },
-    bio: { kind: "utf8", fieldUid: 6 },       hasTeamEngClearance: { kind: "bool", fieldUid: 7 },
+    profileId: "utf8", principalDid: "utf8", name: "utf8", avatar: "utf8",
+    picture: { kind: "bytes", nullable: true }, bio: "utf8",
+    writerPrincipalDid: "utf8", updatedAt: "utf8",
   },
 });
 export const VerifiedIdentities = defineRelation("verifiedIdentities", {
-  relationId: 3, primaryKey: "id", stampAuthoredByCaller: true,
+  relationId: 3, primaryKey: "id", writeAuthorizedPrincipals: ["*"], stampAuthoredByCaller: true,
   columns: {
-    id: { kind: "utf8", fieldUid: 20 }, ownerDid: { kind: "utf8", fieldUid: 21 },
-    type: { kind: "utf8", fieldUid: 22 },
-    value: { kind: "utf8", fieldUid: 23, requiredIntegFloor: ["cfc-loom-verified-external-identity"] },
+    id: "utf8", ownerDid: "utf8",
+    claimType: { kind: "utf8", requiredIntegFloor: ["loom-verified-external-identity"] },
+    claimValue: { kind: "utf8", requiredIntegFloor: ["loom-verified-external-identity"] },
+    verifiedAt: "utf8", issuerDid: "utf8",
   },
 });
 export const Inbox = defineRelation("inbox", {
-  relationId: 4, primaryKey: "id",
-  confidentiality: "owner-private", sharedPartitionMaxExistenceConfId: 0,
+  relationId: 4, primaryKey: "id", skipPolicy: "audited", writeAuthorizedPrincipals: ["*"],
+  declaredConfId: OWNER_PRIVATE_CONF, sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
   recipientColumn: "toPrincipalDid",    // Routes ShareInbox offers into recipient's isolated .uhot partition!
-  columns: { id: { kind: "utf8", fieldUid: 30 }, title: { kind: "utf8", fieldUid: 32 }, toPrincipalDid: { kind: "utf8", fieldUid: 35 } },
+  columns: { id: "utf8", kind: "utf8", title: "utf8", resourceId: "utf8", fromPrincipalDid: "utf8", toPrincipalDid: "utf8", status: "utf8", deliveredAt: "utf8", roomId: { kind: "utf8", nullable: true } },
 });
 // On queryView({ verifyOwnerSlotIntegrity: true }), PlanBundleRuntime inspects per-slot IntegRecordIds
 // on ownerPrincipalSlot tables and redacts any avatar/picture slot lacking authored-by(rowOwnerDid).</code></pre>

@@ -88,6 +88,32 @@ describe("integ-record", () => {
         });
       });
 
+      describe("recordOf()", () => {
+        it("returns defensive `Uint32Array` copies so caller mutations cannot corrupt interned records", () => {
+          const table = new IntegRecordTable();
+          const id = table.internRecord({
+            hereditary: ["h-safe"],
+            valueBound: ["v-safe"],
+            provenance: ["p-safe"],
+          });
+          const leaked = table.recordOf(id);
+          leaked.hereditary[0] = 999_999;
+          leaked.valueBound[0] = 999_999;
+          leaked.provenance[0] = 999_999;
+
+          const fresh = table.recordOf(id);
+          expect(fresh.hereditary[0]).not.toBe(999_999);
+          expect(fresh.valueBound[0]).not.toBe(999_999);
+          expect(fresh.provenance[0]).not.toBe(999_999);
+          expect(table.hereditaryAtomsOf(id)).toEqual(["h-safe"]);
+          expect(table.valueBoundAtomsOf(id)).toEqual(["v-safe"]);
+          expect(table.provenanceAtomsOf(id)).toEqual(["p-safe"]);
+          expect(table.satisfiesRequiredFloor(id, ["h-safe", "v-safe"])).toBe(
+            true,
+          );
+        });
+      });
+
       describe("exactCopy(), projectGraphIr(), transformValue(), and meetBranchPc()", () => {
         it("applies all four CFC integrity transitions accurately", () => {
           const table = new IntegRecordTable();

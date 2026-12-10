@@ -18,15 +18,15 @@ import {
   EMPTY_INTEG_ID,
   PUBLIC_CONF_ID,
   SplitCfcEngine,
-} from "../cfc/mod.ts";
-import { compilePatternSource } from "../compiler/mod.ts";
-import { SimulatedRttTransport } from "../federation/mod.ts";
-import { DemandIvmEngine, type ViewDefinition } from "../ivm/mod.ts";
+} from "../src/cfc/mod.ts";
+import { compilePatternSource } from "../src/compiler/mod.ts";
+import { SimulatedRttTransport } from "../src/federation/mod.ts";
+import { DemandIvmEngine, type ViewDefinition } from "../src/ivm/mod.ts";
 import {
   OutboxDispatcher,
   SpaceSecurityPlane,
   SqliteTupleStore,
-} from "../store/mod.ts";
+} from "../src/store/mod.ts";
 import {
   type CommitWaveInput,
   type ConfClassId,
@@ -40,17 +40,17 @@ import {
   type TypedSsaFunction,
   type WorkCounters,
   type ZSetDelta,
-} from "../types.ts";
+} from "../src/types.ts";
 import {
   RebaseableOptimisticClient,
   SlotBindingHandle,
   TwoLaneDomScheduler,
-} from "../ui/mod.ts";
+} from "../src/ui/mod.ts";
 import {
   encodeBinaryTuple,
   type VmLatticeConfig,
   WasmCoreEngine,
-} from "../vm/mod.ts";
+} from "../src/vm/mod.ts";
 
 const TEXT_ENCODER = new TextEncoder();
 const ALICE_DID = "did:key:z6MkAliceLunchPoll";

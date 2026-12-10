@@ -1,33 +1,83 @@
 /**
- * Pure untrusted `FabriChatManager` pattern module compiled ahead-of-time via
- * `compilePatternSource()` into a zero-legacy `PlanBundle` with
- * `<TrustedSurface>` `ChatStartSurface` and per-user `.uhot` `UserCatalog`.
+ * Self-contained Common Fabric `FabriChatManager` room directory and `.uhot`
+ * personal catalog pattern module compiled ahead-of-time via
+ * `compilePatternSource()` into a `PlanBundle` with `<TrustedSurface>`
+ * `ChatStartSurface`, CFC `team-eng` room clearance, and `#profile` face joins.
  */
 
 import {
   assert,
-  type CapHandle,
+  bindUiState,
+  callerHasClearance,
   capHandleId,
+  type CompiledViewRef,
+  defineConfClass,
   defineHandler,
   defineRelation,
   defineView,
+  defineWishRelation,
   isNull,
   mintCap,
   NAME,
   pattern,
   scan,
+  setUiState,
+  strReplaceAll,
+  strToLower,
   strTrim,
   UI,
+  uiState,
   wish,
 } from "../src/stdlib/pattern-dsl.ts";
 
+/** Trusted surface identifier for creating group or direct rooms. */
 export const CHAT_START_SURFACE = "ChatStartSurface";
+
+/** Trusted action identifier for starting a room. */
 export const CHAT_START_ACTION = "ChatStart";
 
-/** Shared room directory relation keyed by opaque `of:fid1:...` `roomId`. */
+/** Engineering team confidentiality class (`team-eng`). */
+export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
+
+/** Personal isolated `.uhot` catalog confidentiality class (`owner-private`). */
+export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
+
+const ROOM_SEQ_KEY = "room_seq";
+
+type ViewRow<V> = V extends CompiledViewRef<infer R> ? R : never;
+
+/** Cross-space `#profile` face directory imported from `profile-home.tsx`. */
+export const WishedProfiles = defineWishRelation("wishedProfiles", {
+  spaceAlias: "#profile",
+  wishQuery: "#profile",
+  viewName: "profileFaces",
+  primaryKey: "principalDid",
+  columns: {
+    profileId: "utf8",
+    principalDid: "utf8",
+    name: "utf8",
+    avatar: "utf8",
+    bio: "utf8",
+  },
+});
+
+const ChatCounters = defineRelation("chatCounters", {
+  relationId: 28,
+  primaryKey: "counterKey",
+  skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    counterKey: "utf8",
+    nextValue: "i64",
+  },
+});
+
+/** Shared room directory relation keyed by `roomId`. */
 export const Rooms = defineRelation("rooms", {
   relationId: 20,
   primaryKey: "roomId",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
@@ -38,39 +88,29 @@ export const Rooms = defineRelation("rooms", {
     title: "utf8",
     kind: "utf8",
     joinable: "bool",
-    requiresTeamEng: "bool",
+    requiresTeamOnly: "bool",
     ownersMayObliterate: "bool",
     ownerDid: "utf8",
     createdAt: "utf8",
+    createdNsec: "i64",
   },
 });
 
-/** Immutable `StoredAbout` room metadata written once at room creation. */
-export const RoomAbout = defineRelation("roomAbout", {
-  relationId: 21,
-  primaryKey: "roomId",
-  writeAuthorizedPrincipals: ["*"],
-  stampAuthoredByCaller: true,
-  columns: {
-    roomId: "utf8",
-    spaceDid: "utf8",
-    kind: "utf8",
-    joinable: "bool",
-    ownersMayObliterate: "bool",
-  },
-});
-
-/** Composite `(roomId, principalDid)` per-room `SpaceAccess` membership table. */
+/** Per-room membership and `OWNER` / `WRITE` / `READ` / `REVOKED` role table. */
 export const RoomMembers = defineRelation("roomMembers", {
   relationId: 22,
   primaryKey: "memberKey",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
     memberKey: "utf8",
     roomId: "utf8",
-    principalDid: "utf8",
+    memberDid: "utf8",
     accessLevel: "utf8",
+    joinedAt: "utf8",
+    catalogState: "utf8",
   },
 });
 
@@ -78,14 +118,16 @@ export const RoomMembers = defineRelation("roomMembers", {
 export const UserCatalog = defineRelation("userCatalog", {
   relationId: 23,
   primaryKey: "catalogKey",
-  confidentiality: "owner-private",
+  skipPolicy: "audited",
+  ownerColumn: "ownerDid",
+  recipientColumn: "ownerDid",
+  declaredConfId: OWNER_PRIVATE_CONF,
+  sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
   writeAuthorizedPrincipals: ["*"],
-  ownerColumn: "principalDid",
-  recipientColumn: "principalDid",
   stampAuthoredByCaller: true,
   columns: {
     catalogKey: "utf8",
-    principalDid: "utf8",
+    ownerDid: "utf8",
     roomId: "utf8",
     roomCap: "cap_read",
     state: "utf8",
@@ -93,22 +135,61 @@ export const UserCatalog = defineRelation("userCatalog", {
   },
 });
 
-/** Creates a standalone group room under `ChatStartSurface` / `ChatStart`. */
+/**
+ * Helper for `createRoom()` and `openDirectRoom()`, which increments and
+ * returns the monotonic room sequence counter at `counterKey`.
+ */
+function allocRoomCounter(counterKey: string): number {
+  let nextValue = 1;
+  if (ChatCounters.has(counterKey)) {
+    nextValue = ChatCounters.get(counterKey).nextValue + 1;
+  }
+  ChatCounters.set(counterKey, { counterKey, nextValue }, 0);
+  return nextValue;
+}
+
+/**
+ * Helper for `visibleRoomsView`, which computes `actorDid`'s effective room
+ * access level (`"OWNER"`, `"WRITE"`, `"READ"`, or `"NONE"`) inside `.wasm`.
+ */
+function effectiveAccessLevel(roomId: string, actorDid: string): string {
+  let out = "NONE";
+  if (roomId.length > 0 && actorDid.length > 0 && Rooms.has(roomId)) {
+    const room = Rooms.get(roomId);
+    const teamAllowed = !room.requiresTeamOnly || callerHasClearance(TEAM_CONF);
+    if (teamAllowed) {
+      const memberKey = roomId + ":" + actorDid;
+      if (RoomMembers.has(memberKey)) {
+        const level = RoomMembers.get(memberKey).accessLevel;
+        if (level === "OWNER" || level === "WRITE" || level === "READ") {
+          out = level;
+        }
+      } else if (room.joinable && room.kind !== "direct") {
+        out = "WRITE";
+      }
+    }
+  }
+  return out;
+}
+
+/** Creates a group room (`ChatStartSurface` / `ChatStart`) inside `.wasm`. */
 export const createRoom = defineHandler(
   "createRoom",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "title", kind: "utf8" },
-      { name: "slug", kind: "utf8" },
-      { name: "joinable", kind: "bool" },
-      { name: "requiresTeamEng", kind: "bool" },
-      { name: "ownersMayObliterate", kind: "bool" },
-      { name: "createdAt", kind: "utf8" },
-      { name: "seedCap", kind: "cap_read", optional: true },
+      { name: "roomId", kind: "utf8", optional: true },
+      { name: "slug", kind: "utf8", optional: true },
+      { name: "joinable", kind: "bool", optional: true },
+      { name: "requiresTeamOnly", kind: "bool", optional: true },
+      { name: "ownersMayObliterate", kind: "bool", optional: true },
     ],
     returnType: "utf8",
+    maxFuel: 40_000,
     trustedSurface: {
       surfaceId: CHAT_START_SURFACE,
       actionId: CHAT_START_ACTION,
@@ -117,13 +198,14 @@ export const createRoom = defineHandler(
   ({
     callerDid,
     spaceDid,
+    nowNsec,
+    nowIso,
     title,
+    roomId,
     slug,
     joinable,
-    requiresTeamEng,
+    requiresTeamOnly,
     ownersMayObliterate,
-    createdAt,
-    seedCap,
   }) => {
     const cleanTitle = strTrim(title);
     assert(
@@ -132,75 +214,133 @@ export const createRoom = defineHandler(
       "Group room title cannot be empty",
     );
 
-    let roomCap: CapHandle<"read" | "write"> = mintCap(
-      spaceDid,
-      "room:group",
-      "read",
-    );
-    if (!isNull(seedCap)) {
-      roomCap = seedCap;
+    const isTeam = !isNull(requiresTeamOnly) && requiresTeamOnly;
+    if (isTeam) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Team clearance is required to create a team-only room",
+      );
     }
-    const roomId = capHandleId(roomCap);
-    const roomSpaceDid = "did:key:space:fabrichat-room:" + roomId;
 
-    RoomAbout.set(roomId, {
-      roomId,
-      spaceDid: roomSpaceDid,
-      kind: "group",
-      joinable,
-      ownersMayObliterate,
-    });
-    Rooms.set(roomId, {
-      roomId,
-      roomSpaceDid,
-      roomCap,
-      slug,
-      title: cleanTitle,
-      kind: "group",
-      joinable,
-      requiresTeamEng,
-      ownersMayObliterate,
-      ownerDid: callerDid,
-      createdAt,
-    });
-    const ownerMemberKey = roomId + "\u0000" + callerDid;
-    RoomMembers.set(ownerMemberKey, {
-      memberKey: ownerMemberKey,
-      roomId,
-      principalDid: callerDid,
-      accessLevel: "OWNER",
-    });
-    const catalogKey = callerDid + ":" + roomId;
+    const roomCap = mintCap(spaceDid, "room:group", "read");
+    const resolvedRoomId = !isNull(roomId) && strTrim(roomId).length > 0
+      ? strTrim(roomId)
+      : capHandleId(roomCap);
+    assert(
+      !Rooms.has(resolvedRoomId),
+      "DUPLICATE_ROOM_ID",
+      "Room ID already exists",
+    );
+
+    const resolvedSlug = !isNull(slug) && strTrim(slug).length > 0
+      ? strTrim(slug)
+      : strToLower(strReplaceAll(cleanTitle, " ", "-"));
+    const isJoinable = isNull(joinable) ? true : joinable;
+    const mayObliterate = isNull(ownersMayObliterate)
+      ? true
+      : ownersMayObliterate;
+    const createdNsec = nowNsec + allocRoomCounter(ROOM_SEQ_KEY);
+    const roomSpaceDid = spaceDid + ":room:" + resolvedRoomId;
+    const ownerMemberKey = resolvedRoomId + ":" + callerDid;
+
+    if (isTeam) {
+      Rooms.set(
+        resolvedRoomId,
+        {
+          roomId: resolvedRoomId,
+          roomSpaceDid,
+          roomCap,
+          slug: resolvedSlug,
+          title: cleanTitle,
+          kind: "group",
+          joinable: isJoinable,
+          requiresTeamOnly: true,
+          ownersMayObliterate: mayObliterate,
+          ownerDid: callerDid,
+          createdAt: nowIso,
+          createdNsec,
+        },
+        TEAM_CONF,
+      );
+      RoomMembers.set(
+        ownerMemberKey,
+        {
+          memberKey: ownerMemberKey,
+          roomId: resolvedRoomId,
+          memberDid: callerDid,
+          accessLevel: "OWNER",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        TEAM_CONF,
+      );
+    } else {
+      Rooms.set(
+        resolvedRoomId,
+        {
+          roomId: resolvedRoomId,
+          roomSpaceDid,
+          roomCap,
+          slug: resolvedSlug,
+          title: cleanTitle,
+          kind: "group",
+          joinable: isJoinable,
+          requiresTeamOnly: false,
+          ownersMayObliterate: mayObliterate,
+          ownerDid: callerDid,
+          createdAt: nowIso,
+          createdNsec,
+        },
+        0,
+      );
+      RoomMembers.set(
+        ownerMemberKey,
+        {
+          memberKey: ownerMemberKey,
+          roomId: resolvedRoomId,
+          memberDid: callerDid,
+          accessLevel: "OWNER",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        0,
+      );
+    }
+
+    const catalogKey = callerDid + ":" + resolvedRoomId;
     UserCatalog.set(
       catalogKey,
       {
         catalogKey,
-        principalDid: callerDid,
-        roomId,
+        ownerDid: callerDid,
+        roomId: resolvedRoomId,
         roomCap,
         state: "saved",
         lastTitle: cleanTitle,
       },
-      2,
+      OWNER_PRIVATE_CONF,
     );
-    return roomId;
+    return resolvedRoomId;
   },
 );
 
-/** Opens a 1:1 `"direct"` room under `ChatStartSurface` / `ChatStart`. */
+/** Opens a 1:1 `"direct"` room (`ChatStartSurface` / `ChatStart`) in `.wasm`. */
 export const openDirectRoom = defineHandler(
   "openDirectRoom",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "counterpartDid", kind: "utf8" },
-      { name: "title", kind: "utf8" },
-      { name: "slug", kind: "utf8" },
-      { name: "createdAt", kind: "utf8" },
-      { name: "seedCap", kind: "cap_read", optional: true },
+      { name: "title", kind: "utf8", optional: true },
+      { name: "roomId", kind: "utf8", optional: true },
+      { name: "slug", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
+    maxFuel: 40_000,
     trustedSurface: {
       surfaceId: CHAT_START_SURFACE,
       actionId: CHAT_START_ACTION,
@@ -209,118 +349,321 @@ export const openDirectRoom = defineHandler(
   ({
     callerDid,
     spaceDid,
+    nowNsec,
+    nowIso,
     counterpartDid,
     title,
+    roomId,
     slug,
-    createdAt,
-    seedCap,
   }) => {
+    const cleanPeer = strTrim(counterpartDid);
     assert(
-      callerDid !== counterpartDid,
+      cleanPeer.length > 0 && callerDid !== cleanPeer,
       "SELF_DM_FORBIDDEN",
       "Cannot start a 1:1 DM with yourself",
     );
-    let roomCap: CapHandle<"read" | "write"> = mintCap(
-      spaceDid,
-      "room:direct",
-      "read",
+
+    const roomCap = mintCap(spaceDid, "room:direct", "read");
+    const resolvedRoomId = !isNull(roomId) && strTrim(roomId).length > 0
+      ? strTrim(roomId)
+      : capHandleId(roomCap);
+    assert(
+      !Rooms.has(resolvedRoomId),
+      "DUPLICATE_ROOM_ID",
+      "Room ID already exists",
     );
-    if (!isNull(seedCap)) {
-      roomCap = seedCap;
-    }
-    const roomId = capHandleId(roomCap);
-    const roomSpaceDid = "did:key:space:fabrichat-room:" + roomId;
 
-    RoomAbout.set(roomId, {
-      roomId,
-      spaceDid: roomSpaceDid,
-      kind: "direct",
-      joinable: false,
-      ownersMayObliterate: false,
-    });
-    Rooms.set(roomId, {
-      roomId,
-      roomSpaceDid,
-      roomCap,
-      slug,
-      title,
-      kind: "direct",
-      joinable: false,
-      requiresTeamEng: false,
-      ownersMayObliterate: false,
-      ownerDid: callerDid,
-      createdAt,
-    });
+    const peerLabel = WishedProfiles.has(cleanPeer) &&
+        strTrim(WishedProfiles.get(cleanPeer).name).length > 0
+      ? WishedProfiles.get(cleanPeer).name
+      : cleanPeer;
+    const resolvedTitle = !isNull(title) && strTrim(title).length > 0
+      ? strTrim(title)
+      : "DM: " + peerLabel;
+    const resolvedSlug = !isNull(slug) && strTrim(slug).length > 0
+      ? strTrim(slug)
+      : "dm-" + resolvedRoomId;
+    const createdNsec = nowNsec + allocRoomCounter(ROOM_SEQ_KEY);
+    const roomSpaceDid = spaceDid + ":room:" + resolvedRoomId;
 
-    const callerMemberKey = roomId + "\u0000" + callerDid;
-    RoomMembers.set(callerMemberKey, {
-      memberKey: callerMemberKey,
-      roomId,
-      principalDid: callerDid,
-      accessLevel: "OWNER",
-    });
-    const peerMemberKey = roomId + "\u0000" + counterpartDid;
-    RoomMembers.set(peerMemberKey, {
-      memberKey: peerMemberKey,
-      roomId,
-      principalDid: counterpartDid,
-      accessLevel: "OWNER",
-    });
+    Rooms.set(
+      resolvedRoomId,
+      {
+        roomId: resolvedRoomId,
+        roomSpaceDid,
+        roomCap,
+        slug: resolvedSlug,
+        title: resolvedTitle,
+        kind: "direct",
+        joinable: false,
+        requiresTeamOnly: false,
+        ownersMayObliterate: false,
+        ownerDid: callerDid,
+        createdAt: nowIso,
+        createdNsec,
+      },
+      0,
+    );
 
-    const catalogKey = callerDid + ":" + roomId;
+    const callerMemberKey = resolvedRoomId + ":" + callerDid;
+    RoomMembers.set(
+      callerMemberKey,
+      {
+        memberKey: callerMemberKey,
+        roomId: resolvedRoomId,
+        memberDid: callerDid,
+        accessLevel: "OWNER",
+        joinedAt: nowIso,
+        catalogState: "saved",
+      },
+      0,
+    );
+
+    const peerMemberKey = resolvedRoomId + ":" + cleanPeer;
+    RoomMembers.set(
+      peerMemberKey,
+      {
+        memberKey: peerMemberKey,
+        roomId: resolvedRoomId,
+        memberDid: cleanPeer,
+        accessLevel: "OWNER",
+        joinedAt: nowIso,
+        catalogState: "saved",
+      },
+      0,
+    );
+
+    const catalogKey = callerDid + ":" + resolvedRoomId;
     UserCatalog.set(
       catalogKey,
       {
         catalogKey,
-        principalDid: callerDid,
-        roomId,
+        ownerDid: callerDid,
+        roomId: resolvedRoomId,
         roomCap,
         state: "saved",
-        lastTitle: title,
+        lastTitle: resolvedTitle,
       },
-      2,
+      OWNER_PRIVATE_CONF,
     );
-    return roomId;
+    return resolvedRoomId;
   },
 );
 
-/** Writes `saved` / `archived` state into the caller's `.uhot` `UserCatalog`. */
+/** Joins a joinable group room after verifying CFC clearance inside `.wasm`. */
+export const joinJoinableRoom = defineHandler(
+  "joinJoinableRoom",
+  {
+    params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
+      { name: "roomId", kind: "utf8" },
+    ],
+    returnType: "utf8",
+  },
+  ({ callerDid, nowIso, roomId }) => {
+    const cleanRoomId = strTrim(roomId);
+    assert(Rooms.has(cleanRoomId), "ROOM_NOT_FOUND", "Room not found");
+    const room = Rooms.get(cleanRoomId);
+    assert(
+      room.joinable && room.kind !== "direct",
+      "INVITE_ONLY",
+      "Room is invite-only",
+    );
+    assert(
+      !room.requiresTeamOnly || callerHasClearance(TEAM_CONF),
+      "CFC_CLEARANCE_DENIED",
+      "Room requires team clearance",
+    );
+
+    const memberKey = cleanRoomId + ":" + callerDid;
+    if (RoomMembers.has(memberKey)) {
+      assert(
+        RoomMembers.get(memberKey).accessLevel !== "REVOKED",
+        "ACCESS_REVOKED",
+        "Membership in this room was revoked",
+      );
+    } else if (room.requiresTeamOnly) {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: callerDid,
+          accessLevel: "WRITE",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        TEAM_CONF,
+      );
+    } else {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: callerDid,
+          accessLevel: "WRITE",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        0,
+      );
+    }
+
+    const catalogKey = callerDid + ":" + cleanRoomId;
+    UserCatalog.set(
+      catalogKey,
+      {
+        catalogKey,
+        ownerDid: callerDid,
+        roomId: cleanRoomId,
+        roomCap: room.roomCap,
+        state: "saved",
+        lastTitle: room.title,
+      },
+      OWNER_PRIVATE_CONF,
+    );
+    return cleanRoomId;
+  },
+);
+
+/** Writes `"saved"` or `"archived"` into the caller's `.uhot` `UserCatalog`. */
 export const setCatalogState = defineHandler(
   "setCatalogState",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "roomId", kind: "utf8" },
-      { name: "roomCap", kind: "cap_read" },
       { name: "state", kind: "utf8" },
-      { name: "lastTitle", kind: "utf8" },
+      { name: "lastTitle", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
     ownerKeyParam: "callerDid",
   },
-  ({ callerDid, roomId, roomCap, state, lastTitle }) => {
-    const effectiveState = state === "archived" ? "archived" : "saved";
-    const catalogKey = callerDid + ":" + roomId;
+  ({ callerDid, roomId, state, lastTitle }) => {
+    const cleanRoomId = strTrim(roomId);
+    assert(Rooms.has(cleanRoomId), "ROOM_NOT_FOUND", "Room not found");
+    const room = Rooms.get(cleanRoomId);
+    if (room.requiresTeamOnly) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Room requires team clearance",
+      );
+    }
+
+    const effectiveState = strTrim(state) === "archived" ? "archived" : "saved";
+    const resolvedTitle = !isNull(lastTitle) && strTrim(lastTitle).length > 0
+      ? strTrim(lastTitle)
+      : room.title;
+    const catalogKey = callerDid + ":" + cleanRoomId;
     UserCatalog.set(
       catalogKey,
       {
         catalogKey,
-        principalDid: callerDid,
-        roomId,
-        roomCap,
+        ownerDid: callerDid,
+        roomId: cleanRoomId,
+        roomCap: room.roomCap,
         state: effectiveState,
-        lastTitle,
+        lastTitle: resolvedTitle,
       },
-      2,
+      OWNER_PRIVATE_CONF,
     );
+
+    const memberKey = cleanRoomId + ":" + callerDid;
+    if (RoomMembers.has(memberKey)) {
+      const mem = RoomMembers.get(memberKey);
+      if (room.requiresTeamOnly) {
+        RoomMembers.set(
+          memberKey,
+          {
+            ...mem,
+            catalogState: effectiveState,
+          },
+          TEAM_CONF,
+        );
+      } else {
+        RoomMembers.set(
+          memberKey,
+          {
+            ...mem,
+            catalogState: effectiveState,
+          },
+          0,
+        );
+      }
+    }
     return catalogKey;
   },
+);
+
+/** Viewer-scoped visible rooms view matching `effectiveAccessLevel` & catalog. */
+export const visibleRoomsView = defineView(
+  "visibleRoomsView",
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+      { name: "catalogFilter", kind: "utf8", optional: true },
+    ],
+  },
+  (env) =>
+    scan(Rooms)
+      .filter((r) => effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE")
+      .map((r) => ({
+        key: r.roomId,
+        roomId: r.roomId,
+        roomSpaceDid: r.roomSpaceDid,
+        slug: r.slug,
+        title: r.title,
+        kind: r.kind,
+        joinable: r.joinable,
+        requiresTeamOnly: r.requiresTeamOnly,
+        ownersMayObliterate: r.ownersMayObliterate,
+        ownerDid: r.ownerDid,
+        createdAt: r.createdAt,
+        createdNsec: r.createdNsec,
+        viewerCatalogKey: env.viewerDid + ":" + r.roomId,
+        viewerMemberKey: r.roomId + ":" + env.viewerDid,
+      }))
+      .leftJoin(UserCatalog, "viewerCatalogKey", "catalogKey", {
+        rightPrefix: "cat",
+      })
+      .leftJoin(RoomMembers, "viewerMemberKey", "memberKey", {
+        rightPrefix: "mem",
+      })
+      .filter((r) => {
+        const want = !isNull(env.catalogFilter) &&
+            env.catalogFilter === "archived"
+          ? "archived"
+          : "saved";
+        const resolvedState = r.catState.length > 0
+          ? r.catState
+          : r.memCatalogState.length > 0
+          ? r.memCatalogState
+          : "saved";
+        return resolvedState === want;
+      })
+      .map((r) => ({
+        roomId: r.roomId,
+        roomSpaceDid: r.roomSpaceDid,
+        slug: r.slug,
+        title: r.title,
+        kind: r.kind,
+        joinable: r.joinable,
+        requiresTeamOnly: r.requiresTeamOnly,
+        ownersMayObliterate: r.ownersMayObliterate,
+        ownerDid: r.ownerDid,
+        createdAt: r.createdAt,
+        createdNsec: r.createdNsec,
+      }))
+      .topK("createdNsec", "asc", 50),
 );
 
 /** Bounded `O(K)` room directory view (`K = 50`). */
 export const activeRoomsWindow = defineView(
   "activeRoomsWindow",
-  scan(Rooms).topK("createdAt", "desc", 50),
+  scan(Rooms).topK("createdNsec", "desc", 50),
 );
 
 /** Owner-isolated per-user catalog view evaluated against `.uhot` `user_cur`. */
@@ -333,20 +676,88 @@ export default pattern(() => {
   const profileWish = wish({ query: "#profile" });
 
   return {
-    [NAME]: "FabriChat",
+    [NAME]: "FabriChatManager",
     [UI]: (
       <cf-theme>
-        <cf-screen
-          data-ui-pattern={CHAT_START_SURFACE}
-          data-ui-event-integrity={CHAT_START_SURFACE}
-          data-ui-action={CHAT_START_ACTION}
-        >
-          <cf-profile-badge $profile={profileWish.result} />
-          <cf-button onClick={createRoom()}>New Group Chat</cf-button>
-          <section data-view={activeRoomsWindow ? "activeRoomsWindow" : ""} />
-        </cf-screen>
+        <div className="fabrichat-manager-shell">
+          <cf-hstack>
+            <h2>FabriChat Directory</h2>
+            <cf-profile-badge $profile={profileWish.result} />
+          </cf-hstack>
+
+          <cf-hstack>
+            <cf-button onClick={setUiState({ catalogFilter: "saved" })}>
+              Saved Rooms
+            </cf-button>
+            <cf-button onClick={setUiState({ catalogFilter: "archived" })}>
+              Archived Rooms
+            </cf-button>
+          </cf-hstack>
+
+          <cf-each
+            view={visibleRoomsView}
+            params={{ catalogFilter: uiState("catalogFilter", "saved") }}
+            key="roomId"
+            empty={<p>No rooms available.</p>}
+          >
+            {(r: ViewRow<typeof visibleRoomsView>) => (
+              <cf-card>
+                <cf-hstack>
+                  <strong>
+                    {(r.kind === "direct" ? "👤 " : "# ") + r.title}
+                  </strong>
+                  {r.requiresTeamOnly && <span>TeamEng</span>}
+                  <cf-button
+                    onClick={setCatalogState({
+                      roomId: r.roomId,
+                      state: uiState("catalogFilter", "saved") === "archived"
+                        ? "saved"
+                        : "archived",
+                    })}
+                  >
+                    {uiState("catalogFilter", "saved") === "archived"
+                      ? "Unarchive"
+                      : "Archive"}
+                  </cf-button>
+                </cf-hstack>
+              </cf-card>
+            )}
+          </cf-each>
+
+          <section
+            data-ui-pattern={CHAT_START_SURFACE}
+            data-ui-event-integrity={CHAT_START_SURFACE}
+            data-ui-action={CHAT_START_ACTION}
+          >
+            <cf-vstack>
+              <cf-input
+                placeholder="New group room title..."
+                value={uiState("newRoomTitle", "")}
+                oncf-input={bindUiState("newRoomTitle")}
+              />
+              <cf-button
+                onClick={createRoom(
+                  {
+                    title: uiState("newRoomTitle", ""),
+                    joinable: true,
+                    requiresTeamOnly: false,
+                    ownersMayObliterate: true,
+                  },
+                  { clearUiState: ["newRoomTitle"] },
+                )}
+              >
+                New Group Chat
+              </cf-button>
+            </cf-vstack>
+          </section>
+        </div>
       </cf-theme>
     ),
+    createRoom,
+    openDirectRoom,
+    joinJoinableRoom,
+    setCatalogState,
+    visibleRoomsView,
     activeRoomsWindow,
     userCatalogView,
   };

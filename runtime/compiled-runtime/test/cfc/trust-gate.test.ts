@@ -703,6 +703,7 @@ describe("trust-gate", () => {
         exchangedConfId: confId,
         derivedIntegId: EMPTY_INTEG_ID,
         boundary,
+        valueRef: "val-ref-99",
         actorContext: {
           viewerPrincipal: ALICE,
           trustsFlowPrecisionVerifier: true,
@@ -721,6 +722,7 @@ describe("trust-gate", () => {
         exchangedConfId: confId,
         derivedIntegId: EMPTY_INTEG_ID,
         boundary,
+        valueRef: "val-ref-99",
         actorContext: {
           viewerPrincipal: ALICE,
           trustsFlowPrecisionVerifier: true,
@@ -733,6 +735,259 @@ describe("trust-gate", () => {
       });
       expect(second.permitted).toBe(false);
       expect(second.cacheHit).toBe(false);
+    });
+
+    it("refuses `valueRef` discharges across distinct `valueRef` targets, prevents failed checks from burning single-use grants, rejects omitted grant resources, and isolates Stage 2 memo keys by `viewerPrincipal`", () => {
+      const screenedA = cfcAtom.caveatScreened({
+        kind: "prompt-injection",
+        source: "https://example.org/doc",
+        stage: "value",
+        detector: { name: "det" },
+        verdict: "pass",
+        valueRef: "val-A",
+      });
+      const snapshot = buildCfcPolicySnapshot([{
+        id: "hardened-gate-policy",
+        rules: [
+          {
+            id: "drop-caveat-any-screened",
+            appliesTo: {
+              type: CFC_ATOM_TYPE.Caveat,
+              kind: "prompt-injection",
+            },
+            preCondition: {
+              integrity: [{
+                type: CFC_ATOM_TYPE.CaveatScreened,
+                verdict: "pass",
+              }],
+            },
+            post: { dropClause: true },
+          },
+          {
+            id: "share-grant-release",
+            appliesTo: { type: CFC_ATOM_TYPE.User, subject: { var: "$owner" } },
+            preCondition: {
+              policyState: [{
+                kind: "ShareGrant",
+                owner: { var: "$owner" },
+                resource: "of:doc-atomic",
+                audience: { var: "$recipient" },
+              }],
+            },
+            post: {
+              addAlternatives: [{ var: "$recipient" }],
+            },
+          },
+          {
+            id: "concept-public-egress",
+            appliesTo: { type: CFC_ATOM_TYPE.Space, id: SPACE_TEAM },
+            preCondition: {
+              integrity: [{
+                type: CFC_ATOM_TYPE.Concept,
+                uri: CONCEPT_SCREENED,
+              }],
+            },
+            post: { dropClause: true },
+          },
+        ],
+      }])!;
+
+      const trustConfig = buildCfcTrustConfig({
+        statements: [{
+          concrete: screenedA,
+          implements: CONCEPT_SCREENED,
+          verifier: VERIFIER_ALICE,
+        }],
+        delegations: [{
+          delegator: ALICE,
+          verifier: VERIFIER_ALICE,
+          concepts: [CONCEPT_SCREENED],
+        }],
+      });
+
+      const engine = new SplitCfcEngine({ policySnapshot: snapshot });
+      const publicNetworkBoundary = {
+        boundaryProfileId: "egress:public",
+        sinkClass: "network" as const,
+        ceilingConfId: PUBLIC_CONF_ID,
+      };
+
+      // 1. A discharge for `"val-A"` must not discharge `"val-B"` or an omitted `valueRef`.
+      const caveatConf = engine.confInterner.intern([
+        cfcAtom.caveat("prompt-injection", "https://example.org/doc"),
+      ]);
+      const dischargeA: {
+        readonly valueRef: string;
+        readonly atom: typeof screenedA;
+        readonly singleUse: boolean;
+        consumed?: boolean;
+      } = {
+        valueRef: "val-A",
+        atom: screenedA,
+        singleUse: true,
+      };
+      const mismatchValB = engine.checkBoundary({
+        exchangedConfId: caveatConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: publicNetworkBoundary,
+        valueRef: "val-B",
+        actorContext: {
+          viewerPrincipal: ALICE,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          valueRefDischarges: [dischargeA],
+        },
+      });
+      expect(mismatchValB.permitted).toBe(false);
+      expect(mismatchValB.usedValueRefDischarge).toBe(false);
+      expect(dischargeA.consumed).not.toBe(true);
+
+      const omittedValRef = engine.checkBoundary({
+        exchangedConfId: caveatConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: publicNetworkBoundary,
+        actorContext: {
+          viewerPrincipal: ALICE,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          valueRefDischarges: [dischargeA],
+        },
+      });
+      expect(omittedValRef.permitted).toBe(false);
+      expect(dischargeA.consumed).not.toBe(true);
+
+      // Matching `"val-A"` succeeds and consumes `dischargeA`.
+      const matchValA = engine.checkBoundary({
+        exchangedConfId: caveatConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: publicNetworkBoundary,
+        valueRef: "val-A",
+        actorContext: {
+          viewerPrincipal: ALICE,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          valueRefDischarges: [dischargeA],
+        },
+      });
+      expect(matchValA.permitted).toBe(true);
+      expect(dischargeA.consumed).toBe(true);
+
+      // 2. Grant queries omitting `resource` return `[]` rather than wildcard-scanning.
+      const ledger = new SingleUseGrantLedger();
+      ledger.add({
+        grantId: "grant-atomic-1",
+        kind: "ShareGrant",
+        owner: ALICE,
+        resource: "of:doc-atomic",
+        audience: [cfcAtom.user(BOB)],
+        singleUse: true,
+      });
+      const directResolver = ledger.createResolver(100, "consuming");
+      expect(
+        directResolver({
+          kind: "ShareGrant",
+          fields: { owner: ALICE },
+        }),
+      ).toEqual([]);
+      expect(ledger.isConsumed("grant-atomic-1")).toBe(false);
+
+      // 3. Failed boundary check (due to second unsatisfied clause) must not burn `grant-atomic-1`.
+      const compoundConf = engine.confInterner.intern([
+        cfcAtom.user(ALICE),
+        cfcAtom.space(SPACE_TEAM),
+      ]);
+      const bobBoundary = engine.createDisplayBoundaryProfile(BOB);
+      const failedConsume = engine.checkBoundary({
+        exchangedConfId: compoundConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: bobBoundary,
+        actorContext: {
+          viewerPrincipal: BOB,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          singleUseGrants: ledger,
+          grantConsumption: "consuming",
+        },
+      });
+      expect(failedConsume.permitted).toBe(false);
+      expect(failedConsume.consumedSingleUseGrant).toBe(false);
+      expect(ledger.isConsumed("grant-atomic-1")).toBe(false);
+
+      // Subsequent valid check against `[User(Alice)]` still succeeds and consumes the grant.
+      const aliceOnlyConf = engine.confInterner.intern([cfcAtom.user(ALICE)]);
+      const succeededConsume = engine.checkBoundary({
+        exchangedConfId: aliceOnlyConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: bobBoundary,
+        actorContext: {
+          viewerPrincipal: BOB,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          singleUseGrants: ledger,
+          grantConsumption: "consuming",
+        },
+      });
+      expect(succeededConsume.permitted).toBe(true);
+      expect(succeededConsume.consumedSingleUseGrant).toBe(true);
+      expect(ledger.isConsumed("grant-atomic-1")).toBe(true);
+
+      // 4. Shared `boundaryProfileId` + identical `viewerEpoch: 1` isolates Stage 2 memo across viewers.
+      const obs = engine.observeSlot({
+        header: createRowLabelHeader(),
+        slot: {
+          slotId: 0,
+          confId: engine.confInterner.intern([cfcAtom.space(SPACE_TEAM)]),
+          integId: engine.integTable.internAtoms([screenedA]),
+          lastSlotWriteSeq: 1,
+        },
+      });
+      const aliceEgress = engine.checkBoundary({
+        exchangedConfId: obs.exchangedConfId,
+        derivedIntegId: obs.derivedIntegId,
+        boundary: publicNetworkBoundary,
+        actorContext: {
+          viewerPrincipal: ALICE,
+          trustConfig,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+        },
+      });
+      expect(aliceEgress.permitted).toBe(true);
+
+      const bobEgressSameEpoch = engine.checkBoundary({
+        exchangedConfId: obs.exchangedConfId,
+        derivedIntegId: obs.derivedIntegId,
+        boundary: publicNetworkBoundary,
+        actorContext: {
+          viewerPrincipal: BOB,
+          trustConfig,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+        },
+      });
+      expect(bobEgressSameEpoch.permitted).toBe(false);
+      expect(bobEgressSameEpoch.cacheHit).toBe(false);
     });
 
     it("falls back conservatively to transaction-consumed read labels when `trustsFlowPrecisionVerifier === false` (§8.9.1.2)", () => {

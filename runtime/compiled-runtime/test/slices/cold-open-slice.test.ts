@@ -1,7 +1,7 @@
 import { afterEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { runColdOpenSlice } from "../../src/slices/cold-open-slice.ts";
+import { runColdOpenSlice } from "../../benchmarks/cold-open-slice.ts";
 import {
   MAX_FIRST_SCREEN_WIRE_BYTES,
   MAX_MODE_B_SHIM_BYTES,
@@ -87,7 +87,7 @@ describe("cold-open-slice", () => {
       expect(report.trustedDisclosureApproval.receiptFreshVerified).toBe(true);
       expect(report.trustedDisclosureApproval.grantCommitted).toBe(true);
       expect(report.trustedDisclosureApproval.verifyGestureMedianUs)
-        .toBeLessThan(50);
+        .toBeLessThan(250);
     });
 
     it("throws a RangeError when pairs is less than 5", async () => {

@@ -4,7 +4,8 @@
 //! Thompson NFA regex compiler (`O(|pattern|)` states, zero backtracking).
 
 use crate::core_types::{
-    collect_chars, CapRight, FunctionRole, SsaInstruction, SsaValueType, TypedSsaFunction,
+    CapRight, FunctionRole, SsaInstruction, SsaOp, SsaValueType, TypedSsaFunction, chars_to_string,
+    collect_chars,
 };
 
 pub const MAX_ALLOWED_FUEL: u32 = 50_000;
@@ -22,28 +23,47 @@ impl VerifyError {
     }
 }
 
+const UNSET_TYPE: u8 = 0xFF;
+
 #[inline(never)]
 fn require_assigned_reg(
-    reg_types: &[Option<SsaValueType>],
-    assigned: &[bool],
+    reg_types: &[u8],
+    assigned: &[u8],
     reg: u32,
     expected: Option<SsaValueType>,
 ) -> Result<SsaValueType, VerifyError> {
     let idx = reg as usize;
-    if !assigned[idx] {
+    if assigned[idx] == 0 {
         return Err(VerifyError::new(
             "UninitializedRegister",
             "register read before assignment",
         ));
     }
-    let actual = reg_types[idx]
-        .ok_or_else(|| VerifyError::new("UninitializedRegister", "register has no static type"))?;
+    let raw = reg_types[idx];
+    if raw == UNSET_TYPE {
+        return Err(VerifyError::new(
+            "UninitializedRegister",
+            "register has no static type",
+        ));
+    }
+    let actual = SsaValueType::from_u8(raw)
+        .map_err(|_| VerifyError::new("TypeMismatch", "register type mismatch"))?;
     if let Some(exp) = expected {
         if actual != exp {
             return Err(VerifyError::new("TypeMismatch", "register type mismatch"));
         }
     }
     Ok(actual)
+}
+
+#[inline(never)]
+fn get_reg_type_opt(reg_types: &[u8], reg: u32) -> Option<SsaValueType> {
+    let raw = *reg_types.get(reg as usize)?;
+    if raw == UNSET_TYPE {
+        None
+    } else {
+        SsaValueType::from_u8(raw).ok()
+    }
 }
 
 #[inline(never)]
@@ -78,207 +98,151 @@ impl InstSpec {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn inst_spec(inst: &SsaInstruction) -> InstSpec {
-    match inst {
-        SsaInstruction::ConstNull { dst } => InstSpec::new(Some((*dst, SsaValueType::Null)), &[]),
-        SsaInstruction::ConstBool { dst, .. } => {
-            InstSpec::new(Some((*dst, SsaValueType::Bool)), &[])
+    let (a, b, c, d) = (inst.a, inst.b, inst.c, inst.d);
+    match inst.op {
+        SsaOp::ConstNull => InstSpec::new(Some((a, SsaValueType::Null)), &[]),
+        SsaOp::ConstBool | SsaOp::CallerHasClearance | SsaOp::ArgIsNull => {
+            InstSpec::new(Some((a, SsaValueType::Bool)), &[])
         }
-        SsaInstruction::ConstI64 { dst, .. }
-        | SsaInstruction::SeededRandU64 { dst, .. } => {
-            InstSpec::new(Some((*dst, SsaValueType::I64)), &[])
-        }
-        SsaInstruction::ConstF64 { dst, .. } => {
-            InstSpec::new(Some((*dst, SsaValueType::F64)), &[])
-        }
-        SsaInstruction::ConstUtf8 { dst, .. } => {
-            InstSpec::new(Some((*dst, SsaValueType::Utf8)), &[])
-        }
-        SsaInstruction::LoadArg {
-            dst, expected_type, ..
-        } => InstSpec::new(Some((*dst, *expected_type)), &[]),
-        SsaInstruction::AddI64 { dst, lhs, rhs }
-        | SsaInstruction::SubI64 { dst, lhs, rhs }
-        | SsaInstruction::MulI64 { dst, lhs, rhs }
-        | SsaInstruction::DivI64 { dst, lhs, rhs } => InstSpec::new(
-            Some((*dst, SsaValueType::I64)),
-            &[
-                (*lhs, Some(SsaValueType::I64)),
-                (*rhs, Some(SsaValueType::I64)),
-            ],
-        ),
-        SsaInstruction::AddF64 { dst, lhs, rhs }
-        | SsaInstruction::SubF64 { dst, lhs, rhs }
-        | SsaInstruction::MulF64 { dst, lhs, rhs }
-        | SsaInstruction::DivF64 { dst, lhs, rhs } => InstSpec::new(
-            Some((*dst, SsaValueType::F64)),
-            &[
-                (*lhs, Some(SsaValueType::F64)),
-                (*rhs, Some(SsaValueType::F64)),
-            ],
-        ),
-        SsaInstruction::Eq { dst, lhs, rhs } | SsaInstruction::CapEq { dst, lhs, rhs } => {
-            InstSpec::new(Some((*dst, SsaValueType::Bool)), &[(*lhs, None), (*rhs, None)])
-        }
-        SsaInstruction::LtI64 { dst, lhs, rhs } | SsaInstruction::LeI64 { dst, lhs, rhs } => {
+        SsaOp::ConstI64 | SsaOp::SeededRandU64 => InstSpec::new(Some((a, SsaValueType::I64)), &[]),
+        SsaOp::ConstF64 => InstSpec::new(Some((a, SsaValueType::F64)), &[]),
+        SsaOp::ConstUtf8 => InstSpec::new(Some((a, SsaValueType::Utf8)), &[]),
+        SsaOp::LoadArg => InstSpec::new(Some((a, inst.ty)), &[]),
+        SsaOp::AddI64 | SsaOp::SubI64 | SsaOp::MulI64 | SsaOp::DivI64 | SsaOp::RemI64 => {
             InstSpec::new(
-                Some((*dst, SsaValueType::Bool)),
-                &[
-                    (*lhs, Some(SsaValueType::I64)),
-                    (*rhs, Some(SsaValueType::I64)),
-                ],
+                Some((a, SsaValueType::I64)),
+                &[(b, Some(SsaValueType::I64)), (c, Some(SsaValueType::I64))],
             )
         }
-        SsaInstruction::AndBool { dst, lhs, rhs } | SsaInstruction::OrBool { dst, lhs, rhs } => {
+        SsaOp::AddF64 | SsaOp::SubF64 | SsaOp::MulF64 | SsaOp::DivF64 => InstSpec::new(
+            Some((a, SsaValueType::F64)),
+            &[(b, Some(SsaValueType::F64)), (c, Some(SsaValueType::F64))],
+        ),
+        SsaOp::Eq | SsaOp::CapEq => {
+            InstSpec::new(Some((a, SsaValueType::Bool)), &[(b, None), (c, None)])
+        }
+        SsaOp::LtI64 | SsaOp::LeI64 => InstSpec::new(
+            Some((a, SsaValueType::Bool)),
+            &[(b, Some(SsaValueType::I64)), (c, Some(SsaValueType::I64))],
+        ),
+        SsaOp::LtF64 | SsaOp::LeF64 => InstSpec::new(
+            Some((a, SsaValueType::Bool)),
+            &[(b, Some(SsaValueType::F64)), (c, Some(SsaValueType::F64))],
+        ),
+        SsaOp::AndBool | SsaOp::OrBool => InstSpec::new(
+            Some((a, SsaValueType::Bool)),
+            &[(b, Some(SsaValueType::Bool)), (c, Some(SsaValueType::Bool))],
+        ),
+        SsaOp::NotBool => InstSpec::new(
+            Some((a, SsaValueType::Bool)),
+            &[(b, Some(SsaValueType::Bool))],
+        ),
+        SsaOp::StrConcat => InstSpec::new(
+            Some((a, SsaValueType::Utf8)),
+            &[(b, Some(SsaValueType::Utf8)), (c, Some(SsaValueType::Utf8))],
+        ),
+        SsaOp::StrLenUtf16 | SsaOp::Utf8ToI64 | SsaOp::StrSplitCount | SsaOp::StrGraphemeCount => {
             InstSpec::new(
-                Some((*dst, SsaValueType::Bool)),
-                &[
-                    (*lhs, Some(SsaValueType::Bool)),
-                    (*rhs, Some(SsaValueType::Bool)),
-                ],
+                Some((a, SsaValueType::I64)),
+                &[(b, Some(SsaValueType::Utf8))],
             )
         }
-        SsaInstruction::NotBool { dst, src } => InstSpec::new(
-            Some((*dst, SsaValueType::Bool)),
-            &[(*src, Some(SsaValueType::Bool))],
-        ),
-        SsaInstruction::StrConcat { dst, lhs, rhs } => InstSpec::new(
-            Some((*dst, SsaValueType::Utf8)),
+        SsaOp::StrSliceUtf16 | SsaOp::StrCodepointSlice => InstSpec::new(
+            Some((a, SsaValueType::Utf8)),
             &[
-                (*lhs, Some(SsaValueType::Utf8)),
-                (*rhs, Some(SsaValueType::Utf8)),
+                (b, Some(SsaValueType::Utf8)),
+                (c, Some(SsaValueType::I64)),
+                (d, Some(SsaValueType::I64)),
             ],
         ),
-        SsaInstruction::StrLenUtf16 { dst, src }
-        | SsaInstruction::Utf8ToI64 { dst, src }
-        | SsaInstruction::StrSplitCount { dst, src, .. } => InstSpec::new(
-            Some((*dst, SsaValueType::I64)),
-            &[(*src, Some(SsaValueType::Utf8))],
+        SsaOp::RegexExtract | SsaOp::RegexExtractAll | SsaOp::StrTrim | SsaOp::StrToLower => {
+            InstSpec::new(
+                Some((a, SsaValueType::Utf8)),
+                &[(b, Some(SsaValueType::Utf8))],
+            )
+        }
+        SsaOp::RegexMatch => InstSpec::new(
+            Some((a, SsaValueType::Bool)),
+            &[(b, Some(SsaValueType::Utf8))],
         ),
-        SsaInstruction::StrSliceUtf16 {
-            dst,
-            src,
-            start,
-            end,
-        } => InstSpec::new(
-            Some((*dst, SsaValueType::Utf8)),
+        SsaOp::I64ToUtf8 => InstSpec::new(
+            Some((a, SsaValueType::Utf8)),
+            &[(b, Some(SsaValueType::I64))],
+        ),
+        SsaOp::I64ToF64 => InstSpec::new(
+            Some((a, SsaValueType::F64)),
+            &[(b, Some(SsaValueType::I64))],
+        ),
+        SsaOp::F64ToI64 => InstSpec::new(
+            Some((a, SsaValueType::I64)),
+            &[(b, Some(SsaValueType::F64))],
+        ),
+        SsaOp::StrSplitAt | SsaOp::StrGraphemeAt => InstSpec::new(
+            Some((a, SsaValueType::Utf8)),
+            &[(b, Some(SsaValueType::Utf8)), (c, Some(SsaValueType::I64))],
+        ),
+        SsaOp::StrIndexOf => InstSpec::new(
+            Some((a, SsaValueType::I64)),
+            &[(b, Some(SsaValueType::Utf8)), (c, Some(SsaValueType::Utf8))],
+        ),
+        SsaOp::StrReplaceAll => InstSpec::new(
+            Some((a, SsaValueType::Utf8)),
             &[
-                (*src, Some(SsaValueType::Utf8)),
-                (*start, Some(SsaValueType::I64)),
-                (*end, Some(SsaValueType::I64)),
+                (b, Some(SsaValueType::Utf8)),
+                (c, Some(SsaValueType::Utf8)),
+                (d, Some(SsaValueType::Utf8)),
             ],
         ),
-        SsaInstruction::RegexExtract { dst, src, .. }
-        | SsaInstruction::RegexExtractAll { dst, src, .. }
-        | SsaInstruction::StrTrim { dst, src }
-        | SsaInstruction::StrToLower { dst, src } => InstSpec::new(
-            Some((*dst, SsaValueType::Utf8)),
-            &[(*src, Some(SsaValueType::Utf8))],
+        SsaOp::RelationKeys | SsaOp::TupleAuthorDid => InstSpec::new(
+            Some((a, SsaValueType::Utf8)),
+            &[(c, Some(SsaValueType::Utf8))],
         ),
-        SsaInstruction::I64ToUtf8 { dst, src } => InstSpec::new(
-            Some((*dst, SsaValueType::Utf8)),
-            &[(*src, Some(SsaValueType::I64))],
+        SsaOp::CapNarrow => InstSpec::new(
+            Some((a, SsaValueType::from_cap_right(inst.right))),
+            &[(b, None)],
         ),
-        SsaInstruction::StrSplitAt {
-            dst,
-            src,
-            index_reg,
-            ..
-        } => InstSpec::new(
-            Some((*dst, SsaValueType::Utf8)),
-            &[
-                (*src, Some(SsaValueType::Utf8)),
-                (*index_reg, Some(SsaValueType::I64)),
-            ],
+        SsaOp::MintCap => InstSpec::new(
+            Some((a, SsaValueType::from_cap_right(inst.right))),
+            &[(b, Some(SsaValueType::Utf8))],
         ),
-        SsaInstruction::IsSingleEmoji { dst, src } => InstSpec::new(
-            Some((*dst, SsaValueType::Bool)),
-            &[(*src, Some(SsaValueType::Utf8))],
-        ),
-        SsaInstruction::CapNarrow {
-            dst,
-            src,
-            target_right,
-        } => InstSpec::new(
-            Some((*dst, SsaValueType::from_cap_right(*target_right))),
-            &[(*src, None)],
-        ),
-        SsaInstruction::MintCap {
-            dst,
-            target_space_reg,
-            right,
-            ..
-        } => InstSpec::new(
-            Some((*dst, SsaValueType::from_cap_right(*right))),
-            &[(*target_space_reg, Some(SsaValueType::Utf8))],
-        ),
-        SsaInstruction::CapHandleId { dst, src }
-        | SsaInstruction::CapTargetSpace { dst, src } => {
-            InstSpec::new(Some((*dst, SsaValueType::Utf8)), &[(*src, None)])
+        SsaOp::CapHandleId | SsaOp::CapTargetSpace => {
+            InstSpec::new(Some((a, SsaValueType::Utf8)), &[(b, None)])
         }
-        SsaInstruction::TupleGet {
-            dst,
-            tuple_reg,
-            expected_type,
-            ..
-        } => InstSpec::new(
-            Some((*dst, *expected_type)),
-            &[(*tuple_reg, Some(SsaValueType::Tuple))],
+        SsaOp::TupleGet => InstSpec::new(Some((a, inst.ty)), &[(b, Some(SsaValueType::Tuple))]),
+        SsaOp::TupleSlotIsNull => InstSpec::new(
+            Some((a, SsaValueType::Bool)),
+            &[(b, Some(SsaValueType::Tuple))],
         ),
-        SsaInstruction::TupleSlotIsNull { dst, tuple_reg, .. } => InstSpec::new(
-            Some((*dst, SsaValueType::Bool)),
-            &[(*tuple_reg, Some(SsaValueType::Tuple))],
+        SsaOp::ReadTuple | SsaOp::MakeTuple => InstSpec::new(
+            Some((a, SsaValueType::Tuple)),
+            &[(c, Some(SsaValueType::Utf8))],
         ),
-        SsaInstruction::ArgIsNull { dst, .. } => {
-            InstSpec::new(Some((*dst, SsaValueType::Bool)), &[])
+        SsaOp::TupleExists => InstSpec::new(
+            Some((a, SsaValueType::Bool)),
+            &[(c, Some(SsaValueType::Utf8))],
+        ),
+        SsaOp::WriteTuple | SsaOp::DeleteTuple => {
+            InstSpec::new(None, &[(b, Some(SsaValueType::Utf8))])
         }
-        SsaInstruction::ReadTuple { dst, key_reg, .. }
-        | SsaInstruction::MakeTuple { dst, key_reg, .. } => InstSpec::new(
-            Some((*dst, SsaValueType::Tuple)),
-            &[(*key_reg, Some(SsaValueType::Utf8))],
-        ),
-        SsaInstruction::TupleExists { dst, key_reg, .. } => InstSpec::new(
-            Some((*dst, SsaValueType::Bool)),
-            &[(*key_reg, Some(SsaValueType::Utf8))],
-        ),
-        SsaInstruction::WriteTuple { key_reg, .. }
-        | SsaInstruction::DeleteTuple { key_reg, .. } => {
-            InstSpec::new(None, &[(*key_reg, Some(SsaValueType::Utf8))])
-        }
-        SsaInstruction::StageOutbox {
-            destination_reg,
-            payload_reg,
-            idempotency_key_reg,
-            ..
-        } => InstSpec::new(
+        SsaOp::StageOutbox => InstSpec::new(
             None,
             &[
-                (*destination_reg, Some(SsaValueType::Utf8)),
-                (*payload_reg, Some(SsaValueType::Utf8)),
-                (*idempotency_key_reg, Some(SsaValueType::Utf8)),
+                (a, Some(SsaValueType::Utf8)),
+                (b, Some(SsaValueType::Utf8)),
+                (c, Some(SsaValueType::Utf8)),
             ],
         ),
-        SsaInstruction::PcPush { cond_reg }
-        | SsaInstruction::BranchIfNot { cond_reg, .. }
-        | SsaInstruction::AssertTrue { cond_reg, .. } => {
-            InstSpec::new(None, &[(*cond_reg, Some(SsaValueType::Bool))])
+        SsaOp::PcPush | SsaOp::BranchIfNot | SsaOp::AssertTrue => {
+            InstSpec::new(None, &[(a, Some(SsaValueType::Bool))])
         }
-        SsaInstruction::PcPop => InstSpec::new(None, &[]),
-        SsaInstruction::Select {
-            cond_reg,
-            when_true_reg,
-            when_false_reg,
-            ..
-        } => InstSpec::new(
-            None,
-            &[
-                (*cond_reg, Some(SsaValueType::Bool)),
-                (*when_true_reg, None),
-                (*when_false_reg, None),
-            ],
-        ),
-        SsaInstruction::Ret { src } => InstSpec::new(None, &[(*src, None)]),
+        SsaOp::PcPop => InstSpec::new(None, &[]),
+        SsaOp::Select => {
+            InstSpec::new(None, &[(b, Some(SsaValueType::Bool)), (c, None), (d, None)])
+        }
+        SsaOp::Ret => InstSpec::new(None, &[(a, None)]),
     }
 }
 
@@ -305,11 +269,9 @@ fn check_mutation_role(
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
-fn verify_pass1(
-    func: &TypedSsaFunction,
-    reg_types: &mut [Option<SsaValueType>],
-) -> Result<(), VerifyError> {
+fn verify_pass1(func: &TypedSsaFunction, reg_types: &mut [u8]) -> Result<(), VerifyError> {
     let reg_count = func.register_count as usize;
     let n = func.instructions.len();
     for (pc, inst) in func.instructions.iter().enumerate() {
@@ -321,104 +283,113 @@ fn verify_pass1(
             let d = check_reg_bound(dst, reg_count)?;
             set_reg_type(reg_types, d, dst_ty, pc)?;
         }
-        match inst {
-            SsaInstruction::LoadArg {
-                arg_index,
-                expected_type,
-                ..
-            } => {
+        match inst.op {
+            SsaOp::LoadArg => {
                 let param_ty = func
                     .param_types
-                    .get(*arg_index as usize)
+                    .get(inst.b as usize)
                     .copied()
                     .ok_or_else(|| {
                         VerifyError::new("ArgIndexOutOfBounds", "argIndex out of bounds")
                     })?;
-                if param_ty != *expected_type {
+                if param_ty != inst.ty {
                     return Err(VerifyError::new(
                         "TypeMismatch",
                         "load_arg expectedType does not match paramTypes",
                     ));
                 }
             }
-            SsaInstruction::ArgIsNull { arg_index, .. } => {
-                if (*arg_index as usize) >= func.param_types.len() {
+            SsaOp::ArgIsNull => {
+                if (inst.b as usize) >= func.param_types.len() {
                     return Err(VerifyError::new(
                         "ArgIndexOutOfBounds",
                         "argIndex out of bounds",
                     ));
                 }
             }
-            SsaInstruction::RegexExtract { pattern, .. }
-            | SsaInstruction::RegexExtractAll { pattern, .. } => {
-                compile_regex(pattern).map_err(|msg| VerifyError::new("InvalidRegex", msg))?;
+            SsaOp::RegexExtract | SsaOp::RegexExtractAll | SsaOp::RegexMatch => {
+                compile_regex(inst.extra.as_str())
+                    .map_err(|msg| VerifyError::new("InvalidRegex", msg))?;
             }
-            SsaInstruction::StrSplitCount { sep, .. } | SsaInstruction::StrSplitAt { sep, .. } => {
-                if sep.is_empty() {
+            SsaOp::StrSplitCount | SsaOp::StrSplitAt => {
+                if inst.extra.as_str().is_empty() {
                     return Err(VerifyError::new(
                         "InvalidSeparator",
                         "split separator must not be empty",
                     ));
                 }
             }
-            SsaInstruction::CapNarrow { target_right, .. } => {
-                if !matches!(target_right, CapRight::Compare | CapRight::Read) {
+            SsaOp::CapNarrow => {
+                if !matches!(inst.right, CapRight::Compare | CapRight::Read) {
                     return Err(VerifyError::new(
                         "CapabilityWidening",
                         "cap_narrow targetRight must be compare or read",
                     ));
                 }
             }
-            SsaInstruction::StageOutbox { .. } | SsaInstruction::MintCap { .. } => {
+            SsaOp::StageOutbox | SsaOp::MintCap => {
                 check_mutation_role(func.role, &func.declared_write_relations, None)?;
             }
-            SsaInstruction::ReadTuple { relation_id, .. }
-            | SsaInstruction::TupleExists { relation_id, .. } => {
-                if !func.declared_read_relations.contains(relation_id) {
+            SsaOp::ReadTuple | SsaOp::TupleExists | SsaOp::TupleAuthorDid => {
+                if !func.declared_read_relations.contains(&inst.b) {
                     return Err(VerifyError::new(
                         "UndeclaredRelationRead",
                         "relation not in declaredReadRelations",
                     ));
                 }
             }
-            SsaInstruction::MakeTuple { slot_values, .. } => {
-                for sv in slot_values {
+            SsaOp::RelationKeys => {
+                if func.role != FunctionRole::Handler {
+                    return Err(VerifyError::new(
+                        "KernelMutationForbidden",
+                        "relation_keys is only allowed in handler functions",
+                    ));
+                }
+                if !func.declared_read_relations.contains(&inst.b) {
+                    return Err(VerifyError::new(
+                        "UndeclaredRelationRead",
+                        "relation not in declaredReadRelations",
+                    ));
+                }
+                if inst.d > 10_000 {
+                    return Err(VerifyError::new(
+                        "InvalidScanLimit",
+                        "relation_keys limit must be <= 10000",
+                    ));
+                }
+            }
+            SsaOp::MakeTuple => {
+                for sv in inst.extra.as_slots() {
                     check_reg_bound(sv.reg, reg_count)?;
                 }
             }
-            SsaInstruction::WriteTuple {
-                relation_id,
-                slot_values,
-                ..
-            } => {
-                check_mutation_role(func.role, &func.declared_write_relations, Some(*relation_id))?;
-                for sv in slot_values {
+            SsaOp::WriteTuple => {
+                check_mutation_role(func.role, &func.declared_write_relations, Some(inst.a))?;
+                for sv in inst.extra.as_slots() {
                     check_reg_bound(sv.reg, reg_count)?;
                 }
             }
-            SsaInstruction::DeleteTuple { relation_id, .. } => {
-                check_mutation_role(func.role, &func.declared_write_relations, Some(*relation_id))?;
+            SsaOp::DeleteTuple => {
+                check_mutation_role(func.role, &func.declared_write_relations, Some(inst.a))?;
             }
-            SsaInstruction::Select {
-                dst,
-                when_true_reg,
-                when_false_reg,
-                ..
-            } => {
-                let t_ty = reg_types[*when_true_reg as usize].ok_or_else(|| {
+            SsaOp::Select => {
+                let t_ty = get_reg_type_opt(reg_types, inst.c).ok_or_else(|| {
                     VerifyError::new("UninitializedRegister", "select whenTrueReg type unknown")
                 })?;
-                let f_ty = reg_types[*when_false_reg as usize].ok_or_else(|| {
+                let f_ty = get_reg_type_opt(reg_types, inst.d).ok_or_else(|| {
                     VerifyError::new("UninitializedRegister", "select whenFalseReg type unknown")
                 })?;
                 if t_ty != f_ty {
-                    return Err(VerifyError::new("TypeMismatch", "select branch types mismatch"));
+                    return Err(VerifyError::new(
+                        "TypeMismatch",
+                        "select branch types mismatch",
+                    ));
                 }
-                let d = check_reg_bound(*dst, reg_count)?;
+                let d = check_reg_bound(inst.a, reg_count)?;
                 set_reg_type(reg_types, d, t_ty, pc)?;
             }
-            SsaInstruction::BranchIfNot { target_pc, .. } => {
-                let target = *target_pc as usize;
+            SsaOp::BranchIfNot => {
+                let target = inst.b as usize;
                 if target >= n || target == pc {
                     return Err(VerifyError::new(
                         "InvalidBranchTarget",
@@ -435,6 +406,7 @@ fn verify_pass1(
 /// Validates a `TypedSsaFunction` in linear time for register bounds, static
 /// typing, capability unforgeability, monotonic `cap_narrow`, balanced
 /// `pc_push`/`pc_pop`, fuel bounds, and role/relation declarations.
+#[cold]
 #[inline(never)]
 pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
     if func.register_count == 0 || func.register_count > 65_535 {
@@ -455,27 +427,34 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
             "TypedSsaFunction must contain at least one instruction",
         ));
     }
-    if !matches!(func.instructions.last(), Some(SsaInstruction::Ret { .. })) {
+    if func.instructions.last().map(|i| i.op) != Some(SsaOp::Ret) {
         return Err(VerifyError::new(
             "MissingTerminalRet",
             "TypedSsaFunction must end with a ret instruction",
         ));
     }
 
-    let reg_count = func.register_count as usize;
-    let mut reg_types: Vec<Option<SsaValueType>> = vec![None; reg_count];
-    verify_pass1(func, &mut reg_types)?;
     let n = func.instructions.len();
-    let mut visited_depth: Vec<Option<usize>> = vec![None; n];
-    let mut visited_assigned: Vec<bool> = vec![false; n * reg_count];
-    let mut assigned: Vec<bool> = vec![false; reg_count];
+    let reg_count = func.register_count as usize;
+    if n > 8192 || reg_count > 4096 || n.saturating_mul(reg_count) > 2_000_000 {
+        return Err(VerifyError::new(
+            "FunctionComplexityExceeded",
+            "function exceeds verifier instruction or register complexity bounds",
+        ));
+    }
+
+    let mut reg_types: Vec<u8> = vec![UNSET_TYPE; reg_count];
+    verify_pass1(func, &mut reg_types)?;
+    let mut visited_depth: Vec<usize> = vec![usize::MAX; n];
+    let mut visited_assigned: Vec<u8> = vec![0; n * reg_count];
+    let mut assigned: Vec<u8> = vec![0; reg_count];
     let mut queue: Vec<usize> = Vec::new();
 
-    visited_depth[0] = Some(0);
+    visited_depth[0] = 0;
     queue.push(0);
 
     while let Some(pc) = queue.pop() {
-        let mut depth = visited_depth[pc].unwrap_or(0);
+        let mut depth = visited_depth[pc];
         let base_off = pc * reg_count;
         assigned.copy_from_slice(&visited_assigned[base_off..base_off + reg_count]);
         let inst = &func.instructions[pc];
@@ -487,10 +466,10 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
         }
 
         let mut next_pcs: [Option<usize>; 2] = [None, None];
-        match inst {
-            SsaInstruction::Eq { lhs, rhs, .. } => {
-                let lt = reg_types[*lhs as usize].unwrap_or(SsaValueType::Null);
-                let rt = reg_types[*rhs as usize].unwrap_or(SsaValueType::Null);
+        match inst.op {
+            SsaOp::Eq => {
+                let lt = get_reg_type_opt(&reg_types, inst.b).unwrap_or(SsaValueType::Null);
+                let rt = get_reg_type_opt(&reg_types, inst.c).unwrap_or(SsaValueType::Null);
                 if lt.is_cap()
                     || rt.is_cap()
                     || lt == SsaValueType::Tuple
@@ -504,9 +483,9 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 }
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::CapEq { lhs, rhs, .. } => {
-                let lt = reg_types[*lhs as usize].unwrap_or(SsaValueType::Null);
-                let rt = reg_types[*rhs as usize].unwrap_or(SsaValueType::Null);
+            SsaOp::CapEq => {
+                let lt = get_reg_type_opt(&reg_types, inst.b).unwrap_or(SsaValueType::Null);
+                let rt = get_reg_type_opt(&reg_types, inst.c).unwrap_or(SsaValueType::Null);
                 if !lt.is_cap() || !rt.is_cap() {
                     return Err(VerifyError::new(
                         "TypeMismatch",
@@ -515,17 +494,15 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 }
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::CapNarrow {
-                src, target_right, ..
-            } => {
-                let src_ty = reg_types[*src as usize].unwrap_or(SsaValueType::Null);
+            SsaOp::CapNarrow => {
+                let src_ty = get_reg_type_opt(&reg_types, inst.b).unwrap_or(SsaValueType::Null);
                 let src_right = src_ty.as_cap_right().ok_or_else(|| {
                     VerifyError::new(
                         "CapabilityForgery",
                         "cap_narrow src register is not a capability",
                     )
                 })?;
-                if !src_right.allows_narrow_to(*target_right) {
+                if !src_right.allows_narrow_to(inst.right) {
                     return Err(VerifyError::new(
                         "CapabilityWidening",
                         "cap_narrow cannot widen capability right",
@@ -533,9 +510,8 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 }
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::CapHandleId { src, .. }
-            | SsaInstruction::CapTargetSpace { src, .. } => {
-                let src_ty = reg_types[*src as usize].unwrap_or(SsaValueType::Null);
+            SsaOp::CapHandleId | SsaOp::CapTargetSpace => {
+                let src_ty = get_reg_type_opt(&reg_types, inst.b).unwrap_or(SsaValueType::Null);
                 if !src_ty.is_cap() {
                     return Err(VerifyError::new(
                         "CapabilityForgery",
@@ -544,9 +520,8 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 }
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::WriteTuple { slot_values, .. }
-            | SsaInstruction::MakeTuple { slot_values, .. } => {
-                for sv in slot_values {
+            SsaOp::WriteTuple | SsaOp::MakeTuple => {
+                for sv in inst.extra.as_slots() {
                     let ty = require_assigned_reg(&reg_types, &assigned, sv.reg, None)?;
                     if ty == SsaValueType::Tuple {
                         return Err(VerifyError::new(
@@ -557,11 +532,11 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 }
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::PcPush { .. } => {
+            SsaOp::PcPush => {
                 depth += 1;
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::PcPop => {
+            SsaOp::PcPop => {
                 if depth == 0 {
                     return Err(VerifyError::new(
                         "UnbalancedPcStack",
@@ -571,39 +546,37 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 depth -= 1;
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::Select {
-                dst,
-                when_true_reg,
-                when_false_reg,
-                ..
-            } => {
-                let tt = reg_types[*when_true_reg as usize].unwrap_or(SsaValueType::Null);
-                let ft = reg_types[*when_false_reg as usize].unwrap_or(SsaValueType::Null);
+            SsaOp::Select => {
+                let tt = get_reg_type_opt(&reg_types, inst.c).unwrap_or(SsaValueType::Null);
+                let ft = get_reg_type_opt(&reg_types, inst.d).unwrap_or(SsaValueType::Null);
                 if tt != ft {
-                    return Err(VerifyError::new("TypeMismatch", "select branch types mismatch"));
+                    return Err(VerifyError::new(
+                        "TypeMismatch",
+                        "select branch types mismatch",
+                    ));
                 }
-                assigned[*dst as usize] = true;
+                assigned[inst.a as usize] = 1;
                 next_pcs[0] = Some(pc + 1);
             }
-            SsaInstruction::BranchIfNot { target_pc, .. } => {
+            SsaOp::BranchIfNot => {
                 next_pcs[0] = Some(pc + 1);
-                next_pcs[1] = Some(*target_pc as usize);
+                next_pcs[1] = Some(inst.b as usize);
             }
-            SsaInstruction::Ret { src } => {
+            SsaOp::Ret => {
                 if depth != 0 {
                     return Err(VerifyError::new(
                         "UnbalancedPcStack",
                         "ret reached with non-zero pc_push depth",
                     ));
                 }
-                require_assigned_reg(&reg_types, &assigned, *src, Some(func.return_type))?;
+                require_assigned_reg(&reg_types, &assigned, inst.a, Some(func.return_type))?;
             }
             _ => {
                 next_pcs[0] = Some(pc + 1);
             }
         }
         if let Some((dst, _)) = spec.dst {
-            assigned[dst as usize] = true;
+            assigned[dst as usize] = 1;
         }
 
         for succ in next_pcs.into_iter().flatten() {
@@ -614,31 +587,29 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
                 ));
             }
             let succ_off = succ * reg_count;
-            match visited_depth[succ] {
-                None => {
-                    visited_depth[succ] = Some(depth);
-                    visited_assigned[succ_off..succ_off + reg_count].copy_from_slice(&assigned);
-                    queue.push(succ);
+            let prev_depth = visited_depth[succ];
+            if prev_depth == usize::MAX {
+                visited_depth[succ] = depth;
+                visited_assigned[succ_off..succ_off + reg_count].copy_from_slice(&assigned);
+                queue.push(succ);
+            } else {
+                if prev_depth != depth {
+                    return Err(VerifyError::new(
+                        "UnbalancedPcStack",
+                        "conflicting pc_push depths at control-flow join",
+                    ));
                 }
-                Some(prev_depth) => {
-                    if prev_depth != depth {
-                        return Err(VerifyError::new(
-                            "UnbalancedPcStack",
-                            "conflicting pc_push depths at control-flow join",
-                        ));
+                let prev_slice = &mut visited_assigned[succ_off..succ_off + reg_count];
+                let mut changed = false;
+                for r in 0..reg_count {
+                    let merged = prev_slice[r] & assigned[r];
+                    if prev_slice[r] != merged {
+                        prev_slice[r] = merged;
+                        changed = true;
                     }
-                    let prev_slice = &mut visited_assigned[succ_off..succ_off + reg_count];
-                    let mut changed = false;
-                    for r in 0..reg_count {
-                        let merged = prev_slice[r] && assigned[r];
-                        if prev_slice[r] != merged {
-                            prev_slice[r] = merged;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        queue.push(succ);
-                    }
+                }
+                if changed {
+                    queue.push(succ);
                 }
             }
         }
@@ -649,31 +620,70 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
 
 #[inline(never)]
 fn set_reg_type(
-    reg_types: &mut [Option<SsaValueType>],
+    reg_types: &mut [u8],
     idx: usize,
     ty: SsaValueType,
     _pc: usize,
 ) -> Result<(), VerifyError> {
-    match reg_types[idx] {
-        None => {
-            reg_types[idx] = Some(ty);
-            Ok(())
-        }
-        Some(existing) if existing == ty => Ok(()),
-        Some(existing) => Err(VerifyError::new(
-            if ty.is_cap() || existing.is_cap() {
+    let raw = reg_types[idx];
+    if raw == UNSET_TYPE {
+        reg_types[idx] = ty as u8;
+        Ok(())
+    } else if raw == ty as u8 {
+        Ok(())
+    } else {
+        let existing_is_cap = SsaValueType::from_u8(raw).is_ok_and(SsaValueType::is_cap);
+        Err(VerifyError::new(
+            if ty.is_cap() || existing_is_cap {
                 "CapabilityForgery"
             } else {
                 "TypeMismatch"
             },
             "register redefined with conflicting type",
-        )),
+        ))
     }
 }
 
 //
 // Linear-time Thompson NFA regex compiler and leftmost-longest matcher
 //
+
+/// Returns `true` when `cp` is in the Unicode `Extended_Pictographic` scalar set.
+#[inline(never)]
+pub fn is_extended_pictographic(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1FAFF
+    )
+}
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
@@ -682,9 +692,37 @@ pub enum CharMatcher {
     AnyNonNewline,
     Class {
         negated: bool,
-        ranges: Vec<(char, char)>,
-        singles: Vec<char>,
+        pictographic: bool,
+        ranges: Vec<u64>,
     },
+}
+
+#[inline]
+fn pack_char_range(lo: char, hi: char) -> u64 {
+    ((lo as u32 as u64) << 32) | (hi as u32 as u64)
+}
+
+#[inline(never)]
+fn push_char_range(ranges: &mut Vec<u64>, lo: char, hi: char) {
+    ranges.push(pack_char_range(lo, hi));
+}
+
+#[inline(never)]
+fn push_preset_class(ranges: &mut Vec<u64>, kind: char) {
+    match kind {
+        'd' | 'D' => push_char_range(ranges, '0', '9'),
+        'w' | 'W' => {
+            push_char_range(ranges, 'A', 'Z');
+            push_char_range(ranges, 'a', 'z');
+            push_char_range(ranges, '0', '9');
+            push_char_range(ranges, '_', '_');
+        }
+        _ => {
+            push_char_range(ranges, ' ', ' ');
+            push_char_range(ranges, '\t', '\n');
+            push_char_range(ranges, '\r', '\r');
+        }
+    }
 }
 
 impl CharMatcher {
@@ -695,13 +733,16 @@ impl CharMatcher {
             Self::AnyNonNewline => ch != '\n',
             Self::Class {
                 negated,
+                pictographic,
                 ranges,
-                singles,
             } => {
-                let mut hit = singles.contains(&ch);
+                let cp = ch as u32;
+                let mut hit = *pictographic && is_extended_pictographic(cp);
                 if !hit {
-                    for &(lo, hi) in ranges {
-                        if ch >= lo && ch <= hi {
+                    for &packed in ranges {
+                        let lo = (packed >> 32) as u32;
+                        let hi = packed as u32;
+                        if cp >= lo && cp <= hi {
                             hit = true;
                             break;
                         }
@@ -731,7 +772,6 @@ pub struct NfaProgram {
 }
 
 #[cfg_attr(test, derive(Debug))]
-#[derive(Clone)]
 enum RegexAst {
     Empty,
     Matcher(CharMatcher),
@@ -769,6 +809,7 @@ impl RegexParser {
         Some(c)
     }
 
+    #[cold]
     #[inline(never)]
     fn parse_alt(&mut self) -> Result<RegexAst, &'static str> {
         let mut branches = vec![self.parse_concat()?];
@@ -783,6 +824,7 @@ impl RegexParser {
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn parse_concat(&mut self) -> Result<RegexAst, &'static str> {
         let mut items = Vec::new();
@@ -801,61 +843,43 @@ impl RegexParser {
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn parse_repeat(&mut self) -> Result<RegexAst, &'static str> {
         let mut atom = self.parse_atom()?;
         while let Some(q) = self.peek() {
-            match q {
-                '*' => {
-                    self.next();
-                    if matches!(atom, RegexAst::AnchorStart | RegexAst::AnchorEnd) {
-                        return Err("cannot quantify anchor");
-                    }
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        unbounded: true,
-                    };
-                }
-                '+' => {
-                    self.next();
-                    if matches!(atom, RegexAst::AnchorStart | RegexAst::AnchorEnd) {
-                        return Err("cannot quantify anchor");
-                    }
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 1,
-                        unbounded: true,
-                    };
-                }
-                '?' => {
-                    self.next();
-                    if matches!(atom, RegexAst::AnchorStart | RegexAst::AnchorEnd) {
-                        return Err("cannot quantify anchor");
-                    }
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        unbounded: false,
-                    };
-                }
+            let (min, unbounded) = match q {
+                '*' => (0, true),
+                '+' => (1, true),
+                '?' => (0, false),
                 _ => break,
+            };
+            self.next();
+            if matches!(atom, RegexAst::AnchorStart | RegexAst::AnchorEnd) {
+                return Err("cannot quantify anchor");
             }
+            atom = RegexAst::Repeat {
+                inner: Box::new(atom),
+                min,
+                unbounded,
+            };
         }
         Ok(atom)
     }
 
+    #[cold]
     #[inline(never)]
     fn parse_atom(&mut self) -> Result<RegexAst, &'static str> {
-        let c = self
-            .next()
-            .ok_or("unexpected end of pattern")?;
+        let c = self.next().ok_or("unexpected end of pattern")?;
         match c {
             '*' | '+' | '?' => Err("dangling quantifier"),
             '.' => Ok(RegexAst::Matcher(CharMatcher::AnyNonNewline)),
             '^' => Ok(RegexAst::AnchorStart),
             '$' => Ok(RegexAst::AnchorEnd),
             '(' => {
+                if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
+                    self.pos += 2;
+                }
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') {
                     return Err("unclosed '(' group");
@@ -868,27 +892,51 @@ impl RegexParser {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn parse_unicode_property(&mut self) -> Result<(), &'static str> {
+        if self.next() != Some('{') {
+            return Err("expected '{' after \\p");
+        }
+        let start = self.pos;
+        while let Some(ch) = self.next() {
+            if ch == '}' {
+                let slice = &self.chars[start..self.pos - 1];
+                let ok = (slice.len() == 5 && slice == ['E', 'm', 'o', 'j', 'i'])
+                    || (slice.len() == 21
+                        && slice.iter().copied().eq("Extended_Pictographic".chars()));
+                return if ok {
+                    Ok(())
+                } else {
+                    Err("unsupported Unicode property escape")
+                };
+            }
+        }
+        Err("unclosed \\p{...} property escape")
+    }
+
+    #[cold]
     #[inline(never)]
     fn parse_escape(&mut self) -> Result<RegexAst, &'static str> {
-        let esc = self
-            .next()
-            .ok_or("trailing backslash in regex")?;
+        let esc = self.next().ok_or("trailing backslash in regex")?;
         let matcher = match esc {
-            'd' => CharMatcher::Class {
-                negated: false,
-                ranges: vec![('0', '9')],
-                singles: vec![],
-            },
-            'w' => CharMatcher::Class {
-                negated: false,
-                ranges: vec![('A', 'Z'), ('a', 'z'), ('0', '9')],
-                singles: vec!['_'],
-            },
-            's' => CharMatcher::Class {
-                negated: false,
-                ranges: vec![],
-                singles: vec![' ', '\t', '\n', '\r'],
-            },
+            'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                let mut ranges = Vec::new();
+                push_preset_class(&mut ranges, esc);
+                CharMatcher::Class {
+                    negated: matches!(esc, 'D' | 'W' | 'S'),
+                    pictographic: false,
+                    ranges,
+                }
+            }
+            'p' | 'P' => {
+                self.parse_unicode_property()?;
+                CharMatcher::Class {
+                    negated: esc == 'P',
+                    pictographic: true,
+                    ranges: Vec::new(),
+                }
+            }
             'n' => CharMatcher::Literal('\n'),
             'r' => CharMatcher::Literal('\r'),
             't' => CharMatcher::Literal('\t'),
@@ -897,6 +945,7 @@ impl RegexParser {
         Ok(RegexAst::Matcher(matcher))
     }
 
+    #[cold]
     #[inline(never)]
     fn parse_class(&mut self) -> Result<RegexAst, &'static str> {
         let negated = if self.peek() == Some('^') {
@@ -905,59 +954,62 @@ impl RegexParser {
         } else {
             false
         };
+        let mut pictographic = false;
         let mut ranges = Vec::new();
-        let mut singles = Vec::new();
         let mut first = true;
 
         while let Some(c) = self.next() {
             if c == ']' && !first {
                 return Ok(RegexAst::Matcher(CharMatcher::Class {
                     negated,
+                    pictographic,
                     ranges,
-                    singles,
                 }));
             }
             first = false;
             if c == '\\' {
-                let esc = self
-                    .next()
-                    .ok_or("unterminated escape in char class")?;
+                let esc = self.next().ok_or("unterminated escape in char class")?;
                 match esc {
-                    'd' => ranges.push(('0', '9')),
-                    'w' => {
-                        ranges.push(('A', 'Z'));
-                        ranges.push(('a', 'z'));
-                        ranges.push(('0', '9'));
-                        singles.push('_');
+                    'd' | 'w' | 's' => push_preset_class(&mut ranges, esc),
+                    'p' => {
+                        self.parse_unicode_property()?;
+                        pictographic = true;
                     }
-                    's' => singles.extend_from_slice(&[' ', '\t', '\n', '\r']),
-                    'n' => singles.push('\n'),
-                    'r' => singles.push('\r'),
-                    't' => singles.push('\t'),
-                    other => singles.push(other),
+                    'P' => return Err("negated \\P{...} not supported in character class"),
+                    'n' => push_char_range(&mut ranges, '\n', '\n'),
+                    'r' => push_char_range(&mut ranges, '\r', '\r'),
+                    't' => push_char_range(&mut ranges, '\t', '\t'),
+                    other => push_char_range(&mut ranges, other, other),
                 }
                 continue;
             }
             if self.peek() == Some('-') {
-                let ahead = self.chars.get(self.pos + 1).copied();
-                if let Some(hi) = ahead {
+                if let Some(hi) = self.chars.get(self.pos + 1).copied() {
                     if hi != ']' {
-                        self.next(); // '-'
-                        let end = self.next().unwrap_or(hi);
-                        let end = if end == '\\' {
-                            self.next().ok_or("invalid range escape")?
+                        self.next();
+                        let raw_end = self.next().unwrap_or(hi);
+                        let end = if raw_end == '\\' {
+                            match self.next().ok_or("invalid range escape")? {
+                                'd' | 'w' | 's' | 'p' | 'P' => {
+                                    return Err("invalid character range");
+                                }
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                other => other,
+                            }
                         } else {
-                            end
+                            raw_end
                         };
                         if c > end {
                             return Err("invalid character range");
                         }
-                        ranges.push((c, end));
+                        push_char_range(&mut ranges, c, end);
                         continue;
                     }
                 }
             }
-            singles.push(c);
+            push_char_range(&mut ranges, c, c);
         }
         Err("unclosed '[' character class")
     }
@@ -979,26 +1031,27 @@ impl NfaBuilder {
         id
     }
 
+    #[cold]
     #[inline(never)]
-    fn compile(&mut self, ast: &RegexAst, next: usize) -> usize {
+    fn compile(&mut self, ast: RegexAst, next: usize) -> usize {
         match ast {
             RegexAst::Empty => next,
-            RegexAst::Matcher(m) => self.push(NfaState::Char(m.clone(), next)),
+            RegexAst::Matcher(m) => self.push(NfaState::Char(m, next)),
             RegexAst::AnchorStart => self.push(NfaState::AnchorStart(next)),
             RegexAst::AnchorEnd => self.push(NfaState::AnchorEnd(next)),
             RegexAst::Concat(items) => {
                 let mut cur = next;
-                for item in items.iter().rev() {
+                for item in items.into_iter().rev() {
                     cur = self.compile(item, cur);
                 }
                 cur
             }
-            RegexAst::Alt(branches) => {
-                if branches.is_empty() {
+            RegexAst::Alt(mut branches) => {
+                let Some(last) = branches.pop() else {
                     return next;
-                }
-                let mut entry = self.compile(&branches[branches.len() - 1], next);
-                for b in branches[..branches.len() - 1].iter().rev() {
+                };
+                let mut entry = self.compile(last, next);
+                for b in branches.into_iter().rev() {
                     let b_entry = self.compile(b, next);
                     entry = self.push(NfaState::Split(b_entry, entry));
                 }
@@ -1009,7 +1062,7 @@ impl NfaBuilder {
                 min: 0,
                 unbounded: false,
             } => {
-                let inner_entry = self.compile(inner, next);
+                let inner_entry = self.compile(*inner, next);
                 self.push(NfaState::Split(inner_entry, next))
             }
             RegexAst::Repeat {
@@ -1018,7 +1071,7 @@ impl NfaBuilder {
                 unbounded: true,
             } => {
                 let split_id = self.push(NfaState::Split(0, next));
-                let inner_entry = self.compile(inner, split_id);
+                let inner_entry = self.compile(*inner, split_id);
                 self.states[split_id] = NfaState::Split(inner_entry, next);
                 split_id
             }
@@ -1028,7 +1081,7 @@ impl NfaBuilder {
                 unbounded: true,
             } => {
                 let split_id = self.push(NfaState::Split(0, next));
-                let inner_entry = self.compile(inner, split_id);
+                let inner_entry = self.compile(*inner, split_id);
                 self.states[split_id] = NfaState::Split(inner_entry, next);
                 inner_entry
             }
@@ -1038,6 +1091,7 @@ impl NfaBuilder {
 }
 
 /// Compiles `pattern` into a linear-time Thompson NFA program.
+#[cold]
 #[inline(never)]
 pub fn compile_regex(pattern: &str) -> Result<NfaProgram, &'static str> {
     let mut parser = RegexParser::new(pattern);
@@ -1047,11 +1101,21 @@ pub fn compile_regex(pattern: &str) -> Result<NfaProgram, &'static str> {
     }
     let mut builder = NfaBuilder::new();
     let match_id = builder.push(NfaState::Match);
-    let start = builder.compile(&ast, match_id);
+    let start = builder.compile(ast, match_id);
     Ok(NfaProgram {
         states: builder.states,
         start,
     })
+}
+
+#[inline]
+fn pack_pair(a: usize, b: usize) -> u64 {
+    ((a as u64) << 32) | (b as u64)
+}
+
+#[inline]
+fn unpack_pair(v: u64) -> (usize, usize) {
+    ((v >> 32) as usize, (v & 0xFFFF_FFFF) as usize)
 }
 
 #[inline(never)]
@@ -1059,7 +1123,7 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
     let total = chars.len();
     let num_states = program.states.len();
 
-    let mut current: Vec<(usize, usize)> = Vec::new();
+    let mut current: Vec<u64> = Vec::new();
     let mut best_match: Option<(usize, usize)> = None;
 
     #[inline(never)]
@@ -1069,31 +1133,32 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
         start_pos: usize,
         char_pos: usize,
         total: usize,
-        list: &mut Vec<(usize, usize)>,
+        list: &mut Vec<u64>,
         seen: &mut [usize],
         best_match: &mut Option<(usize, usize)>,
-        stack: &mut Vec<(usize, usize)>,
+        stack: &mut Vec<u64>,
     ) {
         stack.clear();
-        stack.push((state_id, start_pos));
-        while let Some((sid, sp)) = stack.pop() {
+        stack.push(pack_pair(state_id, start_pos));
+        while let Some(packed) = stack.pop() {
+            let (sid, sp) = unpack_pair(packed);
             if seen[sid] <= sp {
                 continue;
             }
             seen[sid] = sp;
             match &program.states[sid] {
                 NfaState::Split(o1, o2) => {
-                    stack.push((*o2, sp));
-                    stack.push((*o1, sp));
+                    stack.push(pack_pair(*o2, sp));
+                    stack.push(pack_pair(*o1, sp));
                 }
                 NfaState::AnchorStart(next) => {
                     if char_pos == 0 {
-                        stack.push((*next, sp));
+                        stack.push(pack_pair(*next, sp));
                     }
                 }
                 NfaState::AnchorEnd(next) => {
                     if char_pos == total {
-                        stack.push((*next, sp));
+                        stack.push(pack_pair(*next, sp));
                     }
                 }
                 NfaState::Match => {
@@ -1106,7 +1171,7 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
                     }
                 }
                 NfaState::Char(_, _) => {
-                    list.push((sid, sp));
+                    list.push(pack_pair(sid, sp));
                 }
             }
         }
@@ -1116,12 +1181,10 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
     let mut stack = Vec::new();
 
     for pos in 0..=total {
-        // Inject a fresh start thread at `pos` only if no match has been found yet.
-        // Pre-populate `seen` from `current` so existing earlier-start threads keep
-        // priority and `current` stays strictly deduplicated by state ID.
         if best_match.is_none() {
             seen.fill(usize::MAX);
-            for &(sid, sp) in &current {
+            for &packed in &current {
+                let (sid, sp) = unpack_pair(packed);
                 seen[sid] = sp;
             }
             add_state(
@@ -1138,7 +1201,7 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
         }
 
         if let Some((bs, _)) = best_match {
-            current.retain(|&(_, sp)| sp <= bs);
+            current.retain(|&packed| unpack_pair(packed).1 <= bs);
         }
         if pos == total || (best_match.is_some() && current.is_empty()) {
             break;
@@ -1148,13 +1211,11 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
         }
 
         let ch = chars[pos];
-        let mut next_list: Vec<(usize, usize)> = Vec::new();
+        let mut next_list: Vec<u64> = Vec::new();
         seen.fill(usize::MAX);
 
-        // `current` is ordered by ascending `sp`, so the first thread reaching
-        // any target state always has the earliest `sp` and `next_list` stays
-        // deduplicated and ordered by ascending `sp`.
-        for &(sid, sp) in &current {
+        for &packed in &current {
+            let (sid, sp) = unpack_pair(packed);
             if let NfaState::Char(ref matcher, next_state) = program.states[sid] {
                 if matcher.matches(ch) {
                     add_state(
@@ -1173,7 +1234,7 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
         }
         current = next_list;
         if let Some((bs, _)) = best_match {
-            current.retain(|&(_, sp)| sp <= bs);
+            current.retain(|&packed| unpack_pair(packed).1 <= bs);
         }
         if best_match.is_some() && current.is_empty() {
             break;
@@ -1183,22 +1244,20 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
     best_match
 }
 
-#[inline(never)]
-fn slice_chars_to_string(chars: &[char]) -> String {
-    let mut out = String::new();
-    for &c in chars {
-        out.push(c);
-    }
-    out
-}
-
 /// Finds the leftmost-longest match of `program` in `slice`, returning char
 /// offsets `(start_char, end_char, matched_string)` if found.
 #[inline(never)]
 pub fn regex_find_nfa(program: &NfaProgram, slice: &str) -> Option<(usize, usize, String)> {
     let chars = collect_chars(slice);
     let (s, e) = regex_find_chars(program, &chars)?;
-    Some((s, e, slice_chars_to_string(&chars[s..e])))
+    Some((s, e, chars_to_string(&chars[s..e])))
+}
+
+/// Returns `true` when `program` matches anywhere in `text` (respecting `^`/`$`).
+#[inline(never)]
+pub fn regex_match_nfa(program: &NfaProgram, text: &str) -> bool {
+    let chars = collect_chars(text);
+    regex_find_chars(program, &chars).is_some()
 }
 
 /// Extracts the leftmost-longest match of `program` in `text`, or `""` if none.
@@ -1219,7 +1278,7 @@ pub fn regex_extract_all_nfa(program: &NfaProgram, text: &str) -> String {
             break;
         };
         if e > s {
-            let matched = slice_chars_to_string(&chars[offset + s..offset + e]);
+            let matched = chars_to_string(&chars[offset + s..offset + e]);
             if !results.contains(&matched) {
                 results.push(matched);
             }
@@ -1243,7 +1302,7 @@ pub fn regex_extract_all_nfa(program: &NfaProgram, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core_types::SlotWrite;
+    use crate::core_types::{InstExtra, SlotWrite};
 
     fn base_fn(role: FunctionRole, instructions: Vec<SsaInstruction>) -> TypedSsaFunction {
         TypedSsaFunction {
@@ -1264,36 +1323,45 @@ mod tests {
         let forge = base_fn(
             FunctionRole::Kernel,
             vec![
-                SsaInstruction::ConstI64 { dst: 0, value: 42 },
-                SsaInstruction::CapNarrow {
-                    dst: 1,
-                    src: 0,
-                    target_right: CapRight::Compare,
+                SsaInstruction {
+                    extra: InstExtra::I64(42),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 0)
                 },
-                SsaInstruction::Ret { src: 0 },
+                SsaInstruction {
+                    right: CapRight::Compare,
+                    ..SsaInstruction::op2(SsaOp::CapNarrow, 1, 0)
+                },
+                SsaInstruction::op1(SsaOp::Ret, 0),
             ],
         );
-        assert_eq!(verify_ssa_function(&forge).unwrap_err().code, "CapabilityForgery");
+        assert_eq!(
+            verify_ssa_function(&forge).unwrap_err().code,
+            "CapabilityForgery"
+        );
 
         let mut widen = base_fn(
             FunctionRole::Kernel,
             vec![
-                SsaInstruction::LoadArg {
-                    dst: 0,
-                    arg_index: 0,
-                    expected_type: SsaValueType::CapCompare,
+                SsaInstruction {
+                    ty: SsaValueType::CapCompare,
+                    ..SsaInstruction::op2(SsaOp::LoadArg, 0, 0)
                 },
-                SsaInstruction::CapNarrow {
-                    dst: 1,
-                    src: 0,
-                    target_right: CapRight::Read,
+                SsaInstruction {
+                    right: CapRight::Read,
+                    ..SsaInstruction::op2(SsaOp::CapNarrow, 1, 0)
                 },
-                SsaInstruction::ConstI64 { dst: 2, value: 1 },
-                SsaInstruction::Ret { src: 2 },
+                SsaInstruction {
+                    extra: InstExtra::I64(1),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 2)
+                },
+                SsaInstruction::op1(SsaOp::Ret, 2),
             ],
         );
         widen.param_types = vec![SsaValueType::CapCompare];
-        assert_eq!(verify_ssa_function(&widen).unwrap_err().code, "CapabilityWidening");
+        assert_eq!(
+            verify_ssa_function(&widen).unwrap_err().code,
+            "CapabilityWidening"
+        );
     }
 
     #[test]
@@ -1301,18 +1369,19 @@ mod tests {
         let kwrite = base_fn(
             FunctionRole::Kernel,
             vec![
-                SsaInstruction::ConstUtf8 {
-                    dst: 0,
-                    value: "k".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str("k".to_string()),
+                    ..SsaInstruction::op1(SsaOp::ConstUtf8, 0)
                 },
-                SsaInstruction::ConstI64 { dst: 1, value: 1 },
-                SsaInstruction::WriteTuple {
-                    relation_id: 2,
-                    key_reg: 0,
-                    slot_values: vec![SlotWrite { slot_id: 0, reg: 1 }],
-                    target_max_conf_id: 0,
+                SsaInstruction {
+                    extra: InstExtra::I64(1),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 1)
                 },
-                SsaInstruction::Ret { src: 1 },
+                SsaInstruction {
+                    extra: InstExtra::Slots(vec![SlotWrite { slot_id: 0, reg: 1 }]),
+                    ..SsaInstruction::op3(SsaOp::WriteTuple, 2, 0, 0)
+                },
+                SsaInstruction::op1(SsaOp::Ret, 1),
             ],
         );
         assert_eq!(
@@ -1323,13 +1392,13 @@ mod tests {
         let unbalanced = base_fn(
             FunctionRole::Kernel,
             vec![
-                SsaInstruction::ConstBool {
-                    dst: 0,
-                    value: true,
+                SsaInstruction::op2(SsaOp::ConstBool, 0, 1),
+                SsaInstruction::op1(SsaOp::PcPush, 0),
+                SsaInstruction {
+                    extra: InstExtra::I64(1),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 1)
                 },
-                SsaInstruction::PcPush { cond_reg: 0 },
-                SsaInstruction::ConstI64 { dst: 1, value: 1 },
-                SsaInstruction::Ret { src: 1 },
+                SsaInstruction::op1(SsaOp::Ret, 1),
             ],
         );
         assert_eq!(
@@ -1341,7 +1410,10 @@ mod tests {
     #[test]
     fn nfa_extracts_mentions_and_avoids_backtracking_blowup() {
         let mention_prog = compile_regex(r"@top/[0-9]+").unwrap();
-        assert_eq!(regex_extract_nfa(&mention_prog, "ping @top/42 now"), "@top/42");
+        assert_eq!(
+            regex_extract_nfa(&mention_prog, "ping @top/42 now"),
+            "@top/42"
+        );
         assert_eq!(regex_extract_nfa(&mention_prog, "no match"), "");
 
         let pathological = compile_regex(r"(a|aa)+b").unwrap();
@@ -1352,6 +1424,10 @@ mod tests {
             regex_extract_all_nfa(&mention_prog, "cc @top/42 and @top/7 and @top/42!"),
             "@top/42\n@top/7"
         );
+
+        let emoji_prog = compile_regex(r"^\p{Extended_Pictographic}+$").unwrap();
+        assert!(regex_match_nfa(&emoji_prog, "👍🚀"));
+        assert!(!regex_match_nfa(&emoji_prog, "👍a"));
     }
 
     #[test]
@@ -1359,16 +1435,15 @@ mod tests {
         let bad_sep = base_fn(
             FunctionRole::Kernel,
             vec![
-                SsaInstruction::ConstUtf8 {
-                    dst: 0,
-                    value: "a".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str("a".to_string()),
+                    ..SsaInstruction::op1(SsaOp::ConstUtf8, 0)
                 },
-                SsaInstruction::StrSplitCount {
-                    dst: 1,
-                    src: 0,
-                    sep: String::new(),
+                SsaInstruction {
+                    extra: InstExtra::Str(String::new()),
+                    ..SsaInstruction::op2(SsaOp::StrSplitCount, 1, 0)
                 },
-                SsaInstruction::Ret { src: 1 },
+                SsaInstruction::op1(SsaOp::Ret, 1),
             ],
         );
         assert_eq!(
@@ -1379,18 +1454,20 @@ mod tests {
         let kernel_mint = base_fn(
             FunctionRole::Kernel,
             vec![
-                SsaInstruction::ConstUtf8 {
-                    dst: 0,
-                    value: "did:cf:s".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str("did:cf:s".to_string()),
+                    ..SsaInstruction::op1(SsaOp::ConstUtf8, 0)
                 },
-                SsaInstruction::MintCap {
-                    dst: 1,
-                    target_space_reg: 0,
-                    domain_tag: "item".to_string(),
+                SsaInstruction {
                     right: CapRight::Write,
+                    extra: InstExtra::Str("item".to_string()),
+                    ..SsaInstruction::op2(SsaOp::MintCap, 1, 0)
                 },
-                SsaInstruction::ConstI64 { dst: 2, value: 0 },
-                SsaInstruction::Ret { src: 2 },
+                SsaInstruction {
+                    extra: InstExtra::I64(0),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 2)
+                },
+                SsaInstruction::op1(SsaOp::Ret, 2),
             ],
         );
         assert_eq!(
@@ -1401,13 +1478,16 @@ mod tests {
         let forge_handle = base_fn(
             FunctionRole::Kernel,
             vec![
-                SsaInstruction::ConstUtf8 {
-                    dst: 0,
-                    value: "fake".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str("fake".to_string()),
+                    ..SsaInstruction::op1(SsaOp::ConstUtf8, 0)
                 },
-                SsaInstruction::CapHandleId { dst: 1, src: 0 },
-                SsaInstruction::ConstI64 { dst: 2, value: 0 },
-                SsaInstruction::Ret { src: 2 },
+                SsaInstruction::op2(SsaOp::CapHandleId, 1, 0),
+                SsaInstruction {
+                    extra: InstExtra::I64(0),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 2)
+                },
+                SsaInstruction::op1(SsaOp::Ret, 2),
             ],
         );
         assert_eq!(

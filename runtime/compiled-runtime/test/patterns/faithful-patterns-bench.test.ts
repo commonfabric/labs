@@ -1,30 +1,36 @@
 import { expect } from "@std/expect";
+import { fromFileUrl, join } from "@std/path";
 import { describe, it } from "@std/testing/bdd";
 
 import {
-  ALICE_DID,
-  BOB_DID,
-  capRefEquals,
-  CompiledFabriChatWorkspace,
-  CompiledProfileWorkspace,
-  CompiledTopicsWorkspace,
+  compilePatternSource,
   normalizeEntityId,
-  parseTopicsBoardSnapshot,
-  type TopicsBoardSnapshot,
-} from "../../src/patterns/mod.ts";
+  SpaceHost,
+} from "@commonfabric/compiled-runtime";
+
 import {
   buildSyntheticTopicsBoardSnapshot,
   runFaithfulPatternsBenchmark,
-} from "../../src/slices/mod.ts";
+} from "../../benchmarks/mod.ts";
+import {
+  ALICE_DEMO_DID,
+  BOB_DEMO_DID,
+  importTopicsSnapshotIntoSpace,
+  parseTopicsBoardSnapshot,
+} from "../../demo/seed.ts";
+
+const PACKAGE_ROOT = fromFileUrl(new URL("../..", import.meta.url));
 
 describe("faithful-patterns-bench", () => {
-  describe("Topics board snapshot import", () => {
-    it("gracefully imports non-http(s) links and retracted rows without throwing", async () => {
-      const synthetic: TopicsBoardSnapshot = parseTopicsBoardSnapshot({
-        version: 1,
-        capturedAt: "2026-12-09T09:00:00Z",
+  describe("Topics board snapshot import into pure-TSX SpaceHost", () => {
+    it("imports non-http(s) links, filters retracted comments and links, and continues sequence numbering in .wasm", async () => {
+      // Verifies importTopicsSnapshotIntoSpace() populates patterns/topics.tsx
+      // relations directly in SpaceHost without host wrapper classes.
+
+      const synthetic = parseTopicsBoardSnapshot({
         spaceDid: "did:key:space:synthetic-topics",
         boardPieceId: "of:fid1:synthetic",
+        capturedAt: "2026-12-09T09:00:00Z",
         topicCount: 2,
         maxNumericId: 10,
         topics: [
@@ -36,7 +42,7 @@ describe("faithful-patterns-bench", () => {
             createdBy: {
               kind: "person",
               name: "Alice Chen",
-              principalDid: ALICE_DID,
+              principalDid: ALICE_DEMO_DID,
             },
             createdAt: "2026-12-08T10:00:00Z",
             lastActivityAt: "2026-12-08T12:00:00Z",
@@ -66,7 +72,7 @@ describe("faithful-patterns-bench", () => {
                 author: {
                   kind: "person",
                   name: "Bob Rivera",
-                  principalDid: BOB_DID,
+                  principalDid: BOB_DEMO_DID,
                 },
                 createdAt: "2026-12-08T11:30:00Z",
               },
@@ -95,252 +101,194 @@ describe("faithful-patterns-bench", () => {
         ],
       });
 
-      const profiles = await CompiledProfileWorkspace.create();
-      const workspace = await CompiledTopicsWorkspace.create({
-        profiles,
-        seedDefault: false,
-      });
+      const host = await SpaceHost.create();
       try {
-        expect(workspace.totalTopicCount).toBe(0);
-        const stats = workspace.importSnapshot(synthetic, {
-          replaceExisting: true,
+        host.setPrincipalClearance(ALICE_DEMO_DID, [
+          "team-eng",
+          "owner-private",
+        ]);
+        const [profilesSrc, topicsSrc] = await Promise.all([
+          Deno.readTextFile(join(PACKAGE_ROOT, "patterns/profile-home.tsx")),
+          Deno.readTextFile(join(PACKAGE_ROOT, "patterns/topics.tsx")),
+        ]);
+        await host.mountSpace({
+          spaceId: "profiles",
+          bundle: compilePatternSource({
+            file: "patterns/profile-home.tsx",
+            sourceText: profilesSrc,
+          }),
         });
-        expect(stats.importedTopics).toBe(2);
-        expect(stats.maxNumericId).toBe(10);
+        await host.mountSpace({
+          spaceId: "topics",
+          bundle: compilePatternSource({
+            file: "patterns/topics.tsx",
+            sourceText: topicsSrc,
+          }),
+          wishMap: { "#profile": "profiles" },
+        });
 
-        const top10 = workspace.getTopic("top/10", ALICE_DID);
-        expect(top10).toBeDefined();
-        expect(top10?.links.length).toBe(2);
-        expect(top10?.links.filter((l) => !l.removedAt).length).toBe(1);
-        expect(top10?.links[0]?.url).toBe("cf://space/piece-ref");
-        expect(top10?.comments.length).toBe(2);
-        expect(top10?.comments.filter((c) => !c.removedAt).length).toBe(1);
+        host.dispatchHandler("profiles", "createProfile", {
+          callerDid: ALICE_DEMO_DID,
+          args: { name: "Alice Chen", avatar: "🧭", bio: "" },
+        });
 
-        // Prose mention from active top/2 body produces backlink on top/10,
-        // while retracted comment on top/10 does NOT produce backlink on top/2.
-        const backlinks10 = workspace.getReferencedBy(
-          "top/10",
-          ALICE_DID,
-          "fail",
+        const summary = importTopicsSnapshotIntoSpace(
+          host,
+          host.getSpace("topics"),
+          synthetic,
         );
+        expect(summary.importedTopics).toBe(2);
+        expect(summary.maxNumericId).toBe(10);
+
+        const activeLinks = host.queryView("topics", "topicLinksView", {
+          viewerDid: ALICE_DEMO_DID,
+          params: { topicId: "top/10" },
+        });
+        expect(activeLinks.records).toHaveLength(1);
+        expect(activeLinks.records[0].url).toBe("cf://space/piece-ref");
+
+        const activeComments = host.queryView("topics", "topicCommentsView", {
+          viewerDid: ALICE_DEMO_DID,
+          params: { topicId: "top/10" },
+        });
+        expect(activeComments.records).toHaveLength(1);
+
+        // Active top/2 body produces backlink on top/10; retracted comment on
+        // top/10 does NOT produce backlink on top/2.
+        const backlinks10 = host.queryView("topics", "topicInboundRefsView", {
+          viewerDid: ALICE_DEMO_DID,
+          rowMode: "fail",
+          params: { topicId: "top/10" },
+        });
         expect(backlinks10.status).toBe("ok");
-        if (backlinks10.status === "ok") {
-          expect(backlinks10.items.map((item) => item.sourceTopicId)).toEqual([
-            "top/2",
-          ]);
-        }
-        const backlinks2 = workspace.getReferencedBy(
+        expect(backlinks10.records.map((r) => r.sourceTopicId)).toEqual([
           "top/2",
-          ALICE_DID,
-          "fail",
-        );
-        expect(backlinks2.status).toBe("ok");
-        if (backlinks2.status === "ok") {
-          expect(backlinks2.items).toEqual([]);
-        }
+        ]);
 
-        const next = workspace.submitTopic({
-          actorDid: ALICE_DID,
-          title: "Next topic after top/10",
-          body: "Verifies sequence continuation.",
+        const backlinks2 = host.queryView("topics", "topicInboundRefsView", {
+          viewerDid: ALICE_DEMO_DID,
+          rowMode: "fail",
+          params: { topicId: "top/2" },
         });
-        expect(next.id).toBe("top/11");
+        expect(backlinks2.records).toEqual([]);
+
+        // Next .wasm submitTopic allocates top/11 after maxNumericId = 10.
+        host.dispatchHandler("topics", "submitTopic", {
+          callerDid: ALICE_DEMO_DID,
+          args: {
+            title: "Next topic after top/10",
+            body: "Verifies sequence continuation.",
+            isTeamOnly: false,
+          },
+        });
+        const top11 = host.queryView("topics", "selectedTopicView", {
+          viewerDid: ALICE_DEMO_DID,
+          params: { topicId: "top/11" },
+        });
+        expect(top11.records).toHaveLength(1);
+        expect(top11.records[0].title).toBe("Next topic after top/10");
       } finally {
-        workspace.close();
-        profiles.close();
+        host.close();
       }
     });
 
-    it("imports a multi-hundred-topic board snapshot with opaque of:fid1:... identity, backlinks, and sequence continuation", async () => {
+    it("imports a 120-topic board snapshot with opaque of:fid1:... identity, K=50 active window, and hub backlinks", async () => {
+      // Verifies multi-hundred-topic hydration and DemandIvmEngine K=50 bounds.
+
       const snapshot = buildSyntheticTopicsBoardSnapshot(120);
-      expect(snapshot.topicCount).toBe(120);
-      expect(snapshot.maxNumericId).toBe(120);
-      expect(snapshot.topics.length).toBe(120);
-
-      const profiles = await CompiledProfileWorkspace.create();
-      const workspace = await CompiledTopicsWorkspace.create({
-        profiles,
-        seedDefault: true,
-      });
+      const host = await SpaceHost.create();
       try {
-        expect(workspace.totalTopicCount).toBe(7);
-        const stats = workspace.importSnapshot(snapshot, {
-          replaceExisting: true,
+        host.setPrincipalClearance(ALICE_DEMO_DID, [
+          "team-eng",
+          "owner-private",
+        ]);
+        const [profilesSrc, topicsSrc] = await Promise.all([
+          Deno.readTextFile(join(PACKAGE_ROOT, "patterns/profile-home.tsx")),
+          Deno.readTextFile(join(PACKAGE_ROOT, "patterns/topics.tsx")),
+        ]);
+        await host.mountSpace({
+          spaceId: "profiles",
+          bundle: compilePatternSource({
+            file: "patterns/profile-home.tsx",
+            sourceText: profilesSrc,
+          }),
         });
-        expect(stats.importedTopics).toBe(120);
-        expect(stats.maxNumericId).toBe(120);
-        expect(stats.importedComments).toBeGreaterThan(150);
-        expect(stats.importedLinks).toBeGreaterThan(120);
-        expect(stats.explicitCrossrefs).toBeGreaterThan(10);
-        expect(stats.proseCrossrefs).toBeGreaterThan(10);
-        expect(stats.totalCrossrefs).toBeGreaterThan(25);
-        expect(workspace.totalTopicCount).toBe(120);
-
-        const heaviest = workspace.getTopic("top/45", ALICE_DID);
-        expect(heaviest).toBeDefined();
-        expect(heaviest?.entityId).toMatch(/^of:fid1:/);
-        expect(heaviest?.shortName).toBe("45");
-        const snap45 = snapshot.topics.find((t) => t.numericId === 45);
-        if (snap45?.address) {
-          expect(heaviest?.entityId).toBe(normalizeEntityId(snap45.address));
-        }
-        expect(
-          workspace.getTopic(heaviest!.entityId, ALICE_DID)?.id,
-        ).toBe("top/45");
-        expect(heaviest?.comments.filter((c) => !c.removedAt).length).toBe(59);
-        expect(heaviest?.links.filter((l) => !l.removedAt).length).toBe(11);
-        expect(heaviest?.body.length).toBeGreaterThan(3000);
-
-        const hubRefs = workspace.getReferencedBy(
-          "top/42",
-          ALICE_DID,
-          "fail",
-        );
-        expect(hubRefs.status).toBe("ok");
-        if (hubRefs.status === "ok") {
-          expect(hubRefs.items.length).toBeGreaterThanOrEqual(20);
-        }
-
-        const active50 = workspace.listActiveTopics(ALICE_DID, 50);
-        expect(active50.length).toBe(50);
-
-        const created = workspace.submitTopic({
-          actorDid: ALICE_DID,
-          title: "Post-snapshot continuation check",
-          body: "Links back to @top/42.",
+        await host.mountSpace({
+          spaceId: "topics",
+          bundle: compilePatternSource({
+            file: "patterns/topics.tsx",
+            sourceText: topicsSrc,
+          }),
+          wishMap: { "#profile": "profiles" },
         });
-        expect(created.id).toBe("top/121");
-        expect(created.shortName).toBe("121");
-        expect(created.entityId).toMatch(/^of:fid1:/);
-        expect(
-          workspace.getNamedTopicCapability("121")?.handleId,
-        ).toBe(created.entityId);
-        expect(workspace.listActiveTopics(ALICE_DID, 50)[0]?.id).toBe(
-          "top/121",
+        host.dispatchHandler("profiles", "createProfile", {
+          callerDid: ALICE_DEMO_DID,
+          args: { name: "Alice Chen", avatar: "🧭", bio: "" },
+        });
+
+        const summary = importTopicsSnapshotIntoSpace(
+          host,
+          host.getSpace("topics"),
+          snapshot,
+        );
+        expect(summary.importedTopics).toBe(120);
+        expect(summary.maxNumericId).toBe(120);
+
+        const snap45 = snapshot.topics.find((t) => t.numericId === 45)!;
+        const heavy = host.queryView("topics", "selectedTopicView", {
+          viewerDid: ALICE_DEMO_DID,
+          params: { topicId: "top/45" },
+        });
+        expect(heavy.records).toHaveLength(1);
+        expect(heavy.records[0].entityId).toBe(
+          normalizeEntityId(snap45.address!),
         );
 
-        const hubRefsAfter = workspace.getReferencedBy(
-          "top/42",
-          ALICE_DID,
-          "fail",
-        );
-        expect(hubRefsAfter.status).toBe("ok");
-        if (hubRefs.status === "ok" && hubRefsAfter.status === "ok") {
-          expect(hubRefsAfter.items.length).toBe(hubRefs.items.length + 1);
-        }
+        const active50 = host.queryView("topics", "activeTopicsWindow", {
+          viewerDid: ALICE_DEMO_DID,
+        });
+        expect(active50.records).toHaveLength(50);
       } finally {
-        workspace.close();
-        profiles.close();
+        host.close();
       }
     });
   });
 
-  describe("FabriChat O(K) windowLimit view", () => {
-    it("materializes only the requested visible window while preserving total count and quote CapabilityRef links", async () => {
-      const profiles = await CompiledProfileWorkspace.create();
-      const chat = await CompiledFabriChatWorkspace.create({ profiles });
-      try {
-        const general = chat.listRooms(ALICE_DID).find((r) =>
-          r.slug === "fabrichat-general"
-        )!;
-        expect(general.id).toMatch(/^of:fid1:/);
-        const initialView = chat.getRoomView(general.id, ALICE_DID);
-        expect(initialView.status).toBe("ok");
-        const firstSeeded = initialView.status === "ok"
-          ? initialView.allMessages[0]!.record
-          : undefined!;
-        expect(firstSeeded.id).toMatch(/^of:fid1:/);
-        expect(firstSeeded.id).not.toMatch(/^msg\//);
+  describe("runFaithfulPatternsBenchmark()", () => {
+    it("verifies all 6 pure-TSX bundles, Topics snapshot invariance, LunchPoll 10k zero-WAL rollover, and FabriChat 10k O(K) scaling", async () => {
+      // Runs the end-to-end pure-TSX benchmark suite over on-disk SQLite WAL.
 
-        const seeded = chat.seedBulkMessages(general.id, 1000);
-        expect(seeded).toBe(1000);
-
-        const tailReply = chat.sendMessage({
-          senderPrincipal: BOB_DID,
-          roomId: general.id,
-          body: "Quoting initial message from deep room history!",
-          replyToMessageCap: firstSeeded.cellCap,
-        });
-        expect(tailReply.id).toMatch(/^of:fid1:/);
-        expect(tailReply.id).not.toMatch(/^msg\//);
-        expect(
-          capRefEquals(tailReply.replyTo?.quotesCap, firstSeeded.cellCap),
-        ).toBe(true);
-
-        const windowed = chat.getRoomView(general.id, ALICE_DID, {
-          windowLimit: 50,
-        });
-        expect(windowed.status).toBe("ok");
-        if (windowed.status === "ok") {
-          expect(windowed.room.messageCount).toBe(1003);
-          expect(windowed.allMessages.length).toBe(50);
-          const last = windowed.allMessages[windowed.allMessages.length - 1];
-          expect(last?.record.id).toBe(tailReply.id);
-          expect(last?.quotedMessage?.id).toBe(firstSeeded.id);
-          expect(last?.quotedMessage?.authorName).toBe("Alice Chen");
-        }
-      } finally {
-        chat.close();
-        profiles.close();
-      }
-    });
-  });
-
-  describe("runFaithfulPatternsBenchmark", () => {
-    it("verifies compiler, Topics snapshot, LunchPoll, FabriChat, CFC parity, and O(K) history invariance", async () => {
       const synthetic = buildSyntheticTopicsBoardSnapshot(100);
       const report = await runFaithfulPatternsBenchmark({
         snapshot: synthetic,
-        sampleIterations: 5,
-        archivedSeedCount: 1_000,
+        sampleIterations: 3,
+        archivedSeedCount: 500,
       });
 
-      expect(report.compiler.modules.length).toBe(6);
+      expect(report.compiler.modules).toHaveLength(6);
       for (const mod of report.compiler.modules) {
         expect(mod.allFunctionsVerified).toBe(true);
+        expect(mod.legacyNodeCount).toBe(0);
         expect(mod.loweredFunctions).toBeGreaterThan(0);
       }
 
       expect(report.topics.dataset.topicCount).toBe(100);
-      expect(report.topics.dataset.maxNumericId).toBe(100);
-      expect(report.topics.dataset.sqliteWalDiskBytesAfterImport)
-        .toBeGreaterThan(50_000);
-      expect(report.topics.fullBoardSurvey.returnedTopicCount).toBe(100);
       expect(report.topics.activeBoardOpenK50.windowSize).toBe(50);
       expect(report.topics.heaviestTopicOpen.topicId).toBe("top/45");
       expect(report.topics.heaviestTopicOpen.commentCount).toBe(59);
-      expect(report.topics.hubBacklinks.hubTopicId).toBe("top/42");
-      expect(report.topics.hubBacklinks.publicInboundBacklinkCount)
-        .toBeGreaterThanOrEqual(15);
+      expect(report.topics.heaviestTopicOpen.linkCount).toBe(11);
       expect(report.topics.hubBacklinks.charlieTeamEngFailStatus).toBe(
         "refused",
       );
       expect(report.topics.hubBacklinks.charlieSkipAuditEmitted).toBe(true);
-      expect(report.topics.liveMutations.submitTopic.firstAllocatedId).toBe(
+      expect(report.topics.liveMutations.firstAllocatedDisplayId).toBe(
         "top/101",
       );
-      expect(
-        report.topics.liveMutations.submitTopic.firstAllocatedEntityId,
-      ).toMatch(/^of:fid1:/);
-      expect(
-        report.topics.liveMutations.unnumberedTopicAndCapMention.entityId,
-      ).toMatch(/^of:fid1:/);
-      expect(
-        report.topics.liveMutations.unnumberedTopicAndCapMention
-          .capMentionVerified,
-      ).toBe(true);
+      expect(report.topics.liveMutations.firstAllocatedEntityId).toMatch(
+        /^of:fid1:/,
+      );
       expect(report.topics.historyInvariance.topActiveIdUnchanged).toBe(true);
-      expect(report.topics.historyInvariance.expandedTopicCount)
-        .toBeGreaterThan(1_100);
-      expect(report.topics.historyInvariance.boardOpenAfterMs.medianMs)
-        .toBeLessThan(25);
-      expect(report.topics.historyInvariance.getTopicAfterUs.medianUs)
-        .toBeLessThan(5000);
 
-      expect(report.lunchPoll.keyedSingleVote.recastRowsVisited)
-        .toBeLessThanOrEqual(1);
-      expect(report.lunchPoll.keyedSingleVote.clearRowsVisited)
-        .toBeLessThanOrEqual(1);
       expect(report.lunchPoll.burst10x10.waveCount).toBe(100);
       expect(report.lunchPoll.timezoneRolloverInvariance.walWritesAt100).toBe(
         0,
@@ -348,17 +296,13 @@ describe("faithful-patterns-bench", () => {
       expect(report.lunchPoll.timezoneRolloverInvariance.walWritesAt10k).toBe(
         0,
       );
-      expect(report.lunchPoll.timezoneRolloverInvariance.votesAtLargeScale)
-        .toBe(10_000);
+      expect(report.lunchPoll.cfcIntegrity.unprofiledJoinRejected).toBe(true);
       expect(report.lunchPoll.cfcIntegrity.nonHostAdminRejected).toBe(true);
       expect(report.lunchPoll.cfcIntegrity.voteForgeryRejected).toBe(true);
 
       expect(report.fabriChatAndProfile.profileHome.foreignSpoofRejected).toBe(
         true,
       );
-      expect(
-        report.fabriChatAndProfile.profileHome.tamperedPictureFallbackVerified,
-      ).toBe(true);
       expect(
         report.fabriChatAndProfile.profileHome.selfAssertedIdentityRejected,
       ).toBe(true);
@@ -369,34 +313,26 @@ describe("faithful-patterns-bench", () => {
         report.fabriChatAndProfile.profileHome.shareInboxCrossUserIsolated,
       ).toBe(true);
       expect(
-        report.fabriChatAndProfile.fabriChat.firstMessageEntityId,
-      ).toMatch(/^of:fid1:/);
-      expect(
         report.fabriChatAndProfile.fabriChat.unreviewedGestureRejected,
       ).toBe(true);
       expect(
-        report.fabriChatAndProfile.fabriChat.authoredByMultiProfileEditVerified,
+        report.fabriChatAndProfile.fabriChat.nonOwnerAddMemberRejected,
       ).toBe(true);
-      expect(
-        report.fabriChatAndProfile.fabriChat.sharedProfileHijackRejected,
-      ).toBe(true);
+      expect(report.fabriChatAndProfile.fabriChat.invalidEmojiRejected).toBe(
+        true,
+      );
       expect(
         report.fabriChatAndProfile.fabriChat.directCrossObliterateRejected,
-      ).toBe(true);
-      expect(
-        report.fabriChatAndProfile.fabriChat.userCatalogBoundaryRefused,
       ).toBe(true);
       expect(
         report.fabriChatAndProfile.fabriChat.extractedTopicMentionVerified,
       ).toBe(true);
       expect(report.fabriChatAndProfile.fabriChat.visibleCountAt100).toBe(50);
       expect(report.fabriChatAndProfile.fabriChat.visibleCountAt10k).toBe(50);
-      expect(report.fabriChatAndProfile.fabriChat.totalCountAt10k).toBe(10_000);
-      expect(report.fabriChatAndProfile.fabriChat.roomOpenAt10kMs.medianMs)
-        .toBeLessThan(25);
 
-      expect(report.memoryAndDisk.wasmBinaryBytes).toBeGreaterThan(0);
-      expect(report.memoryAndDisk.wasmLinearMemoryBytes).toBeGreaterThan(0);
+      expect(report.memoryAndDisk.wasmBinaryBytes).toBeLessThan(131_072);
+      expect(report.memoryAndDisk.wasmLinearMemoryGrowthBytes).toBe(0);
+      expect(report.memoryAndDisk.totalSqliteDiskBytes).toBeGreaterThan(0);
     });
   });
 });

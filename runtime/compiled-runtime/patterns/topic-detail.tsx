@@ -1,96 +1,184 @@
 /**
- * Pure untrusted `Topic` detail pattern module compiled ahead-of-time via
- * `compilePatternSource()` into a zero-legacy `PlanBundle` with `<TrustedSurface>`
- * `TopicDetail` and audited CFC §8.17 stand-off `TopicCrossrefs` backlinks.
+ * Self-contained `Topic` detail pattern module compiled ahead-of-time via
+ * `compilePatternSource()` into a verified `PlanBundle` with
+ * `<TrustedSurface>` `TopicDetail`, unforgeable `systemBinding` timestamps and
+ * caller identity, `#profile` face joins, and audited CFC §8.17 backlinks.
  */
 
 import {
   assert,
+  bindUiState,
+  callerHasClearance,
+  type CapHandle,
   capHandleId,
+  type CompiledViewRef,
+  defineConfClass,
   defineHandler,
   defineRelation,
   defineStatement,
   defineView,
+  defineWishRelation,
   isNull,
   mintCap,
   NAME,
   pattern,
-  regexExtract,
   regexExtractAll,
   scan,
+  setUiState,
+  strCodepointSlice,
   strSplitAt,
   strSplitCount,
   strTrim,
   UI,
+  uiState,
   wish,
 } from "../src/stdlib/pattern-dsl.ts";
 
-const CROSSREF_FIELD_SEP = "||CF||";
-const TOP_MENTION_NFA = "^@?top/[0-9]+|[^A-Za-z0-9_/]@?top/[0-9]+";
+/** Engineering team confidentiality class (`team-eng`). */
+export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
+
+/** Personal isolated `.uhot` note confidentiality class (`owner-private`). */
+export const PRIVATE_NOTE_CONF = defineConfClass(2, ["owner-private"]);
+
+const COMMENT_SEQ_KEY = "comment_seq";
+
+type ViewRow<V> = V extends CompiledViewRef<infer R> ? R : never;
+
+const TeamGate = defineRelation("teamGate", {
+  primaryKey: "gateKey",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: 0,
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    gateKey: "utf8",
+    mark: { kind: "utf8", declaredConfId: TEAM_CONF },
+  },
+});
+
+/** Cross-space `#profile` face directory imported from `profile-home.tsx`. */
+export const WishedProfiles = defineWishRelation("wishedProfiles", {
+  spaceAlias: "#profile",
+  wishQuery: "#profile",
+  viewName: "profileFaces",
+  primaryKey: "principalDid",
+  columns: {
+    profileId: "utf8",
+    principalDid: "utf8",
+    name: "utf8",
+    avatar: "utf8",
+    bio: "utf8",
+  },
+});
 
 /** Primary `Topics` relation keyed by opaque `of:fid1:...` `entityId`. */
 export const Topics = defineRelation("topics", {
   relationId: 10,
   primaryKey: "entityId",
-  confidentiality: "team-eng",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
     entityId: "utf8",
     numericId: "i64",
+    shortName: "utf8",
+    topicCap: "cap_read",
     title: "utf8",
     body: "utf8",
-    authorKind: "utf8",
-    authorName: "utf8",
     authorDid: "utf8",
+    authorName: "utf8",
+    authorKind: "utf8",
     createdAt: "utf8",
     lastActivityAt: "utf8",
-    confidentiality: "utf8",
-    shortName: { kind: "utf8", nullable: true },
-    topicCap: "cap_read",
     lastActivitySeq: "i64",
-    archived: "bool",
-    titleUpdatedByJson: "utf8",
+    titleUpdatedBy: "utf8",
     titleUpdatedAt: "utf8",
-    bodyUpdatedByJson: "utf8",
+    bodyUpdatedBy: "utf8",
     bodyUpdatedAt: "utf8",
+    commentCount: "i64",
+    linkCount: "i64",
+    isTeamOnly: "bool",
+    archived: "bool",
   },
 });
 
-/** Attached `TopicLinks` relation supporting soft retraction via `removedAt`. */
+/** Shorthand `top/N` name table mapping decimal `shortName` to `entityId`. */
+export const TopicNames = defineRelation("names", {
+  relationId: 14,
+  primaryKey: "shortName",
+  skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    shortName: "utf8",
+    entityId: "utf8",
+    numericId: "i64",
+  },
+});
+
+/** Monotonic sequence counters shared with `topics.tsx`. */
+export const Counters = defineRelation("counters", {
+  relationId: 15,
+  primaryKey: "counterKey",
+  skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    counterKey: "utf8",
+    nextValue: "i64",
+  },
+});
+
+/** Attached `TopicLinks` relation supporting soft removal (`removed: true`). */
 export const TopicLinks = defineRelation("topicLinks", {
   relationId: 11,
-  primaryKey: "id",
-  confidentiality: "team-eng",
+  primaryKey: "linkId",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
-    id: "utf8",
+    linkId: "utf8",
     topicEntityId: "utf8",
     kind: "utf8",
     url: "utf8",
     label: "utf8",
-    authorJson: "utf8",
+    addedByDid: "utf8",
+    addedByName: "utf8",
     addedAt: "utf8",
-    removedAt: { kind: "utf8", nullable: true },
+    removed: "bool",
   },
 });
 
-/** Thread `TopicComments` relation supporting edits and soft retraction. */
+/** Thread `TopicComments` relation supporting author edits and soft removal. */
 export const TopicComments = defineRelation("topicComments", {
   relationId: 12,
-  primaryKey: "id",
-  confidentiality: "team-eng",
+  primaryKey: "commentId",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
-    id: "utf8",
+    commentId: "utf8",
     topicEntityId: "utf8",
     body: "utf8",
-    authorJson: "utf8",
+    authorDid: "utf8",
+    authorName: "utf8",
+    authorKind: "utf8",
     createdAt: "utf8",
-    editedAt: { kind: "utf8", nullable: true },
-    removedAt: { kind: "utf8", nullable: true },
+    createdMs: "i64",
+    editedAt: "utf8",
+    removed: "bool",
+  },
+});
+
+/** Sparse public target-anchor relation indexing crossref target capabilities. */
+export const TopicTargets = defineRelation("topicTargets", {
+  relationId: 16,
+  primaryKey: "entityId",
+  skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    entityId: "utf8",
+    topicCap: "cap_read",
   },
 });
 
@@ -99,17 +187,10 @@ export const TopicCrossrefs = defineStatement("crossrefs", {
   relationId: 13,
   primaryKey: "stmtId",
   skipPolicy: "audited",
-  confidentiality: "team-eng",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   announcedAcrossSpaces: true,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
-  columns: {
-    stmtId: "utf8",
-    subjectCap: "cap_read",
-    targetCap: "cap_read",
-    payload: "utf8",
-    issuerDid: "utf8",
-  },
   statementKeyColumns: {
     subject: "subjectCap",
     target: "targetCap",
@@ -117,29 +198,151 @@ export const TopicCrossrefs = defineStatement("crossrefs", {
     id: "stmtId",
     payload: "payload",
   },
-});
-
-/** Userland `NamesMap` binding decimal `shortName` (`"42"`) to `CapabilityRef`. */
-export const TopicNames = defineRelation("names", {
-  relationId: 14,
-  primaryKey: "shortName",
-  writeAuthorizedPrincipals: ["*"],
   columns: {
-    shortName: "utf8",
-    memberCap: "cap_read",
+    stmtId: "utf8",
+    subjectCap: "cap_read",
+    targetCap: "cap_read",
+    sourceTopicId: "utf8",
+    sourceEntityId: "utf8",
+    sourceTitle: "utf8",
+    targetTopicId: "utf8",
+    targetEntityId: "utf8",
+    issuerDid: "utf8",
+    stmtKind: "utf8",
+    confidentialityTag: "utf8",
+    excerpt: "utf8",
+    payload: "utf8",
   },
 });
 
-/** Sparse public target-anchor relation indexing crossref target handles. */
-export const TopicTargets = defineRelation("topicTargets", {
-  relationId: 16,
-  primaryKey: "entityId",
-  writeAuthorizedPrincipals: ["*"],
-  columns: {
-    entityId: "utf8",
-    topicCap: "cap_read",
-  },
-});
+/**
+ * Helper for views and `resolveTopicEntityId()`, which resolves an `entityId`
+ * or `top/N` shorthand to its canonical `entityId`, or `""` when unmatched.
+ */
+function tryResolveTopicEntityId(ref: string): string {
+  let resolved = "";
+  const trimmed = strTrim(ref);
+  if (trimmed.length > 0 && TopicTargets.has(trimmed)) {
+    resolved = trimmed;
+  } else if (trimmed.length > 0 && Topics.has(trimmed)) {
+    resolved = trimmed;
+  } else {
+    let stripped = trimmed;
+    if (stripped.startsWith("@") || stripped.startsWith("#")) {
+      stripped = stripped.slice(1);
+    }
+    if (stripped.startsWith("top/")) {
+      stripped = stripped.slice(4);
+    }
+    if (stripped.length > 0 && TopicNames.has(stripped)) {
+      resolved = TopicNames.get(stripped).entityId;
+    }
+  }
+  return resolved;
+}
+
+/**
+ * Helper for `detailAddComment()`, which resolves `ref` via `Topics` or
+ * `TopicNames` and faults with `TOPIC_NOT_FOUND` if missing.
+ */
+function resolveTopicEntityId(ref: string): string {
+  const resolved = tryResolveTopicEntityId(ref);
+  assert(
+    resolved.length > 0 && Topics.has(resolved),
+    "TOPIC_NOT_FOUND",
+    "Topic not found",
+  );
+  return resolved;
+}
+
+/**
+ * Helper for `detailAddComment()`, which extracts `top/N` mentions in `.wasm`
+ * and writes stand-off `TopicCrossrefs` statements.
+ */
+function syncProseMentions(
+  sourceEntityId: string,
+  sourceShortId: string,
+  sourceTitle: string,
+  sourceCap: CapHandle<"read" | "write">,
+  isTeam: boolean,
+  callerDid: string,
+  proseText: string,
+  tagPrefix: string,
+): void {
+  const matches = regexExtractAll(proseText, "top/[1-9][0-9]*");
+  const count = strSplitCount(matches, "\n");
+  const excerpt = strCodepointSlice(proseText, 0, 120);
+  const sourceTopicId = sourceShortId.length > 0
+    ? "top/" + sourceShortId
+    : sourceEntityId;
+
+  for (let i = 0; i < count; i++) {
+    const token = strSplitAt(matches, "\n", i);
+    const numStr = token.startsWith("top/") ? token.slice(4) : token;
+    if (
+      numStr.length > 0 &&
+      numStr !== sourceShortId &&
+      TopicNames.has(numStr)
+    ) {
+      const targetEntityId = TopicNames.get(numStr).entityId;
+      if (
+        targetEntityId !== sourceEntityId &&
+        TopicTargets.has(targetEntityId)
+      ) {
+        const targetCap = TopicTargets.get(targetEntityId).topicCap;
+        const targetTopicId = "top/" + numStr;
+        const stmtId = "prose:" +
+          tagPrefix +
+          ":" +
+          sourceEntityId +
+          "->" +
+          targetEntityId;
+        if (isTeam) {
+          const tm = TeamGate.has("init") ? TeamGate.get("init").mark : "";
+          TopicCrossrefs.set(
+            stmtId + tm,
+            {
+              stmtId,
+              subjectCap: sourceCap,
+              targetCap,
+              sourceTopicId,
+              sourceEntityId,
+              sourceTitle: sourceTitle + tm,
+              targetTopicId,
+              targetEntityId,
+              issuerDid: callerDid,
+              stmtKind: "prose-mention",
+              confidentialityTag: "team-eng",
+              excerpt: excerpt + tm,
+              payload: excerpt + tm,
+            },
+            TEAM_CONF,
+          );
+        } else {
+          TopicCrossrefs.set(
+            stmtId,
+            {
+              stmtId,
+              subjectCap: sourceCap,
+              targetCap,
+              sourceTopicId,
+              sourceEntityId,
+              sourceTitle,
+              targetTopicId,
+              targetEntityId,
+              issuerDid: callerDid,
+              stmtKind: "prose-mention",
+              confidentialityTag: "public",
+              excerpt,
+              payload: excerpt,
+            },
+            0,
+          );
+        }
+      }
+    }
+  }
+}
 
 /** Appends a comment from the `TopicDetail` `<TrustedSurface>` in `.wasm`. */
 export const detailAddComment = defineHandler(
@@ -148,11 +351,11 @@ export const detailAddComment = defineHandler(
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
-      { name: "topicEntityId", kind: "utf8" },
+      { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
+      { name: "topicId", kind: "utf8" },
       { name: "body", kind: "utf8" },
-      { name: "authorJson", kind: "utf8" },
-      { name: "nowIso", kind: "utf8" },
-      { name: "lastActivitySeq", kind: "i64" },
+      { name: "commentId", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
     maxFuel: 45_000,
@@ -161,15 +364,10 @@ export const detailAddComment = defineHandler(
       actionId: "AddComment",
     },
   },
-  ({
-    callerDid,
-    spaceDid,
-    topicEntityId,
-    body,
-    authorJson,
-    nowIso,
-    lastActivitySeq,
-  }) => {
+  ({ callerDid, spaceDid, nowMs, nowIso, topicId, body, commentId }) => {
+    if (!TeamGate.has("init")) {
+      TeamGate.set("init", { gateKey: "init", mark: "" }, 0);
+    }
     const cleanBody = strTrim(body);
     assert(
       cleanBody.length > 0,
@@ -177,114 +375,168 @@ export const detailAddComment = defineHandler(
       "Comment body cannot be empty",
     );
     assert(
-      Topics.has(topicEntityId),
-      "TOPIC_NOT_FOUND",
-      "Topic not found",
+      WishedProfiles.has(callerDid),
+      "PROFILE_REQUIRED",
+      "Caller must have a registered #profile to post a comment",
     );
-    const row = Topics.get(topicEntityId);
-    const commentId = capHandleId(mintCap(spaceDid, "topic-comment", "read"));
+    const profile = WishedProfiles.get(callerDid);
+    const authorName = strTrim(profile.name).length > 0
+      ? profile.name
+      : callerDid;
 
-    TopicComments.set(
-      commentId,
-      {
-        id: commentId,
-        topicEntityId,
-        body: cleanBody,
-        authorJson,
-        createdAt: nowIso,
-        editedAt: null,
-        removedAt: null,
-      },
-      1,
+    const entityId = resolveTopicEntityId(topicId);
+    const row = Topics.get(entityId);
+    if (row.isTeamOnly) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Team clearance required",
+      );
+    }
+
+    let seq = 1;
+    if (Counters.has(COMMENT_SEQ_KEY)) {
+      seq = Counters.get(COMMENT_SEQ_KEY).nextValue + 1;
+    }
+    Counters.set(COMMENT_SEQ_KEY, {
+      counterKey: COMMENT_SEQ_KEY,
+      nextValue: seq,
+    }, 0);
+
+    const mintedId = capHandleId(mintCap(spaceDid, "topic-comment", "read"));
+    const resolvedId = !isNull(commentId) && strTrim(commentId).length > 0
+      ? strTrim(commentId)
+      : mintedId;
+    assert(
+      !TopicComments.has(resolvedId),
+      "DUPLICATE_COMMENT_ID",
+      "Comment ID already exists",
     );
 
-    let sourceDisplayId = topicEntityId;
-    if (!isNull(row.shortName)) {
-      const sn = row.shortName;
-      sourceDisplayId = "top/" + sn;
+    const createdMs = nowMs * 1000 + seq;
+    const lastActivitySeq = nowMs * 1000 + row.numericId;
+
+    if (row.isTeamOnly) {
+      const tm = TeamGate.has("init") ? TeamGate.get("init").mark : "";
+      TopicComments.set(
+        resolvedId + tm,
+        {
+          commentId: resolvedId,
+          topicEntityId: entityId,
+          body: cleanBody + tm,
+          authorDid: callerDid,
+          authorName,
+          authorKind: "person",
+          createdAt: nowIso,
+          createdMs,
+          editedAt: "",
+          removed: false,
+        },
+        TEAM_CONF,
+      );
       Topics.set(
-        topicEntityId,
+        entityId + tm,
         {
           ...row,
-          shortName: sn,
+          commentCount: row.commentCount + 1,
           lastActivityAt: nowIso,
           lastActivitySeq,
         },
-        1,
+        TEAM_CONF,
       );
     } else {
+      TopicComments.set(
+        resolvedId,
+        {
+          commentId: resolvedId,
+          topicEntityId: entityId,
+          body: cleanBody,
+          authorDid: callerDid,
+          authorName,
+          authorKind: "person",
+          createdAt: nowIso,
+          createdMs,
+          editedAt: "",
+          removed: false,
+        },
+        0,
+      );
       Topics.set(
-        topicEntityId,
+        entityId,
         {
           ...row,
-          shortName: null,
+          commentCount: row.commentCount + 1,
           lastActivityAt: nowIso,
           lastActivitySeq,
         },
-        1,
+        0,
       );
     }
 
-    const excerpt = cleanBody.slice(0, 120);
-    const allMentions = regexExtractAll(cleanBody, TOP_MENTION_NFA);
-    const count = strSplitCount(allMentions, "\n");
-    for (let i = 0; i < count; i++) {
-      const rawToken = strSplitAt(allMentions, "\n", i);
-      const numStr = regexExtract(rawToken, "[0-9]+");
-      if (numStr.length > 0 && TopicNames.has(numStr)) {
-        const targetCap = TopicNames.get(numStr).memberCap;
-        const targetEntityId = capHandleId(targetCap);
-        if (targetEntityId !== topicEntityId) {
-          const stmtId = "prose:" + topicEntityId + "->" + targetEntityId;
-          const payload = stmtId +
-            CROSSREF_FIELD_SEP +
-            sourceDisplayId +
-            CROSSREF_FIELD_SEP +
-            topicEntityId +
-            CROSSREF_FIELD_SEP +
-            row.title +
-            CROSSREF_FIELD_SEP +
-            "top/" +
-            numStr +
-            CROSSREF_FIELD_SEP +
-            targetEntityId +
-            CROSSREF_FIELD_SEP +
-            callerDid +
-            CROSSREF_FIELD_SEP +
-            "prose-mention" +
-            CROSSREF_FIELD_SEP +
-            row.confidentiality +
-            CROSSREF_FIELD_SEP +
-            excerpt;
-          TopicTargets.set(targetEntityId, {
-            entityId: targetEntityId,
-            topicCap: targetCap,
-          });
-          TopicCrossrefs.set(
-            stmtId,
-            {
-              stmtId,
-              subjectCap: row.topicCap,
-              targetCap,
-              payload,
-              issuerDid: callerDid,
-            },
-            1,
-          );
-        }
-      }
-    }
-
-    return commentId;
+    syncProseMentions(
+      entityId,
+      row.shortName,
+      row.title,
+      row.topicCap,
+      row.isTeamOnly,
+      callerDid,
+      cleanBody,
+      "cmt:" + resolvedId,
+    );
+    return resolvedId;
   },
 );
 
-/** Bounded active comments view (`K = 100`) on `TopicComments`. */
+/** Bounded active comments view (`K = 100`) joined with live `#profile` faces. */
 export const activeTopicComments = defineView(
   "activeTopicComments",
   scan(TopicComments)
-    .filter((row) => isNull(row.removedAt))
-    .topK("createdAt", "asc", 100),
+    .filter((row) => !row.removed)
+    .leftJoin(WishedProfiles, "authorDid", "principalDid", {
+      rightPrefix: "live",
+    })
+    .map((r) => ({
+      commentId: r.commentId,
+      topicEntityId: r.topicEntityId,
+      body: r.body,
+      authorDid: r.authorDid,
+      authorName: r.authorKind === "person" && r.liveName.length > 0
+        ? r.liveName
+        : r.authorName,
+      authorAvatar: r.liveAvatar,
+      createdAt: r.createdAt,
+      createdMs: r.createdMs,
+      editedAt: r.editedAt,
+    }))
+    .topK("createdMs", "asc", 100),
+);
+
+/** Parameterized inbound `"Referenced by"` backlink cards view. */
+export const topicInboundRefsView = defineView(
+  "topicInboundRefsView",
+  {
+    params: [{ name: "topicId", kind: "utf8" }],
+  },
+  (env) =>
+    scan(TopicCrossrefs)
+      .filter((r) => {
+        const resolvedEntityId = tryResolveTopicEntityId(env.topicId);
+        return resolvedEntityId.length > 0 &&
+          r.targetEntityId === resolvedEntityId;
+      })
+      .map((r) => ({
+        stmtId: r.stmtId,
+        sourceTopicId: r.sourceTopicId,
+        sourceEntityId: r.sourceEntityId,
+        sourceTitle: r.sourceTitle,
+        targetTopicId: r.targetTopicId,
+        targetEntityId: r.targetEntityId,
+        issuerDid: r.issuerDid,
+        stmtKind: r.stmtKind,
+        confidentialityTag: r.confidentialityTag,
+        excerpt: r.excerpt,
+      }))
+      .topK("sourceTopicId", "asc", 100),
 );
 
 /** CFC §8.17 `fail` vs `cleared` + `SkipAuditRecord` stand-off backlinks view. */
@@ -311,18 +563,65 @@ export default pattern(() => {
           data-ui-action="AddComment"
         >
           <cf-profile-badge $profile={profileWish.result} />
-          <cf-button onClick={detailAddComment()}>Comment</cf-button>
-          <section
-            aria-label="Referenced by"
-            data-view={topicBacklinks ? "topicBacklinks" : ""}
-          />
-          <section
-            data-view={activeTopicComments ? "activeTopicComments" : ""}
-          />
+          <cf-vstack>
+            <cf-each
+              view={activeTopicComments}
+              key="commentId"
+              empty={<p>No comments yet.</p>}
+            >
+              {(cmt: ViewRow<typeof activeTopicComments>) => (
+                <cf-card>
+                  <strong>{cmt.authorAvatar + " " + cmt.authorName}</strong>
+                  <p>{cmt.body}</p>
+                </cf-card>
+              )}
+            </cf-each>
+
+            <cf-hstack>
+              <cf-textarea
+                placeholder="Write a comment..."
+                value={uiState("commentBody", "")}
+                oncf-input={bindUiState("commentBody")}
+              />
+              <cf-button
+                onClick={detailAddComment(
+                  {
+                    topicId: uiState("topicId", "top/1"),
+                    body: uiState("commentBody", ""),
+                  },
+                  { clearUiState: ["commentBody"] },
+                )}
+              >
+                Comment
+              </cf-button>
+            </cf-hstack>
+
+            <section aria-label="Referenced by">
+              <h4>Referenced by</h4>
+              <cf-each
+                view={topicInboundRefsView}
+                params={{ topicId: uiState("topicId", "top/1") }}
+                key="stmtId"
+                empty={<p>No backlinks.</p>}
+              >
+                {(ref: ViewRow<typeof topicInboundRefsView>) => (
+                  <cf-hstack>
+                    <cf-button
+                      onClick={setUiState({ topicId: ref.sourceTopicId })}
+                    >
+                      {ref.sourceTopicId + " — " + ref.sourceTitle}
+                    </cf-button>
+                    <span>{ref.excerpt}</span>
+                  </cf-hstack>
+                )}
+              </cf-each>
+            </section>
+          </cf-vstack>
         </cf-screen>
       </cf-theme>
     ),
     topicBacklinks,
+    topicInboundRefsView,
     activeTopicComments,
   };
 });

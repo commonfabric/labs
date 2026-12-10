@@ -1,10 +1,11 @@
 /**
  * Deterministic `of:fid1:<base64url>` opaque entity identity minting,
  * `CapabilityRef` construction and comparison, and CFC principal integrity
- * claim helpers shared across compiled Common Fabric patterns.
+ * claim helpers shared across the compiled relational runtime.
  */
 
 import type { CfcAtom } from "@commonfabric/api/cfc";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import {
   EMPTY_INTEG_ID,
@@ -175,21 +176,6 @@ export function representsPrincipalAtom(principalDid: string): CfcAtom {
 }
 
 /**
- * Constructs an `IsAdmin` integrity claim atom binding host/admin authority in
- * `spaceDid` to `hostPrincipalDid`.
- */
-export function isAdminAtom(
-  spaceDid: string,
-  hostPrincipalDid: string,
-): CfcAtom {
-  return {
-    kind: "is-admin",
-    space: spaceDid,
-    subject: hostPrincipalDid,
-  };
-}
-
-/**
  * Extracts the unique principal `subject` of a two-key `{ kind, subject }`
  * integrity atom (`"authored-by"` or `"represents-principal"`) from
  * `integTable.atomsOf(integId)`, or `undefined` if absent or ambiguous.
@@ -204,17 +190,10 @@ export function readPrincipalClaimFromInteg(
   }
   let matchedSubject: string | undefined;
   for (const atom of integTable.atomsOf(integId)) {
-    if (
-      typeof atom !== "object" ||
-      atom === null ||
-      Array.isArray(atom) ||
-      !("kind" in atom) ||
-      !("subject" in atom)
-    ) {
+    if (!isObjectNotArray(atom)) {
       continue;
     }
-    const keys = Object.keys(atom);
-    if (keys.length !== 2) {
+    if (Object.keys(atom).length !== 2) {
       continue;
     }
     const atomKind = atom.kind;

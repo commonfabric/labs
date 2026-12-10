@@ -1,60 +1,138 @@
 /**
- * Pure untrusted `FabriChatRoom` pattern module compiled ahead-of-time via
- * `compilePatternSource()` into a zero-legacy `PlanBundle` enforcing all 8
- * `<TrustedSurface>` gesture bindings, per-room `SpaceAccess` (`OWNER` /
- * `WRITE` / `READ`), kernel `authored-by` message/reaction ownership, flat
- * threads, single-emoji validation, and `.uhot` per-user `UserCatalog`s inside
- * Safe-Rust `.wasm` `SsaVm` and `DemandIvmEngine`.
+ * Self-contained Common Fabric `FabriChat` multi-room messaging pattern module
+ * compiled ahead-of-time via `compilePatternSource()` into a `PlanBundle`
+ * enforcing all 8 `<TrustedSurface>` gesture bindings, per-room `OWNER` /
+ * `WRITE` / `READ` access control, CFC `team-eng` clearance, `authored-by`
+ * message and reaction ownership, flat threads, single-emoji `.wasm`
+ * validation, `#profile` face joins, and isolated `.uhot` `UserCatalog`s.
  */
 
 import {
   assert,
-  capEq,
-  type CapHandle,
+  bindUiState,
+  callerHasClearance,
   capHandleId,
-  capTargetSpace,
+  type CompiledViewRef,
+  defineConfClass,
   defineHandler,
   defineRelation,
   defineStatement,
   defineView,
+  defineWishRelation,
   i64ToUtf8,
   isNull,
-  isSingleEmoji,
   mintCap,
   NAME,
   pattern,
   regexExtractAll,
+  regexMatch,
   scan,
+  setUiState,
+  strCodepointSlice,
+  strGraphemeCount,
+  strReplaceAll,
+  strToLower,
   strTrim,
   UI,
+  uiState,
   wish,
 } from "../src/stdlib/pattern-dsl.ts";
 
+/** Trusted surface identifier for message composition. */
 export const CHAT_SEND_SURFACE = "ChatSendSurface";
+
+/** Trusted action identifier for sending a message. */
 export const CHAT_SEND_ACTION = "ChatSend";
+
+/** Trusted surface identifier for inline message editing. */
 export const CHAT_EDIT_SURFACE = "ChatEditSurface";
+
+/** Trusted action identifier for saving an edited message. */
 export const CHAT_EDIT_ACTION = "ChatEdit";
+
+/** Trusted surface identifier for author message soft-deletion. */
 export const CHAT_DELETE_SURFACE = "ChatDeleteSurface";
+
+/** Trusted action identifier for soft-deleting a message. */
 export const CHAT_DELETE_ACTION = "ChatDelete";
+
+/** Trusted surface identifier for message obliteration. */
 export const CHAT_OBLITERATE_SURFACE = "ChatObliterateSurface";
+
+/** Trusted action identifier for obliterating a message. */
 export const CHAT_OBLITERATE_ACTION = "ChatObliterate";
+
+/** Trusted surface identifier for emoji reactions. */
 export const CHAT_REACT_SURFACE = "ChatReactSurface";
+
+/** Trusted action identifier for adding or toggling an emoji reaction. */
 export const CHAT_REACT_ACTION = "ChatReact";
+
+/** Trusted action identifier for retracting an emoji reaction. */
 export const CHAT_UNREACT_ACTION = "ChatUnreact";
+
+/** Trusted surface identifier for creating group or direct rooms. */
 export const CHAT_START_SURFACE = "ChatStartSurface";
+
+/** Trusted action identifier for starting a room. */
 export const CHAT_START_ACTION = "ChatStart";
+
+/** Trusted surface identifier for adding a member to a group room. */
 export const CHAT_ADD_MEMBER_SURFACE = "ChatAddMemberSurface";
+
+/** Trusted action identifier for adding a room member. */
 export const CHAT_ADD_MEMBER_ACTION = "ChatAddMember";
+
+/** Trusted surface identifier for renaming a room or thread. */
 export const CHAT_RETITLE_SURFACE = "ChatRetitleSurface";
+
+/** Trusted action identifier for renaming a room or thread. */
 export const CHAT_RETITLE_ACTION = "ChatRetitle";
 
-const REACTION_FIELD_SEP = "||CF||";
-const CHAT_TOP_MENTION_NFA = "^@top/[0-9]+|[^A-Za-z0-9_/]@top/[0-9]+";
+/** Engineering team confidentiality class (`team-eng`). */
+export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
 
-/** Shared room directory relation keyed by opaque `of:fid1:...` `roomId`. */
+/** Personal isolated `.uhot` catalog confidentiality class (`owner-private`). */
+export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
+
+const ROOM_SEQ_KEY = "room_seq";
+const MSG_SEQ_KEY = "msg_seq";
+const RX_SEQ_KEY = "rx_seq";
+
+type ViewRow<V> = V extends CompiledViewRef<infer R> ? R : never;
+
+/** Cross-space `#profile` face directory imported from `profile-home.tsx`. */
+export const WishedProfiles = defineWishRelation("wishedProfiles", {
+  spaceAlias: "#profile",
+  wishQuery: "#profile",
+  viewName: "profileFaces",
+  primaryKey: "principalDid",
+  columns: {
+    profileId: "utf8",
+    principalDid: "utf8",
+    name: "utf8",
+    avatar: "utf8",
+    bio: "utf8",
+  },
+});
+
+const ChatCounters = defineRelation("chatCounters", {
+  relationId: 28,
+  primaryKey: "counterKey",
+  skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    counterKey: "utf8",
+    nextValue: "i64",
+  },
+});
+
+/** Shared room directory relation keyed by `roomId`. */
 export const Rooms = defineRelation("rooms", {
   relationId: 20,
   primaryKey: "roomId",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
@@ -65,39 +143,29 @@ export const Rooms = defineRelation("rooms", {
     title: "utf8",
     kind: "utf8",
     joinable: "bool",
-    requiresTeamEng: "bool",
+    requiresTeamOnly: "bool",
     ownersMayObliterate: "bool",
     ownerDid: "utf8",
     createdAt: "utf8",
+    createdNsec: "i64",
   },
 });
 
-/** Immutable `StoredAbout` room metadata written once at room creation. */
-export const RoomAbout = defineRelation("roomAbout", {
-  relationId: 21,
-  primaryKey: "roomId",
-  writeAuthorizedPrincipals: ["*"],
-  stampAuthoredByCaller: true,
-  columns: {
-    roomId: "utf8",
-    spaceDid: "utf8",
-    kind: "utf8",
-    joinable: "bool",
-    ownersMayObliterate: "bool",
-  },
-});
-
-/** Composite `(roomId, principalDid)` per-room `SpaceAccess` membership table. */
+/** Per-room membership and `OWNER` / `WRITE` / `READ` / `REVOKED` role table. */
 export const RoomMembers = defineRelation("roomMembers", {
   relationId: 22,
   primaryKey: "memberKey",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
     memberKey: "utf8",
     roomId: "utf8",
-    principalDid: "utf8",
+    memberDid: "utf8",
     accessLevel: "utf8",
+    joinedAt: "utf8",
+    catalogState: "utf8",
   },
 });
 
@@ -105,14 +173,16 @@ export const RoomMembers = defineRelation("roomMembers", {
 export const UserCatalog = defineRelation("userCatalog", {
   relationId: 23,
   primaryKey: "catalogKey",
-  confidentiality: "owner-private",
+  skipPolicy: "audited",
+  ownerColumn: "ownerDid",
+  recipientColumn: "ownerDid",
+  declaredConfId: OWNER_PRIVATE_CONF,
+  sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
   writeAuthorizedPrincipals: ["*"],
-  ownerColumn: "principalDid",
-  recipientColumn: "principalDid",
   stampAuthoredByCaller: true,
   columns: {
     catalogKey: "utf8",
-    principalDid: "utf8",
+    ownerDid: "utf8",
     roomId: "utf8",
     roomCap: "cap_read",
     state: "utf8",
@@ -120,10 +190,12 @@ export const UserCatalog = defineRelation("userCatalog", {
   },
 });
 
-/** `Messages` relation keyed by opaque `of:fid1:...` `msgId`. */
+/** Room and thread `Messages` relation stamped `authored-by` caller. */
 export const Messages = defineRelation("messages", {
   relationId: 24,
   primaryKey: "msgId",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
@@ -132,30 +204,48 @@ export const Messages = defineRelation("messages", {
     roomCap: "cap_read",
     msgCap: "cap_read",
     authorDid: "utf8",
-    authorProfileId: { kind: "utf8", nullable: true },
-    authorProfileCap: { kind: "cap", nullable: true },
-    body: { kind: "utf8", nullable: true },
+    authorName: "utf8",
+    body: "utf8",
+    isDeleted: "bool",
+    isObliterated: "bool",
+    sentAtIso: "utf8",
     sentAtNsec: "i64",
-    editedAtNsec: { kind: "i64", nullable: true },
-    quotesCap: { kind: "cap", nullable: true },
-    threadRootCap: { kind: "cap", nullable: true },
+    editedAtNsec: "i64",
+    quotesMsgId: "utf8",
+    threadRootId: "utf8",
     shownIn: "utf8",
     topicMentions: "utf8",
-    attachmentsJson: "utf8",
   },
 });
 
-/** Explicit thread title relation keyed by `roomId + ":" + rootMsgId`. */
-export const ThreadInfo = defineRelation("threadInfo", {
+/** Explicit thread title metadata keyed by `roomId + ":" + threadRootId`. */
+export const ThreadMeta = defineRelation("threadMeta", {
   relationId: 25,
   primaryKey: "threadKey",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
     threadKey: "utf8",
     roomId: "utf8",
-    rootCap: "cap_read",
+    threadRootId: "utf8",
     title: "utf8",
+    updatedByDid: "utf8",
+    updatedAtIso: "utf8",
+  },
+});
+
+/** Target-anchor relation indexing reacted message capability handles. */
+export const ReactionTargets = defineRelation("reactionTargets", {
+  relationId: 27,
+  primaryKey: "msgId",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    msgId: "utf8",
+    msgCap: "cap_read",
   },
 });
 
@@ -164,19 +254,9 @@ export const Reactions = defineStatement("reactions", {
   relationId: 26,
   primaryKey: "reactionId",
   skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
-  columns: {
-    reactionId: "utf8",
-    subjectCap: "cap_read",
-    targetCap: "cap_read",
-    roomSpaceDid: "utf8",
-    emoji: "utf8",
-    authorProfileId: "utf8",
-    sentAtNsec: "i64",
-    payload: "utf8",
-    issuerDid: "utf8",
-  },
   statementKeyColumns: {
     subject: "subjectCap",
     target: "targetCap",
@@ -184,35 +264,112 @@ export const Reactions = defineStatement("reactions", {
     id: "reactionId",
     payload: "payload",
   },
-});
-
-/** Sparse public target-anchor relation indexing reacted message handles. */
-export const ReactionTargets = defineRelation("reactionTargets", {
-  relationId: 27,
-  primaryKey: "msgId",
-  writeAuthorizedPrincipals: ["*"],
   columns: {
-    msgId: "utf8",
-    msgCap: "cap_read",
+    reactionId: "utf8",
+    subjectCap: "cap_read",
+    targetCap: "cap_read",
+    roomId: "utf8",
+    targetMsgId: "utf8",
+    emoji: "utf8",
+    issuerDid: "utf8",
+    sentAtNsec: "i64",
+    payload: "utf8",
   },
 });
 
-/** Creates a standalone group room (`ChatStartSurface` / `ChatStart`). */
+/**
+ * Helper for room, message, and reaction handlers, which increments and returns
+ * the monotonic sequence counter stored at `counterKey`.
+ */
+function allocChatCounter(counterKey: string): number {
+  let nextValue = 1;
+  if (ChatCounters.has(counterKey)) {
+    nextValue = ChatCounters.get(counterKey).nextValue + 1;
+  }
+  ChatCounters.set(counterKey, { counterKey, nextValue }, 0);
+  return nextValue;
+}
+
+/**
+ * Helper for handlers and views, which computes `actorDid`'s effective room
+ * access level (`"OWNER"`, `"WRITE"`, `"READ"`, or `"NONE"`) inside `.wasm`.
+ */
+function effectiveAccessLevel(roomId: string, actorDid: string): string {
+  let out = "NONE";
+  if (roomId.length > 0 && actorDid.length > 0 && Rooms.has(roomId)) {
+    const room = Rooms.get(roomId);
+    const teamAllowed = !room.requiresTeamOnly || callerHasClearance(TEAM_CONF);
+    if (teamAllowed) {
+      const memberKey = roomId + ":" + actorDid;
+      if (RoomMembers.has(memberKey)) {
+        const level = RoomMembers.get(memberKey).accessLevel;
+        if (level === "OWNER" || level === "WRITE" || level === "READ") {
+          out = level;
+        }
+      } else if (room.joinable && room.kind !== "direct") {
+        out = "WRITE";
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Helper for room write handlers, which asserts that `roomId` exists and that
+ * `actorDid` holds `"OWNER"` or `"WRITE"` access.
+ */
+function requireWriteAccess(roomId: string, actorDid: string): string {
+  assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
+  const room = Rooms.get(roomId);
+  if (room.requiresTeamOnly) {
+    assert(
+      callerHasClearance(TEAM_CONF),
+      "CFC_CLEARANCE_DENIED",
+      "Room requires team clearance",
+    );
+  }
+  const level = effectiveAccessLevel(roomId, actorDid);
+  assert(
+    level === "OWNER" || level === "WRITE",
+    "WRITE_ACCESS_DENIED",
+    "Write access to this room is required",
+  );
+  return level;
+}
+
+/**
+ * Helper for reaction handlers, which trims `emoji` and verifies it is a single
+ * extended-pictographic Unicode grapheme cluster inside `.wasm`.
+ */
+function validateSingleEmoji(emoji: string): string {
+  const clean = strTrim(emoji);
+  assert(
+    strGraphemeCount(clean) === 1 &&
+      regexMatch(clean, "^\\p{Extended_Pictographic}"),
+    "INVALID_REACTION_EMOJI",
+    "Reaction must be a single emoji",
+  );
+  return clean;
+}
+
+/** Creates a group room (`ChatStartSurface` / `ChatStart`) inside `.wasm`. */
 export const createRoom = defineHandler(
   "createRoom",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "title", kind: "utf8" },
-      { name: "slug", kind: "utf8" },
-      { name: "joinable", kind: "bool" },
-      { name: "requiresTeamEng", kind: "bool" },
-      { name: "ownersMayObliterate", kind: "bool" },
-      { name: "createdAt", kind: "utf8" },
-      { name: "seedCap", kind: "cap_read", optional: true },
+      { name: "roomId", kind: "utf8", optional: true },
+      { name: "slug", kind: "utf8", optional: true },
+      { name: "joinable", kind: "bool", optional: true },
+      { name: "requiresTeamOnly", kind: "bool", optional: true },
+      { name: "ownersMayObliterate", kind: "bool", optional: true },
     ],
     returnType: "utf8",
+    maxFuel: 40_000,
     trustedSurface: {
       surfaceId: CHAT_START_SURFACE,
       actionId: CHAT_START_ACTION,
@@ -221,13 +378,14 @@ export const createRoom = defineHandler(
   ({
     callerDid,
     spaceDid,
+    nowNsec,
+    nowIso,
     title,
+    roomId,
     slug,
     joinable,
-    requiresTeamEng,
+    requiresTeamOnly,
     ownersMayObliterate,
-    createdAt,
-    seedCap,
   }) => {
     const cleanTitle = strTrim(title);
     assert(
@@ -236,75 +394,134 @@ export const createRoom = defineHandler(
       "Group room title cannot be empty",
     );
 
-    let roomCap: CapHandle<"read" | "write"> = mintCap(
-      spaceDid,
-      "room:group",
-      "read",
-    );
-    if (!isNull(seedCap)) {
-      roomCap = seedCap;
+    const isTeam = !isNull(requiresTeamOnly) && requiresTeamOnly;
+    if (isTeam) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Team clearance is required to create a team-only room",
+      );
     }
-    const roomId = capHandleId(roomCap);
-    const roomSpaceDid = "did:key:space:fabrichat-room:" + roomId;
 
-    RoomAbout.set(roomId, {
-      roomId,
-      spaceDid: roomSpaceDid,
-      kind: "group",
-      joinable,
-      ownersMayObliterate,
-    });
-    Rooms.set(roomId, {
-      roomId,
-      roomSpaceDid,
-      roomCap,
-      slug,
-      title: cleanTitle,
-      kind: "group",
-      joinable,
-      requiresTeamEng,
-      ownersMayObliterate,
-      ownerDid: callerDid,
-      createdAt,
-    });
-    const ownerMemberKey = roomId + "\u0000" + callerDid;
-    RoomMembers.set(ownerMemberKey, {
-      memberKey: ownerMemberKey,
-      roomId,
-      principalDid: callerDid,
-      accessLevel: "OWNER",
-    });
-    const catalogKey = callerDid + ":" + roomId;
+    const roomCap = mintCap(spaceDid, "room:group", "read");
+    const resolvedRoomId = !isNull(roomId) && strTrim(roomId).length > 0
+      ? strTrim(roomId)
+      : capHandleId(roomCap);
+    assert(
+      !Rooms.has(resolvedRoomId),
+      "DUPLICATE_ROOM_ID",
+      "Room ID already exists",
+    );
+
+    const resolvedSlug = !isNull(slug) && strTrim(slug).length > 0
+      ? strTrim(slug)
+      : strToLower(strReplaceAll(cleanTitle, " ", "-"));
+    const isJoinable = isNull(joinable) ? true : joinable;
+    const mayObliterate = isNull(ownersMayObliterate)
+      ? true
+      : ownersMayObliterate;
+    const seq = allocChatCounter(ROOM_SEQ_KEY);
+    const createdNsec = nowNsec + seq;
+    const roomSpaceDid = spaceDid + ":room:" + resolvedRoomId;
+    const ownerMemberKey = resolvedRoomId + ":" + callerDid;
+
+    if (isTeam) {
+      Rooms.set(
+        resolvedRoomId,
+        {
+          roomId: resolvedRoomId,
+          roomSpaceDid,
+          roomCap,
+          slug: resolvedSlug,
+          title: cleanTitle,
+          kind: "group",
+          joinable: isJoinable,
+          requiresTeamOnly: true,
+          ownersMayObliterate: mayObliterate,
+          ownerDid: callerDid,
+          createdAt: nowIso,
+          createdNsec,
+        },
+        TEAM_CONF,
+      );
+      RoomMembers.set(
+        ownerMemberKey,
+        {
+          memberKey: ownerMemberKey,
+          roomId: resolvedRoomId,
+          memberDid: callerDid,
+          accessLevel: "OWNER",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        TEAM_CONF,
+      );
+    } else {
+      Rooms.set(
+        resolvedRoomId,
+        {
+          roomId: resolvedRoomId,
+          roomSpaceDid,
+          roomCap,
+          slug: resolvedSlug,
+          title: cleanTitle,
+          kind: "group",
+          joinable: isJoinable,
+          requiresTeamOnly: false,
+          ownersMayObliterate: mayObliterate,
+          ownerDid: callerDid,
+          createdAt: nowIso,
+          createdNsec,
+        },
+        0,
+      );
+      RoomMembers.set(
+        ownerMemberKey,
+        {
+          memberKey: ownerMemberKey,
+          roomId: resolvedRoomId,
+          memberDid: callerDid,
+          accessLevel: "OWNER",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        0,
+      );
+    }
+
+    const catalogKey = callerDid + ":" + resolvedRoomId;
     UserCatalog.set(
       catalogKey,
       {
         catalogKey,
-        principalDid: callerDid,
-        roomId,
+        ownerDid: callerDid,
+        roomId: resolvedRoomId,
         roomCap,
         state: "saved",
         lastTitle: cleanTitle,
       },
-      2,
+      OWNER_PRIVATE_CONF,
     );
-    return roomId;
+    return resolvedRoomId;
   },
 );
 
-/** Opens a 1:1 `"direct"` room (`ChatStartSurface` / `ChatStart`). */
+/** Opens a 1:1 `"direct"` room (`ChatStartSurface` / `ChatStart`) in `.wasm`. */
 export const openDirectRoom = defineHandler(
   "openDirectRoom",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "counterpartDid", kind: "utf8" },
-      { name: "title", kind: "utf8" },
-      { name: "slug", kind: "utf8" },
-      { name: "createdAt", kind: "utf8" },
-      { name: "seedCap", kind: "cap_read", optional: true },
+      { name: "title", kind: "utf8", optional: true },
+      { name: "roomId", kind: "utf8", optional: true },
+      { name: "slug", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
+    maxFuel: 40_000,
     trustedSurface: {
       surfaceId: CHAT_START_SURFACE,
       actionId: CHAT_START_ACTION,
@@ -313,237 +530,434 @@ export const openDirectRoom = defineHandler(
   ({
     callerDid,
     spaceDid,
+    nowNsec,
+    nowIso,
     counterpartDid,
     title,
+    roomId,
     slug,
-    createdAt,
-    seedCap,
   }) => {
+    const cleanPeer = strTrim(counterpartDid);
     assert(
-      callerDid !== counterpartDid,
+      cleanPeer.length > 0 && callerDid !== cleanPeer,
       "SELF_DM_FORBIDDEN",
       "Cannot start a 1:1 DM with yourself",
     );
-    let roomCap: CapHandle<"read" | "write"> = mintCap(
-      spaceDid,
-      "room:direct",
-      "read",
+
+    const roomCap = mintCap(spaceDid, "room:direct", "read");
+    const resolvedRoomId = !isNull(roomId) && strTrim(roomId).length > 0
+      ? strTrim(roomId)
+      : capHandleId(roomCap);
+    assert(
+      !Rooms.has(resolvedRoomId),
+      "DUPLICATE_ROOM_ID",
+      "Room ID already exists",
     );
-    if (!isNull(seedCap)) {
-      roomCap = seedCap;
-    }
-    const roomId = capHandleId(roomCap);
-    const roomSpaceDid = "did:key:space:fabrichat-room:" + roomId;
 
-    RoomAbout.set(roomId, {
-      roomId,
-      spaceDid: roomSpaceDid,
-      kind: "direct",
-      joinable: false,
-      ownersMayObliterate: false,
-    });
-    Rooms.set(roomId, {
-      roomId,
-      roomSpaceDid,
-      roomCap,
-      slug,
-      title,
-      kind: "direct",
-      joinable: false,
-      requiresTeamEng: false,
-      ownersMayObliterate: false,
-      ownerDid: callerDid,
-      createdAt,
-    });
+    const peerLabel = WishedProfiles.has(cleanPeer) &&
+        strTrim(WishedProfiles.get(cleanPeer).name).length > 0
+      ? WishedProfiles.get(cleanPeer).name
+      : cleanPeer;
+    const resolvedTitle = !isNull(title) && strTrim(title).length > 0
+      ? strTrim(title)
+      : "DM: " + peerLabel;
+    const resolvedSlug = !isNull(slug) && strTrim(slug).length > 0
+      ? strTrim(slug)
+      : "dm-" + resolvedRoomId;
+    const seq = allocChatCounter(ROOM_SEQ_KEY);
+    const createdNsec = nowNsec + seq;
+    const roomSpaceDid = spaceDid + ":room:" + resolvedRoomId;
 
-    const callerMemberKey = roomId + "\u0000" + callerDid;
-    RoomMembers.set(callerMemberKey, {
-      memberKey: callerMemberKey,
-      roomId,
-      principalDid: callerDid,
-      accessLevel: "OWNER",
-    });
-    const peerMemberKey = roomId + "\u0000" + counterpartDid;
-    RoomMembers.set(peerMemberKey, {
-      memberKey: peerMemberKey,
-      roomId,
-      principalDid: counterpartDid,
-      accessLevel: "OWNER",
-    });
+    Rooms.set(
+      resolvedRoomId,
+      {
+        roomId: resolvedRoomId,
+        roomSpaceDid,
+        roomCap,
+        slug: resolvedSlug,
+        title: resolvedTitle,
+        kind: "direct",
+        joinable: false,
+        requiresTeamOnly: false,
+        ownersMayObliterate: false,
+        ownerDid: callerDid,
+        createdAt: nowIso,
+        createdNsec,
+      },
+      0,
+    );
 
-    const catalogKey = callerDid + ":" + roomId;
+    const callerMemberKey = resolvedRoomId + ":" + callerDid;
+    RoomMembers.set(
+      callerMemberKey,
+      {
+        memberKey: callerMemberKey,
+        roomId: resolvedRoomId,
+        memberDid: callerDid,
+        accessLevel: "OWNER",
+        joinedAt: nowIso,
+        catalogState: "saved",
+      },
+      0,
+    );
+
+    const peerMemberKey = resolvedRoomId + ":" + cleanPeer;
+    RoomMembers.set(
+      peerMemberKey,
+      {
+        memberKey: peerMemberKey,
+        roomId: resolvedRoomId,
+        memberDid: cleanPeer,
+        accessLevel: "OWNER",
+        joinedAt: nowIso,
+        catalogState: "saved",
+      },
+      0,
+    );
+
+    const catalogKey = callerDid + ":" + resolvedRoomId;
     UserCatalog.set(
       catalogKey,
       {
         catalogKey,
-        principalDid: callerDid,
-        roomId,
+        ownerDid: callerDid,
+        roomId: resolvedRoomId,
         roomCap,
         state: "saved",
-        lastTitle: title,
+        lastTitle: resolvedTitle,
       },
-      2,
+      OWNER_PRIVATE_CONF,
     );
-    return roomId;
+    return resolvedRoomId;
   },
 );
 
-/** Writes `saved` / `archived` state into the caller's `.uhot` `UserCatalog`. */
-export const setCatalogState = defineHandler(
-  "setCatalogState",
-  {
-    params: [
-      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
-      { name: "roomId", kind: "utf8" },
-      { name: "roomCap", kind: "cap_read" },
-      { name: "state", kind: "utf8" },
-      { name: "lastTitle", kind: "utf8" },
-    ],
-    returnType: "utf8",
-    ownerKeyParam: "callerDid",
-  },
-  ({ callerDid, roomId, roomCap, state, lastTitle }) => {
-    const effectiveState = state === "archived" ? "archived" : "saved";
-    const catalogKey = callerDid + ":" + roomId;
-    UserCatalog.set(
-      catalogKey,
-      {
-        catalogKey,
-        principalDid: callerDid,
-        roomId,
-        roomCap,
-        state: effectiveState,
-        lastTitle,
-      },
-      2,
-    );
-    return catalogKey;
-  },
-);
-
-/** Sets or revokes a principal's `RoomMembers` access role inside `.wasm`. */
-export const configureRoomAccess = defineHandler(
-  "configureRoomAccess",
-  {
-    params: [
-      { name: "roomId", kind: "utf8" },
-      { name: "targetDid", kind: "utf8" },
-      { name: "accessLevel", kind: "utf8" },
-    ],
-    returnType: "utf8",
-  },
-  ({ roomId, targetDid, accessLevel }) => {
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const memberKey = roomId + "\u0000" + targetDid;
-    if (accessLevel === "NONE") {
-      if (RoomMembers.has(memberKey)) {
-        RoomMembers.delete(memberKey);
-      }
-      return "NONE";
-    }
-    RoomMembers.set(memberKey, {
-      memberKey,
-      roomId,
-      principalDid: targetDid,
-      accessLevel,
-    });
-    return accessLevel;
-  },
-);
-
-/** Joins a `joinable` group room (`WRITE` access + `.uhot` catalog entry). */
+/** Joins a joinable group room after verifying CFC clearance inside `.wasm`. */
 export const joinJoinableRoom = defineHandler(
   "joinJoinableRoom",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "roomId", kind: "utf8" },
-      { name: "callerHasTeamEng", kind: "bool" },
     ],
     returnType: "utf8",
   },
-  ({ callerDid, roomId, callerHasTeamEng }) => {
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
+  ({ callerDid, nowIso, roomId }) => {
+    const cleanRoomId = strTrim(roomId);
+    assert(Rooms.has(cleanRoomId), "ROOM_NOT_FOUND", "Room not found");
+    const room = Rooms.get(cleanRoomId);
     assert(
       room.joinable && room.kind !== "direct",
       "INVITE_ONLY",
       "Room is invite-only",
     );
-    if (room.requiresTeamEng) {
+    assert(
+      !room.requiresTeamOnly || callerHasClearance(TEAM_CONF),
+      "CFC_CLEARANCE_DENIED",
+      "Room requires team clearance",
+    );
+
+    const memberKey = cleanRoomId + ":" + callerDid;
+    if (RoomMembers.has(memberKey)) {
       assert(
-        callerHasTeamEng,
-        "TEAM_ENG_REQUIRED",
-        "Room requires TeamEng clearance",
+        RoomMembers.get(memberKey).accessLevel !== "REVOKED",
+        "ACCESS_REVOKED",
+        "Membership in this room was revoked",
+      );
+    } else if (room.requiresTeamOnly) {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: callerDid,
+          accessLevel: "WRITE",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        TEAM_CONF,
+      );
+    } else {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: callerDid,
+          accessLevel: "WRITE",
+          joinedAt: nowIso,
+          catalogState: "saved",
+        },
+        0,
       );
     }
-    const memberKey = roomId + "\u0000" + callerDid;
-    if (!RoomMembers.has(memberKey)) {
-      RoomMembers.set(memberKey, {
-        memberKey,
-        roomId,
-        principalDid: callerDid,
-        accessLevel: "WRITE",
-      });
-    }
-    const catalogKey = callerDid + ":" + roomId;
+
+    const catalogKey = callerDid + ":" + cleanRoomId;
     UserCatalog.set(
       catalogKey,
       {
         catalogKey,
-        principalDid: callerDid,
-        roomId,
+        ownerDid: callerDid,
+        roomId: cleanRoomId,
         roomCap: room.roomCap,
         state: "saved",
         lastTitle: room.title,
       },
-      2,
+      OWNER_PRIVATE_CONF,
     );
-    return roomId;
+    return cleanRoomId;
   },
 );
 
-/** Adds a member to a group room (`ChatAddMemberSurface` / `ChatAddMember`). */
+/** Adds a member to a group room after verifying `OWNER` access in `.wasm`. */
 export const addMember = defineHandler(
   "addMember",
   {
     params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "roomId", kind: "utf8" },
       { name: "targetDid", kind: "utf8" },
-      { name: "accessLevel", kind: "utf8" },
+      { name: "accessLevel", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
     trustedSurface: {
       surfaceId: CHAT_ADD_MEMBER_SURFACE,
       actionId: CHAT_ADD_MEMBER_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "OWNER",
-    },
   },
-  ({ roomId, targetDid, accessLevel }) => {
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
+  ({ callerDid, nowIso, roomId, targetDid, accessLevel }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanTarget = strTrim(targetDid);
+    assert(cleanTarget.length > 0, "EMPTY_MEMBER_DID", "Member DID required");
+    assert(Rooms.has(cleanRoomId), "ROOM_NOT_FOUND", "Room not found");
+
+    const callerMemberKey = cleanRoomId + ":" + callerDid;
+    assert(
+      RoomMembers.has(callerMemberKey) &&
+        RoomMembers.get(callerMemberKey).accessLevel === "OWNER",
+      "OWNER_REQUIRED",
+      "Only a room OWNER may add members",
+    );
+
+    const room = Rooms.get(cleanRoomId);
+    if (room.requiresTeamOnly) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Room requires team clearance",
+      );
+    }
     assert(
       room.kind !== "direct",
       "DIRECT_FIXED_PAIR",
-      "Direct chats have a fixed pair of participants.",
+      "Direct chats have a fixed pair of participants",
     );
-    const memberKey = roomId + "\u0000" + targetDid;
-    RoomMembers.set(memberKey, {
-      memberKey,
-      roomId,
-      principalDid: targetDid,
-      accessLevel,
-    });
+
+    const rawLevel = isNull(accessLevel) || strTrim(accessLevel).length === 0
+      ? "WRITE"
+      : strTrim(accessLevel);
+    assert(
+      rawLevel === "OWNER" || rawLevel === "WRITE" || rawLevel === "READ",
+      "INVALID_ACCESS_LEVEL",
+      "Access level must be OWNER, WRITE, or READ",
+    );
+
+    const memberKey = cleanRoomId + ":" + cleanTarget;
+    const prevCatalog = RoomMembers.has(memberKey)
+      ? RoomMembers.get(memberKey).catalogState
+      : "saved";
+
+    if (room.requiresTeamOnly) {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: cleanTarget,
+          accessLevel: rawLevel,
+          joinedAt: nowIso,
+          catalogState: prevCatalog,
+        },
+        TEAM_CONF,
+      );
+    } else {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: cleanTarget,
+          accessLevel: rawLevel,
+          joinedAt: nowIso,
+          catalogState: prevCatalog,
+        },
+        0,
+      );
+    }
     return memberKey;
   },
 );
 
-/** Retitles a room (`ChatRetitleSurface` / `ChatRetitle`). */
+/** Updates or revokes a principal's `RoomMembers` role after `OWNER` check. */
+export const configureRoomAccess = defineHandler(
+  "configureRoomAccess",
+  {
+    params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
+      { name: "roomId", kind: "utf8" },
+      { name: "targetDid", kind: "utf8" },
+      { name: "accessLevel", kind: "utf8" },
+    ],
+    returnType: "utf8",
+  },
+  ({ callerDid, nowIso, roomId, targetDid, accessLevel }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanTarget = strTrim(targetDid);
+    const cleanLevel = strTrim(accessLevel);
+    assert(Rooms.has(cleanRoomId), "ROOM_NOT_FOUND", "Room not found");
+
+    const callerMemberKey = cleanRoomId + ":" + callerDid;
+    assert(
+      RoomMembers.has(callerMemberKey) &&
+        RoomMembers.get(callerMemberKey).accessLevel === "OWNER",
+      "OWNER_REQUIRED",
+      "Only a room OWNER may configure room access",
+    );
+
+    const room = Rooms.get(cleanRoomId);
+    if (room.requiresTeamOnly) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Room requires team clearance",
+      );
+    }
+    assert(
+      room.kind !== "direct",
+      "DIRECT_FIXED_PAIR",
+      "Direct chats have a fixed pair of participants",
+    );
+    assert(
+      cleanLevel === "OWNER" ||
+        cleanLevel === "WRITE" ||
+        cleanLevel === "READ" ||
+        cleanLevel === "REVOKED" ||
+        cleanLevel === "NONE",
+      "INVALID_ACCESS_LEVEL",
+      "Access level must be OWNER, WRITE, READ, REVOKED, or NONE",
+    );
+
+    const storedLevel = cleanLevel === "NONE" ? "REVOKED" : cleanLevel;
+    const memberKey = cleanRoomId + ":" + cleanTarget;
+    const prevCatalog = RoomMembers.has(memberKey)
+      ? RoomMembers.get(memberKey).catalogState
+      : "saved";
+
+    if (room.requiresTeamOnly) {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: cleanTarget,
+          accessLevel: storedLevel,
+          joinedAt: nowIso,
+          catalogState: prevCatalog,
+        },
+        TEAM_CONF,
+      );
+    } else {
+      RoomMembers.set(
+        memberKey,
+        {
+          memberKey,
+          roomId: cleanRoomId,
+          memberDid: cleanTarget,
+          accessLevel: storedLevel,
+          joinedAt: nowIso,
+          catalogState: prevCatalog,
+        },
+        0,
+      );
+    }
+    return storedLevel;
+  },
+);
+
+/** Writes `"saved"` or `"archived"` into the caller's `.uhot` `UserCatalog`. */
+export const setCatalogState = defineHandler(
+  "setCatalogState",
+  {
+    params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "roomId", kind: "utf8" },
+      { name: "state", kind: "utf8" },
+      { name: "lastTitle", kind: "utf8", optional: true },
+    ],
+    returnType: "utf8",
+    ownerKeyParam: "callerDid",
+  },
+  ({ callerDid, roomId, state, lastTitle }) => {
+    const cleanRoomId = strTrim(roomId);
+    assert(Rooms.has(cleanRoomId), "ROOM_NOT_FOUND", "Room not found");
+    const room = Rooms.get(cleanRoomId);
+    if (room.requiresTeamOnly) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Room requires team clearance",
+      );
+    }
+
+    const effectiveState = strTrim(state) === "archived" ? "archived" : "saved";
+    const resolvedTitle = !isNull(lastTitle) && strTrim(lastTitle).length > 0
+      ? strTrim(lastTitle)
+      : room.title;
+    const catalogKey = callerDid + ":" + cleanRoomId;
+    UserCatalog.set(
+      catalogKey,
+      {
+        catalogKey,
+        ownerDid: callerDid,
+        roomId: cleanRoomId,
+        roomCap: room.roomCap,
+        state: effectiveState,
+        lastTitle: resolvedTitle,
+      },
+      OWNER_PRIVATE_CONF,
+    );
+
+    const memberKey = cleanRoomId + ":" + callerDid;
+    if (RoomMembers.has(memberKey)) {
+      const mem = RoomMembers.get(memberKey);
+      if (room.requiresTeamOnly) {
+        RoomMembers.set(
+          memberKey,
+          {
+            ...mem,
+            catalogState: effectiveState,
+          },
+          TEAM_CONF,
+        );
+      } else {
+        RoomMembers.set(
+          memberKey,
+          {
+            ...mem,
+            catalogState: effectiveState,
+          },
+          0,
+        );
+      }
+    }
+    return catalogKey;
+  },
+);
+
+/** Renames a room (`ChatRetitleSurface` / `ChatRetitle`) inside `.wasm`. */
 export const retitleRoom = defineHandler(
   "retitleRoom",
   {
@@ -551,57 +965,73 @@ export const retitleRoom = defineHandler(
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "roomId", kind: "utf8" },
       { name: "title", kind: "utf8" },
-      { name: "catalogState", kind: "utf8" },
     ],
     returnType: "utf8",
     trustedSurface: {
       surfaceId: CHAT_RETITLE_SURFACE,
       actionId: CHAT_RETITLE_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
   },
-  ({ callerDid, roomId, title, catalogState }) => {
+  ({ callerDid, roomId, title }) => {
+    const cleanRoomId = strTrim(roomId);
     const cleanTitle = strTrim(title);
     assert(
       cleanTitle.length > 0,
       "EMPTY_ROOM_TITLE",
       "Room title cannot be empty",
     );
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
-    Rooms.set(roomId, {
-      ...room,
-      title: cleanTitle,
-    });
-    const catalogKey = callerDid + ":" + roomId;
+    requireWriteAccess(cleanRoomId, callerDid);
+
+    const room = Rooms.get(cleanRoomId);
+    if (room.requiresTeamOnly) {
+      Rooms.set(
+        cleanRoomId,
+        {
+          ...room,
+          title: cleanTitle,
+        },
+        TEAM_CONF,
+      );
+    } else {
+      Rooms.set(
+        cleanRoomId,
+        {
+          ...room,
+          title: cleanTitle,
+        },
+        0,
+      );
+    }
+
+    const catalogKey = callerDid + ":" + cleanRoomId;
+    const prevState = UserCatalog.has(catalogKey)
+      ? UserCatalog.get(catalogKey).state
+      : "saved";
     UserCatalog.set(
       catalogKey,
       {
         catalogKey,
-        principalDid: callerDid,
-        roomId,
+        ownerDid: callerDid,
+        roomId: cleanRoomId,
         roomCap: room.roomCap,
-        state: catalogState === "archived" ? "archived" : "saved",
+        state: prevState,
         lastTitle: cleanTitle,
       },
-      2,
+      OWNER_PRIVATE_CONF,
     );
     return cleanTitle;
   },
 );
 
-/** Retitles a flat thread root (`ChatRetitleSurface` / `ChatRetitle`). */
+/** Renames a flat thread root (`ChatRetitleSurface` / `ChatRetitle`). */
 export const retitleThread = defineHandler(
   "retitleThread",
   {
     params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "roomId", kind: "utf8" },
-      { name: "threadRootCap", kind: "cap_read" },
+      { name: "threadRootId", kind: "utf8" },
       { name: "title", kind: "utf8" },
     ],
     returnType: "utf8",
@@ -609,73 +1039,84 @@ export const retitleThread = defineHandler(
       surfaceId: CHAT_RETITLE_SURFACE,
       actionId: CHAT_RETITLE_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
   },
-  ({ roomId, threadRootCap, title }) => {
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
-    assert(
-      capTargetSpace(threadRootCap) === room.roomSpaceDid,
-      "CROSS_SPACE_THREAD",
-      "That message isn't in this chat.",
-    );
-    const rootId = capHandleId(threadRootCap);
-    assert(
-      Messages.has(rootId),
-      "ROOT_NOT_FOUND",
-      "That message isn't in this chat.",
-    );
-    const rootMsg = Messages.get(rootId);
-    assert(
-      capHandleId(rootMsg.roomCap) === roomId,
-      "ROOT_WRONG_ROOM",
-      "That message isn't in this chat.",
-    );
-    assert(
-      isNull(rootMsg.threadRootCap),
-      "NESTED_THREAD_FORBIDDEN",
-      "That message is in a thread, so it can't start one.",
-    );
+  ({ callerDid, nowIso, roomId, threadRootId, title }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanRootId = strTrim(threadRootId);
     const cleanTitle = strTrim(title);
     assert(
       cleanTitle.length > 0,
       "EMPTY_THREAD_TITLE",
-      "A thread's title needs some text.",
+      "Thread title cannot be empty",
     );
-    const threadKey = roomId + ":" + rootId;
-    ThreadInfo.set(threadKey, {
-      threadKey,
-      roomId,
-      rootCap: threadRootCap,
-      title: cleanTitle,
-    });
+    requireWriteAccess(cleanRoomId, callerDid);
+
+    assert(
+      Messages.has(cleanRootId),
+      "ROOT_NOT_FOUND",
+      "Thread root message not found",
+    );
+    const rootMsg = Messages.get(cleanRootId);
+    assert(
+      rootMsg.roomId === cleanRoomId,
+      "ROOT_WRONG_ROOM",
+      "Thread root belongs to a different room",
+    );
+    assert(
+      rootMsg.threadRootId.length === 0,
+      "NESTED_THREAD_FORBIDDEN",
+      "Nested threads are not permitted",
+    );
+
+    const room = Rooms.get(cleanRoomId);
+    const threadKey = cleanRoomId + ":" + cleanRootId;
+    if (room.requiresTeamOnly) {
+      ThreadMeta.set(
+        threadKey,
+        {
+          threadKey,
+          roomId: cleanRoomId,
+          threadRootId: cleanRootId,
+          title: cleanTitle,
+          updatedByDid: callerDid,
+          updatedAtIso: nowIso,
+        },
+        TEAM_CONF,
+      );
+    } else {
+      ThreadMeta.set(
+        threadKey,
+        {
+          threadKey,
+          roomId: cleanRoomId,
+          threadRootId: cleanRootId,
+          title: cleanTitle,
+          updatedByDid: callerDid,
+          updatedAtIso: nowIso,
+        },
+        0,
+      );
+    }
     return cleanTitle;
   },
 );
 
-/** Sends a message (`ChatSendSurface` / `ChatSend`) with `checkedReply` in `.wasm`. */
+/** Sends a main-stream or flat-thread message (`ChatSendSurface` / `ChatSend`). */
 export const sendMessage = defineHandler(
   "sendMessage",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "roomId", kind: "utf8" },
       { name: "body", kind: "utf8" },
-      { name: "authorProfileId", kind: "utf8" },
-      { name: "authorProfileCap", kind: "cap_read" },
-      { name: "attachmentsJson", kind: "utf8" },
-      { name: "hasAttachment", kind: "bool" },
-      { name: "sentAtNsec", kind: "i64" },
-      { name: "alsoToMain", kind: "bool" },
-      { name: "quotesCap", kind: "cap_read", optional: true },
-      { name: "threadRootCap", kind: "cap_read", optional: true },
+      { name: "quotesMsgId", kind: "utf8", optional: true },
+      { name: "threadRootId", kind: "utf8", optional: true },
+      { name: "alsoToMain", kind: "bool", optional: true },
       { name: "threadTitle", kind: "utf8", optional: true },
-      { name: "seedCap", kind: "cap_read", optional: true },
+      { name: "messageId", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
     maxFuel: 45_000,
@@ -683,227 +1124,207 @@ export const sendMessage = defineHandler(
       surfaceId: CHAT_SEND_SURFACE,
       actionId: CHAT_SEND_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
   },
   ({
     callerDid,
+    spaceDid,
+    nowNsec,
+    nowIso,
     roomId,
     body,
-    authorProfileId,
-    authorProfileCap,
-    attachmentsJson,
-    hasAttachment,
-    sentAtNsec,
+    quotesMsgId,
+    threadRootId,
     alsoToMain,
-    quotesCap,
-    threadRootCap,
     threadTitle,
-    seedCap,
+    messageId,
   }) => {
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
-    const expectedSpaceDid = room.roomSpaceDid;
-
+    const cleanRoomId = strTrim(roomId);
     const cleanBody = strTrim(body);
     assert(
-      cleanBody.length > 0 || hasAttachment,
+      cleanBody.length > 0,
       "EMPTY_MESSAGE",
-      "A message needs some text or an attachment.",
+      "Message body cannot be empty",
     );
+    requireWriteAccess(cleanRoomId, callerDid);
 
-    if (!isNull(threadRootCap)) {
+    const room = Rooms.get(cleanRoomId);
+    const cleanRootId = isNull(threadRootId) ? "" : strTrim(threadRootId);
+    const cleanQuoteId = isNull(quotesMsgId) ? "" : strTrim(quotesMsgId);
+
+    if (cleanRootId.length > 0) {
       assert(
-        capTargetSpace(threadRootCap) === expectedSpaceDid,
-        "CROSS_SPACE_THREAD",
-        "That message isn't in this chat.",
-      );
-      const rootId = capHandleId(threadRootCap);
-      assert(
-        Messages.has(rootId),
+        Messages.has(cleanRootId),
         "ROOT_NOT_FOUND",
-        "That message isn't in this chat.",
+        "Thread root message not found",
       );
-      const parentRow = Messages.get(rootId);
+      const parentRow = Messages.get(cleanRootId);
       assert(
-        capHandleId(parentRow.roomCap) === roomId,
+        parentRow.roomId === cleanRoomId,
         "ROOT_WRONG_ROOM",
-        "That message isn't in this chat.",
+        "Thread root belongs to a different room",
       );
       assert(
-        isNull(parentRow.threadRootCap),
+        parentRow.threadRootId.length === 0,
         "NESTED_THREAD_FORBIDDEN",
-        "That message is in a thread, so it can't start one.",
+        "Nested threads are not permitted",
       );
     }
 
-    if (!isNull(quotesCap)) {
+    if (cleanQuoteId.length > 0) {
       assert(
-        capTargetSpace(quotesCap) === expectedSpaceDid,
-        "CROSS_SPACE_QUOTE",
-        "That message isn't in this chat.",
-      );
-      const quoteId = capHandleId(quotesCap);
-      assert(
-        Messages.has(quoteId),
+        Messages.has(cleanQuoteId),
         "QUOTE_NOT_FOUND",
-        "That message isn't in this chat.",
+        "Quoted message not found",
       );
-      const quoteRow = Messages.get(quoteId);
+      const quoteRow = Messages.get(cleanQuoteId);
       assert(
-        capHandleId(quoteRow.roomCap) === roomId,
+        quoteRow.roomId === cleanRoomId,
         "QUOTE_WRONG_ROOM",
-        "That message isn't in this chat.",
+        "Quoted message belongs to a different room",
       );
-
-      if (!isNull(threadRootCap)) {
-        let sameThread = capEq(quotesCap, threadRootCap);
-        if (!sameThread && !isNull(quoteRow.threadRootCap)) {
-          sameThread = capEq(quoteRow.threadRootCap, threadRootCap);
-        }
+      if (cleanRootId.length > 0) {
         assert(
-          sameThread,
+          cleanQuoteId === cleanRootId || quoteRow.threadRootId === cleanRootId,
           "QUOTE_OUTSIDE_THREAD",
-          "A reply in a thread can quote only a message of that thread.",
+          "Thread replies may only quote messages in the same thread",
         );
       } else {
         assert(
           quoteRow.shownIn !== "thread",
           "QUOTE_THREAD_ONLY_IN_MAIN",
-          "A reply in the conversation can quote only a message shown there.",
+          "Main stream messages cannot quote thread-only replies",
         );
       }
     }
 
-    if (!isNull(threadTitle)) {
+    if (!isNull(threadTitle) && strTrim(threadTitle).length > 0) {
       assert(
-        !isNull(threadRootCap),
+        cleanRootId.length > 0,
         "THREAD_TITLE_WITHOUT_THREAD",
-        "Only a send in a thread can give the thread a title.",
+        "Only a thread reply can initialize a thread title",
       );
       const cleanThreadTitle = strTrim(threadTitle);
+      const threadKey = cleanRoomId + ":" + cleanRootId;
       assert(
-        cleanThreadTitle.length > 0,
-        "EMPTY_THREAD_TITLE",
-        "A thread's title needs some text.",
+        !ThreadMeta.has(threadKey),
+        "THREAD_ALREADY_TITLED",
+        "Thread already has an explicit title; use retitleThread instead",
       );
-      if (!isNull(threadRootCap)) {
-        const threadKey = roomId + ":" + capHandleId(threadRootCap);
-        assert(
-          !ThreadInfo.has(threadKey),
-          "THREAD_ALREADY_TITLED",
-          "This thread has a title already; rename it instead.",
-        );
-        ThreadInfo.set(threadKey, {
+      if (room.requiresTeamOnly) {
+        ThreadMeta.set(
           threadKey,
-          roomId,
-          rootCap: threadRootCap,
-          title: cleanThreadTitle,
-        });
-      }
-    }
-
-    let msgCap: CapHandle<"read" | "write"> = mintCap(
-      expectedSpaceDid,
-      "msg",
-      "read",
-    );
-    if (!isNull(seedCap)) {
-      msgCap = seedCap;
-    }
-    const msgId = capHandleId(msgCap);
-
-    let shownIn = "main";
-    if (!isNull(threadRootCap)) {
-      shownIn = alsoToMain ? "both" : "thread";
-    }
-
-    const topicMentions = regexExtractAll(cleanBody, CHAT_TOP_MENTION_NFA);
-
-    if (!isNull(quotesCap)) {
-      const qCap = quotesCap;
-      if (!isNull(threadRootCap)) {
-        const tCap = threadRootCap;
-        Messages.set(msgId, {
-          msgId,
-          roomId,
-          roomCap: room.roomCap,
-          msgCap,
-          authorDid: callerDid,
-          authorProfileId,
-          authorProfileCap,
-          body: cleanBody,
-          sentAtNsec,
-          editedAtNsec: null,
-          quotesCap: qCap,
-          threadRootCap: tCap,
-          shownIn,
-          topicMentions,
-          attachmentsJson,
-        });
+          {
+            threadKey,
+            roomId: cleanRoomId,
+            threadRootId: cleanRootId,
+            title: cleanThreadTitle,
+            updatedByDid: callerDid,
+            updatedAtIso: nowIso,
+          },
+          TEAM_CONF,
+        );
       } else {
-        Messages.set(msgId, {
-          msgId,
-          roomId,
+        ThreadMeta.set(
+          threadKey,
+          {
+            threadKey,
+            roomId: cleanRoomId,
+            threadRootId: cleanRootId,
+            title: cleanThreadTitle,
+            updatedByDid: callerDid,
+            updatedAtIso: nowIso,
+          },
+          0,
+        );
+      }
+    }
+
+    const msgCap = mintCap(spaceDid, "msg", "read");
+    const resolvedMsgId = !isNull(messageId) && strTrim(messageId).length > 0
+      ? strTrim(messageId)
+      : capHandleId(msgCap);
+    assert(
+      !Messages.has(resolvedMsgId),
+      "DUPLICATE_MESSAGE_ID",
+      "Message ID already exists",
+    );
+
+    const authorName = WishedProfiles.has(callerDid) &&
+        strTrim(WishedProfiles.get(callerDid).name).length > 0
+      ? WishedProfiles.get(callerDid).name
+      : callerDid;
+    const broadcastToMain = !isNull(alsoToMain) && alsoToMain;
+    const shownIn = cleanRootId.length > 0
+      ? (broadcastToMain ? "both" : "thread")
+      : "main";
+    const seq = allocChatCounter(MSG_SEQ_KEY);
+    const sentAtNsec = nowNsec + seq;
+    const topicMentions = regexExtractAll(cleanBody, "top/[1-9][0-9]*");
+
+    if (room.requiresTeamOnly) {
+      ReactionTargets.set(
+        resolvedMsgId,
+        {
+          msgId: resolvedMsgId,
+          msgCap,
+        },
+        TEAM_CONF,
+      );
+      Messages.set(
+        resolvedMsgId,
+        {
+          msgId: resolvedMsgId,
+          roomId: cleanRoomId,
           roomCap: room.roomCap,
           msgCap,
           authorDid: callerDid,
-          authorProfileId,
-          authorProfileCap,
+          authorName,
           body: cleanBody,
+          isDeleted: false,
+          isObliterated: false,
+          sentAtIso: nowIso,
           sentAtNsec,
-          editedAtNsec: null,
-          quotesCap: qCap,
-          threadRootCap: null,
+          editedAtNsec: 0,
+          quotesMsgId: cleanQuoteId,
+          threadRootId: cleanRootId,
           shownIn,
           topicMentions,
-          attachmentsJson,
-        });
-      }
-    } else if (!isNull(threadRootCap)) {
-      const tCap = threadRootCap;
-      Messages.set(msgId, {
-        msgId,
-        roomId,
-        roomCap: room.roomCap,
-        msgCap,
-        authorDid: callerDid,
-        authorProfileId,
-        authorProfileCap,
-        body: cleanBody,
-        sentAtNsec,
-        editedAtNsec: null,
-        quotesCap: null,
-        threadRootCap: tCap,
-        shownIn,
-        topicMentions,
-        attachmentsJson,
-      });
+        },
+        TEAM_CONF,
+      );
     } else {
-      Messages.set(msgId, {
-        msgId,
-        roomId,
-        roomCap: room.roomCap,
-        msgCap,
-        authorDid: callerDid,
-        authorProfileId,
-        authorProfileCap,
-        body: cleanBody,
-        sentAtNsec,
-        editedAtNsec: null,
-        quotesCap: null,
-        threadRootCap: null,
-        shownIn,
-        topicMentions,
-        attachmentsJson,
-      });
+      ReactionTargets.set(
+        resolvedMsgId,
+        {
+          msgId: resolvedMsgId,
+          msgCap,
+        },
+        0,
+      );
+      Messages.set(
+        resolvedMsgId,
+        {
+          msgId: resolvedMsgId,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          msgCap,
+          authorDid: callerDid,
+          authorName,
+          body: cleanBody,
+          isDeleted: false,
+          isObliterated: false,
+          sentAtIso: nowIso,
+          sentAtNsec,
+          editedAtNsec: 0,
+          quotesMsgId: cleanQuoteId,
+          threadRootId: cleanRootId,
+          shownIn,
+          topicMentions,
+        },
+        0,
+      );
     }
-
-    return msgId;
+    return resolvedMsgId;
   },
 );
 
@@ -912,10 +1333,11 @@ export const editMessage = defineHandler(
   "editMessage",
   {
     params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
       { name: "roomId", kind: "utf8" },
       { name: "messageId", kind: "utf8" },
       { name: "newBody", kind: "utf8" },
-      { name: "editedAtNsec", kind: "i64" },
     ],
     returnType: "utf8",
     maxFuel: 35_000,
@@ -923,110 +1345,78 @@ export const editMessage = defineHandler(
       surfaceId: CHAT_EDIT_SURFACE,
       actionId: CHAT_EDIT_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
     authoredByTupleChecks: [{ relation: Messages, keyParam: "messageId" }],
   },
-  ({ roomId, messageId, newBody, editedAtNsec }) => {
-    assert(
-      Messages.has(messageId),
-      "MSG_NOT_FOUND",
-      "That message isn't in this chat.",
-    );
-    const msg = Messages.get(messageId);
-    assert(
-      capHandleId(msg.roomCap) === roomId,
-      "MSG_WRONG_ROOM",
-      "That message isn't in this chat.",
-    );
-    assert(
-      !isNull(msg.body),
-      "MSG_DELETED",
-      "That message was deleted.",
-    );
-    assert(
-      !isNull(msg.authorProfileId) && !isNull(msg.authorProfileCap),
-      "MSG_REMOVED",
-      "That message was deleted.",
-    );
+  ({ callerDid, nowNsec, roomId, messageId, newBody }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanMsgId = strTrim(messageId);
     const cleanBody = strTrim(newBody);
     assert(
       cleanBody.length > 0,
       "EMPTY_MESSAGE",
-      "A message needs some text.",
+      "Edited message body cannot be empty",
+    );
+    requireWriteAccess(cleanRoomId, callerDid);
+
+    assert(Messages.has(cleanMsgId), "MSG_NOT_FOUND", "Message not found");
+    const msg = Messages.get(cleanMsgId);
+    assert(
+      msg.roomId === cleanRoomId,
+      "MSG_WRONG_ROOM",
+      "Message belongs to a different room",
+    );
+    assert(
+      !msg.isDeleted && !msg.isObliterated,
+      "MSG_DELETED",
+      "Cannot edit a deleted or obliterated message",
+    );
+    assert(
+      Messages.authorOf(cleanMsgId) === callerDid &&
+        msg.authorDid === callerDid,
+      "AUTHOR_REQUIRED",
+      "Only the message author may edit a message",
     );
 
-    const profId = msg.authorProfileId;
-    const profCap = msg.authorProfileCap;
-    const topicMentions = regexExtractAll(cleanBody, CHAT_TOP_MENTION_NFA);
+    const room = Rooms.get(cleanRoomId);
+    const editedAtNsec = nowNsec + allocChatCounter(MSG_SEQ_KEY);
+    const topicMentions = regexExtractAll(cleanBody, "top/[1-9][0-9]*");
 
-    if (!isNull(msg.quotesCap)) {
-      const qCap = msg.quotesCap;
-      if (!isNull(msg.threadRootCap)) {
-        const tCap = msg.threadRootCap;
-        Messages.set(messageId, {
+    if (room.requiresTeamOnly) {
+      Messages.set(
+        cleanMsgId,
+        {
           ...msg,
-          authorProfileId: profId,
-          authorProfileCap: profCap,
           body: cleanBody,
           editedAtNsec,
-          quotesCap: qCap,
-          threadRootCap: tCap,
           topicMentions,
-        });
-      } else {
-        Messages.set(messageId, {
-          ...msg,
-          authorProfileId: profId,
-          authorProfileCap: profCap,
-          body: cleanBody,
-          editedAtNsec,
-          quotesCap: qCap,
-          threadRootCap: null,
-          topicMentions,
-        });
-      }
-    } else if (!isNull(msg.threadRootCap)) {
-      const tCap = msg.threadRootCap;
-      Messages.set(messageId, {
-        ...msg,
-        authorProfileId: profId,
-        authorProfileCap: profCap,
-        body: cleanBody,
-        editedAtNsec,
-        quotesCap: null,
-        threadRootCap: tCap,
-        topicMentions,
-      });
+        },
+        TEAM_CONF,
+      );
     } else {
-      Messages.set(messageId, {
-        ...msg,
-        authorProfileId: profId,
-        authorProfileCap: profCap,
-        body: cleanBody,
-        editedAtNsec,
-        quotesCap: null,
-        threadRootCap: null,
-        topicMentions,
-      });
+      Messages.set(
+        cleanMsgId,
+        {
+          ...msg,
+          body: cleanBody,
+          editedAtNsec,
+          topicMentions,
+        },
+        0,
+      );
     }
-
-    return messageId;
+    return cleanMsgId;
   },
 );
 
-/** Soft-deletes a message (`ChatDeleteSurface` / `ChatDelete`) keeping author. */
+/** Soft-deletes a live message (`ChatDeleteSurface` / `ChatDelete`). */
 export const deleteMessage = defineHandler(
   "deleteMessage",
   {
     params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
       { name: "roomId", kind: "utf8" },
       { name: "messageId", kind: "utf8" },
-      { name: "editedAtNsec", kind: "i64" },
     ],
     returnType: "utf8",
     maxFuel: 35_000,
@@ -1034,104 +1424,77 @@ export const deleteMessage = defineHandler(
       surfaceId: CHAT_DELETE_SURFACE,
       actionId: CHAT_DELETE_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
     authoredByTupleChecks: [{ relation: Messages, keyParam: "messageId" }],
   },
-  ({ roomId, messageId, editedAtNsec }) => {
+  ({ callerDid, nowNsec, roomId, messageId }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanMsgId = strTrim(messageId);
+    requireWriteAccess(cleanRoomId, callerDid);
+
+    assert(Messages.has(cleanMsgId), "MSG_NOT_FOUND", "Message not found");
+    const msg = Messages.get(cleanMsgId);
     assert(
-      Messages.has(messageId),
-      "MSG_NOT_FOUND",
-      "That message isn't in this chat.",
-    );
-    const msg = Messages.get(messageId);
-    assert(
-      capHandleId(msg.roomCap) === roomId,
+      msg.roomId === cleanRoomId,
       "MSG_WRONG_ROOM",
-      "That message isn't in this chat.",
+      "Message belongs to a different room",
     );
     assert(
-      !isNull(msg.body),
+      !msg.isDeleted && !msg.isObliterated,
       "MSG_DELETED",
-      "That message was deleted.",
+      "Message was already deleted",
     );
     assert(
-      !isNull(msg.authorProfileId) && !isNull(msg.authorProfileCap),
-      "MSG_REMOVED",
-      "That message was deleted.",
+      Messages.authorOf(cleanMsgId) === callerDid &&
+        msg.authorDid === callerDid,
+      "AUTHOR_REQUIRED",
+      "Only the message author may delete a message",
     );
 
-    const profId = msg.authorProfileId;
-    const profCap = msg.authorProfileCap;
+    const room = Rooms.get(cleanRoomId);
+    const editedAtNsec = nowNsec + allocChatCounter(MSG_SEQ_KEY);
 
-    if (!isNull(msg.quotesCap)) {
-      const qCap = msg.quotesCap;
-      if (!isNull(msg.threadRootCap)) {
-        const tCap = msg.threadRootCap;
-        Messages.set(messageId, {
+    if (room.requiresTeamOnly) {
+      Messages.set(
+        cleanMsgId,
+        {
           ...msg,
-          authorProfileId: profId,
-          authorProfileCap: profCap,
-          body: null,
+          body: "",
+          isDeleted: true,
           editedAtNsec,
-          quotesCap: qCap,
-          threadRootCap: tCap,
-          attachmentsJson: "[]",
-        });
-      } else {
-        Messages.set(messageId, {
-          ...msg,
-          authorProfileId: profId,
-          authorProfileCap: profCap,
-          body: null,
-          editedAtNsec,
-          quotesCap: qCap,
-          threadRootCap: null,
-          attachmentsJson: "[]",
-        });
-      }
-    } else if (!isNull(msg.threadRootCap)) {
-      const tCap = msg.threadRootCap;
-      Messages.set(messageId, {
-        ...msg,
-        authorProfileId: profId,
-        authorProfileCap: profCap,
-        body: null,
-        editedAtNsec,
-        quotesCap: null,
-        threadRootCap: tCap,
-        attachmentsJson: "[]",
-      });
+          topicMentions: "",
+        },
+        TEAM_CONF,
+      );
     } else {
-      Messages.set(messageId, {
-        ...msg,
-        authorProfileId: profId,
-        authorProfileCap: profCap,
-        body: null,
-        editedAtNsec,
-        quotesCap: null,
-        threadRootCap: null,
-        attachmentsJson: "[]",
-      });
+      Messages.set(
+        cleanMsgId,
+        {
+          ...msg,
+          body: "",
+          isDeleted: true,
+          editedAtNsec,
+          topicMentions: "",
+        },
+        0,
+      );
     }
-
-    return messageId;
+    return cleanMsgId;
   },
 );
 
-/** Obliterates a message (`ChatObliterateSurface` / `ChatObliterate`) in `.wasm`. */
+/**
+ * Obliterates a message (`ChatObliterateSurface` / `ChatObliterate`): in 1:1
+ * DMs only the author may obliterate; in group rooms only an `OWNER` may
+ * obliterate when `ownersMayObliterate` is enabled.
+ */
 export const obliterateMessage = defineHandler(
   "obliterateMessage",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
       { name: "roomId", kind: "utf8" },
       { name: "messageId", kind: "utf8" },
-      { name: "editedAtNsec", kind: "i64" },
     ],
     returnType: "utf8",
     maxFuel: 35_000,
@@ -1139,107 +1502,197 @@ export const obliterateMessage = defineHandler(
       surfaceId: CHAT_OBLITERATE_SURFACE,
       actionId: CHAT_OBLITERATE_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
   },
-  ({ callerDid, roomId, messageId, editedAtNsec }) => {
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
-    const memberKey = roomId + "\u0000" + callerDid;
-    assert(
-      RoomMembers.has(memberKey),
-      "NOT_A_MEMBER",
-      "Only an owner of this chat can remove a message.",
-    );
-    const member = RoomMembers.get(memberKey);
+  ({ callerDid, nowNsec, roomId, messageId }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanMsgId = strTrim(messageId);
+    requireWriteAccess(cleanRoomId, callerDid);
 
+    const room = Rooms.get(cleanRoomId);
+    assert(Messages.has(cleanMsgId), "MSG_NOT_FOUND", "Message not found");
+    const msg = Messages.get(cleanMsgId);
     assert(
-      Messages.has(messageId),
-      "MSG_NOT_FOUND",
-      "That message isn't in this chat.",
-    );
-    const msg = Messages.get(messageId);
-    assert(
-      capHandleId(msg.roomCap) === roomId,
+      msg.roomId === cleanRoomId,
       "MSG_WRONG_ROOM",
-      "That message isn't in this chat.",
+      "Message belongs to a different room",
     );
     assert(
-      !isNull(msg.authorProfileId),
+      !msg.isObliterated,
       "ALREADY_OBLITERATED",
-      "That message was already removed.",
+      "Message was already obliterated",
     );
 
     if (room.kind === "direct") {
       assert(
-        msg.authorDid === callerDid,
+        Messages.authorOf(cleanMsgId) === callerDid &&
+          msg.authorDid === callerDid,
         "DIRECT_OBLITERATE_AUTHOR_ONLY",
-        "Only its author can remove a message in this chat.",
+        "Only the author may obliterate a message in a 1:1 direct chat",
       );
     } else {
+      const callerMemberKey = cleanRoomId + ":" + callerDid;
       assert(
-        member.accessLevel === "OWNER" && room.ownersMayObliterate,
+        RoomMembers.has(callerMemberKey) &&
+          RoomMembers.get(callerMemberKey).accessLevel === "OWNER" &&
+          room.ownersMayObliterate,
         "GROUP_OBLITERATE_OWNER_ONLY",
-        "Only an owner of this chat can remove a message.",
+        "Only a group room OWNER may obliterate a message",
       );
     }
 
-    if (!isNull(msg.quotesCap)) {
-      const qCap = msg.quotesCap;
-      if (!isNull(msg.threadRootCap)) {
-        const tCap = msg.threadRootCap;
-        Messages.set(messageId, {
+    const editedAtNsec = nowNsec + allocChatCounter(MSG_SEQ_KEY);
+    if (room.requiresTeamOnly) {
+      Messages.set(
+        cleanMsgId,
+        {
           ...msg,
-          authorProfileId: null,
-          authorProfileCap: null,
-          body: null,
+          authorName: "",
+          body: "",
+          isDeleted: true,
+          isObliterated: true,
           editedAtNsec,
-          quotesCap: qCap,
-          threadRootCap: tCap,
-          attachmentsJson: "[]",
-        });
-      } else {
-        Messages.set(messageId, {
-          ...msg,
-          authorProfileId: null,
-          authorProfileCap: null,
-          body: null,
-          editedAtNsec,
-          quotesCap: qCap,
-          threadRootCap: null,
-          attachmentsJson: "[]",
-        });
-      }
-    } else if (!isNull(msg.threadRootCap)) {
-      const tCap = msg.threadRootCap;
-      Messages.set(messageId, {
-        ...msg,
-        authorProfileId: null,
-        authorProfileCap: null,
-        body: null,
-        editedAtNsec,
-        quotesCap: null,
-        threadRootCap: tCap,
-        attachmentsJson: "[]",
-      });
+          topicMentions: "",
+        },
+        TEAM_CONF,
+      );
     } else {
-      Messages.set(messageId, {
-        ...msg,
-        authorProfileId: null,
-        authorProfileCap: null,
-        body: null,
-        editedAtNsec,
-        quotesCap: null,
-        threadRootCap: null,
-        attachmentsJson: "[]",
-      });
+      Messages.set(
+        cleanMsgId,
+        {
+          ...msg,
+          authorName: "",
+          body: "",
+          isDeleted: true,
+          isObliterated: true,
+          editedAtNsec,
+          topicMentions: "",
+        },
+        0,
+      );
     }
+    return cleanMsgId;
+  },
+);
 
-    return messageId;
+/** Toggles a single-emoji stand-off reaction (`ChatReactSurface` / `ChatReact`). */
+export const toggleReaction = defineHandler(
+  "toggleReaction",
+  {
+    params: [
+      { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
+      { name: "roomId", kind: "utf8" },
+      { name: "messageId", kind: "utf8" },
+      { name: "emoji", kind: "utf8" },
+    ],
+    returnType: "utf8",
+    maxFuel: 35_000,
+    trustedSurface: {
+      surfaceId: CHAT_REACT_SURFACE,
+      actionId: CHAT_REACT_ACTION,
+    },
+  },
+  ({ callerDid, spaceDid, nowNsec, roomId, messageId, emoji }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanMsgId = strTrim(messageId);
+    const cleanEmoji = validateSingleEmoji(emoji);
+    requireWriteAccess(cleanRoomId, callerDid);
+
+    const room = Rooms.get(cleanRoomId);
+    assert(Messages.has(cleanMsgId), "MSG_NOT_FOUND", "Message not found");
+    const msg = Messages.get(cleanMsgId);
+    assert(
+      msg.roomId === cleanRoomId,
+      "MSG_WRONG_ROOM",
+      "Message belongs to a different room",
+    );
+    assert(
+      !msg.isDeleted && !msg.isObliterated,
+      "MSG_DELETED",
+      "Cannot react to a deleted or obliterated message",
+    );
+
+    const reactionId = "rx:" +
+      cleanRoomId +
+      ":" +
+      cleanMsgId +
+      ":" +
+      callerDid +
+      ":" +
+      cleanEmoji;
+
+    let result = reactionId;
+    if (Reactions.has(reactionId)) {
+      const existing = Reactions.get(reactionId);
+      assert(
+        existing.issuerDid === callerDid,
+        "REACTION_AUTHOR_ONLY",
+        "Only the reaction issuer may remove this reaction",
+      );
+      if (room.requiresTeamOnly) {
+        Reactions.delete(reactionId, TEAM_CONF);
+      } else {
+        Reactions.delete(reactionId, 0);
+      }
+      result = "removed";
+    } else {
+      const reactionCap = mintCap(spaceDid, "reaction", "read");
+      const sentAtNsec = nowNsec + allocChatCounter(RX_SEQ_KEY);
+      const payload = cleanEmoji + ":" + callerDid + ":" +
+        i64ToUtf8(sentAtNsec);
+
+      if (room.requiresTeamOnly) {
+        ReactionTargets.set(
+          cleanMsgId,
+          {
+            msgId: cleanMsgId,
+            msgCap: msg.msgCap,
+          },
+          TEAM_CONF,
+        );
+        Reactions.set(
+          reactionId,
+          {
+            reactionId,
+            subjectCap: reactionCap,
+            targetCap: msg.msgCap,
+            roomId: cleanRoomId,
+            targetMsgId: cleanMsgId,
+            emoji: cleanEmoji,
+            issuerDid: callerDid,
+            sentAtNsec,
+            payload,
+          },
+          TEAM_CONF,
+        );
+      } else {
+        ReactionTargets.set(
+          cleanMsgId,
+          {
+            msgId: cleanMsgId,
+            msgCap: msg.msgCap,
+          },
+          0,
+        );
+        Reactions.set(
+          reactionId,
+          {
+            reactionId,
+            subjectCap: reactionCap,
+            targetCap: msg.msgCap,
+            roomId: cleanRoomId,
+            targetMsgId: cleanMsgId,
+            emoji: cleanEmoji,
+            issuerDid: callerDid,
+            sentAtNsec,
+            payload,
+          },
+          0,
+        );
+      }
+    }
+    return result;
   },
 );
 
@@ -1249,99 +1702,113 @@ export const reactMessage = defineHandler(
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowNsec", kind: "i64", systemBinding: "nowNsec" },
       { name: "roomId", kind: "utf8" },
-      { name: "targetCap", kind: "cap_read" },
+      { name: "messageId", kind: "utf8" },
       { name: "emoji", kind: "utf8" },
-      { name: "authorProfileId", kind: "utf8" },
-      { name: "sentAtNsec", kind: "i64" },
-      { name: "seedCap", kind: "cap_read", optional: true },
+      { name: "reactionId", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
+    maxFuel: 35_000,
     trustedSurface: {
       surfaceId: CHAT_REACT_SURFACE,
       actionId: CHAT_REACT_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
   },
-  ({
-    callerDid,
-    roomId,
-    targetCap,
-    emoji,
-    authorProfileId,
-    sentAtNsec,
-    seedCap,
-  }) => {
+  ({ callerDid, spaceDid, nowNsec, roomId, messageId, emoji, reactionId }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanMsgId = strTrim(messageId);
+    const cleanEmoji = validateSingleEmoji(emoji);
+    requireWriteAccess(cleanRoomId, callerDid);
+
+    const room = Rooms.get(cleanRoomId);
+    assert(Messages.has(cleanMsgId), "MSG_NOT_FOUND", "Message not found");
+    const msg = Messages.get(cleanMsgId);
     assert(
-      isSingleEmoji(emoji),
-      "INVALID_EMOJI",
-      "A reaction is a single emoji.",
-    );
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
-    assert(
-      capTargetSpace(targetCap) === room.roomSpaceDid,
-      "CROSS_SPACE_REACTION",
-      "That message isn't in this chat.",
-    );
-    const targetMsgId = capHandleId(targetCap);
-    assert(
-      Messages.has(targetMsgId),
-      "MSG_NOT_FOUND",
-      "That message isn't in this chat.",
-    );
-    const targetMsg = Messages.get(targetMsgId);
-    assert(
-      capHandleId(targetMsg.roomCap) === roomId,
+      msg.roomId === cleanRoomId,
       "MSG_WRONG_ROOM",
-      "That message isn't in this chat.",
+      "Message belongs to a different room",
     );
     assert(
-      !isNull(targetMsg.body),
+      !msg.isDeleted && !msg.isObliterated,
       "MSG_DELETED",
-      "That message was deleted.",
+      "Cannot react to a deleted or obliterated message",
     );
 
-    let reactionCap: CapHandle<"read" | "write"> = mintCap(
-      room.roomSpaceDid,
-      "reaction",
-      "read",
-    );
-    if (!isNull(seedCap)) {
-      reactionCap = seedCap;
-    }
-    const reactionId = capHandleId(reactionCap);
-    const payload = reactionId +
-      REACTION_FIELD_SEP +
-      emoji +
-      REACTION_FIELD_SEP +
+    const defaultRxId = "rx:" +
+      cleanRoomId +
+      ":" +
+      cleanMsgId +
+      ":" +
       callerDid +
-      REACTION_FIELD_SEP +
-      authorProfileId +
-      REACTION_FIELD_SEP +
-      i64ToUtf8(sentAtNsec);
+      ":" +
+      cleanEmoji;
+    const resolvedRxId = !isNull(reactionId) && strTrim(reactionId).length > 0
+      ? strTrim(reactionId)
+      : defaultRxId;
+    if (Reactions.has(resolvedRxId)) {
+      assert(
+        Reactions.get(resolvedRxId).issuerDid === callerDid,
+        "DUPLICATE_REACTION_ID",
+        "Reaction ID belongs to another principal",
+      );
+    }
 
-    ReactionTargets.set(targetMsgId, {
-      msgId: targetMsgId,
-      msgCap: targetCap,
-    });
-    Reactions.set(reactionId, {
-      reactionId,
-      subjectCap: reactionCap,
-      targetCap,
-      roomSpaceDid: room.roomSpaceDid,
-      emoji,
-      authorProfileId,
-      sentAtNsec,
-      payload,
-      issuerDid: callerDid,
-    });
-    return reactionId;
+    const reactionCap = mintCap(spaceDid, "reaction", "read");
+    const sentAtNsec = nowNsec + allocChatCounter(RX_SEQ_KEY);
+    const payload = cleanEmoji + ":" + callerDid + ":" + i64ToUtf8(sentAtNsec);
+
+    if (room.requiresTeamOnly) {
+      ReactionTargets.set(
+        cleanMsgId,
+        {
+          msgId: cleanMsgId,
+          msgCap: msg.msgCap,
+        },
+        TEAM_CONF,
+      );
+      Reactions.set(
+        resolvedRxId,
+        {
+          reactionId: resolvedRxId,
+          subjectCap: reactionCap,
+          targetCap: msg.msgCap,
+          roomId: cleanRoomId,
+          targetMsgId: cleanMsgId,
+          emoji: cleanEmoji,
+          issuerDid: callerDid,
+          sentAtNsec,
+          payload,
+        },
+        TEAM_CONF,
+      );
+    } else {
+      ReactionTargets.set(
+        cleanMsgId,
+        {
+          msgId: cleanMsgId,
+          msgCap: msg.msgCap,
+        },
+        0,
+      );
+      Reactions.set(
+        resolvedRxId,
+        {
+          reactionId: resolvedRxId,
+          subjectCap: reactionCap,
+          targetCap: msg.msgCap,
+          roomId: cleanRoomId,
+          targetMsgId: cleanMsgId,
+          emoji: cleanEmoji,
+          issuerDid: callerDid,
+          sentAtNsec,
+          payload,
+        },
+        0,
+      );
+    }
+    return resolvedRxId;
   },
 );
 
@@ -1353,76 +1820,652 @@ export const unreactMessage = defineHandler(
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "roomId", kind: "utf8" },
       { name: "reactionId", kind: "utf8" },
-      { name: "reactionCap", kind: "cap_read", optional: true },
     ],
     returnType: "bool",
     trustedSurface: {
       surfaceId: CHAT_REACT_SURFACE,
       actionId: CHAT_UNREACT_ACTION,
     },
-    spaceAccessCheck: {
-      memberRelation: RoomMembers,
-      roomIdParam: "roomId",
-      accessSlot: "accessLevel",
-      minLevel: "WRITE",
-    },
     authoredByTupleChecks: [{ relation: Reactions, keyParam: "reactionId" }],
   },
-  ({ callerDid, roomId, reactionId, reactionCap }) => {
-    assert(Rooms.has(roomId), "ROOM_NOT_FOUND", "Room not found");
-    const room = Rooms.get(roomId);
-    if (!isNull(reactionCap)) {
-      assert(
-        capTargetSpace(reactionCap) === room.roomSpaceDid,
-        "CROSS_SPACE_REACTION",
-        "That reaction isn't in this chat.",
-      );
-    }
+  ({ callerDid, roomId, reactionId }) => {
+    const cleanRoomId = strTrim(roomId);
+    const cleanRxId = strTrim(reactionId);
+    requireWriteAccess(cleanRoomId, callerDid);
+
+    const room = Rooms.get(cleanRoomId);
     assert(
-      Reactions.has(reactionId),
+      Reactions.has(cleanRxId),
       "REACTION_NOT_FOUND",
-      "That reaction isn't in this chat.",
+      "Reaction not found",
     );
-    const rx = Reactions.get(reactionId);
+    const rx = Reactions.get(cleanRxId);
     assert(
-      rx.roomSpaceDid === room.roomSpaceDid,
+      rx.roomId === cleanRoomId,
       "REACTION_WRONG_ROOM",
-      "That reaction isn't in this chat.",
+      "Reaction belongs to a different room",
     );
     assert(
       rx.issuerDid === callerDid,
       "REACTION_AUTHOR_ONLY",
-      "Only the person who reacted can remove a reaction.",
+      "Only the person who reacted can remove a reaction",
     );
-    Reactions.delete(reactionId);
-    return true;
-  },
-);
 
-/** Deletes a reaction statement during tombstone cleanup by its issuer. */
-export const purgeReactionOnTombstone = defineHandler(
-  "purgeReactionOnTombstone",
-  {
-    params: [{ name: "reactionId", kind: "utf8" }],
-    returnType: "bool",
-    authoredByTupleChecks: [{ relation: Reactions, keyParam: "reactionId" }],
-  },
-  ({ reactionId }) => {
-    if (!Reactions.has(reactionId)) {
-      return false;
+    if (room.requiresTeamOnly) {
+      Reactions.delete(cleanRxId, TEAM_CONF);
+    } else {
+      Reactions.delete(cleanRxId, 0);
     }
-    Reactions.delete(reactionId);
     return true;
   },
 );
 
-/** Bounded `O(K)` room messages trailing window view (`K = 50`). */
-export const roomMessagesWindow = defineView(
-  "roomMessagesWindow",
-  scan(Messages).topK("sentAtNsec", "desc", 50),
+/**
+ * Viewer-scoped visible rooms view filtering by `effectiveAccessLevel` and
+ * `UserCatalog` state (`"saved"` vs `"archived"`).
+ */
+export const visibleRoomsView = defineView(
+  "visibleRoomsView",
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+      { name: "catalogFilter", kind: "utf8", optional: true },
+    ],
+  },
+  (env) =>
+    scan(Rooms)
+      .filter((r) => effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE")
+      .map((r) => ({
+        key: r.roomId,
+        roomId: r.roomId,
+        roomSpaceDid: r.roomSpaceDid,
+        slug: r.slug,
+        title: r.title,
+        kind: r.kind,
+        joinable: r.joinable,
+        requiresTeamOnly: r.requiresTeamOnly,
+        ownersMayObliterate: r.ownersMayObliterate,
+        ownerDid: r.ownerDid,
+        createdAt: r.createdAt,
+        createdNsec: r.createdNsec,
+        viewerCatalogKey: env.viewerDid + ":" + r.roomId,
+        viewerMemberKey: r.roomId + ":" + env.viewerDid,
+      }))
+      .leftJoin(UserCatalog, "viewerCatalogKey", "catalogKey", {
+        rightPrefix: "cat",
+      })
+      .leftJoin(RoomMembers, "viewerMemberKey", "memberKey", {
+        rightPrefix: "mem",
+      })
+      .filter((r) => {
+        const want = !isNull(env.catalogFilter) &&
+            env.catalogFilter === "archived"
+          ? "archived"
+          : "saved";
+        const resolvedState = r.catState.length > 0
+          ? r.catState
+          : r.memCatalogState.length > 0
+          ? r.memCatalogState
+          : "saved";
+        return resolvedState === want;
+      })
+      .map((r) => {
+        const accessLevel = effectiveAccessLevel(r.roomId, env.viewerDid);
+        const catalogState = r.catState.length > 0
+          ? r.catState
+          : r.memCatalogState.length > 0
+          ? r.memCatalogState
+          : "saved";
+        return {
+          roomId: r.roomId,
+          roomSpaceDid: r.roomSpaceDid,
+          slug: r.slug,
+          title: r.title,
+          kind: r.kind,
+          joinable: r.joinable,
+          requiresTeamOnly: r.requiresTeamOnly,
+          ownersMayObliterate: r.ownersMayObliterate,
+          ownerDid: r.ownerDid,
+          createdAt: r.createdAt,
+          createdNsec: r.createdNsec,
+          accessLevel,
+          canSend: accessLevel === "OWNER" || accessLevel === "WRITE",
+          isOwner: accessLevel === "OWNER",
+          catalogState,
+        };
+      })
+      .topK("createdNsec", "asc", 50),
 );
 
-/** Stand-off `Reactions` view per target message evaluated in `DemandIvmEngine`. */
+/** Selected room header metadata and viewer capability projection view. */
+export const selectedRoomView = defineView(
+  "selectedRoomView",
+  {
+    params: [
+      { name: "roomId", kind: "utf8" },
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  (env) =>
+    scan(Rooms)
+      .filter(
+        (r) =>
+          r.roomId === env.roomId &&
+          effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE",
+      )
+      .map((r) => ({
+        key: r.roomId,
+        roomId: r.roomId,
+        roomSpaceDid: r.roomSpaceDid,
+        slug: r.slug,
+        title: r.title,
+        kind: r.kind,
+        joinable: r.joinable,
+        requiresTeamOnly: r.requiresTeamOnly,
+        ownersMayObliterate: r.ownersMayObliterate,
+        ownerDid: r.ownerDid,
+        createdAt: r.createdAt,
+        createdNsec: r.createdNsec,
+        viewerCatalogKey: env.viewerDid + ":" + r.roomId,
+        viewerMemberKey: r.roomId + ":" + env.viewerDid,
+      }))
+      .leftJoin(UserCatalog, "viewerCatalogKey", "catalogKey", {
+        rightPrefix: "cat",
+      })
+      .leftJoin(RoomMembers, "viewerMemberKey", "memberKey", {
+        rightPrefix: "mem",
+      })
+      .map((r) => {
+        const accessLevel = effectiveAccessLevel(r.roomId, env.viewerDid);
+        const isExplicitMember = r.memMemberDid.length > 0 &&
+          r.memAccessLevel !== "REVOKED";
+        const catalogState = r.catState.length > 0
+          ? r.catState
+          : r.memCatalogState.length > 0
+          ? r.memCatalogState
+          : "saved";
+        return {
+          roomId: r.roomId,
+          roomSpaceDid: r.roomSpaceDid,
+          slug: r.slug,
+          title: r.title,
+          kind: r.kind,
+          joinable: r.joinable,
+          requiresTeamOnly: r.requiresTeamOnly,
+          ownersMayObliterate: r.ownersMayObliterate,
+          ownerDid: r.ownerDid,
+          createdAt: r.createdAt,
+          createdNsec: r.createdNsec,
+          accessLevel,
+          canSend: accessLevel === "OWNER" || accessLevel === "WRITE",
+          isOwner: accessLevel === "OWNER",
+          isExplicitMember,
+          canJoin: r.joinable && r.kind !== "direct" && !isExplicitMember,
+          catalogState,
+        };
+      })
+      .topK("createdNsec", "desc", 1),
+);
+
+/**
+ * Room participants view joined with `#profile` faces, projecting DID tail
+ * `shortDidMark` (`…<last6>`) and disambiguated duplicate names.
+ */
+export const roomParticipantsView = defineView(
+  "roomParticipantsView",
+  {
+    params: [{ name: "roomId", kind: "utf8" }],
+  },
+  (env) => {
+    const dupCounts = scan(RoomMembers)
+      .filter((m) => m.roomId === env.roomId && m.accessLevel !== "REVOKED")
+      .map((m) => {
+        const profName = WishedProfiles.has(m.memberDid)
+          ? WishedProfiles.get(m.memberDid).name
+          : "";
+        return {
+          key: m.memberKey,
+          name: strTrim(profName).length > 0 ? profName : m.memberDid,
+        };
+      })
+      .aggregate({
+        groupBy: ["name"],
+        measures: [{ name: "sameNameCount", kind: "count" }],
+      });
+
+    return scan(RoomMembers)
+      .filter((m) => m.roomId === env.roomId && m.accessLevel !== "REVOKED")
+      .leftJoin(WishedProfiles, "memberDid", "principalDid", {
+        rightPrefix: "prof",
+      })
+      .map((m) => {
+        const didLen = strGraphemeCount(m.memberDid);
+        const tailStart = didLen > 6 ? didLen - 6 : 0;
+        const shortDidMark = "…" +
+          strCodepointSlice(m.memberDid, tailStart, didLen);
+        const resolvedName = strTrim(m.profName).length > 0
+          ? m.profName
+          : m.memberDid;
+        return {
+          memberKey: m.memberKey,
+          roomId: m.roomId,
+          memberDid: m.memberDid,
+          name: resolvedName,
+          avatar: strTrim(m.profAvatar).length > 0 ? m.profAvatar : "💬",
+          accessLevel: m.accessLevel,
+          isOwner: m.accessLevel === "OWNER",
+          joinedAt: m.joinedAt,
+          shortDidMark,
+        };
+      })
+      .leftJoin(dupCounts, "name", "name", { rightPrefix: "dup" })
+      .map((m) => ({
+        memberKey: m.memberKey,
+        roomId: m.roomId,
+        memberDid: m.memberDid,
+        name: m.name,
+        displayName: m.dupSameNameCount > 1
+          ? m.name + " " + m.shortDidMark
+          : m.name,
+        hasDuplicateName: m.dupSameNameCount > 1,
+        avatar: m.avatar,
+        accessLevel: m.accessLevel,
+        isOwner: m.isOwner,
+        joinedAt: m.joinedAt,
+        shortDidMark: m.shortDidMark,
+      }))
+      .topK("memberKey", "asc", 100);
+  },
+);
+
+/**
+ * Room-scoped main conversation stream view (`m.shownIn !== "thread"`) joining
+ * live `#profile` faces, duplicate-name `…<last6>` marks, quoted previews,
+ * thread reply counts, 50-codepoint fallback thread titles, deduplicated emoji
+ * reaction tallies, and per-message viewer rights inside `.wasm`.
+ */
+export const roomMainMessagesView = defineView(
+  "roomMainMessagesView",
+  {
+    params: [
+      { name: "roomId", kind: "utf8" },
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  (env) => {
+    const memberNames = scan(RoomMembers)
+      .filter((m) => m.roomId === env.roomId && m.accessLevel !== "REVOKED")
+      .map((m) => {
+        const profName = WishedProfiles.has(m.memberDid)
+          ? WishedProfiles.get(m.memberDid).name
+          : "";
+        return {
+          key: m.memberKey,
+          baseName: strTrim(profName).length > 0 ? profName : m.memberDid,
+        };
+      })
+      .aggregate({
+        groupBy: ["baseName"],
+        measures: [{ name: "sameNameCount", kind: "count" }],
+      });
+
+    const replyStats = scan(Messages)
+      .filter((t) => t.threadRootId.length > 0 && t.roomId === env.roomId)
+      .aggregate({
+        groupBy: ["threadRootId"],
+        measures: [
+          { name: "replyCount", kind: "count" },
+          {
+            name: "latestReplyNsecRaw",
+            kind: "max_i64",
+            valueColumn: "sentAtNsec",
+          },
+        ],
+      })
+      .map((s) => ({
+        threadRootId: s.threadRootId,
+        replyCount: s.replyCount,
+        latestReplyNsec: isNull(s.latestReplyNsecRaw)
+          ? 0
+          : s.latestReplyNsecRaw,
+      }));
+
+    const dedupReactions = scan(Reactions)
+      .filter((rx) => rx.roomId === env.roomId)
+      .map((rx) => ({
+        key: rx.reactionId,
+        targetMsgId: rx.targetMsgId,
+        emoji: rx.emoji,
+        issuerDid: rx.issuerDid,
+      }))
+      .distinct(["targetMsgId", "emoji", "issuerDid"])
+      .map((d) => ({
+        key: d.targetMsgId + ":" + d.emoji + ":" + d.issuerDid,
+        targetMsgId: d.targetMsgId,
+        emoji: d.emoji,
+        issuerDid: d.issuerDid,
+        mineCount: d.issuerDid === env.viewerDid ? 1 : 0,
+      }));
+
+    const perEmojiReactions = dedupReactions
+      .aggregate({
+        groupBy: ["targetMsgId", "emoji"],
+        measures: [
+          { name: "emojiCount", kind: "count" },
+          { name: "mineHits", kind: "sum_i64", valueColumn: "mineCount" },
+        ],
+      })
+      .map((g) => ({
+        key: g.targetMsgId + ":" + g.emoji,
+        targetMsgId: g.targetMsgId,
+        badge: g.emoji +
+          " " +
+          i64ToUtf8(g.emojiCount) +
+          (g.mineHits > 0 ? " ★" : ""),
+        emojiCount: g.emojiCount,
+      }));
+
+    const liveReactionTallies = perEmojiReactions.aggregate({
+      groupBy: ["targetMsgId"],
+      measures: [
+        {
+          name: "reactionsSummary",
+          kind: "string_agg",
+          valueColumn: "badge",
+          separator: " · ",
+        },
+        {
+          name: "totalReactions",
+          kind: "sum_i64",
+          valueColumn: "emojiCount",
+        },
+      ],
+    });
+
+    return scan(Messages)
+      .filter((m) => m.roomId === env.roomId && m.shownIn !== "thread")
+      .topK("sentAtNsec", "desc", 50)
+      .filter((m) => effectiveAccessLevel(m.roomId, env.viewerDid) !== "NONE")
+      .leftJoin(WishedProfiles, "authorDid", "principalDid", {
+        rightPrefix: "prof",
+      })
+      .map((m) => {
+        const baseAuthorName = strTrim(m.profName).length > 0
+          ? m.profName
+          : m.authorName.length > 0
+          ? m.authorName
+          : m.authorDid;
+        return {
+          msgId: m.msgId,
+          roomId: m.roomId,
+          authorDid: m.authorDid,
+          baseAuthorName,
+          profAvatar: m.profAvatar,
+          body: m.body,
+          isDeleted: m.isDeleted,
+          isObliterated: m.isObliterated,
+          sentAtIso: m.sentAtIso,
+          sentAtNsec: m.sentAtNsec,
+          editedAtNsec: m.editedAtNsec,
+          quotesMsgId: m.quotesMsgId,
+          threadRootId: m.threadRootId,
+          shownIn: m.shownIn,
+          topicMentions: m.topicMentions,
+          threadLookupKey: m.roomId + ":" + m.msgId,
+        };
+      })
+      .leftJoin(memberNames, "baseAuthorName", "baseName", {
+        rightPrefix: "dup",
+      })
+      .leftJoin(replyStats, "msgId", "threadRootId", {
+        rightPrefix: "rep",
+      })
+      .leftJoin(ThreadMeta, "threadLookupKey", "threadKey", {
+        rightPrefix: "tm",
+      })
+      .leftJoin(liveReactionTallies, "msgId", "targetMsgId", {
+        rightPrefix: "rx",
+      })
+      .map((m) => {
+        const didLen = strGraphemeCount(m.authorDid);
+        const tailStart = didLen > 6 ? didLen - 6 : 0;
+        const shortDidMark = "…" +
+          strCodepointSlice(m.authorDid, tailStart, didLen);
+        const authorName = m.isObliterated
+          ? "Removed user"
+          : m.dupSameNameCount > 1
+          ? m.baseAuthorName + " " + shortDidMark
+          : m.baseAuthorName;
+        const authorAvatar = m.isObliterated
+          ? "🚫"
+          : strTrim(m.profAvatar).length > 0
+          ? m.profAvatar
+          : "💬";
+        const displayBody = m.isObliterated
+          ? "[Message removed]"
+          : m.isDeleted
+          ? "[Message deleted]"
+          : m.body;
+        const threadTitle = strTrim(m.tmTitle).length > 0
+          ? m.tmTitle
+          : m.repReplyCount > 0
+          ? strCodepointSlice(displayBody, 0, 50)
+          : "";
+
+        let quotedAuthorName = "";
+        let quotedBody = "";
+        if (m.quotesMsgId.length > 0 && Messages.has(m.quotesMsgId)) {
+          const q = Messages.get(m.quotesMsgId);
+          if (q.roomId === m.roomId) {
+            const qProfName = WishedProfiles.has(q.authorDid)
+              ? WishedProfiles.get(q.authorDid).name
+              : "";
+            quotedAuthorName = q.isObliterated
+              ? "Removed user"
+              : strTrim(qProfName).length > 0
+              ? qProfName
+              : q.authorName.length > 0
+              ? q.authorName
+              : q.authorDid;
+            quotedBody = q.isObliterated
+              ? "[Message removed]"
+              : q.isDeleted
+              ? "[Message deleted]"
+              : strCodepointSlice(q.body, 0, 100);
+          }
+        }
+
+        const viewerAccess = effectiveAccessLevel(m.roomId, env.viewerDid);
+        const canWrite = viewerAccess === "OWNER" || viewerAccess === "WRITE";
+        const isLive = !m.isDeleted && !m.isObliterated;
+        const isAuthor = m.authorDid === env.viewerDid;
+
+        let canObliterate = false;
+        if (!m.isObliterated && Rooms.has(m.roomId)) {
+          const room = Rooms.get(m.roomId);
+          if (room.kind === "direct") {
+            canObliterate = canWrite && isAuthor;
+          } else {
+            canObliterate = viewerAccess === "OWNER" &&
+              room.ownersMayObliterate;
+          }
+        }
+
+        return {
+          msgId: m.msgId,
+          roomId: m.roomId,
+          authorDid: m.authorDid,
+          authorName,
+          authorAvatar,
+          shortDidMark,
+          body: displayBody,
+          rawBody: isLive ? m.body : "",
+          isDeleted: m.isDeleted,
+          isObliterated: m.isObliterated,
+          sentAtIso: m.sentAtIso,
+          sentAtNsec: m.sentAtNsec,
+          editedAtNsec: m.editedAtNsec,
+          quotesMsgId: m.quotesMsgId,
+          quotedAuthorName,
+          quotedBody,
+          threadRootId: m.threadRootId,
+          shownIn: m.shownIn,
+          topicMentions: m.topicMentions,
+          replyCount: m.repReplyCount,
+          latestReplyNsec: m.repLatestReplyNsec,
+          threadTitle,
+          reactionsSummary: isLive ? m.rxReactionsSummary : "",
+          reactionCount: isLive ? m.rxTotalReactions : 0,
+          canEdit: canWrite && isLive && isAuthor,
+          canDelete: canWrite && isLive && isAuthor,
+          canObliterate,
+          canReact: canWrite && isLive,
+        };
+      })
+      .topK("sentAtNsec", "asc", 50);
+  },
+);
+
+/**
+ * Parameterized flat-thread drawer view returning the thread root and all
+ * replies in chronological order joined with `#profile` faces and reactions.
+ */
+export const threadMessagesView = defineView(
+  "threadMessagesView",
+  {
+    params: [
+      { name: "roomId", kind: "utf8" },
+      { name: "threadRootId", kind: "utf8" },
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  (env) => {
+    const dedupReactions = scan(Reactions)
+      .filter((rx) => rx.roomId === env.roomId)
+      .map((rx) => ({
+        key: rx.reactionId,
+        targetMsgId: rx.targetMsgId,
+        emoji: rx.emoji,
+        issuerDid: rx.issuerDid,
+      }))
+      .distinct(["targetMsgId", "emoji", "issuerDid"])
+      .map((d) => ({
+        key: d.targetMsgId + ":" + d.emoji + ":" + d.issuerDid,
+        targetMsgId: d.targetMsgId,
+        emoji: d.emoji,
+        issuerDid: d.issuerDid,
+        mineCount: d.issuerDid === env.viewerDid ? 1 : 0,
+      }));
+
+    const perEmojiReactions = dedupReactions
+      .aggregate({
+        groupBy: ["targetMsgId", "emoji"],
+        measures: [
+          { name: "emojiCount", kind: "count" },
+          { name: "mineHits", kind: "sum_i64", valueColumn: "mineCount" },
+        ],
+      })
+      .map((g) => ({
+        key: g.targetMsgId + ":" + g.emoji,
+        targetMsgId: g.targetMsgId,
+        badge: g.emoji +
+          " " +
+          i64ToUtf8(g.emojiCount) +
+          (g.mineHits > 0 ? " ★" : ""),
+        emojiCount: g.emojiCount,
+      }));
+
+    const liveReactionTallies = perEmojiReactions.aggregate({
+      groupBy: ["targetMsgId"],
+      measures: [
+        {
+          name: "reactionsSummary",
+          kind: "string_agg",
+          valueColumn: "badge",
+          separator: " · ",
+        },
+        {
+          name: "totalReactions",
+          kind: "sum_i64",
+          valueColumn: "emojiCount",
+        },
+      ],
+    });
+
+    return scan(Messages)
+      .filter(
+        (m) =>
+          env.threadRootId.length > 0 &&
+          m.roomId === env.roomId &&
+          (m.msgId === env.threadRootId ||
+            m.threadRootId === env.threadRootId) &&
+          effectiveAccessLevel(m.roomId, env.viewerDid) !== "NONE",
+      )
+      .leftJoin(WishedProfiles, "authorDid", "principalDid", {
+        rightPrefix: "prof",
+      })
+      .leftJoin(liveReactionTallies, "msgId", "targetMsgId", {
+        rightPrefix: "rx",
+      })
+      .map((m) => {
+        const isLive = !m.isDeleted && !m.isObliterated;
+        const authorName = m.isObliterated
+          ? "Removed user"
+          : strTrim(m.profName).length > 0
+          ? m.profName
+          : m.authorName.length > 0
+          ? m.authorName
+          : m.authorDid;
+        const authorAvatar = m.isObliterated
+          ? "🚫"
+          : strTrim(m.profAvatar).length > 0
+          ? m.profAvatar
+          : "💬";
+        const displayBody = m.isObliterated
+          ? "[Message removed]"
+          : m.isDeleted
+          ? "[Message deleted]"
+          : m.body;
+        const viewerAccess = effectiveAccessLevel(m.roomId, env.viewerDid);
+        const canWrite = viewerAccess === "OWNER" || viewerAccess === "WRITE";
+        const isAuthor = m.authorDid === env.viewerDid;
+
+        let canObliterate = false;
+        if (!m.isObliterated && Rooms.has(m.roomId)) {
+          const room = Rooms.get(m.roomId);
+          if (room.kind === "direct") {
+            canObliterate = canWrite && isAuthor;
+          } else {
+            canObliterate = viewerAccess === "OWNER" &&
+              room.ownersMayObliterate;
+          }
+        }
+
+        return {
+          msgId: m.msgId,
+          roomId: m.roomId,
+          isThreadRoot: m.msgId === env.threadRootId,
+          authorDid: m.authorDid,
+          authorName,
+          authorAvatar,
+          body: displayBody,
+          isDeleted: m.isDeleted,
+          isObliterated: m.isObliterated,
+          sentAtIso: m.sentAtIso,
+          sentAtNsec: m.sentAtNsec,
+          reactionsSummary: isLive ? m.rxReactionsSummary : "",
+          reactionCount: isLive ? m.rxTotalReactions : 0,
+          canEdit: canWrite && isLive && isAuthor,
+          canDelete: canWrite && isLive && isAuthor,
+          canObliterate,
+          canReact: canWrite && isLive,
+        };
+      })
+      .topK("sentAtNsec", "asc", 100);
+  },
+);
+
+/** Stand-off `Reactions` view per target message evaluated via `withAspect`. */
 export const messageReactions = defineView(
   "messageReactions",
   scan(ReactionTargets).withAspect(Reactions, {
@@ -1444,80 +2487,605 @@ export default pattern(() => {
   const profileWish = wish({ query: "#profile" });
 
   return {
-    [NAME]: "FabriChatRoom",
+    [NAME]: "FabriChat",
     [UI]: (
       <cf-theme>
-        <cf-screen
-          data-ui-pattern={CHAT_SEND_SURFACE}
-          data-ui-event-integrity={CHAT_SEND_SURFACE}
-          data-ui-action={CHAT_SEND_ACTION}
-        >
-          <cf-profile-badge $profile={profileWish.result} />
-          <cf-button onClick={sendMessage()}>Send</cf-button>
-          <section
-            data-view={roomMessagesWindow ? "roomMessagesWindow" : ""}
-          />
-        </cf-screen>
-        <cf-screen
-          data-ui-pattern={CHAT_EDIT_SURFACE}
-          data-ui-event-integrity={CHAT_EDIT_SURFACE}
-          data-ui-action={CHAT_EDIT_ACTION}
-        >
-          <cf-button onClick={editMessage()}>Save Edit</cf-button>
-        </cf-screen>
-        <cf-screen
-          data-ui-pattern={CHAT_DELETE_SURFACE}
-          data-ui-event-integrity={CHAT_DELETE_SURFACE}
-          data-ui-action={CHAT_DELETE_ACTION}
-        >
-          <cf-button onClick={deleteMessage()}>Delete</cf-button>
-        </cf-screen>
-        <cf-screen
-          data-ui-pattern={CHAT_OBLITERATE_SURFACE}
-          data-ui-event-integrity={CHAT_OBLITERATE_SURFACE}
-          data-ui-action={CHAT_OBLITERATE_ACTION}
-        >
-          <cf-button onClick={obliterateMessage()}>Obliterate</cf-button>
-        </cf-screen>
-        <cf-screen
-          data-ui-pattern={CHAT_REACT_SURFACE}
-          data-ui-event-integrity={CHAT_REACT_SURFACE}
-          data-ui-action={CHAT_REACT_ACTION}
-        >
-          <cf-button onClick={reactMessage()}>React</cf-button>
-          <cf-button
-            data-ui-action={CHAT_UNREACT_ACTION}
-            onClick={unreactMessage()}
-          >
-            Unreact
-          </cf-button>
-          <section data-view={messageReactions ? "messageReactions" : ""} />
-        </cf-screen>
-        <cf-screen
-          data-ui-pattern={CHAT_ADD_MEMBER_SURFACE}
-          data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
-          data-ui-action={CHAT_ADD_MEMBER_ACTION}
-        >
-          <cf-button onClick={addMember()}>Add Member</cf-button>
-        </cf-screen>
-        <cf-screen
-          data-ui-pattern={CHAT_RETITLE_SURFACE}
-          data-ui-event-integrity={CHAT_RETITLE_SURFACE}
-          data-ui-action={CHAT_RETITLE_ACTION}
-        >
-          <cf-button onClick={retitleRoom()}>Rename Room</cf-button>
-          <cf-button onClick={retitleThread()}>Rename Thread</cf-button>
-        </cf-screen>
-        <cf-screen
-          data-ui-pattern={CHAT_START_SURFACE}
-          data-ui-event-integrity={CHAT_START_SURFACE}
-          data-ui-action={CHAT_START_ACTION}
-        >
-          <cf-button onClick={createRoom()}>Start Room</cf-button>
-        </cf-screen>
+        <div className="fabrichat-shell">
+          <aside className="fabrichat-sidebar">
+            <cf-hstack>
+              <strong>FabriChat</strong>
+              <cf-profile-badge $profile={profileWish.result} />
+            </cf-hstack>
+
+            <cf-hstack>
+              <cf-button
+                onClick={setUiState({ catalogFilter: "saved" })}
+              >
+                {uiState("catalogFilter", "saved") === "saved"
+                  ? "● Saved"
+                  : "Saved"}
+              </cf-button>
+              <cf-button
+                onClick={setUiState({ catalogFilter: "archived" })}
+              >
+                {uiState("catalogFilter", "saved") === "archived"
+                  ? "● Archived"
+                  : "Archived"}
+              </cf-button>
+            </cf-hstack>
+
+            <cf-each
+              view={visibleRoomsView}
+              params={{ catalogFilter: uiState("catalogFilter", "saved") }}
+              key="roomId"
+              empty={<p>No rooms in this catalog view.</p>}
+            >
+              {(r: ViewRow<typeof visibleRoomsView>) => (
+                <cf-card>
+                  <cf-hstack>
+                    <cf-button
+                      onClick={setUiState({
+                        roomId: r.roomId,
+                        activeThreadRootId: "",
+                        replyToMsgId: "",
+                        editingMsgId: "",
+                      })}
+                    >
+                      {(r.kind === "direct" ? "👤 " : "# ") + r.title}
+                    </cf-button>
+                    {r.requiresTeamOnly && <span>TeamEng</span>}
+                  </cf-hstack>
+                </cf-card>
+              )}
+            </cf-each>
+
+            <section
+              data-ui-pattern={CHAT_START_SURFACE}
+              data-ui-event-integrity={CHAT_START_SURFACE}
+              data-ui-action={CHAT_START_ACTION}
+            >
+              <h4>Start Group Room</h4>
+              <cf-vstack>
+                <cf-input
+                  placeholder="Group room title"
+                  value={uiState("newRoomTitle", "")}
+                  oncf-input={bindUiState("newRoomTitle")}
+                />
+                <cf-hstack>
+                  <cf-button
+                    onClick={setUiState({
+                      newRoomTeamOnly: uiState("newRoomTeamOnly", "") === "true"
+                        ? ""
+                        : "true",
+                    })}
+                  >
+                    {uiState("newRoomTeamOnly", "") === "true"
+                      ? "🔒 Team-only"
+                      : "🌐 Public"}
+                  </cf-button>
+                  <cf-button
+                    onClick={createRoom(
+                      {
+                        title: uiState("newRoomTitle", ""),
+                        joinable: true,
+                        requiresTeamOnly:
+                          uiState("newRoomTeamOnly", "") === "true",
+                        ownersMayObliterate: true,
+                      },
+                      { clearUiState: ["newRoomTitle", "newRoomTeamOnly"] },
+                    )}
+                  >
+                    Create Room
+                  </cf-button>
+                </cf-hstack>
+              </cf-vstack>
+
+              <h4>Open 1:1 Direct Chat</h4>
+              <cf-vstack>
+                <cf-input
+                  placeholder="Counterpart DID (did:key:...)"
+                  value={uiState("dmPeerDid", "")}
+                  oncf-input={bindUiState("dmPeerDid")}
+                />
+                <cf-input
+                  placeholder="Optional DM label"
+                  value={uiState("dmTitle", "")}
+                  oncf-input={bindUiState("dmTitle")}
+                />
+                <cf-button
+                  onClick={openDirectRoom(
+                    {
+                      counterpartDid: uiState("dmPeerDid", ""),
+                      title: uiState("dmTitle", ""),
+                    },
+                    { clearUiState: ["dmPeerDid", "dmTitle"] },
+                  )}
+                >
+                  Open DM
+                </cf-button>
+              </cf-vstack>
+            </section>
+          </aside>
+
+          <main className="fabrichat-main">
+            <cf-each
+              view={selectedRoomView}
+              params={{ roomId: uiState("roomId", "fabrichat-general") }}
+              key="roomId"
+              empty={<p>Select or create a room from the sidebar.</p>}
+            >
+              {(room: ViewRow<typeof selectedRoomView>) => (
+                <cf-vstack>
+                  <header className="fabrichat-room-header">
+                    <cf-hstack>
+                      <h2>
+                        {(room.kind === "direct" ? "👤 " : "# ") + room.title}
+                      </h2>
+                      {room.requiresTeamOnly && <span>TeamEng</span>}
+                      <span>{"Role: " + room.accessLevel}</span>
+                      {room.canJoin && (
+                        <cf-button
+                          onClick={joinJoinableRoom({ roomId: room.roomId })}
+                        >
+                          Join Room
+                        </cf-button>
+                      )}
+                      <cf-button
+                        onClick={setCatalogState({
+                          roomId: room.roomId,
+                          state: room.catalogState === "archived"
+                            ? "saved"
+                            : "archived",
+                        })}
+                      >
+                        {room.catalogState === "archived"
+                          ? "Unarchive"
+                          : "Archive"}
+                      </cf-button>
+                    </cf-hstack>
+
+                    {room.canSend && (
+                      <div
+                        data-ui-pattern={CHAT_RETITLE_SURFACE}
+                        data-ui-event-integrity={CHAT_RETITLE_SURFACE}
+                        data-ui-action={CHAT_RETITLE_ACTION}
+                      >
+                        <cf-hstack>
+                          <cf-input
+                            placeholder="Rename room..."
+                            value={uiState("renameRoomTitle", "")}
+                            oncf-input={bindUiState("renameRoomTitle")}
+                          />
+                          <cf-button
+                            onClick={retitleRoom(
+                              {
+                                roomId: room.roomId,
+                                title: uiState("renameRoomTitle", ""),
+                              },
+                              { clearUiState: ["renameRoomTitle"] },
+                            )}
+                          >
+                            Rename Room
+                          </cf-button>
+                        </cf-hstack>
+                      </div>
+                    )}
+
+                    {room.isOwner && room.kind !== "direct" && (
+                      <div
+                        data-ui-pattern={CHAT_ADD_MEMBER_SURFACE}
+                        data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
+                        data-ui-action={CHAT_ADD_MEMBER_ACTION}
+                      >
+                        <cf-hstack>
+                          <cf-input
+                            placeholder="Add member DID (did:key:...)"
+                            value={uiState("newMemberDid", "")}
+                            oncf-input={bindUiState("newMemberDid")}
+                          />
+                          <cf-button
+                            onClick={addMember(
+                              {
+                                roomId: room.roomId,
+                                targetDid: uiState("newMemberDid", ""),
+                                accessLevel: "WRITE",
+                              },
+                              { clearUiState: ["newMemberDid"] },
+                            )}
+                          >
+                            Add Member
+                          </cf-button>
+                        </cf-hstack>
+                      </div>
+                    )}
+                  </header>
+                </cf-vstack>
+              )}
+            </cf-each>
+
+            <section aria-label="Participants">
+              <cf-hstack>
+                <cf-each
+                  view={roomParticipantsView}
+                  params={{ roomId: uiState("roomId", "fabrichat-general") }}
+                  key="memberKey"
+                  empty={<span>No explicit members yet.</span>}
+                >
+                  {(p: ViewRow<typeof roomParticipantsView>) => (
+                    <span className="participant-chip">
+                      {p.avatar +
+                        " " +
+                        p.displayName +
+                        (p.isOwner ? " ★" : "")}
+                    </span>
+                  )}
+                </cf-each>
+              </cf-hstack>
+            </section>
+
+            <section aria-label="Messages">
+              <cf-each
+                view={roomMainMessagesView}
+                params={{ roomId: uiState("roomId", "fabrichat-general") }}
+                key="msgId"
+                empty={<p>No messages yet. Say hello!</p>}
+              >
+                {(m: ViewRow<typeof roomMainMessagesView>) => (
+                  <cf-card>
+                    <cf-vstack>
+                      <cf-hstack>
+                        <strong>{m.authorAvatar + " " + m.authorName}</strong>
+                        <span>{m.sentAtIso}</span>
+                        {m.editedAtNsec > 0 && !m.isDeleted && (
+                          <span>(edited)</span>
+                        )}
+                      </cf-hstack>
+
+                      {m.quotedBody.length > 0 && (
+                        <blockquote>
+                          <strong>{m.quotedAuthorName + ": "}</strong>
+                          <span>{m.quotedBody}</span>
+                        </blockquote>
+                      )}
+
+                      <p>{m.body}</p>
+
+                      {m.reactionsSummary.length > 0 && (
+                        <div className="reaction-badges">
+                          <span>{m.reactionsSummary}</span>
+                        </div>
+                      )}
+
+                      <cf-hstack>
+                        {m.canReact && (
+                          <div
+                            data-ui-pattern={CHAT_REACT_SURFACE}
+                            data-ui-event-integrity={CHAT_REACT_SURFACE}
+                            data-ui-action={CHAT_REACT_ACTION}
+                          >
+                            <cf-hstack>
+                              <cf-button
+                                onClick={toggleReaction({
+                                  roomId: m.roomId,
+                                  messageId: m.msgId,
+                                  emoji: "👍",
+                                })}
+                              >
+                                👍
+                              </cf-button>
+                              <cf-button
+                                onClick={toggleReaction({
+                                  roomId: m.roomId,
+                                  messageId: m.msgId,
+                                  emoji: "❤️",
+                                })}
+                              >
+                                ❤️
+                              </cf-button>
+                              <cf-button
+                                onClick={toggleReaction({
+                                  roomId: m.roomId,
+                                  messageId: m.msgId,
+                                  emoji: "🎉",
+                                })}
+                              >
+                                🎉
+                              </cf-button>
+                              <cf-button
+                                onClick={toggleReaction({
+                                  roomId: m.roomId,
+                                  messageId: m.msgId,
+                                  emoji: "😂",
+                                })}
+                              >
+                                😂
+                              </cf-button>
+                              <cf-button
+                                onClick={toggleReaction({
+                                  roomId: m.roomId,
+                                  messageId: m.msgId,
+                                  emoji: "👀",
+                                })}
+                              >
+                                👀
+                              </cf-button>
+                            </cf-hstack>
+                          </div>
+                        )}
+
+                        <cf-button
+                          onClick={setUiState({ replyToMsgId: m.msgId })}
+                        >
+                          Reply
+                        </cf-button>
+
+                        <cf-button
+                          onClick={setUiState({
+                            activeThreadRootId: m.msgId,
+                            activeThreadTitle: m.threadTitle,
+                          })}
+                        >
+                          {m.replyCount > 0
+                            ? "Thread (" +
+                              m.replyCount +
+                              ") " +
+                              m.threadTitle
+                            : "Start Thread"}
+                        </cf-button>
+
+                        {m.canEdit && (
+                          <cf-button
+                            onClick={setUiState({
+                              editingMsgId: m.msgId,
+                              editDraftBody: m.rawBody,
+                            })}
+                          >
+                            Edit
+                          </cf-button>
+                        )}
+
+                        {m.canDelete && (
+                          <span
+                            data-ui-pattern={CHAT_DELETE_SURFACE}
+                            data-ui-event-integrity={CHAT_DELETE_SURFACE}
+                            data-ui-action={CHAT_DELETE_ACTION}
+                          >
+                            <cf-button
+                              onClick={deleteMessage({
+                                roomId: m.roomId,
+                                messageId: m.msgId,
+                              })}
+                            >
+                              Delete
+                            </cf-button>
+                          </span>
+                        )}
+
+                        {m.canObliterate && (
+                          <span
+                            data-ui-pattern={CHAT_OBLITERATE_SURFACE}
+                            data-ui-event-integrity={CHAT_OBLITERATE_SURFACE}
+                            data-ui-action={CHAT_OBLITERATE_ACTION}
+                          >
+                            <cf-button
+                              onClick={obliterateMessage({
+                                roomId: m.roomId,
+                                messageId: m.msgId,
+                              })}
+                            >
+                              Obliterate
+                            </cf-button>
+                          </span>
+                        )}
+                      </cf-hstack>
+
+                      {m.canEdit && uiState("editingMsgId", "") === m.msgId && (
+                        <div
+                          data-ui-pattern={CHAT_EDIT_SURFACE}
+                          data-ui-event-integrity={CHAT_EDIT_SURFACE}
+                          data-ui-action={CHAT_EDIT_ACTION}
+                        >
+                          <cf-hstack>
+                            <cf-input
+                              placeholder="Edit message..."
+                              value={uiState("editDraftBody", "")}
+                              oncf-input={bindUiState("editDraftBody")}
+                            />
+                            <cf-button
+                              onClick={editMessage(
+                                {
+                                  roomId: m.roomId,
+                                  messageId: m.msgId,
+                                  newBody: uiState("editDraftBody", ""),
+                                },
+                                {
+                                  clearUiState: [
+                                    "editingMsgId",
+                                    "editDraftBody",
+                                  ],
+                                },
+                              )}
+                            >
+                              Save Edit
+                            </cf-button>
+                            <cf-button
+                              onClick={setUiState({
+                                editingMsgId: "",
+                                editDraftBody: "",
+                              })}
+                            >
+                              Cancel
+                            </cf-button>
+                          </cf-hstack>
+                        </div>
+                      )}
+                    </cf-vstack>
+                  </cf-card>
+                )}
+              </cf-each>
+            </section>
+
+            <footer
+              data-ui-pattern={CHAT_SEND_SURFACE}
+              data-ui-event-integrity={CHAT_SEND_SURFACE}
+              data-ui-action={CHAT_SEND_ACTION}
+            >
+              {uiState("replyToMsgId", "") !== "" && (
+                <cf-hstack>
+                  <span>
+                    {"Quoting message: " + uiState("replyToMsgId", "")}
+                  </span>
+                  <cf-button onClick={setUiState({ replyToMsgId: "" })}>
+                    Clear Quote
+                  </cf-button>
+                </cf-hstack>
+              )}
+
+              <cf-hstack>
+                <cf-textarea
+                  placeholder="Write a message (mentions like @top/1 are indexed)..."
+                  value={uiState("draftMessageBody", "")}
+                  oncf-input={bindUiState("draftMessageBody")}
+                />
+                <cf-button
+                  onClick={sendMessage(
+                    {
+                      roomId: uiState("roomId", "fabrichat-general"),
+                      body: uiState("draftMessageBody", ""),
+                      quotesMsgId: uiState("replyToMsgId", ""),
+                    },
+                    { clearUiState: ["draftMessageBody", "replyToMsgId"] },
+                  )}
+                >
+                  Send
+                </cf-button>
+              </cf-hstack>
+            </footer>
+          </main>
+
+          {uiState("activeThreadRootId", "") !== "" && (
+            <aside className="fabrichat-thread-drawer">
+              <cf-vstack>
+                <cf-hstack>
+                  <h3>
+                    {uiState("activeThreadTitle", "") !== ""
+                      ? "Thread: " + uiState("activeThreadTitle", "")
+                      : "Thread"}
+                  </h3>
+                  <cf-button
+                    onClick={setUiState({
+                      activeThreadRootId: "",
+                      activeThreadTitle: "",
+                    })}
+                  >
+                    Close Thread
+                  </cf-button>
+                </cf-hstack>
+
+                <div
+                  data-ui-pattern={CHAT_RETITLE_SURFACE}
+                  data-ui-event-integrity={CHAT_RETITLE_SURFACE}
+                  data-ui-action={CHAT_RETITLE_ACTION}
+                >
+                  <cf-hstack>
+                    <cf-input
+                      placeholder="Rename thread..."
+                      value={uiState("renameThreadTitle", "")}
+                      oncf-input={bindUiState("renameThreadTitle")}
+                    />
+                    <cf-button
+                      onClick={retitleThread(
+                        {
+                          roomId: uiState("roomId", "fabrichat-general"),
+                          threadRootId: uiState("activeThreadRootId", ""),
+                          title: uiState("renameThreadTitle", ""),
+                        },
+                        { clearUiState: ["renameThreadTitle"] },
+                      )}
+                    >
+                      Rename Thread
+                    </cf-button>
+                  </cf-hstack>
+                </div>
+
+                <cf-each
+                  view={threadMessagesView}
+                  params={{
+                    roomId: uiState("roomId", "fabrichat-general"),
+                    threadRootId: uiState("activeThreadRootId", ""),
+                  }}
+                  key="msgId"
+                  empty={<p>No thread messages.</p>}
+                >
+                  {(tm: ViewRow<typeof threadMessagesView>) => (
+                    <cf-card>
+                      <cf-vstack>
+                        <cf-hstack>
+                          <strong>
+                            {tm.authorAvatar + " " + tm.authorName}
+                          </strong>
+                          {tm.isThreadRoot && <span>Root</span>}
+                        </cf-hstack>
+                        <p>{tm.body}</p>
+                        {tm.reactionsSummary.length > 0 && (
+                          <span>{tm.reactionsSummary}</span>
+                        )}
+                      </cf-vstack>
+                    </cf-card>
+                  )}
+                </cf-each>
+
+                <div
+                  data-ui-pattern={CHAT_SEND_SURFACE}
+                  data-ui-event-integrity={CHAT_SEND_SURFACE}
+                  data-ui-action={CHAT_SEND_ACTION}
+                >
+                  <cf-hstack>
+                    <cf-textarea
+                      placeholder="Reply in thread..."
+                      value={uiState("draftThreadReply", "")}
+                      oncf-input={bindUiState("draftThreadReply")}
+                    />
+                    <cf-button
+                      onClick={sendMessage(
+                        {
+                          roomId: uiState("roomId", "fabrichat-general"),
+                          body: uiState("draftThreadReply", ""),
+                          threadRootId: uiState("activeThreadRootId", ""),
+                        },
+                        { clearUiState: ["draftThreadReply"] },
+                      )}
+                    >
+                      Reply in Thread
+                    </cf-button>
+                  </cf-hstack>
+                </div>
+              </cf-vstack>
+            </aside>
+          )}
+        </div>
       </cf-theme>
     ),
-    roomMessagesWindow,
+    createRoom,
+    openDirectRoom,
+    joinJoinableRoom,
+    addMember,
+    configureRoomAccess,
+    setCatalogState,
+    retitleRoom,
+    retitleThread,
+    sendMessage,
+    editMessage,
+    deleteMessage,
+    obliterateMessage,
+    toggleReaction,
+    reactMessage,
+    unreactMessage,
+    visibleRoomsView,
+    selectedRoomView,
+    roomParticipantsView,
+    roomMainMessagesView,
+    threadMessagesView,
     messageReactions,
     userCatalogView,
   };

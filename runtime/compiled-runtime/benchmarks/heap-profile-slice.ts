@@ -18,10 +18,10 @@ import {
   EMPTY_INTEG_ID,
   PUBLIC_CONF_ID,
   SplitCfcEngine,
-} from "../cfc/mod.ts";
-import { CoHostedActorPool, SpaceActor } from "../federation/mod.ts";
-import { DemandIvmEngine, type ViewDefinition } from "../ivm/mod.ts";
-import { SqliteTupleStore } from "../store/mod.ts";
+} from "../src/cfc/mod.ts";
+import { CoHostedActorPool, SpaceActor } from "../src/federation/mod.ts";
+import { DemandIvmEngine, type ViewDefinition } from "../src/ivm/mod.ts";
+import { SqliteTupleStore } from "../src/store/mod.ts";
 import {
   type CommitWaveInput,
   type ConfClassId,
@@ -30,9 +30,9 @@ import {
   type SeqNo,
   type StoredTuple,
   type TypedSsaFunction,
-} from "../types.ts";
-import { RebaseableOptimisticClient } from "../ui/mod.ts";
-import { encodeBinaryTuple, WasmCoreEngine } from "../vm/mod.ts";
+} from "../src/types.ts";
+import { RebaseableOptimisticClient } from "../src/ui/mod.ts";
+import { encodeBinaryTuple, WasmCoreEngine } from "../src/vm/mod.ts";
 
 const ALICE_DID = "did:key:z6MkAliceHeapProfile";
 const BOB_DID = "did:key:z6MkBobHeapProfile";

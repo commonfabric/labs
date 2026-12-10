@@ -1,8 +1,12 @@
 export { analyzePatternSource, runPatternCorpusCensus } from "./census.ts";
 export { type CompilePatternOptions, compilePatternSource } from "./lower.ts";
 export type {
+  AggregateMeasureSpec,
   CompileDiagnostic,
+  ConfClassSpec,
   GraphOperator,
+  HandlerManifest,
+  HandlerParamDescriptor,
   LegacyCompartmentNode,
   PatternCallbackCensusEntry,
   PatternCensusReport,
@@ -11,5 +15,11 @@ export type {
   RuleManifest,
   SsaInstruction,
   TypedSsaFunction,
+  UiActionSpec,
+  UiCondExpr,
+  UiNode,
   UiSurfaceManifest,
+  UiValueExpr,
+  ViewManifest,
+  WishBindingSpec,
 } from "../types.ts";

@@ -23,7 +23,9 @@ export {
 } from "./tuple-codec.ts";
 
 export {
+  decodeSsaFunction,
   encodeSsaFunction,
+  type ExecuteFunctionInput,
   getCompiledRuntimeWasmPath,
   loadCompiledRuntimeWasmModule,
   type VerifyResult,
@@ -31,6 +33,8 @@ export {
   type VmExecutionInput,
   type VmExecutionOutput,
   type VmLatticeConfig,
+  type VmRelationKeyScanEntry,
+  type VmRelationKeyScanResult,
   type VmSidecarValue,
   WasmCoreEngine,
   WasmLtHashAccumulator,

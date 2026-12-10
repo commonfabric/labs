@@ -412,6 +412,89 @@ describe("security-planes", () => {
       expect(fence.readOnlyRecoveryFence).toBe(false);
       fence.finalizeHighConsequenceCommit(0, mmrRoot, [att1, att2, att3]);
     });
+
+    it("fails closed on omitted witnessKeys, missing per-witness MAC keys, unkeyed signing, and cross-witness signature replay", () => {
+      const mmrRoot = store.currentMmrRootHex();
+      const sharedKey = new Uint8Array(32).fill(0x42);
+
+      // Signing without a 32-byte key throws WitnessQuorumError instead of falling back to unkeyed BLAKE3.
+      expect(() => signWitnessAttestation("w1", SPACE_DID, 0, mmrRoot)).toThrow(
+        WitnessQuorumError,
+      );
+
+      const att1 = signWitnessAttestation(
+        "w1",
+        SPACE_DID,
+        0,
+        mmrRoot,
+        sharedKey,
+      );
+      const att2 = signWitnessAttestation(
+        "w2",
+        SPACE_DID,
+        0,
+        mmrRoot,
+        sharedKey,
+      );
+      const att3 = signWitnessAttestation(
+        "w3",
+        SPACE_DID,
+        0,
+        mmrRoot,
+        sharedKey,
+      );
+
+      // 1. Omitted `witnessKeys` fails closed.
+      const keylessFence = new WitnessQuorumFence({
+        spaceDid: SPACE_DID,
+        f: 1,
+        trustedWitnessIds: ["w1", "w2", "w3"],
+        initialRecoveryFence: true,
+      });
+      expect(() =>
+        keylessFence.confirmRecoverySuffix(0, mmrRoot, [att1, att2, att3])
+      ).toThrow(WitnessQuorumError);
+      expect(keylessFence.readOnlyRecoveryFence).toBe(true);
+
+      // 2. Missing key entry for `w3` leaves validCount = 2 < 3 and fails closed.
+      const partialKeyFence = new WitnessQuorumFence({
+        spaceDid: SPACE_DID,
+        f: 1,
+        trustedWitnessIds: ["w1", "w2", "w3"],
+        witnessKeys: new Map([
+          ["w1", sharedKey],
+          ["w2", sharedKey],
+        ]),
+        initialRecoveryFence: true,
+      });
+      expect(() =>
+        partialKeyFence.confirmRecoverySuffix(0, mmrRoot, [att1, att2, att3])
+      ).toThrow(WitnessQuorumError);
+      expect(partialKeyFence.readOnlyRecoveryFence).toBe(true);
+
+      // 3. Replaying `att1.signatureHex` under `witnessId: "w3"` fails even when keys match,
+      // because `witnessId` is bound into the authenticated MAC payload.
+      const fullKeyFence = new WitnessQuorumFence({
+        spaceDid: SPACE_DID,
+        f: 1,
+        trustedWitnessIds: ["w1", "w2", "w3"],
+        witnessKeys: new Map([
+          ["w1", sharedKey],
+          ["w2", sharedKey],
+          ["w3", sharedKey],
+        ]),
+        initialRecoveryFence: true,
+      });
+      const replayedAsW3 = { ...att1, witnessId: "w3" };
+      expect(() =>
+        fullKeyFence.confirmRecoverySuffix(0, mmrRoot, [
+          att1,
+          att2,
+          replayedAsW3,
+        ])
+      ).toThrow(WitnessQuorumError);
+      expect(fullKeyFence.readOnlyRecoveryFence).toBe(true);
+    });
   });
 
   describe("TimelineBranchOverlay, applyUserUndo, and §8.12.10 PITR recovery", () => {

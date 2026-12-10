@@ -1,29 +1,44 @@
 /**
- * Pure untrusted `ProfileHome`, `profileFace`, and `OwnerPrivate` `ShareInbox`
- * pattern compiled ahead of time by `compilePatternSource()` into a verified
- * `.wasm` `PlanBundle` executed by `PlanBundleRuntime`.
+ * Self-contained `ProfileHome`, `#profile` face directory, and `OwnerPrivate`
+ * `ShareInbox` pattern compiled ahead of time by `compilePatternSource()` into
+ * a verified `.wasm` `PlanBundle` executed by `PlanBundleRuntime` and
+ * `SpaceHost`.
  */
 
 import {
   assert,
+  bindUiState,
+  capHandleId,
+  type CompiledViewRef,
+  defineConfClass,
   defineHandler,
   defineRelation,
   defineView,
   isNull,
+  mintCap,
   NAME,
   pattern,
   scan,
+  setUiState,
   strSplitAt,
   strSplitCount,
   strTrim,
   UI,
+  uiState,
+  viewCount,
 } from "../src/stdlib/pattern-dsl.ts";
 
-/** Reviewed `<TrustedSurface>` identifier for owner profile edits. */
-export const TRUSTED_PROFILE_HOME_SURFACE = "ProfileHome";
+/** Extracts the projected row record type of a `CompiledViewRef<R>`. */
+type ViewRow<V> = V extends CompiledViewRef<infer R> ? R : never;
 
-/** Reviewed `<TrustedSurface>` action identifier for owner profile edits. */
-export const TRUSTED_PROFILE_EDIT_ACTION = "EditProfile";
+/** Bundle-local confidentiality class ID for `OwnerPrivate` inbox rows. */
+export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
+
+/** Reviewed `<TrustedSurface>` identifier for owner profile mutations. */
+export const PROFILE_HOME_OWNER_SURFACE = "ProfileHomeOwnerSurface";
+
+/** Reviewed `<TrustedSurface>` action identifier for saving profile edits. */
+export const PROFILE_EDIT_SAVE_ACTION = "ProfileEditSave";
 
 /** Reviewed `<TrustedSurface>` identifier for `PrivateInbox` recovery. */
 export const PRIVATE_INBOX_REFUSAL_SURFACE = "PrivateInboxRefusalSurface";
@@ -34,33 +49,30 @@ export const REPLACE_REFUSED_PRIVATE_INBOX_ACTION =
 
 /** Integrity floor atom required on Loom-verified external identity claims. */
 export const LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY =
-  "cfc-loom-verified-external-identity";
-
-/** Authoritative Loom verifier principal DID allowed to mint identity claims. */
-export const LOOM_VERIFIER_DID = "did:key:z6MkLoomVerifier";
+  "loom-verified-external-identity";
 
 /**
- * Primary and secondary user profiles carrying kernel `represents-principal`
- * row claims and per-slot `authored-by` integrity claims under
- * `OwnerProtectedProfileWrite` (`ownerColumn: "principalDid"`).
+ * Primary user profiles keyed by `principalDid`, stamping kernel
+ * `represents-principal` and `authored-by` integrity claims under
+ * `ownerColumn: "principalDid"`.
  */
 export const Profiles = defineRelation("profiles", {
   relationId: 1,
-  primaryKey: "profileId",
+  primaryKey: "principalDid",
+  skipPolicy: "audited",
   writeAuthorizedPrincipals: ["*"],
   ownerColumn: "principalDid",
-  stampAuthoredByCaller: true,
   stampRepresentsCaller: true,
+  stampAuthoredByCaller: true,
   columns: {
-    profileId: { kind: "utf8", fieldUid: 1 },
-    principalDid: { kind: "utf8", fieldUid: 2 },
-    name: { kind: "utf8", fieldUid: 3 },
-    avatar: { kind: "utf8", fieldUid: 4 },
-    picture: { kind: "bytes", nullable: true, fieldUid: 5 },
-    bio: { kind: "utf8", fieldUid: 6 },
-    hasTeamEngClearance: { kind: "bool", fieldUid: 7 },
-    writerPrincipalDid: { kind: "utf8", fieldUid: 8 },
-    updatedAt: { kind: "utf8", fieldUid: 9 },
+    profileId: "utf8",
+    principalDid: "utf8",
+    name: "utf8",
+    avatar: "utf8",
+    picture: { kind: "bytes", nullable: true },
+    bio: "utf8",
+    writerPrincipalDid: "utf8",
+    updatedAt: "utf8",
   },
 });
 
@@ -68,14 +80,16 @@ export const Profiles = defineRelation("profiles", {
 export const ExternalLinks = defineRelation("externalLinks", {
   relationId: 2,
   primaryKey: "id",
+  skipPolicy: "audited",
   writeAuthorizedPrincipals: ["*"],
   ownerColumn: "ownerDid",
   stampAuthoredByCaller: true,
   columns: {
-    id: { kind: "utf8", fieldUid: 10 },
-    ownerDid: { kind: "utf8", fieldUid: 11 },
-    label: { kind: "utf8", fieldUid: 12 },
-    url: { kind: "utf8", fieldUid: 13 },
+    id: "utf8",
+    ownerDid: "utf8",
+    label: "utf8",
+    url: "utf8",
+    addedAt: "utf8",
   },
 });
 
@@ -83,49 +97,53 @@ export const ExternalLinks = defineRelation("externalLinks", {
 export const VerifiedIdentities = defineRelation("verifiedIdentities", {
   relationId: 3,
   primaryKey: "id",
+  skipPolicy: "audited",
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
-    id: { kind: "utf8", fieldUid: 20 },
-    ownerDid: { kind: "utf8", fieldUid: 21 },
-    type: { kind: "utf8", fieldUid: 22 },
-    value: {
+    id: "utf8",
+    ownerDid: "utf8",
+    claimType: {
       kind: "utf8",
-      fieldUid: 23,
       requiredIntegFloor: [LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY],
     },
-    verifiedAt: { kind: "utf8", fieldUid: 24 },
-    issuerDid: { kind: "utf8", fieldUid: 25 },
+    claimValue: {
+      kind: "utf8",
+      requiredIntegFloor: [LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY],
+    },
+    verifiedAt: "utf8",
+    issuerDid: "utf8",
   },
 });
 
 /**
- * Per-user `OwnerPrivate` `ShareInbox` routed into each recipient's isolated
- * `.uhot` partition via `recipientColumn: "toPrincipalDid"`.
+ * Per-recipient `OwnerPrivate` `ShareInbox` routed into each recipient's
+ * isolated `.uhot` partition via `recipientColumn: "toPrincipalDid"`.
  */
 export const Inbox = defineRelation("inbox", {
   relationId: 4,
   primaryKey: "id",
+  skipPolicy: "audited",
   writeAuthorizedPrincipals: ["*"],
-  confidentiality: "owner-private",
-  sharedPartitionMaxExistenceConfId: 0,
   recipientColumn: "toPrincipalDid",
+  declaredConfId: OWNER_PRIVATE_CONF,
+  sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
   columns: {
-    id: { kind: "utf8", fieldUid: 30 },
-    kind: { kind: "utf8", fieldUid: 31 },
-    title: { kind: "utf8", fieldUid: 32 },
-    resourceId: { kind: "utf8", fieldUid: 33 },
-    fromPrincipalDid: { kind: "utf8", fieldUid: 34 },
-    toPrincipalDid: { kind: "utf8", fieldUid: 35 },
-    status: { kind: "utf8", fieldUid: 36 },
-    deliveredAt: { kind: "utf8", fieldUid: 37 },
-    roomId: { kind: "utf8", nullable: true, fieldUid: 38 },
+    id: "utf8",
+    kind: "utf8",
+    title: "utf8",
+    resourceId: "utf8",
+    fromPrincipalDid: "utf8",
+    toPrincipalDid: "utf8",
+    status: "utf8",
+    deliveredAt: "utf8",
+    roomId: { kind: "utf8", nullable: true },
   },
 });
 
 /**
  * Unverified profile fixture table (`stampRepresentsCaller: false`) used by
- * negative security tests proving consumers refuse forged profile handles.
+ * negative security tests proving downstream spaces reject forged profiles.
  */
 export const UnverifiedProfiles = defineRelation("unverifiedProfiles", {
   relationId: 5,
@@ -134,96 +152,108 @@ export const UnverifiedProfiles = defineRelation("unverifiedProfiles", {
   stampAuthoredByCaller: true,
   stampRepresentsCaller: false,
   columns: {
-    profileId: { kind: "utf8", fieldUid: 50 },
-    principalDid: { kind: "utf8", fieldUid: 51 },
-    name: { kind: "utf8", fieldUid: 52 },
-    avatar: { kind: "utf8", fieldUid: 53 },
-    picture: { kind: "bytes", nullable: true, fieldUid: 54 },
-    bio: { kind: "utf8", fieldUid: 55 },
-    hasTeamEngClearance: { kind: "bool", fieldUid: 56 },
-    writerPrincipalDid: { kind: "utf8", fieldUid: 57 },
-    updatedAt: { kind: "utf8", fieldUid: 58 },
+    profileId: "utf8",
+    principalDid: "utf8",
+    name: "utf8",
+    avatar: "utf8",
+    picture: { kind: "bytes", nullable: true },
+    bio: "utf8",
+    writerPrincipalDid: "utf8",
+    updatedAt: "utf8",
   },
 });
 
-/** Keyed incremental view over `Profiles` supporting `profileFace` verification. */
-export const profileFaces = defineView("profileFaces", scan(Profiles), {
-  keyLookupColumn: "profileId",
-});
+/**
+ * Cross-pattern `#profile` view imported via `defineWishRelation` across
+ * `LunchPoll`, `Topics`, and `FabriChat`.
+ */
+export const profileFaces = defineView(
+  "profileFaces",
+  scan(Profiles).map((row) => ({
+    profileId: row.profileId,
+    principalDid: row.principalDid,
+    name: row.name,
+    avatar: row.avatar,
+    bio: row.bio,
+  })),
+  { keyLookupColumn: "principalDid" },
+);
 
-/** Keyed incremental view over `ExternalLinks`. */
-export const externalLinksView = defineView(
-  "externalLinksView",
-  scan(ExternalLinks),
+/** Public `#profile` directory ordered by most recently updated first. */
+export const allProfilesView = defineView(
+  "allProfilesView",
+  scan(Profiles).topK("updatedAt", "desc", 50),
+);
+
+/** Active viewer's own `#profile` record (`0` or `1` row). */
+export const currentViewerProfile = defineView(
+  "currentViewerProfile",
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  ({ viewerDid }) =>
+    scan(Profiles)
+      .filter((row) => row.principalDid === viewerDid)
+      .topK("updatedAt", "desc", 1),
+);
+
+/** Active viewer's external `http(s)://` links ordered by creation time. */
+export const viewerExternalLinks = defineView(
+  "viewerExternalLinks",
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  ({ viewerDid }) =>
+    scan(ExternalLinks)
+      .filter((row) => row.ownerDid === viewerDid)
+      .topK("addedAt", "asc", 50),
+);
+
+/** Active viewer's Loom-verified external identity claims. */
+export const viewerVerifiedIdentities = defineView(
+  "viewerVerifiedIdentities",
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  ({ viewerDid }) =>
+    scan(VerifiedIdentities)
+      .filter((row) => row.ownerDid === viewerDid)
+      .topK("verifiedAt", "desc", 20),
+);
+
+/** Active viewer's isolated `OwnerPrivate` `ShareInbox` offers. */
+export const inboxView = defineView(
+  "inboxView",
+  scan(Inbox).topK("deliveredAt", "desc", 50),
   { keyLookupColumn: "id" },
 );
 
-/** Keyed incremental view over Loom `VerifiedIdentities`. */
-export const verifiedIdentitiesView = defineView(
-  "verifiedIdentitiesView",
-  scan(VerifiedIdentities),
-  { keyLookupColumn: "id" },
-);
-
-/** Per-viewer isolated `ShareInbox` view over `Inbox`. */
-export const inboxView = defineView("inboxView", scan(Inbox), {
-  keyLookupColumn: "id",
-});
-
-/** Creates a primary or secondary profile stamped with `represents-principal`. */
+/** Creates the caller's `#profile` record stamped with `represents-principal`. */
 export const createProfile = defineHandler(
   "createProfile",
   {
-    ownerKeyParam: "principalDid",
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
-      { name: "principalDid", kind: "utf8", optional: true },
-      { name: "profileId", kind: "utf8", optional: true },
       { name: "name", kind: "utf8" },
       { name: "avatar", kind: "utf8" },
-      { name: "picture", kind: "bytes", optional: true },
       { name: "bio", kind: "utf8", optional: true },
-      { name: "hasTeamEngClearance", kind: "bool", optional: true },
+      { name: "picture", kind: "bytes", optional: true },
     ],
     returnType: "utf8",
   },
-  ({
-    callerDid,
-    nowIso,
-    principalDid,
-    profileId,
-    name,
-    avatar,
-    picture,
-    bio,
-    hasTeamEngClearance,
-  }) => {
-    let ownerDid = callerDid;
-    if (!isNull(principalDid)) {
-      ownerDid = strTrim(principalDid);
-    }
-    assert(
-      ownerDid === callerDid,
-      "OwnerProtectedProfileWrite",
-      "Principal cannot create a profile owned by another DID",
-    );
-
+  ({ callerDid, nowIso, name, avatar, bio, picture }) => {
     const cleanName = strTrim(name);
     assert(
       cleanName.length > 0,
       "EMPTY_PROFILE_NAME",
       "Profile name cannot be empty",
-    );
-
-    let resolvedProfileId = ownerDid;
-    if (!isNull(profileId)) {
-      resolvedProfileId = strTrim(profileId);
-    }
-    assert(
-      resolvedProfileId.length > 0,
-      "EMPTY_PROFILE_ID",
-      "Profile ID cannot be empty",
     );
 
     const trimmedAvatar = strTrim(avatar);
@@ -234,96 +264,76 @@ export const createProfile = defineHandler(
       cleanBio = strTrim(bio);
     }
 
-    let teamEng = false;
-    if (!isNull(hasTeamEngClearance)) {
-      teamEng = hasTeamEngClearance;
-    }
-
     if (!isNull(picture)) {
-      Profiles.set(resolvedProfileId, {
-        profileId: resolvedProfileId,
-        principalDid: ownerDid,
+      Profiles.set(callerDid, {
+        profileId: callerDid,
+        principalDid: callerDid,
         name: cleanName,
         avatar: cleanAvatar,
         picture,
         bio: cleanBio,
-        hasTeamEngClearance: teamEng,
         writerPrincipalDid: callerDid,
         updatedAt: nowIso,
       });
     } else {
-      Profiles.set(resolvedProfileId, {
-        profileId: resolvedProfileId,
-        principalDid: ownerDid,
+      Profiles.set(callerDid, {
+        profileId: callerDid,
+        principalDid: callerDid,
         name: cleanName,
         avatar: cleanAvatar,
         bio: cleanBio,
-        hasTeamEngClearance: teamEng,
         writerPrincipalDid: callerDid,
         updatedAt: nowIso,
       });
     }
-    return resolvedProfileId;
+    return callerDid;
   },
 );
 
 /**
- * Updates `name`, `avatar`, `picture`, or `bio` on an owned profile under
- * `<TrustedSurface>` attestation and `OwnerProtectedProfileWrite`.
+ * Updates non-null fields on the caller's `#profile` under `<TrustedSurface>`
+ * attestation (`ProfileHomeOwnerSurface` / `ProfileEditSave`) and
+ * `ownerKeyParam: "ownerDid"`.
  */
 export const editProfile = defineHandler(
   "editProfile",
   {
-    ownerKeyParam: "ownerDid",
     trustedSurface: {
-      surfaceId: TRUSTED_PROFILE_HOME_SURFACE,
-      actionId: TRUSTED_PROFILE_EDIT_ACTION,
+      surfaceId: PROFILE_HOME_OWNER_SURFACE,
+      actionId: PROFILE_EDIT_SAVE_ACTION,
     },
+    ownerKeyParam: "ownerDid",
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "ownerDid", kind: "utf8", optional: true },
-      { name: "profileId", kind: "utf8", optional: true },
       { name: "name", kind: "utf8", optional: true },
       { name: "avatar", kind: "utf8", optional: true },
-      { name: "picture", kind: "bytes", optional: true },
-      { name: "clearPicture", kind: "bool", optional: true },
       { name: "bio", kind: "utf8", optional: true },
+      { name: "picture", kind: "bytes", optional: true },
     ],
     returnType: "utf8",
   },
-  ({
-    callerDid,
-    nowIso,
-    ownerDid,
-    profileId,
-    name,
-    avatar,
-    picture,
-    clearPicture,
-    bio,
-  }) => {
-    let targetOwner = callerDid;
+  ({ callerDid, nowIso, ownerDid, name, avatar, bio, picture }) => {
+    let targetDid = callerDid;
     if (!isNull(ownerDid)) {
-      targetOwner = strTrim(ownerDid);
+      const trimmedOwner = strTrim(ownerDid);
+      if (trimmedOwner.length > 0) {
+        targetDid = trimmedOwner;
+      }
     }
     assert(
-      targetOwner === callerDid,
+      targetDid === callerDid,
       "OwnerProtectedProfileWrite",
       "Principal cannot mutate another owner's profile",
     );
-
-    let targetProfileId = targetOwner;
-    if (!isNull(profileId)) {
-      targetProfileId = strTrim(profileId);
-    }
     assert(
-      Profiles.has(targetProfileId),
+      Profiles.has(targetDid),
       "PROFILE_NOT_FOUND",
-      "No ProfileHome exists for target profile",
+      "No ProfileHome exists for target principal",
     );
 
-    const existing = Profiles.get(targetProfileId);
+    const existing = Profiles.get(targetDid);
     assert(
       existing.principalDid === callerDid,
       "OwnerProtectedProfileWrite",
@@ -343,7 +353,8 @@ export const editProfile = defineHandler(
 
     let nextAvatar = existing.avatar;
     if (!isNull(avatar)) {
-      nextAvatar = strTrim(avatar);
+      const trimmedAvatar = strTrim(avatar);
+      nextAvatar = trimmedAvatar.length > 0 ? trimmedAvatar : existing.avatar;
     }
 
     let nextBio = existing.bio;
@@ -351,48 +362,40 @@ export const editProfile = defineHandler(
       nextBio = strTrim(bio);
     }
 
-    let dropPicture = false;
-    if (!isNull(clearPicture)) {
-      dropPicture = clearPicture;
-    }
-
     if (!isNull(picture)) {
-      Profiles.set(targetProfileId, {
+      Profiles.set(targetDid, {
         profileId: existing.profileId,
         principalDid: existing.principalDid,
         name: nextName,
         avatar: nextAvatar,
         picture,
         bio: nextBio,
-        hasTeamEngClearance: existing.hasTeamEngClearance,
         writerPrincipalDid: callerDid,
         updatedAt: nowIso,
       });
-    } else if (!dropPicture && !isNull(existing.picture)) {
-      Profiles.set(targetProfileId, {
+    } else if (!isNull(existing.picture)) {
+      Profiles.set(targetDid, {
         profileId: existing.profileId,
         principalDid: existing.principalDid,
         name: nextName,
         avatar: nextAvatar,
         picture: existing.picture,
         bio: nextBio,
-        hasTeamEngClearance: existing.hasTeamEngClearance,
         writerPrincipalDid: callerDid,
         updatedAt: nowIso,
       });
     } else {
-      Profiles.set(targetProfileId, {
+      Profiles.set(targetDid, {
         profileId: existing.profileId,
         principalDid: existing.principalDid,
         name: nextName,
         avatar: nextAvatar,
         bio: nextBio,
-        hasTeamEngClearance: existing.hasTeamEngClearance,
         writerPrincipalDid: callerDid,
         updatedAt: nowIso,
       });
     }
-    return targetProfileId;
+    return targetDid;
   },
 );
 
@@ -403,11 +406,11 @@ export const editProfile = defineHandler(
 export const verifyOwnerEdit = defineHandler(
   "verifyOwnerEdit",
   {
-    ownerKeyParam: "ownerDid",
     trustedSurface: {
-      surfaceId: TRUSTED_PROFILE_HOME_SURFACE,
-      actionId: TRUSTED_PROFILE_EDIT_ACTION,
+      surfaceId: PROFILE_HOME_OWNER_SURFACE,
+      actionId: PROFILE_EDIT_SAVE_ACTION,
     },
+    ownerKeyParam: "ownerDid",
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "ownerDid", kind: "utf8", optional: true },
@@ -415,12 +418,15 @@ export const verifyOwnerEdit = defineHandler(
     returnType: "bool",
   },
   ({ callerDid, ownerDid }) => {
-    let targetOwner = callerDid;
+    let targetDid = callerDid;
     if (!isNull(ownerDid)) {
-      targetOwner = strTrim(ownerDid);
+      const trimmedOwner = strTrim(ownerDid);
+      if (trimmedOwner.length > 0) {
+        targetDid = trimmedOwner;
+      }
     }
     assert(
-      targetOwner === callerDid,
+      targetDid === callerDid,
       "OwnerProtectedProfileWrite",
       "Principal cannot attest edits for another owner's profile",
     );
@@ -428,24 +434,32 @@ export const verifyOwnerEdit = defineHandler(
   },
 );
 
-/** Validates and inserts an owner-protected `http(s)://` external link. */
+/**
+ * Mints a link ID inside `.wasm` when `linkId` is omitted and attaches an
+ * owner-protected `http(s)://` link to the caller's `#profile`.
+ */
 export const addExternalLink = defineHandler(
   "addExternalLink",
   {
     ownerKeyParam: "ownerDid",
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+      { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "ownerDid", kind: "utf8", optional: true },
-      { name: "linkId", kind: "utf8" },
+      { name: "linkId", kind: "utf8", optional: true },
       { name: "label", kind: "utf8" },
       { name: "url", kind: "utf8" },
     ],
     returnType: "utf8",
   },
-  ({ callerDid, ownerDid, linkId, label, url }) => {
+  ({ callerDid, spaceDid, nowIso, ownerDid, linkId, label, url }) => {
     let targetOwner = callerDid;
     if (!isNull(ownerDid)) {
-      targetOwner = strTrim(ownerDid);
+      const trimmedOwner = strTrim(ownerDid);
+      if (trimmedOwner.length > 0) {
+        targetOwner = trimmedOwner;
+      }
     }
     assert(
       targetOwner === callerDid,
@@ -455,72 +469,83 @@ export const addExternalLink = defineHandler(
     assert(
       Profiles.has(targetOwner),
       "PROFILE_NOT_FOUND",
-      "No ProfileHome exists for owner",
+      "Create a ProfileHome before adding external links",
     );
+
     const cleanUrl = strTrim(url);
     assert(
       cleanUrl.startsWith("https://") || cleanUrl.startsWith("http://"),
       "INVALID_EXTERNAL_URL",
-      "External link URL must use http(s)://",
+      "External link URL must start with https:// or http://",
     );
+
     const trimmedLabel = strTrim(label);
     const cleanLabel = trimmedLabel.length > 0 ? trimmedLabel : cleanUrl;
-    ExternalLinks.set(linkId, {
-      id: linkId,
+
+    let id = "";
+    if (!isNull(linkId)) {
+      id = strTrim(linkId);
+    }
+    if (id.length === 0) {
+      id = capHandleId(mintCap(spaceDid, "profile-link", "read"));
+    }
+    assert(
+      !ExternalLinks.has(id),
+      "DUPLICATE_LINK_ID",
+      "External link ID already exists",
+    );
+
+    ExternalLinks.set(id, {
+      id,
       ownerDid: targetOwner,
       label: cleanLabel,
       url: cleanUrl,
+      addedAt: nowIso,
     });
-    return linkId;
+    return id;
   },
 );
 
-/** Removes an owner-protected external link by `linkId`. */
+/** Removes an owner-protected external link after verifying `ownerDid === callerDid`. */
 export const removeExternalLink = defineHandler(
   "removeExternalLink",
   {
-    ownerKeyParam: "ownerDid",
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
-      { name: "ownerDid", kind: "utf8", optional: true },
       { name: "linkId", kind: "utf8" },
     ],
     returnType: "bool",
   },
-  ({ callerDid, ownerDid, linkId }) => {
-    let targetOwner = callerDid;
-    if (!isNull(ownerDid)) {
-      targetOwner = strTrim(ownerDid);
-    }
+  ({ callerDid, linkId }) => {
+    const cleanId = strTrim(linkId);
     assert(
-      targetOwner === callerDid,
-      "OwnerProtectedProfileWrite",
-      "Principal cannot remove external links from another owner's profile",
+      ExternalLinks.has(cleanId),
+      "LINK_NOT_FOUND",
+      "External link not found",
     );
-    if (!ExternalLinks.has(linkId)) {
-      return false;
-    }
-    const existing = ExternalLinks.get(linkId);
-    if (existing.ownerDid !== targetOwner) {
-      return false;
-    }
-    ExternalLinks.delete(linkId);
+    const existing = ExternalLinks.get(cleanId);
+    assert(
+      existing.ownerDid === callerDid,
+      "OwnerProtectedProfileWrite",
+      "Principal cannot remove another owner's external link",
+    );
+    ExternalLinks.delete(cleanId);
     return true;
   },
 );
 
 /**
- * Attaches a Loom-verified external identity claim after enforcing
- * `requiredIntegFloor: ["cfc-loom-verified-external-identity"]`.
+ * Mints and attaches a Loom-verified external identity claim gated by
+ * `requiredIntegFloor: ["loom-verified-external-identity"]`.
  */
-export const attachVerifiedIdentity = defineHandler(
-  "attachVerifiedIdentity",
+export const addVerifiedIdentity = defineHandler(
+  "addVerifiedIdentity",
   {
     requiredIntegFloor: [LOOM_VERIFIED_EXTERNAL_IDENTITY_INTEGRITY],
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
       { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
-      { name: "identityId", kind: "utf8" },
       { name: "ownerDid", kind: "utf8" },
       { name: "claimType", kind: "utf8" },
       { name: "claimValue", kind: "utf8" },
@@ -530,58 +555,60 @@ export const attachVerifiedIdentity = defineHandler(
   },
   ({
     callerDid,
+    spaceDid,
     nowIso,
-    identityId,
     ownerDid,
     claimType,
     claimValue,
     verifiedAt,
   }) => {
-    assert(
-      callerDid === LOOM_VERIFIER_DID,
-      "CFC_INTEGRITY_FLOOR_UNMET",
-      "VerifiedExternalIdentity requires Loom verifier issuer",
-    );
-    assert(
-      Profiles.has(ownerDid),
-      "PROFILE_NOT_FOUND",
-      "No ProfileHome exists for ownerDid",
-    );
+    const cleanOwner = strTrim(ownerDid);
     const cleanType = strTrim(claimType);
     const cleanValue = strTrim(claimValue);
     assert(
-      cleanType.length > 0 && cleanValue.length > 0,
+      cleanOwner.length > 0 && cleanType.length > 0 && cleanValue.length > 0,
       "INVALID_VERIFIED_IDENTITY",
-      "VerifiedExternalIdentity requires type and value",
+      "Verified identity requires ownerDid, claimType, and claimValue",
     );
+    assert(
+      Profiles.has(cleanOwner),
+      "PROFILE_NOT_FOUND",
+      "No ProfileHome exists for ownerDid",
+    );
+
     let stampIso = nowIso;
     if (!isNull(verifiedAt)) {
-      stampIso = strTrim(verifiedAt);
+      const trimmedIso = strTrim(verifiedAt);
+      if (trimmedIso.length > 0) {
+        stampIso = trimmedIso;
+      }
     }
-    VerifiedIdentities.set(identityId, {
-      id: identityId,
-      ownerDid,
-      type: cleanType,
-      value: cleanValue,
+
+    const id = capHandleId(mintCap(spaceDid, "verified-identity", "read"));
+    VerifiedIdentities.set(id, {
+      id,
+      ownerDid: cleanOwner,
+      claimType: cleanType,
+      claimValue: cleanValue,
       verifiedAt: stampIso,
       issuerDid: callerDid,
     });
-    return identityId;
+    return id;
   },
 );
 
 /**
- * Delivers an anti-spoofed share offer into `toPrincipalDid`'s `OwnerPrivate`
- * `.uhot` user partition.
+ * Delivers an anti-spoofed share offer (`fromPrincipalDid: callerDid`) into
+ * `toPrincipalDid`'s `OwnerPrivate` `.uhot` partition.
  */
 export const sendInboxOffer = defineHandler(
   "sendInboxOffer",
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
       { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
-      { name: "offerId", kind: "utf8" },
-      { name: "fromPrincipalDid", kind: "utf8" },
+      { name: "offerId", kind: "utf8", optional: true },
       { name: "toPrincipalDid", kind: "utf8" },
       { name: "kind", kind: "utf8" },
       { name: "title", kind: "utf8" },
@@ -592,45 +619,87 @@ export const sendInboxOffer = defineHandler(
   },
   ({
     callerDid,
+    spaceDid,
     nowIso,
     offerId,
-    fromPrincipalDid,
     toPrincipalDid,
     kind,
     title,
     resourceId,
     roomId,
   }) => {
+    const cleanRecipient = strTrim(toPrincipalDid);
+    const cleanKind = strTrim(kind);
+    const cleanTitle = strTrim(title);
+    const cleanResource = strTrim(resourceId);
     assert(
-      callerDid === fromPrincipalDid,
-      "INBOX_ANTI_SPOOFING",
-      "ShareInbox anti-spoofing: callerDid must equal fromPrincipalDid",
+      cleanRecipient.length > 0 &&
+        cleanKind.length > 0 &&
+        cleanTitle.length > 0 &&
+        cleanResource.length > 0,
+      "INVALID_INBOX_OFFER",
+      "Inbox offer requires toPrincipalDid, kind, title, and resourceId",
     );
-    if (!isNull(roomId)) {
-      Inbox.set(offerId, {
-        id: offerId,
-        kind,
-        title,
-        resourceId,
-        fromPrincipalDid: callerDid,
-        toPrincipalDid,
-        status: "pending",
-        deliveredAt: nowIso,
-        roomId,
-      });
-    } else {
-      Inbox.set(offerId, {
-        id: offerId,
-        kind,
-        title,
-        resourceId,
-        fromPrincipalDid: callerDid,
-        toPrincipalDid,
-        status: "pending",
-        deliveredAt: nowIso,
-      });
+
+    let id = "";
+    if (!isNull(offerId)) {
+      id = strTrim(offerId);
     }
-    return offerId;
+    if (id.length === 0) {
+      id = capHandleId(mintCap(spaceDid, "inbox-offer", "read"));
+    }
+
+    if (!isNull(roomId)) {
+      const cleanRoom = strTrim(roomId);
+      if (cleanRoom.length > 0) {
+        Inbox.set(
+          id,
+          {
+            id,
+            kind: cleanKind,
+            title: cleanTitle,
+            resourceId: cleanResource,
+            fromPrincipalDid: callerDid,
+            toPrincipalDid: cleanRecipient,
+            status: "pending",
+            deliveredAt: nowIso,
+            roomId: cleanRoom,
+          },
+          OWNER_PRIVATE_CONF,
+        );
+      } else {
+        Inbox.set(
+          id,
+          {
+            id,
+            kind: cleanKind,
+            title: cleanTitle,
+            resourceId: cleanResource,
+            fromPrincipalDid: callerDid,
+            toPrincipalDid: cleanRecipient,
+            status: "pending",
+            deliveredAt: nowIso,
+          },
+          OWNER_PRIVATE_CONF,
+        );
+      }
+    } else {
+      Inbox.set(
+        id,
+        {
+          id,
+          kind: cleanKind,
+          title: cleanTitle,
+          resourceId: cleanResource,
+          fromPrincipalDid: callerDid,
+          toPrincipalDid: cleanRecipient,
+          status: "pending",
+          deliveredAt: nowIso,
+        },
+        OWNER_PRIVATE_CONF,
+      );
+    }
+    return id;
   },
 );
 
@@ -645,42 +714,51 @@ export const acceptInboxOffer = defineHandler(
     returnType: "utf8",
   },
   ({ callerDid, offerId }) => {
+    const cleanId = strTrim(offerId);
     assert(
-      Inbox.has(offerId),
+      Inbox.has(cleanId),
       "OFFER_NOT_FOUND",
       "Inbox offer not found for viewer",
     );
-    const cur = Inbox.get(offerId);
+    const cur = Inbox.get(cleanId);
     assert(
       cur.toPrincipalDid === callerDid,
       "CFC_BOUNDARY_REFUSED",
       "PrivateInbox offer belongs to another recipient",
     );
     if (!isNull(cur.roomId)) {
-      Inbox.set(offerId, {
-        id: cur.id,
-        kind: cur.kind,
-        title: cur.title,
-        resourceId: cur.resourceId,
-        fromPrincipalDid: cur.fromPrincipalDid,
-        toPrincipalDid: cur.toPrincipalDid,
-        status: "accepted",
-        deliveredAt: cur.deliveredAt,
-        roomId: cur.roomId,
-      });
+      Inbox.set(
+        cleanId,
+        {
+          id: cur.id,
+          kind: cur.kind,
+          title: cur.title,
+          resourceId: cur.resourceId,
+          fromPrincipalDid: cur.fromPrincipalDid,
+          toPrincipalDid: cur.toPrincipalDid,
+          status: "accepted",
+          deliveredAt: cur.deliveredAt,
+          roomId: cur.roomId,
+        },
+        OWNER_PRIVATE_CONF,
+      );
     } else {
-      Inbox.set(offerId, {
-        id: cur.id,
-        kind: cur.kind,
-        title: cur.title,
-        resourceId: cur.resourceId,
-        fromPrincipalDid: cur.fromPrincipalDid,
-        toPrincipalDid: cur.toPrincipalDid,
-        status: "accepted",
-        deliveredAt: cur.deliveredAt,
-      });
+      Inbox.set(
+        cleanId,
+        {
+          id: cur.id,
+          kind: cur.kind,
+          title: cur.title,
+          resourceId: cur.resourceId,
+          fromPrincipalDid: cur.fromPrincipalDid,
+          toPrincipalDid: cur.toPrincipalDid,
+          status: "accepted",
+          deliveredAt: cur.deliveredAt,
+        },
+        OWNER_PRIVATE_CONF,
+      );
     }
-    return offerId;
+    return cleanId;
   },
 );
 
@@ -695,48 +773,57 @@ export const dismissInboxOffer = defineHandler(
     returnType: "utf8",
   },
   ({ callerDid, offerId }) => {
+    const cleanId = strTrim(offerId);
     assert(
-      Inbox.has(offerId),
+      Inbox.has(cleanId),
       "OFFER_NOT_FOUND",
       "Inbox offer not found for viewer",
     );
-    const cur = Inbox.get(offerId);
+    const cur = Inbox.get(cleanId);
     assert(
       cur.toPrincipalDid === callerDid,
       "CFC_BOUNDARY_REFUSED",
       "PrivateInbox offer belongs to another recipient",
     );
     if (!isNull(cur.roomId)) {
-      Inbox.set(offerId, {
-        id: cur.id,
-        kind: cur.kind,
-        title: cur.title,
-        resourceId: cur.resourceId,
-        fromPrincipalDid: cur.fromPrincipalDid,
-        toPrincipalDid: cur.toPrincipalDid,
-        status: "dismissed",
-        deliveredAt: cur.deliveredAt,
-        roomId: cur.roomId,
-      });
+      Inbox.set(
+        cleanId,
+        {
+          id: cur.id,
+          kind: cur.kind,
+          title: cur.title,
+          resourceId: cur.resourceId,
+          fromPrincipalDid: cur.fromPrincipalDid,
+          toPrincipalDid: cur.toPrincipalDid,
+          status: "dismissed",
+          deliveredAt: cur.deliveredAt,
+          roomId: cur.roomId,
+        },
+        OWNER_PRIVATE_CONF,
+      );
     } else {
-      Inbox.set(offerId, {
-        id: cur.id,
-        kind: cur.kind,
-        title: cur.title,
-        resourceId: cur.resourceId,
-        fromPrincipalDid: cur.fromPrincipalDid,
-        toPrincipalDid: cur.toPrincipalDid,
-        status: "dismissed",
-        deliveredAt: cur.deliveredAt,
-      });
+      Inbox.set(
+        cleanId,
+        {
+          id: cur.id,
+          kind: cur.kind,
+          title: cur.title,
+          resourceId: cur.resourceId,
+          fromPrincipalDid: cur.fromPrincipalDid,
+          toPrincipalDid: cur.toPrincipalDid,
+          status: "dismissed",
+          deliveredAt: cur.deliveredAt,
+        },
+        OWNER_PRIVATE_CONF,
+      );
     }
-    return offerId;
+    return cleanId;
   },
 );
 
 /**
- * Replaces a refused `PrivateInbox` for the caller when attested by the
- * reviewed `PrivateInboxRefusalSurface` `<TrustedSurface>`.
+ * Scans and clears all `OwnerPrivate` inbox rows for `callerDid` directly
+ * inside `.wasm` when attested by `PrivateInboxRefusalSurface`.
  */
 export const replaceRefusedPrivateInbox = defineHandler(
   "replaceRefusedPrivateInbox",
@@ -745,22 +832,21 @@ export const replaceRefusedPrivateInbox = defineHandler(
       surfaceId: PRIVATE_INBOX_REFUSAL_SURFACE,
       actionId: REPLACE_REFUSED_PRIVATE_INBOX_ACTION,
     },
+    maxFuel: 50_000,
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
-      { name: "offerIdsNl", kind: "utf8", optional: true },
     ],
     returnType: "i64",
   },
-  ({ offerIdsNl }) => {
+  () => {
+    const keysNl = Inbox.keys("", 1000);
+    const count = strSplitCount(keysNl, "\n");
     let removed = 0;
-    if (!isNull(offerIdsNl)) {
-      const count = strSplitCount(offerIdsNl, "\n");
-      for (let i = 0; i < count; i++) {
-        const id = strSplitAt(offerIdsNl, "\n", i);
-        if (id.length > 0) {
-          Inbox.delete(id);
-          removed = removed + 1;
-        }
+    for (let i = 0; i < count; i++) {
+      const id = strSplitAt(keysNl, "\n", i);
+      if (id.length > 0) {
+        Inbox.delete(id, OWNER_PRIVATE_CONF);
+        removed = removed + 1;
       }
     }
     return removed;
@@ -768,8 +854,8 @@ export const replaceRefusedPrivateInbox = defineHandler(
 );
 
 /**
- * Stages an unverified profile fixture (`stampRepresentsCaller: false`) so
- * negative tests can prove downstream patterns reject forged profile records.
+ * Stages an unverified profile fixture (`stampRepresentsCaller: false`) for
+ * negative security testing against profile spoofing.
  */
 export const stageUnverifiedProfileForTesting = defineHandler(
   "stageUnverifiedProfileForTesting",
@@ -793,7 +879,6 @@ export const stageUnverifiedProfileForTesting = defineHandler(
       name: cleanName.length > 0 ? cleanName : "Forged",
       avatar: cleanAvatar.length > 0 ? cleanAvatar : "🕵️",
       bio: "",
-      hasTeamEngClearance: false,
       writerPrincipalDid: callerDid,
       updatedAt: nowIso,
     });
@@ -801,39 +886,343 @@ export const stageUnverifiedProfileForTesting = defineHandler(
   },
 );
 
-/** Default `ProfileHome` pattern module exporting reviewed UI surfaces. */
+/** Default `ProfileHome` pattern module exporting views and declarative UI. */
 export default pattern(() => {
   return {
     [NAME]: "ProfileHome",
     [UI]: (
-      <cf-theme>
-        <cf-screen
-          data-ui-pattern={TRUSTED_PROFILE_HOME_SURFACE}
-          data-ui-action={TRUSTED_PROFILE_EDIT_ACTION}
-        >
-          <cf-card>
-            <cf-avatar name="Profile" />
-            <cf-input placeholder="Display name" />
-            <cf-input placeholder="Avatar emoji" />
-            <cf-textarea placeholder="Bio" />
-            <cf-button data-ui-action={TRUSTED_PROFILE_EDIT_ACTION}>
-              Save Profile
-            </cf-button>
-          </cf-card>
-          <cf-card
+      <div
+        className="cf-screen"
+        data-ui-pattern={PROFILE_HOME_OWNER_SURFACE}
+      >
+        <div className="cf-stack">
+          {viewCount(currentViewerProfile) === 0
+            ? (
+              <div className="cf-card">
+                <div className="cf-stack">
+                  <h2>Create your #profile</h2>
+                  <p className="cf-muted">
+                    Set up your verified identity face to join Lunch Poll,
+                    FabriChat rooms, and Topics discussions.
+                  </p>
+                  <div className="cf-row">
+                    <input
+                      className="cf-input"
+                      placeholder="Avatar (e.g. 🙂)"
+                      value={uiState("profileDraftAvatar", "🙂")}
+                      onChange={bindUiState("profileDraftAvatar")}
+                    />
+                    <input
+                      className="cf-input"
+                      placeholder="Display name"
+                      value={uiState("profileDraftName")}
+                      onChange={bindUiState("profileDraftName")}
+                    />
+                  </div>
+                  <textarea
+                    className="cf-input"
+                    placeholder="Short bio"
+                    value={uiState("profileDraftBio")}
+                    onChange={bindUiState("profileDraftBio")}
+                  />
+                  <div className="cf-row">
+                    <button
+                      type="button"
+                      className="cf-btn cf-btn-primary"
+                      onClick={createProfile(
+                        {
+                          name: uiState("profileDraftName"),
+                          avatar: uiState("profileDraftAvatar", "🙂"),
+                          bio: uiState("profileDraftBio"),
+                        },
+                        {
+                          clearUiState: [
+                            "profileDraftName",
+                            "profileDraftBio",
+                          ],
+                        },
+                      )}
+                    >
+                      Create #profile
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )
+            : (
+              <cf-each view={currentViewerProfile} key="principalDid">
+                {(profile: ViewRow<typeof currentViewerProfile>) => (
+                  <div className="cf-card">
+                    <div className="cf-stack">
+                      <div className="cf-row cf-row-between">
+                        <div className="cf-row">
+                          <span className="cf-avatar">{profile.avatar}</span>
+                          <div className="cf-stack">
+                            <h2>{profile.name}</h2>
+                            <span className="cf-pill">
+                              {profile.principalDid}
+                            </span>
+                          </div>
+                        </div>
+                        {uiState("editingProfile") === "1"
+                          ? (
+                            <button
+                              type="button"
+                              className="cf-btn"
+                              onClick={setUiState({ editingProfile: "0" })}
+                            >
+                              Cancel
+                            </button>
+                          )
+                          : (
+                            <button
+                              type="button"
+                              className="cf-btn"
+                              onClick={setUiState({
+                                editingProfile: "1",
+                                editProfileName: profile.name,
+                                editProfileAvatar: profile.avatar,
+                                editProfileBio: profile.bio,
+                              })}
+                            >
+                              Edit Profile
+                            </button>
+                          )}
+                      </div>
+                      {profile.bio
+                        ? <p>{profile.bio}</p>
+                        : <p className="cf-muted">No bio added yet.</p>}
+                      {uiState("editingProfile") === "1" && (
+                        <div className="cf-stack">
+                          <div className="cf-row">
+                            <input
+                              className="cf-input"
+                              placeholder="Avatar emoji"
+                              value={uiState("editProfileAvatar")}
+                              onChange={bindUiState("editProfileAvatar")}
+                            />
+                            <input
+                              className="cf-input"
+                              placeholder="Display name"
+                              value={uiState("editProfileName")}
+                              onChange={bindUiState("editProfileName")}
+                            />
+                          </div>
+                          <textarea
+                            className="cf-input"
+                            placeholder="Bio"
+                            value={uiState("editProfileBio")}
+                            onChange={bindUiState("editProfileBio")}
+                          />
+                          <div className="cf-row">
+                            <button
+                              type="button"
+                              className="cf-btn cf-btn-primary"
+                              onClick={editProfile(
+                                {
+                                  name: uiState("editProfileName"),
+                                  avatar: uiState("editProfileAvatar"),
+                                  bio: uiState("editProfileBio"),
+                                },
+                                {
+                                  setUiStateAfter: { editingProfile: "0" },
+                                },
+                              )}
+                            >
+                              Save Profile
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </cf-each>
+            )}
+
+          {viewCount(currentViewerProfile) > 0 && (
+            <div className="cf-card">
+              <div className="cf-stack">
+                <h3>External Links</h3>
+                <cf-each
+                  view={viewerExternalLinks}
+                  key="id"
+                  empty={
+                    <p className="cf-muted">No external links attached yet.</p>
+                  }
+                >
+                  {(link: ViewRow<typeof viewerExternalLinks>) => (
+                    <div className="cf-row cf-row-between">
+                      <a href={link.url} target="_blank" rel="noreferrer">
+                        {link.label}
+                      </a>
+                      <button
+                        type="button"
+                        className="cf-btn cf-btn-sm"
+                        onClick={removeExternalLink({ linkId: link.id })}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </cf-each>
+                <div className="cf-row">
+                  <input
+                    className="cf-input"
+                    placeholder="Label (e.g. GitHub)"
+                    value={uiState("newLinkLabel")}
+                    onChange={bindUiState("newLinkLabel")}
+                  />
+                  <input
+                    className="cf-input"
+                    placeholder="https://..."
+                    value={uiState("newLinkUrl")}
+                    onChange={bindUiState("newLinkUrl")}
+                  />
+                  <button
+                    type="button"
+                    className="cf-btn"
+                    onClick={addExternalLink(
+                      {
+                        label: uiState("newLinkLabel"),
+                        url: uiState("newLinkUrl"),
+                      },
+                      {
+                        clearUiState: ["newLinkLabel", "newLinkUrl"],
+                      },
+                    )}
+                  >
+                    Add Link
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="cf-card">
+            <div className="cf-stack">
+              <h3>Verified External Identities</h3>
+              <cf-each
+                view={viewerVerifiedIdentities}
+                key="id"
+                empty={
+                  <p className="cf-muted">
+                    No Loom-verified external identity claims yet.
+                  </p>
+                }
+              >
+                {(claim: ViewRow<typeof viewerVerifiedIdentities>) => (
+                  <div className="cf-row cf-row-between">
+                    <div className="cf-row">
+                      <span className="cf-pill">{claim.claimType}</span>
+                      <strong>{claim.claimValue}</strong>
+                    </div>
+                    <span className="cf-muted">{claim.issuerDid}</span>
+                  </div>
+                )}
+              </cf-each>
+            </div>
+          </div>
+
+          <div
+            className="cf-card"
             data-ui-pattern={PRIVATE_INBOX_REFUSAL_SURFACE}
-            data-ui-action={REPLACE_REFUSED_PRIVATE_INBOX_ACTION}
           >
-            <cf-button data-ui-action={REPLACE_REFUSED_PRIVATE_INBOX_ACTION}>
-              Replace Refused Private Inbox
-            </cf-button>
-          </cf-card>
-        </cf-screen>
-      </cf-theme>
+            <div className="cf-stack">
+              <div className="cf-row cf-row-between">
+                <h3>OwnerPrivate ShareInbox ({viewCount(inboxView)})</h3>
+                {viewCount(inboxView) > 0 && (
+                  <button
+                    type="button"
+                    className="cf-btn cf-btn-sm"
+                    onClick={replaceRefusedPrivateInbox({})}
+                  >
+                    Clear Private Inbox
+                  </button>
+                )}
+              </div>
+              <cf-each
+                view={inboxView}
+                key="id"
+                empty={
+                  <p className="cf-muted">
+                    Your private ShareInbox is empty.
+                  </p>
+                }
+              >
+                {(offer: ViewRow<typeof inboxView>) => (
+                  <div className="cf-row cf-row-between">
+                    <div className="cf-stack">
+                      <div className="cf-row">
+                        <strong>{offer.title}</strong>
+                        <span className="cf-pill">{offer.kind}</span>
+                        <span className="cf-pill">{offer.status}</span>
+                      </div>
+                      <span className="cf-muted">
+                        From {offer.fromPrincipalDid} · {offer.resourceId}
+                      </span>
+                    </div>
+                    {offer.status === "pending" && (
+                      <div className="cf-row">
+                        <button
+                          type="button"
+                          className="cf-btn cf-btn-primary cf-btn-sm"
+                          onClick={acceptInboxOffer({ offerId: offer.id })}
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          className="cf-btn cf-btn-sm"
+                          onClick={dismissInboxOffer({ offerId: offer.id })}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </cf-each>
+            </div>
+          </div>
+
+          <div className="cf-card">
+            <div className="cf-stack">
+              <h3>Space #profile Directory ({viewCount(allProfilesView)})</h3>
+              <cf-each
+                view={allProfilesView}
+                key="principalDid"
+                empty={
+                  <p className="cf-muted">
+                    No public #profile faces published in this space yet.
+                  </p>
+                }
+              >
+                {(member: ViewRow<typeof allProfilesView>) => (
+                  <div className="cf-row cf-row-between">
+                    <div className="cf-row">
+                      <span className="cf-avatar">{member.avatar}</span>
+                      <div className="cf-stack">
+                        <strong>{member.name}</strong>
+                        {member.bio && (
+                          <span className="cf-muted">{member.bio}</span>
+                        )}
+                      </div>
+                    </div>
+                    <span className="cf-pill">{member.principalDid}</span>
+                  </div>
+                )}
+              </cf-each>
+            </div>
+          </div>
+        </div>
+      </div>
     ),
     profileFaces,
-    externalLinksView,
-    verifiedIdentitiesView,
+    allProfilesView,
+    currentViewerProfile,
+    viewerExternalLinks,
+    viewerVerifiedIdentities,
     inboxView,
   };
 });

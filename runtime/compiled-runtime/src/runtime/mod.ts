@@ -1,4 +1,20 @@
 export {
+  authoredByAtom,
+  capRefEquals,
+  encodeBase64UrlNoPad,
+  formatShortEntityBadge,
+  hydratePersistedIntegTable,
+  isOpaqueEntityId,
+  makeEntityCapRef,
+  type MakeEntityCapRefInput,
+  mintEntityId,
+  normalizeEntityId,
+  readPrincipalClaimFromInteg,
+  recordTupleIntegPrincipal,
+  representsPrincipalAtom,
+} from "./entity-id.ts";
+export {
+  computeTimeZoneOffsetMinutes,
   type DispatchHandlerInput,
   type DispatchHandlerResult,
   PlanBundleRuntime,
@@ -11,3 +27,15 @@ export {
   type SeedTuplesResult,
   type TrustedGestureOverride,
 } from "./plan-bundle-runtime.ts";
+export {
+  type EvaluatedSurfaceSnapshot,
+  type EvaluatedViewSnapshot,
+  type EvaluateSurfaceOptions,
+  evaluateUiCondExpr,
+  evaluateUiValueExpr,
+  type MountSpaceSpec,
+  type SpaceDescriptor,
+  SpaceHost,
+  type SpaceHostOptions,
+  type UiEvalContext,
+} from "./space-host.ts";

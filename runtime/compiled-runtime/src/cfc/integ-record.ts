@@ -496,15 +496,23 @@ export class IntegRecordTable {
     );
   }
 
-  /** Returns the immutable sorted-slice `IntegRecord` for `id`. */
+  /**
+   * Returns a defensive copy of the sorted-slice `IntegRecord` for `id` so
+   * callers cannot mutate the interned backing `Uint32Array`s.
+   */
   recordOf(id: IntegRecordId): IntegRecord {
-    this.#assertKnownRecordId(id);
-    return this.#recordsById[id];
+    const rec = this.#internalRecordOf(id);
+    return Object.freeze({
+      id: rec.id,
+      hereditary: rec.hereditary.slice(),
+      valueBound: rec.valueBound.slice(),
+      provenance: rec.provenance.slice(),
+    });
   }
 
   /** Returns all `hereditary` atoms carried by `id`. */
   hereditaryAtomsOf(id: IntegRecordId): readonly CfcAtom[] {
-    const rec = this.recordOf(id);
+    const rec = this.#internalRecordOf(id);
     return this.#decodeSlice(rec.hereditary);
   }
 
@@ -513,7 +521,7 @@ export class IntegRecordTable {
     id: IntegRecordId,
     liveContext?: LiveWitnessContext,
   ): readonly CfcAtom[] {
-    const rec = this.recordOf(id);
+    const rec = this.#internalRecordOf(id);
     if (rec.valueBound.length === 0) return [];
     const registry = liveContext?.witnessRegistry ?? this.#witnessRegistry;
     if (liveContext === undefined || registry === undefined) {
@@ -538,7 +546,7 @@ export class IntegRecordTable {
 
   /** Returns all `provenance` atoms carried by `id`. */
   provenanceAtomsOf(id: IntegRecordId): readonly CfcAtom[] {
-    const rec = this.recordOf(id);
+    const rec = this.#internalRecordOf(id);
     return this.#decodeSlice(rec.provenance);
   }
 
@@ -547,7 +555,7 @@ export class IntegRecordTable {
     id: IntegRecordId,
     liveContext?: LiveWitnessContext,
   ): readonly CfcAtom[] {
-    const rec = this.recordOf(id);
+    const rec = this.#internalRecordOf(id);
     if (id === EMPTY_INTEG_ID) return [];
     const out: CfcAtom[] = [];
     for (let i = 0; i < rec.hereditary.length; i++) {
@@ -579,7 +587,7 @@ export class IntegRecordTable {
     id: IntegRecordId,
     allowedValueBoundPred?: (atom: CfcAtom, atomId: number) => boolean,
   ): IntegRecordId {
-    const rec = this.recordOf(id);
+    const rec = this.#internalRecordOf(id);
     if (id === EMPTY_INTEG_ID) return EMPTY_INTEG_ID;
     if (allowedValueBoundPred === undefined) {
       if (rec.provenance.length === 0) return id;
@@ -685,7 +693,7 @@ export class IntegRecordTable {
     requiredAtoms: readonly CfcAtom[],
     liveContext?: LiveWitnessContext,
   ): boolean {
-    const rec = this.recordOf(integId);
+    const rec = this.#internalRecordOf(integId);
     if (requiredAtoms.length === 0) return true;
     const registry = liveContext?.witnessRegistry ?? this.#witnessRegistry;
     const liveValueIds: number[] = [];
@@ -831,6 +839,12 @@ export class IntegRecordTable {
     ) {
       throw new RangeError(`Unknown integrity atomId: ${atomId}`);
     }
+  }
+
+  /** Helper returning the backing frozen `IntegRecord` without copying slices. */
+  #internalRecordOf(id: IntegRecordId): IntegRecord {
+    this.#assertKnownRecordId(id);
+    return this.#recordsById[id];
   }
 
   /** Validates that `id` was interned in this table. */

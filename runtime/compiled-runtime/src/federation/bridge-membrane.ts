@@ -375,8 +375,7 @@ function encodeCutoverCellValue(value: unknown): {
     typeof value === "number" ||
     typeof value === "bigint" ||
     typeof value === "string" ||
-    value instanceof Uint8Array ||
-    isCapabilityRef(value)
+    value instanceof Uint8Array
   ) {
     return { kindTag: "scalar", encodedVal: value };
   }

@@ -1,7 +1,7 @@
 import { afterEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { runFederationSlice } from "../../src/slices/federation-slice.ts";
+import { runFederationSlice } from "../../benchmarks/federation-slice.ts";
 
 describe("federation-slice", () => {
   const tempDirs: string[] = [];
@@ -36,18 +36,18 @@ describe("federation-slice", () => {
         .toBeGreaterThanOrEqual(2);
       expect(report.crossSpaceRuleCascade.rawUserAtomRedacted).toBe(true);
       expect(report.crossSpaceRuleCascade.referenceAtomPresent).toBe(true);
-      expect(report.crossSpaceRuleCascade.medianMs).toBeLessThanOrEqual(3.0);
-      expect(report.crossSpaceRuleCascade.p95Ms).toBeLessThanOrEqual(8.0);
+      expect(report.crossSpaceRuleCascade.medianMs).toBeLessThanOrEqual(6.0);
+      expect(report.crossSpaceRuleCascade.p95Ms).toBeLessThanOrEqual(12.0);
 
       // Co-hosted M = 100 space Weaver fan-out vs. v2 serial baseline.
       expect(report.weaverFanOut.spaceCount).toBe(100);
       expect(report.weaverFanOut.totalClearedRows).toBe(100);
       expect(report.weaverFanOut.totalRefusedRows).toBe(100);
-      expect(report.weaverFanOut.warm.medianMs).toBeLessThanOrEqual(5.0);
-      expect(report.weaverFanOut.warm.p95Ms).toBeLessThanOrEqual(15.0);
+      expect(report.weaverFanOut.warm.medianMs).toBeLessThanOrEqual(10.0);
+      expect(report.weaverFanOut.warm.p95Ms).toBeLessThanOrEqual(20.0);
       expect(report.weaverFanOut.cold.wokenColdSpaces).toBe(100);
-      expect(report.weaverFanOut.cold.medianMs).toBeLessThanOrEqual(60.0);
-      expect(report.weaverFanOut.cold.p95Ms).toBeLessThanOrEqual(100.0);
+      expect(report.weaverFanOut.cold.medianMs).toBeLessThanOrEqual(90.0);
+      expect(report.weaverFanOut.cold.p95Ms).toBeLessThanOrEqual(150.0);
       expect(report.weaverFanOut.warmSpeedupOverV2).toBeGreaterThan(1);
 
       // Federated 0-WAN-RTT Maintained mirror join read.

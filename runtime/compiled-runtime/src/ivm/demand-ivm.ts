@@ -19,6 +19,7 @@ import {
   SplitCfcEngine,
 } from "../cfc/mod.ts";
 import type {
+  AggregateMeasureSpec,
   CommitWaveInput,
   CommitWaveResult,
   ConfClassId,
@@ -50,7 +51,9 @@ import {
   isCapabilityRef,
   isDecimal128Value,
   verifySsaFunctionReference,
+  type VmExecutionInput,
   type VmLatticeConfig,
+  type VmSidecarValue,
   type WasmCoreEngine,
 } from "../vm/mod.ts";
 
@@ -216,6 +219,22 @@ export interface ViewPullOptions {
   /** Optional query identifier for §8.17.2 skip audit records. */
   readonly queryId?: string;
 
+  /** Optional extra scalar arguments passed after `(row)` to parameterized `TypedSSA` kernels. */
+  readonly kernelArgs?: readonly {
+    readonly confId?: ConfClassId;
+    readonly integId?: IntegRecordId;
+    readonly value: ScalarValue;
+  }[];
+
+  /** Optional externally supplied tuples keyed by `relationId` (e.g., `foreignSource` imports). */
+  readonly externalRelations?: Readonly<Record<number, readonly StoredTuple[]>>;
+
+  /** Optional authenticated caller DID forwarded to `TypedSSA` kernel execution. */
+  readonly callerDid?: string;
+
+  /** Optional viewer-cleared `ConfClassId`s forwarded to `TypedSSA` kernel execution. */
+  readonly clearedConfIds?: readonly ConfClassId[];
+
   /** Optional deterministic work counters accumulator. */
   readonly counters?: WorkCounters;
 }
@@ -290,11 +309,30 @@ export class KernelFuelExhaustedError extends Error {
   }
 }
 
+const MAX_PARAM_MATS_PER_VIEW = 16;
+
+interface KernelEvalContext {
+  readonly kernelArgs?: ViewPullOptions["kernelArgs"];
+  readonly externalRelations?: ViewPullOptions["externalRelations"];
+  readonly callerDid?: string;
+  readonly clearedConfIds?: readonly ConfClassId[];
+}
+
+interface ExtendedVmExecutionInput extends VmExecutionInput {
+  readonly callerDid?: string;
+  readonly clearedConfIds?: readonly ConfClassId[];
+}
+
+interface DecimalAcc {
+  mantissa: bigint;
+  scale: number;
+}
+
 interface StratAccumulator {
   rowCount: number;
-  sumI64: bigint;
-  sumDecimalMantissa: bigint;
-  sumDecimalScale: number;
+  readonly measureSumsI64: bigint[];
+  readonly measureDecimals: DecimalAcc[];
+  readonly rowsByPk: Map<string, StoredTuple[]>;
   readonly contribIntegCounts: Map<IntegRecordId, number>;
 }
 
@@ -303,9 +341,9 @@ interface SpilledBucketAccumulator {
   readonly viewerDecisions: Map<string, boolean>;
   minValidUntilSec: number;
   rowCount: number;
-  sumI64: bigint;
-  sumDecimalMantissa: bigint;
-  sumDecimalScale: number;
+  readonly measureSumsI64: bigint[];
+  readonly measureDecimals: DecimalAcc[];
+  readonly rowsByPk: Map<string, StoredTuple[]>;
   readonly confCounts: Map<ConfClassId, number>;
   readonly contribIntegCounts: Map<IntegRecordId, number>;
 }
@@ -341,6 +379,11 @@ interface InnerJoinState {
   readonly outputRows: Map<string, StoredTuple>;
 }
 
+interface LeftJoinState {
+  readonly left: JoinSideState;
+  readonly right: JoinSideState;
+}
+
 interface LeftAspectJoinState {
   readonly leftRows: Map<string, StoredTuple>;
 }
@@ -364,6 +407,7 @@ type OperatorState =
     readonly quarantined: Map<string, QuarantinedRowRecord>;
   }
   | { readonly kind: "inner_join"; readonly state: InnerJoinState }
+  | { readonly kind: "left_join"; readonly state: LeftJoinState }
   | { readonly kind: "left_aspect_join"; readonly state: LeftAspectJoinState }
   | {
     readonly kind: "aggregate";
@@ -379,16 +423,49 @@ interface MaterializedViewState {
   readonly viewerCache: Map<string, ViewPullResult>;
 }
 
+interface ParameterizedMatEntry {
+  readonly paramKey: string;
+  readonly mat: MaterializedViewState;
+  readonly context: KernelEvalContext;
+}
+
+interface EvaluatedStreamItem {
+  readonly tuple: StoredTuple;
+  readonly confId: ConfClassId;
+  readonly integId: IntegRecordId;
+  readonly aspectMatches?: readonly Provenanced<ScalarValue>[];
+  readonly aspectMatch?: Provenanced<ScalarValue> | null;
+}
+
+interface EvaluatedStream {
+  readonly items: readonly EvaluatedStreamItem[];
+  readonly ordered: boolean;
+}
+
+type Tier2StepOutcome =
+  | {
+    readonly status: "ok";
+    readonly stream: EvaluatedStream;
+    readonly skippedCount: number;
+  }
+  | {
+    readonly status: "refused";
+    readonly reason: string;
+  };
+
 interface ViewRecord {
   readonly def: ViewDefinition;
   readonly opById: Map<string, GraphOperator>;
   readonly topoOrder: readonly GraphOperator[];
   readonly boundRelations: readonly RelationId[];
   readonly relationToOps: Map<RelationId, string[]>;
+  readonly sourceRelationsByOp: Map<string, readonly RelationId[]>;
+  readonly tier1ExactOps: ReadonlySet<string>;
   readonly fnByName: Map<string, TypedSsaFunction>;
   demandState: DemandState;
   leaseRefCount: number;
   mat: MaterializedViewState | undefined;
+  readonly paramMats: Map<string, ParameterizedMatEntry>;
   magicSetsPromoted: boolean;
 }
 
@@ -568,6 +645,192 @@ function isStoredTupleValue(
   );
 }
 
+/** Normalizes legacy single-measure and multi-measure `aggregate` specs. */
+function effectiveAggregateMeasures(
+  op: Extract<GraphOperator, { readonly kind: "aggregate" }>,
+): readonly AggregateMeasureSpec[] {
+  if (op.measures !== undefined && op.measures.length > 0) {
+    return op.measures;
+  }
+  return [{
+    name: "agg",
+    kind: op.aggKind,
+    ...(op.valueSlot !== undefined ? { valueSlot: op.valueSlot } : {}),
+  }];
+}
+
+/** Returns `true` when any measure requires row retention (`min_*`, `max_*`, `string_agg`). */
+function hasRowRetainingMeasure(
+  measures: readonly AggregateMeasureSpec[],
+): boolean {
+  for (const m of measures) {
+    if (
+      m.kind === "min_i64" ||
+      m.kind === "max_i64" ||
+      m.kind === "min_utf8" ||
+      m.kind === "max_utf8" ||
+      m.kind === "string_agg"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const FNV64_OFFSET = 0xcbf29ce484222325n;
+const FNV64_PRIME = 0x100000001b3n;
+const FNV64_MASK = 0xffffffffffffffffn;
+
+function fnvMixU64(hash: bigint, val: bigint): bigint {
+  let h = hash;
+  let v = val & FNV64_MASK;
+  for (let i = 0; i < 8; i++) {
+    h = ((h ^ (v & 0xffn)) * FNV64_PRIME) & FNV64_MASK;
+    v >>= 8n;
+  }
+  return h;
+}
+
+function fnvMixStr(hash: bigint, text: string): bigint {
+  let h = fnvMixU64(hash, BigInt(text.length));
+  for (let i = 0; i < text.length; i++) {
+    const code = BigInt(text.charCodeAt(i));
+    h = ((h ^ (code & 0xffn)) * FNV64_PRIME) & FNV64_MASK;
+    h = ((h ^ ((code >> 8n) & 0xffn)) * FNV64_PRIME) & FNV64_MASK;
+  }
+  return h;
+}
+
+function fnvMixScalar(hash: bigint, val: ScalarValue): bigint {
+  if (val === null) {
+    return ((hash ^ 0x00n) * FNV64_PRIME) & FNV64_MASK;
+  }
+  if (typeof val === "boolean") {
+    return ((hash ^ (val ? 0x11n : 0x10n)) * FNV64_PRIME) & FNV64_MASK;
+  }
+  if (typeof val === "bigint") {
+    return fnvMixU64(((hash ^ 0x20n) * FNV64_PRIME) & FNV64_MASK, val);
+  }
+  if (typeof val === "number") {
+    return fnvMixStr(
+      ((hash ^ 0x30n) * FNV64_PRIME) & FNV64_MASK,
+      Object.is(val, -0) ? "-0" : String(val),
+    );
+  }
+  if (typeof val === "string") {
+    return fnvMixStr(((hash ^ 0x40n) * FNV64_PRIME) & FNV64_MASK, val);
+  }
+  if (val instanceof Uint8Array) {
+    let h = fnvMixU64(
+      ((hash ^ 0x50n) * FNV64_PRIME) & FNV64_MASK,
+      BigInt(val.length),
+    );
+    for (let i = 0; i < val.length; i++) {
+      h = ((h ^ BigInt(val[i])) * FNV64_PRIME) & FNV64_MASK;
+    }
+    return h;
+  }
+  if (isCapabilityRef(val)) {
+    let h = ((hash ^ 0x60n) * FNV64_PRIME) & FNV64_MASK;
+    h = fnvMixStr(h, val.right);
+    h = fnvMixStr(h, val.targetSpaceDid);
+    h = fnvMixStr(h, val.handleId);
+    h = fnvMixStr(h, val.grantId ?? "");
+    h = fnvMixU64(h, BigInt(val.linkConfId));
+    h = fnvMixU64(h, BigInt(val.linkIntegId));
+    return h;
+  }
+  return fnvMixStr(
+    ((hash ^ 0x70n) * FNV64_PRIME) & FNV64_MASK,
+    canonicalKeyString([val]),
+  );
+}
+
+/**
+ * Computes a deterministic canonical fingerprint for parameterized `kernelArgs`,
+ * `externalRelations` `(length + maxUpdatedSeq + primaryKeys/values/labels hash)`,
+ * `callerDid`, and `clearedConfIds`. Returns `""` when none are provided.
+ */
+function buildParameterContextKey(options: ViewPullOptions): string {
+  const hasKernelArgs = options.kernelArgs !== undefined &&
+    options.kernelArgs.length > 0;
+  const extEntries = options.externalRelations !== undefined
+    ? Object.entries(options.externalRelations)
+    : [];
+  const hasExternal = extEntries.length > 0;
+  const hasCaller = options.callerDid !== undefined;
+  const hasCleared = options.clearedConfIds !== undefined &&
+    options.clearedConfIds.length > 0;
+
+  if (!hasKernelArgs && !hasExternal && !hasCaller && !hasCleared) {
+    return "";
+  }
+
+  let h = FNV64_OFFSET;
+  const parts: string[] = [];
+
+  if (hasKernelArgs) {
+    let ah = FNV64_OFFSET;
+    for (const arg of options.kernelArgs!) {
+      ah = fnvMixU64(ah, BigInt(arg.confId ?? PUBLIC_CONF_ID));
+      ah = fnvMixU64(ah, BigInt(arg.integId ?? EMPTY_INTEG_ID));
+      ah = fnvMixScalar(ah, arg.value);
+    }
+    h = fnvMixU64(h, ah);
+    parts.push(`ka:${options.kernelArgs!.length}:${ah.toString(16)}`);
+  }
+
+  if (hasExternal) {
+    extEntries.sort((a, b) => Number(a[0]) - Number(b[0]));
+    for (const [relStr, tuples] of extEntries) {
+      let maxUpdatedSeq = 0;
+      let th = FNV64_OFFSET;
+      for (const t of tuples) {
+        if (t.updatedSeq > maxUpdatedSeq) {
+          maxUpdatedSeq = t.updatedSeq;
+        }
+        th = fnvMixStr(th, t.primaryKey);
+        th = fnvMixU64(th, BigInt(t.createdSeq));
+        th = fnvMixU64(th, BigInt(t.opIdx));
+        th = fnvMixU64(th, BigInt(t.updatedSeq));
+        th = fnvMixU64(th, BigInt(t.header.derivedConfId));
+        th = fnvMixU64(th, BigInt(t.header.derivedIntegId));
+        th = fnvMixU64(th, BigInt(t.header.shapeConfId));
+        th = fnvMixU64(th, BigInt(t.header.linkCarriedConfId));
+        th = fnvMixU64(th, BigInt(t.values.length));
+        for (let i = 0; i < t.values.length; i++) {
+          th = fnvMixScalar(th, t.values[i]);
+        }
+      }
+      h = fnvMixU64(h, th);
+      parts.push(
+        `ext:${relStr}:${tuples.length}:${maxUpdatedSeq}:${th.toString(16)}`,
+      );
+    }
+  }
+
+  if (hasCaller) {
+    parts.push(`cd:${options.callerDid!}`);
+  }
+  if (hasCleared) {
+    const sorted = [...options.clearedConfIds!].sort((a, b) => a - b);
+    parts.push(`cc:${sorted.join(",")}`);
+  }
+
+  return `${h.toString(16)}|${parts.join("|")}`;
+}
+
+function hasRegisteredSchemasMethod(
+  store: TupleStore,
+): store is TupleStore & {
+  registeredSchemas(): readonly RelationSchema[];
+} {
+  return (
+    "registeredSchemas" in store &&
+    typeof store.registeredSchemas === "function"
+  );
+}
+
 /** Topological order of operators in `GraphIr` (sources before sinks). */
 function topoSortOperators(
   operators: readonly GraphOperator[],
@@ -604,6 +867,7 @@ function topoSortOperators(
         visit(op.leftInputId);
         break;
       case "inner_join":
+      case "left_join":
         visit(op.leftInputId);
         visit(op.rightInputId);
         break;
@@ -639,6 +903,17 @@ export class DemandIvmEngine {
   >();
   readonly #subscribers = new Map<number, SubscriberCursor>();
   readonly #skipAuditLog: SkipAuditRecord[] = [];
+  readonly #externalRelIndexCache = new WeakMap<
+    Readonly<Record<number, readonly StoredTuple[]>>,
+    Map<number, Map<string, StoredTuple>>
+  >();
+  #cachedSmallLattice:
+    | {
+      readonly confSize: number;
+      readonly integSize: number;
+      readonly config: VmLatticeConfig;
+    }
+    | undefined;
   #nextSubscriberId = 1;
   #policyEpoch = 1;
 
@@ -684,7 +959,9 @@ export class DemandIvmEngine {
     const outerThis = this;
     return {
       hasMaterializedState(viewId: string): boolean {
-        return outerThis.#views.get(viewId)?.mat !== undefined;
+        const rec = outerThis.#views.get(viewId);
+        return rec !== undefined &&
+          (rec.mat !== undefined || rec.paramMats.size > 0);
       },
       get parkedLruOrder(): readonly string[] {
         return outerThis.#parkedLru.slice();
@@ -754,16 +1031,91 @@ export class DemandIvmEngine {
       fnByName.set(fn.name, fn);
     }
 
+    const sourceRelationsByOp = new Map<string, readonly RelationId[]>();
+    const tier1ExactOps = new Set<string>();
+    const unionRels = (
+      a: readonly RelationId[],
+      b: readonly RelationId[],
+    ): readonly RelationId[] => {
+      const set = new Set<RelationId>(a);
+      for (const r of b) set.add(r);
+      return [...set];
+    };
+
+    for (const op of topoOrder) {
+      if (op.kind === "scan") {
+        sourceRelationsByOp.set(op.operatorId, [op.relationId]);
+        tier1ExactOps.add(op.operatorId);
+      } else if (op.kind === "filter" || op.kind === "map_project") {
+        sourceRelationsByOp.set(
+          op.operatorId,
+          sourceRelationsByOp.get(op.inputId) ?? [],
+        );
+        if (tier1ExactOps.has(op.inputId)) {
+          tier1ExactOps.add(op.operatorId);
+        }
+        const fnName = op.kind === "filter" ? op.predicateFn : op.projectFn;
+        const fn = fnByName.get(fnName);
+        if (fn !== undefined) {
+          for (const relId of fn.declaredReadRelations) {
+            boundSet.add(relId);
+            const list = relationToOps.get(relId) ?? [];
+            if (!list.includes(op.operatorId)) {
+              list.push(op.operatorId);
+            }
+            relationToOps.set(relId, list);
+          }
+        }
+      } else if (op.kind === "inner_join") {
+        sourceRelationsByOp.set(
+          op.operatorId,
+          unionRels(
+            sourceRelationsByOp.get(op.leftInputId) ?? [],
+            sourceRelationsByOp.get(op.rightInputId) ?? [],
+          ),
+        );
+        if (
+          tier1ExactOps.has(op.leftInputId) &&
+          tier1ExactOps.has(op.rightInputId)
+        ) {
+          tier1ExactOps.add(op.operatorId);
+        }
+      } else if (op.kind === "left_join") {
+        sourceRelationsByOp.set(
+          op.operatorId,
+          unionRels(
+            sourceRelationsByOp.get(op.leftInputId) ?? [],
+            sourceRelationsByOp.get(op.rightInputId) ?? [],
+          ),
+        );
+      } else if (op.kind === "left_aspect_join") {
+        sourceRelationsByOp.set(
+          op.operatorId,
+          unionRels(sourceRelationsByOp.get(op.leftInputId) ?? [], [
+            op.statementRelationId,
+          ]),
+        );
+      } else {
+        sourceRelationsByOp.set(
+          op.operatorId,
+          sourceRelationsByOp.get(op.inputId) ?? [],
+        );
+      }
+    }
+
     this.#views.set(def.viewId, {
       def,
       opById,
       topoOrder,
       boundRelations: [...boundSet],
       relationToOps,
+      sourceRelationsByOp,
+      tier1ExactOps,
       fnByName,
       demandState: "Cold",
       leaseRefCount: 0,
       mat: undefined,
+      paramMats: new Map(),
       magicSetsPromoted: false,
     });
   }
@@ -782,7 +1134,17 @@ export class DemandIvmEngine {
     if (view.mat === undefined) {
       view.mat = this.#buildInitialMat(view, counters);
     } else {
-      this.#catchUpMat(view, "UTC", undefined, counters);
+      this.#catchUpMatTarget(view, view.mat, "UTC", undefined, counters);
+    }
+    for (const entry of view.paramMats.values()) {
+      this.#catchUpMatTarget(
+        view,
+        entry.mat,
+        entry.mat.frontier.viewerTzBucket,
+        undefined,
+        counters,
+        entry.context,
+      );
     }
     view.demandState = "Maintained";
   }
@@ -796,7 +1158,10 @@ export class DemandIvmEngine {
     if (view.leaseRefCount > 0) {
       view.leaseRefCount -= 1;
     }
-    if (view.leaseRefCount === 0 && view.mat !== undefined) {
+    if (
+      view.leaseRefCount === 0 &&
+      (view.mat !== undefined || view.paramMats.size > 0)
+    ) {
       view.demandState = "Parked";
       this.#touchParkedLru(viewId);
     }
@@ -815,6 +1180,7 @@ export class DemandIvmEngine {
       }
       view.leaseRefCount = 0;
       view.mat = undefined;
+      view.paramMats.clear();
       view.demandState = "Cold";
       view.magicSetsPromoted = false;
     }
@@ -944,6 +1310,14 @@ export class DemandIvmEngine {
     const view = this.#requireView(viewId);
     const viewerTzBucket = options.viewerTzBucket ?? "UTC";
     const remoteFrontiers = options.remoteFrontiers ?? {};
+    const paramKey = buildParameterContextKey(options);
+    const kernelContext: KernelEvalContext = {
+      kernelArgs: options.kernelArgs,
+      externalRelations: options.externalRelations,
+      callerDid: options.callerDid,
+      clearedConfIds: options.clearedConfIds,
+    };
+    const storeBoundRels = this.#storeBoundRelations(view, options);
 
     // Ensure active viewer is registered for > 64-class EffectiveMask spill.
     const boundary = options.boundary ??
@@ -977,8 +1351,9 @@ export class DemandIvmEngine {
           checkpoint.payload,
           options.counters,
         );
-        this.#catchUpMat(
+        this.#catchUpMatTarget(
           view,
+          view.mat,
           viewerTzBucket,
           remoteFrontiers,
           options.counters,
@@ -990,16 +1365,24 @@ export class DemandIvmEngine {
       if (view.demandState === "Parked") {
         this.#touchParkedLru(viewId);
       }
+      const targetMat = paramKey === "" ? view.mat : this.#getOrCreateParamMat(
+        view,
+        paramKey,
+        kernelContext,
+        viewerTzBucket,
+        remoteFrontiers,
+        options.counters,
+      );
       const res = this.#evaluateTier2(
         view,
-        view.mat,
+        targetMat,
         "COLD",
         false,
         options,
         boundary,
       );
-      view.mat.viewerCache.set(
-        this.#viewerResultCacheKey(viewerKey, options),
+      targetMat.viewerCache.set(
+        this.#viewerResultCacheKey(viewerKey, options, paramKey),
         res,
       );
       return res;
@@ -1021,17 +1404,22 @@ export class DemandIvmEngine {
       activeKeys.add(lookupKey);
       let tableCount = param.tableRowCountHint;
       if (tableCount === undefined) {
-        const relSeq = this.#currentRelationSeq(param.relationId);
-        const cached = this.#cachedTableCounts.get(param.relationId);
-        if (cached !== undefined && cached.seq === relSeq) {
-          tableCount = cached.count;
+        const extRel = options.externalRelations?.[param.relationId];
+        if (extRel !== undefined) {
+          tableCount = extRel.length;
         } else {
-          const counted = this.#store.scanRelation(param.relationId).length;
-          this.#cachedTableCounts.set(param.relationId, {
-            seq: relSeq,
-            count: counted,
-          });
-          tableCount = counted;
+          const relSeq = this.#currentRelationSeq(param.relationId);
+          const cached = this.#cachedTableCounts.get(param.relationId);
+          if (cached !== undefined && cached.seq === relSeq) {
+            tableCount = cached.count;
+          } else {
+            const counted = this.#store.scanRelation(param.relationId).length;
+            this.#cachedTableCounts.set(param.relationId, {
+              seq: relSeq,
+              count: counted,
+            });
+            tableCount = counted;
+          }
         }
       }
       if (
@@ -1040,9 +1428,19 @@ export class DemandIvmEngine {
       ) {
         view.magicSetsPromoted = true;
         this.acquireLease(viewId, options.counters);
+        const targetMat = paramKey === ""
+          ? view.mat!
+          : this.#getOrCreateParamMat(
+            view,
+            paramKey,
+            kernelContext,
+            viewerTzBucket,
+            remoteFrontiers,
+            options.counters,
+          );
         const res = this.#evaluateTier2(
           view,
-          view.mat!,
+          targetMat,
           "Maintained",
           false,
           options,
@@ -1061,10 +1459,24 @@ export class DemandIvmEngine {
     }
 
     // Regime 1: Maintained (`leaseRefCount > 0`).
-    if (view.leaseRefCount > 0 && view.mat !== undefined) {
-      const frontier = view.mat.frontier;
+    if (
+      view.leaseRefCount > 0 &&
+      (view.mat !== undefined || view.paramMats.size > 0)
+    ) {
+      const targetMat = paramKey === ""
+        ? (view.mat ??
+          (view.mat = this.#buildInitialMat(view, options.counters)))
+        : this.#getOrCreateParamMat(
+          view,
+          paramKey,
+          kernelContext,
+          viewerTzBucket,
+          remoteFrontiers,
+          options.counters,
+        );
+      const frontier = targetMat.frontier;
       const relationsUnchanged = this.#relationsMatchFrontier(
-        view.boundRelations,
+        storeBoundRels,
         frontier.boundRelationSeqs,
       );
       const remoteUnchanged = this.#recordsEqual(
@@ -1078,7 +1490,7 @@ export class DemandIvmEngine {
       const cacheableActor = options.includeUserPartitionDid === undefined &&
         options.actorContext.singleUseGrants === undefined &&
         (options.actorContext.valueRefDischarges?.length ?? 0) === 0;
-      const cacheKey = this.#viewerResultCacheKey(viewerKey, options);
+      const cacheKey = this.#viewerResultCacheKey(viewerKey, options, paramKey);
 
       if (
         relationsUnchanged &&
@@ -1088,7 +1500,7 @@ export class DemandIvmEngine {
         notExpired &&
         cacheableActor
       ) {
-        const cached = view.mat.viewerCache.get(cacheKey);
+        const cached = targetMat.viewerCache.get(cacheKey);
         if (cached !== undefined) {
           return {
             ...cached,
@@ -1098,27 +1510,48 @@ export class DemandIvmEngine {
         }
       }
 
-      this.#catchUpMat(view, viewerTzBucket, remoteFrontiers, options.counters);
+      this.#catchUpMatTarget(
+        view,
+        targetMat,
+        viewerTzBucket,
+        remoteFrontiers,
+        options.counters,
+        paramKey === "" ? undefined : kernelContext,
+      );
       const res = this.#evaluateTier2(
         view,
-        view.mat,
+        targetMat,
         "Maintained",
         false,
         options,
         boundary,
       );
       if (cacheableActor) {
-        view.mat.viewerCache.set(cacheKey, res);
+        targetMat.viewerCache.set(cacheKey, res);
       }
       return res;
     }
 
     // Regimes 2 & 3: Parked (`leaseRefCount === 0`, bounded LRU grace cache).
-    if (view.demandState === "Parked" && view.mat !== undefined) {
+    if (
+      view.demandState === "Parked" &&
+      (view.mat !== undefined || view.paramMats.size > 0)
+    ) {
       this.#touchParkedLru(viewId);
-      const frontier = view.mat.frontier;
+      const targetMat = paramKey === ""
+        ? (view.mat ??
+          (view.mat = this.#buildInitialMat(view, options.counters)))
+        : this.#getOrCreateParamMat(
+          view,
+          paramKey,
+          kernelContext,
+          viewerTzBucket,
+          remoteFrontiers,
+          options.counters,
+        );
+      const frontier = targetMat.frontier;
       const relationsUnchanged = this.#relationsMatchFrontier(
-        view.boundRelations,
+        storeBoundRels,
         frontier.boundRelationSeqs,
       );
       const remoteUnchanged = this.#recordsEqual(
@@ -1130,7 +1563,7 @@ export class DemandIvmEngine {
       const tzUnchanged = frontier.viewerTzBucket === viewerTzBucket;
       const notExpired = options.actorContext.nowSec < frontier.validUntilSec;
 
-      const cacheKey = this.#viewerResultCacheKey(viewerKey, options);
+      const cacheKey = this.#viewerResultCacheKey(viewerKey, options, paramKey);
       if (
         relationsUnchanged &&
         remoteUnchanged &&
@@ -1139,7 +1572,7 @@ export class DemandIvmEngine {
         notExpired &&
         options.includeUserPartitionDid === undefined
       ) {
-        const cached = view.mat.viewerCache.get(cacheKey);
+        const cached = targetMat.viewerCache.get(cacheKey);
         if (cached !== undefined) {
           return {
             ...cached,
@@ -1150,33 +1583,35 @@ export class DemandIvmEngine {
       }
 
       if (!relationsUnchanged) {
-        this.#catchUpMat(
+        this.#catchUpMatTarget(
           view,
+          targetMat,
           viewerTzBucket,
           remoteFrontiers,
           options.counters,
+          paramKey === "" ? undefined : kernelContext,
         );
       } else {
-        view.mat.viewerCache.clear();
-        view.mat.frontier = {
+        targetMat.viewerCache.clear();
+        targetMat.frontier = {
           boundRelationSeqs: frontier.boundRelationSeqs,
           remoteFrontiers: { ...remoteFrontiers },
           policyEpoch: this.#policyEpoch,
           viewerTzBucket,
-          validUntilSec: this.#computeViewValidUntil(view, view.mat),
+          validUntilSec: this.#computeViewValidUntil(view, targetMat),
         };
       }
 
       const res = this.#evaluateTier2(
         view,
-        view.mat,
+        targetMat,
         "Parked",
         false,
         options,
         boundary,
       );
       if (options.includeUserPartitionDid === undefined) {
-        view.mat.viewerCache.set(cacheKey, res);
+        targetMat.viewerCache.set(cacheKey, res);
       }
       return res;
     }
@@ -1186,11 +1621,16 @@ export class DemandIvmEngine {
       view,
       options,
       boundary,
+      kernelContext,
     );
     if (fastCold !== undefined) {
       return fastCold;
     }
-    const ephemeralMat = this.#buildInitialMat(view, options.counters);
+    const ephemeralMat = this.#buildInitialMat(
+      view,
+      options.counters,
+      paramKey === "" ? undefined : kernelContext,
+    );
     const res = this.#evaluateTier2(
       view,
       ephemeralMat,
@@ -1211,11 +1651,16 @@ export class DemandIvmEngine {
     view: ViewRecord,
     options: ViewPullOptions,
     boundary: BoundaryProfile,
+    kernelContext?: KernelEvalContext,
   ): ViewPullResult | undefined {
     if (options.includeUserPartitionDid !== undefined) {
       return undefined;
     }
     if (view.topoOrder.length === 0 || view.topoOrder[0].kind !== "scan") {
+      return undefined;
+    }
+    const rootId = view.def.rootOperatorId;
+    if (view.topoOrder[view.topoOrder.length - 1].operatorId !== rootId) {
       return undefined;
     }
     for (let i = 1; i < view.topoOrder.length; i++) {
@@ -1239,9 +1684,10 @@ export class DemandIvmEngine {
     }
 
     const scanOp = view.topoOrder[0];
-    const baseTuples = this.#store.scanRelation(scanOp.relationId, {
-      counters: options.counters,
-    });
+    const baseTuples = options.externalRelations?.[scanOp.relationId] ??
+      this.#store.scanRelation(scanOp.relationId, {
+        counters: options.counters,
+      });
     const quarantinedRows: QuarantinedRowRecord[] = [];
     const rows: ViewOutputRow[] = [];
     const confInterner = this.#cfcEngine.confInterner;
@@ -1263,7 +1709,13 @@ export class DemandIvmEngine {
       for (let step = 1; step < view.topoOrder.length; step++) {
         const op = view.topoOrder[step];
         if (op.kind === "filter") {
-          const pred = this.#evalPredicate(view, op, current, options.counters);
+          const pred = this.#evalPredicate(
+            view,
+            op,
+            current,
+            options.counters,
+            kernelContext,
+          );
           if (!pred.ok) {
             quarantinedRows.push({
               operatorId: op.operatorId,
@@ -1285,7 +1737,13 @@ export class DemandIvmEngine {
             );
           }
         } else if (op.kind === "map_project") {
-          const proj = this.#evalProject(view, op, current, options.counters);
+          const proj = this.#evalProject(
+            view,
+            op,
+            current,
+            options.counters,
+            kernelContext,
+          );
           if (!proj.ok) {
             quarantinedRows.push({
               operatorId: op.operatorId,
@@ -1490,6 +1948,66 @@ export class DemandIvmEngine {
     return true;
   }
 
+  /** Helper returning bound relations backed by `this.#store` (excluding `externalRelations`). */
+  #storeBoundRelations(
+    view: ViewRecord,
+    options: ViewPullOptions,
+  ): readonly RelationId[] {
+    if (options.externalRelations === undefined) {
+      return view.boundRelations;
+    }
+    return view.boundRelations.filter(
+      (r) => options.externalRelations![r] === undefined,
+    );
+  }
+
+  /** Helper returning or creating a bounded LRU parameterized `MaterializedViewState`. */
+  #getOrCreateParamMat(
+    view: ViewRecord,
+    paramKey: string,
+    context: KernelEvalContext,
+    viewerTzBucket: string,
+    remoteFrontiers: Readonly<Record<string, SeqNo>>,
+    counters?: WorkCounters,
+  ): MaterializedViewState {
+    const existing = view.paramMats.get(paramKey);
+    if (existing !== undefined) {
+      view.paramMats.delete(paramKey);
+      view.paramMats.set(paramKey, existing);
+      return existing.mat;
+    }
+    const mat = this.#buildInitialMat(
+      view,
+      counters,
+      context,
+      viewerTzBucket,
+      remoteFrontiers,
+    );
+    view.paramMats.set(paramKey, { paramKey, mat, context });
+    while (view.paramMats.size > MAX_PARAM_MATS_PER_VIEW) {
+      const oldestKey = view.paramMats.keys().next().value;
+      if (oldestKey === undefined) break;
+      view.paramMats.delete(oldestKey);
+    }
+    return mat;
+  }
+
+  /** Helper checking whether `relId` is only read indirectly via `declaredReadRelations`. */
+  #isKernelReadOnlyRelation(view: ViewRecord, relId: RelationId): boolean {
+    const ops = view.relationToOps.get(relId);
+    if (ops === undefined || ops.length === 0) return false;
+    for (const opId of ops) {
+      const op = view.opById.get(opId);
+      if (
+        (op?.kind === "scan" && op.relationId === relId) ||
+        (op?.kind === "left_aspect_join" && op.statementRelationId === relId)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** Helper updating LRU order for `"Parked"` views and evicting oldest if full. */
   #touchParkedLru(viewId: string): void {
     this.#removeFromParkedLru(viewId);
@@ -1500,6 +2018,7 @@ export class DemandIvmEngine {
         const evicted = this.#views.get(oldestId);
         if (evicted !== undefined && evicted.leaseRefCount === 0) {
           evicted.mat = undefined;
+          evicted.paramMats.clear();
           evicted.demandState = "Cold";
         }
       }
@@ -1531,37 +2050,81 @@ export class DemandIvmEngine {
       list.push(delta);
     }
 
-    const updatedViews = new Set<string>();
-    for (const view of this.#views.values()) {
-      // Commits perform zero work on Parked or Cold views.
-      if (view.demandState !== "Maintained" || view.mat === undefined) {
-        continue;
-      }
-      let viewTouched = false;
+    const applyToTarget = (
+      view: ViewRecord,
+      targetMat: MaterializedViewState,
+      context?: KernelEvalContext,
+    ): boolean => {
+      let touched = false;
+      let needsFullRebuild = false;
       const nextFrontierSeqs: Record<number, SeqNo> = {
-        ...view.mat.frontier.boundRelationSeqs,
+        ...targetMat.frontier.boundRelationSeqs,
       };
       for (const [relId, relDeltas] of deltasByRel) {
         if (!view.relationToOps.has(relId)) {
           continue;
         }
-        viewTouched = true;
-        this.#applyRelationDeltasToMat(
-          view,
-          view.mat,
-          relId,
-          relDeltas,
-          counters,
-        );
+        if (context?.externalRelations?.[relId] !== undefined) {
+          continue;
+        }
+        touched = true;
+        if (this.#isKernelReadOnlyRelation(view, relId)) {
+          needsFullRebuild = true;
+        } else if (!needsFullRebuild) {
+          this.#applyRelationDeltasToMat(
+            view,
+            targetMat,
+            relId,
+            relDeltas,
+            counters,
+            context,
+          );
+        }
         nextFrontierSeqs[relId] = committedSeq;
       }
+      if (!touched) {
+        return false;
+      }
+      if (needsFullRebuild) {
+        const rebuilt = this.#buildInitialMat(
+          view,
+          counters,
+          context,
+          targetMat.frontier.viewerTzBucket,
+          targetMat.frontier.remoteFrontiers,
+        );
+        targetMat.operatorStates.clear();
+        for (const [k, v] of rebuilt.operatorStates) {
+          targetMat.operatorStates.set(k, v);
+        }
+      }
+      targetMat.viewerCache.clear();
+      targetMat.frontier = {
+        ...targetMat.frontier,
+        boundRelationSeqs: nextFrontierSeqs,
+        validUntilSec: this.#computeViewValidUntil(view, targetMat),
+      };
+      return true;
+    };
+
+    const updatedViews = new Set<string>();
+    for (const view of this.#views.values()) {
+      // Commits perform zero work on Parked or Cold views.
+      if (view.demandState !== "Maintained") {
+        continue;
+      }
+      let viewTouched = false;
+      if (view.mat !== undefined) {
+        if (applyToTarget(view, view.mat)) {
+          viewTouched = true;
+        }
+      }
+      for (const entry of view.paramMats.values()) {
+        if (applyToTarget(view, entry.mat, entry.context)) {
+          viewTouched = true;
+        }
+      }
       if (viewTouched) {
-        view.mat.viewerCache.clear();
-        view.mat.frontier = {
-          ...view.mat.frontier,
-          boundRelationSeqs: nextFrontierSeqs,
-          validUntilSec: this.#computeViewValidUntil(view, view.mat),
-        };
         updatedViews.add(view.def.viewId);
       }
     }
@@ -1632,6 +2195,14 @@ export class DemandIvmEngine {
             outputRows: new Map(),
           },
         };
+      case "left_join":
+        return {
+          kind: "left_join",
+          state: {
+            left: { rowsByPk: new Map(), pksByJoinKey: new Map() },
+            right: { rowsByPk: new Map(), pksByJoinKey: new Map() },
+          },
+        };
       case "left_aspect_join":
         return {
           kind: "left_aspect_join",
@@ -1653,19 +2224,39 @@ export class DemandIvmEngine {
     }
   }
 
-  /** Helper building initial `mat` state from `TupleStore` scans. */
+  /** Helper building initial `mat` state from `TupleStore` or `externalRelations`. */
   #buildInitialMat(
     view: ViewRecord,
     counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
+    viewerTzBucket = "UTC",
+    remoteFrontiers: Readonly<Record<string, SeqNo>> = {},
   ): MaterializedViewState {
     const frontierSeqs: Record<number, SeqNo> = {};
     for (const relId of view.boundRelations) {
-      frontierSeqs[relId] = this.#currentRelationSeq(relId);
+      const ext = kernelContext?.externalRelations?.[relId];
+      if (ext !== undefined) {
+        let maxSeq = 0;
+        for (const t of ext) {
+          if (t.updatedSeq > maxSeq) maxSeq = t.updatedSeq;
+        }
+        frontierSeqs[relId] = maxSeq;
+      } else {
+        frontierSeqs[relId] = this.#currentRelationSeq(relId);
+      }
     }
-    const mat = this.#createEmptyMat(view, frontierSeqs);
+    const mat = this.#createEmptyMat(
+      view,
+      frontierSeqs,
+      viewerTzBucket,
+      remoteFrontiers,
+    );
+    const scannedRels = new Set<RelationId>();
     for (const op of view.topoOrder) {
-      if (op.kind === "scan") {
-        const tuples = this.#store.scanRelation(op.relationId, { counters });
+      if (op.kind === "scan" && !scannedRels.has(op.relationId)) {
+        scannedRels.add(op.relationId);
+        const tuples = kernelContext?.externalRelations?.[op.relationId] ??
+          this.#store.scanRelation(op.relationId, { counters });
         const deltas: ZSetDelta[] = tuples.map((tuple) => ({
           relationId: op.relationId,
           tuple,
@@ -1677,6 +2268,7 @@ export class DemandIvmEngine {
           op.relationId,
           deltas,
           counters,
+          kernelContext,
         );
       }
     }
@@ -1728,33 +2320,62 @@ export class DemandIvmEngine {
   }
 
   /** Helper catching up `mat` using `readAspectDeltasSince` for changed relations. */
-  #catchUpMat(
+  #catchUpMatTarget(
     view: ViewRecord,
+    mat: MaterializedViewState,
     viewerTzBucket: string,
     remoteFrontiers: Readonly<Record<string, SeqNo>> | undefined,
     counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
   ): void {
-    const mat = view.mat;
-    if (mat === undefined) return;
     const nextSeqs: Record<number, SeqNo> = {
       ...mat.frontier.boundRelationSeqs,
     };
     let changed = false;
+    let needsFullRebuild = false;
 
     for (const relId of view.boundRelations) {
+      if (kernelContext?.externalRelations?.[relId] !== undefined) {
+        continue;
+      }
       const parkedSeq = nextSeqs[relId] ?? 0;
       const currentSeq = this.#currentRelationSeq(relId);
       if (parkedSeq < currentSeq) {
-        const deltas = this.#store.readAspectDeltasSince(
-          relId,
-          parkedSeq,
-          counters,
-        );
-        if (deltas.length > 0) {
-          this.#applyRelationDeltasToMat(view, mat, relId, deltas, counters);
+        if (this.#isKernelReadOnlyRelation(view, relId)) {
+          needsFullRebuild = true;
+        } else if (!needsFullRebuild) {
+          const deltas = this.#store.readAspectDeltasSince(
+            relId,
+            parkedSeq,
+            counters,
+          );
+          if (deltas.length > 0) {
+            this.#applyRelationDeltasToMat(
+              view,
+              mat,
+              relId,
+              deltas,
+              counters,
+              kernelContext,
+            );
+          }
         }
         nextSeqs[relId] = currentSeq;
         changed = true;
+      }
+    }
+
+    if (needsFullRebuild) {
+      const rebuilt = this.#buildInitialMat(
+        view,
+        counters,
+        kernelContext,
+        viewerTzBucket,
+        remoteFrontiers ?? mat.frontier.remoteFrontiers,
+      );
+      mat.operatorStates.clear();
+      for (const [k, v] of rebuilt.operatorStates) {
+        mat.operatorStates.set(k, v);
       }
     }
 
@@ -1772,19 +2393,21 @@ export class DemandIvmEngine {
     };
   }
 
-  /** Helper propagating `deltas` for `relId` through `view.topoOrder`. */
+  /** Helper propagating `deltas` for `relId` through Tier-1 operators in `view.topoOrder`. */
   #applyRelationDeltasToMat(
     view: ViewRecord,
     mat: MaterializedViewState,
     relId: RelationId,
     deltas: readonly ZSetDelta[],
     counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
   ): void {
     if (deltas.length === 0) return;
     const outDeltasByOp = new Map<string, ZSetDelta[]>();
 
     for (const op of view.topoOrder) {
-      if (op.kind === "scan" && op.relationId === relId) {
+      if (op.kind === "scan") {
+        if (op.relationId !== relId) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
         if (state.kind === "scan") {
           const out: ZSetDelta[] = [];
@@ -1809,7 +2432,7 @@ export class DemandIvmEngine {
         continue;
       }
 
-      if (op.kind === "filter") {
+      if (op.kind === "filter" && view.tier1ExactOps.has(op.operatorId)) {
         const inDeltas = outDeltasByOp.get(op.inputId);
         if (inDeltas === undefined || inDeltas.length === 0) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
@@ -1820,10 +2443,14 @@ export class DemandIvmEngine {
             state,
             inDeltas,
             counters,
+            kernelContext,
           );
           outDeltasByOp.set(op.operatorId, out);
         }
-      } else if (op.kind === "map_project") {
+      } else if (
+        op.kind === "map_project" &&
+        view.tier1ExactOps.has(op.operatorId)
+      ) {
         const inDeltas = outDeltasByOp.get(op.inputId);
         if (inDeltas === undefined || inDeltas.length === 0) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
@@ -1834,10 +2461,14 @@ export class DemandIvmEngine {
             state,
             inDeltas,
             counters,
+            kernelContext,
           );
           outDeltasByOp.set(op.operatorId, out);
         }
-      } else if (op.kind === "inner_join") {
+      } else if (
+        op.kind === "inner_join" &&
+        view.tier1ExactOps.has(op.operatorId)
+      ) {
         const leftDeltas = outDeltasByOp.get(op.leftInputId) ?? [];
         const rightDeltas = outDeltasByOp.get(op.rightInputId) ?? [];
         if (leftDeltas.length === 0 && rightDeltas.length === 0) continue;
@@ -1852,7 +2483,22 @@ export class DemandIvmEngine {
           );
           outDeltasByOp.set(op.operatorId, out);
         }
-      } else if (op.kind === "left_aspect_join") {
+      } else if (
+        op.kind === "left_join" &&
+        view.tier1ExactOps.has(op.leftInputId) &&
+        view.tier1ExactOps.has(op.rightInputId)
+      ) {
+        const leftDeltas = outDeltasByOp.get(op.leftInputId) ?? [];
+        const rightDeltas = outDeltasByOp.get(op.rightInputId) ?? [];
+        if (leftDeltas.length === 0 && rightDeltas.length === 0) continue;
+        const state = mat.operatorStates.get(op.operatorId)!;
+        if (state.kind === "left_join") {
+          this.#applyLeftJoinDeltas(op, state.state, leftDeltas, rightDeltas);
+        }
+      } else if (
+        op.kind === "left_aspect_join" &&
+        view.tier1ExactOps.has(op.leftInputId)
+      ) {
         const leftDeltas = outDeltasByOp.get(op.leftInputId) ?? [];
         if (leftDeltas.length === 0) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
@@ -1864,16 +2510,18 @@ export class DemandIvmEngine {
               state.state.leftRows.delete(d.tuple.primaryKey);
             }
           }
-          outDeltasByOp.set(op.operatorId, leftDeltas);
         }
-      } else if (op.kind === "aggregate") {
+      } else if (
+        op.kind === "aggregate" &&
+        view.tier1ExactOps.has(op.inputId)
+      ) {
         const inDeltas = outDeltasByOp.get(op.inputId);
         if (inDeltas === undefined || inDeltas.length === 0) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
         if (state.kind === "aggregate") {
           this.#applyAggregateDeltas(op, state, inDeltas, counters);
         }
-      } else if (op.kind === "top_k") {
+      } else if (op.kind === "top_k" && view.tier1ExactOps.has(op.inputId)) {
         const inDeltas = outDeltasByOp.get(op.inputId);
         if (inDeltas === undefined || inDeltas.length === 0) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
@@ -1887,7 +2535,7 @@ export class DemandIvmEngine {
           }
           state.state.dirty = true;
         }
-      } else if (op.kind === "distinct") {
+      } else if (op.kind === "distinct" && view.tier1ExactOps.has(op.inputId)) {
         const inDeltas = outDeltasByOp.get(op.inputId);
         if (inDeltas === undefined || inDeltas.length === 0) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
@@ -1905,6 +2553,7 @@ export class DemandIvmEngine {
     state: Extract<OperatorState, { readonly kind: "filter" }>,
     inDeltas: readonly ZSetDelta[],
     counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
   ): ZSetDelta[] {
     const out: ZSetDelta[] = [];
     for (const d of inDeltas) {
@@ -1919,7 +2568,13 @@ export class DemandIvmEngine {
         continue;
       }
 
-      const evalRes = this.#evalPredicate(view, op, d.tuple, counters);
+      const evalRes = this.#evalPredicate(
+        view,
+        op,
+        d.tuple,
+        counters,
+        kernelContext,
+      );
       if (!evalRes.ok) {
         state.quarantined.set(pk, {
           operatorId: op.operatorId,
@@ -1955,6 +2610,7 @@ export class DemandIvmEngine {
     state: Extract<OperatorState, { readonly kind: "map_project" }>,
     inDeltas: readonly ZSetDelta[],
     counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
   ): ZSetDelta[] {
     const out: ZSetDelta[] = [];
     for (const d of inDeltas) {
@@ -1969,7 +2625,13 @@ export class DemandIvmEngine {
         continue;
       }
 
-      const evalRes = this.#evalProject(view, op, d.tuple, counters);
+      const evalRes = this.#evalProject(
+        view,
+        op,
+        d.tuple,
+        counters,
+        kernelContext,
+      );
       if (!evalRes.ok) {
         state.quarantined.set(pk, {
           operatorId: op.operatorId,
@@ -1993,6 +2655,147 @@ export class DemandIvmEngine {
     return out;
   }
 
+  /** Helper indexing a tuple insertion or retraction into a `JoinSideState`. */
+  #indexJoinSide(
+    side: JoinSideState,
+    keySlot: SlotId,
+    tuple: StoredTuple,
+    weight: 1 | -1,
+  ): string {
+    const joinKey = canonicalKeyString([tuple.values[keySlot] ?? null]);
+    if (weight === 1) {
+      side.rowsByPk.set(tuple.primaryKey, tuple);
+      let pks = side.pksByJoinKey.get(joinKey);
+      if (pks === undefined) {
+        pks = new Set();
+        side.pksByJoinKey.set(joinKey, pks);
+      }
+      pks.add(tuple.primaryKey);
+    } else {
+      side.rowsByPk.delete(tuple.primaryKey);
+      const pks = side.pksByJoinKey.get(joinKey);
+      if (pks !== undefined) {
+        pks.delete(tuple.primaryKey);
+        if (pks.size === 0) side.pksByJoinKey.delete(joinKey);
+      }
+    }
+    return joinKey;
+  }
+
+  /** Helper combining matched left and right join tuples with joined CFC labels. */
+  #combineJoinedTuples(
+    leftTuple: StoredTuple,
+    rightTuple: StoredTuple,
+    counters?: WorkCounters,
+    encodeBytes = true,
+  ): StoredTuple {
+    const confInterner = this.#cfcEngine.confInterner;
+    const integTable = this.#cfcEngine.integTable;
+    const joinedConf = confInterner.joinConf(
+      leftTuple.header.derivedConfId,
+      rightTuple.header.derivedConfId,
+      counters,
+    );
+    const joinedShape = confInterner.joinConf(
+      leftTuple.header.shapeConfId,
+      rightTuple.header.shapeConfId,
+      counters,
+    );
+    const joinedLink = confInterner.joinConf(
+      leftTuple.header.linkCarriedConfId,
+      rightTuple.header.linkCarriedConfId,
+      counters,
+    );
+    const joinedInteg = integTable.meetBranchPc(
+      leftTuple.header.derivedIntegId,
+      rightTuple.header.derivedIntegId,
+    );
+    const pk = `${leftTuple.primaryKey}\0${rightTuple.primaryKey}`;
+    const slots: TupleSlotMeta[] = [];
+    const values: ScalarValue[] = [];
+    for (let i = 0; i < leftTuple.slots.length; i++) {
+      slots.push({ ...leftTuple.slots[i], slotId: slots.length });
+      values.push(leftTuple.values[i]);
+    }
+    for (let i = 0; i < rightTuple.slots.length; i++) {
+      slots.push({ ...rightTuple.slots[i], slotId: slots.length });
+      values.push(rightTuple.values[i]);
+    }
+    const header = createRowLabelHeader({
+      declaredConfId: confInterner.joinConf(
+        leftTuple.header.declaredConfId,
+        rightTuple.header.declaredConfId,
+        counters,
+      ),
+      declaredIntegId: EMPTY_INTEG_ID,
+      derivedConfId: joinedConf,
+      derivedIntegId: joinedInteg,
+      shapeConfId: joinedShape,
+      linkCarriedConfId: joinedLink,
+    });
+    const logical: Omit<StoredTuple, "encodedBytes"> = {
+      relationId: leftTuple.relationId,
+      descriptorId: leftTuple.descriptorId,
+      primaryKey: pk,
+      createdSeq: leftTuple.createdSeq,
+      opIdx: leftTuple.opIdx,
+      updatedSeq: Math.max(leftTuple.updatedSeq, rightTuple.updatedSeq),
+      header,
+      slots,
+      values,
+    };
+    return {
+      ...logical,
+      encodedBytes: encodeBytes
+        ? encodeBinaryTuple(logical)
+        : new Uint8Array(0),
+    };
+  }
+
+  /** Helper building an unmatched `left_join` default row preserving left CFC labels. */
+  #combineLeftDefaultTuple(
+    leftTuple: StoredTuple,
+    rightDefaults: readonly ScalarValue[],
+    leftEffectiveConf: ConfClassId,
+  ): StoredTuple {
+    const pk = `${leftTuple.primaryKey}\0__null__`;
+    const slots: TupleSlotMeta[] = [];
+    const values: ScalarValue[] = [];
+    for (let i = 0; i < leftTuple.slots.length; i++) {
+      slots.push({ ...leftTuple.slots[i], slotId: slots.length });
+      values.push(leftTuple.values[i]);
+    }
+    for (let i = 0; i < rightDefaults.length; i++) {
+      slots.push({
+        slotId: slots.length,
+        confId: leftEffectiveConf,
+        integId: leftTuple.header.derivedIntegId,
+        lastSlotWriteSeq: leftTuple.updatedSeq,
+      });
+      values.push(rightDefaults[i]);
+    }
+    const header = createRowLabelHeader({
+      declaredConfId: leftTuple.header.declaredConfId,
+      declaredIntegId: EMPTY_INTEG_ID,
+      derivedConfId: leftEffectiveConf,
+      derivedIntegId: leftTuple.header.derivedIntegId,
+      shapeConfId: leftTuple.header.shapeConfId,
+      linkCarriedConfId: leftTuple.header.linkCarriedConfId,
+    });
+    const logical: Omit<StoredTuple, "encodedBytes"> = {
+      relationId: leftTuple.relationId,
+      descriptorId: leftTuple.descriptorId,
+      primaryKey: pk,
+      createdSeq: leftTuple.createdSeq,
+      opIdx: leftTuple.opIdx,
+      updatedSeq: leftTuple.updatedSeq,
+      header,
+      slots,
+      values,
+    };
+    return { ...logical, encodedBytes: new Uint8Array(0) };
+  }
+
   /** Helper evaluating `inner_join` deltas incrementally with key-indexed probe. */
   #applyInnerJoinDeltas(
     op: Extract<GraphOperator, { readonly kind: "inner_join" }>,
@@ -2003,96 +2806,8 @@ export class DemandIvmEngine {
   ): ZSetDelta[] {
     const out: ZSetDelta[] = [];
 
-    const indexSide = (
-      side: JoinSideState,
-      keySlot: SlotId,
-      tuple: StoredTuple,
-      weight: 1 | -1,
-    ): string => {
-      const joinKey = canonicalKeyString([tuple.values[keySlot] ?? null]);
-      if (weight === 1) {
-        side.rowsByPk.set(tuple.primaryKey, tuple);
-        let pks = side.pksByJoinKey.get(joinKey);
-        if (pks === undefined) {
-          pks = new Set();
-          side.pksByJoinKey.set(joinKey, pks);
-        }
-        pks.add(tuple.primaryKey);
-      } else {
-        side.rowsByPk.delete(tuple.primaryKey);
-        const pks = side.pksByJoinKey.get(joinKey);
-        if (pks !== undefined) {
-          pks.delete(tuple.primaryKey);
-          if (pks.size === 0) side.pksByJoinKey.delete(joinKey);
-        }
-      }
-      return joinKey;
-    };
-
-    const combineJoin = (
-      leftTuple: StoredTuple,
-      rightTuple: StoredTuple,
-    ): StoredTuple => {
-      const confInterner = this.#cfcEngine.confInterner;
-      const integTable = this.#cfcEngine.integTable;
-      const joinedConf = confInterner.joinConf(
-        leftTuple.header.derivedConfId,
-        rightTuple.header.derivedConfId,
-        counters,
-      );
-      const joinedShape = confInterner.joinConf(
-        leftTuple.header.shapeConfId,
-        rightTuple.header.shapeConfId,
-        counters,
-      );
-      const joinedLink = confInterner.joinConf(
-        leftTuple.header.linkCarriedConfId,
-        rightTuple.header.linkCarriedConfId,
-        counters,
-      );
-      const joinedInteg = integTable.meetBranchPc(
-        leftTuple.header.derivedIntegId,
-        rightTuple.header.derivedIntegId,
-      );
-      const pk = `${leftTuple.primaryKey}\0${rightTuple.primaryKey}`;
-      const slots: TupleSlotMeta[] = [];
-      const values: ScalarValue[] = [];
-      for (let i = 0; i < leftTuple.slots.length; i++) {
-        slots.push({ ...leftTuple.slots[i], slotId: slots.length });
-        values.push(leftTuple.values[i]);
-      }
-      for (let i = 0; i < rightTuple.slots.length; i++) {
-        slots.push({ ...rightTuple.slots[i], slotId: slots.length });
-        values.push(rightTuple.values[i]);
-      }
-      const header = createRowLabelHeader({
-        declaredConfId: confInterner.joinConf(
-          leftTuple.header.declaredConfId,
-          rightTuple.header.declaredConfId,
-          counters,
-        ),
-        declaredIntegId: EMPTY_INTEG_ID,
-        derivedConfId: joinedConf,
-        derivedIntegId: joinedInteg,
-        shapeConfId: joinedShape,
-        linkCarriedConfId: joinedLink,
-      });
-      const logical: Omit<StoredTuple, "encodedBytes"> = {
-        relationId: leftTuple.relationId,
-        descriptorId: leftTuple.descriptorId,
-        primaryKey: pk,
-        createdSeq: leftTuple.createdSeq,
-        opIdx: leftTuple.opIdx,
-        updatedSeq: Math.max(leftTuple.updatedSeq, rightTuple.updatedSeq),
-        header,
-        slots,
-        values,
-      };
-      return { ...logical, encodedBytes: encodeBinaryTuple(logical) };
-    };
-
     for (const d of leftDeltas) {
-      const joinKey = indexSide(
+      const joinKey = this.#indexJoinSide(
         state.left,
         op.leftKeySlot,
         d.tuple,
@@ -2105,7 +2820,12 @@ export class DemandIvmEngine {
         if (d.weight === 1) {
           const rightTuple = state.right.rowsByPk.get(rPk);
           if (rightTuple === undefined) continue;
-          const joined = combineJoin(d.tuple, rightTuple);
+          const joined = this.#combineJoinedTuples(
+            d.tuple,
+            rightTuple,
+            counters,
+            true,
+          );
           state.outputRows.set(outPk, joined);
           out.push({ relationId: d.relationId, tuple: joined, weight: 1 });
         } else {
@@ -2119,7 +2839,7 @@ export class DemandIvmEngine {
     }
 
     for (const d of rightDeltas) {
-      const joinKey = indexSide(
+      const joinKey = this.#indexJoinSide(
         state.right,
         op.rightKeySlot,
         d.tuple,
@@ -2132,7 +2852,12 @@ export class DemandIvmEngine {
         if (d.weight === 1) {
           const leftTuple = state.left.rowsByPk.get(lPk);
           if (leftTuple === undefined) continue;
-          const joined = combineJoin(leftTuple, d.tuple);
+          const joined = this.#combineJoinedTuples(
+            leftTuple,
+            d.tuple,
+            counters,
+            true,
+          );
           state.outputRows.set(outPk, joined);
           out.push({
             relationId: leftTuple.relationId,
@@ -2152,6 +2877,21 @@ export class DemandIvmEngine {
     return out;
   }
 
+  /** Helper indexing left and right `left_join` inputs for clearance-sound Tier-2 probe. */
+  #applyLeftJoinDeltas(
+    op: Extract<GraphOperator, { readonly kind: "left_join" }>,
+    state: LeftJoinState,
+    leftDeltas: readonly ZSetDelta[],
+    rightDeltas: readonly ZSetDelta[],
+  ): void {
+    for (const d of leftDeltas) {
+      this.#indexJoinSide(state.left, op.leftKeySlot, d.tuple, d.weight);
+    }
+    for (const d of rightDeltas) {
+      this.#indexJoinSide(state.right, op.rightKeySlot, d.tuple, d.weight);
+    }
+  }
+
   /** Helper folding deltas into stratified `(groupKey, ConfClassId)` or spilled buckets. */
   #applyAggregateDeltas(
     op: Extract<GraphOperator, { readonly kind: "aggregate" }>,
@@ -2159,6 +2899,31 @@ export class DemandIvmEngine {
     inDeltas: readonly ZSetDelta[],
     counters?: WorkCounters,
   ): void {
+    const measures = effectiveAggregateMeasures(op);
+    const retainRows = hasRowRetainingMeasure(measures);
+    const hasExplicitMeasures = op.measures !== undefined &&
+      op.measures.length > 0;
+
+    const updateRowsByPk = (
+      rowsByPk: Map<string, StoredTuple[]>,
+      tuple: StoredTuple,
+      weight: 1 | -1,
+    ): void => {
+      const list = rowsByPk.get(tuple.primaryKey);
+      if (weight === 1) {
+        if (list === undefined) {
+          rowsByPk.set(tuple.primaryKey, [tuple]);
+        } else {
+          list.push(tuple);
+        }
+      } else if (list !== undefined) {
+        list.pop();
+        if (list.length === 0) {
+          rowsByPk.delete(tuple.primaryKey);
+        }
+      }
+    };
+
     for (const d of inDeltas) {
       const groupValues = op.groupBySlots.map((s) => d.tuple.values[s] ?? null);
       const groupKey = canonicalKeyString(groupValues);
@@ -2176,19 +2941,31 @@ export class DemandIvmEngine {
 
       const confId = this.#rowEffectiveConf(d.tuple, counters);
       const integId = d.tuple.header.derivedIntegId;
-      let numericDelta:
+
+      const parsedNumeric: (
         | { readonly kind: "i64"; readonly value: bigint }
         | {
           readonly kind: "decimal128";
           readonly mantissa: bigint;
           readonly scale: number;
         }
-        | undefined;
-      if (op.aggKind !== "count") {
-        const slotVal = op.valueSlot !== undefined
-          ? d.tuple.values[op.valueSlot] ?? null
-          : null;
-        numericDelta = parseExactNumericValue(slotVal, op.aggKind);
+        | undefined
+      )[] = new Array(measures.length);
+
+      for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+        const m = measures[mIdx];
+        if (m.kind === "sum_i64" || m.kind === "sum_decimal128") {
+          const slotVal = m.valueSlot !== undefined
+            ? d.tuple.values[m.valueSlot] ?? null
+            : null;
+          if (hasExplicitMeasures && slotVal === null) {
+            parsedNumeric[mIdx] = m.kind === "sum_i64"
+              ? { kind: "i64", value: 0n }
+              : { kind: "decimal128", mantissa: 0n, scale: 0 };
+          } else {
+            parsedNumeric[mIdx] = parseExactNumericValue(slotVal, m.kind);
+          }
+        }
       }
 
       const existingStratum = group.strata.get(confId);
@@ -2203,30 +2980,39 @@ export class DemandIvmEngine {
           if (d.weight === -1) continue;
           stratum = {
             rowCount: 0,
-            sumI64: 0n,
-            sumDecimalMantissa: 0n,
-            sumDecimalScale: 0,
+            measureSumsI64: new Array(measures.length).fill(0n),
+            measureDecimals: Array.from(
+              { length: measures.length },
+              () => ({ mantissa: 0n, scale: 0 }),
+            ),
+            rowsByPk: new Map(),
             contribIntegCounts: new Map(),
           };
           group.strata.set(confId, stratum);
         }
         stratum.rowCount += d.weight;
         adjustRefCount(stratum.contribIntegCounts, integId, d.weight);
-        if (numericDelta !== undefined) {
-          if (numericDelta.kind === "i64") {
-            stratum.sumI64 += d.weight === 1
-              ? numericDelta.value
-              : -numericDelta.value;
+        if (retainRows) {
+          updateRowsByPk(stratum.rowsByPk, d.tuple, d.weight);
+        }
+        for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+          const num = parsedNumeric[mIdx];
+          if (num === undefined) continue;
+          if (num.kind === "i64") {
+            stratum.measureSumsI64[mIdx] += d.weight === 1
+              ? num.value
+              : -num.value;
           } else {
+            const cur = stratum.measureDecimals[mIdx];
             const nextDec = accumulateDecimal(
-              stratum.sumDecimalMantissa,
-              stratum.sumDecimalScale,
-              numericDelta.mantissa,
-              numericDelta.scale,
+              cur.mantissa,
+              cur.scale,
+              num.mantissa,
+              num.scale,
               d.weight,
             );
-            stratum.sumDecimalMantissa = nextDec.mantissa;
-            stratum.sumDecimalScale = nextDec.scale;
+            cur.mantissa = nextDec.mantissa;
+            cur.scale = nextDec.scale;
           }
         }
         if (stratum.rowCount <= 0) {
@@ -2244,9 +3030,12 @@ export class DemandIvmEngine {
             viewerDecisions,
             minValidUntilSec: validUntilSec,
             rowCount: 0,
-            sumI64: 0n,
-            sumDecimalMantissa: 0n,
-            sumDecimalScale: 0,
+            measureSumsI64: new Array(measures.length).fill(0n),
+            measureDecimals: Array.from(
+              { length: measures.length },
+              () => ({ mantissa: 0n, scale: 0 }),
+            ),
+            rowsByPk: new Map(),
             confCounts: new Map(),
             contribIntegCounts: new Map(),
           };
@@ -2257,21 +3046,27 @@ export class DemandIvmEngine {
         bucket.rowCount += d.weight;
         adjustRefCount(bucket.confCounts, confId, d.weight);
         adjustRefCount(bucket.contribIntegCounts, integId, d.weight);
-        if (numericDelta !== undefined) {
-          if (numericDelta.kind === "i64") {
-            bucket.sumI64 += d.weight === 1
-              ? numericDelta.value
-              : -numericDelta.value;
+        if (retainRows) {
+          updateRowsByPk(bucket.rowsByPk, d.tuple, d.weight);
+        }
+        for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+          const num = parsedNumeric[mIdx];
+          if (num === undefined) continue;
+          if (num.kind === "i64") {
+            bucket.measureSumsI64[mIdx] += d.weight === 1
+              ? num.value
+              : -num.value;
           } else {
+            const cur = bucket.measureDecimals[mIdx];
             const nextDec = accumulateDecimal(
-              bucket.sumDecimalMantissa,
-              bucket.sumDecimalScale,
-              numericDelta.mantissa,
-              numericDelta.scale,
+              cur.mantissa,
+              cur.scale,
+              num.mantissa,
+              num.scale,
               d.weight,
             );
-            bucket.sumDecimalMantissa = nextDec.mantissa;
-            bucket.sumDecimalScale = nextDec.scale;
+            cur.mantissa = nextDec.mantissa;
+            cur.scale = nextDec.scale;
           }
         }
         if (bucket.rowCount <= 0) {
@@ -2372,7 +3167,7 @@ export class DemandIvmEngine {
     };
   }
 
-  /** Helper executing Tier-2 clearance-sound evaluation over `mat`. */
+  /** Helper executing Tier-2 clearance-sound DAG evaluation over `mat`. */
   #evaluateTier2(
     view: ViewRecord,
     mat: MaterializedViewState,
@@ -2390,20 +3185,12 @@ export class DemandIvmEngine {
     const state = mat.operatorStates.get(rootOp.operatorId)!;
     const confInterner = this.#cfcEngine.confInterner;
 
-    if (rootOp.kind === "aggregate" && state.kind === "aggregate") {
-      return this.#evalAggregateTier2(
-        view,
-        rootOp,
-        state,
-        demandState,
-        frontierHit,
-        options,
-        boundary,
-        quarantinedRows,
-      );
-    }
-
-    if (rootOp.kind === "top_k" && state.kind === "top_k") {
+    // Fast path 1: single-stage `top_k` over Tier-1 exact rows (`O(K + skipped)`).
+    if (
+      rootOp.kind === "top_k" &&
+      state.kind === "top_k" &&
+      view.tier1ExactOps.has(rootOp.inputId)
+    ) {
       return this.#evalTopKTier2(
         view,
         rootOp,
@@ -2416,54 +3203,203 @@ export class DemandIvmEngine {
       );
     }
 
-    if (rootOp.kind === "distinct" && state.kind === "distinct") {
-      return this.#evalDistinctTier2(
+    // Fast path 2: pure Tier-1 exact root (`scan`, `filter`, `map_project`, `inner_join`).
+    if (view.tier1ExactOps.has(rootOp.operatorId)) {
+      const rowMode = options.rowModeOverride ?? "fail";
+      const baseTuples = this.#tuplesOfState(state);
+      const mergedTuples = this.#mergeUserPartitionForRoot(
         view,
         rootOp,
-        state,
+        baseTuples,
+        options,
+      );
+      const rows: ViewOutputRow[] = [];
+      let effectiveConfId = PUBLIC_CONF_ID;
+      let effectiveIntegId: IntegRecordId | undefined;
+      let skippedCount = 0;
+
+      if (rowMode === "cleared") {
+        const skipPolicy = this.#resolveSubgraphSkipPolicy(
+          view,
+          rootOp.operatorId,
+        );
+        if (skipPolicy !== "audited") {
+          return {
+            status: "refused",
+            reason: "SKIP_POLICY_FORBIDDEN",
+            demandState,
+            frontierHit,
+            rows: [],
+            effectiveConfId: PUBLIC_CONF_ID,
+            effectiveIntegId: EMPTY_INTEG_ID,
+            quarantinedRows,
+          };
+        }
+      }
+
+      for (const tuple of mergedTuples) {
+        const rowConf = this.#rowEffectiveConf(tuple, options.counters);
+        const check = this.#cfcEngine.checkBoundary(
+          {
+            exchangedConfId: rowConf,
+            derivedIntegId: tuple.header.derivedIntegId,
+            boundary,
+            actorContext: options.actorContext,
+          },
+          options.counters,
+        );
+        if (!check.permitted) {
+          if (rowMode === "fail") {
+            return {
+              status: "refused",
+              reason: "UNCLEARED_CONTRIBUTING_STRATUM",
+              demandState,
+              frontierHit,
+              rows: [],
+              effectiveConfId: PUBLIC_CONF_ID,
+              effectiveIntegId: EMPTY_INTEG_ID,
+              quarantinedRows,
+            };
+          }
+          skippedCount += 1;
+          continue;
+        }
+
+        effectiveConfId = confInterner.joinConf(
+          effectiveConfId,
+          check.effectiveConfId,
+          options.counters,
+        );
+        effectiveIntegId = effectiveIntegId === undefined
+          ? tuple.header.derivedIntegId
+          : this.#cfcEngine.integTable.meetBranchPc(
+            effectiveIntegId,
+            tuple.header.derivedIntegId,
+          );
+        rows.push({
+          primaryKey: tuple.primaryKey,
+          values: tuple.values,
+          confId: check.effectiveConfId,
+          integId: tuple.header.derivedIntegId,
+          createdSeq: tuple.createdSeq,
+          opIdx: tuple.opIdx,
+        });
+      }
+
+      const skipAuditRecord = this.#maybeRecordSkipAudit(
+        view,
+        options,
+        skippedCount,
+      );
+      return {
+        status: "ok",
         demandState,
         frontierHit,
+        rows,
+        effectiveConfId,
+        effectiveIntegId: effectiveIntegId ?? EMPTY_INTEG_ID,
+        quarantinedRows,
+        ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+      };
+    }
+
+    // General compositional Tier-2 DAG evaluation across arbitrary pipelines.
+    const kernelContext: KernelEvalContext = {
+      kernelArgs: options.kernelArgs,
+      externalRelations: options.externalRelations,
+      callerDid: options.callerDid,
+      clearedConfIds: options.clearedConfIds,
+    };
+    const useTier1State = options.includeUserPartitionDid === undefined;
+
+    const isTier1Boundary = (op: GraphOperator): boolean => {
+      if (!useTier1State) {
+        return op.kind === "left_aspect_join" &&
+          view.tier1ExactOps.has(op.leftInputId) &&
+          !this.#subgraphHasUserPartitionRows(
+            view,
+            op.leftInputId,
+            options.includeUserPartitionDid!,
+            options.externalRelations,
+          );
+      }
+      if (view.tier1ExactOps.has(op.operatorId)) return true;
+      if (
+        (op.kind === "aggregate" ||
+          op.kind === "distinct" ||
+          op.kind === "top_k") &&
+        view.tier1ExactOps.has(op.inputId)
+      ) {
+        return true;
+      }
+      if (
+        op.kind === "left_join" &&
+        view.tier1ExactOps.has(op.leftInputId) &&
+        view.tier1ExactOps.has(op.rightInputId)
+      ) {
+        return true;
+      }
+      if (
+        op.kind === "left_aspect_join" &&
+        view.tier1ExactOps.has(op.leftInputId)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const neededOps = new Set<string>();
+    const markNeeded = (opId: string): void => {
+      if (neededOps.has(opId)) return;
+      neededOps.add(opId);
+      const op = view.opById.get(opId);
+      if (op === undefined || isTier1Boundary(op)) {
+        return;
+      }
+      switch (op.kind) {
+        case "scan":
+          break;
+        case "filter":
+        case "map_project":
+        case "aggregate":
+        case "top_k":
+        case "distinct":
+          markNeeded(op.inputId);
+          break;
+        case "left_aspect_join":
+          markNeeded(op.leftInputId);
+          break;
+        case "inner_join":
+        case "left_join":
+          markNeeded(op.leftInputId);
+          markNeeded(op.rightInputId);
+          break;
+      }
+    };
+    markNeeded(rootOp.operatorId);
+
+    const streamsByOp = new Map<string, EvaluatedStream>();
+    let totalSkippedCount = 0;
+
+    for (const op of view.topoOrder) {
+      if (!neededOps.has(op.operatorId)) continue;
+      const opState = mat.operatorStates.get(op.operatorId)!;
+      const boundaryOp = isTier1Boundary(op);
+      const stepOutcome = this.#evalTier2OperatorStep(
+        view,
+        op,
+        opState,
+        boundaryOp,
+        streamsByOp,
         options,
         boundary,
         quarantinedRows,
+        kernelContext,
       );
-    }
-
-    if (
-      rootOp.kind === "left_aspect_join" && state.kind === "left_aspect_join"
-    ) {
-      return this.#evalLeftAspectJoinTier2(
-        view,
-        rootOp,
-        state.state,
-        demandState,
-        frontierHit,
-        options,
-        boundary,
-        quarantinedRows,
-      );
-    }
-
-    // Standard row-emitting operators: scan, filter, map_project, inner_join.
-    const rowMode = options.rowModeOverride ?? "fail";
-    const baseTuples = this.#tuplesOfState(state);
-    const mergedTuples = this.#mergeUserPartitionForRoot(
-      view,
-      rootOp,
-      baseTuples,
-      options,
-    );
-    const rows: ViewOutputRow[] = [];
-    let effectiveConfId = PUBLIC_CONF_ID;
-    let effectiveIntegId: IntegRecordId | undefined;
-    let skippedCount = 0;
-
-    if (rowMode === "cleared") {
-      const skipPolicy = this.#resolveSkipPolicy(view);
-      if (skipPolicy !== "audited") {
+      if (stepOutcome.status === "refused") {
         return {
           status: "refused",
-          reason: "SKIP_POLICY_FORBIDDEN",
+          reason: stepOutcome.reason,
           demandState,
           frontierHit,
           rows: [],
@@ -2472,9 +3408,599 @@ export class DemandIvmEngine {
           quarantinedRows,
         };
       }
+      totalSkippedCount += stepOutcome.skippedCount;
+      streamsByOp.set(op.operatorId, stepOutcome.stream);
     }
 
-    for (const tuple of mergedTuples) {
+    const finalStream = streamsByOp.get(rootOp.operatorId)!;
+    const finalItems = !finalStream.ordered &&
+        (rootOp.kind === "filter" || rootOp.kind === "map_project")
+      ? [...finalStream.items].sort((a, b) =>
+        utf8Compare(a.tuple.primaryKey, b.tuple.primaryKey)
+      )
+      : finalStream.items;
+
+    const rows: ViewOutputRow[] = [];
+    let overallConf = PUBLIC_CONF_ID;
+    let overallInteg: IntegRecordId | undefined;
+
+    for (const item of finalItems) {
+      overallConf = confInterner.joinConf(
+        overallConf,
+        item.confId,
+        options.counters,
+      );
+      overallInteg = overallInteg === undefined
+        ? item.integId
+        : this.#cfcEngine.integTable.meetBranchPc(overallInteg, item.integId);
+      rows.push({
+        primaryKey: item.tuple.primaryKey,
+        values: item.tuple.values,
+        confId: item.confId,
+        integId: item.integId,
+        createdSeq: item.tuple.createdSeq,
+        opIdx: item.tuple.opIdx,
+        ...(item.aspectMatch !== undefined
+          ? { aspectMatch: item.aspectMatch }
+          : {}),
+        ...(item.aspectMatches !== undefined
+          ? { aspectMatches: item.aspectMatches }
+          : {}),
+      });
+    }
+
+    const skipAuditRecord = this.#maybeRecordSkipAudit(
+      view,
+      options,
+      totalSkippedCount,
+    );
+    return {
+      status: "ok",
+      demandState,
+      frontierHit,
+      rows,
+      effectiveConfId: overallConf,
+      effectiveIntegId: overallInteg ?? EMPTY_INTEG_ID,
+      quarantinedRows,
+      ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+    };
+  }
+
+  /** Helper checking whether any `scan` in `opId`'s subgraph has `.uhot` user rows. */
+  #subgraphHasUserPartitionRows(
+    view: ViewRecord,
+    opId: string,
+    userPartitionDid: string,
+    externalRelations?: Readonly<Record<number, readonly StoredTuple[]>>,
+  ): boolean {
+    const rels = view.sourceRelationsByOp.get(opId) ?? [];
+    for (const relId of rels) {
+      if (externalRelations?.[relId] !== undefined) continue;
+      const userRows = this.#collectUserPartitionRowsForRelation(
+        relId,
+        userPartitionDid,
+      );
+      if (userRows.length > 0) return true;
+    }
+    return false;
+  }
+
+  /** Helper collecting tuples strictly in `userPartitionDid` for `relationId`. */
+  #collectUserPartitionRowsForRelation(
+    relationId: RelationId,
+    userPartitionDid: string,
+  ): StoredTuple[] {
+    const all = this.#store.scanRelation(relationId, {
+      includeUserPartitionDid: userPartitionDid,
+    });
+    const sharedSet = new Set(
+      this.#store.scanRelation(relationId).map((t) => t.primaryKey),
+    );
+    return all.filter((t) => !sharedSet.has(t.primaryKey));
+  }
+
+  /**
+   * Helper determining effective `RowMode` for `opId` when `rowModeOverride`
+   * is omitted, inheriting `"cleared"` when `opId` feeds exclusively into
+   * downstream `aggregate` / `left_aspect_join` operators with `rowMode: "cleared"`.
+   */
+  #effectiveOperatorRowMode(
+    view: ViewRecord,
+    opId: string,
+    rowModeOverride?: RowMode,
+  ): RowMode {
+    if (rowModeOverride !== undefined) {
+      return rowModeOverride;
+    }
+    const op = view.opById.get(opId);
+    if (op === undefined) return "fail";
+    if (op.kind === "aggregate" || op.kind === "left_aspect_join") {
+      return op.rowMode;
+    }
+    if (opId === view.def.rootOperatorId) {
+      return "fail";
+    }
+
+    // Check direct downstream consumers within the active root subgraph.
+    const consumers: GraphOperator[] = [];
+    for (const candidate of view.topoOrder) {
+      switch (candidate.kind) {
+        case "scan":
+          break;
+        case "filter":
+        case "map_project":
+        case "aggregate":
+        case "top_k":
+        case "distinct":
+          if (candidate.inputId === opId) consumers.push(candidate);
+          break;
+        case "left_aspect_join":
+          if (candidate.leftInputId === opId) consumers.push(candidate);
+          break;
+        case "inner_join":
+        case "left_join":
+          if (
+            candidate.leftInputId === opId ||
+            candidate.rightInputId === opId
+          ) {
+            consumers.push(candidate);
+          }
+          break;
+      }
+    }
+    if (consumers.length === 0) {
+      return "fail";
+    }
+    for (const consumer of consumers) {
+      if (consumer.kind === "aggregate") {
+        if (consumer.rowMode !== "cleared") return "fail";
+      } else if (consumer.kind === "left_aspect_join") {
+        if (consumer.rowMode !== "cleared") return "fail";
+      } else if (
+        this.#effectiveOperatorRowMode(
+          view,
+          consumer.operatorId,
+          undefined,
+        ) !== "cleared"
+      ) {
+        return "fail";
+      }
+    }
+    return "cleared";
+  }
+
+  /** Helper evaluating a single operator step inside compositional Tier-2 DAG execution. */
+  #evalTier2OperatorStep(
+    view: ViewRecord,
+    op: GraphOperator,
+    state: OperatorState,
+    isBoundary: boolean,
+    streamsByOp: ReadonlyMap<string, EvaluatedStream>,
+    options: ViewPullOptions,
+    boundary: BoundaryProfile,
+    quarantinedRows: QuarantinedRowRecord[],
+    kernelContext: KernelEvalContext,
+  ): Tier2StepOutcome {
+    if (isBoundary && view.tier1ExactOps.has(op.operatorId)) {
+      return this.#evalTier1ExactBoundaryToStream(
+        view,
+        op,
+        state,
+        options,
+        boundary,
+      );
+    }
+
+    switch (op.kind) {
+      case "scan": {
+        const ext = options.externalRelations?.[op.relationId];
+        const tuples = ext !== undefined
+          ? [...ext].sort((a, b) => utf8Compare(a.primaryKey, b.primaryKey))
+          : [...this.#store.scanRelation(op.relationId, {
+            includeUserPartitionDid: options.includeUserPartitionDid,
+            counters: options.counters,
+          })].sort((a, b) => utf8Compare(a.primaryKey, b.primaryKey));
+        return this.#filterTuplesByClearance(
+          view,
+          op.operatorId,
+          tuples,
+          options,
+          boundary,
+        );
+      }
+
+      case "filter": {
+        const inStream = streamsByOp.get(op.inputId)!;
+        const rowMode = this.#effectiveOperatorRowMode(
+          view,
+          op.operatorId,
+          options.rowModeOverride,
+        );
+        const items: EvaluatedStreamItem[] = [];
+        let skippedCount = 0;
+
+        for (const item of inStream.items) {
+          const kernelTuple = this.#tupleForDownstreamKernel(item);
+          const pred = this.#evalPredicate(
+            view,
+            op,
+            kernelTuple,
+            options.counters,
+            kernelContext,
+          );
+          if (!pred.ok) {
+            quarantinedRows.push({
+              operatorId: op.operatorId,
+              primaryKey: item.tuple.primaryKey,
+              confId: item.confId,
+              faultCode: pred.faultCode,
+              message: pred.message,
+            });
+            continue;
+          }
+          if (!pred.passed) continue;
+
+          if (pred.extraConfId === PUBLIC_CONF_ID) {
+            items.push(item);
+            continue;
+          }
+          const stamped = this.#withJoinedDerivedConf(
+            item.tuple,
+            pred.extraConfId,
+            options.counters,
+          );
+          const rowConf = this.#rowEffectiveConf(stamped, options.counters);
+          const check = this.#cfcEngine.checkBoundary(
+            {
+              exchangedConfId: rowConf,
+              derivedIntegId: stamped.header.derivedIntegId,
+              boundary,
+              actorContext: options.actorContext,
+            },
+            options.counters,
+          );
+          if (!check.permitted) {
+            if (rowMode === "fail") {
+              return {
+                status: "refused",
+                reason: "UNCLEARED_CONTRIBUTING_STRATUM",
+              };
+            }
+            if (
+              this.#resolveSubgraphSkipPolicy(view, op.operatorId) !== "audited"
+            ) {
+              return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
+            }
+            skippedCount += 1;
+            continue;
+          }
+          items.push({
+            ...item,
+            tuple: stamped,
+            confId: check.effectiveConfId,
+            integId: stamped.header.derivedIntegId,
+          });
+        }
+        return {
+          status: "ok",
+          stream: { items, ordered: inStream.ordered },
+          skippedCount,
+        };
+      }
+
+      case "map_project": {
+        const inStream = streamsByOp.get(op.inputId)!;
+        const rowMode = this.#effectiveOperatorRowMode(
+          view,
+          op.operatorId,
+          options.rowModeOverride,
+        );
+        const items: EvaluatedStreamItem[] = [];
+        let skippedCount = 0;
+
+        for (const item of inStream.items) {
+          const kernelTuple = this.#tupleForDownstreamKernel(item);
+          const proj = this.#evalProject(
+            view,
+            op,
+            kernelTuple,
+            options.counters,
+            kernelContext,
+          );
+          if (!proj.ok) {
+            quarantinedRows.push({
+              operatorId: op.operatorId,
+              primaryKey: item.tuple.primaryKey,
+              confId: item.confId,
+              faultCode: proj.faultCode,
+              message: proj.message,
+            });
+            continue;
+          }
+          const rowConf = this.#rowEffectiveConf(proj.tuple, options.counters);
+          const check = this.#cfcEngine.checkBoundary(
+            {
+              exchangedConfId: rowConf,
+              derivedIntegId: proj.tuple.header.derivedIntegId,
+              boundary,
+              actorContext: options.actorContext,
+            },
+            options.counters,
+          );
+          if (!check.permitted) {
+            if (rowMode === "fail") {
+              return {
+                status: "refused",
+                reason: "UNCLEARED_CONTRIBUTING_STRATUM",
+              };
+            }
+            if (
+              this.#resolveSubgraphSkipPolicy(view, op.operatorId) !== "audited"
+            ) {
+              return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
+            }
+            skippedCount += 1;
+            continue;
+          }
+          items.push({
+            tuple: proj.tuple,
+            confId: check.effectiveConfId,
+            integId: proj.tuple.header.derivedIntegId,
+            ...(item.aspectMatch !== undefined
+              ? { aspectMatch: item.aspectMatch }
+              : {}),
+            ...(item.aspectMatches !== undefined
+              ? { aspectMatches: item.aspectMatches }
+              : {}),
+          });
+        }
+        return {
+          status: "ok",
+          stream: { items, ordered: inStream.ordered },
+          skippedCount,
+        };
+      }
+
+      case "inner_join": {
+        const leftStream = streamsByOp.get(op.leftInputId)!;
+        const rightStream = streamsByOp.get(op.rightInputId)!;
+        return this.#evalInnerJoinFromStreams(
+          op,
+          leftStream,
+          rightStream,
+          options.counters,
+        );
+      }
+
+      case "left_join": {
+        if (isBoundary && state.kind === "left_join") {
+          return this.#evalLeftJoinFromTier1State(
+            view,
+            op,
+            state.state,
+            options,
+            boundary,
+          );
+        }
+        const leftStream = streamsByOp.get(op.leftInputId)!;
+        const rightStream = streamsByOp.get(op.rightInputId)!;
+        return this.#evalLeftJoinFromStreams(
+          op,
+          leftStream,
+          rightStream,
+          options.counters,
+        );
+      }
+
+      case "left_aspect_join": {
+        if (isBoundary && state.kind === "left_aspect_join") {
+          return this.#evalLeftAspectJoinFromTier1State(
+            view,
+            op,
+            state.state,
+            options,
+            boundary,
+          );
+        }
+        const leftStream = streamsByOp.get(op.leftInputId)!;
+        return this.#evalLeftAspectJoinFromStream(
+          view,
+          op,
+          leftStream,
+          options,
+          boundary,
+        );
+      }
+
+      case "aggregate": {
+        if (isBoundary && state.kind === "aggregate") {
+          return this.#evalAggregateStateToStream(
+            view,
+            op,
+            state,
+            options,
+            boundary,
+          );
+        }
+        const inStream = streamsByOp.get(op.inputId)!;
+        const tempState: Extract<
+          OperatorState,
+          { readonly kind: "aggregate" }
+        > = {
+          kind: "aggregate",
+          groups: new Map(),
+          activeDirectClasses: new Set(),
+        };
+        const deltas: ZSetDelta[] = inStream.items.map((item) => ({
+          relationId: item.tuple.relationId,
+          tuple: item.tuple,
+          weight: 1,
+        }));
+        this.#applyAggregateDeltas(op, tempState, deltas, options.counters);
+        return this.#evalAggregateStateToStream(
+          view,
+          op,
+          tempState,
+          options,
+          boundary,
+        );
+      }
+
+      case "distinct": {
+        if (isBoundary && state.kind === "distinct") {
+          return this.#evalDistinctStateToStream(
+            view,
+            op,
+            state,
+            options,
+            boundary,
+          );
+        }
+        const inStream = streamsByOp.get(op.inputId)!;
+        const tempState: Extract<OperatorState, { readonly kind: "distinct" }> =
+          {
+            kind: "distinct",
+            keys: new Map(),
+          };
+        const deltas: ZSetDelta[] = inStream.items.map((item) => ({
+          relationId: item.tuple.relationId,
+          tuple: item.tuple,
+          weight: 1,
+        }));
+        this.#applyDistinctDeltas(op, tempState, deltas);
+        return this.#evalDistinctStateToStream(
+          view,
+          op,
+          tempState,
+          options,
+          boundary,
+        );
+      }
+
+      case "top_k": {
+        if (isBoundary && state.kind === "top_k") {
+          return this.#evalTopKStateToStream(
+            view,
+            op,
+            state,
+            options,
+            boundary,
+          );
+        }
+        const inStream = streamsByOp.get(op.inputId)!;
+        const sorted = [...inStream.items].sort((a, b) =>
+          compareTopKTuples(a.tuple, b.tuple, op.orderBySlot, op.direction)
+        );
+        const limited = sorted.slice(0, op.limit);
+        if (options.counters !== undefined) {
+          options.counters.rowsVisited += limited.length;
+        }
+        return {
+          status: "ok",
+          stream: { items: limited, ordered: true },
+          skippedCount: 0,
+        };
+      }
+    }
+  }
+
+  /**
+   * Helper preparing an `EvaluatedStreamItem`'s tuple for a downstream `filter`
+   * or `map_project` kernel, attaching a trailing virtual slot when carrying
+   * `left_aspect_join` matches so projections can inspect the aspect payload.
+   */
+  #tupleForDownstreamKernel(item: EvaluatedStreamItem): StoredTuple {
+    if (item.aspectMatch === undefined && item.aspectMatches === undefined) {
+      if (
+        item.tuple.header.derivedConfId === item.confId &&
+        item.tuple.header.derivedIntegId === item.integId
+      ) {
+        return item.tuple;
+      }
+      const header = {
+        ...item.tuple.header,
+        derivedConfId: item.confId,
+        derivedIntegId: item.integId,
+      };
+      return {
+        ...item.tuple,
+        header,
+        encodedBytes: new Uint8Array(0),
+      };
+    }
+
+    const extraVal: ScalarValue = item.aspectMatch !== undefined
+      ? (item.aspectMatch?.value ?? null)
+      : BigInt(item.aspectMatches?.length ?? 0);
+    const extraInteg = item.aspectMatch !== undefined &&
+        item.aspectMatch !== null
+      ? item.aspectMatch.payloadIntegId
+      : item.integId;
+    const slots: TupleSlotMeta[] = [
+      ...item.tuple.slots,
+      {
+        slotId: item.tuple.slots.length,
+        confId: item.confId,
+        integId: extraInteg,
+        lastSlotWriteSeq: item.tuple.updatedSeq,
+      },
+    ];
+    const values: ScalarValue[] = [...item.tuple.values, extraVal];
+    const header = {
+      ...item.tuple.header,
+      derivedConfId: item.confId,
+      derivedIntegId: item.integId,
+    };
+    return {
+      ...item.tuple,
+      header,
+      slots,
+      values,
+      encodedBytes: new Uint8Array(0),
+    };
+  }
+
+  /** Helper converting a Tier-1 exact operator state into a viewer-cleared stream. */
+  #evalTier1ExactBoundaryToStream(
+    view: ViewRecord,
+    op: GraphOperator,
+    state: OperatorState,
+    options: ViewPullOptions,
+    boundary: BoundaryProfile,
+  ): Tier2StepOutcome {
+    const tuples = this.#tuplesOfState(state);
+    return this.#filterTuplesByClearance(
+      view,
+      op.operatorId,
+      tuples,
+      options,
+      boundary,
+    );
+  }
+
+  /** Helper checking `tuples` against `checkBoundary` under effective `rowMode`. */
+  #filterTuplesByClearance(
+    view: ViewRecord,
+    opId: string,
+    tuples: readonly StoredTuple[],
+    options: ViewPullOptions,
+    boundary: BoundaryProfile,
+  ): Tier2StepOutcome {
+    const rowMode = this.#effectiveOperatorRowMode(
+      view,
+      opId,
+      options.rowModeOverride,
+    );
+    if (
+      rowMode === "cleared" &&
+      this.#resolveSubgraphSkipPolicy(view, opId) !== "audited"
+    ) {
+      return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
+    }
+    const items: EvaluatedStreamItem[] = [];
+    let skippedCount = 0;
+
+    for (const tuple of tuples) {
       const rowConf = this.#rowEffectiveConf(tuple, options.counters);
       const check = this.#cfcEngine.checkBoundary(
         {
@@ -2490,99 +4016,311 @@ export class DemandIvmEngine {
           return {
             status: "refused",
             reason: "UNCLEARED_CONTRIBUTING_STRATUM",
-            demandState,
-            frontierHit,
-            rows: [],
-            effectiveConfId: PUBLIC_CONF_ID,
-            effectiveIntegId: EMPTY_INTEG_ID,
-            quarantinedRows,
           };
         }
         skippedCount += 1;
         continue;
       }
-
-      effectiveConfId = confInterner.joinConf(
-        effectiveConfId,
-        check.effectiveConfId,
-        options.counters,
-      );
-      effectiveIntegId = effectiveIntegId === undefined
-        ? tuple.header.derivedIntegId
-        : this.#cfcEngine.integTable.meetBranchPc(
-          effectiveIntegId,
-          tuple.header.derivedIntegId,
-        );
-      rows.push({
-        primaryKey: tuple.primaryKey,
-        values: tuple.values,
+      items.push({
+        tuple,
         confId: check.effectiveConfId,
         integId: tuple.header.derivedIntegId,
-        createdSeq: tuple.createdSeq,
-        opIdx: tuple.opIdx,
       });
     }
-
-    const skipAuditRecord = this.#maybeRecordSkipAudit(
-      view,
-      options,
-      skippedCount,
-    );
     return {
       status: "ok",
-      demandState,
-      frontierHit,
-      rows,
-      effectiveConfId,
-      effectiveIntegId: effectiveIntegId ?? EMPTY_INTEG_ID,
-      quarantinedRows,
-      ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+      stream: { items, ordered: false },
+      skippedCount,
     };
   }
 
-  /** Helper evaluating Tier-2 aggregate strata + spilled `EffectiveMask` buckets. */
-  #evalAggregateTier2(
+  /** Helper evaluating `inner_join` over two viewer-cleared Tier-2 streams. */
+  #evalInnerJoinFromStreams(
+    op: Extract<GraphOperator, { readonly kind: "inner_join" }>,
+    leftStream: EvaluatedStream,
+    rightStream: EvaluatedStream,
+    counters?: WorkCounters,
+  ): Tier2StepOutcome {
+    const rightByKey = new Map<string, EvaluatedStreamItem[]>();
+    for (const r of rightStream.items) {
+      const key = canonicalKeyString([r.tuple.values[op.rightKeySlot] ?? null]);
+      let bucket = rightByKey.get(key);
+      if (bucket === undefined) {
+        bucket = [];
+        rightByKey.set(key, bucket);
+      }
+      bucket.push(r);
+    }
+
+    const confInterner = this.#cfcEngine.confInterner;
+    const integTable = this.#cfcEngine.integTable;
+    const items: EvaluatedStreamItem[] = [];
+
+    for (const l of leftStream.items) {
+      const key = canonicalKeyString([l.tuple.values[op.leftKeySlot] ?? null]);
+      const matches = rightByKey.get(key);
+      if (matches === undefined) continue;
+      for (const r of matches) {
+        const joinedTuple = this.#combineJoinedTuples(
+          l.tuple,
+          r.tuple,
+          counters,
+          false,
+        );
+        items.push({
+          tuple: joinedTuple,
+          confId: confInterner.joinConf(l.confId, r.confId, counters),
+          integId: integTable.meetBranchPc(l.integId, r.integId),
+        });
+      }
+    }
+
+    items.sort((a, b) => utf8Compare(a.tuple.primaryKey, b.tuple.primaryKey));
+    return {
+      status: "ok",
+      stream: { items, ordered: false },
+      skippedCount: 0,
+    };
+  }
+
+  /** Helper evaluating `left_join` directly from Tier-1 key-indexed `LeftJoinState`. */
+  #evalLeftJoinFromTier1State(
+    view: ViewRecord,
+    op: Extract<GraphOperator, { readonly kind: "left_join" }>,
+    state: LeftJoinState,
+    options: ViewPullOptions,
+    boundary: BoundaryProfile,
+  ): Tier2StepOutcome {
+    const rowMode = this.#effectiveOperatorRowMode(
+      view,
+      op.operatorId,
+      options.rowModeOverride,
+    );
+    const confInterner = this.#cfcEngine.confInterner;
+    const integTable = this.#cfcEngine.integTable;
+    const items: EvaluatedStreamItem[] = [];
+    let skippedCount = 0;
+
+    const sortedLeftPks = [...state.left.rowsByPk.keys()].sort(utf8Compare);
+    for (const lPk of sortedLeftPks) {
+      const leftTuple = state.left.rowsByPk.get(lPk)!;
+      const leftConf = this.#rowEffectiveConf(leftTuple, options.counters);
+      const leftCheck = this.#cfcEngine.checkBoundary(
+        {
+          exchangedConfId: leftConf,
+          derivedIntegId: leftTuple.header.derivedIntegId,
+          boundary,
+          actorContext: options.actorContext,
+        },
+        options.counters,
+      );
+      if (!leftCheck.permitted) {
+        if (rowMode === "fail") {
+          return {
+            status: "refused",
+            reason: "UNCLEARED_CONTRIBUTING_STRATUM",
+          };
+        }
+        if (
+          this.#resolveSubgraphSkipPolicy(view, op.leftInputId) !== "audited"
+        ) {
+          return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
+        }
+        skippedCount += 1;
+        continue;
+      }
+
+      const joinKey = canonicalKeyString([
+        leftTuple.values[op.leftKeySlot] ?? null,
+      ]);
+      const rightPksSet = state.right.pksByJoinKey.get(joinKey);
+      let matchedCleared = 0;
+
+      if (rightPksSet !== undefined && rightPksSet.size > 0) {
+        const sortedRightPks = [...rightPksSet].sort(utf8Compare);
+        for (const rPk of sortedRightPks) {
+          const rightTuple = state.right.rowsByPk.get(rPk);
+          if (rightTuple === undefined) continue;
+          const rightConf = this.#rowEffectiveConf(
+            rightTuple,
+            options.counters,
+          );
+          const rightCheck = this.#cfcEngine.checkBoundary(
+            {
+              exchangedConfId: rightConf,
+              derivedIntegId: rightTuple.header.derivedIntegId,
+              boundary,
+              actorContext: options.actorContext,
+            },
+            options.counters,
+          );
+          if (!rightCheck.permitted) {
+            if (rowMode === "fail") {
+              return {
+                status: "refused",
+                reason: "UNCLEARED_CONTRIBUTING_STRATUM",
+              };
+            }
+            if (
+              this.#resolveSubgraphSkipPolicy(view, op.rightInputId) !==
+                "audited"
+            ) {
+              return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
+            }
+            skippedCount += 1;
+            continue;
+          }
+
+          matchedCleared += 1;
+          const joinedTuple = this.#combineJoinedTuples(
+            leftTuple,
+            rightTuple,
+            options.counters,
+            false,
+          );
+          items.push({
+            tuple: joinedTuple,
+            confId: confInterner.joinConf(
+              leftCheck.effectiveConfId,
+              rightCheck.effectiveConfId,
+              options.counters,
+            ),
+            integId: integTable.meetBranchPc(
+              leftTuple.header.derivedIntegId,
+              rightTuple.header.derivedIntegId,
+            ),
+          });
+        }
+      }
+
+      if (matchedCleared === 0) {
+        const defaultTuple = this.#combineLeftDefaultTuple(
+          leftTuple,
+          op.rightColumnDefaults,
+          leftCheck.effectiveConfId,
+        );
+        items.push({
+          tuple: defaultTuple,
+          confId: leftCheck.effectiveConfId,
+          integId: leftTuple.header.derivedIntegId,
+        });
+      }
+    }
+
+    return {
+      status: "ok",
+      stream: { items, ordered: false },
+      skippedCount,
+    };
+  }
+
+  /** Helper evaluating `left_join` over two viewer-cleared Tier-2 streams. */
+  #evalLeftJoinFromStreams(
+    op: Extract<GraphOperator, { readonly kind: "left_join" }>,
+    leftStream: EvaluatedStream,
+    rightStream: EvaluatedStream,
+    counters?: WorkCounters,
+  ): Tier2StepOutcome {
+    const rightByKey = new Map<string, EvaluatedStreamItem[]>();
+    const sortedRight = rightStream.ordered
+      ? rightStream.items
+      : [...rightStream.items].sort((a, b) =>
+        utf8Compare(a.tuple.primaryKey, b.tuple.primaryKey)
+      );
+    for (const r of sortedRight) {
+      const key = canonicalKeyString([r.tuple.values[op.rightKeySlot] ?? null]);
+      let bucket = rightByKey.get(key);
+      if (bucket === undefined) {
+        bucket = [];
+        rightByKey.set(key, bucket);
+      }
+      bucket.push(r);
+    }
+
+    const confInterner = this.#cfcEngine.confInterner;
+    const integTable = this.#cfcEngine.integTable;
+    const items: EvaluatedStreamItem[] = [];
+    const sortedLeft = leftStream.ordered
+      ? leftStream.items
+      : [...leftStream.items].sort((a, b) =>
+        utf8Compare(a.tuple.primaryKey, b.tuple.primaryKey)
+      );
+
+    for (const l of sortedLeft) {
+      const key = canonicalKeyString([l.tuple.values[op.leftKeySlot] ?? null]);
+      const matches = rightByKey.get(key);
+      if (matches !== undefined && matches.length > 0) {
+        for (const r of matches) {
+          const joinedTuple = this.#combineJoinedTuples(
+            l.tuple,
+            r.tuple,
+            counters,
+            false,
+          );
+          items.push({
+            tuple: joinedTuple,
+            confId: confInterner.joinConf(l.confId, r.confId, counters),
+            integId: integTable.meetBranchPc(l.integId, r.integId),
+          });
+        }
+      } else {
+        const defaultTuple = this.#combineLeftDefaultTuple(
+          l.tuple,
+          op.rightColumnDefaults,
+          l.confId,
+        );
+        items.push({
+          tuple: defaultTuple,
+          confId: l.confId,
+          integId: l.integId,
+        });
+      }
+    }
+
+    return {
+      status: "ok",
+      stream: { items, ordered: leftStream.ordered },
+      skippedCount: 0,
+    };
+  }
+
+  /** Helper evaluating multi-measure `aggregate` strata + spilled buckets into a stream. */
+  #evalAggregateStateToStream(
     view: ViewRecord,
     op: Extract<GraphOperator, { readonly kind: "aggregate" }>,
     state: Extract<OperatorState, { readonly kind: "aggregate" }>,
-    demandState: DemandState,
-    frontierHit: boolean,
     options: ViewPullOptions,
     boundary: BoundaryProfile,
-    quarantinedRows: readonly QuarantinedRowRecord[],
-  ): ViewPullResult {
+  ): Tier2StepOutcome {
     const rowMode = options.rowModeOverride ?? op.rowMode;
-    if (rowMode === "cleared" && this.#resolveSkipPolicy(view) !== "audited") {
-      return {
-        status: "refused",
-        reason: "SKIP_POLICY_FORBIDDEN",
-        demandState,
-        frontierHit,
-        rows: [],
-        effectiveConfId: PUBLIC_CONF_ID,
-        effectiveIntegId: EMPTY_INTEG_ID,
-        quarantinedRows,
-      };
+    if (
+      rowMode === "cleared" &&
+      this.#resolveSubgraphSkipPolicy(view, op.inputId) !== "audited"
+    ) {
+      return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
     }
 
+    const measures = effectiveAggregateMeasures(op);
+    const retainRows = hasRowRetainingMeasure(measures);
     const confInterner = this.#cfcEngine.confInterner;
     const viewerKey = this.#viewerProfileKey(
       options.actorContext,
       boundary,
       options.rowModeOverride,
     );
-    const rows: ViewOutputRow[] = [];
-    let overallConf = PUBLIC_CONF_ID;
-    let overallInteg: IntegRecordId | undefined;
+    const items: EvaluatedStreamItem[] = [];
     let skippedCount = 0;
 
     const sortedGroupKeys = [...state.groups.keys()].sort(utf8Compare);
     for (const gKey of sortedGroupKeys) {
       const group = state.groups.get(gKey)!;
       let groupCount = 0;
-      let groupSumI64 = 0n;
-      let groupDecMantissa = 0n;
-      let groupDecScale = 0;
+      const groupSumsI64: bigint[] = new Array(measures.length).fill(0n);
+      const groupDecimals: DecimalAcc[] = Array.from(
+        { length: measures.length },
+        () => ({ mantissa: 0n, scale: 0 }),
+      );
+      const clearedRows: StoredTuple[] = [];
       let groupConf = PUBLIC_CONF_ID;
       const contribIntegMaps: Map<IntegRecordId, number>[] = [];
 
@@ -2605,29 +4343,34 @@ export class DemandIvmEngine {
             return {
               status: "refused",
               reason: "UNCLEARED_CONTRIBUTING_STRATUM",
-              demandState,
-              frontierHit,
-              rows: [],
-              effectiveConfId: PUBLIC_CONF_ID,
-              effectiveIntegId: EMPTY_INTEG_ID,
-              quarantinedRows,
             };
           }
           skippedCount += 1;
           continue;
         }
         groupCount += stratum.rowCount;
-        groupSumI64 += stratum.sumI64;
-        if (op.aggKind === "sum_decimal128") {
-          const acc = accumulateDecimal(
-            groupDecMantissa,
-            groupDecScale,
-            stratum.sumDecimalMantissa,
-            stratum.sumDecimalScale,
-            1,
-          );
-          groupDecMantissa = acc.mantissa;
-          groupDecScale = acc.scale;
+        for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+          const kind = measures[mIdx].kind;
+          if (kind === "sum_i64") {
+            groupSumsI64[mIdx] += stratum.measureSumsI64[mIdx];
+          } else if (kind === "sum_decimal128") {
+            const cur = groupDecimals[mIdx];
+            const src = stratum.measureDecimals[mIdx];
+            const acc = accumulateDecimal(
+              cur.mantissa,
+              cur.scale,
+              src.mantissa,
+              src.scale,
+              1,
+            );
+            cur.mantissa = acc.mantissa;
+            cur.scale = acc.scale;
+          }
+        }
+        if (retainRows) {
+          for (const list of stratum.rowsByPk.values()) {
+            for (const row of list) clearedRows.push(row);
+          }
         }
         groupConf = confInterner.joinConf(
           groupConf,
@@ -2647,7 +4390,6 @@ export class DemandIvmEngine {
           bucketPermitted = bucket.viewerDecisions.get(viewerKey);
         }
         if (bucketPermitted === undefined) {
-          // Fallback check for an unregistered viewer or expired mask bucket.
           bucketPermitted = true;
           const bucketInteg = meetActiveIntegs(this.#cfcEngine, [
             bucket.contribIntegCounts,
@@ -2674,29 +4416,34 @@ export class DemandIvmEngine {
             return {
               status: "refused",
               reason: "UNCLEARED_CONTRIBUTING_STRATUM",
-              demandState,
-              frontierHit,
-              rows: [],
-              effectiveConfId: PUBLIC_CONF_ID,
-              effectiveIntegId: EMPTY_INTEG_ID,
-              quarantinedRows,
             };
           }
           skippedCount += 1;
           continue;
         }
         groupCount += bucket.rowCount;
-        groupSumI64 += bucket.sumI64;
-        if (op.aggKind === "sum_decimal128") {
-          const acc = accumulateDecimal(
-            groupDecMantissa,
-            groupDecScale,
-            bucket.sumDecimalMantissa,
-            bucket.sumDecimalScale,
-            1,
-          );
-          groupDecMantissa = acc.mantissa;
-          groupDecScale = acc.scale;
+        for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+          const kind = measures[mIdx].kind;
+          if (kind === "sum_i64") {
+            groupSumsI64[mIdx] += bucket.measureSumsI64[mIdx];
+          } else if (kind === "sum_decimal128") {
+            const cur = groupDecimals[mIdx];
+            const src = bucket.measureDecimals[mIdx];
+            const acc = accumulateDecimal(
+              cur.mantissa,
+              cur.scale,
+              src.mantissa,
+              src.scale,
+              1,
+            );
+            cur.mantissa = acc.mantissa;
+            cur.scale = acc.scale;
+          }
+        }
+        if (retainRows) {
+          for (const list of bucket.rowsByPk.values()) {
+            for (const row of list) clearedRows.push(row);
+          }
         }
         for (const [confId, count] of bucket.confCounts) {
           if (count > 0) {
@@ -2714,53 +4461,145 @@ export class DemandIvmEngine {
         continue;
       }
 
-      const groupInteg = meetActiveIntegs(this.#cfcEngine, contribIntegMaps);
-      let aggValue: ScalarValue;
-      if (op.aggKind === "count") {
-        aggValue = BigInt(groupCount);
-      } else if (op.aggKind === "sum_i64") {
-        aggValue = groupSumI64;
-      } else {
-        aggValue = {
-          kind: "decimal128",
-          mantissa: groupDecMantissa,
-          scale: groupDecScale,
-        };
+      if (retainRows && clearedRows.length > 1) {
+        clearedRows.sort((a, b) => {
+          if (a.createdSeq !== b.createdSeq) return a.createdSeq - b.createdSeq;
+          if (a.opIdx !== b.opIdx) return a.opIdx - b.opIdx;
+          return utf8Compare(a.primaryKey, b.primaryKey);
+        });
       }
 
-      overallConf = confInterner.joinConf(
-        overallConf,
-        groupConf,
-        options.counters,
-      );
-      overallInteg = overallInteg === undefined
-        ? groupInteg
-        : this.#cfcEngine.integTable.meetBranchPc(overallInteg, groupInteg);
+      const groupInteg = meetActiveIntegs(this.#cfcEngine, contribIntegMaps);
+      const measureValues: ScalarValue[] = new Array(measures.length);
 
-      rows.push({
-        primaryKey: gKey,
-        values: [...group.groupValues, aggValue],
+      for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+        const m = measures[mIdx];
+        switch (m.kind) {
+          case "count":
+            measureValues[mIdx] = BigInt(groupCount);
+            break;
+          case "sum_i64":
+            measureValues[mIdx] = groupSumsI64[mIdx];
+            break;
+          case "sum_decimal128":
+            measureValues[mIdx] = {
+              kind: "decimal128",
+              mantissa: groupDecimals[mIdx].mantissa,
+              scale: groupDecimals[mIdx].scale,
+            };
+            break;
+          case "min_i64":
+          case "max_i64": {
+            let best: bigint | null = null;
+            for (const row of clearedRows) {
+              const raw = m.valueSlot !== undefined
+                ? row.values[m.valueSlot] ?? null
+                : null;
+              let v: bigint | undefined;
+              if (typeof raw === "bigint") {
+                v = raw;
+              } else if (typeof raw === "number" && Number.isFinite(raw)) {
+                v = BigInt(Math.trunc(raw));
+              }
+              if (v === undefined) continue;
+              if (
+                best === null ||
+                (m.kind === "min_i64" ? v < best : v > best)
+              ) {
+                best = v;
+              }
+            }
+            measureValues[mIdx] = best;
+            break;
+          }
+          case "min_utf8":
+          case "max_utf8": {
+            let bestNonEmpty: string | undefined;
+            let sawEmpty = false;
+            for (const row of clearedRows) {
+              const raw = m.valueSlot !== undefined
+                ? row.values[m.valueSlot] ?? null
+                : null;
+              if (typeof raw !== "string") continue;
+              if (raw.length === 0) {
+                sawEmpty = true;
+                continue;
+              }
+              if (
+                bestNonEmpty === undefined ||
+                (m.kind === "min_utf8"
+                  ? utf8Compare(raw, bestNonEmpty) < 0
+                  : utf8Compare(raw, bestNonEmpty) > 0)
+              ) {
+                bestNonEmpty = raw;
+              }
+            }
+            measureValues[mIdx] = bestNonEmpty !== undefined
+              ? bestNonEmpty
+              : sawEmpty
+              ? ""
+              : null;
+            break;
+          }
+          case "string_agg": {
+            const sep = m.separator ?? ", ";
+            const seen = m.distinct === true ? new Set<string>() : undefined;
+            const parts: string[] = [];
+            for (const row of clearedRows) {
+              const raw = m.valueSlot !== undefined
+                ? row.values[m.valueSlot] ?? null
+                : null;
+              if (typeof raw !== "string" || raw.length === 0) continue;
+              if (seen !== undefined) {
+                if (seen.has(raw)) continue;
+                seen.add(raw);
+              }
+              parts.push(raw);
+            }
+            measureValues[mIdx] = parts.join(sep);
+            break;
+          }
+        }
+      }
+
+      const outValues: ScalarValue[] = [...group.groupValues, ...measureValues];
+      const outSlots: TupleSlotMeta[] = outValues.map((_, idx) => ({
+        slotId: idx,
         confId: groupConf,
         integId: groupInteg,
+        lastSlotWriteSeq: 0,
+      }));
+      const header = createRowLabelHeader({
+        declaredConfId: groupConf,
+        declaredIntegId: EMPTY_INTEG_ID,
+        derivedConfId: groupConf,
+        derivedIntegId: groupInteg,
+        shapeConfId: PUBLIC_CONF_ID,
+        linkCarriedConfId: PUBLIC_CONF_ID,
+      });
+      const tuple: StoredTuple = {
+        relationId: 0,
+        descriptorId: 1,
+        primaryKey: gKey,
         createdSeq: 0,
         opIdx: 0,
+        updatedSeq: 0,
+        header,
+        slots: outSlots,
+        values: outValues,
+        encodedBytes: new Uint8Array(0),
+      };
+      items.push({
+        tuple,
+        confId: groupConf,
+        integId: groupInteg,
       });
     }
 
-    const skipAuditRecord = this.#maybeRecordSkipAudit(
-      view,
-      options,
-      skippedCount,
-    );
     return {
       status: "ok",
-      demandState,
-      frontierHit,
-      rows,
-      effectiveConfId: overallConf,
-      effectiveIntegId: overallInteg ?? EMPTY_INTEG_ID,
-      quarantinedRows,
-      ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+      stream: { items, ordered: false },
+      skippedCount,
     };
   }
 
@@ -2778,11 +4617,17 @@ export class DemandIvmEngine {
     boundary: BoundaryProfile,
     quarantinedRows: readonly QuarantinedRowRecord[],
   ): ViewPullResult {
-    const rowMode = options.rowModeOverride ?? "fail";
-    if (rowMode === "cleared" && this.#resolveSkipPolicy(view) !== "audited") {
+    const outcome = this.#evalTopKStateToStream(
+      view,
+      op,
+      state,
+      options,
+      boundary,
+    );
+    if (outcome.status === "refused") {
       return {
         status: "refused",
-        reason: "SKIP_POLICY_FORBIDDEN",
+        reason: outcome.reason,
         demandState,
         frontierHit,
         rows: [],
@@ -2790,6 +4635,70 @@ export class DemandIvmEngine {
         effectiveIntegId: EMPTY_INTEG_ID,
         quarantinedRows,
       };
+    }
+
+    const confInterner = this.#cfcEngine.confInterner;
+    const rows: ViewOutputRow[] = [];
+    let effectiveConfId = PUBLIC_CONF_ID;
+    let effectiveIntegId: IntegRecordId | undefined;
+
+    for (const item of outcome.stream.items) {
+      effectiveConfId = confInterner.joinConf(
+        effectiveConfId,
+        item.confId,
+        options.counters,
+      );
+      effectiveIntegId = effectiveIntegId === undefined
+        ? item.integId
+        : this.#cfcEngine.integTable.meetBranchPc(
+          effectiveIntegId,
+          item.integId,
+        );
+      rows.push({
+        primaryKey: item.tuple.primaryKey,
+        values: item.tuple.values,
+        confId: item.confId,
+        integId: item.integId,
+        createdSeq: item.tuple.createdSeq,
+        opIdx: item.tuple.opIdx,
+      });
+    }
+
+    const skipAuditRecord = this.#maybeRecordSkipAudit(
+      view,
+      options,
+      outcome.skippedCount,
+    );
+    return {
+      status: "ok",
+      demandState,
+      frontierHit,
+      rows,
+      effectiveConfId,
+      effectiveIntegId: effectiveIntegId ?? EMPTY_INTEG_ID,
+      quarantinedRows,
+      ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+    };
+  }
+
+  /** Helper evaluating Tier-1 `top_k` sorted index into an ordered `EvaluatedStream`. */
+  #evalTopKStateToStream(
+    view: ViewRecord,
+    op: Extract<GraphOperator, { readonly kind: "top_k" }>,
+    state: Extract<OperatorState, { readonly kind: "top_k" }>,
+    options: ViewPullOptions,
+    boundary: BoundaryProfile,
+  ): Tier2StepOutcome {
+    const rowMode = this.#effectiveOperatorRowMode(
+      view,
+      op.operatorId,
+      options.rowModeOverride,
+    );
+    if (
+      rowMode === "cleared" &&
+      this.#resolveSubgraphSkipPolicy(view, op.inputId) !== "audited"
+    ) {
+      return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
     }
 
     if (state.state.dirty) {
@@ -2808,17 +4717,14 @@ export class DemandIvmEngine {
       : [];
 
     const sharedRows = state.state.sortedRows;
-    const rows: ViewOutputRow[] = [];
+    const items: EvaluatedStreamItem[] = [];
     const seenPks = new Set<string>();
-    const confInterner = this.#cfcEngine.confInterner;
-    let effectiveConfId = PUBLIC_CONF_ID;
-    let effectiveIntegId: IntegRecordId | undefined;
     let skippedCount = 0;
 
     let si = 0;
     let pi = 0;
     while (
-      rows.length < op.limit &&
+      items.length < op.limit &&
       (si < sharedRows.length || pi < personalRows.length)
     ) {
       let nextTuple: StoredTuple;
@@ -2859,86 +4765,48 @@ export class DemandIvmEngine {
           return {
             status: "refused",
             reason: "UNCLEARED_CONTRIBUTING_STRATUM",
-            demandState,
-            frontierHit,
-            rows: [],
-            effectiveConfId: PUBLIC_CONF_ID,
-            effectiveIntegId: EMPTY_INTEG_ID,
-            quarantinedRows,
           };
         }
         skippedCount += 1;
         continue;
       }
 
-      effectiveConfId = confInterner.joinConf(
-        effectiveConfId,
-        check.effectiveConfId,
-        options.counters,
-      );
-      effectiveIntegId = effectiveIntegId === undefined
-        ? nextTuple.header.derivedIntegId
-        : this.#cfcEngine.integTable.meetBranchPc(
-          effectiveIntegId,
-          nextTuple.header.derivedIntegId,
-        );
-
-      rows.push({
-        primaryKey: nextTuple.primaryKey,
-        values: nextTuple.values,
+      items.push({
+        tuple: nextTuple,
         confId: check.effectiveConfId,
         integId: nextTuple.header.derivedIntegId,
-        createdSeq: nextTuple.createdSeq,
-        opIdx: nextTuple.opIdx,
       });
     }
 
-    const skipAuditRecord = this.#maybeRecordSkipAudit(
-      view,
-      options,
-      skippedCount,
-    );
     return {
       status: "ok",
-      demandState,
-      frontierHit,
-      rows,
-      effectiveConfId,
-      effectiveIntegId: effectiveIntegId ?? EMPTY_INTEG_ID,
-      quarantinedRows,
-      ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+      stream: { items, ordered: true },
+      skippedCount,
     };
   }
 
-  /** Helper evaluating clearance-sound `distinct` across viewer-cleared strata. */
-  #evalDistinctTier2(
+  /** Helper evaluating clearance-sound `distinct` strata into an `EvaluatedStream`. */
+  #evalDistinctStateToStream(
     view: ViewRecord,
-    _op: Extract<GraphOperator, { readonly kind: "distinct" }>,
+    op: Extract<GraphOperator, { readonly kind: "distinct" }>,
     state: Extract<OperatorState, { readonly kind: "distinct" }>,
-    demandState: DemandState,
-    frontierHit: boolean,
     options: ViewPullOptions,
     boundary: BoundaryProfile,
-    quarantinedRows: readonly QuarantinedRowRecord[],
-  ): ViewPullResult {
-    const rowMode = options.rowModeOverride ?? "fail";
-    if (rowMode === "cleared" && this.#resolveSkipPolicy(view) !== "audited") {
-      return {
-        status: "refused",
-        reason: "SKIP_POLICY_FORBIDDEN",
-        demandState,
-        frontierHit,
-        rows: [],
-        effectiveConfId: PUBLIC_CONF_ID,
-        effectiveIntegId: EMPTY_INTEG_ID,
-        quarantinedRows,
-      };
+  ): Tier2StepOutcome {
+    const rowMode = this.#effectiveOperatorRowMode(
+      view,
+      op.operatorId,
+      options.rowModeOverride,
+    );
+    if (
+      rowMode === "cleared" &&
+      this.#resolveSubgraphSkipPolicy(view, op.inputId) !== "audited"
+    ) {
+      return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
     }
 
     const confInterner = this.#cfcEngine.confInterner;
-    const rows: ViewOutputRow[] = [];
-    let overallConf = PUBLIC_CONF_ID;
-    let overallInteg: IntegRecordId | undefined;
+    const items: EvaluatedStreamItem[] = [];
     let skippedCount = 0;
 
     const sortedKeys = [...state.keys.keys()].sort(utf8Compare);
@@ -2968,12 +4836,6 @@ export class DemandIvmEngine {
             return {
               status: "refused",
               reason: "UNCLEARED_CONTRIBUTING_STRATUM",
-              demandState,
-              frontierHit,
-              rows: [],
-              effectiveConfId: PUBLIC_CONF_ID,
-              effectiveIntegId: EMPTY_INTEG_ID,
-              quarantinedRows,
             };
           }
           skippedCount += 1;
@@ -2995,85 +4857,67 @@ export class DemandIvmEngine {
         continue;
       }
 
-      overallConf = confInterner.joinConf(
-        overallConf,
-        keyConf,
-        options.counters,
-      );
-      overallInteg = overallInteg === undefined
-        ? keyInteg
-        : this.#cfcEngine.integTable.meetBranchPc(overallInteg, keyInteg!);
-
-      rows.push({
-        primaryKey: dKey,
-        values: entry.keyValues,
+      const resolvedInteg = keyInteg ?? EMPTY_INTEG_ID;
+      const outSlots: TupleSlotMeta[] = entry.keyValues.map((_, idx) => ({
+        slotId: idx,
         confId: keyConf,
-        integId: keyInteg ?? EMPTY_INTEG_ID,
+        integId: resolvedInteg,
+        lastSlotWriteSeq: sampleTuple.updatedSeq,
+      }));
+      const header = createRowLabelHeader({
+        declaredConfId: keyConf,
+        declaredIntegId: EMPTY_INTEG_ID,
+        derivedConfId: keyConf,
+        derivedIntegId: resolvedInteg,
+        shapeConfId: PUBLIC_CONF_ID,
+        linkCarriedConfId: PUBLIC_CONF_ID,
+      });
+      const tuple: StoredTuple = {
+        relationId: sampleTuple.relationId,
+        descriptorId: sampleTuple.descriptorId,
+        primaryKey: dKey,
         createdSeq: 0,
         opIdx: 0,
+        updatedSeq: sampleTuple.updatedSeq,
+        header,
+        slots: outSlots,
+        values: entry.keyValues,
+        encodedBytes: new Uint8Array(0),
+      };
+      items.push({
+        tuple,
+        confId: keyConf,
+        integId: resolvedInteg,
       });
     }
 
-    const skipAuditRecord = this.#maybeRecordSkipAudit(
-      view,
-      options,
-      skippedCount,
-    );
     return {
       status: "ok",
-      demandState,
-      frontierHit,
-      rows,
-      effectiveConfId: overallConf,
-      effectiveIntegId: overallInteg ?? EMPTY_INTEG_ID,
-      quarantinedRows,
-      ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+      stream: { items, ordered: false },
+      skippedCount,
     };
   }
 
   /**
-   * Helper evaluating clearance-sound `left_aspect_join` so right-hand
-   * `User(Alice)` matches never hide `(left, null)` from Bob.
+   * Helper evaluating clearance-sound `left_aspect_join` from Tier-1 `leftRows`
+   * so right-hand `User(Alice)` matches never hide `(left, null)` from Bob.
    */
-  #evalLeftAspectJoinTier2(
+  #evalLeftAspectJoinFromTier1State(
     view: ViewRecord,
     op: Extract<GraphOperator, { readonly kind: "left_aspect_join" }>,
     state: LeftAspectJoinState,
-    demandState: DemandState,
-    frontierHit: boolean,
     options: ViewPullOptions,
     boundary: BoundaryProfile,
-    quarantinedRows: readonly QuarantinedRowRecord[],
-  ): ViewPullResult {
+  ): Tier2StepOutcome {
     const rowMode = options.rowModeOverride ?? op.rowMode;
     const stmtSkipPolicy = view.def.skipPolicies?.[op.statementRelationId] ??
       this.#resolveRelationSkipPolicy(op.statementRelationId);
     if (rowMode === "cleared" && stmtSkipPolicy !== "audited") {
-      return {
-        status: "refused",
-        reason: "SKIP_POLICY_FORBIDDEN",
-        demandState,
-        frontierHit,
-        rows: [],
-        effectiveConfId: PUBLIC_CONF_ID,
-        effectiveIntegId: EMPTY_INTEG_ID,
-        quarantinedRows,
-      };
+      return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
     }
 
-    const acceptConfig: AcceptScopeConfig =
-      options.acceptFilters?.[op.operatorId] ??
-        view.def.acceptFilters?.[op.operatorId] ?? {
-        scope: op.acceptScope,
-        viewerPrincipal: options.actorContext.viewerPrincipal,
-      };
-
-    const confInterner = this.#cfcEngine.confInterner;
-    const rows: ViewOutputRow[] = [];
-    let overallConf = PUBLIC_CONF_ID;
-    let overallInteg: IntegRecordId | undefined;
-    let skippedCount = 0;
-
+    const leftItems: EvaluatedStreamItem[] = [];
+    let skippedLeft = 0;
     const sortedPks = [...state.leftRows.keys()].sort(utf8Compare);
     for (const pk of sortedPks) {
       const leftTuple = state.leftRows.get(pk)!;
@@ -3092,18 +4936,69 @@ export class DemandIvmEngine {
           return {
             status: "refused",
             reason: "UNCLEARED_CONTRIBUTING_STRATUM",
-            demandState,
-            frontierHit,
-            rows: [],
-            effectiveConfId: PUBLIC_CONF_ID,
-            effectiveIntegId: EMPTY_INTEG_ID,
-            quarantinedRows,
           };
         }
-        skippedCount += 1;
+        if (
+          this.#resolveSubgraphSkipPolicy(view, op.leftInputId) !== "audited"
+        ) {
+          return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
+        }
+        skippedLeft += 1;
         continue;
       }
+      leftItems.push({
+        tuple: leftTuple,
+        confId: leftCheck.effectiveConfId,
+        integId: leftTuple.header.derivedIntegId,
+      });
+    }
 
+    const joined = this.#evalLeftAspectJoinFromStream(
+      view,
+      op,
+      { items: leftItems, ordered: false },
+      options,
+      boundary,
+    );
+    if (joined.status === "refused") {
+      return joined;
+    }
+    return {
+      status: "ok",
+      stream: joined.stream,
+      skippedCount: skippedLeft + joined.skippedCount,
+    };
+  }
+
+  /** Helper evaluating `left_aspect_join` over an already viewer-cleared left stream. */
+  #evalLeftAspectJoinFromStream(
+    view: ViewRecord,
+    op: Extract<GraphOperator, { readonly kind: "left_aspect_join" }>,
+    leftStream: EvaluatedStream,
+    options: ViewPullOptions,
+    boundary: BoundaryProfile,
+  ): Tier2StepOutcome {
+    const rowMode = options.rowModeOverride ?? op.rowMode;
+    const stmtSkipPolicy = view.def.skipPolicies?.[op.statementRelationId] ??
+      this.#resolveRelationSkipPolicy(op.statementRelationId);
+    if (rowMode === "cleared" && stmtSkipPolicy !== "audited") {
+      return { status: "refused", reason: "SKIP_POLICY_FORBIDDEN" };
+    }
+
+    const acceptConfig: AcceptScopeConfig =
+      options.acceptFilters?.[op.operatorId] ??
+        view.def.acceptFilters?.[op.operatorId] ?? {
+        scope: op.acceptScope,
+        viewerPrincipal: options.actorContext.viewerPrincipal,
+      };
+
+    const confInterner = this.#cfcEngine.confInterner;
+    const items: EvaluatedStreamItem[] = [];
+    let skippedCount = 0;
+
+    for (const leftItem of leftStream.items) {
+      const leftTuple = leftItem.tuple;
+      const leftConf = this.#rowEffectiveConf(leftTuple, options.counters);
       const stmtLayout = view.def.statementKeyLayouts?.[op.statementRelationId];
       const capVal = leftTuple.values[op.leftCapSlot];
       const targetHandleId = isCapabilityRef(capVal)
@@ -3120,11 +5015,12 @@ export class DemandIvmEngine {
           options.counters,
           stmtLayout?.targetSlot,
           stmtLayout?.targetKind,
+          options.externalRelations,
         )
         : [];
 
       const clearedMatches: Provenanced<ScalarValue>[] = [];
-      let rowConf = leftCheck.effectiveConfId;
+      let rowConf = leftItem.confId;
 
       for (const stmt of candidates) {
         const stmtIssuer = stmt.issuerDid ??
@@ -3165,12 +5061,6 @@ export class DemandIvmEngine {
             return {
               status: "refused",
               reason: "UNCLEARED_CONTRIBUTING_STRATUM",
-              demandState,
-              frontierHit,
-              rows: [],
-              effectiveConfId: PUBLIC_CONF_ID,
-              effectiveIntegId: EMPTY_INTEG_ID,
-              quarantinedRows,
             };
           }
           skippedCount += 1;
@@ -3192,46 +5082,21 @@ export class DemandIvmEngine {
         });
       }
 
-      overallConf = confInterner.joinConf(
-        overallConf,
-        rowConf,
-        options.counters,
-      );
-      overallInteg = overallInteg === undefined
-        ? leftTuple.header.derivedIntegId
-        : this.#cfcEngine.integTable.meetBranchPc(
-          overallInteg,
-          leftTuple.header.derivedIntegId,
-        );
-
-      rows.push({
-        primaryKey: leftTuple.primaryKey,
-        values: leftTuple.values,
+      // Base record columns retain their original untouched integrity.
+      items.push({
+        tuple: leftTuple,
         confId: rowConf,
-        // Base record columns retain their original untouched integrity.
-        integId: leftTuple.header.derivedIntegId,
-        createdSeq: leftTuple.createdSeq,
-        opIdx: leftTuple.opIdx,
+        integId: leftItem.integId,
         ...(op.cardinality === "one"
           ? { aspectMatch: clearedMatches[0] ?? null }
           : { aspectMatches: clearedMatches }),
       });
     }
 
-    const skipAuditRecord = this.#maybeRecordSkipAudit(
-      view,
-      options,
-      skippedCount,
-    );
     return {
       status: "ok",
-      demandState,
-      frontierHit,
-      rows,
-      effectiveConfId: overallConf,
-      effectiveIntegId: overallInteg ?? EMPTY_INTEG_ID,
-      quarantinedRows,
-      ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+      stream: { items, ordered: leftStream.ordered },
+      skippedCount,
     };
   }
 
@@ -3243,15 +5108,18 @@ export class DemandIvmEngine {
     options: ViewPullOptions,
     boundary: BoundaryProfile,
   ): ViewPullResult {
-    const tuple = this.#store.getTuple(relationId, lookupKey, {
-      counters: options.counters,
-    }) ??
-      (options.includeUserPartitionDid !== undefined
-        ? this.#store.getTuple(relationId, lookupKey, {
-          userPartitionDid: options.includeUserPartitionDid,
-          counters: options.counters,
-        })
-        : undefined);
+    const extRel = options.externalRelations?.[relationId];
+    const tuple = extRel !== undefined
+      ? extRel.find((t) => t.primaryKey === lookupKey)
+      : (this.#store.getTuple(relationId, lookupKey, {
+        counters: options.counters,
+      }) ??
+        (options.includeUserPartitionDid !== undefined
+          ? this.#store.getTuple(relationId, lookupKey, {
+            userPartitionDid: options.includeUserPartitionDid,
+            counters: options.counters,
+          })
+          : undefined));
     if (tuple === undefined) {
       return {
         status: "ok",
@@ -3264,6 +5132,13 @@ export class DemandIvmEngine {
       };
     }
 
+    const kernelContext: KernelEvalContext = {
+      kernelArgs: options.kernelArgs,
+      externalRelations: options.externalRelations,
+      callerDid: options.callerDid,
+      clearedConfIds: options.clearedConfIds,
+    };
+
     // Run through any filter/map_project operators above scan(relationId).
     let currentTuples: StoredTuple[] = [tuple];
     const quarantinedRows: QuarantinedRowRecord[] = [];
@@ -3271,7 +5146,13 @@ export class DemandIvmEngine {
       if (op.kind === "filter") {
         const next: StoredTuple[] = [];
         for (const t of currentTuples) {
-          const res = this.#evalPredicate(view, op, t, options.counters);
+          const res = this.#evalPredicate(
+            view,
+            op,
+            t,
+            options.counters,
+            kernelContext,
+          );
           if (!res.ok) {
             quarantinedRows.push({
               operatorId: op.operatorId,
@@ -3281,14 +5162,28 @@ export class DemandIvmEngine {
               message: res.message,
             });
           } else if (res.passed) {
-            next.push(t);
+            next.push(
+              res.extraConfId === PUBLIC_CONF_ID
+                ? t
+                : this.#withJoinedDerivedConf(
+                  t,
+                  res.extraConfId,
+                  options.counters,
+                ),
+            );
           }
         }
         currentTuples = next;
       } else if (op.kind === "map_project") {
         const next: StoredTuple[] = [];
         for (const t of currentTuples) {
-          const res = this.#evalProject(view, op, t, options.counters);
+          const res = this.#evalProject(
+            view,
+            op,
+            t,
+            options.counters,
+            kernelContext,
+          );
           if (!res.ok) {
             quarantinedRows.push({
               operatorId: op.operatorId,
@@ -3310,16 +5205,67 @@ export class DemandIvmEngine {
       const singleKeyState: LeftAspectJoinState = {
         leftRows: new Map(currentTuples.map((t) => [t.primaryKey, t])),
       };
-      return this.#evalLeftAspectJoinTier2(
+      const outcome = this.#evalLeftAspectJoinFromTier1State(
         view,
         rootOp,
         singleKeyState,
-        "Cold",
-        false,
         options,
         boundary,
-        quarantinedRows,
       );
+      if (outcome.status === "refused") {
+        return {
+          status: "refused",
+          reason: outcome.reason,
+          demandState: "Cold",
+          frontierHit: false,
+          rows: [],
+          effectiveConfId: PUBLIC_CONF_ID,
+          effectiveIntegId: EMPTY_INTEG_ID,
+          quarantinedRows,
+        };
+      }
+      const rows: ViewOutputRow[] = [];
+      let overallConf = PUBLIC_CONF_ID;
+      let overallInteg: IntegRecordId | undefined;
+      for (const item of outcome.stream.items) {
+        overallConf = this.#cfcEngine.confInterner.joinConf(
+          overallConf,
+          item.confId,
+          options.counters,
+        );
+        overallInteg = overallInteg === undefined
+          ? item.integId
+          : this.#cfcEngine.integTable.meetBranchPc(overallInteg, item.integId);
+        rows.push({
+          primaryKey: item.tuple.primaryKey,
+          values: item.tuple.values,
+          confId: item.confId,
+          integId: item.integId,
+          createdSeq: item.tuple.createdSeq,
+          opIdx: item.tuple.opIdx,
+          ...(item.aspectMatch !== undefined
+            ? { aspectMatch: item.aspectMatch }
+            : {}),
+          ...(item.aspectMatches !== undefined
+            ? { aspectMatches: item.aspectMatches }
+            : {}),
+        });
+      }
+      const skipAuditRecord = this.#maybeRecordSkipAudit(
+        view,
+        options,
+        outcome.skippedCount,
+      );
+      return {
+        status: "ok",
+        demandState: "Cold",
+        frontierHit: false,
+        rows,
+        effectiveConfId: overallConf,
+        effectiveIntegId: overallInteg ?? EMPTY_INTEG_ID,
+        quarantinedRows,
+        ...(skipAuditRecord !== undefined ? { skipAuditRecord } : {}),
+      };
     }
 
     const rowMode = options.rowModeOverride ?? "fail";
@@ -3406,12 +5352,83 @@ export class DemandIvmEngine {
     };
   }
 
+  /** Helper building positional SSA arguments `[tupleArg, ...kernelArgs]` up to `fn.paramTypes.length`. */
+  #buildKernelVmInput(
+    fn: TypedSsaFunction,
+    operatorId: string,
+    tuple: StoredTuple,
+    counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
+  ): ExtendedVmExecutionInput {
+    const args: VmSidecarValue[] = [{
+      confId: tuple.header.derivedConfId,
+      integId: tuple.header.derivedIntegId,
+      value: tuple,
+    }];
+    const extraCount = Math.max(0, fn.paramTypes.length - 1);
+    const provided = kernelContext?.kernelArgs;
+    for (let i = 0; i < extraCount; i++) {
+      const raw = provided?.[i];
+      if (raw !== undefined) {
+        args.push({
+          confId: raw.confId ?? PUBLIC_CONF_ID,
+          integId: raw.integId ?? EMPTY_INTEG_ID,
+          value: raw.value,
+        });
+      } else {
+        args.push({
+          confId: PUBLIC_CONF_ID,
+          integId: EMPTY_INTEG_ID,
+          value: null,
+        });
+      }
+    }
+
+    const hasReadRelations = fn.declaredReadRelations.length > 0;
+    const extRelations = kernelContext?.externalRelations;
+    const tupleResolver = hasReadRelations
+      ? (relId: RelationId, pk: string): StoredTuple | undefined => {
+        if (extRelations !== undefined && Object.hasOwn(extRelations, relId)) {
+          const idxMap = this.#getExternalRelationIndex(extRelations);
+          return idxMap.get(relId)?.get(pk);
+        }
+        return this.#store.getTuple(relId, pk, { counters });
+      }
+      : undefined;
+
+    const lattice = this.#getSmallSpaceLattice() ??
+      this.#buildLatticeConfig(
+        tuple,
+        counters,
+        args,
+        undefined,
+        kernelContext?.clearedConfIds,
+      );
+    return {
+      func: fn,
+      eventId: `ivm:${operatorId}:${tuple.primaryKey}`,
+      commitSeq: tuple.updatedSeq,
+      args,
+      ...(tupleResolver !== undefined
+        ? { tupleResolver, onDemandReads: true }
+        : {}),
+      lattice,
+      ...(kernelContext?.callerDid !== undefined
+        ? { callerDid: kernelContext.callerDid }
+        : {}),
+      ...(kernelContext?.clearedConfIds !== undefined
+        ? { clearedConfIds: kernelContext.clearedConfIds }
+        : {}),
+    };
+  }
+
   /** Helper evaluating a `filter` operator's SSA kernel or native predicate. */
   #evalPredicate(
     view: ViewRecord,
     op: Extract<GraphOperator, { readonly kind: "filter" }>,
     tuple: StoredTuple,
     counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
   ):
     | {
       readonly ok: true;
@@ -3425,17 +5442,13 @@ export class DemandIvmEngine {
     } {
     const fn = view.fnByName.get(op.predicateFn);
     if (fn !== undefined) {
-      const vmInput = {
-        func: fn,
-        eventId: `ivm:${op.operatorId}:${tuple.primaryKey}`,
-        commitSeq: tuple.updatedSeq,
-        args: [{
-          confId: tuple.header.derivedConfId,
-          integId: tuple.header.derivedIntegId,
-          value: tuple,
-        }],
-        lattice: this.#buildLatticeConfig(tuple, counters),
-      };
+      const vmInput = this.#buildKernelVmInput(
+        fn,
+        op.operatorId,
+        tuple,
+        counters,
+        kernelContext,
+      );
       const exec = this.#wasmEngine !== undefined
         ? this.#wasmEngine.executeFunction(vmInput)
         : executeSsaFunctionReference(vmInput);
@@ -3481,6 +5494,7 @@ export class DemandIvmEngine {
     op: Extract<GraphOperator, { readonly kind: "map_project" }>,
     tuple: StoredTuple,
     counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
   ):
     | { readonly ok: true; readonly tuple: StoredTuple }
     | {
@@ -3490,17 +5504,13 @@ export class DemandIvmEngine {
     } {
     const fn = view.fnByName.get(op.projectFn);
     if (fn !== undefined) {
-      const vmInput = {
-        func: fn,
-        eventId: `ivm:${op.operatorId}:${tuple.primaryKey}`,
-        commitSeq: tuple.updatedSeq,
-        args: [{
-          confId: tuple.header.derivedConfId,
-          integId: tuple.header.derivedIntegId,
-          value: tuple,
-        }],
-        lattice: this.#buildLatticeConfig(tuple, counters),
-      };
+      const vmInput = this.#buildKernelVmInput(
+        fn,
+        op.operatorId,
+        tuple,
+        counters,
+        kernelContext,
+      );
       const exec = this.#wasmEngine !== undefined
         ? this.#wasmEngine.executeFunction(vmInput)
         : executeSsaFunctionReference(vmInput);
@@ -3514,13 +5524,44 @@ export class DemandIvmEngine {
       const ret = exec.returnValue!;
       if (isStoredTupleValue(ret.value)) {
         const projected = ret.value;
-        const needsRebuild = projected.encodedBytes.length === 0 ||
+        const confInterner = this.#cfcEngine.confInterner;
+        const mergedDerivedConf = confInterner.joinConf(
+          projected.header.derivedConfId,
+          tuple.header.derivedConfId,
+          counters,
+        );
+        const mergedShapeConf = confInterner.joinConf(
+          projected.header.shapeConfId,
+          tuple.header.shapeConfId,
+          counters,
+        );
+        const mergedLinkConf = confInterner.joinConf(
+          projected.header.linkCarriedConfId,
+          tuple.header.linkCarriedConfId,
+          counters,
+        );
+        const headerChanged =
+          mergedDerivedConf !== projected.header.derivedConfId ||
+          mergedShapeConf !== projected.header.shapeConfId ||
+          mergedLinkConf !== projected.header.linkCarriedConfId;
+        const needsRebuild = headerChanged ||
+          projected.encodedBytes.length === 0 ||
           projected.createdSeq !== tuple.createdSeq ||
           projected.opIdx !== tuple.opIdx ||
           projected.updatedSeq !== tuple.updatedSeq;
         if (!needsRebuild) {
           return { ok: true, tuple: projected };
         }
+        const mergedHeader = headerChanged
+          ? createRowLabelHeader({
+            declaredConfId: projected.header.declaredConfId,
+            declaredIntegId: projected.header.declaredIntegId,
+            derivedConfId: mergedDerivedConf,
+            derivedIntegId: projected.header.derivedIntegId,
+            shapeConfId: mergedShapeConf,
+            linkCarriedConfId: mergedLinkConf,
+          })
+          : projected.header;
         const rebuiltLogical: Omit<StoredTuple, "encodedBytes"> = {
           relationId: projected.relationId,
           descriptorId: projected.descriptorId,
@@ -3528,7 +5569,7 @@ export class DemandIvmEngine {
           createdSeq: tuple.createdSeq,
           opIdx: tuple.opIdx,
           updatedSeq: tuple.updatedSeq,
-          header: projected.header,
+          header: mergedHeader,
           slots: projected.slots,
           values: projected.values,
           ...(projected.issuerDid !== undefined
@@ -3616,33 +5657,59 @@ export class DemandIvmEngine {
     }
   }
 
-  /** Helper assembling `VmLatticeConfig` over tuple labels for SSA execution. */
+  /** Helper assembling `VmLatticeConfig` over tuple and argument labels for SSA execution. */
   #buildLatticeConfig(
     tuple: StoredTuple,
     counters?: WorkCounters,
+    extraArgs?: readonly VmSidecarValue[],
+    extraTuples?: readonly StoredTuple[],
+    clearedConfIds?: readonly ConfClassId[],
   ): VmLatticeConfig {
     const confInterner = this.#cfcEngine.confInterner;
     const integTable = this.#cfcEngine.integTable;
-    const confSet = new Set<ConfClassId>([
-      PUBLIC_CONF_ID,
-      tuple.header.derivedConfId,
-      tuple.header.shapeConfId,
-      tuple.header.linkCarriedConfId,
-    ]);
-    const integSet = new Set<IntegRecordId>([
-      EMPTY_INTEG_ID,
-      tuple.header.derivedIntegId,
-    ]);
-    for (const s of tuple.slots) {
-      confSet.add(s.confId);
-      integSet.add(s.integId);
-    }
-    for (const v of tuple.values) {
-      if (isCapabilityRef(v)) {
-        confSet.add(v.linkConfId);
-        integSet.add(v.linkIntegId);
+    const confSet = new Set<ConfClassId>([PUBLIC_CONF_ID]);
+    const integSet = new Set<IntegRecordId>([EMPTY_INTEG_ID]);
+
+    const addTupleLabels = (t: StoredTuple): void => {
+      confSet.add(t.header.derivedConfId);
+      confSet.add(t.header.shapeConfId);
+      confSet.add(t.header.linkCarriedConfId);
+      integSet.add(t.header.derivedIntegId);
+      for (const s of t.slots) {
+        confSet.add(s.confId);
+        integSet.add(s.integId);
+      }
+      for (const v of t.values) {
+        if (isCapabilityRef(v)) {
+          confSet.add(v.linkConfId);
+          integSet.add(v.linkIntegId);
+        }
+      }
+    };
+
+    addTupleLabels(tuple);
+    if (extraArgs !== undefined) {
+      for (let i = 1; i < extraArgs.length; i++) {
+        const a = extraArgs[i];
+        confSet.add(a.confId);
+        integSet.add(a.integId);
+        if (isCapabilityRef(a.value)) {
+          confSet.add(a.value.linkConfId);
+          integSet.add(a.value.linkIntegId);
+        }
       }
     }
+    if (extraTuples !== undefined) {
+      for (const t of extraTuples) {
+        addTupleLabels(t);
+      }
+    }
+    if (clearedConfIds !== undefined) {
+      for (const c of clearedConfIds) {
+        confSet.add(c);
+      }
+    }
+
     const confs = [...confSet];
     for (let i = 0; i < confs.length; i++) {
       for (let j = 0; j <= i; j++) {
@@ -3664,9 +5731,15 @@ export class DemandIvmEngine {
       }
     }
     const confJoins: [ConfClassId, ConfClassId, ConfClassId][] = [];
+    const confFlows: [ConfClassId, ConfClassId, boolean][] = [];
     for (const a of confs) {
       for (const b of confs) {
         confJoins.push([a, b, confInterner.joinConf(a, b, counters)]);
+        confFlows.push([
+          a,
+          b,
+          confInterner.canFlowStructural(a, b, undefined, counters),
+        ]);
       }
     }
     const integMeets: [IntegRecordId, IntegRecordId, IntegRecordId][] = [];
@@ -3675,7 +5748,85 @@ export class DemandIvmEngine {
         integMeets.push([a, b, integTable.meetBranchPc(a, b)]);
       }
     }
-    return { confJoins, integMeets };
+    return { confJoins, confFlows, integMeets };
+  }
+
+  /** Lazily indexes `externalRelations` by `(relationId -> primaryKey -> StoredTuple)` in `O(1)`. */
+  #getExternalRelationIndex(
+    extRelations: Readonly<Record<number, readonly StoredTuple[]>>,
+  ): Map<number, Map<string, StoredTuple>> {
+    let cached = this.#externalRelIndexCache.get(extRelations);
+    if (cached !== undefined) {
+      return cached;
+    }
+    cached = new Map<number, Map<string, StoredTuple>>();
+    for (const [relKey, rows] of Object.entries(extRelations)) {
+      const relId = Number(relKey);
+      const byPk = new Map<string, StoredTuple>();
+      for (const row of rows) {
+        byPk.set(row.primaryKey, row);
+      }
+      cached.set(relId, byPk);
+    }
+    this.#externalRelIndexCache.set(extRelations, cached);
+    return cached;
+  }
+
+  /**
+   * Returns a cached full-space `VmLatticeConfig` when label cardinality is
+   * bounded (`<= 64` confidentiality classes and `<= 128` integrity records),
+   * avoiding per-tuple lattice reconstruction across multi-thousand-row scans.
+   */
+  #getSmallSpaceLattice(): VmLatticeConfig | undefined {
+    const confInterner = this.#cfcEngine.confInterner;
+    const integTable = this.#cfcEngine.integTable;
+    const dataClasses = confInterner.dataClassIds;
+    const integSize = integTable.recordCount;
+    if (dataClasses.length > 32 || integSize > 128) {
+      return undefined;
+    }
+    const prev = this.#cachedSmallLattice;
+    if (
+      prev !== undefined &&
+      prev.confSize === dataClasses.length &&
+      prev.integSize === integSize
+    ) {
+      return prev.config;
+    }
+    const closedSet = new Set<ConfClassId>(dataClasses);
+    const closedList = [...dataClasses];
+    for (let i = 0; i < closedList.length; i++) {
+      if (closedList[i] === PUBLIC_CONF_ID) continue;
+      for (let j = 0; j < i; j++) {
+        if (closedList[j] === PUBLIC_CONF_ID) continue;
+        const joined = confInterner.joinConf(closedList[i], closedList[j]);
+        if (!closedSet.has(joined)) {
+          closedSet.add(joined);
+          closedList.push(joined);
+        }
+      }
+    }
+    const confJoins: [ConfClassId, ConfClassId, ConfClassId][] = [];
+    const confFlows: [ConfClassId, ConfClassId, boolean][] = [];
+    for (const a of closedList) {
+      for (const b of closedList) {
+        confJoins.push([a, b, confInterner.joinConf(a, b)]);
+        confFlows.push([a, b, confInterner.canFlowStructural(a, b)]);
+      }
+    }
+    const integMeets: [IntegRecordId, IntegRecordId, IntegRecordId][] = [];
+    for (let a = 0; a < integSize; a++) {
+      for (let b = 0; b < integSize; b++) {
+        integMeets.push([a, b, integTable.meetBranchPc(a, b)]);
+      }
+    }
+    const config: VmLatticeConfig = { confJoins, confFlows, integMeets };
+    this.#cachedSmallLattice = {
+      confSize: confInterner.dataClassIds.length,
+      integSize,
+      config,
+    };
+    return config;
   }
 
   /** Helper returning `header.derivedConfId ⊔ header.shapeConfId ⊔ linkCarried`. */
@@ -3728,7 +5879,7 @@ export class DemandIvmEngine {
     return { ...logical, encodedBytes: encodeBinaryTuple(logical) };
   }
 
-  /** Helper loading right-hand statement matches across shared and user partitions. */
+  /** Helper loading right-hand statement matches across external, shared, and user partitions. */
   #loadStatementMatches(
     statementRelationId: RelationId,
     targetHandleId: string,
@@ -3736,6 +5887,7 @@ export class DemandIvmEngine {
     counters?: WorkCounters,
     explicitTargetSlot?: SlotId,
     targetKind?: RelationSchema["columns"][number]["kind"],
+    externalRelations?: Readonly<Record<number, readonly StoredTuple[]>>,
   ): StoredTuple[] {
     const matchesTarget = (t: StoredTuple): boolean => {
       if (explicitTargetSlot === undefined) {
@@ -3746,6 +5898,18 @@ export class DemandIvmEngine {
         ? val.handleId === targetHandleId
         : val === targetHandleId;
     };
+
+    const ext = externalRelations?.[statementRelationId];
+    if (ext !== undefined) {
+      const slot = explicitTargetSlot ?? 1;
+      return ext.filter((t) => {
+        const val = t.values[slot];
+        return isCapabilityRef(val)
+          ? val.handleId === targetHandleId
+          : val === targetHandleId;
+      });
+    }
+
     const shared = targetKind !== undefined && targetKind !== "cap"
       ? this.#store
         .scanRelation(statementRelationId, { counters })
@@ -3792,14 +5956,10 @@ export class DemandIvmEngine {
     const op = view.opById.get(opId);
     if (op === undefined) return [];
     if (op.kind === "scan") {
-      // Only tuples residing strictly in userPartitionDid (not shared).
-      const all = this.#store.scanRelation(op.relationId, {
-        includeUserPartitionDid: userPartitionDid,
-      });
-      const sharedSet = new Set(
-        this.#store.scanRelation(op.relationId).map((t) => t.primaryKey),
+      return this.#collectUserPartitionRowsForRelation(
+        op.relationId,
+        userPartitionDid,
       );
-      return all.filter((t) => !sharedSet.has(t.primaryKey));
     }
     if (op.kind === "filter") {
       const inputRows = this.#collectUserPartitionRowsForOperator(
@@ -3811,7 +5971,11 @@ export class DemandIvmEngine {
       for (const t of inputRows) {
         const res = this.#evalPredicate(view, op, t);
         if (res.ok && res.passed) {
-          out.push(t);
+          out.push(
+            res.extraConfId === PUBLIC_CONF_ID
+              ? t
+              : this.#withJoinedDerivedConf(t, res.extraConfId),
+          );
         }
       }
       return out;
@@ -3901,6 +6065,14 @@ export class DemandIvmEngine {
   ): number {
     let minExpiry = Infinity;
     const interner = this.#cfcEngine.confInterner;
+    const visitTuple = (tuple: StoredTuple): void => {
+      const exp = this.#tupleMinExpiry(
+        tuple,
+        interner.coarseExpiryBucketSec(this.#rowEffectiveConf(tuple)),
+      );
+      if (exp < minExpiry) minExpiry = exp;
+    };
+
     for (const op of view.topoOrder) {
       const state = mat.operatorStates.get(op.operatorId);
       if (state === undefined) continue;
@@ -3910,15 +6082,29 @@ export class DemandIvmEngine {
         state.kind === "map_project"
       ) {
         for (const tuple of state.rows.values()) {
-          minExpiry = Math.min(
-            minExpiry,
-            this.#tupleMinExpiry(
-              tuple,
-              interner.coarseExpiryBucketSec(
-                this.#rowEffectiveConf(tuple),
-              ),
-            ),
-          );
+          visitTuple(tuple);
+        }
+      } else if (state.kind === "inner_join") {
+        for (const tuple of state.state.outputRows.values()) {
+          visitTuple(tuple);
+        }
+      } else if (state.kind === "left_join") {
+        for (const tuple of state.state.left.rowsByPk.values()) {
+          visitTuple(tuple);
+        }
+        for (const tuple of state.state.right.rowsByPk.values()) {
+          visitTuple(tuple);
+        }
+      } else if (state.kind === "left_aspect_join") {
+        for (const tuple of state.state.leftRows.values()) {
+          visitTuple(tuple);
+        }
+      } else if (state.kind === "distinct") {
+        for (const entry of state.keys.values()) {
+          for (const confId of entry.strata.keys()) {
+            const c = interner.coarseExpiryBucketSec(confId);
+            if (c < minExpiry) minExpiry = c;
+          }
         }
       } else if (state.kind === "aggregate") {
         for (const group of state.groups.values()) {
@@ -3948,9 +6134,23 @@ export class DemandIvmEngine {
     return minSec;
   }
 
-  /** Helper resolving the effective `SkipPolicy` for `view`. */
+  /** Helper resolving the effective `SkipPolicy` across all bound relations of `view`. */
   #resolveSkipPolicy(view: ViewRecord): SkipPolicy {
-    for (const relId of view.boundRelations) {
+    return this.#resolveRelationsSkipPolicy(view, view.boundRelations);
+  }
+
+  /** Helper resolving the effective `SkipPolicy` for an operator's source relations. */
+  #resolveSubgraphSkipPolicy(view: ViewRecord, opId: string): SkipPolicy {
+    const rels = view.sourceRelationsByOp.get(opId) ?? view.boundRelations;
+    return this.#resolveRelationsSkipPolicy(view, rels);
+  }
+
+  /** Helper resolving `SkipPolicy` across a subset of relation IDs. */
+  #resolveRelationsSkipPolicy(
+    view: ViewRecord,
+    relations: readonly RelationId[],
+  ): SkipPolicy {
+    for (const relId of relations) {
       const override = view.def.skipPolicies?.[relId];
       if (override !== undefined) {
         if (override === "forbidden") return "forbidden";
@@ -3960,13 +6160,19 @@ export class DemandIvmEngine {
         return "forbidden";
       }
     }
-    return view.boundRelations.length > 0 ? "audited" : "forbidden";
+    return relations.length > 0 ? "audited" : "forbidden";
   }
 
-  /** Helper resolving `SkipPolicy` for one relation from `InMemoryTupleStore`. */
+  /** Helper resolving `SkipPolicy` for one relation from `TupleStore`. */
   #resolveRelationSkipPolicy(relationId: RelationId): SkipPolicy {
     if (this.#store instanceof InMemoryTupleStore) {
       return this.#store.schemaOf(relationId)?.skipPolicy ?? "forbidden";
+    }
+    if (hasRegisteredSchemasMethod(this.#store)) {
+      const schema = this.#store
+        .registeredSchemas()
+        .find((s) => s.relationId === relationId);
+      return schema?.skipPolicy ?? "forbidden";
     }
     return "forbidden";
   }
@@ -4001,14 +6207,20 @@ export class DemandIvmEngine {
     }|${boundary.boundaryProfileId}|${rowModeOverride ?? "default"}`;
   }
 
-  /** Helper building a cache key for `Parked` viewer cache entries. */
+  /** Helper building a cache key for `Maintained` / `Parked` viewer cache entries. */
   #viewerResultCacheKey(
     viewerKey: string,
     options: ViewPullOptions,
+    paramKey = "",
   ): string {
+    const acceptKey = options.acceptFilters !== undefined
+      ? JSON.stringify(options.acceptFilters)
+      : "";
     return `${viewerKey}|${
       options.viewerTzBucket ?? "UTC"
-    }|${options.actorContext.viewerEpoch}|${options.actorContext.grantEpoch}`;
+    }|${options.actorContext.viewerEpoch}|${options.actorContext.grantEpoch}|${
+      options.lookupKey ?? ""
+    }|${acceptKey}|${paramKey}`;
   }
 }
 

@@ -52,6 +52,16 @@ pub fn collect_chars(s: &str) -> Vec<char> {
     out
 }
 
+/// Builds an owned `String` from a `char` slice without duplicating UTF-8 encoding loops.
+#[inline(never)]
+pub fn chars_to_string(chars: &[char]) -> String {
+    let mut out = String::new();
+    for &c in chars {
+        out.push(c);
+    }
+    out
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -69,7 +79,7 @@ impl CapRight {
             1 => Ok(Self::Read),
             2 => Ok(Self::Write),
             3 => Ok(Self::Stream),
-            _ => Err(CodecError("invalid capability right tag")),
+            _ => Err(CodecError),
         }
     }
 
@@ -219,7 +229,7 @@ impl SsaValueType {
             9 => Ok(Self::CapWrite),
             10 => Ok(Self::CapStream),
             11 => Ok(Self::Tuple),
-            _ => Err(CodecError("invalid SsaValueType tag")),
+            _ => Err(CodecError),
         }
     }
 
@@ -263,7 +273,7 @@ impl FunctionRole {
         match v {
             0 => Ok(Self::Kernel),
             1 => Ok(Self::Handler),
-            _ => Err(CodecError("invalid FunctionRole tag")),
+            _ => Err(CodecError),
         }
     }
 }
@@ -276,140 +286,261 @@ pub struct SlotWrite {
 }
 
 #[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SsaOp {
+    ConstNull = 0,
+    ConstBool = 1,
+    ConstI64 = 2,
+    ConstF64 = 3,
+    ConstUtf8 = 4,
+    LoadArg = 5,
+    AddI64 = 6,
+    SubI64 = 7,
+    MulI64 = 8,
+    DivI64 = 9,
+    AddF64 = 10,
+    SubF64 = 11,
+    MulF64 = 12,
+    DivF64 = 13,
+    Eq = 14,
+    LtI64 = 15,
+    LeI64 = 16,
+    AndBool = 17,
+    OrBool = 18,
+    NotBool = 19,
+    StrConcat = 20,
+    StrLenUtf16 = 21,
+    StrSliceUtf16 = 22,
+    RegexExtract = 23,
+    CapEq = 24,
+    CapNarrow = 25,
+    SeededRandU64 = 26,
+    TupleGet = 27,
+    ReadTuple = 28,
+    WriteTuple = 29,
+    DeleteTuple = 30,
+    StageOutbox = 31,
+    PcPush = 32,
+    PcPop = 33,
+    Select = 34,
+    BranchIfNot = 35,
+    Ret = 36,
+    TupleExists = 37,
+    TupleSlotIsNull = 38,
+    ArgIsNull = 39,
+    AssertTrue = 40,
+    StrTrim = 41,
+    StrToLower = 42,
+    I64ToUtf8 = 43,
+    Utf8ToI64 = 44,
+    RegexExtractAll = 45,
+    StrSplitCount = 46,
+    StrSplitAt = 47,
+    MintCap = 49,
+    CapHandleId = 50,
+    CapTargetSpace = 51,
+    MakeTuple = 52,
+    RemI64 = 53,
+    LtF64 = 54,
+    LeF64 = 55,
+    I64ToF64 = 56,
+    F64ToI64 = 57,
+    RegexMatch = 58,
+    StrGraphemeCount = 59,
+    StrGraphemeAt = 60,
+    StrCodepointSlice = 61,
+    StrIndexOf = 62,
+    StrReplaceAll = 63,
+    RelationKeys = 64,
+    TupleAuthorDid = 65,
+    CallerHasClearance = 66,
+}
+
+impl SsaOp {
+    #[inline(never)]
+    pub fn from_u8(v: u8) -> Result<Self, CodecError> {
+        const TABLE: [Option<SsaOp>; 67] = [
+            Some(SsaOp::ConstNull),
+            Some(SsaOp::ConstBool),
+            Some(SsaOp::ConstI64),
+            Some(SsaOp::ConstF64),
+            Some(SsaOp::ConstUtf8),
+            Some(SsaOp::LoadArg),
+            Some(SsaOp::AddI64),
+            Some(SsaOp::SubI64),
+            Some(SsaOp::MulI64),
+            Some(SsaOp::DivI64),
+            Some(SsaOp::AddF64),
+            Some(SsaOp::SubF64),
+            Some(SsaOp::MulF64),
+            Some(SsaOp::DivF64),
+            Some(SsaOp::Eq),
+            Some(SsaOp::LtI64),
+            Some(SsaOp::LeI64),
+            Some(SsaOp::AndBool),
+            Some(SsaOp::OrBool),
+            Some(SsaOp::NotBool),
+            Some(SsaOp::StrConcat),
+            Some(SsaOp::StrLenUtf16),
+            Some(SsaOp::StrSliceUtf16),
+            Some(SsaOp::RegexExtract),
+            Some(SsaOp::CapEq),
+            Some(SsaOp::CapNarrow),
+            Some(SsaOp::SeededRandU64),
+            Some(SsaOp::TupleGet),
+            Some(SsaOp::ReadTuple),
+            Some(SsaOp::WriteTuple),
+            Some(SsaOp::DeleteTuple),
+            Some(SsaOp::StageOutbox),
+            Some(SsaOp::PcPush),
+            Some(SsaOp::PcPop),
+            Some(SsaOp::Select),
+            Some(SsaOp::BranchIfNot),
+            Some(SsaOp::Ret),
+            Some(SsaOp::TupleExists),
+            Some(SsaOp::TupleSlotIsNull),
+            Some(SsaOp::ArgIsNull),
+            Some(SsaOp::AssertTrue),
+            Some(SsaOp::StrTrim),
+            Some(SsaOp::StrToLower),
+            Some(SsaOp::I64ToUtf8),
+            Some(SsaOp::Utf8ToI64),
+            Some(SsaOp::RegexExtractAll),
+            Some(SsaOp::StrSplitCount),
+            Some(SsaOp::StrSplitAt),
+            None, // 48 retired
+            Some(SsaOp::MintCap),
+            Some(SsaOp::CapHandleId),
+            Some(SsaOp::CapTargetSpace),
+            Some(SsaOp::MakeTuple),
+            Some(SsaOp::RemI64),
+            Some(SsaOp::LtF64),
+            Some(SsaOp::LeF64),
+            Some(SsaOp::I64ToF64),
+            Some(SsaOp::F64ToI64),
+            Some(SsaOp::RegexMatch),
+            Some(SsaOp::StrGraphemeCount),
+            Some(SsaOp::StrGraphemeAt),
+            Some(SsaOp::StrCodepointSlice),
+            Some(SsaOp::StrIndexOf),
+            Some(SsaOp::StrReplaceAll),
+            Some(SsaOp::RelationKeys),
+            Some(SsaOp::TupleAuthorDid),
+            Some(SsaOp::CallerHasClearance),
+        ];
+        TABLE.get(v as usize).and_then(|o| *o).ok_or(CodecError)
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, PartialEq)]
-pub enum SsaInstruction {
-    ConstNull { dst: u32 },
-    ConstBool { dst: u32, value: bool },
-    ConstI64 { dst: u32, value: i64 },
-    ConstF64 { dst: u32, value: f64 },
-    ConstUtf8 { dst: u32, value: String },
-    LoadArg { dst: u32, arg_index: u32, expected_type: SsaValueType },
-    AddI64 { dst: u32, lhs: u32, rhs: u32 },
-    SubI64 { dst: u32, lhs: u32, rhs: u32 },
-    MulI64 { dst: u32, lhs: u32, rhs: u32 },
-    DivI64 { dst: u32, lhs: u32, rhs: u32 },
-    AddF64 { dst: u32, lhs: u32, rhs: u32 },
-    SubF64 { dst: u32, lhs: u32, rhs: u32 },
-    MulF64 { dst: u32, lhs: u32, rhs: u32 },
-    DivF64 { dst: u32, lhs: u32, rhs: u32 },
-    Eq { dst: u32, lhs: u32, rhs: u32 },
-    LtI64 { dst: u32, lhs: u32, rhs: u32 },
-    LeI64 { dst: u32, lhs: u32, rhs: u32 },
-    AndBool { dst: u32, lhs: u32, rhs: u32 },
-    OrBool { dst: u32, lhs: u32, rhs: u32 },
-    NotBool { dst: u32, src: u32 },
-    StrConcat { dst: u32, lhs: u32, rhs: u32 },
-    StrLenUtf16 { dst: u32, src: u32 },
-    StrSliceUtf16 { dst: u32, src: u32, start: u32, end: u32 },
-    RegexExtract { dst: u32, src: u32, pattern: String },
-    CapEq { dst: u32, lhs: u32, rhs: u32 },
-    CapNarrow { dst: u32, src: u32, target_right: CapRight },
-    SeededRandU64 { dst: u32, domain_tag: String },
-    TupleGet { dst: u32, tuple_reg: u32, slot_id: u16, expected_type: SsaValueType },
-    ReadTuple { dst: u32, relation_id: u32, key_reg: u32 },
-    WriteTuple {
-        relation_id: u32,
-        key_reg: u32,
-        slot_values: Vec<SlotWrite>,
-        target_max_conf_id: u32,
-    },
-    DeleteTuple {
-        relation_id: u32,
-        key_reg: u32,
-        target_max_conf_id: u32,
-    },
-    StageOutbox {
-        sink_name: String,
-        destination_reg: u32,
-        payload_reg: u32,
-        idempotency_key_reg: u32,
-        target_max_conf_id: u32,
-    },
-    PcPush { cond_reg: u32 },
-    PcPop,
-    Select {
-        dst: u32,
-        cond_reg: u32,
-        when_true_reg: u32,
-        when_false_reg: u32,
-    },
-    BranchIfNot { cond_reg: u32, target_pc: u32 },
-    Ret { src: u32 },
-    TupleExists {
-        dst: u32,
-        relation_id: u32,
-        key_reg: u32,
-    },
-    TupleSlotIsNull {
-        dst: u32,
-        tuple_reg: u32,
-        slot_id: u16,
-    },
-    ArgIsNull {
-        dst: u32,
-        arg_index: u32,
-    },
-    AssertTrue {
-        cond_reg: u32,
-        error_code: String,
-        message: String,
-    },
-    StrTrim {
-        dst: u32,
-        src: u32,
-    },
-    StrToLower {
-        dst: u32,
-        src: u32,
-    },
-    I64ToUtf8 {
-        dst: u32,
-        src: u32,
-    },
-    Utf8ToI64 {
-        dst: u32,
-        src: u32,
-    },
-    RegexExtractAll {
-        dst: u32,
-        src: u32,
-        pattern: String,
-    },
-    StrSplitCount {
-        dst: u32,
-        src: u32,
-        sep: String,
-    },
-    StrSplitAt {
-        dst: u32,
-        src: u32,
-        sep: String,
-        index_reg: u32,
-    },
-    IsSingleEmoji {
-        dst: u32,
-        src: u32,
-    },
-    MintCap {
-        dst: u32,
-        target_space_reg: u32,
-        domain_tag: String,
-        right: CapRight,
-    },
-    CapHandleId {
-        dst: u32,
-        src: u32,
-    },
-    CapTargetSpace {
-        dst: u32,
-        src: u32,
-    },
-    MakeTuple {
-        dst: u32,
-        relation_id: u32,
-        key_reg: u32,
-        slot_values: Vec<SlotWrite>,
-    },
+pub enum InstExtra {
+    None,
+    I64(i64),
+    F64(f64),
+    Str(String),
+    StrPair(String, String),
+    Slots(Vec<SlotWrite>),
+}
+
+impl InstExtra {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Str(s) => s.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn as_str_pair(&self) -> (&str, &str) {
+        match self {
+            Self::StrPair(a, b) => (a.as_str(), b.as_str()),
+            _ => ("", ""),
+        }
+    }
+
+    pub fn as_slots(&self) -> &[SlotWrite] {
+        match self {
+            Self::Slots(s) => s.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn as_i64(&self) -> i64 {
+        match self {
+            Self::I64(v) => *v,
+            _ => 0,
+        }
+    }
+
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            Self::F64(v) => *v,
+            _ => 0.0,
+        }
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub struct SsaInstruction {
+    pub op: SsaOp,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub ty: SsaValueType,
+    pub right: CapRight,
+    pub extra: InstExtra,
+}
+
+impl SsaInstruction {
+    pub const fn empty(op: SsaOp) -> Self {
+        Self {
+            op,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            ty: SsaValueType::Null,
+            right: CapRight::Compare,
+            extra: InstExtra::None,
+        }
+    }
+
+    pub fn op1(op: SsaOp, a: u32) -> Self {
+        Self {
+            a,
+            ..Self::empty(op)
+        }
+    }
+
+    pub fn op2(op: SsaOp, a: u32, b: u32) -> Self {
+        Self {
+            a,
+            b,
+            ..Self::empty(op)
+        }
+    }
+
+    pub fn op3(op: SsaOp, a: u32, b: u32, c: u32) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            ..Self::empty(op)
+        }
+    }
+
+    pub fn op4(op: SsaOp, a: u32, b: u32, c: u32, d: u32) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            d,
+            ..Self::empty(op)
+        }
+    }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -427,8 +558,14 @@ pub struct TypedSsaFunction {
 }
 
 #[cfg_attr(test, derive(Debug))]
-#[derive(Clone, PartialEq)]
-pub struct CodecError(pub &'static str);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CodecError;
+
+impl CodecError {
+    pub const fn message(self) -> &'static str {
+        "binary wire codec error"
+    }
+}
 
 pub struct ByteWriter {
     buf: Vec<u8>,
@@ -439,8 +576,10 @@ impl ByteWriter {
         Self { buf: Vec::new() }
     }
 
-    pub fn with_capacity(_cap: usize) -> Self {
-        Self { buf: Vec::new() }
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -522,50 +661,41 @@ impl<'a> ByteReader<'a> {
         self.pos >= self.bytes.len()
     }
 
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
     pub fn at(bytes: &'a [u8], pos: usize) -> Result<Self, CodecError> {
         if pos > bytes.len() {
-            return Err(CodecError("offset out of bounds"));
+            return Err(CodecError);
         }
         Ok(Self { bytes, pos })
     }
 
     #[inline(never)]
     pub fn read_u8(&mut self) -> Result<u8, CodecError> {
-        let b = self
-            .bytes
-            .get(self.pos)
-            .copied()
-            .ok_or(CodecError("unexpected EOF reading u8"))?;
+        let b = self.bytes.get(self.pos).copied().ok_or(CodecError)?;
         self.pos += 1;
         Ok(b)
     }
 
     #[inline(never)]
     pub fn read_u16(&mut self) -> Result<u16, CodecError> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 2)
-            .ok_or(CodecError("unexpected EOF reading u16"))?;
+        let slice = self.bytes.get(self.pos..self.pos + 2).ok_or(CodecError)?;
         self.pos += 2;
         Ok(u16::from_le_bytes([slice[0], slice[1]]))
     }
 
     #[inline(never)]
     pub fn read_u32(&mut self) -> Result<u32, CodecError> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or(CodecError("unexpected EOF reading u32"))?;
+        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or(CodecError)?;
         self.pos += 4;
         Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
     }
 
     #[inline(never)]
     pub fn read_u64(&mut self) -> Result<u64, CodecError> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 8)
-            .ok_or(CodecError("unexpected EOF reading u64"))?;
+        let slice = self.bytes.get(self.pos..self.pos + 8).ok_or(CodecError)?;
         self.pos += 8;
         Ok(u64::from_le_bytes([
             slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -578,10 +708,7 @@ impl<'a> ByteReader<'a> {
     }
 
     pub fn read_i128(&mut self) -> Result<i128, CodecError> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 16)
-            .ok_or(CodecError("unexpected EOF reading i128"))?;
+        let slice = self.bytes.get(self.pos..self.pos + 16).ok_or(CodecError)?;
         self.pos += 16;
         let mut arr = [0u8; 16];
         arr.copy_from_slice(slice);
@@ -597,10 +724,7 @@ impl<'a> ByteReader<'a> {
     #[inline(never)]
     pub fn read_bytes(&mut self) -> Result<Vec<u8>, CodecError> {
         let len = self.read_u32()? as usize;
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + len)
-            .ok_or(CodecError("unexpected EOF reading bytes"))?;
+        let slice = self.bytes.get(self.pos..self.pos + len).ok_or(CodecError)?;
         self.pos += len;
         Ok(slice.to_vec())
     }
@@ -608,7 +732,7 @@ impl<'a> ByteReader<'a> {
     #[inline(never)]
     pub fn read_str(&mut self) -> Result<String, CodecError> {
         let raw = self.read_bytes()?;
-        String::from_utf8(raw).map_err(|_| CodecError("invalid UTF-8 string"))
+        String::from_utf8(raw).map_err(|_| CodecError)
     }
 }
 
@@ -641,7 +765,7 @@ fn read_cap_payload(r: &mut ByteReader<'_>) -> Result<CapabilityRef, CodecError>
     } else if has_grant == 0 {
         None
     } else {
-        return Err(CodecError("invalid capability grant flag"));
+        return Err(CodecError);
     };
     Ok(CapabilityRef {
         right,
@@ -655,13 +779,11 @@ fn read_cap_payload(r: &mut ByteReader<'_>) -> Result<CapabilityRef, CodecError>
 
 /// Encodes a `StoredTuple` into the `CFT1` binary format with a 64-byte header,
 /// 16-byte-per-slot directory, variable payload arena, and metadata trailer.
+#[cold]
 #[inline(never)]
 pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
-    if tuple.slots.len() != tuple.values.len() {
-        return Err(CodecError("tuple slots and values length mismatch"));
-    }
-    if tuple.slots.len() > u16::MAX as usize {
-        return Err(CodecError("tuple exceeds max slot count"));
+    if tuple.slots.len() != tuple.values.len() || tuple.slots.len() > u16::MAX as usize {
+        return Err(CodecError);
     }
     let slot_count = tuple.slots.len();
     let dir_bytes = slot_count * TUPLE_SLOT_ENTRY_BYTES;
@@ -737,7 +859,7 @@ pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
         let payload_offset_or_inline: u32 = if needs_arena {
             let offset = w.len();
             if offset > 0x00FF_FFFF {
-                return Err(CodecError("tuple payload exceeds 24-bit offset space"));
+                return Err(CodecError);
             }
             if has_seq_hi16 {
                 w.write_u16(((meta.last_slot_write_seq >> 32) & 0xFFFF) as u16);
@@ -766,11 +888,15 @@ pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
         };
 
         let entry_pos = dir_start + idx * TUPLE_SLOT_ENTRY_BYTES;
-        let tag_flags_and_offset =
-            ((tag as u32) << 28) | ((flags as u32) << 24) | (payload_offset_or_inline & 0x00FF_FFFF);
+        let tag_flags_and_offset = ((tag as u32) << 28)
+            | ((flags as u32) << 24)
+            | (payload_offset_or_inline & 0x00FF_FFFF);
         w.patch_u32(entry_pos, meta.conf_id);
         w.patch_u32(entry_pos + 4, meta.integ_id);
-        w.patch_u32(entry_pos + 8, (meta.last_slot_write_seq & 0xFFFF_FFFF) as u32);
+        w.patch_u32(
+            entry_pos + 8,
+            (meta.last_slot_write_seq & 0xFFFF_FFFF) as u32,
+        );
         w.patch_u32(entry_pos + 12, tag_flags_and_offset);
     }
 
@@ -791,19 +917,16 @@ pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
 /// without scanning preceding variable-length fields.
 #[inline(never)]
 pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTupleSlot, CodecError> {
-    if bytes.len() < TUPLE_HEADER_BYTES {
-        return Err(CodecError("tuple buffer shorter than 64-byte header"));
-    }
-    if &bytes[0..4] != TUPLE_MAGIC {
-        return Err(CodecError("invalid tuple magic header"));
+    if bytes.len() < TUPLE_HEADER_BYTES || &bytes[0..4] != TUPLE_MAGIC {
+        return Err(CodecError);
     }
     let slot_count = u16::from_le_bytes([bytes[12], bytes[13]]);
     if slot_id >= slot_count {
-        return Err(CodecError("slot_id out of bounds"));
+        return Err(CodecError);
     }
     let dir_off = TUPLE_HEADER_BYTES + (slot_id as usize) * TUPLE_SLOT_ENTRY_BYTES;
     if dir_off + TUPLE_SLOT_ENTRY_BYTES > bytes.len() {
-        return Err(CodecError("tuple directory truncated"));
+        return Err(CodecError);
     }
 
     let conf_id = u32::from_le_bytes([
@@ -837,8 +960,7 @@ pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTuple
 
     let has_seq_hi16 = (flags & FLAG_HAS_SEQ_HI16) != 0;
     let has_expiry = (flags & FLAG_HAS_EXPIRY) != 0;
-    let needs_arena =
-        has_seq_hi16 || has_expiry || (tag != TAG_NULL && tag != TAG_BOOL);
+    let needs_arena = has_seq_hi16 || has_expiry || (tag != TAG_NULL && tag != TAG_BOOL);
 
     let mut r = if needs_arena {
         ByteReader::at(bytes, offset_or_inline)?
@@ -861,7 +983,9 @@ pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTuple
 
     let value = match tag {
         TAG_NULL => ScalarValue::Null,
-        TAG_BOOL => ScalarValue::Bool((flags & FLAG_BOOL_TRUE) != 0 || (!needs_arena && offset_or_inline != 0)),
+        TAG_BOOL => ScalarValue::Bool(
+            (flags & FLAG_BOOL_TRUE) != 0 || (!needs_arena && offset_or_inline != 0),
+        ),
         TAG_I64 => ScalarValue::I64(r.read_i64()?),
         TAG_F64 => ScalarValue::F64(r.read_f64()?),
         TAG_DECIMAL128 => {
@@ -877,7 +1001,7 @@ pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTuple
         TAG_BYTES => ScalarValue::Bytes(r.read_bytes()?),
         TAG_CAP => ScalarValue::Cap(read_cap_payload(&mut r)?),
         TAG_CRDT_TEXT => ScalarValue::CrdtText(r.read_str()?),
-        _ => return Err(CodecError("unknown tuple slot tag")),
+        _ => return Err(CodecError),
     };
 
     Ok(DecodedTupleSlot {
@@ -893,13 +1017,11 @@ pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTuple
 }
 
 /// Decodes a complete `StoredTuple` from `CFT1` bytes.
+#[cold]
 #[inline(never)]
 pub fn decode_binary_tuple(bytes: &[u8]) -> Result<StoredTuple, CodecError> {
-    if bytes.len() < TUPLE_HEADER_BYTES {
-        return Err(CodecError("tuple buffer shorter than 64-byte header"));
-    }
-    if &bytes[0..4] != TUPLE_MAGIC {
-        return Err(CodecError("invalid tuple magic header"));
+    if bytes.len() < TUPLE_HEADER_BYTES || &bytes[0..4] != TUPLE_MAGIC {
+        return Err(CodecError);
     }
     let mut hr = ByteReader::at(bytes, 4)?;
     let relation_id = hr.read_u32()?;
@@ -1014,391 +1136,171 @@ pub fn encode_ssa_function(w: &mut ByteWriter, func: &TypedSsaFunction) {
     }
     w.write_u32(func.instructions.len() as u32);
     for inst in &func.instructions {
-        match inst {
-            SsaInstruction::ConstNull { dst } => {
-                w.write_u8(0);
-                w.write_u32(*dst);
+        w.write_u8(inst.op as u8);
+        match inst.op {
+            SsaOp::PcPop => {}
+            SsaOp::ConstNull | SsaOp::PcPush | SsaOp::Ret => {
+                w.write_u32(inst.a);
             }
-            SsaInstruction::ConstBool { dst, value } => {
-                w.write_u8(1);
-                w.write_u32(*dst);
-                w.write_u8(if *value { 1 } else { 0 });
+            SsaOp::ConstBool => {
+                w.write_u32(inst.a);
+                w.write_u8(if inst.b != 0 { 1 } else { 0 });
             }
-            SsaInstruction::ConstI64 { dst, value } => {
-                w.write_u8(2);
-                w.write_u32(*dst);
-                w.write_i64(*value);
+            SsaOp::ConstI64 => {
+                w.write_u32(inst.a);
+                w.write_i64(inst.extra.as_i64());
             }
-            SsaInstruction::ConstF64 { dst, value } => {
-                w.write_u8(3);
-                w.write_u32(*dst);
-                w.write_f64(*value);
+            SsaOp::ConstF64 => {
+                w.write_u32(inst.a);
+                w.write_f64(inst.extra.as_f64());
             }
-            SsaInstruction::ConstUtf8 { dst, value } => {
-                w.write_u8(4);
-                w.write_u32(*dst);
-                w.write_str(value);
+            SsaOp::ConstUtf8 | SsaOp::SeededRandU64 => {
+                w.write_u32(inst.a);
+                w.write_str(inst.extra.as_str());
             }
-            SsaInstruction::LoadArg {
-                dst,
-                arg_index,
-                expected_type,
-            } => {
-                w.write_u8(5);
-                w.write_u32(*dst);
-                w.write_u32(*arg_index);
-                w.write_u8(*expected_type as u8);
+            SsaOp::LoadArg => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u8(inst.ty as u8);
             }
-            SsaInstruction::AddI64 { dst, lhs, rhs } => {
-                w.write_u8(6);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::NotBool
+            | SsaOp::StrLenUtf16
+            | SsaOp::BranchIfNot
+            | SsaOp::ArgIsNull
+            | SsaOp::StrTrim
+            | SsaOp::StrToLower
+            | SsaOp::I64ToUtf8
+            | SsaOp::Utf8ToI64
+            | SsaOp::CapHandleId
+            | SsaOp::CapTargetSpace
+            | SsaOp::I64ToF64
+            | SsaOp::F64ToI64
+            | SsaOp::StrGraphemeCount
+            | SsaOp::CallerHasClearance => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
             }
-            SsaInstruction::SubI64 { dst, lhs, rhs } => {
-                w.write_u8(7);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::AddI64
+            | SsaOp::SubI64
+            | SsaOp::MulI64
+            | SsaOp::DivI64
+            | SsaOp::RemI64
+            | SsaOp::AddF64
+            | SsaOp::SubF64
+            | SsaOp::MulF64
+            | SsaOp::DivF64
+            | SsaOp::Eq
+            | SsaOp::LtI64
+            | SsaOp::LeI64
+            | SsaOp::LtF64
+            | SsaOp::LeF64
+            | SsaOp::AndBool
+            | SsaOp::OrBool
+            | SsaOp::StrConcat
+            | SsaOp::CapEq
+            | SsaOp::ReadTuple
+            | SsaOp::DeleteTuple
+            | SsaOp::TupleExists
+            | SsaOp::StrGraphemeAt
+            | SsaOp::StrIndexOf
+            | SsaOp::TupleAuthorDid => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u32(inst.c);
             }
-            SsaInstruction::MulI64 { dst, lhs, rhs } => {
-                w.write_u8(8);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::StrSliceUtf16
+            | SsaOp::Select
+            | SsaOp::StrCodepointSlice
+            | SsaOp::StrReplaceAll
+            | SsaOp::RelationKeys => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u32(inst.c);
+                w.write_u32(inst.d);
             }
-            SsaInstruction::DivI64 { dst, lhs, rhs } => {
-                w.write_u8(9);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::RegexExtract
+            | SsaOp::RegexExtractAll
+            | SsaOp::StrSplitCount
+            | SsaOp::RegexMatch => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_str(inst.extra.as_str());
             }
-            SsaInstruction::AddF64 { dst, lhs, rhs } => {
-                w.write_u8(10);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::StrSplitAt => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_str(inst.extra.as_str());
+                w.write_u32(inst.c);
             }
-            SsaInstruction::SubF64 { dst, lhs, rhs } => {
-                w.write_u8(11);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::CapNarrow => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u8(inst.right as u8);
             }
-            SsaInstruction::MulF64 { dst, lhs, rhs } => {
-                w.write_u8(12);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::TupleGet => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u16(inst.c as u16);
+                w.write_u8(inst.ty as u8);
             }
-            SsaInstruction::DivF64 { dst, lhs, rhs } => {
-                w.write_u8(13);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::TupleSlotIsNull => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u16(inst.c as u16);
             }
-            SsaInstruction::Eq { dst, lhs, rhs } => {
-                w.write_u8(14);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::WriteTuple => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                write_slot_writes(w, inst.extra.as_slots());
+                w.write_u32(inst.c);
             }
-            SsaInstruction::LtI64 { dst, lhs, rhs } => {
-                w.write_u8(15);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::StageOutbox => {
+                w.write_str(inst.extra.as_str());
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u32(inst.c);
+                w.write_u32(inst.d);
             }
-            SsaInstruction::LeI64 { dst, lhs, rhs } => {
-                w.write_u8(16);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::AssertTrue => {
+                let (code, msg) = inst.extra.as_str_pair();
+                w.write_u32(inst.a);
+                w.write_str(code);
+                w.write_str(msg);
             }
-            SsaInstruction::AndBool { dst, lhs, rhs } => {
-                w.write_u8(17);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
+            SsaOp::MintCap => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_str(inst.extra.as_str());
+                w.write_u8(inst.right as u8);
             }
-            SsaInstruction::OrBool { dst, lhs, rhs } => {
-                w.write_u8(18);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
-            }
-            SsaInstruction::NotBool { dst, src } => {
-                w.write_u8(19);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::StrConcat { dst, lhs, rhs } => {
-                w.write_u8(20);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
-            }
-            SsaInstruction::StrLenUtf16 { dst, src } => {
-                w.write_u8(21);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::StrSliceUtf16 {
-                dst,
-                src,
-                start,
-                end,
-            } => {
-                w.write_u8(22);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-                w.write_u32(*start);
-                w.write_u32(*end);
-            }
-            SsaInstruction::RegexExtract { dst, src, pattern } => {
-                w.write_u8(23);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-                w.write_str(pattern);
-            }
-            SsaInstruction::CapEq { dst, lhs, rhs } => {
-                w.write_u8(24);
-                w.write_u32(*dst);
-                w.write_u32(*lhs);
-                w.write_u32(*rhs);
-            }
-            SsaInstruction::CapNarrow {
-                dst,
-                src,
-                target_right,
-            } => {
-                w.write_u8(25);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-                w.write_u8(*target_right as u8);
-            }
-            SsaInstruction::SeededRandU64 { dst, domain_tag } => {
-                w.write_u8(26);
-                w.write_u32(*dst);
-                w.write_str(domain_tag);
-            }
-            SsaInstruction::TupleGet {
-                dst,
-                tuple_reg,
-                slot_id,
-                expected_type,
-            } => {
-                w.write_u8(27);
-                w.write_u32(*dst);
-                w.write_u32(*tuple_reg);
-                w.write_u16(*slot_id);
-                w.write_u8(*expected_type as u8);
-            }
-            SsaInstruction::ReadTuple {
-                dst,
-                relation_id,
-                key_reg,
-            } => {
-                w.write_u8(28);
-                w.write_u32(*dst);
-                w.write_u32(*relation_id);
-                w.write_u32(*key_reg);
-            }
-            SsaInstruction::WriteTuple {
-                relation_id,
-                key_reg,
-                slot_values,
-                target_max_conf_id,
-            } => {
-                w.write_u8(29);
-                w.write_u32(*relation_id);
-                w.write_u32(*key_reg);
-                write_slot_writes(w, slot_values);
-                w.write_u32(*target_max_conf_id);
-            }
-            SsaInstruction::DeleteTuple {
-                relation_id,
-                key_reg,
-                target_max_conf_id,
-            } => {
-                w.write_u8(30);
-                w.write_u32(*relation_id);
-                w.write_u32(*key_reg);
-                w.write_u32(*target_max_conf_id);
-            }
-            SsaInstruction::StageOutbox {
-                sink_name,
-                destination_reg,
-                payload_reg,
-                idempotency_key_reg,
-                target_max_conf_id,
-            } => {
-                w.write_u8(31);
-                w.write_str(sink_name);
-                w.write_u32(*destination_reg);
-                w.write_u32(*payload_reg);
-                w.write_u32(*idempotency_key_reg);
-                w.write_u32(*target_max_conf_id);
-            }
-            SsaInstruction::PcPush { cond_reg } => {
-                w.write_u8(32);
-                w.write_u32(*cond_reg);
-            }
-            SsaInstruction::PcPop => {
-                w.write_u8(33);
-            }
-            SsaInstruction::Select {
-                dst,
-                cond_reg,
-                when_true_reg,
-                when_false_reg,
-            } => {
-                w.write_u8(34);
-                w.write_u32(*dst);
-                w.write_u32(*cond_reg);
-                w.write_u32(*when_true_reg);
-                w.write_u32(*when_false_reg);
-            }
-            SsaInstruction::BranchIfNot {
-                cond_reg,
-                target_pc,
-            } => {
-                w.write_u8(35);
-                w.write_u32(*cond_reg);
-                w.write_u32(*target_pc);
-            }
-            SsaInstruction::Ret { src } => {
-                w.write_u8(36);
-                w.write_u32(*src);
-            }
-            SsaInstruction::TupleExists {
-                dst,
-                relation_id,
-                key_reg,
-            } => {
-                w.write_u8(37);
-                w.write_u32(*dst);
-                w.write_u32(*relation_id);
-                w.write_u32(*key_reg);
-            }
-            SsaInstruction::TupleSlotIsNull {
-                dst,
-                tuple_reg,
-                slot_id,
-            } => {
-                w.write_u8(38);
-                w.write_u32(*dst);
-                w.write_u32(*tuple_reg);
-                w.write_u16(*slot_id);
-            }
-            SsaInstruction::ArgIsNull { dst, arg_index } => {
-                w.write_u8(39);
-                w.write_u32(*dst);
-                w.write_u32(*arg_index);
-            }
-            SsaInstruction::AssertTrue {
-                cond_reg,
-                error_code,
-                message,
-            } => {
-                w.write_u8(40);
-                w.write_u32(*cond_reg);
-                w.write_str(error_code);
-                w.write_str(message);
-            }
-            SsaInstruction::StrTrim { dst, src } => {
-                w.write_u8(41);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::StrToLower { dst, src } => {
-                w.write_u8(42);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::I64ToUtf8 { dst, src } => {
-                w.write_u8(43);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::Utf8ToI64 { dst, src } => {
-                w.write_u8(44);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::RegexExtractAll { dst, src, pattern } => {
-                w.write_u8(45);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-                w.write_str(pattern);
-            }
-            SsaInstruction::StrSplitCount { dst, src, sep } => {
-                w.write_u8(46);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-                w.write_str(sep);
-            }
-            SsaInstruction::StrSplitAt {
-                dst,
-                src,
-                sep,
-                index_reg,
-            } => {
-                w.write_u8(47);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-                w.write_str(sep);
-                w.write_u32(*index_reg);
-            }
-            SsaInstruction::IsSingleEmoji { dst, src } => {
-                w.write_u8(48);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::MintCap {
-                dst,
-                target_space_reg,
-                domain_tag,
-                right,
-            } => {
-                w.write_u8(49);
-                w.write_u32(*dst);
-                w.write_u32(*target_space_reg);
-                w.write_str(domain_tag);
-                w.write_u8(*right as u8);
-            }
-            SsaInstruction::CapHandleId { dst, src } => {
-                w.write_u8(50);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::CapTargetSpace { dst, src } => {
-                w.write_u8(51);
-                w.write_u32(*dst);
-                w.write_u32(*src);
-            }
-            SsaInstruction::MakeTuple {
-                dst,
-                relation_id,
-                key_reg,
-                slot_values,
-            } => {
-                w.write_u8(52);
-                w.write_u32(*dst);
-                w.write_u32(*relation_id);
-                w.write_u32(*key_reg);
-                write_slot_writes(w, slot_values);
+            SsaOp::MakeTuple => {
+                w.write_u32(inst.a);
+                w.write_u32(inst.b);
+                w.write_u32(inst.c);
+                write_slot_writes(w, inst.extra.as_slots());
             }
         }
     }
 }
 
+#[cold]
 #[inline(never)]
-fn read_u32_vec(r: &mut ByteReader<'_>) -> Result<Vec<u32>, CodecError> {
+pub fn read_u32_vec(r: &mut ByteReader<'_>) -> Result<Vec<u32>, CodecError> {
     let count = r.read_u32()? as usize;
     let mut out = Vec::new();
     for _ in 0..count {
         out.push(r.read_u32()?);
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+pub fn read_str_vec(r: &mut ByteReader<'_>) -> Result<Vec<String>, CodecError> {
+    let count = r.read_u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(r.read_str()?);
     }
     Ok(out)
 }
@@ -1408,261 +1310,197 @@ fn push_inst(instructions: &mut Vec<SsaInstruction>, inst: SsaInstruction) {
     instructions.push(inst);
 }
 
+#[cold]
 #[inline(never)]
 fn decode_one_instruction(r: &mut ByteReader<'_>) -> Result<SsaInstruction, CodecError> {
-    let op = r.read_u8()?;
-    let inst = match op {
-        0 => SsaInstruction::ConstNull { dst: r.read_u32()? },
-        1 => SsaInstruction::ConstBool {
-            dst: r.read_u32()?,
-            value: r.read_u8()? != 0,
-        },
-        2 => SsaInstruction::ConstI64 {
-            dst: r.read_u32()?,
-            value: r.read_i64()?,
-        },
-        3 => SsaInstruction::ConstF64 {
-            dst: r.read_u32()?,
-            value: r.read_f64()?,
-        },
-        4 => SsaInstruction::ConstUtf8 {
-            dst: r.read_u32()?,
-            value: r.read_str()?,
-        },
-        5 => {
-            let (dst, arg_index) = read_2u32(r)?;
-            SsaInstruction::LoadArg {
-                dst,
-                arg_index,
-                expected_type: SsaValueType::from_u8(r.read_u8()?)?,
-            }
+    let op = SsaOp::from_u8(r.read_u8()?)?;
+    let mut a = 0u32;
+    let mut b = 0u32;
+    let mut c = 0u32;
+    let mut d = 0u32;
+    let mut ty = SsaValueType::Null;
+    let mut right = CapRight::Compare;
+    let extra = match op {
+        SsaOp::PcPop => InstExtra::None,
+        SsaOp::ConstNull | SsaOp::PcPush | SsaOp::Ret => {
+            a = r.read_u32()?;
+            InstExtra::None
         }
-        6..=18 | 20 | 24 => {
-            let (dst, lhs, rhs) = read_3u32(r)?;
-            match op {
-                6 => SsaInstruction::AddI64 { dst, lhs, rhs },
-                7 => SsaInstruction::SubI64 { dst, lhs, rhs },
-                8 => SsaInstruction::MulI64 { dst, lhs, rhs },
-                9 => SsaInstruction::DivI64 { dst, lhs, rhs },
-                10 => SsaInstruction::AddF64 { dst, lhs, rhs },
-                11 => SsaInstruction::SubF64 { dst, lhs, rhs },
-                12 => SsaInstruction::MulF64 { dst, lhs, rhs },
-                13 => SsaInstruction::DivF64 { dst, lhs, rhs },
-                14 => SsaInstruction::Eq { dst, lhs, rhs },
-                15 => SsaInstruction::LtI64 { dst, lhs, rhs },
-                16 => SsaInstruction::LeI64 { dst, lhs, rhs },
-                17 => SsaInstruction::AndBool { dst, lhs, rhs },
-                18 => SsaInstruction::OrBool { dst, lhs, rhs },
-                20 => SsaInstruction::StrConcat { dst, lhs, rhs },
-                _ => SsaInstruction::CapEq { dst, lhs, rhs },
-            }
+        SsaOp::ConstBool => {
+            a = r.read_u32()?;
+            b = u32::from(r.read_u8()? != 0);
+            InstExtra::None
         }
-        19 | 21 | 39 | 41..=44 | 48 | 50 | 51 => {
-            let (dst, src) = read_2u32(r)?;
-            match op {
-                19 => SsaInstruction::NotBool { dst, src },
-                21 => SsaInstruction::StrLenUtf16 { dst, src },
-                39 => SsaInstruction::ArgIsNull {
-                    dst,
-                    arg_index: src,
-                },
-                41 => SsaInstruction::StrTrim { dst, src },
-                42 => SsaInstruction::StrToLower { dst, src },
-                43 => SsaInstruction::I64ToUtf8 { dst, src },
-                44 => SsaInstruction::Utf8ToI64 { dst, src },
-                48 => SsaInstruction::IsSingleEmoji { dst, src },
-                50 => SsaInstruction::CapHandleId { dst, src },
-                _ => SsaInstruction::CapTargetSpace { dst, src },
-            }
+        SsaOp::ConstI64 => {
+            a = r.read_u32()?;
+            InstExtra::I64(r.read_i64()?)
         }
-        22 | 34 => {
-            let (a, b) = read_2u32(r)?;
-            let (c, d) = read_2u32(r)?;
-            if op == 22 {
-                SsaInstruction::StrSliceUtf16 {
-                    dst: a,
-                    src: b,
-                    start: c,
-                    end: d,
-                }
-            } else {
-                SsaInstruction::Select {
-                    dst: a,
-                    cond_reg: b,
-                    when_true_reg: c,
-                    when_false_reg: d,
-                }
-            }
+        SsaOp::ConstF64 => {
+            a = r.read_u32()?;
+            InstExtra::F64(r.read_f64()?)
         }
-        23 | 45 | 46 => {
-            let (dst, src) = read_2u32(r)?;
-            let s = r.read_str()?;
-            match op {
-                23 => SsaInstruction::RegexExtract {
-                    dst,
-                    src,
-                    pattern: s,
-                },
-                45 => SsaInstruction::RegexExtractAll {
-                    dst,
-                    src,
-                    pattern: s,
-                },
-                _ => SsaInstruction::StrSplitCount { dst, src, sep: s },
-            }
+        SsaOp::ConstUtf8 | SsaOp::SeededRandU64 => {
+            a = r.read_u32()?;
+            InstExtra::Str(r.read_str()?)
         }
-        25 => {
-            let (dst, src) = read_2u32(r)?;
-            SsaInstruction::CapNarrow {
-                dst,
-                src,
-                target_right: CapRight::from_u8(r.read_u8()?)?,
-            }
+        SsaOp::LoadArg => {
+            (a, b) = read_2u32(r)?;
+            ty = SsaValueType::from_u8(r.read_u8()?)?;
+            InstExtra::None
         }
-        26 => SsaInstruction::SeededRandU64 {
-            dst: r.read_u32()?,
-            domain_tag: r.read_str()?,
-        },
-        27 => {
-            let (dst, tuple_reg) = read_2u32(r)?;
-            SsaInstruction::TupleGet {
-                dst,
-                tuple_reg,
-                slot_id: r.read_u16()?,
-                expected_type: SsaValueType::from_u8(r.read_u8()?)?,
-            }
+        SsaOp::NotBool
+        | SsaOp::StrLenUtf16
+        | SsaOp::BranchIfNot
+        | SsaOp::ArgIsNull
+        | SsaOp::StrTrim
+        | SsaOp::StrToLower
+        | SsaOp::I64ToUtf8
+        | SsaOp::Utf8ToI64
+        | SsaOp::CapHandleId
+        | SsaOp::CapTargetSpace
+        | SsaOp::I64ToF64
+        | SsaOp::F64ToI64
+        | SsaOp::StrGraphemeCount
+        | SsaOp::CallerHasClearance => {
+            (a, b) = read_2u32(r)?;
+            InstExtra::None
         }
-        28 | 30 | 37 => {
-            let (a, b, c) = read_3u32(r)?;
-            match op {
-                28 => SsaInstruction::ReadTuple {
-                    dst: a,
-                    relation_id: b,
-                    key_reg: c,
-                },
-                30 => SsaInstruction::DeleteTuple {
-                    relation_id: a,
-                    key_reg: b,
-                    target_max_conf_id: c,
-                },
-                _ => SsaInstruction::TupleExists {
-                    dst: a,
-                    relation_id: b,
-                    key_reg: c,
-                },
-            }
+        SsaOp::AddI64
+        | SsaOp::SubI64
+        | SsaOp::MulI64
+        | SsaOp::DivI64
+        | SsaOp::RemI64
+        | SsaOp::AddF64
+        | SsaOp::SubF64
+        | SsaOp::MulF64
+        | SsaOp::DivF64
+        | SsaOp::Eq
+        | SsaOp::LtI64
+        | SsaOp::LeI64
+        | SsaOp::LtF64
+        | SsaOp::LeF64
+        | SsaOp::AndBool
+        | SsaOp::OrBool
+        | SsaOp::StrConcat
+        | SsaOp::CapEq
+        | SsaOp::ReadTuple
+        | SsaOp::DeleteTuple
+        | SsaOp::TupleExists
+        | SsaOp::StrGraphemeAt
+        | SsaOp::StrIndexOf
+        | SsaOp::TupleAuthorDid => {
+            (a, b, c) = read_3u32(r)?;
+            InstExtra::None
         }
-        29 => {
-            let (relation_id, key_reg) = read_2u32(r)?;
-            let slot_values = read_slot_writes(r)?;
-            SsaInstruction::WriteTuple {
-                relation_id,
-                key_reg,
-                slot_values,
-                target_max_conf_id: r.read_u32()?,
-            }
+        SsaOp::StrSliceUtf16
+        | SsaOp::Select
+        | SsaOp::StrCodepointSlice
+        | SsaOp::StrReplaceAll
+        | SsaOp::RelationKeys => {
+            (a, b) = read_2u32(r)?;
+            (c, d) = read_2u32(r)?;
+            InstExtra::None
         }
-        31 => {
-            let sink_name = r.read_str()?;
-            let (destination_reg, payload_reg, idempotency_key_reg) = read_3u32(r)?;
-            SsaInstruction::StageOutbox {
-                sink_name,
-                destination_reg,
-                payload_reg,
-                idempotency_key_reg,
-                target_max_conf_id: r.read_u32()?,
-            }
+        SsaOp::RegexExtract | SsaOp::RegexExtractAll | SsaOp::StrSplitCount | SsaOp::RegexMatch => {
+            (a, b) = read_2u32(r)?;
+            InstExtra::Str(r.read_str()?)
         }
-        32 => SsaInstruction::PcPush {
-            cond_reg: r.read_u32()?,
-        },
-        33 => SsaInstruction::PcPop,
-        35 => {
-            let (cond_reg, target_pc) = read_2u32(r)?;
-            SsaInstruction::BranchIfNot {
-                cond_reg,
-                target_pc,
-            }
+        SsaOp::StrSplitAt => {
+            (a, b) = read_2u32(r)?;
+            let sep = r.read_str()?;
+            c = r.read_u32()?;
+            InstExtra::Str(sep)
         }
-        36 => SsaInstruction::Ret { src: r.read_u32()? },
-        38 => {
-            let (dst, tuple_reg) = read_2u32(r)?;
-            SsaInstruction::TupleSlotIsNull {
-                dst,
-                tuple_reg,
-                slot_id: r.read_u16()?,
-            }
+        SsaOp::CapNarrow => {
+            (a, b) = read_2u32(r)?;
+            right = CapRight::from_u8(r.read_u8()?)?;
+            InstExtra::None
         }
-        40 => SsaInstruction::AssertTrue {
-            cond_reg: r.read_u32()?,
-            error_code: r.read_str()?,
-            message: r.read_str()?,
-        },
-        47 => {
-            let (dst, src) = read_2u32(r)?;
-            SsaInstruction::StrSplitAt {
-                dst,
-                src,
-                sep: r.read_str()?,
-                index_reg: r.read_u32()?,
-            }
+        SsaOp::TupleGet => {
+            (a, b) = read_2u32(r)?;
+            c = r.read_u16()? as u32;
+            ty = SsaValueType::from_u8(r.read_u8()?)?;
+            InstExtra::None
         }
-        49 => {
-            let (dst, target_space_reg) = read_2u32(r)?;
-            SsaInstruction::MintCap {
-                dst,
-                target_space_reg,
-                domain_tag: r.read_str()?,
-                right: CapRight::from_u8(r.read_u8()?)?,
-            }
+        SsaOp::TupleSlotIsNull => {
+            (a, b) = read_2u32(r)?;
+            c = r.read_u16()? as u32;
+            InstExtra::None
         }
-        52 => {
-            let (dst, relation_id, key_reg) = read_3u32(r)?;
-            SsaInstruction::MakeTuple {
-                dst,
-                relation_id,
-                key_reg,
-                slot_values: read_slot_writes(r)?,
-            }
+        SsaOp::WriteTuple => {
+            (a, b) = read_2u32(r)?;
+            let slots = read_slot_writes(r)?;
+            c = r.read_u32()?;
+            InstExtra::Slots(slots)
         }
-        _ => return Err(CodecError("unknown SSA instruction opcode")),
+        SsaOp::StageOutbox => {
+            let sink = r.read_str()?;
+            (a, b, c) = read_3u32(r)?;
+            d = r.read_u32()?;
+            InstExtra::Str(sink)
+        }
+        SsaOp::AssertTrue => {
+            a = r.read_u32()?;
+            let code = r.read_str()?;
+            let msg = r.read_str()?;
+            InstExtra::StrPair(code, msg)
+        }
+        SsaOp::MintCap => {
+            (a, b) = read_2u32(r)?;
+            let tag = r.read_str()?;
+            right = CapRight::from_u8(r.read_u8()?)?;
+            InstExtra::Str(tag)
+        }
+        SsaOp::MakeTuple => {
+            (a, b, c) = read_3u32(r)?;
+            InstExtra::Slots(read_slot_writes(r)?)
+        }
     };
-    Ok(inst)
+    Ok(SsaInstruction {
+        op,
+        a,
+        b,
+        c,
+        d,
+        ty,
+        right,
+        extra,
+    })
 }
 
 /// Decodes a `TypedSsaFunction` from the binary wire frame.
+#[cold]
 #[inline(never)]
 pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, CodecError> {
-    let name = r.read_str()?;
-    let role = FunctionRole::from_u8(r.read_u8()?)?;
+    let mut out = TypedSsaFunction {
+        name: String::new(),
+        role: FunctionRole::Kernel,
+        param_types: Vec::new(),
+        return_type: SsaValueType::Null,
+        register_count: 0,
+        max_fuel: 0,
+        declared_read_relations: Vec::new(),
+        declared_write_relations: Vec::new(),
+        instructions: Vec::new(),
+    };
+    out.name = r.read_str()?;
+    out.role = FunctionRole::from_u8(r.read_u8()?)?;
     let param_count = r.read_u32()? as usize;
-    let mut param_types = Vec::new();
     for _ in 0..param_count {
-        param_types.push(SsaValueType::from_u8(r.read_u8()?)?);
+        out.param_types.push(SsaValueType::from_u8(r.read_u8()?)?);
     }
-    let return_type = SsaValueType::from_u8(r.read_u8()?)?;
-    let register_count = r.read_u32()?;
-    let max_fuel = r.read_u32()?;
-    let declared_read_relations = read_u32_vec(r)?;
-    let declared_write_relations = read_u32_vec(r)?;
+    out.return_type = SsaValueType::from_u8(r.read_u8()?)?;
+    out.register_count = r.read_u32()?;
+    out.max_fuel = r.read_u32()?;
+    out.declared_read_relations = read_u32_vec(r)?;
+    out.declared_write_relations = read_u32_vec(r)?;
 
     let inst_count = r.read_u32()? as usize;
-    let mut instructions = Vec::new();
     for _ in 0..inst_count {
-        push_inst(&mut instructions, decode_one_instruction(r)?);
+        push_inst(&mut out.instructions, decode_one_instruction(r)?);
     }
 
-    Ok(TypedSsaFunction {
-        name,
-        role,
-        param_types,
-        return_type,
-        register_count,
-        max_fuel,
-        declared_read_relations,
-        declared_write_relations,
-        instructions,
-    })
+    Ok(out)
 }
 
 /// Encodes a `DecodedTupleSlot` result frame `[ok=1, conf, integ, seq, has_exp, exp?, tag, ...]`.
@@ -1750,7 +1588,7 @@ pub fn read_scalar_with_tag(r: &mut ByteReader<'_>, tag: u8) -> Result<ScalarVal
         TAG_BYTES => Ok(ScalarValue::Bytes(r.read_bytes()?)),
         TAG_CAP => Ok(ScalarValue::Cap(read_cap_payload(r)?)),
         TAG_CRDT_TEXT => Ok(ScalarValue::CrdtText(r.read_str()?)),
-        _ => Err(CodecError("invalid scalar value tag")),
+        _ => Err(CodecError),
     }
 }
 
@@ -1842,68 +1680,71 @@ mod tests {
             declared_read_relations: vec![1],
             declared_write_relations: vec![2],
             instructions: vec![
-                SsaInstruction::ArgIsNull {
-                    dst: 0,
-                    arg_index: 0,
+                SsaInstruction::op2(SsaOp::ArgIsNull, 0, 0),
+                SsaInstruction {
+                    extra: InstExtra::StrPair("ERR_CODE".to_string(), "bad arg".to_string()),
+                    ..SsaInstruction::op1(SsaOp::AssertTrue, 0)
                 },
-                SsaInstruction::AssertTrue {
-                    cond_reg: 0,
-                    error_code: "ERR_CODE".to_string(),
-                    message: "bad arg".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str("  Hello,World  ".to_string()),
+                    ..SsaInstruction::op1(SsaOp::ConstUtf8, 1)
                 },
-                SsaInstruction::ConstUtf8 {
-                    dst: 1,
-                    value: "  Hello,World  ".to_string(),
+                SsaInstruction::op2(SsaOp::StrTrim, 2, 1),
+                SsaInstruction::op2(SsaOp::StrToLower, 3, 2),
+                SsaInstruction {
+                    extra: InstExtra::Str(",".to_string()),
+                    ..SsaInstruction::op2(SsaOp::StrSplitCount, 4, 3)
                 },
-                SsaInstruction::StrTrim { dst: 2, src: 1 },
-                SsaInstruction::StrToLower { dst: 3, src: 2 },
-                SsaInstruction::StrSplitCount {
-                    dst: 4,
-                    src: 3,
-                    sep: ",".to_string(),
+                SsaInstruction::op2(SsaOp::I64ToUtf8, 5, 4),
+                SsaInstruction::op2(SsaOp::Utf8ToI64, 6, 5),
+                SsaInstruction {
+                    extra: InstExtra::Str(",".to_string()),
+                    ..SsaInstruction::op3(SsaOp::StrSplitAt, 7, 3, 6)
                 },
-                SsaInstruction::I64ToUtf8 { dst: 5, src: 4 },
-                SsaInstruction::Utf8ToI64 { dst: 6, src: 5 },
-                SsaInstruction::StrSplitAt {
-                    dst: 7,
-                    src: 3,
-                    sep: ",".to_string(),
-                    index_reg: 6,
+                SsaInstruction {
+                    extra: InstExtra::Str("[a-z]+".to_string()),
+                    ..SsaInstruction::op2(SsaOp::RegexExtractAll, 8, 3)
                 },
-                SsaInstruction::RegexExtractAll {
-                    dst: 8,
-                    src: 3,
-                    pattern: "[a-z]+".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str(r"\p{Extended_Pictographic}".to_string()),
+                    ..SsaInstruction::op2(SsaOp::RegexMatch, 9, 3)
                 },
-                SsaInstruction::IsSingleEmoji { dst: 9, src: 3 },
-                SsaInstruction::TupleExists {
-                    dst: 10,
-                    relation_id: 1,
-                    key_reg: 3,
-                },
-                SsaInstruction::MintCap {
-                    dst: 11,
-                    target_space_reg: 3,
-                    domain_tag: "msg".to_string(),
+                SsaInstruction::op3(SsaOp::TupleExists, 10, 1, 3),
+                SsaInstruction {
                     right: CapRight::Write,
+                    extra: InstExtra::Str("msg".to_string()),
+                    ..SsaInstruction::op2(SsaOp::MintCap, 11, 3)
                 },
-                SsaInstruction::CapHandleId { dst: 12, src: 11 },
-                SsaInstruction::CapTargetSpace { dst: 13, src: 11 },
-                SsaInstruction::MakeTuple {
-                    dst: 14,
-                    relation_id: 2,
-                    key_reg: 12,
-                    slot_values: vec![
-                        SlotWrite { slot_id: 0, reg: 12 },
-                        SlotWrite { slot_id: 1, reg: 13 },
-                    ],
+                SsaInstruction::op2(SsaOp::CapHandleId, 12, 11),
+                SsaInstruction::op2(SsaOp::CapTargetSpace, 13, 11),
+                SsaInstruction::op3(SsaOp::RemI64, 16, 6, 4),
+                SsaInstruction::op2(SsaOp::I64ToF64, 17, 16),
+                SsaInstruction::op3(SsaOp::LtF64, 18, 17, 17),
+                SsaInstruction::op3(SsaOp::LeF64, 18, 17, 17),
+                SsaInstruction::op2(SsaOp::F64ToI64, 16, 17),
+                SsaInstruction::op2(SsaOp::StrGraphemeCount, 16, 3),
+                SsaInstruction::op3(SsaOp::StrGraphemeAt, 7, 3, 6),
+                SsaInstruction::op4(SsaOp::StrCodepointSlice, 7, 3, 4, 6),
+                SsaInstruction::op3(SsaOp::StrIndexOf, 16, 3, 7),
+                SsaInstruction::op4(SsaOp::StrReplaceAll, 7, 3, 5, 7),
+                SsaInstruction::op4(SsaOp::RelationKeys, 7, 1, 3, 50),
+                SsaInstruction::op3(SsaOp::TupleAuthorDid, 7, 1, 3),
+                SsaInstruction::op2(SsaOp::CallerHasClearance, 19, 2),
+                SsaInstruction {
+                    extra: InstExtra::Slots(vec![
+                        SlotWrite {
+                            slot_id: 0,
+                            reg: 12,
+                        },
+                        SlotWrite {
+                            slot_id: 1,
+                            reg: 13,
+                        },
+                    ]),
+                    ..SsaInstruction::op3(SsaOp::MakeTuple, 14, 2, 12)
                 },
-                SsaInstruction::TupleSlotIsNull {
-                    dst: 15,
-                    tuple_reg: 14,
-                    slot_id: 0,
-                },
-                SsaInstruction::Ret { src: 14 },
+                SsaInstruction::op3(SsaOp::TupleSlotIsNull, 15, 14, 0),
+                SsaInstruction::op1(SsaOp::Ret, 14),
             ],
         };
         let mut w = ByteWriter::new();

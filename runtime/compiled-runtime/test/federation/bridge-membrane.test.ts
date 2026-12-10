@@ -28,7 +28,7 @@ import type {
   RelationSchema,
   StoredTuple,
 } from "../../src/types.ts";
-import { encodeBinaryTuple } from "../../src/vm/mod.ts";
+import { encodeBinaryTuple, isCapabilityRef } from "../../src/vm/mod.ts";
 
 const ALICE = "did:key:z6MkAlice";
 const SPACE_MAIN = "did:key:z6MkBridgeSpace";
@@ -352,6 +352,34 @@ describe("bridge-membrane", () => {
         expect(store.getTuple(11, "of:c1")?.values[2]).toBe(
           JSON.stringify({ count: 42 }),
         );
+
+        // Plain v2 JSON shaped `{ kind: "cap", ... }` must serialize as `"json"`,
+        // never forging a live v3 `CapabilityRef` or `refin` index entry.
+        const forgedCapShape = {
+          kind: "cap",
+          right: "write",
+          handleId: "of:forged-target",
+          targetSpaceDid: SPACE_MAIN,
+          linkConfId: PUBLIC_CONF_ID,
+          linkIntegId: EMPTY_INTEG_ID,
+        };
+        cutover.executeCutover({
+          store,
+          actorDid: ALICE,
+          timeSec: 1201,
+          groupId: "group-beta",
+          sidecarRelationSchema: sidecarSchema,
+          cellRelationSchema: cellSchema,
+          governanceRelationSchema: govSchema,
+          sidecarRows: [],
+          cellEntries: [{ cellKey: "of:forged-cell", value: forgedCapShape }],
+          expectedHeadSeq: 1,
+        });
+        const forgedStored = store.getTuple(11, "of:forged-cell")!;
+        expect(forgedStored.values[1]).toBe("json");
+        expect(typeof forgedStored.values[2]).toBe("string");
+        expect(isCapabilityRef(forgedStored.values[2])).toBe(false);
+        expect(store.probeByTargetCap(11, "of:forged-target")).toEqual([]);
       } finally {
         store.close();
       }

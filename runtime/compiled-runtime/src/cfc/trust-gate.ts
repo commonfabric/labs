@@ -209,6 +209,7 @@ export interface BoundaryCheckInput {
   readonly boundary: BoundaryProfile;
   readonly actorContext: ActorContext;
   readonly liveContext?: LiveWitnessContext;
+  readonly valueRef?: string;
 }
 
 /** Result returned by Stage 2 (`checkBoundary`). */
@@ -296,6 +297,7 @@ export interface SplitCfcEngineOptions {
 }
 
 interface Stage2FastEntry {
+  readonly viewerPrincipal: string;
   readonly viewerEpoch: number;
   readonly policyEpoch: number;
   readonly grantEpoch: number;
@@ -512,17 +514,24 @@ export class SingleUseGrantLedger {
   /**
    * Builds a `CfcGrantResolver` bound to `nowSec` and `consumption`, calling
    * `onSingleUseConsumed` when a single-use grant resolves in `"consuming"`
-   * context.
+   * context (or staging matched single-use grants in `options.stagedGrants`
+   * until the enclosing boundary decision commits).
    */
   createResolver(
     nowSec: number,
     consumption: "consuming" | "observing",
     onSingleUseConsumed?: (grant: SingleUseGrantEntry) => void,
+    options?: {
+      readonly stagedGrants?: Set<SingleUseGrantEntry>;
+    },
   ): CfcGrantResolver {
     return (query: CfcGrantResolverQuery): readonly CfcAtom[] => {
       const owner = query.fields.owner;
       const resource = query.fields.resource;
       if (typeof owner !== "string" || owner.length === 0) {
+        return [];
+      }
+      if (resource === undefined) {
         return [];
       }
       const space = query.fields.space ?? owner;
@@ -536,7 +545,7 @@ export class SingleUseGrantLedger {
         if (grant.owner !== owner) continue;
         const grantSpace = grant.space ?? grant.owner;
         if (grantSpace !== space) continue;
-        if (resource !== undefined && !deepEqual(grant.resource, resource)) {
+        if (!deepEqual(grant.resource, resource)) {
           continue;
         }
         if (grant.revoked === true) continue;
@@ -549,11 +558,18 @@ export class SingleUseGrantLedger {
           if (effectiveConsumption !== "consuming") {
             continue;
           }
-          if (grant.consumed === true) {
+          if (
+            grant.consumed === true ||
+            options?.stagedGrants?.has(grant) === true
+          ) {
             continue;
           }
-          grant.consumed = true;
-          onSingleUseConsumed?.(grant);
+          if (options?.stagedGrants !== undefined) {
+            options.stagedGrants.add(grant);
+          } else {
+            grant.consumed = true;
+            onSingleUseConsumed?.(grant);
+          }
         }
         for (const audienceEntry of grant.audience) {
           facts.push({
@@ -782,7 +798,9 @@ export class SplitCfcEngine {
     let ceilingConfId: ConfClassId = PUBLIC_CONF_ID;
     if (viewerPrincipal !== undefined && fieldRole !== "routing") {
       const defaults = defaultDisplayCeiling(viewerPrincipal);
-      ceilingConfId = this.#confInterner.intern(defaults.atoms);
+      ceilingConfId = this.#confInterner.intern(defaults.atoms, undefined, {
+        boundaryCeilingOnly: true,
+      });
     }
     return {
       boundaryProfileId: `display:${sinkClass}:${fieldRole}:${
@@ -954,6 +972,7 @@ export class SplitCfcEngine {
       input.liveContext === undefined;
 
     const boundaryNumId = this.#boundaryNumericId(boundary.boundaryProfileId);
+    const viewerPrincipalKey = actorContext.viewerPrincipal ?? "";
     const ceilingKey = boundary.ceilingConfId === undefined
       ? "ungated"
       : String(boundary.ceilingConfId);
@@ -962,6 +981,7 @@ export class SplitCfcEngine {
       const fastHit = this.#lookupStage2Cache(
         effectiveConfId,
         boundaryNumId,
+        viewerPrincipalKey,
         actorContext.viewerEpoch,
         actorContext.policyEpoch,
         actorContext.grantEpoch,
@@ -1030,6 +1050,7 @@ export class SplitCfcEngine {
             effectiveConfId,
             boundaryNumId,
             {
+              viewerPrincipal: viewerPrincipalKey,
               viewerEpoch: actorContext.viewerEpoch,
               policyEpoch: actorContext.policyEpoch,
               grantEpoch: actorContext.grantEpoch,
@@ -1082,19 +1103,28 @@ export class SplitCfcEngine {
     // 4. Resolve valueRef discharges and single-use grants (never cached).
     let usedValueRefDischarge = false;
     const dischargeIntegAtoms: CfcAtom[] = [];
+    const stagedSingleUseDischarges: ValueRefDischarge[] = [];
     for (const discharge of actorContext.valueRefDischarges ?? []) {
       if (discharge.singleUse === true && discharge.consumed === true) {
         continue;
       }
+      const matchesValueRef = discharge.valueRef === "*" ||
+        (input.valueRef !== undefined &&
+          discharge.valueRef === input.valueRef);
+      if (!matchesValueRef) {
+        continue;
+      }
       usedValueRefDischarge = true;
       if (discharge.singleUse === true) {
-        discharge.consumed = true;
+        stagedSingleUseDischarges.push(discharge);
       }
       dischargeIntegAtoms.push(discharge.atom);
     }
 
     let consumedSingleUseGrant = false;
+    let externalSingleUseMatched = false;
     let grantValidUntilSec = Infinity;
+    const stagedGrants = new Set<SingleUseGrantEntry>();
     const consumption = actorContext.grantConsumption ?? "observing";
     let grantResolver: CfcGrantResolver | undefined =
       actorContext.grantResolver;
@@ -1102,15 +1132,8 @@ export class SplitCfcEngine {
       const ledgerResolver = actorContext.singleUseGrants.createResolver(
         actorContext.nowSec,
         consumption,
-        (consumedGrant) => {
-          consumedSingleUseGrant = true;
-          if (
-            consumedGrant.expiresAtSec !== undefined &&
-            consumedGrant.expiresAtSec < grantValidUntilSec
-          ) {
-            grantValidUntilSec = consumedGrant.expiresAtSec;
-          }
-        },
+        undefined,
+        { stagedGrants },
       );
       if (grantResolver === undefined) {
         grantResolver = ledgerResolver;
@@ -1137,7 +1160,7 @@ export class SplitCfcEngine {
             isObjectNotArray(fact) &&
             (fact as { singleUse?: unknown }).singleUse === true
           ) {
-            consumedSingleUseGrant = true;
+            externalSingleUseMatched = true;
           }
         }
         return facts;
@@ -1182,7 +1205,7 @@ export class SplitCfcEngine {
           validUntilSec: -1,
           effectiveConfId,
           cacheHit: false,
-          consumedSingleUseGrant,
+          consumedSingleUseGrant: false,
           usedValueRefDischarge,
           reason: exchangeResult.exhausted
             ? "exchange rule fuel exhausted"
@@ -1213,6 +1236,25 @@ export class SplitCfcEngine {
       }
     }
 
+    if (permitted) {
+      for (const stagedGrant of stagedGrants) {
+        stagedGrant.consumed = true;
+        consumedSingleUseGrant = true;
+        if (
+          stagedGrant.expiresAtSec !== undefined &&
+          stagedGrant.expiresAtSec < grantValidUntilSec
+        ) {
+          grantValidUntilSec = stagedGrant.expiresAtSec;
+        }
+      }
+      if (externalSingleUseMatched && stagedGrants.size === 0) {
+        consumedSingleUseGrant = true;
+      }
+      for (const stagedDischarge of stagedSingleUseDischarges) {
+        stagedDischarge.consumed = true;
+      }
+    }
+
     const expiryInClauses = earliestExpiresInClauses(postClauses);
     const validUntilSec = expiryInClauses < grantValidUntilSec
       ? expiryInClauses
@@ -1225,6 +1267,7 @@ export class SplitCfcEngine {
         effectiveConfId,
         boundaryNumId,
         {
+          viewerPrincipal: viewerPrincipalKey,
           viewerEpoch: actorContext.viewerEpoch,
           policyEpoch: actorContext.policyEpoch,
           grantEpoch: actorContext.grantEpoch,
@@ -1687,6 +1730,7 @@ export class SplitCfcEngine {
   #lookupStage2Cache(
     confId: ConfClassId,
     boundaryNumId: number,
+    viewerPrincipal: string,
     viewerEpoch: number,
     policyEpoch: number,
     grantEpoch: number,
@@ -1698,6 +1742,7 @@ export class SplitCfcEngine {
       const fast = byBoundary.get(boundaryNumId);
       if (
         fast !== undefined &&
+        fast.viewerPrincipal === viewerPrincipal &&
         fast.viewerEpoch === viewerEpoch &&
         fast.policyEpoch === policyEpoch &&
         fast.grantEpoch === grantEpoch &&
@@ -1708,7 +1753,7 @@ export class SplitCfcEngine {
       }
     }
     const multiKey =
-      `${confId}|${boundaryNumId}|${viewerEpoch}|${policyEpoch}|${grantEpoch}|${derivedIntegId}|${ceilingKey}`;
+      `${confId}\0${boundaryNumId}\0${viewerPrincipal}\0${viewerEpoch}\0${policyEpoch}\0${grantEpoch}\0${derivedIntegId}\0${ceilingKey}`;
     return this.#stage2MultiCache.get(multiKey);
   }
 
@@ -1725,7 +1770,7 @@ export class SplitCfcEngine {
     }
     byBoundary.set(boundaryNumId, entry);
     const multiKey =
-      `${confId}|${boundaryNumId}|${entry.viewerEpoch}|${entry.policyEpoch}|${entry.grantEpoch}|${entry.derivedIntegId}|${entry.ceilingKey}`;
+      `${confId}\0${boundaryNumId}\0${entry.viewerPrincipal}\0${entry.viewerEpoch}\0${entry.policyEpoch}\0${entry.grantEpoch}\0${entry.derivedIntegId}\0${entry.ceilingKey}`;
     this.#stage2MultiCache.set(multiKey, entry);
   }
 }

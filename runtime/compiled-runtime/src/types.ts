@@ -126,6 +126,8 @@ export interface RelationSchema {
   readonly columns: readonly ColumnDescriptor[];
   /** Compile-time CFC §8.17 skip policy (`"forbidden"` default). */
   readonly skipPolicy: SkipPolicy;
+  /** Optional default row confidentiality class when `Rel.set` omits a 3rd arg. */
+  readonly declaredConfId?: ConfClassId;
   /** Maximum existence confidentiality admitted into the shared partition. */
   readonly sharedPartitionMaxExistenceConfId: ConfClassId;
   /** Whether cross-space statements emit rate-bounded target `notice`s. */
@@ -140,6 +142,11 @@ export interface RelationSchema {
   readonly stampAuthoredByCaller?: boolean;
   /** Whether writes to this relation stamp `represents-principal` for the caller DID. */
   readonly stampRepresentsCaller?: boolean;
+  /** Optional cross-space `wish` view source for read-only imported relations. */
+  readonly foreignSource?: {
+    readonly spaceAlias: string;
+    readonly viewName: string;
+  };
   /** Physical slot positions forming a stand-off statement composite key. */
   readonly statementKeyLayout?: {
     readonly subjectSlot: SlotId;
@@ -323,7 +330,7 @@ export type SsaInstruction =
     readonly expectedType: SsaValueType;
   }
   | {
-    readonly op: "add_i64" | "sub_i64" | "mul_i64" | "div_i64";
+    readonly op: "add_i64" | "sub_i64" | "mul_i64" | "div_i64" | "rem_i64";
     readonly dst: number;
     readonly lhs: number;
     readonly rhs: number;
@@ -335,7 +342,7 @@ export type SsaInstruction =
     readonly rhs: number;
   }
   | {
-    readonly op: "eq" | "lt_i64" | "le_i64";
+    readonly op: "eq" | "lt_i64" | "le_i64" | "lt_f64" | "le_f64";
     readonly dst: number;
     readonly lhs: number;
     readonly rhs: number;
@@ -476,12 +483,18 @@ export type SsaInstruction =
     readonly message: string;
   }
   | {
-    readonly op: "str_trim" | "str_to_lower" | "i64_to_utf8" | "utf8_to_i64";
+    readonly op:
+      | "str_trim"
+      | "str_to_lower"
+      | "i64_to_utf8"
+      | "utf8_to_i64"
+      | "i64_to_f64"
+      | "f64_to_i64";
     readonly dst: number;
     readonly src: number;
   }
   | {
-    readonly op: "regex_extract_all";
+    readonly op: "regex_extract_all" | "regex_match";
     readonly dst: number;
     readonly src: number;
     readonly pattern: string;
@@ -500,9 +513,53 @@ export type SsaInstruction =
     readonly indexReg: number;
   }
   | {
-    readonly op: "is_single_emoji";
+    readonly op: "str_grapheme_count";
     readonly dst: number;
     readonly src: number;
+  }
+  | {
+    readonly op: "str_grapheme_at";
+    readonly dst: number;
+    readonly src: number;
+    readonly indexReg: number;
+  }
+  | {
+    readonly op: "str_codepoint_slice";
+    readonly dst: number;
+    readonly src: number;
+    readonly startReg: number;
+    readonly endReg: number;
+  }
+  | {
+    readonly op: "str_index_of";
+    readonly dst: number;
+    readonly src: number;
+    readonly needleReg: number;
+  }
+  | {
+    readonly op: "str_replace_all";
+    readonly dst: number;
+    readonly src: number;
+    readonly fromReg: number;
+    readonly toReg: number;
+  }
+  | {
+    readonly op: "relation_keys";
+    readonly dst: number;
+    readonly relationId: RelationId;
+    readonly prefixReg: number;
+    readonly limit: number;
+  }
+  | {
+    readonly op: "tuple_author_did";
+    readonly dst: number;
+    readonly relationId: RelationId;
+    readonly keyReg: number;
+  }
+  | {
+    readonly op: "caller_has_clearance";
+    readonly dst: number;
+    readonly confId: ConfClassId;
   }
   | {
     readonly op: "mint_cap";
@@ -563,6 +620,28 @@ export interface LegacyCompartmentNode {
   readonly outputRelations: readonly RelationId[];
 }
 
+/** Single aggregation measure specification inside a multi-measure `aggregate` operator. */
+export interface AggregateMeasureSpec {
+  /** Output column name emitted for this measure. */
+  readonly name: string;
+  /** Aggregation accumulator kind. */
+  readonly kind:
+    | "count"
+    | "sum_i64"
+    | "sum_decimal128"
+    | "min_i64"
+    | "max_i64"
+    | "min_utf8"
+    | "max_utf8"
+    | "string_agg";
+  /** Source slot index read by value-carrying accumulators. */
+  readonly valueSlot?: SlotId;
+  /** Separator string used by `"string_agg"` (`", "` default). */
+  readonly separator?: string;
+  /** Whether `"string_agg"` deduplicates repeated strings per group. */
+  readonly distinct?: boolean;
+}
+
 /** Relational and incremental dataflow operator inside `GraphIr`. */
 export type GraphOperator =
   | {
@@ -592,6 +671,15 @@ export type GraphOperator =
     readonly rightKeySlot: SlotId;
   }
   | {
+    readonly kind: "left_join";
+    readonly operatorId: string;
+    readonly leftInputId: string;
+    readonly rightInputId: string;
+    readonly leftKeySlot: SlotId;
+    readonly rightKeySlot: SlotId;
+    readonly rightColumnDefaults: readonly ScalarValue[];
+  }
+  | {
     readonly kind: "left_aspect_join";
     readonly operatorId: string;
     readonly leftInputId: string;
@@ -608,6 +696,7 @@ export type GraphOperator =
     readonly groupBySlots: readonly SlotId[];
     readonly aggKind: "count" | "sum_i64" | "sum_decimal128";
     readonly valueSlot?: SlotId;
+    readonly measures?: readonly AggregateMeasureSpec[];
     readonly rowMode: RowMode;
   }
   | {
@@ -623,6 +712,97 @@ export type GraphOperator =
     readonly operatorId: string;
     readonly inputId: string;
     readonly keySlots: readonly SlotId[];
+  };
+
+/** Declarative data or UI-state value expression inside a compiled UI template. */
+export type UiValueExpr =
+  | {
+    readonly kind: "literal";
+    readonly value: string | number | boolean | null;
+  }
+  | {
+    readonly kind: "field";
+    readonly itemVar?: string;
+    readonly field: string;
+  }
+  | {
+    readonly kind: "uiState";
+    readonly key: string;
+    readonly fallback?: string;
+  }
+  | { readonly kind: "viewCount"; readonly viewName: string }
+  | { readonly kind: "length"; readonly target: UiValueExpr }
+  | { readonly kind: "concat"; readonly parts: readonly UiValueExpr[] }
+  | { readonly kind: "coalesce"; readonly candidates: readonly UiValueExpr[] }
+  | {
+    readonly kind: "ternary";
+    readonly cond: UiCondExpr;
+    readonly whenTrue: UiValueExpr;
+    readonly whenFalse: UiValueExpr;
+  };
+
+/** Declarative boolean predicate inside a compiled UI template. */
+export type UiCondExpr =
+  | { readonly kind: "truthy"; readonly value: UiValueExpr }
+  | { readonly kind: "not"; readonly inner: UiCondExpr }
+  | {
+    readonly kind: "cmp";
+    readonly op: "eq" | "neq" | "gt" | "gte" | "lt" | "lte";
+    readonly lhs: UiValueExpr;
+    readonly rhs: UiValueExpr;
+  }
+  | {
+    readonly kind: "logic";
+    readonly op: "and" | "or";
+    readonly items: readonly UiCondExpr[];
+  };
+
+/** Declarative client UI state mutation or compiled handler dispatch binding. */
+export type UiActionSpec =
+  | {
+    readonly kind: "dispatchHandler";
+    readonly handlerName: string;
+    readonly surfaceId?: string;
+    readonly actionId?: string;
+    readonly args: Readonly<Record<string, UiValueExpr>>;
+    readonly clearUiStateKeys?: readonly string[];
+    readonly setUiStateAfter?: Readonly<Record<string, UiValueExpr>>;
+  }
+  | {
+    readonly kind: "setUiState";
+    readonly updates: Readonly<Record<string, UiValueExpr>>;
+  };
+
+/** Pattern-agnostic declarative UI template node inside `UiSurfaceManifest`. */
+export type UiNode =
+  | {
+    readonly kind: "element";
+    readonly tag: string;
+    readonly attrs?: Readonly<Record<string, UiValueExpr>>;
+    readonly uiStateBindKey?: string;
+    readonly onClick?: UiActionSpec;
+    readonly onSubmit?: UiActionSpec;
+    readonly onChangeSetUiStateKey?: string;
+    readonly children: readonly UiNode[];
+  }
+  | {
+    readonly kind: "text";
+    readonly value: UiValueExpr;
+  }
+  | {
+    readonly kind: "repeat";
+    readonly viewName: string;
+    readonly viewParams?: Readonly<Record<string, UiValueExpr>>;
+    readonly itemVar: string;
+    readonly keyField: string;
+    readonly emptyChildren?: readonly UiNode[];
+    readonly children: readonly UiNode[];
+  }
+  | {
+    readonly kind: "cond";
+    readonly cond: UiCondExpr;
+    readonly thenChildren: readonly UiNode[];
+    readonly elseChildren?: readonly UiNode[];
   };
 
 /** Static `<TrustedSurface>` or cold-load UI template manifest. */
@@ -649,6 +829,10 @@ export interface UiSurfaceManifest {
     readonly targetSpaceDid?: string;
     readonly subPlanOperatorId: string;
   }[];
+  /** Optional compiled pattern-agnostic declarative UI tree. */
+  readonly uiTree?: UiNode;
+  /** Optional default client UI state slots declared by the surface. */
+  readonly initialUiState?: Readonly<Record<string, string>>;
 }
 
 /** Declared autonomous background `Rule` inside `PlanBundle`. */
@@ -684,10 +868,12 @@ export interface HandlerParamDescriptor {
   readonly systemBinding?:
     | "callerDid"
     | "callerCap"
+    | "viewerDid"
     | "spaceDid"
     | "nowMs"
     | "nowNsec"
     | "nowIso"
+    | "tzOffsetMin"
     | "eventId";
 }
 
@@ -711,20 +897,8 @@ export interface HandlerManifest {
   /** Required caller integrity floor atom kinds or expressions. */
   readonly requiredIntegFloor?: readonly string[];
 
-  /** Optional host/admin metadata tuple check required before execution. */
-  readonly adminMetaCheck?: {
-    readonly relationId: RelationId;
-    readonly metaKey: string;
-    readonly slotId: SlotId;
-  };
-
-  /** Optional room/space membership access-level check before execution. */
-  readonly spaceAccessCheck?: {
-    readonly memberRelationId: RelationId;
-    readonly roomIdParam: string;
-    readonly accessSlotId: SlotId;
-    readonly minLevel: "READ" | "WRITE" | "OWNER";
-  };
+  /** Optional required caller confidentiality clearance class ID. */
+  readonly requiredClearanceConfId?: ConfClassId;
 
   /** Tuples whose `authored-by` integrity claim must match the caller DID. */
   readonly authoredByTupleChecks?: readonly {
@@ -734,11 +908,6 @@ export interface HandlerManifest {
 
   /** Parameter name whose string value must equal the authenticated caller DID. */
   readonly ownerKeyParam?: string;
-
-  /** Companion profile `represents-principal` check required before execution. */
-  readonly representsCallerCheck?: {
-    readonly companionProfileSpace: string;
-  };
 }
 
 /** Declarative read-view manifest binding a `GraphIr` root operator to output columns. */
@@ -758,11 +927,24 @@ export interface ViewManifest {
   /** Optional slot used for `O(1)` keyed view lookups. */
   readonly keyLookupSlot?: SlotId;
 
-  /** Foreign profile slots resolved via companion profile sub-plans. */
-  readonly companionProfileSlots?: readonly {
-    readonly didOrCapSlot: SlotId;
-    readonly targetPrefix: string;
-  }[];
+  /** Optional typed query or environment parameters passed to view kernels. */
+  readonly params?: readonly HandlerParamDescriptor[];
+}
+
+/** Declarative confidentiality class mapping inside a `PlanBundle`. */
+export interface ConfClassSpec {
+  /** Bundle-local declarative confidentiality class ID (`>= 1`). */
+  readonly id: ConfClassId;
+  /** Confidentiality atom strings interned at bundle load time. */
+  readonly atoms: readonly string[];
+}
+
+/** Declarative cross-space `wish` binding inside a `PlanBundle`. */
+export interface WishBindingSpec {
+  /** Symbolic alias referenced by `RelationSchema.foreignSource.spaceAlias`. */
+  readonly alias: string;
+  /** Canonical wish query string (for example `"#profile"`). */
+  readonly query: string;
 }
 
 /** Signed, content-addressed ahead-of-time compiled pattern bundle. */
@@ -793,6 +975,10 @@ export interface PlanBundle {
   readonly handlers?: readonly HandlerManifest[];
   /** Declarative compiled read-view projection manifests. */
   readonly views?: readonly ViewManifest[];
+  /** Declarative confidentiality atom definitions keyed by bundle `ConfClassId`. */
+  readonly confClasses?: readonly ConfClassSpec[];
+  /** Declarative cross-space `wish` bindings requested by the pattern. */
+  readonly wishBindings?: readonly WishBindingSpec[];
 }
 
 /** Freshness watermark vector checked in `O(1)` by `Parked` views. */

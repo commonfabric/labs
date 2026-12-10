@@ -339,6 +339,112 @@ describe("MmrSlottedTupleStore", () => {
       expect(store.currentMmrRootHex()).toBe(expectedMmr);
       expect(store.getTuple(1, "k-5")?.values[2]).toBe("v-5");
     });
+
+    it("recovers from mid-header and mid-payload crash tails via truncateSync while rejecting corrupted complete frames", () => {
+      store.commitWave({
+        eventId: "c-1",
+        actorDid: ALICE,
+        timeSec: 100,
+        partition: { kind: "space" },
+        deltas: [{
+          relationId: 1,
+          tuple: makeTuple(1, "k-1", 1, 10n, "one"),
+          weight: 1,
+        }],
+        stagedOutboxIntents: [],
+      });
+      store.commitWave({
+        eventId: "c-2",
+        actorDid: ALICE,
+        timeSec: 101,
+        partition: { kind: "space" },
+        deltas: [{
+          relationId: 1,
+          tuple: makeTuple(1, "k-2", 2, 20n, "two"),
+          weight: 1,
+        }],
+        stagedOutboxIntents: [],
+      });
+      const walPath = store.accessForTestingOnly.walPath;
+      const validTwoFrameWal = Deno.readFileSync(walPath);
+      const validTwoFrameSize = validTwoFrameWal.byteLength;
+      const expectedLt2 = store.currentLtHashHex();
+      const expectedMmr2 = store.currentMmrRootHex();
+
+      // Commit a 3rd frame so we can slice authentic partial-header and partial-payload crash tails.
+      store.commitWave({
+        eventId: "c-3",
+        actorDid: ALICE,
+        timeSec: 102,
+        partition: { kind: "space" },
+        deltas: [{
+          relationId: 1,
+          tuple: makeTuple(1, "k-3", 3, 30n, "three-uncommitted-tail"),
+          weight: 1,
+        }],
+        stagedOutboxIntents: [],
+      });
+      const fullThreeFrameWal = Deno.readFileSync(walPath);
+      store.close();
+
+      // 1. Mid-header crash tail (40 bytes of frame 3 appended after frame 2).
+      Deno.writeFileSync(
+        walPath,
+        fullThreeFrameWal.subarray(0, validTwoFrameSize + 40),
+      );
+      store = new MmrSlottedTupleStore({ spaceDid: SPACE_DID, storeDir });
+      expect(store.headSeq()).toBe(2);
+      expect(store.getTuple(1, "k-3")).toBeUndefined();
+      expect(store.currentLtHashHex()).toBe(expectedLt2);
+      expect(store.currentMmrRootHex()).toBe(expectedMmr2);
+      expect(Deno.statSync(walPath).size).toBe(validTwoFrameSize);
+      store.close();
+
+      // 2. Mid-payload crash tail (128-byte header + 12 bytes of frame 3 payload).
+      Deno.writeFileSync(
+        walPath,
+        fullThreeFrameWal.subarray(0, validTwoFrameSize + 128 + 12),
+      );
+      store = new MmrSlottedTupleStore({ spaceDid: SPACE_DID, storeDir });
+      expect(store.headSeq()).toBe(2);
+      expect(store.getTuple(1, "k-3")).toBeUndefined();
+      expect(Deno.statSync(walPath).size).toBe(validTwoFrameSize);
+
+      // Appending a fresh wave after crash-tail truncation stays hash-chain aligned.
+      store.commitWave({
+        eventId: "c-3-fresh",
+        actorDid: ALICE,
+        timeSec: 105,
+        partition: { kind: "space" },
+        deltas: [{
+          relationId: 1,
+          tuple: makeTuple(1, "k-3-fresh", 3, 33n, "recovered-append"),
+          weight: 1,
+        }],
+        stagedOutboxIntents: [],
+      });
+      store.close();
+
+      store = new MmrSlottedTupleStore({ spaceDid: SPACE_DID, storeDir });
+      expect(store.headSeq()).toBe(3);
+      expect(store.getTuple(1, "k-3-fresh")?.values[2]).toBe(
+        "recovered-append",
+      );
+      const validFreshWal = Deno.readFileSync(walPath);
+      store.close();
+
+      // 3. Corrupted payload inside a complete frame still throws rather than truncating.
+      const corruptedComplete = validFreshWal.slice();
+      corruptedComplete[corruptedComplete.length - 4] ^= 0xff;
+      Deno.writeFileSync(walPath, corruptedComplete);
+      expect(
+        () => new MmrSlottedTupleStore({ spaceDid: SPACE_DID, storeDir }),
+      ).toThrow(/WAL payload hash mismatch/);
+
+      // Restore valid WAL for afterEach cleanup.
+      Deno.writeFileSync(walPath, validFreshWal);
+      store = new MmrSlottedTupleStore({ spaceDid: SPACE_DID, storeDir });
+    });
   });
 
   describe("4-tier materialized storage", () => {

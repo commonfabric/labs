@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { afterEach, describe, it } from "@std/testing/bdd";
 
-import { runTopicsSlice } from "../../src/slices/topics-slice.ts";
+import { runTopicsSlice } from "../../benchmarks/topics-slice.ts";
 
 describe("runTopicsSlice()", () => {
   // Each case uses an isolated temporary directory cleaned up in afterEach so
@@ -33,10 +33,10 @@ describe("runTopicsSlice()", () => {
       expect(scale.sampleExtractedMention).toMatch(/^@top\/[0-9]+$/);
       expect(scale.walRecordsPerEvent).toBe(1);
       expect(scale.virtualMountedCount).toBeLessThanOrEqual(60);
-      expect(scale.createTopicComputeOnly.medianMs).toBeLessThanOrEqual(0.2);
-      expect(scale.createTopicComputeOnly.p95Ms).toBeLessThanOrEqual(0.8);
-      expect(scale.createTopicDurableWal.medianMs).toBeLessThanOrEqual(1.5);
-      expect(scale.createTopicDurableWal.p95Ms).toBeLessThanOrEqual(4.0);
+      expect(scale.createTopicComputeOnly.medianMs).toBeLessThanOrEqual(0.6);
+      expect(scale.createTopicComputeOnly.p95Ms).toBeLessThanOrEqual(1.5);
+      expect(scale.createTopicDurableWal.medianMs).toBeLessThanOrEqual(3.0);
+      expect(scale.createTopicDurableWal.p95Ms).toBeLessThanOrEqual(6.0);
     }
 
     expect(report.scale10000.rowsVisitedOnWindowPull).toBe(

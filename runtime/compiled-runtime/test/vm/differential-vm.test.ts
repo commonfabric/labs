@@ -832,7 +832,7 @@ describe("differential-vm", () => {
       }
     });
 
-    it("extracts deduplicated multi-matches with regex_extract_all and validates single emoji clusters", async () => {
+    it("extracts deduplicated multi-matches with regex_extract_all and matches single emoji clusters via str_grapheme_count + regex_match", async () => {
       const { wasmOut: mentions } = await runDifferential({
         eventId: "ev-regex-all",
         func: {
@@ -891,19 +891,29 @@ describe("differential-vm", () => {
       expect(zeroLen.ok).toBe(true);
       expect(zeroLen.returnValue?.value).toBe("aa\na");
 
-      const emojiFn: VmExecutionInput["func"] = {
-        name: "check_emoji",
+      // General single-pictographic check composed from `str_grapheme_count` + `regex_match`.
+      const generalEmojiFn: VmExecutionInput["func"] = {
+        name: "general_single_pictographic",
         role: "kernel",
         paramTypes: ["utf8"],
         returnType: "bool",
-        registerCount: 2,
-        maxFuel: 20,
+        registerCount: 6,
+        maxFuel: 30,
         declaredReadRelations: [],
         declaredWriteRelations: [],
         instructions: [
           { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
-          { op: "is_single_emoji", dst: 1, src: 0 },
-          { op: "ret", src: 1 },
+          { op: "str_grapheme_count", dst: 1, src: 0 },
+          { op: "const_i64", dst: 2, value: 1n },
+          { op: "eq", dst: 3, lhs: 1, rhs: 2 },
+          {
+            op: "regex_match",
+            dst: 4,
+            src: 0,
+            pattern: "^\\p{Extended_Pictographic}",
+          },
+          { op: "and_bool", dst: 5, lhs: 3, rhs: 4 },
+          { op: "ret", src: 5 },
         ],
       };
 
@@ -915,20 +925,18 @@ describe("differential-vm", () => {
           "🎉",
           "👍🏽",
           "👨‍👩‍👧",
-          "🇺🇸",
-          "1️⃣",
           "🏳️‍🌈",
           "🏴󠁧󠁢󠁥󠁮󠁧󠁿",
         ]
       ) {
         const { wasmOut: res } = await runDifferential({
           eventId: "ev-emoji-ok",
-          func: emojiFn,
+          func: generalEmojiFn,
           args: [{ confId: 1, integId: 2, value: valid }],
         });
         expect(res.returnValue?.value).toBe(true);
         expect(res.returnValue?.confId).toBe(1);
-        expect(res.returnValue?.integId).toBe(2);
+        expect(res.returnValue?.integId).toBe(0);
       }
 
       for (
@@ -942,13 +950,11 @@ describe("differential-vm", () => {
           " ",
           " 👍",
           "👍\u200D",
-          "🇺",
-          "🇺🇸🇬🇧",
         ]
       ) {
         const { wasmOut: res } = await runDifferential({
           eventId: "ev-emoji-bad",
-          func: emojiFn,
+          func: generalEmojiFn,
           args: [{ confId: 0, integId: 0, value: invalid }],
         });
         expect(res.returnValue?.value).toBe(false);
@@ -985,11 +991,12 @@ describe("differential-vm", () => {
           },
           { op: "arg_is_null", dst: 2, argIndex: 0 },
           { op: "not_bool", dst: 3, src: 2 },
-          { op: "branch_if_not", condReg: 3, targetPc: 9 },
+          { op: "const_utf8", dst: 4, value: "default-title" },
+          { op: "pc_push", condReg: 3 },
+          { op: "branch_if_not", condReg: 3, targetPc: 10 },
           { op: "load_arg", dst: 4, argIndex: 0, expectedType: "utf8" },
+          { op: "pc_pop" },
           { op: "ret", src: 4 },
-          { op: "const_utf8", dst: 5, value: "default-title" },
-          { op: "ret", src: 5 },
         ],
       };
 
@@ -1302,6 +1309,602 @@ describe("differential-vm", () => {
       expect(missFault.ok).toBe(false);
       expect(missFault.fault?.code).toBe("TupleNotFound");
       expect(missCalls).toBe(2); // 1 call in WASM + 1 call in ReferenceInterpreter.
+    });
+  });
+
+  describe("generalized numeric, Unicode, relation_keys, clearance, author, and secret-branch opcodes", () => {
+    it("matches on rem_i64, lt_f64, le_f64, i64_to_f64, and f64_to_i64 saturation and faults", async () => {
+      const remFn: VmExecutionInput["func"] = {
+        name: "rem_i64_kernel",
+        role: "kernel",
+        paramTypes: ["i64", "i64"],
+        returnType: "i64",
+        registerCount: 3,
+        maxFuel: 20,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "i64" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "i64" },
+          { op: "rem_i64", dst: 2, lhs: 0, rhs: 1 },
+          { op: "ret", src: 2 },
+        ],
+      };
+
+      const remCases: readonly [bigint, bigint, bigint][] = [
+        [17n, 5n, 2n],
+        [-17n, 5n, -2n],
+        [17n, -5n, 2n],
+        [-17n, -5n, -2n],
+        [-9_223_372_036_854_775_808n, -1n, 0n],
+      ];
+      for (const [lhs, rhs, expected] of remCases) {
+        const { wasmOut } = await runDifferential({
+          eventId: "ev-rem-i64",
+          func: remFn,
+          args: [
+            { confId: 1, integId: 3, value: lhs },
+            { confId: 2, integId: 3, value: rhs },
+          ],
+        });
+        expect(wasmOut.ok).toBe(true);
+        expect(wasmOut.returnValue).toEqual({
+          confId: 2,
+          integId: 3,
+          value: expected,
+        });
+      }
+
+      const { wasmOut: remZero, refOut: remZeroRef } = await runDifferential({
+        eventId: "ev-rem-zero",
+        func: remFn,
+        args: [
+          { confId: 0, integId: 0, value: 99n },
+          { confId: 0, integId: 0, value: 0n },
+        ],
+      });
+      expect(remZero.ok).toBe(false);
+      expect(remZero.fault).toEqual({
+        code: "DivisionByZero",
+        message: "rem_i64 by zero",
+      });
+      expect(remZeroRef.fault).toEqual(remZero.fault);
+
+      const f64CmpAndCastFn: VmExecutionInput["func"] = {
+        name: "f64_cmp_and_cast",
+        role: "kernel",
+        paramTypes: ["f64", "f64", "i64"],
+        returnType: "utf8",
+        registerCount: 12,
+        maxFuel: 60,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "f64" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "f64" },
+          { op: "load_arg", dst: 2, argIndex: 2, expectedType: "i64" },
+          { op: "lt_f64", dst: 3, lhs: 0, rhs: 1 },
+          { op: "le_f64", dst: 4, lhs: 0, rhs: 1 },
+          { op: "i64_to_f64", dst: 5, src: 2 },
+          { op: "f64_to_i64", dst: 6, src: 0 },
+          { op: "f64_to_i64", dst: 7, src: 5 },
+          { op: "const_utf8", dst: 8, value: "T" },
+          { op: "const_utf8", dst: 9, value: "F" },
+          {
+            op: "select",
+            dst: 10,
+            condReg: 3,
+            whenTrueReg: 8,
+            whenFalseReg: 9,
+          },
+          {
+            op: "select",
+            dst: 11,
+            condReg: 4,
+            whenTrueReg: 8,
+            whenFalseReg: 9,
+          },
+          { op: "str_concat", dst: 10, lhs: 10, rhs: 11 },
+          { op: "i64_to_utf8", dst: 11, src: 6 },
+          { op: "str_concat", dst: 10, lhs: 10, rhs: 11 },
+          { op: "const_utf8", dst: 11, value: ":" },
+          { op: "str_concat", dst: 10, lhs: 10, rhs: 11 },
+          { op: "i64_to_utf8", dst: 11, src: 7 },
+          { op: "str_concat", dst: 10, lhs: 10, rhs: 11 },
+          { op: "ret", src: 10 },
+        ],
+      };
+
+      const castCases: readonly {
+        readonly a: number;
+        readonly b: number;
+        readonly n: bigint;
+        readonly expected: string;
+      }[] = [
+        { a: -3.9, b: 2.5, n: -42n, expected: "TT-3:-42" },
+        { a: -0.0, b: 0.0, n: 0n, expected: "FT0:0" },
+        { a: Number.NaN, b: 1.0, n: 123456789n, expected: "FF0:123456789" },
+        {
+          a: Number.POSITIVE_INFINITY,
+          b: Number.POSITIVE_INFINITY,
+          n: 9_223_372_036_854_775_807n,
+          expected: "FT9223372036854775807:9223372036854775807",
+        },
+        {
+          a: Number.NEGATIVE_INFINITY,
+          b: 0.0,
+          n: -9_223_372_036_854_775_808n,
+          expected: "TT-9223372036854775808:-9223372036854775808",
+        },
+        {
+          a: 9_223_372_036_854_775_808,
+          b: 0.0,
+          n: 7n,
+          expected: "FF9223372036854775807:7",
+        },
+      ];
+      for (const tc of castCases) {
+        const { wasmOut } = await runDifferential({
+          eventId: "ev-f64-cast",
+          func: f64CmpAndCastFn,
+          args: [
+            { confId: 0, integId: 0, value: tc.a },
+            { confId: 0, integId: 0, value: tc.b },
+            { confId: 0, integId: 0, value: tc.n },
+          ],
+        });
+        expect(wasmOut.ok).toBe(true);
+        expect(wasmOut.returnValue?.value).toBe(tc.expected);
+      }
+    });
+
+    it("matches on str_grapheme_count, str_grapheme_at, str_codepoint_slice, str_index_of, str_replace_all, and regex_match", async () => {
+      const graphemeFn: VmExecutionInput["func"] = {
+        name: "grapheme_ops",
+        role: "kernel",
+        paramTypes: ["utf8", "i64"],
+        returnType: "utf8",
+        registerCount: 6,
+        maxFuel: 40,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "i64" },
+          { op: "str_grapheme_count", dst: 2, src: 0 },
+          { op: "i64_to_utf8", dst: 3, src: 2 },
+          { op: "str_grapheme_at", dst: 4, src: 0, indexReg: 1 },
+          { op: "str_concat", dst: 5, lhs: 3, rhs: 4 },
+          { op: "ret", src: 5 },
+        ],
+      };
+
+      const multiCluster = "A\r\n🇺🇸🇬🇧👨‍👩‍👧👍🏽1️⃣e\u0301";
+      const expectedClusters = [
+        "A",
+        "\r\n",
+        "🇺🇸",
+        "🇬🇧",
+        "👨‍👩‍👧",
+        "👍🏽",
+        "1️⃣",
+        "e\u0301",
+      ];
+      for (let idx = -1; idx <= expectedClusters.length; idx++) {
+        const { wasmOut } = await runDifferential({
+          eventId: "ev-grapheme",
+          func: graphemeFn,
+          args: [
+            { confId: 1, integId: 4, value: multiCluster },
+            { confId: 2, integId: 4, value: BigInt(idx) },
+          ],
+        });
+        const expectedAt = idx >= 0 && idx < expectedClusters.length
+          ? expectedClusters[idx]
+          : "";
+        expect(wasmOut.returnValue).toEqual({
+          confId: 2,
+          integId: 4,
+          value: `8${expectedAt}`,
+        });
+      }
+
+      const scalarStringFn: VmExecutionInput["func"] = {
+        name: "scalar_string_ops",
+        role: "kernel",
+        paramTypes: ["utf8", "i64", "i64", "utf8", "utf8", "utf8"],
+        returnType: "utf8",
+        registerCount: 12,
+        maxFuel: 60,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "i64" },
+          { op: "load_arg", dst: 2, argIndex: 2, expectedType: "i64" },
+          { op: "load_arg", dst: 3, argIndex: 3, expectedType: "utf8" },
+          { op: "load_arg", dst: 4, argIndex: 4, expectedType: "utf8" },
+          { op: "load_arg", dst: 5, argIndex: 5, expectedType: "utf8" },
+          {
+            op: "str_codepoint_slice",
+            dst: 6,
+            src: 0,
+            startReg: 1,
+            endReg: 2,
+          },
+          { op: "str_index_of", dst: 7, src: 0, needleReg: 3 },
+          { op: "i64_to_utf8", dst: 8, src: 7 },
+          {
+            op: "str_replace_all",
+            dst: 9,
+            src: 6,
+            fromReg: 4,
+            toReg: 5,
+          },
+          {
+            op: "regex_match",
+            dst: 10,
+            src: 0,
+            pattern: "^[A-Za-z ]+[\\p{Extended_Pictographic}✨]+ world$",
+          },
+          { op: "str_concat", dst: 11, lhs: 8, rhs: 9 },
+          { op: "ret", src: 11 },
+        ],
+      };
+
+      const { wasmOut: scalarOut } = await runDifferential({
+        eventId: "ev-scalar-str",
+        func: scalarStringFn,
+        args: [
+          { confId: 1, integId: 5, value: "hi 🚀✨ world" },
+          { confId: 0, integId: 5, value: 3n },
+          { confId: 0, integId: 5, value: 11n },
+          { confId: 2, integId: 5, value: "world" },
+          { confId: 0, integId: 5, value: "world" },
+          { confId: 0, integId: 5, value: "$&$$" },
+        ],
+      });
+      expect(scalarOut.ok).toBe(true);
+      expect(scalarOut.returnValue).toEqual({
+        confId: 2,
+        integId: 5,
+        value: "6🚀✨ $&$$",
+      });
+
+      // Empty `from` in `str_replace_all` returns `src` unchanged; empty needle in `str_index_of` returns `0n`; missing returns `-1n`.
+      const { wasmOut: emptyFromOut } = await runDifferential({
+        eventId: "ev-scalar-empty",
+        func: scalarStringFn,
+        args: [
+          { confId: 0, integId: 0, value: "aaaa" },
+          { confId: 0, integId: 0, value: 4n },
+          { confId: 0, integId: 0, value: 2n },
+          { confId: 0, integId: 0, value: "zzz" },
+          { confId: 0, integId: 0, value: "" },
+          { confId: 0, integId: 0, value: "X" },
+        ],
+      });
+      expect(emptyFromOut.returnValue?.value).toBe("-1");
+
+      const { wasmOut: nonOverlapping } = await runDifferential({
+        eventId: "ev-replace-nonoverlap",
+        func: scalarStringFn,
+        args: [
+          { confId: 0, integId: 0, value: "aaaa" },
+          { confId: 0, integId: 0, value: -5n },
+          { confId: 0, integId: 0, value: 99n },
+          { confId: 0, integId: 0, value: "" },
+          { confId: 0, integId: 0, value: "aa" },
+          { confId: 0, integId: 0, value: "b" },
+        ],
+      });
+      expect(nonOverlapping.returnValue?.value).toBe("0bb");
+    });
+
+    it("merges TxOverlay writes and deletes in relation_keys, joins CFC labels, and meters per-key fuel", async () => {
+      const scanHandlerFn: VmExecutionInput["func"] = {
+        name: "scan_relation_keys",
+        role: "handler",
+        paramTypes: ["utf8"],
+        returnType: "utf8",
+        registerCount: 6,
+        maxFuel: 20,
+        declaredReadRelations: [4],
+        declaredWriteRelations: [4],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "const_utf8", dst: 1, value: "msg:002" },
+          {
+            op: "delete_tuple",
+            relationId: 4,
+            keyReg: 1,
+            targetMaxConfId: 3,
+          },
+          { op: "const_utf8", dst: 2, value: "msg:0015" },
+          { op: "const_i64", dst: 3, value: 7n },
+          {
+            op: "write_tuple",
+            relationId: 4,
+            keyReg: 2,
+            slotValues: [{ slotId: 0, reg: 3 }],
+            targetMaxConfId: 3,
+          },
+          { op: "const_utf8", dst: 4, value: "other:999" },
+          {
+            op: "write_tuple",
+            relationId: 4,
+            keyReg: 4,
+            slotValues: [{ slotId: 0, reg: 3 }],
+            targetMaxConfId: 3,
+          },
+          {
+            op: "relation_keys",
+            dst: 5,
+            relationId: 4,
+            prefixReg: 0,
+            limit: 3,
+          },
+          { op: "ret", src: 5 },
+        ],
+      };
+
+      const wasmScans: string[] = [];
+      const refScans: string[] = [];
+      const engine = await WasmCoreEngine.create();
+      const baseScanResponse = {
+        keys: ["msg:003", "msg:001", "msg:002", "msg:001", "msg:004"],
+        confId: 1,
+        integId: 5,
+      };
+      const wasmOut = engine.executeFunction({
+        eventId: "ev-rel-keys",
+        func: scanHandlerFn,
+        args: [{ confId: 2, integId: 5, value: "msg:" }],
+        relationKeysResolver: (relId, prefix, limit) => {
+          wasmScans.push(`${relId}:${prefix}:${limit}`);
+          return baseScanResponse;
+        },
+      });
+      const refOut = executeSsaFunctionReference({
+        eventId: "ev-rel-keys",
+        func: scanHandlerFn,
+        args: [{ confId: 2, integId: 5, value: "msg:" }],
+        relationKeysResolver: (relId, prefix, limit) => {
+          refScans.push(`${relId}:${prefix}:${limit}`);
+          return baseScanResponse;
+        },
+      });
+      assertOutputsBitExact(wasmOut, refOut);
+      expect(wasmOut.ok).toBe(true);
+      expect(wasmScans).toEqual(["4:msg::3"]);
+      expect(refScans).toEqual(wasmScans);
+      expect(wasmOut.returnValue?.value).toBe("msg:001\nmsg:0015\nmsg:003");
+      expect(wasmOut.returnValue?.confId).toBe(2);
+      // 10 instructions + 3 returned keys = 13 fuel.
+      expect(wasmOut.fuelUsed).toBe(13);
+
+      // Omitting `relationKeysResolver` defaults to `{ keys: [] }` and still sees overlay writes.
+      const { wasmOut: defaultEmpty } = await runDifferential({
+        eventId: "ev-rel-keys-default",
+        func: scanHandlerFn,
+        args: [{ confId: 0, integId: 0, value: "msg:" }],
+      });
+      expect(defaultEmpty.ok).toBe(true);
+      expect(defaultEmpty.returnValue?.value).toBe("msg:0015");
+      expect(defaultEmpty.fuelUsed).toBe(11);
+
+      // Exceeding `maxFuel` during per-key fuel charge aborts and rolls back overlay mutations.
+      const tightFuelFn: VmExecutionInput["func"] = {
+        ...scanHandlerFn,
+        maxFuel: 11,
+      };
+      const { wasmOut: fuelExhausted } = await runDifferential({
+        eventId: "ev-rel-keys-fuel",
+        func: tightFuelFn,
+        args: [{ confId: 0, integId: 0, value: "msg:" }],
+        relationKeysResolver: () => ({
+          keys: ["msg:a", "msg:b", "msg:c"],
+        }),
+      });
+      expect(fuelExhausted.ok).toBe(false);
+      expect(fuelExhausted.fault?.code).toBe("FuelExhausted");
+      expect(fuelExhausted.fuelUsed).toBe(11);
+      expect(fuelExhausted.writtenTuples).toEqual([]);
+      expect(fuelExhausted.deletedKeys).toEqual([]);
+    });
+
+    it("resolves tuple_author_did across overlay, base, and tupleResolver and checks caller_has_clearance", async () => {
+      const makeAuthoredTuple = (
+        primaryKey: string,
+        issuerDid: string | undefined,
+        shapeConfId: number,
+        derivedIntegId: number,
+      ): StoredTuple => {
+        const logical: Omit<StoredTuple, "encodedBytes"> = {
+          relationId: 6,
+          descriptorId: 1,
+          primaryKey,
+          createdSeq: 1,
+          opIdx: 0,
+          updatedSeq: 1,
+          header: {
+            declaredConfId: shapeConfId,
+            declaredIntegId: derivedIntegId,
+            derivedConfId: shapeConfId,
+            derivedIntegId,
+            shapeConfId,
+            linkCarriedConfId: 0,
+          },
+          slots: [
+            {
+              slotId: 0,
+              confId: shapeConfId,
+              integId: derivedIntegId,
+              lastSlotWriteSeq: 1,
+            },
+          ],
+          values: ["payload"],
+          ...(issuerDid !== undefined ? { issuerDid } : {}),
+        };
+        return { ...logical, encodedBytes: encodeBinaryTuple(logical) };
+      };
+
+      const authorAndClearanceFn: VmExecutionInput["func"] = {
+        name: "author_and_clearance",
+        role: "handler",
+        paramTypes: [],
+        returnType: "utf8",
+        registerCount: 16,
+        maxFuel: 80,
+        declaredReadRelations: [6],
+        declaredWriteRelations: [6],
+        instructions: [
+          { op: "const_utf8", dst: 0, value: "base-alice" },
+          { op: "tuple_author_did", dst: 1, relationId: 6, keyReg: 0 },
+          { op: "const_utf8", dst: 2, value: "written-turn" },
+          {
+            op: "write_tuple",
+            relationId: 6,
+            keyReg: 2,
+            slotValues: [{ slotId: 0, reg: 2 }],
+            targetMaxConfId: 2,
+          },
+          { op: "tuple_author_did", dst: 3, relationId: 6, keyReg: 2 },
+          {
+            op: "delete_tuple",
+            relationId: 6,
+            keyReg: 0,
+            targetMaxConfId: 2,
+          },
+          { op: "tuple_author_did", dst: 4, relationId: 6, keyReg: 0 },
+          { op: "const_utf8", dst: 5, value: "ondemand-bob" },
+          { op: "tuple_author_did", dst: 6, relationId: 6, keyReg: 5 },
+          { op: "const_utf8", dst: 7, value: "missing-row" },
+          { op: "tuple_author_did", dst: 8, relationId: 6, keyReg: 7 },
+          { op: "caller_has_clearance", dst: 9, confId: 0 },
+          { op: "caller_has_clearance", dst: 10, confId: 2 },
+          { op: "caller_has_clearance", dst: 11, confId: 9 },
+          { op: "const_utf8", dst: 12, value: "|" },
+          { op: "str_concat", dst: 13, lhs: 1, rhs: 12 },
+          { op: "str_concat", dst: 13, lhs: 13, rhs: 3 },
+          { op: "str_concat", dst: 13, lhs: 13, rhs: 12 },
+          { op: "str_concat", dst: 13, lhs: 13, rhs: 4 },
+          { op: "str_concat", dst: 13, lhs: 13, rhs: 12 },
+          { op: "str_concat", dst: 13, lhs: 13, rhs: 6 },
+          { op: "str_concat", dst: 13, lhs: 13, rhs: 12 },
+          { op: "str_concat", dst: 13, lhs: 13, rhs: 8 },
+          { op: "and_bool", dst: 14, lhs: 9, rhs: 10 },
+          { op: "not_bool", dst: 15, src: 11 },
+          { op: "and_bool", dst: 14, lhs: 14, rhs: 15 },
+          {
+            op: "assert_true",
+            condReg: 14,
+            errorCode: "CLEARANCE_MISMATCH",
+            message: "expected conf 0 and 2 cleared and 9 uncleared",
+          },
+          { op: "ret", src: 13 },
+        ],
+      };
+
+      const { wasmOut } = await runDifferential({
+        eventId: "ev-author-clearance",
+        func: authorAndClearanceFn,
+        args: [],
+        callerDid: "did:cf:caller-carol",
+        clearedConfIds: [2, 5],
+        baseTuples: [makeAuthoredTuple("base-alice", "did:cf:alice", 1, 4)],
+        tupleResolver: (_relId, pk) =>
+          pk === "ondemand-bob"
+            ? makeAuthoredTuple("ondemand-bob", "did:cf:bob", 2, 4)
+            : undefined,
+      });
+      expect(wasmOut.ok).toBe(true);
+      expect(wasmOut.returnValue?.value).toBe(
+        "did:cf:alice|did:cf:caller-carol||did:cf:bob|",
+      );
+      expect(wasmOut.returnValue?.confId).toBe(2);
+
+      // Verify `caller_has_clearance` preserves `(PUBLIC_CONF, current_pc_integ)` under `pc_push`.
+      const { wasmOut: clearanceLabel } = await runDifferential({
+        eventId: "ev-clearance-label",
+        func: {
+          name: "clearance_pc_integ",
+          role: "kernel",
+          paramTypes: ["bool"],
+          returnType: "bool",
+          registerCount: 2,
+          maxFuel: 20,
+          declaredReadRelations: [],
+          declaredWriteRelations: [],
+          instructions: [
+            { op: "load_arg", dst: 0, argIndex: 0, expectedType: "bool" },
+            { op: "pc_push", condReg: 0 },
+            { op: "caller_has_clearance", dst: 1, confId: 5 },
+            { op: "pc_pop" },
+            { op: "ret", src: 1 },
+          ],
+        },
+        args: [{ confId: 0, integId: 7, value: true }],
+        clearedConfIds: [5],
+      });
+      expect(clearanceLabel.ok).toBe(true);
+      expect(clearanceLabel.returnValue).toEqual({
+        confId: 0,
+        integId: 7,
+        value: true,
+      });
+    });
+
+    it("faults fail-closed with UnprotectedSecretBranch when branch_if_not lacks pc_push", async () => {
+      const unprotectedFn: VmExecutionInput["func"] = {
+        name: "unprotected_secret_branch",
+        role: "handler",
+        paramTypes: ["bool"],
+        returnType: "i64",
+        registerCount: 3,
+        maxFuel: 30,
+        declaredReadRelations: [],
+        declaredWriteRelations: [1],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "bool" },
+          { op: "const_utf8", dst: 1, value: "pre-branch-row" },
+          { op: "const_i64", dst: 2, value: 10n },
+          {
+            op: "write_tuple",
+            relationId: 1,
+            keyReg: 1,
+            slotValues: [{ slotId: 0, reg: 2 }],
+            targetMaxConfId: 2,
+          },
+          { op: "branch_if_not", condReg: 0, targetPc: 6 },
+          { op: "const_i64", dst: 2, value: 20n },
+          { op: "ret", src: 2 },
+        ],
+      };
+
+      const { wasmOut: secretFault, refOut: secretFaultRef } =
+        await runDifferential({
+          eventId: "ev-secret-branch-fault",
+          func: unprotectedFn,
+          args: [{ confId: 1, integId: 3, value: true }],
+        });
+      expect(secretFault.ok).toBe(false);
+      expect(secretFault.fault).toEqual({
+        code: "UnprotectedSecretBranch",
+        message: "branch_if_not on confidential condition requires pc_push",
+      });
+      expect(secretFaultRef.fault).toEqual(secretFault.fault);
+      expect(secretFault.writtenTuples).toEqual([]);
+
+      // Public condition (`confId: 0`) on the exact same function succeeds without `pc_push`.
+      const { wasmOut: publicOk } = await runDifferential({
+        eventId: "ev-public-branch-ok",
+        func: unprotectedFn,
+        args: [{ confId: 0, integId: 3, value: false }],
+      });
+      expect(publicOk.ok).toBe(true);
+      expect(publicOk.returnValue?.value).toBe(10n);
+      expect(publicOk.writtenTuples.length).toBe(1);
     });
   });
 });

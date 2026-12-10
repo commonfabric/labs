@@ -231,6 +231,10 @@ function isPatternPrimitiveCall(node: ts.Node): boolean {
   return (
     REACTIVE_CALL_NAMES.has(name) ||
     HANDLER_CALL_NAMES.has(name) ||
+    name === "defineHandler" ||
+    name === "defineView" ||
+    name === "defineRule" ||
+    name === "Rule" ||
     name === "pattern"
   );
 }

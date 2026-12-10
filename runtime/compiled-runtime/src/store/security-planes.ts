@@ -669,14 +669,17 @@ export interface WitnessQuorumFenceOptions {
   /** Set of trusted witness identifiers eligible to form a quorum. */
   readonly trustedWitnessIds: readonly string[] | ReadonlySet<string>;
 
-  /** Optional per-witness 32-byte BLAKE3 MAC keys for cryptographic checks. */
+  /** Per-witness 32-byte BLAKE3 MAC keys required for quorum verification. */
   readonly witnessKeys?: ReadonlyMap<string, Uint8Array>;
 
   /** Whether the store starts fenced in read-only recovery mode. */
   readonly initialRecoveryFence?: boolean;
 }
 
-/** Signs a witness attestation over `(spaceDid, seq, mmrRootHex)` using `key`. */
+/**
+ * Signs a witness attestation over `(witnessId, spaceDid, seq, mmrRootHex)`
+ * using a required 32-byte witness MAC `key`.
+ */
 export function signWitnessAttestation(
   witnessId: string,
   spaceDid: string,
@@ -684,10 +687,18 @@ export function signWitnessAttestation(
   mmrRootHex: string,
   key?: Uint8Array,
 ): WitnessAttestation {
-  const payload = encodeWitnessAttestationPayload(spaceDid, seq, mmrRootHex);
-  const sig = key !== undefined
-    ? blake3(payload, { key, dkLen: 32 })
-    : blake3(payload, { dkLen: 32 });
+  if (key === undefined || key.length !== 32) {
+    throw new WitnessQuorumError(
+      `Witness attestation signing for ${witnessId} requires a 32-byte MAC key`,
+    );
+  }
+  const payload = encodeWitnessAttestationPayload(
+    witnessId,
+    spaceDid,
+    seq,
+    mmrRootHex,
+  );
+  const sig = blake3(payload, { key, dkLen: 32 });
   return {
     witnessId,
     spaceDid,
@@ -698,16 +709,27 @@ export function signWitnessAttestation(
 }
 
 function encodeWitnessAttestationPayload(
+  witnessId: string,
   spaceDid: string,
   seq: SeqNo,
   mmrRootHex: string,
 ): Uint8Array {
-  const w = new ByteWriter(96);
+  const w = new ByteWriter(128);
   w.writeStr("CF-WITNESS-V1");
+  w.writeStr(witnessId);
   w.writeStr(spaceDid);
   w.writeU64(seq);
   w.writeStr(mmrRootHex);
   return w.toUint8Array();
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 /**
@@ -784,29 +806,35 @@ export class WitnessQuorumFence {
     readonly requiredCount: number;
     readonly validWitnessIds: readonly string[];
   } {
+    const requiredCount = this.quorumThreshold;
+    if (this.#witnessKeys === undefined) {
+      return {
+        ok: false,
+        validCount: 0,
+        requiredCount,
+        validWitnessIds: [],
+      };
+    }
     const validWitnesses = new Set<string>();
-    const payload = encodeWitnessAttestationPayload(
-      this.#spaceDid,
-      seq,
-      mmrRootHex,
-    );
 
     for (const att of attestations) {
       if (att.spaceDid !== this.#spaceDid) continue;
       if (att.seq !== seq) continue;
       if (att.mmrRootHex !== mmrRootHex) continue;
       if (!this.#trustedWitnessIds.has(att.witnessId)) continue;
-      const key = this.#witnessKeys?.get(att.witnessId);
-      const expectedHex = bytesToHex(
-        key !== undefined
-          ? blake3(payload, { key, dkLen: 32 })
-          : blake3(payload, { dkLen: 32 }),
+      const key = this.#witnessKeys.get(att.witnessId);
+      if (key === undefined || key.length !== 32) continue;
+      const payload = encodeWitnessAttestationPayload(
+        att.witnessId,
+        this.#spaceDid,
+        seq,
+        mmrRootHex,
       );
-      if (att.signatureHex !== expectedHex) continue;
+      const expectedHex = bytesToHex(blake3(payload, { key, dkLen: 32 }));
+      if (!constantTimeHexEqual(att.signatureHex, expectedHex)) continue;
       validWitnesses.add(att.witnessId);
     }
 
-    const requiredCount = this.quorumThreshold;
     return {
       ok: validWitnesses.size >= requiredCount,
       validCount: validWitnesses.size,

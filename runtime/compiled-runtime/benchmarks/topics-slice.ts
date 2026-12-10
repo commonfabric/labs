@@ -20,8 +20,8 @@ import {
   ExpiryTimerWheel,
   PUBLIC_CONF_ID,
   SplitCfcEngine,
-} from "../cfc/mod.ts";
-import { compilePatternSource } from "../compiler/mod.ts";
+} from "../src/cfc/mod.ts";
+import { compilePatternSource } from "../src/compiler/mod.ts";
 import {
   AutonomousRuleEngine,
   DemandIvmEngine,
@@ -31,8 +31,8 @@ import {
   type ViewOutputRow,
   type ViewPullOptions,
   type ViewPullResult,
-} from "../ivm/mod.ts";
-import { SqliteTupleStore } from "../store/mod.ts";
+} from "../src/ivm/mod.ts";
+import { SqliteTupleStore } from "../src/store/mod.ts";
 import {
   type CapabilityRef,
   type CommitWaveInput,
@@ -46,9 +46,9 @@ import {
   type TupleStore,
   type TypedSsaFunction,
   type ZSetDelta,
-} from "../types.ts";
-import { SessionCapabilityTable, VirtualKeysetWindow } from "../ui/mod.ts";
-import { encodeBinaryTuple, WasmCoreEngine } from "../vm/mod.ts";
+} from "../src/types.ts";
+import { SessionCapabilityTable, VirtualKeysetWindow } from "../src/ui/mod.ts";
+import { encodeBinaryTuple, WasmCoreEngine } from "../src/vm/mod.ts";
 
 const TEXT_ENCODER = new TextEncoder();
 const SPACE_TOPICS = "did:key:topics-space";

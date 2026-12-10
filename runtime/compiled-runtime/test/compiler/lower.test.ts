@@ -2,8 +2,33 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 
 import { compilePatternSource } from "../../src/compiler/mod.ts";
+import {
+  bindUiState,
+  callerHasClearance,
+  defineConfClass,
+  defineHandler,
+  defineRelation,
+  defineView,
+  defineWishRelation,
+  f64ToI64,
+  i64ToF64,
+  regexMatch,
+  scan,
+  setUiState,
+  strCodepointSlice,
+  strGraphemeAt,
+  strGraphemeCount,
+  strIndexOf,
+  strReplaceAll,
+  uiState,
+  viewCount,
+} from "../../src/stdlib/pattern-dsl.ts";
 import type { CapabilityRef, StoredTuple } from "../../src/types.ts";
-import { isCapabilityRef, WasmCoreEngine } from "../../src/vm/mod.ts";
+import {
+  encodeBinaryTuple,
+  isCapabilityRef,
+  WasmCoreEngine,
+} from "../../src/vm/mod.ts";
 
 describe("lower", () => {
   describe("compilePatternSource()", () => {
@@ -406,13 +431,16 @@ describe("lower", () => {
       ).toBe(true);
     });
 
-    it("lowers rich defineRelation and defineStatement metadata, statementKeyColumns, and confidentiality ceilings", () => {
+    it("lowers rich defineRelation and defineStatement metadata, statementKeyColumns, and defineConfClass ceilings", () => {
       const source = `
+        const TEAM_CONF = defineConfClass(1, ["team:alpha"]);
+        const OWNER_CONF = defineConfClass(2, ["principal:owner"]);
+
         export const TeamTopics = defineRelation("team_topics", {
           relationId: 10,
           primaryKey: ["spaceId", "id"],
-          confidentiality: "team-eng",
-          writeAuthorizedPrincipals: ["team-eng"],
+          sharedPartitionMaxExistenceConfId: TEAM_CONF,
+          writeAuthorizedPrincipals: ["team:alpha"],
           ownerColumn: "ownerDid",
           recipientColumn: "reviewerDid",
           stampAuthoredByCaller: true,
@@ -432,7 +460,7 @@ describe("lower", () => {
             secretNote: {
               kind: "utf8",
               nullable: true,
-              declaredConfId: 2,
+              declaredConfId: OWNER_CONF,
               fieldUid: 108,
             },
           },
@@ -440,7 +468,7 @@ describe("lower", () => {
 
         export const PrivateInbox = defineRelation("private_inbox", {
           primaryKey: "offerId",
-          confidentiality: "owner-private",
+          sharedPartitionMaxExistenceConfId: OWNER_CONF,
           ownerPrincipalSlot: 1,
           recipientPrincipalSlot: 2,
           columns: {
@@ -479,6 +507,10 @@ describe("lower", () => {
 
       expect(bundle.legacyNodes).toEqual([]);
       expect(bundle.diagnostics).toEqual([]);
+      expect(bundle.confClasses).toEqual([
+        { id: 1, atoms: ["team:alpha"] },
+        { id: 2, atoms: ["principal:owner"] },
+      ]);
       expect(bundle.relations.length).toBe(3);
 
       const topics = bundle.relations[0];
@@ -486,7 +518,7 @@ describe("lower", () => {
       expect(topics.tableKind).toBe("relation");
       expect(topics.primaryKeyFieldUids).toEqual([101, 102]);
       expect(topics.sharedPartitionMaxExistenceConfId).toBe(1);
-      expect(topics.writeAuthorizedPrincipals).toEqual(["team-eng"]);
+      expect(topics.writeAuthorizedPrincipals).toEqual(["team:alpha"]);
       expect(topics.ownerPrincipalSlot).toBe(2);
       expect(topics.recipientPrincipalSlot).toBe(3);
       expect(topics.stampAuthoredByCaller).toBe(true);
@@ -525,6 +557,7 @@ describe("lower", () => {
       const source = `
         const PUBLISH_SURFACE = "TopicsPublishSurface";
         const PUBLISH_ACTION = "PublishTopic";
+        const WRITER_CONF = defineConfClass(1, ["board:writer"]);
 
         const Meta = defineRelation("meta", {
           relationId: 1,
@@ -615,24 +648,11 @@ describe("lower", () => {
               actionId: PUBLISH_ACTION,
             },
             requiredIntegFloor: ["verified-caller"],
-            adminMetaCheck: {
-              relation: Meta,
-              metaKey: "board_config",
-              slot: "adminDid",
-            },
-            spaceAccessCheck: {
-              memberRelation: RoomMembers,
-              roomIdParam: "spaceDid",
-              accessSlot: "role",
-              minLevel: "WRITE",
-            },
+            requiredClearanceConfId: WRITER_CONF,
             authoredByTupleChecks: [
               { relation: Topics, keyParam: "callerDid" },
             ],
             ownerKeyParam: "callerDid",
-            representsCallerCheck: {
-              companionProfileSpace: "#profile",
-            },
           },
           ({ callerDid, spaceDid, title, body, subtitle, agentName }) => {
             const cleanTitle = strTrim(title);
@@ -723,7 +743,12 @@ describe("lower", () => {
             returnType: "utf8",
           },
           (callerDid, topicKey, emoji, retract) => {
-            if (!isSingleEmoji(emoji)) {
+            if (
+              !(
+                strGraphemeCount(emoji) === 1 &&
+                regexMatch(emoji, "^\\\\p{Extended_Pictographic}")
+              )
+            ) {
               throw new Error("INVALID_EMOJI: single emoji required");
             }
             assert(Topics.has(topicKey), "TOPIC_NOT_FOUND", "Unknown topic");
@@ -794,20 +819,9 @@ describe("lower", () => {
           actionId: "PublishTopic",
         },
         requiredIntegFloor: ["verified-caller"],
-        adminMetaCheck: {
-          relationId: 1,
-          metaKey: "board_config",
-          slotId: 1,
-        },
-        spaceAccessCheck: {
-          memberRelationId: 2,
-          roomIdParam: "spaceDid",
-          accessSlotId: 3,
-          minLevel: "WRITE",
-        },
+        requiredClearanceConfId: 1,
         authoredByTupleChecks: [{ relationId: 4, keyParam: "callerDid" }],
         ownerKeyParam: "callerDid",
-        representsCallerCheck: { companionProfileSpace: "#profile" },
       });
 
       for (const fn of bundle.functions) {
@@ -859,8 +873,8 @@ describe("lower", () => {
             integId: 7,
             value: "References @top/4 and @top/12 plus duplicate @top/4.",
           },
-          { confId: 0, integId: 0, value: null },
-          { confId: 0, integId: 0, value: null },
+          { confId: 0, integId: 7, value: null },
+          { confId: 0, integId: 7, value: null },
         ],
         tupleResolver: (relId, pk) => store.get(`${relId}:${pk}`),
       });
@@ -1062,9 +1076,6 @@ describe("lower", () => {
             .topK("sentAt", "desc", 25),
           {
             keyLookupColumn: "id",
-            companionProfileSlots: [
-              { didOrCapColumn: "authorDid", targetPrefix: "author" },
-            ],
           },
         );
 
@@ -1160,9 +1171,6 @@ describe("lower", () => {
         "sentAt",
       ]);
       expect(cardsView.keyLookupSlot).toBe(0);
-      expect(cardsView.companionProfileSlots).toEqual([
-        { didOrCapSlot: 1, targetPrefix: "author" },
-      ]);
 
       const joinedView = bundle.views?.find((v) =>
         v.name === "messagesWithUsers"
@@ -1313,6 +1321,1192 @@ describe("lower", () => {
         "hello world",
         1000n,
       ]);
+    });
+
+    it("tracks PC confidentiality labels across ternary, short-circuit && / ||, and loops with break/continue/return", async () => {
+      const wasmEngine = await WasmCoreEngine.create();
+      const source = `
+        const SECRET_CONF = defineConfClass(1, ["secret:vault"]);
+
+        const Secrets = defineRelation("secrets", {
+          relationId: 1,
+          primaryKey: "id",
+          sharedPartitionMaxExistenceConfId: SECRET_CONF,
+          columns: {
+            id: "utf8",
+            flag: { kind: "bool", declaredConfId: SECRET_CONF },
+            limit: { kind: "i64", declaredConfId: SECRET_CONF },
+          },
+        });
+
+        const PublicLog = defineRelation("public_log", {
+          relationId: 2,
+          primaryKey: "id",
+          sharedPartitionMaxExistenceConfId: 0,
+          columns: {
+            id: "utf8",
+            note: "utf8",
+          },
+        });
+
+        export const seedSecret = defineHandler(
+          "seedSecret",
+          {
+            params: [
+              { name: "id", kind: "utf8" },
+              { name: "flag", kind: "bool" },
+              { name: "limit", kind: "i64" },
+            ],
+            returnType: "utf8",
+          },
+          ({ id, flag, limit }) => {
+            Secrets.set(id, { id, flag, limit });
+            return id;
+          },
+        );
+
+        export const leakViaTernary = defineHandler(
+          "leakViaTernary",
+          {
+            params: [{ name: "id", kind: "utf8" }],
+            returnType: "utf8",
+          },
+          ({ id }) => {
+            const s = Secrets.get(id);
+            const out = s.flag
+              ? PublicLog.set("t1", { id: "t1", note: "leaked" })
+              : "";
+            return out;
+          },
+        );
+
+        export const leakViaShortCircuitAnd = defineHandler(
+          "leakViaShortCircuitAnd",
+          {
+            params: [{ name: "id", kind: "utf8" }],
+            returnType: "bool",
+          },
+          ({ id }) => {
+            const s = Secrets.get(id);
+            const ran = s.flag &&
+              PublicLog.set("t2", { id: "t2", note: "leaked" }) === "";
+            return ran;
+          },
+        );
+
+        export const leakViaShortCircuitOr = defineHandler(
+          "leakViaShortCircuitOr",
+          {
+            params: [{ name: "id", kind: "utf8" }],
+            returnType: "bool",
+          },
+          ({ id }) => {
+            const s = Secrets.get(id);
+            const ran = s.flag ||
+              PublicLog.set("t3", { id: "t3", note: "leaked" }) === "";
+            return ran;
+          },
+        );
+
+        export const computeSecretLabelAndBalancedLoops = defineHandler(
+          "computeSecretLabelAndBalancedLoops",
+          {
+            params: [
+              { name: "id", kind: "utf8" },
+              { name: "earlyStop", kind: "bool" },
+            ],
+            returnType: "utf8",
+          },
+          ({ id, earlyStop }) => {
+            const s = Secrets.get(id);
+            const tag = s.flag ? "hot" : "cold";
+
+            let acc = 0;
+            for (let i = 0; i < 6; i++) {
+              if (i === 1) {
+                continue;
+              }
+              if (earlyStop && i === 4) {
+                return tag + ":early:" + i64ToUtf8(acc);
+              }
+              if (i === 5) {
+                break;
+              }
+              acc += i;
+            }
+
+            let w = 0;
+            while (w < 4) {
+              w += 1;
+              if (w === 2) continue;
+              if (w === 3) break;
+              acc += 10;
+            }
+
+            let d = 0;
+            do {
+              d += 1;
+              if (d === 1) continue;
+              acc += 100;
+              if (d >= 2) break;
+            } while (d < 5);
+
+            return tag + ":" + i64ToUtf8(acc);
+          },
+        );
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/system/pc-labels.ts",
+        sourceText: source,
+      });
+
+      expect(bundle.legacyNodes).toEqual([]);
+      expect(bundle.diagnostics).toEqual([]);
+      for (const fn of bundle.functions) {
+        expect(wasmEngine.verifyFunction(fn)).toEqual({ ok: true });
+      }
+
+      const ternaryFn = bundle.functions.find((f) =>
+        f.name === "leakViaTernary"
+      )!;
+      const andFn = bundle.functions.find((f) =>
+        f.name === "leakViaShortCircuitAnd"
+      )!;
+      const orFn = bundle.functions.find((f) =>
+        f.name === "leakViaShortCircuitOr"
+      )!;
+      for (const fn of [ternaryFn, andFn, orFn]) {
+        const ops = fn.instructions.map((ins) => ins.op);
+        expect(ops).toContain("pc_push");
+        expect(ops).toContain("pc_pop");
+      }
+
+      const seedFn = bundle.functions.find((f) => f.name === "seedSecret")!;
+      const seededTrue = wasmEngine.executeFunction({
+        func: seedFn,
+        eventId: "ev-seed-true",
+        commitSeq: 1,
+        args: [
+          { confId: 0, integId: 1, value: "s-true" },
+          { confId: 1, integId: 1, value: true },
+          { confId: 1, integId: 1, value: 3n },
+        ],
+      });
+      expect(seededTrue.ok).toBe(true);
+      const seededFalse = wasmEngine.executeFunction({
+        func: seedFn,
+        eventId: "ev-seed-false",
+        commitSeq: 2,
+        args: [
+          { confId: 0, integId: 1, value: "s-false" },
+          { confId: 1, integId: 1, value: false },
+          { confId: 1, integId: 1, value: 3n },
+        ],
+      });
+      expect(seededFalse.ok).toBe(true);
+
+      const store = new Map<string, StoredTuple>([
+        ["1:s-true", seededTrue.writtenTuples[0]],
+        ["1:s-false", seededFalse.writtenTuples[0]],
+      ]);
+
+      // Secret ternary attempting to write to a public relation is blocked by
+      // elevated PC confidentiality (`ConfidentialControlFlowLeak`), never `UnprotectedSecretBranch`.
+      const ternaryLeak = wasmEngine.executeFunction({
+        func: ternaryFn,
+        eventId: "ev-leak-ternary",
+        commitSeq: 3,
+        args: [{ confId: 0, integId: 1, value: "s-true" }],
+        tupleResolver: (relId, pk) => store.get(`${relId}:${pk}`),
+      });
+      expect(ternaryLeak.ok).toBe(false);
+      expect(ternaryLeak.fault?.code).toBe("ConfidentialControlFlowLeak");
+      expect(ternaryLeak.writtenTuples).toEqual([]);
+
+      // Secret `&&` attempting to write to a public relation is blocked too.
+      const andLeak = wasmEngine.executeFunction({
+        func: andFn,
+        eventId: "ev-leak-and",
+        commitSeq: 4,
+        args: [{ confId: 0, integId: 1, value: "s-true" }],
+        tupleResolver: (relId, pk) => store.get(`${relId}:${pk}`),
+      });
+      expect(andLeak.ok).toBe(false);
+      expect(andLeak.fault?.code).toBe("ConfidentialControlFlowLeak");
+      expect(andLeak.writtenTuples).toEqual([]);
+
+      // Secret `||` attempting to write to a public relation when `s.flag === false`
+      // also runs under `s.flag`'s PC label and is blocked.
+      const orLeak = wasmEngine.executeFunction({
+        func: orFn,
+        eventId: "ev-leak-or",
+        commitSeq: 5,
+        args: [{ confId: 0, integId: 1, value: "s-false" }],
+        tupleResolver: (relId, pk) => store.get(`${relId}:${pk}`),
+      });
+      expect(orLeak.ok).toBe(false);
+      expect(orLeak.fault?.code).toBe("ConfidentialControlFlowLeak");
+      expect(orLeak.writtenTuples).toEqual([]);
+
+      // Pure secret ternary propagates `confId: 1` to the returned value, and
+      // `for` / `while` / `do..while` with `break`, `continue`, and `return` execute cleanly.
+      const loopFn = bundle.functions.find((f) =>
+        f.name === "computeSecretLabelAndBalancedLoops"
+      )!;
+      const fullLoopOut = wasmEngine.executeFunction({
+        func: loopFn,
+        eventId: "ev-loop-full",
+        commitSeq: 6,
+        args: [
+          { confId: 0, integId: 1, value: "s-true" },
+          { confId: 0, integId: 1, value: false },
+        ],
+        tupleResolver: (relId, pk) => store.get(`${relId}:${pk}`),
+      });
+      expect(fullLoopOut.ok).toBe(true);
+      // for: i=0 (+0), i=1 (continue), i=2 (+2), i=3 (+3), i=4 (+4), i=5 (break) => 9
+      // while: w=1 (+10), w=2 (continue), w=3 (break) => 19
+      // do..while: d=1 (continue), d=2 (+100, break) => 119
+      expect(fullLoopOut.returnValue?.value).toBe("hot:119");
+      expect(fullLoopOut.returnValue?.confId).toBe(1);
+
+      const earlyOut = wasmEngine.executeFunction({
+        func: loopFn,
+        eventId: "ev-loop-early",
+        commitSeq: 7,
+        args: [
+          { confId: 0, integId: 1, value: "s-false" },
+          { confId: 0, integId: 1, value: true },
+        ],
+        tupleResolver: (relId, pk) => store.get(`${relId}:${pk}`),
+      });
+      expect(earlyOut.ok).toBe(true);
+      expect(earlyOut.returnValue?.value).toBe("cold:early:5");
+      expect(earlyOut.returnValue?.confId).toBe(1);
+    });
+
+    it("lowers modulo % / %= (rem_i64) and mixed i64/f64 promotion (i64_to_f64, lt_f64, le_f64, eq) into WASM-executed TypedSSA", async () => {
+      const wasmEngine = await WasmCoreEngine.create();
+      const source = `
+        export const evalMixedMath = defineHandler(
+          "evalMixedMath",
+          {
+            params: [
+              { name: "whole", kind: "i64" },
+              { name: "frac", kind: "f64" },
+            ],
+            returnType: "i64",
+          },
+          ({ whole, frac }) => {
+            assert(1 + 0.5 === 1.5, "ADD_MIXED", "1 + 0.5 must equal 1.5");
+            assert(5 - 1.25 === 3.75, "SUB_MIXED", "5 - 1.25 must equal 3.75");
+            assert(3 * 1.5 === 4.5, "MUL_MIXED", "3 * 1.5 must equal 4.5");
+            assert(9 / 2.0 === 4.5, "DIV_MIXED", "9 / 2.0 must equal 4.5");
+            assert(whole + frac > 10.2, "GT_F64", "Expected sum > 10.2");
+            assert(whole <= frac * 5, "LE_F64", "Expected whole <= frac * 5");
+
+            let rem = whole % 4;
+            rem += 10;
+            rem %= 7;
+            const converted = f64ToI64(i64ToF64(rem) + frac);
+            return converted;
+          },
+        );
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/system/mixed-math.ts",
+        sourceText: source,
+      });
+
+      expect(bundle.legacyNodes).toEqual([]);
+      expect(bundle.diagnostics).toEqual([]);
+      const mathFn = bundle.functions.find((f) => f.name === "evalMixedMath")!;
+      expect(wasmEngine.verifyFunction(mathFn)).toEqual({ ok: true });
+
+      const ops = mathFn.instructions.map((ins) => ins.op);
+      expect(ops).toContain("rem_i64");
+      expect(ops).toContain("i64_to_f64");
+      expect(ops).toContain("f64_to_i64");
+      expect(ops).toContain("lt_f64");
+      expect(ops).toContain("le_f64");
+
+      const execOut = wasmEngine.executeFunction({
+        func: mathFn,
+        eventId: "ev-math-1",
+        commitSeq: 1,
+        args: [
+          { confId: 0, integId: 1, value: 9n },
+          { confId: 0, integId: 1, value: 2.5 },
+        ],
+      });
+      expect(execOut.ok).toBe(true);
+      // whole = 9 -> 9 % 4 = 1 -> +10 = 11 -> 11 % 7 = 4 -> 4.0 + 2.5 = 6.5 -> f64ToI64 = 6n
+      expect(execOut.returnValue?.value).toBe(6n);
+    });
+
+    it("lowers defineWishRelation, Rel.keys, Rel.authorOf, callerHasClearance, Unicode string opcodes, and viewerDid/tzOffsetMin systemBindings", async () => {
+      const wasmEngine = await WasmCoreEngine.create();
+      const source = `
+        const EXEC_CONF = defineConfClass(2, ["role:exec"]);
+
+        const WishedDirectory = defineWishRelation("wished_directory", {
+          relationId: 1,
+          spaceAlias: "orgDirectory",
+          wishQuery: "#org-directory",
+          viewName: "activeMembers",
+          primaryKey: "did",
+          columns: {
+            did: "utf8",
+            handle: "utf8",
+          },
+        });
+
+        const Notes = defineRelation("notes", {
+          relationId: 2,
+          primaryKey: "id",
+          stampAuthoredByCaller: true,
+          columns: {
+            id: "utf8",
+            text: "utf8",
+          },
+        });
+
+        export const directoryView = defineView(
+          "directoryView",
+          scan(WishedDirectory).topK("did", "asc", 20),
+        );
+
+        export const inspectAndFormat = defineHandler(
+          "inspectAndFormat",
+          {
+            params: [
+              { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+              { name: "tzOffsetMin", kind: "i64", systemBinding: "tzOffsetMin" },
+              { name: "rawText", kind: "utf8" },
+            ],
+            returnType: "utf8",
+          },
+          ({ viewerDid, tzOffsetMin, rawText }) => {
+            const hasExec = callerHasClearance(EXEC_CONF);
+            const hasProfile = WishedDirectory.has(viewerDid);
+            let handle = "anon";
+            let vouchIssuer = "none";
+            if (hasProfile) {
+              const prof = WishedDirectory.get(viewerDid);
+              handle = prof.handle;
+              vouchIssuer = WishedDirectory.authorOf(viewerDid);
+            }
+
+            const keyList = Notes.keys("note:", 25);
+            const keyCount = strSplitCount(keyList, "\\n");
+            let firstAuthor = "";
+            if (keyCount > 0) {
+              const firstKey = strSplitAt(keyList, "\\n", 0);
+              firstAuthor = Notes.authorOf(firstKey);
+            }
+
+            const cleaned = strReplaceAll(rawText, "--", ":");
+            const colonPos = strIndexOf(cleaned, ":");
+            const prefix = colonPos >= 0
+              ? strCodepointSlice(cleaned, 0, colonPos)
+              : cleaned;
+            const gCount = strGraphemeCount(prefix);
+            const firstGrapheme = strGraphemeAt(prefix, 0);
+            const startsEmoji = regexMatch(
+              firstGrapheme,
+              "^\\\\p{Extended_Pictographic}",
+            );
+
+            return (
+              handle +
+              "|" +
+              vouchIssuer +
+              "|" +
+              (hasExec ? "exec" : "std") +
+              "|tz=" +
+              i64ToUtf8(tzOffsetMin) +
+              "|keys=" +
+              i64ToUtf8(keyCount) +
+              "|by=" +
+              firstAuthor +
+              "|g=" +
+              i64ToUtf8(gCount) +
+              "|first=" +
+              firstGrapheme +
+              "|emoji=" +
+              (startsEmoji ? "1" : "0")
+            );
+          },
+        );
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/apps/wish-and-intrinsics.ts",
+        sourceText: source,
+      });
+
+      expect(bundle.legacyNodes).toEqual([]);
+      expect(bundle.diagnostics).toEqual([]);
+      expect(bundle.confClasses).toEqual([{ id: 2, atoms: ["role:exec"] }]);
+      expect(bundle.wishBindings).toEqual([
+        { alias: "orgDirectory", query: "#org-directory" },
+      ]);
+
+      const wishRel = bundle.relations.find((r) =>
+        r.name === "wished_directory"
+      )!;
+      expect(wishRel.foreignSource).toEqual({
+        spaceAlias: "orgDirectory",
+        viewName: "activeMembers",
+      });
+      expect(wishRel.writeAuthorizedPrincipals).toEqual([]);
+
+      const handlerManifest = bundle.handlers?.find((h) =>
+        h.name === "inspectAndFormat"
+      )!;
+      expect(handlerManifest.params[0].systemBinding).toBe("viewerDid");
+      expect(handlerManifest.params[1].systemBinding).toBe("tzOffsetMin");
+
+      for (const fn of bundle.functions) {
+        expect(wasmEngine.verifyFunction(fn)).toEqual({ ok: true });
+      }
+
+      // Build seed tuples via a helper bundle so binary tuple encoding is exact.
+      const seedBundle = compilePatternSource({
+        file: "patterns/apps/seed-helper.ts",
+        sourceText: `
+          const Dir = defineRelation("dir", {
+            relationId: 1,
+            primaryKey: "did",
+            columns: { did: "utf8", handle: "utf8" },
+          });
+          const Notes = defineRelation("notes", {
+            relationId: 2,
+            primaryKey: "id",
+            columns: { id: "utf8", text: "utf8" },
+          });
+          export const seed = defineHandler(
+            "seed",
+            {
+              params: [
+                { name: "did", kind: "utf8" },
+                { name: "handle", kind: "utf8" },
+              ],
+            },
+            ({ did, handle }) => {
+              Dir.set(did, { did, handle });
+              Notes.set("note:1", { id: "note:1", text: "hello" });
+            },
+          );
+        `,
+      });
+      const seedOut = wasmEngine.executeFunction({
+        func: seedBundle.functions[0],
+        eventId: "ev-seed-dir",
+        commitSeq: 1,
+        callerDid: "did:key:admin",
+        args: [
+          { confId: 0, integId: 1, value: "did:key:viewer" },
+          { confId: 0, integId: 1, value: "alice" },
+        ],
+      });
+      expect(seedOut.ok).toBe(true);
+      const dirDraft = {
+        ...seedOut.writtenTuples[0],
+        issuerDid: "did:key:directory-owner",
+      };
+      const dirTuple: StoredTuple = {
+        ...dirDraft,
+        encodedBytes: encodeBinaryTuple(dirDraft),
+      };
+      const noteDraft = {
+        ...seedOut.writtenTuples[1],
+        issuerDid: "did:key:note-author",
+      };
+      const noteTuple: StoredTuple = {
+        ...noteDraft,
+        encodedBytes: encodeBinaryTuple(noteDraft),
+      };
+
+      const inspectFn = bundle.functions.find((f) =>
+        f.name === "inspectAndFormat"
+      )!;
+      const runOut = wasmEngine.executeFunction({
+        func: inspectFn,
+        eventId: "ev-inspect-1",
+        commitSeq: 2,
+        callerDid: "did:key:viewer",
+        clearedConfIds: [2],
+        baseTuples: [dirTuple, noteTuple],
+        relationKeyScans: [
+          {
+            relationId: 2,
+            prefix: "note:",
+            limit: 25,
+            keys: ["note:1", "note:2"],
+          },
+        ],
+        args: [
+          { confId: 0, integId: 1, value: "did:key:viewer" },
+          { confId: 0, integId: 1, value: -480n },
+          { confId: 0, integId: 1, value: "🚀👍🏽Hi--world" },
+        ],
+      });
+      expect(runOut.ok).toBe(true);
+      expect(runOut.returnValue?.value).toBe(
+        "alice|did:key:directory-owner|exec|tz=-480|keys=2|by=did:key:note-author|g=4|first=🚀|emoji=1",
+      );
+
+      // Attempting to mutate a read-only `defineWishRelation` emits compile-time error diagnostics.
+      const badWriteBundle = compilePatternSource({
+        file: "patterns/apps/bad-wish-write.ts",
+        sourceText: `
+          const Wished = defineWishRelation("wished", {
+            spaceAlias: "remote",
+            viewName: "rows",
+            primaryKey: "id",
+            columns: { id: "utf8" },
+          });
+          export const badMutate = defineHandler("badMutate", {}, () => {
+            Wished.set("x", { id: "x" });
+            Wished.delete("x");
+          });
+        `,
+      });
+      const errors = badWriteBundle.diagnostics.filter((d) =>
+        d.severity === "error"
+      );
+      expect(errors.length).toBe(2);
+    });
+
+    it("lowers leftJoin with rightPrefix, multi-measure aggregate, parameterized defineView, and plain-object .map() projections", async () => {
+      const wasmEngine = await WasmCoreEngine.create();
+      const source = `
+        const Profiles = defineWishRelation("profiles", {
+          relationId: 1,
+          spaceAlias: "profileSpace",
+          wishQuery: "#profile",
+          viewName: "profilesView",
+          primaryKey: "did",
+          columns: {
+            did: "utf8",
+            displayName: { kind: "utf8", defaultValue: "Guest" },
+            karma: "i64",
+            score: "f64",
+            verified: "bool",
+            bio: { kind: "utf8", nullable: true },
+            badgeCap: "cap",
+          },
+        });
+
+        const Posts = defineRelation("posts", {
+          relationId: 2,
+          primaryKey: "id",
+          columns: {
+            id: "utf8",
+            roomId: "utf8",
+            authorDid: "utf8",
+            body: "utf8",
+            words: "i64",
+            sentAt: "i64",
+          },
+        });
+
+        export const roomStats = defineView(
+          "roomStats",
+          scan(Posts).aggregate({
+            groupBy: ["roomId"],
+            measures: [
+              { name: "postCount", kind: "count" },
+              { name: "totalWords", kind: "sum_i64", valueColumn: "words" },
+              { name: "earliestAt", kind: "min_i64", valueColumn: "sentAt" },
+              { name: "latestAt", kind: "max_i64", valueColumn: "sentAt" },
+              {
+                name: "authorsCsv",
+                kind: "string_agg",
+                valueColumn: "authorDid",
+                separator: ", ",
+                distinct: true,
+              },
+            ],
+            rowMode: "fail",
+          }),
+        );
+
+        export const roomFeed = defineView(
+          "roomFeed",
+          {
+            keyLookupColumn: "id",
+            params: [
+              { name: "roomId", kind: "utf8" },
+              { name: "minWords", kind: "i64" },
+              { name: "tagFilter", kind: "utf8", optional: true },
+              { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+            ],
+          },
+          (env) =>
+            scan(Posts)
+              .filter(
+                (p) =>
+                  p.roomId === env.roomId &&
+                  p.words >= env.minWords &&
+                  (isNull(env.tagFilter) || p.body.includes(env.tagFilter)),
+              )
+              .leftJoin(Profiles, "authorDid", "did", { rightPrefix: "author" })
+              .map((row) => ({
+                id: row.id,
+                headline: row.authorDisplayName + ": " + row.body,
+                isViewer: row.authorDid === env.viewerDid,
+                sentAt: row.sentAt,
+              }))
+              .topK("sentAt", "desc", 20),
+        );
+
+        export const seedPost = defineHandler(
+          "seedPost",
+          {
+            params: [
+              { name: "id", kind: "utf8" },
+              { name: "roomId", kind: "utf8" },
+              { name: "authorDid", kind: "utf8" },
+              { name: "body", kind: "utf8" },
+              { name: "words", kind: "i64" },
+              { name: "sentAt", kind: "i64" },
+            ],
+          },
+          ({ id, roomId, authorDid, body, words, sentAt }) => {
+            Posts.set(id, { id, roomId, authorDid, body, words, sentAt });
+          },
+        );
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/apps/relational-views.ts",
+        sourceText: source,
+      });
+
+      expect(bundle.legacyNodes).toEqual([]);
+      expect(bundle.diagnostics).toEqual([]);
+      expect(bundle.relations.length).toBe(2);
+      for (const fn of bundle.functions) {
+        expect(wasmEngine.verifyFunction(fn)).toEqual({ ok: true });
+      }
+
+      // 1. Multi-measure aggregate operator and schema
+      const statsView = bundle.views?.find((v) => v.name === "roomStats")!;
+      expect(
+        statsView.outputColumns.map((c) => ({
+          name: c.name,
+          kind: c.kind,
+          nullable: c.nullable,
+        })),
+      ).toEqual([
+        { name: "roomId", kind: "utf8", nullable: false },
+        { name: "postCount", kind: "i64", nullable: false },
+        { name: "totalWords", kind: "i64", nullable: false },
+        { name: "earliestAt", kind: "i64", nullable: true },
+        { name: "latestAt", kind: "i64", nullable: true },
+        { name: "authorsCsv", kind: "utf8", nullable: false },
+      ]);
+      const aggOp = bundle.operators.find((op) =>
+        op.operatorId === statsView.rootOperatorId
+      );
+      expect(aggOp).toMatchObject({
+        kind: "aggregate",
+        groupBySlots: [1],
+        aggKind: "count",
+        rowMode: "fail",
+        measures: [
+          { name: "postCount", kind: "count" },
+          { name: "totalWords", kind: "sum_i64", valueSlot: 4 },
+          { name: "earliestAt", kind: "min_i64", valueSlot: 5 },
+          { name: "latestAt", kind: "max_i64", valueSlot: 5 },
+          {
+            name: "authorsCsv",
+            kind: "string_agg",
+            valueSlot: 2,
+            separator: ", ",
+            distinct: true,
+          },
+        ],
+      });
+
+      // 2. `left_join` defaults and parameterized view kernels + plain-object `.map`
+      const leftJoinOp = bundle.operators.find((op) =>
+        op.kind === "left_join"
+      )!;
+      if (leftJoinOp.kind !== "left_join") {
+        throw new Error("Expected left_join operator");
+      }
+      expect(leftJoinOp.leftKeySlot).toBe(2);
+      expect(leftJoinOp.rightKeySlot).toBe(0);
+      expect(leftJoinOp.rightColumnDefaults).toEqual([
+        "",
+        "Guest",
+        0n,
+        0,
+        false,
+        null,
+        null,
+      ]);
+
+      const feedView = bundle.views?.find((v) => v.name === "roomFeed")!;
+      expect(feedView.baseRelationId).toBe(2);
+      expect(feedView.keyLookupSlot).toBe(0);
+      expect(feedView.params).toEqual([
+        { name: "roomId", kind: "utf8", optional: false },
+        { name: "minWords", kind: "i64", optional: false },
+        { name: "tagFilter", kind: "utf8", optional: true },
+        {
+          name: "viewerDid",
+          kind: "utf8",
+          optional: false,
+          systemBinding: "viewerDid",
+        },
+      ]);
+      expect(
+        feedView.outputColumns.map((c) => ({ name: c.name, kind: c.kind })),
+      ).toEqual([
+        { name: "id", kind: "utf8" },
+        { name: "headline", kind: "utf8" },
+        { name: "isViewer", kind: "bool" },
+        { name: "sentAt", kind: "i64" },
+      ]);
+
+      const filterOp = bundle.operators.find((op) => op.kind === "filter")!;
+      const mapOp = bundle.operators.find((op) => op.kind === "map_project")!;
+      if (filterOp.kind !== "filter" || mapOp.kind !== "map_project") {
+        throw new Error("Expected filter and map_project operators");
+      }
+      const predFn = bundle.functions.find((f) =>
+        f.name === filterOp.predicateFn
+      )!;
+      const projFn = bundle.functions.find((f) => f.name === mapOp.projectFn)!;
+      expect(predFn.paramTypes).toEqual([
+        "tuple",
+        "utf8",
+        "i64",
+        "utf8",
+        "utf8",
+      ]);
+      expect(projFn.paramTypes).toEqual([
+        "tuple",
+        "utf8",
+        "i64",
+        "utf8",
+        "utf8",
+      ]);
+
+      // Execute parameterized `.filter` kernel with both `null` and non-`null` optional param.
+      const seedFn = bundle.functions.find((f) => f.name === "seedPost")!;
+      const seededPost = wasmEngine.executeFunction({
+        func: seedFn,
+        eventId: "ev-seed-post",
+        commitSeq: 1,
+        args: [
+          { confId: 0, integId: 1, value: "p1" },
+          { confId: 0, integId: 1, value: "eng" },
+          { confId: 0, integId: 1, value: "did:key:alice" },
+          { confId: 0, integId: 1, value: "Ship #wasm release" },
+          { confId: 0, integId: 1, value: 3n },
+          { confId: 0, integId: 1, value: 500n },
+        ],
+      });
+      expect(seededPost.ok).toBe(true);
+      const postTuple = seededPost.writtenTuples[0];
+
+      const matchNoTag = wasmEngine.executeFunction({
+        func: predFn,
+        eventId: "ev-pred-param-1",
+        args: [
+          { confId: 0, integId: 1, value: postTuple },
+          { confId: 0, integId: 1, value: "eng" },
+          { confId: 0, integId: 1, value: 2n },
+          { confId: 0, integId: 0, value: null },
+          { confId: 0, integId: 1, value: "did:key:alice" },
+        ],
+      });
+      expect(matchNoTag.ok).toBe(true);
+      expect(matchNoTag.returnValue?.value).toBe(true);
+
+      const missTag = wasmEngine.executeFunction({
+        func: predFn,
+        eventId: "ev-pred-param-2",
+        args: [
+          { confId: 0, integId: 1, value: postTuple },
+          { confId: 0, integId: 1, value: "eng" },
+          { confId: 0, integId: 1, value: 2n },
+          { confId: 0, integId: 1, value: "#other" },
+          { confId: 0, integId: 1, value: "did:key:alice" },
+        ],
+      });
+      expect(missTag.ok).toBe(true);
+      expect(missTag.returnValue?.value).toBe(false);
+    });
+
+    it("lowers declarative JSX [UI] trees into UiSurfaceManifest.uiTree and initialUiState with 0 legacyNodes", async () => {
+      const wasmEngine = await WasmCoreEngine.create();
+      const source = `
+        const SEND_SURFACE = "ChatComposeSurface";
+        const SEND_ACTION = "SendChatMessage";
+
+        const Messages = defineRelation("messages", {
+          relationId: 1,
+          primaryKey: "id",
+          columns: {
+            id: "utf8",
+            roomId: "utf8",
+            authorName: "utf8",
+            body: "utf8",
+            pinned: "bool",
+            sentAt: "i64",
+          },
+        });
+
+        const roomMessagesView = defineView(
+          "roomMessages",
+          {
+            keyLookupColumn: "id",
+            params: [{ name: "roomId", kind: "utf8" }],
+          },
+          ({ roomId }) =>
+            scan(Messages)
+              .filter((m) => m.roomId === roomId)
+              .topK("sentAt", "desc", 50),
+        );
+
+        const pinnedView = defineView(
+          "pinnedMessages",
+          scan(Messages)
+            .filter((m) => m.pinned)
+            .topK("sentAt", "desc", 10),
+        );
+
+        const onSend = defineHandler(
+          "sendMessage",
+          {
+            params: [
+              { name: "roomId", kind: "utf8" },
+              { name: "body", kind: "utf8" },
+            ],
+            trustedSurface: {
+              surfaceId: SEND_SURFACE,
+              actionId: SEND_ACTION,
+            },
+          },
+          ({ roomId, body }) => {
+            const id = roomId + ":" + body;
+            Messages.set(id, {
+              id,
+              roomId,
+              authorName: "Alice",
+              body,
+              pinned: false,
+              sentAt: 1,
+            });
+          },
+        );
+
+        export default pattern(() => {
+          return {
+            [NAME]: "DeclarativeChat",
+            [UI]: (
+              <div class="chat-app">
+                <header>
+                  <button onClick={setUiState({ room: "general" })}>
+                    General
+                  </button>
+                  <select
+                    value={uiState("room", "general")}
+                    onChange={bindUiState("room")}
+                  >
+                    <option value="general">general</option>
+                    <option value="random">random</option>
+                  </select>
+                  {viewCount(roomMessagesView) > 0
+                    ? <span>{\`Total: \${viewCount(roomMessagesView)}\`}</span>
+                    : <span>Empty room</span>}
+                </header>
+
+                {uiState("banner") && (
+                  <aside class="banner">{uiState("banner") || "Notice"}</aside>
+                )}
+
+                <cf-each
+                  view={roomMessagesView}
+                  params={{ roomId: uiState("room", "general") }}
+                  key="id"
+                  empty={<p class="empty">No messages yet</p>}
+                >
+                  {(msg) => (
+                    <article class={msg.pinned ? "msg pinned" : "msg"}>
+                      <strong>{msg.authorName}</strong>
+                      <p>{msg.body}</p>
+                    </article>
+                  )}
+                </cf-each>
+
+                <div class="pins">
+                  {pinnedView.map((pin) => (
+                    <span key={pin.id}>{pin.body}</span>
+                  ))}
+                </div>
+
+                <TrustedSurface id={SEND_SURFACE}>
+                  <form
+                    onSubmit={onSend(
+                      {
+                        roomId: uiState("room", "general"),
+                        body: uiState("draft", ""),
+                      },
+                      {
+                        clearUiState: ["draft"],
+                        setUiStateAfter: { lastRoom: uiState("room", "general") },
+                      },
+                    )}
+                  >
+                    <input
+                      type="text"
+                      placeholder="Write a message"
+                      value={uiState("draft", "")}
+                    />
+                    <button type="submit">Send</button>
+                  </form>
+                </TrustedSurface>
+              </div>
+            ),
+          };
+        });
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/apps/declarative-chat.tsx",
+        sourceText: source,
+      });
+
+      expect(bundle.legacyNodes).toEqual([]);
+      expect(bundle.diagnostics).toEqual([]);
+      for (const fn of bundle.functions) {
+        expect(wasmEngine.verifyFunction(fn)).toEqual({ ok: true });
+      }
+
+      const rootSurface = bundle.surfaces.find((s) => s.uiTree !== undefined)!;
+      expect(rootSurface).toBeDefined();
+      expect(rootSurface.htmlTemplate).toContain("chat-app");
+      expect(rootSurface.initialUiState).toEqual({
+        room: "general",
+        draft: "",
+      });
+
+      const tree = rootSurface.uiTree!;
+      expect(tree.kind).toBe("element");
+      if (tree.kind !== "element") throw new Error("Expected root element");
+      expect(tree.tag).toBe("div");
+      expect(tree.attrs).toEqual({
+        class: { kind: "literal", value: "chat-app" },
+      });
+
+      // Header children: button (setUiState), select (uiStateBindKey + bindUiState), cond (viewCount > 0)
+      const header = tree.children[0];
+      if (header.kind !== "element") throw new Error("Expected header");
+      const switchBtn = header.children[0];
+      if (switchBtn.kind !== "element") throw new Error("Expected button");
+      expect(switchBtn.onClick).toEqual({
+        kind: "setUiState",
+        updates: {
+          room: { kind: "literal", value: "general" },
+        },
+      });
+
+      const roomSelect = header.children[1];
+      if (roomSelect.kind !== "element") throw new Error("Expected select");
+      expect(roomSelect.uiStateBindKey).toBe("room");
+      expect(roomSelect.onChangeSetUiStateKey).toBe("room");
+
+      const countCond = header.children[2];
+      expect(countCond).toMatchObject({
+        kind: "cond",
+        cond: {
+          kind: "cmp",
+          op: "gt",
+          lhs: { kind: "viewCount", viewName: "roomMessages" },
+          rhs: { kind: "literal", value: 0 },
+        },
+      });
+
+      // Short-circuit `{uiState("banner") && <aside>...}` -> `cond`
+      const bannerCond = tree.children[1];
+      expect(bannerCond).toMatchObject({
+        kind: "cond",
+        cond: {
+          kind: "truthy",
+          value: { kind: "uiState", key: "banner" },
+        },
+      });
+
+      // `<cf-each view={roomMessagesView} ...>` -> `repeat` with resolved `ViewManifest.name`
+      const repeatMessages = tree.children[2];
+      expect(repeatMessages).toMatchObject({
+        kind: "repeat",
+        viewName: "roomMessages",
+        viewParams: {
+          roomId: { kind: "uiState", key: "room", fallback: "general" },
+        },
+        itemVar: "msg",
+        keyField: "id",
+        emptyChildren: [
+          {
+            kind: "element",
+            tag: "p",
+            attrs: { class: { kind: "literal", value: "empty" } },
+            children: [
+              {
+                kind: "text",
+                value: { kind: "literal", value: "No messages yet" },
+              },
+            ],
+          },
+        ],
+      });
+
+      // `{pinnedView.map((pin) => ...)}` -> `repeat` with resolved `ViewManifest.name`
+      const pinsWrapper = tree.children[3];
+      if (pinsWrapper.kind !== "element") throw new Error("Expected pins div");
+      expect(pinsWrapper.children[0]).toMatchObject({
+        kind: "repeat",
+        viewName: "pinnedMessages",
+        itemVar: "pin",
+        keyField: "id",
+      });
+
+      // `<TrustedSurface>` form -> `dispatchHandler` with `sendMessage`, `surfaceId`, `actionId`,
+      // `clearUiStateKeys`, `setUiStateAfter`, and bound `<input>`
+      const trustedWrapper = tree.children[4];
+      if (trustedWrapper.kind !== "element") {
+        throw new Error("Expected trusted wrapper");
+      }
+      const composeForm = trustedWrapper.children[0];
+      if (composeForm.kind !== "element") throw new Error("Expected form");
+      expect(composeForm.onSubmit).toEqual({
+        kind: "dispatchHandler",
+        handlerName: "sendMessage",
+        surfaceId: "ChatComposeSurface",
+        actionId: "SendChatMessage",
+        args: {
+          roomId: { kind: "uiState", key: "room", fallback: "general" },
+          body: { kind: "uiState", key: "draft", fallback: "" },
+        },
+        clearUiStateKeys: ["draft"],
+        setUiStateAfter: {
+          lastRoom: { kind: "uiState", key: "room", fallback: "general" },
+        },
+      });
+
+      const draftInput = composeForm.children[0];
+      if (draftInput.kind !== "element") throw new Error("Expected input");
+      expect(draftInput.uiStateBindKey).toBe("draft");
+      expect(draftInput.onChangeSetUiStateKey).toBe("draft");
+    });
+
+    it("typechecks all generalized Pattern DSL signatures without app-specific hooks", () => {
+      const _verifyDslSurface = () => {
+        const teamConf = defineConfClass(1, ["team:core"]);
+        const WishedUsers = defineWishRelation("wished_users", {
+          spaceAlias: "users",
+          wishQuery: "#users",
+          viewName: "directory",
+          primaryKey: "did",
+          columns: {
+            did: "utf8",
+            name: "utf8",
+          },
+        });
+        const Items = defineRelation("items", {
+          primaryKey: "id",
+          sharedPartitionMaxExistenceConfId: teamConf,
+          columns: {
+            id: "utf8",
+            ownerDid: "utf8",
+            points: "i64",
+          },
+        });
+
+        const feed = defineView(
+          "feed",
+          {
+            keyLookupColumn: "id",
+            params: [
+              { name: "minPoints", kind: "i64" },
+              { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+            ],
+          },
+          (env) =>
+            scan(Items)
+              .filter((row) => row.points >= env.minPoints)
+              .leftJoin(WishedUsers, "ownerDid", "did", {
+                rightPrefix: "owner",
+              })
+              .aggregate({
+                groupBy: ["ownerName"],
+                measures: [
+                  { name: "itemCount", kind: "count" },
+                  { name: "sumPoints", kind: "sum_i64", valueColumn: "points" },
+                ],
+              }),
+        );
+
+        const mutate = defineHandler(
+          "mutate",
+          {
+            requiredClearanceConfId: teamConf,
+            params: [
+              { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+              {
+                name: "tzOffsetMin",
+                kind: "i64",
+                systemBinding: "tzOffsetMin",
+              },
+              { name: "id", kind: "utf8" },
+            ],
+            returnType: "utf8",
+          },
+          ({ viewerDid, tzOffsetMin, id }) => {
+            const keys = Items.keys("item:", 10);
+            const author = WishedUsers.authorOf(viewerDid);
+            const ok = callerHasClearance(teamConf) &&
+              regexMatch(id, "^item:") &&
+              strGraphemeCount(strGraphemeAt(id, 0)) === 1;
+            const sliced = strCodepointSlice(
+              strReplaceAll(keys, "\n", ","),
+              0,
+              strIndexOf(id, ":") + f64ToI64(i64ToF64(tzOffsetMin)),
+            );
+            return ok ? author + sliced : "";
+          },
+        );
+
+        const _uiHelpers = [
+          uiState("draft", ""),
+          bindUiState("draft"),
+          setUiState({ draft: "" }),
+          viewCount(feed),
+          feed.map((row) => row.ownerName),
+          mutate(
+            { id: "item:1" },
+            {
+              clearUiState: ["draft"],
+              setUiStateAfter: { sent: "1" },
+              surfaceId: "MainSurface",
+              actionId: "MutateAction",
+            },
+          ),
+        ];
+        return _uiHelpers;
+      };
+
+      expect(typeof _verifyDslSurface).toBe("function");
     });
   });
 });

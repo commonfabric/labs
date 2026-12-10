@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 
-import { runHeapProfileSlice } from "@commonfabric/compiled-runtime";
+import { runHeapProfileSlice } from "../../benchmarks/heap-profile-slice.ts";
 
 describe("runHeapProfileSlice()", () => {
   it("returns zero `.wasm` linear memory growth, bounded `mat` checkpoints, and zero `Cold` pull WAL writes", async () => {

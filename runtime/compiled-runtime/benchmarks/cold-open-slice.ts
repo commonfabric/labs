@@ -15,10 +15,10 @@ import {
   EMPTY_INTEG_ID,
   PUBLIC_CONF_ID,
   SplitCfcEngine,
-} from "../cfc/mod.ts";
-import { SimulatedRttTransport, SpaceActor } from "../federation/mod.ts";
-import { DemandIvmEngine, type ViewDefinition } from "../ivm/mod.ts";
-import { SpaceSecurityPlane, SqliteTupleStore } from "../store/mod.ts";
+} from "../src/cfc/mod.ts";
+import { SimulatedRttTransport, SpaceActor } from "../src/federation/mod.ts";
+import { DemandIvmEngine, type ViewDefinition } from "../src/ivm/mod.ts";
+import { SpaceSecurityPlane, SqliteTupleStore } from "../src/store/mod.ts";
 import {
   type CapabilityRef,
   type ColdLoadMode,
@@ -31,7 +31,7 @@ import {
   type TupleStore,
   type TypedSsaFunction,
   type WorkCounters,
-} from "../types.ts";
+} from "../src/types.ts";
 import {
   adoptModeCClientState,
   CfcTrustedRenderProfile,
@@ -45,12 +45,12 @@ import {
   TrustedSurfaceHostChrome,
   TrustedSurfaceVerifier,
   VirtualKeysetWindow,
-} from "../ui/mod.ts";
+} from "../src/ui/mod.ts";
 import {
   encodeBinaryTuple,
   getCompiledRuntimeWasmPath,
   WasmCoreEngine,
-} from "../vm/mod.ts";
+} from "../src/vm/mod.ts";
 
 const ALICE = "did:key:z6MkSliceCAlice";
 const BOB = "did:key:z6MkSliceCBob";

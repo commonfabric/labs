@@ -13,9 +13,9 @@ import {
   runColdOpenSlice,
   runFederationSlice,
   runLunchPollSlice,
-  runPatternCorpusCensus,
   runTopicsSlice,
-} from "../src/index.ts";
+} from "../benchmarks/mod.ts";
+import { runPatternCorpusCensus } from "../src/index.ts";
 
 const SCRIPT_DIR = dirname(fromFileUrl(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..", "..", "..");

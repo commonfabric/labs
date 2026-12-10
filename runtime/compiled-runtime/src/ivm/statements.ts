@@ -651,6 +651,13 @@ export class InMemoryTupleStore implements TupleStore {
     return this.#schemas.get(relationId);
   }
 
+  /** Returns all registered relation schemas in ascending `relationId` order. */
+  registeredSchemas(): readonly RelationSchema[] {
+    return [...this.#schemas.values()].sort(
+      (a, b) => a.relationId - b.relationId,
+    );
+  }
+
   /** @inheritDoc */
   currentLtHashHex(): string {
     if (this.#ltHashDirty) {

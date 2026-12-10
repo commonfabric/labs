@@ -6,14 +6,15 @@
 use std::borrow::Cow;
 
 use crate::core_types::{
-    canonicalize_f64, decode_binary_tuple, decode_ssa_function, encode_binary_tuple, owned_str,
-    read_scalar_with_tag, write_scalar_value, ByteReader, ByteWriter, CapRight, CapabilityRef,
-    CodecError, RowLabelHeader, ScalarValue, SlotWrite, SsaInstruction, SsaValueType, StoredTuple,
-    TupleSlotMeta, TypedSsaFunction, TAG_TUPLE,
+    ByteReader, ByteWriter, CapRight, CapabilityRef, CodecError, RowLabelHeader, ScalarValue,
+    SlotWrite, SsaInstruction, SsaOp, SsaValueType, StoredTuple, TAG_TUPLE, TupleSlotMeta,
+    TypedSsaFunction, canonicalize_f64, chars_to_string, collect_chars, decode_binary_tuple,
+    decode_ssa_function, encode_binary_tuple, owned_str, read_scalar_with_tag, read_str_vec,
+    read_u32_vec, write_scalar_value,
 };
 use crate::lthash::{blake3_hash, to_hex};
 use crate::verifier::{
-    compile_regex, regex_extract_all_nfa, regex_extract_nfa, verify_ssa_function,
+    compile_regex, regex_extract_all_nfa, regex_extract_nfa, regex_match_nfa, verify_ssa_function,
 };
 
 #[inline(never)]
@@ -63,7 +64,9 @@ pub struct SortedMap<K, V> {
 
 impl<V> SortedMap<(u32, String), V> {
     pub fn new() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            entries: Vec::new(),
+        }
     }
 
     #[inline(never)]
@@ -113,18 +116,18 @@ pub enum RuntimeVal {
 
 impl RuntimeVal {
     #[inline(never)]
-    fn as_scalar(&self) -> Result<&ScalarValue, StaticFault> {
+    fn as_scalar(&self) -> Result<&ScalarValue, FaultId> {
         match self {
             Self::Scalar(s) => Ok(s),
-            Self::Tuple(_) => Err(StaticFault("TypeMismatch", "expected scalar, found tuple")),
+            Self::Tuple(_) => Err(FaultId::ExpectedScalar),
         }
     }
 
     #[inline(never)]
-    fn as_tuple(&self) -> Result<&StoredTuple, StaticFault> {
+    fn as_tuple(&self) -> Result<&StoredTuple, FaultId> {
         match self {
             Self::Tuple(t) => Ok(t),
-            Self::Scalar(_) => Err(StaticFault("TypeMismatch", "expected tuple, found scalar")),
+            Self::Scalar(_) => Err(FaultId::ExpectedTuple),
         }
     }
 }
@@ -132,9 +135,9 @@ impl RuntimeVal {
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Default)]
 pub struct LatticeTable {
-    pub conf_joins: Vec<((u32, u32), u32)>,
-    pub conf_flows: Vec<((u32, u32), bool)>,
-    pub integ_meets: Vec<((u32, u32), u32)>,
+    pub conf_joins: Vec<[u32; 3]>,
+    pub conf_flows: Vec<[u32; 3]>,
+    pub integ_meets: Vec<[u32; 3]>,
 }
 
 impl LatticeTable {
@@ -146,9 +149,9 @@ impl LatticeTable {
         if b == 0 || a == b {
             return a;
         }
-        let key = if a < b { (a, b) } else { (b, a) };
-        for &(k, v) in &self.conf_joins {
-            if k == key {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        for &[k0, k1, v] in &self.conf_joins {
+            if k0 == lo && k1 == hi {
                 return v;
             }
         }
@@ -160,10 +163,9 @@ impl LatticeTable {
         if src == 0 || src == target_max {
             return true;
         }
-        let key = (src, target_max);
-        for &(k, allowed) in &self.conf_flows {
-            if k == key {
-                return allowed;
+        for &[k0, k1, allowed] in &self.conf_flows {
+            if k0 == src && k1 == target_max {
+                return allowed != 0;
             }
         }
         src <= target_max
@@ -177,9 +179,9 @@ impl LatticeTable {
         if a == b {
             return a;
         }
-        let key = if a < b { (a, b) } else { (b, a) };
-        for &(k, v) in &self.integ_meets {
-            if k == key {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        for &[k0, k1, v] in &self.integ_meets {
+            if k0 == lo && k1 == hi {
                 return v;
             }
         }
@@ -188,17 +190,99 @@ impl LatticeTable {
 }
 
 #[derive(Clone, Copy)]
-struct StaticFault(&'static str, &'static str);
+#[repr(u8)]
+enum FaultId {
+    ExpectedScalar,
+    ExpectedTuple,
+    WriteConfLeak,
+    OutboxConfLeak,
+    DeleteConfLeak,
+    SlotOutOfBounds,
+    SlotValueMissing,
+    SlotCapViolation,
+    TupleDeletedInTurn,
+    TupleNotFound,
+    DivByZero,
+    RemByZero,
+    CapWidening,
+    InvalidRegex,
+    ArgTypeMismatch,
+    FuelExhausted,
+    InvalidPc,
+    UnbalancedPcPop,
+    UnprotectedSecretBranch,
+    ArgIndexOutOfBounds,
+    UninitializedRegister,
+    ExpectedBool,
+    ExpectedI64,
+    ExpectedF64,
+    ExpectedUtf8,
+    ExpectedCap,
+    EqTypeMismatch,
+}
+
+#[cold]
+#[inline(never)]
+fn fault_id_info(id: FaultId) -> (&'static str, &'static str) {
+    match id {
+        FaultId::ExpectedScalar => ("TypeMismatch", "expected scalar, found tuple"),
+        FaultId::ExpectedTuple => ("TypeMismatch", "expected tuple, found scalar"),
+        FaultId::WriteConfLeak => (
+            "ConfidentialControlFlowLeak",
+            "write_tuple confidentiality cannot flow to targetMaxConfId",
+        ),
+        FaultId::OutboxConfLeak => (
+            "ConfidentialControlFlowLeak",
+            "stage_outbox confidentiality cannot flow to targetMaxConfId",
+        ),
+        FaultId::DeleteConfLeak => (
+            "ConfidentialControlFlowLeak",
+            "delete_tuple confidentiality cannot flow to targetMaxConfId",
+        ),
+        FaultId::SlotOutOfBounds => ("TypeMismatch", "slotId out of bounds"),
+        FaultId::SlotValueMissing => ("TypeMismatch", "slotId value missing"),
+        FaultId::SlotCapViolation => (
+            "CapabilityViolation",
+            "slot runtime value does not satisfy expectedType",
+        ),
+        FaultId::TupleDeletedInTurn => ("TupleNotFound", "tuple was deleted in turn"),
+        FaultId::TupleNotFound => ("TupleNotFound", "tuple not found"),
+        FaultId::DivByZero => ("DivisionByZero", "integer division by zero"),
+        FaultId::RemByZero => ("DivisionByZero", "rem_i64 by zero"),
+        FaultId::CapWidening => ("CapabilityViolation", "cannot widen capability right"),
+        FaultId::InvalidRegex => ("InvalidRegex", "invalid regex"),
+        FaultId::ArgTypeMismatch => (
+            "TypeMismatch",
+            "runtime argument does not match expectedType",
+        ),
+        FaultId::FuelExhausted => ("FuelExhausted", "instruction fuel exhausted"),
+        FaultId::InvalidPc => ("InvalidPc", "pc out of bounds"),
+        FaultId::UnbalancedPcPop => ("UnbalancedPcStack", "pc_pop on empty stack"),
+        FaultId::UnprotectedSecretBranch => (
+            "UnprotectedSecretBranch",
+            "branch_if_not on confidential condition requires pc_push",
+        ),
+        FaultId::ArgIndexOutOfBounds => ("ArgIndexOutOfBounds", "argIndex out of bounds"),
+        FaultId::UninitializedRegister => ("UninitializedRegister", "register uninitialized"),
+        FaultId::ExpectedBool => ("TypeMismatch", "expected bool"),
+        FaultId::ExpectedI64 => ("TypeMismatch", "expected i64"),
+        FaultId::ExpectedF64 => ("TypeMismatch", "expected f64"),
+        FaultId::ExpectedUtf8 => ("TypeMismatch", "expected utf8"),
+        FaultId::ExpectedCap => ("TypeMismatch", "expected cap"),
+        FaultId::EqTypeMismatch => ("TypeMismatch", "eq operand type mismatch"),
+    }
+}
 
 #[derive(Clone, Copy)]
 enum StepError {
-    Fault(StaticFault),
+    Fault(FaultId),
     DynamicFault,
     NeedsTuple,
+    NeedsRelationKeys,
 }
 
-impl From<StaticFault> for StepError {
-    fn from(f: StaticFault) -> Self {
+impl From<FaultId> for StepError {
+    fn from(f: FaultId) -> Self {
         Self::Fault(f)
     }
 }
@@ -251,6 +335,9 @@ pub struct VmExecutionInput {
     pub lattice: LatticeTable,
     pub on_demand_reads: bool,
     pub known_missing_keys: Vec<(u32, String)>,
+    pub caller_did: String,
+    pub cleared_conf_ids: Vec<u32>,
+    pub relation_key_scans: Vec<((u32, String, u32), (Vec<String>, u32, u32))>,
 }
 
 impl VmExecutionInput {
@@ -273,26 +360,31 @@ pub struct VmExecutionOutput {
     pub staged_outbox: Vec<StagedOutbox>,
     pub fault: Option<VmFault>,
     pub needs_tuple: Option<(u32, String)>,
+    pub needs_relation_keys: Option<(u32, String, u32)>,
 }
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 enum OverlayEntry {
     Written(StoredTuple),
-    Deleted,
+    Deleted { conf_id: u32, integ_id: u32 },
 }
 
 struct VmState<'a> {
+    func: &'a TypedSsaFunction,
     input: &'a VmExecutionInput,
     regs: Vec<Option<SidecarValue>>,
-    pc_stack: Vec<(u32, u32)>,
+    pc_stack: Vec<u64>,
     overlay: SortedMap<(u32, String), OverlayEntry>,
     staged_outbox: Vec<StagedOutbox>,
     rand_counter: u64,
     mint_counter: u64,
     op_idx_counter: u32,
+    fuel_remaining: u32,
+    fuel_used: u32,
     pending_dynamic_fault: Option<VmFault>,
     pending_needs_tuple: Option<(u32, String)>,
+    pending_needs_relation_keys: Option<(u32, String, u32)>,
 }
 
 impl<'a> VmState<'a> {
@@ -379,6 +471,7 @@ impl<'a> VmState<'a> {
         self.set_scalar(dst, pc_conf, pc_integ_opt, c, i, ScalarValue::utf8(s));
     }
 
+    #[cold]
     #[inline(never)]
     fn exec_str_slice(
         &mut self,
@@ -386,9 +479,10 @@ impl<'a> VmState<'a> {
         src: u32,
         start: u32,
         end: u32,
+        utf16_units: bool,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let s = get_reg(&self.regs, src)?;
         let st = get_reg(&self.regs, start)?;
         let en = get_reg(&self.regs, end)?;
@@ -399,25 +493,59 @@ impl<'a> VmState<'a> {
         let sliced = if is_ascii {
             let bytes = text.as_bytes();
             let len = bytes.len() as i64;
-            let s_pos = if start_idx < 0 { 0 } else { start_idx.min(len) as usize };
-            let e_pos = if end_idx < 0 { 0 } else { end_idx.min(len) as usize };
+            let s_pos = if start_idx < 0 {
+                0
+            } else {
+                start_idx.min(len) as usize
+            };
+            let e_pos = if end_idx < 0 {
+                0
+            } else {
+                end_idx.min(len) as usize
+            };
             if e_pos <= s_pos {
                 String::new()
             } else {
                 owned_str(str_from_utf8(&bytes[s_pos..e_pos]))
             }
-        } else {
+        } else if utf16_units {
             let mut units = Vec::new();
             for u in text.encode_utf16() {
                 units.push(u);
             }
             let len = units.len() as i64;
-            let s_pos = if start_idx < 0 { 0 } else { start_idx.min(len) as usize };
-            let e_pos = if end_idx < 0 { 0 } else { end_idx.min(len) as usize };
+            let s_pos = if start_idx < 0 {
+                0
+            } else {
+                start_idx.min(len) as usize
+            };
+            let e_pos = if end_idx < 0 {
+                0
+            } else {
+                end_idx.min(len) as usize
+            };
             if e_pos <= s_pos {
                 String::new()
             } else {
                 String::from_utf16_lossy(&units[s_pos..e_pos])
+            }
+        } else {
+            let chars = collect_chars(text);
+            let len = chars.len() as i64;
+            let s_pos = if start_idx < 0 {
+                0
+            } else {
+                start_idx.min(len) as usize
+            };
+            let e_pos = if end_idx < 0 {
+                0
+            } else {
+                end_idx.min(len) as usize
+            };
+            if e_pos <= s_pos {
+                String::new()
+            } else {
+                chars_to_string(&chars[s_pos..e_pos])
             }
         };
 
@@ -425,10 +553,18 @@ impl<'a> VmState<'a> {
         let c2 = self.input.lattice.join_conf(c1, en.conf_id);
         let i1 = self.input.lattice.meet_integ(s.integ_id, st.integ_id);
         let i2 = self.input.lattice.meet_integ(i1, en.integ_id);
-        self.set_scalar(dst, pc_conf, pc_integ_opt, c2, i2, ScalarValue::utf8(sliced));
+        self.set_scalar(
+            dst,
+            pc_conf,
+            pc_integ_opt,
+            c2,
+            i2,
+            ScalarValue::utf8(sliced),
+        );
         Ok(())
     }
 
+    #[cold]
     #[inline(never)]
     fn build_tuple_from_slot_writes(
         &self,
@@ -441,7 +577,7 @@ impl<'a> VmState<'a> {
         existence_conf: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<StoredTuple, StaticFault> {
+    ) -> Result<StoredTuple, FaultId> {
         let mut max_slot = existing.map_or(0usize, |t| t.slots.len());
         for sv in slot_values {
             if (sv.slot_id as usize) + 1 > max_slot {
@@ -525,7 +661,7 @@ impl<'a> VmState<'a> {
         target_max_conf_id: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let kr = get_reg(&self.regs, key_reg)?;
         let (pk, _) = as_utf8(kr.value.as_scalar()?)?;
         let pk_owned = owned_str(pk);
@@ -535,15 +671,12 @@ impl<'a> VmState<'a> {
             .lattice
             .can_flow_conf(existence_conf, target_max_conf_id)
         {
-            return Err(StaticFault(
-                "ConfidentialControlFlowLeak",
-                "write_tuple confidentiality cannot flow to targetMaxConfId",
-            ));
+            return Err(FaultId::WriteConfLeak);
         }
 
         let existing = match self.overlay.get_by_ref(relation_id, &pk_owned) {
             Some(OverlayEntry::Written(t)) => Some(clone_tuple(t)),
-            Some(OverlayEntry::Deleted) => None,
+            Some(OverlayEntry::Deleted { .. }) => None,
             None => self
                 .input
                 .base_tuples
@@ -577,7 +710,7 @@ impl<'a> VmState<'a> {
         slot_values: &[SlotWrite],
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let kr = get_reg(&self.regs, key_reg)?;
         let (pk, _) = as_utf8(kr.value.as_scalar()?)?;
         let pk_owned = owned_str(pk);
@@ -606,6 +739,7 @@ impl<'a> VmState<'a> {
         Ok(())
     }
 
+    #[cold]
     #[inline(never)]
     fn exec_stage_outbox(
         &mut self,
@@ -616,7 +750,7 @@ impl<'a> VmState<'a> {
         target_max_conf_id: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let dr = get_reg(&self.regs, destination_reg)?;
         let pr = get_reg(&self.regs, payload_reg)?;
         let ir = get_reg(&self.regs, idempotency_key_reg)?;
@@ -634,10 +768,7 @@ impl<'a> VmState<'a> {
             .lattice
             .can_flow_conf(joined_conf, target_max_conf_id)
         {
-            return Err(StaticFault(
-                "ConfidentialControlFlowLeak",
-                "stage_outbox confidentiality cannot flow to targetMaxConfId",
-            ));
+            return Err(FaultId::OutboxConfLeak);
         }
         let (payload_conf_id, payload_integ_id) =
             self.apply_pc(pc_conf, pc_integ_opt, pr.conf_id, pr.integ_id);
@@ -670,29 +801,23 @@ impl<'a> VmState<'a> {
         expected_type: Option<SsaValueType>,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let tr = get_reg(&self.regs, tuple_reg)?;
         let tuple = tr.value.as_tuple()?;
         let idx = slot_id as usize;
-        let slot_meta = tuple
-            .slots
-            .get(idx)
-            .ok_or(StaticFault("TypeMismatch", "slotId out of bounds"))?;
-        let slot_val = tuple
-            .values
-            .get(idx)
-            .ok_or(StaticFault("TypeMismatch", "slotId value missing"))?;
+        let slot_meta = tuple.slots.get(idx).ok_or(FaultId::SlotOutOfBounds)?;
+        let slot_val = tuple.values.get(idx).ok_or(FaultId::SlotValueMissing)?;
         let c = self.input.lattice.join_conf(
             self.input.lattice.join_conf(tr.conf_id, slot_meta.conf_id),
             tuple.header.link_carried_conf_id,
         );
-        let i = self.input.lattice.meet_integ(tr.integ_id, slot_meta.integ_id);
+        let i = self
+            .input
+            .lattice
+            .meet_integ(tr.integ_id, slot_meta.integ_id);
         if let Some(exp) = expected_type {
             if !slot_val.matches_ssa_type(exp) {
-                return Err(StaticFault(
-                    "CapabilityViolation",
-                    "slot runtime value does not satisfy expectedType",
-                ));
+                return Err(FaultId::SlotCapViolation);
             }
             let val_clone = clone_scalar(slot_val);
             self.set_scalar(dst, pc_conf, pc_integ_opt, c, i, val_clone);
@@ -703,63 +828,11 @@ impl<'a> VmState<'a> {
         Ok(())
     }
 
+    #[cold]
     #[inline(never)]
-    fn exec_read_tuple(
+    fn exec_keyed_tuple_op(
         &mut self,
-        dst: u32,
-        relation_id: u32,
-        key_reg: u32,
-        pc_conf: u32,
-        pc_integ_opt: Option<u32>,
-    ) -> Result<(), StepError> {
-        let kr = get_reg(&self.regs, key_reg)?;
-        let (pk, _) = as_utf8(kr.value.as_scalar()?)?;
-        let tuple = match self.overlay.get_by_ref(relation_id, pk) {
-            Some(OverlayEntry::Deleted) => {
-                return Err(StepError::Fault(StaticFault(
-                    "TupleNotFound",
-                    "tuple was deleted in turn",
-                )));
-            }
-            Some(OverlayEntry::Written(t)) => clone_tuple(t),
-            None => match self.input.base_tuples.get_by_ref(relation_id, pk) {
-                Some(t) => clone_tuple(t),
-                None => {
-                    if self.input.on_demand_reads && !self.input.is_known_missing(relation_id, pk) {
-                        self.pending_needs_tuple = Some((relation_id, owned_str(pk)));
-                        return Err(StepError::NeedsTuple);
-                    }
-                    return Err(StepError::Fault(StaticFault(
-                        "TupleNotFound",
-                        "tuple not found",
-                    )));
-                }
-            },
-        };
-        let (conf_id, integ_id) = self.apply_pc(
-            pc_conf,
-            pc_integ_opt,
-            self.input
-                .lattice
-                .join_conf(kr.conf_id, tuple.header.derived_conf_id),
-            self.input
-                .lattice
-                .meet_integ(kr.integ_id, tuple.header.derived_integ_id),
-        );
-        self.write_reg(
-            dst,
-            SidecarValue {
-                conf_id,
-                integ_id,
-                value: RuntimeVal::Tuple(tuple),
-            },
-        );
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn exec_tuple_exists(
-        &mut self,
+        mode: u8, // 0 = read_tuple, 1 = tuple_exists, 2 = tuple_author_did
         dst: u32,
         relation_id: u32,
         key_reg: u32,
@@ -770,26 +843,117 @@ impl<'a> VmState<'a> {
         let (pk, _) = as_utf8(kr.value.as_scalar()?)?;
         let key_conf = kr.conf_id;
         let key_integ = kr.integ_id;
-        let found = match self.overlay.get_by_ref(relation_id, pk) {
-            Some(OverlayEntry::Written(t)) => Some((t.header.shape_conf_id, t.header.derived_integ_id)),
-            Some(OverlayEntry::Deleted) => None,
+
+        match self.overlay.get_by_ref(relation_id, pk) {
+            Some(OverlayEntry::Written(t)) => {
+                let tuple = clone_tuple(t);
+                if mode == 0 {
+                    let (conf_id, integ_id) = self.apply_pc(
+                        pc_conf,
+                        pc_integ_opt,
+                        self.input
+                            .lattice
+                            .join_conf(key_conf, tuple.header.derived_conf_id),
+                        self.input
+                            .lattice
+                            .meet_integ(key_integ, tuple.header.derived_integ_id),
+                    );
+                    self.write_reg(
+                        dst,
+                        SidecarValue {
+                            conf_id,
+                            integ_id,
+                            value: RuntimeVal::Tuple(tuple),
+                        },
+                    );
+                } else {
+                    let c = self
+                        .input
+                        .lattice
+                        .join_conf(key_conf, tuple.header.shape_conf_id);
+                    let i = self
+                        .input
+                        .lattice
+                        .meet_integ(key_integ, tuple.header.derived_integ_id);
+                    if mode == 1 {
+                        self.set_bool(dst, pc_conf, pc_integ_opt, c, i, true);
+                    } else {
+                        let author = owned_str(&self.input.caller_did);
+                        self.set_utf8(dst, pc_conf, pc_integ_opt, c, i, author);
+                    }
+                }
+            }
+            Some(OverlayEntry::Deleted { conf_id, integ_id }) => {
+                if mode == 0 {
+                    return Err(StepError::Fault(FaultId::TupleDeletedInTurn));
+                } else if mode == 1 {
+                    self.set_bool(dst, pc_conf, pc_integ_opt, key_conf, key_integ, false);
+                } else {
+                    let c = self.input.lattice.join_conf(key_conf, *conf_id);
+                    let i = self.input.lattice.meet_integ(key_integ, *integ_id);
+                    self.set_utf8(dst, pc_conf, pc_integ_opt, c, i, String::new());
+                }
+            }
             None => match self.input.base_tuples.get_by_ref(relation_id, pk) {
-                Some(t) => Some((t.header.shape_conf_id, t.header.derived_integ_id)),
+                Some(t) => {
+                    let tuple = clone_tuple(t);
+                    if mode == 0 {
+                        let (conf_id, integ_id) = self.apply_pc(
+                            pc_conf,
+                            pc_integ_opt,
+                            self.input
+                                .lattice
+                                .join_conf(key_conf, tuple.header.derived_conf_id),
+                            self.input
+                                .lattice
+                                .meet_integ(key_integ, tuple.header.derived_integ_id),
+                        );
+                        self.write_reg(
+                            dst,
+                            SidecarValue {
+                                conf_id,
+                                integ_id,
+                                value: RuntimeVal::Tuple(tuple),
+                            },
+                        );
+                    } else {
+                        let c = self
+                            .input
+                            .lattice
+                            .join_conf(key_conf, tuple.header.shape_conf_id);
+                        let i = self
+                            .input
+                            .lattice
+                            .meet_integ(key_integ, tuple.header.derived_integ_id);
+                        if mode == 1 {
+                            self.set_bool(dst, pc_conf, pc_integ_opt, c, i, true);
+                        } else {
+                            let author = tuple.issuer_did.unwrap_or_default();
+                            self.set_utf8(dst, pc_conf, pc_integ_opt, c, i, author);
+                        }
+                    }
+                }
                 None => {
                     if self.input.on_demand_reads && !self.input.is_known_missing(relation_id, pk) {
                         self.pending_needs_tuple = Some((relation_id, owned_str(pk)));
                         return Err(StepError::NeedsTuple);
                     }
-                    None
+                    if mode == 0 {
+                        return Err(StepError::Fault(FaultId::TupleNotFound));
+                    } else if mode == 1 {
+                        self.set_bool(dst, pc_conf, pc_integ_opt, key_conf, key_integ, false);
+                    } else {
+                        self.set_utf8(
+                            dst,
+                            pc_conf,
+                            pc_integ_opt,
+                            key_conf,
+                            key_integ,
+                            String::new(),
+                        );
+                    }
                 }
             },
-        };
-        if let Some((shape_conf, derived_integ)) = found {
-            let c = self.input.lattice.join_conf(key_conf, shape_conf);
-            let i = self.input.lattice.meet_integ(key_integ, derived_integ);
-            self.set_bool(dst, pc_conf, pc_integ_opt, c, i, true);
-        } else {
-            self.set_bool(dst, pc_conf, pc_integ_opt, key_conf, key_integ, false);
         }
         Ok(())
     }
@@ -797,29 +961,35 @@ impl<'a> VmState<'a> {
     #[inline(never)]
     fn exec_i64_binop(
         &mut self,
-        inst: &SsaInstruction,
+        op: SsaOp,
         dst: u32,
         lhs: u32,
         rhs: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let l = get_reg(&self.regs, lhs)?;
         let r = get_reg(&self.regs, rhs)?;
         let lv = as_i64(l.value.as_scalar()?)?;
         let rv = as_i64(r.value.as_scalar()?)?;
         let (c, i) = self.join_two(l, r);
-        let val = match inst {
-            SsaInstruction::AddI64 { .. } => ScalarValue::I64(lv.wrapping_add(rv)),
-            SsaInstruction::SubI64 { .. } => ScalarValue::I64(lv.wrapping_sub(rv)),
-            SsaInstruction::MulI64 { .. } => ScalarValue::I64(lv.wrapping_mul(rv)),
-            SsaInstruction::DivI64 { .. } => {
+        let val = match op {
+            SsaOp::AddI64 => ScalarValue::I64(lv.wrapping_add(rv)),
+            SsaOp::SubI64 => ScalarValue::I64(lv.wrapping_sub(rv)),
+            SsaOp::MulI64 => ScalarValue::I64(lv.wrapping_mul(rv)),
+            SsaOp::DivI64 => {
                 if rv == 0 {
-                    return Err(StaticFault("DivisionByZero", "integer division by zero"));
+                    return Err(FaultId::DivByZero);
                 }
                 ScalarValue::I64(lv.wrapping_div(rv))
             }
-            SsaInstruction::LtI64 { .. } => ScalarValue::Bool(lv < rv),
+            SsaOp::RemI64 => {
+                if rv == 0 {
+                    return Err(FaultId::RemByZero);
+                }
+                ScalarValue::I64(lv.wrapping_rem(rv))
+            }
+            SsaOp::LtI64 => ScalarValue::Bool(lv < rv),
             _ => ScalarValue::Bool(lv <= rv),
         };
         self.set_scalar(dst, pc_conf, pc_integ_opt, c, i, val);
@@ -829,25 +999,27 @@ impl<'a> VmState<'a> {
     #[inline(never)]
     fn exec_f64_binop(
         &mut self,
-        inst: &SsaInstruction,
+        op: SsaOp,
         dst: u32,
         lhs: u32,
         rhs: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let l = get_reg(&self.regs, lhs)?;
         let r = get_reg(&self.regs, rhs)?;
         let lv = canonicalize_f64(as_f64(l.value.as_scalar()?)?);
         let rv = canonicalize_f64(as_f64(r.value.as_scalar()?)?);
-        let out = canonicalize_f64(match inst {
-            SsaInstruction::AddF64 { .. } => lv + rv,
-            SsaInstruction::SubF64 { .. } => lv - rv,
-            SsaInstruction::MulF64 { .. } => lv * rv,
-            _ => lv / rv,
-        });
         let (c, i) = self.join_two(l, r);
-        self.set_scalar(dst, pc_conf, pc_integ_opt, c, i, ScalarValue::F64(out));
+        let val = match op {
+            SsaOp::LtF64 => ScalarValue::Bool(lv < rv),
+            SsaOp::LeF64 => ScalarValue::Bool(lv <= rv),
+            SsaOp::AddF64 => ScalarValue::F64(canonicalize_f64(lv + rv)),
+            SsaOp::SubF64 => ScalarValue::F64(canonicalize_f64(lv - rv)),
+            SsaOp::MulF64 => ScalarValue::F64(canonicalize_f64(lv * rv)),
+            _ => ScalarValue::F64(canonicalize_f64(lv / rv)),
+        };
+        self.set_scalar(dst, pc_conf, pc_integ_opt, c, i, val);
         Ok(())
     }
 
@@ -859,7 +1031,7 @@ impl<'a> VmState<'a> {
         rhs: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let l = get_reg(&self.regs, lhs)?;
         let r = get_reg(&self.regs, rhs)?;
         let lc = as_cap(l.value.as_scalar()?)?;
@@ -869,11 +1041,15 @@ impl<'a> VmState<'a> {
             && lc.grant_id == rc.grant_id;
         let c = self.input.lattice.join_conf(
             self.input.lattice.join_conf(l.conf_id, r.conf_id),
-            self.input.lattice.join_conf(lc.link_conf_id, rc.link_conf_id),
+            self.input
+                .lattice
+                .join_conf(lc.link_conf_id, rc.link_conf_id),
         );
         let i = self.input.lattice.meet_integ(
             self.input.lattice.meet_integ(l.integ_id, r.integ_id),
-            self.input.lattice.meet_integ(lc.link_integ_id, rc.link_integ_id),
+            self.input
+                .lattice
+                .meet_integ(lc.link_integ_id, rc.link_integ_id),
         );
         self.set_bool(dst, pc_conf, pc_integ_opt, c, i, eq);
         Ok(())
@@ -887,14 +1063,11 @@ impl<'a> VmState<'a> {
         target_right: CapRight,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let s = get_reg(&self.regs, src)?;
         let cap = as_cap(s.value.as_scalar()?)?;
         if !cap.right.allows_narrow_to(target_right) {
-            return Err(StaticFault(
-                "CapabilityViolation",
-                "cannot widen capability right",
-            ));
+            return Err(FaultId::CapWidening);
         }
         let mut narrowed = cap.clone();
         narrowed.right = target_right;
@@ -911,7 +1084,7 @@ impl<'a> VmState<'a> {
         rhs: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let l = get_reg(&self.regs, lhs)?;
         let r = get_reg(&self.regs, rhs)?;
         let (lt, la) = as_utf8(l.value.as_scalar()?)?;
@@ -943,7 +1116,7 @@ impl<'a> VmState<'a> {
         when_false_reg: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let cr = get_reg(&self.regs, cond_reg)?;
         let cond = as_bool(cr.value.as_scalar()?)?;
         let tr = get_reg(&self.regs, when_true_reg)?;
@@ -962,6 +1135,7 @@ impl<'a> VmState<'a> {
         Ok(())
     }
 
+    #[cold]
     #[inline(never)]
     fn exec_mint_cap(
         &mut self,
@@ -971,7 +1145,7 @@ impl<'a> VmState<'a> {
         right: CapRight,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let ts = get_reg(&self.regs, target_space_reg)?;
         let (target_space_did, _) = as_utf8(ts.value.as_scalar()?)?;
         let target_owned = owned_str(target_space_did);
@@ -1017,7 +1191,7 @@ impl<'a> VmState<'a> {
         extract_handle: bool,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let s = get_reg(&self.regs, src)?;
         let cap = as_cap(s.value.as_scalar()?)?;
         let text = if extract_handle {
@@ -1035,16 +1209,15 @@ impl<'a> VmState<'a> {
     fn exec_utf8_unary(
         &mut self,
         inst: &SsaInstruction,
-        dst: u32,
-        src: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
+        let (dst, src) = (inst.a, inst.b);
         let s = get_reg(&self.regs, src)?;
         let (text, is_ascii) = as_utf8(s.value.as_scalar()?)?;
         let (c, i) = (s.conf_id, s.integ_id);
-        match inst {
-            SsaInstruction::StrLenUtf16 { .. } => {
+        match inst.op {
+            SsaOp::StrLenUtf16 => {
                 let len = if is_ascii {
                     text.len() as i64
                 } else {
@@ -1052,37 +1225,40 @@ impl<'a> VmState<'a> {
                 };
                 self.set_i64(dst, pc_conf, pc_integ_opt, c, i, len);
             }
-            SsaInstruction::RegexExtract { pattern, .. } => {
-                let prog = compile_regex(pattern)
-                    .map_err(|_| StaticFault("InvalidRegex", "invalid regex"))?;
+            SsaOp::RegexExtract => {
+                let prog = compile_regex(inst.extra.as_str()).map_err(|_| FaultId::InvalidRegex)?;
                 let matched = regex_extract_nfa(&prog, text);
                 self.set_utf8(dst, pc_conf, pc_integ_opt, c, i, matched);
             }
-            SsaInstruction::RegexExtractAll { pattern, .. } => {
-                let prog = compile_regex(pattern)
-                    .map_err(|_| StaticFault("InvalidRegex", "invalid regex"))?;
+            SsaOp::RegexExtractAll => {
+                let prog = compile_regex(inst.extra.as_str()).map_err(|_| FaultId::InvalidRegex)?;
                 let matched = regex_extract_all_nfa(&prog, text);
                 self.set_utf8(dst, pc_conf, pc_integ_opt, c, i, matched);
             }
-            SsaInstruction::StrTrim { .. } => {
+            SsaOp::RegexMatch => {
+                let prog = compile_regex(inst.extra.as_str()).map_err(|_| FaultId::InvalidRegex)?;
+                let matched = regex_match_nfa(&prog, text);
+                self.set_bool(dst, pc_conf, pc_integ_opt, c, i, matched);
+            }
+            SsaOp::StrTrim => {
                 let trimmed = owned_str(trim_js_whitespace(text));
                 self.set_utf8(dst, pc_conf, pc_integ_opt, c, i, trimmed);
             }
-            SsaInstruction::StrToLower { .. } => {
+            SsaOp::StrToLower => {
                 let lowered = lowercase_utf8(text);
                 self.set_utf8(dst, pc_conf, pc_integ_opt, c, i, lowered);
             }
-            SsaInstruction::Utf8ToI64 { .. } => {
+            SsaOp::Utf8ToI64 => {
                 let parsed = parse_i64_dec(trim_js_whitespace(text));
                 self.set_i64(dst, pc_conf, pc_integ_opt, c, i, parsed);
             }
-            SsaInstruction::StrSplitCount { sep, .. } => {
-                let (count, _) = split_utf8_bytes(text, sep, None);
+            SsaOp::StrSplitCount => {
+                let (count, _) = split_utf8_bytes(text, inst.extra.as_str(), None);
                 self.set_i64(dst, pc_conf, pc_integ_opt, c, i, count);
             }
             _ => {
-                let valid = is_single_emoji(text);
-                self.set_bool(dst, pc_conf, pc_integ_opt, c, i, valid);
+                let (count, _) = grapheme_scan(text, None);
+                self.set_i64(dst, pc_conf, pc_integ_opt, c, i, count);
             }
         }
         Ok(())
@@ -1096,16 +1272,13 @@ impl<'a> VmState<'a> {
         expected_type: SsaValueType,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let arg = &self.input.args[arg_index as usize];
         match (&arg.value, expected_type) {
             (RuntimeVal::Tuple(_), SsaValueType::Tuple) => {}
             (RuntimeVal::Scalar(s), ty) if s.matches_ssa_type(ty) => {}
             _ => {
-                return Err(StaticFault(
-                    "TypeMismatch",
-                    "runtime argument does not match expectedType",
-                ));
+                return Err(FaultId::ArgTypeMismatch);
             }
         }
         let (conf_id, integ_id) = self.apply_pc(pc_conf, pc_integ_opt, arg.conf_id, arg.integ_id);
@@ -1120,16 +1293,17 @@ impl<'a> VmState<'a> {
         Ok(())
     }
 
+    #[cold]
     #[inline(never)]
-    fn exec_str_split_at(
+    fn exec_str_part_at(
         &mut self,
         dst: u32,
         src: u32,
-        sep: &str,
+        sep: Option<&str>,
         index_reg: u32,
         pc_conf: u32,
         pc_integ_opt: Option<u32>,
-    ) -> Result<(), StaticFault> {
+    ) -> Result<(), FaultId> {
         let s = get_reg(&self.regs, src)?;
         let ir = get_reg(&self.regs, index_reg)?;
         let (text, _) = as_utf8(s.value.as_scalar()?)?;
@@ -1137,7 +1311,10 @@ impl<'a> VmState<'a> {
         let part = if text.is_empty() || idx < 0 {
             String::new()
         } else if let Ok(u) = usize::try_from(idx) {
-            split_utf8_bytes(text, sep, Some(u)).1
+            match sep {
+                Some(sp) => split_utf8_bytes(text, sp, Some(u)).1,
+                None => grapheme_scan(text, Some(u)).1,
+            }
         } else {
             String::new()
         };
@@ -1146,357 +1323,406 @@ impl<'a> VmState<'a> {
         Ok(())
     }
 
+    #[cold]
     #[inline(never)]
-    fn step(&mut self, pc: usize) -> Result<Option<usize>, StepError> {
+    fn exec_str_index_of(
+        &mut self,
+        dst: u32,
+        src: u32,
+        needle_reg: u32,
+        pc_conf: u32,
+        pc_integ_opt: Option<u32>,
+    ) -> Result<(), FaultId> {
+        let s = get_reg(&self.regs, src)?;
+        let nr = get_reg(&self.regs, needle_reg)?;
+        let (hay, _) = as_utf8(s.value.as_scalar()?)?;
+        let (needle, _) = as_utf8(nr.value.as_scalar()?)?;
+        let idx = find_utf8_char_index(hay, needle);
+        let (c, i) = self.join_two(s, nr);
+        self.set_i64(dst, pc_conf, pc_integ_opt, c, i, idx);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_str_replace_all(
+        &mut self,
+        dst: u32,
+        src: u32,
+        from_reg: u32,
+        to_reg: u32,
+        pc_conf: u32,
+        pc_integ_opt: Option<u32>,
+    ) -> Result<(), FaultId> {
+        let s = get_reg(&self.regs, src)?;
+        let fr = get_reg(&self.regs, from_reg)?;
+        let tr = get_reg(&self.regs, to_reg)?;
+        let (src_text, _) = as_utf8(s.value.as_scalar()?)?;
+        let (from_text, _) = as_utf8(fr.value.as_scalar()?)?;
+        let (to_text, _) = as_utf8(tr.value.as_scalar()?)?;
+        let replaced = replace_all_utf8(src_text, from_text, to_text);
+        let c1 = self.input.lattice.join_conf(s.conf_id, fr.conf_id);
+        let c2 = self.input.lattice.join_conf(c1, tr.conf_id);
+        let i1 = self.input.lattice.meet_integ(s.integ_id, fr.integ_id);
+        let i2 = self.input.lattice.meet_integ(i1, tr.integ_id);
+        self.set_utf8(dst, pc_conf, pc_integ_opt, c2, i2, replaced);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_relation_keys(
+        &mut self,
+        dst: u32,
+        relation_id: u32,
+        prefix_reg: u32,
+        limit: u32,
+        pc_conf: u32,
+        pc_integ_opt: Option<u32>,
+    ) -> Result<(), StepError> {
+        let pr = get_reg(&self.regs, prefix_reg)?;
+        let (prefix, _) = as_utf8(pr.value.as_scalar()?)?;
+        let prefix_conf = pr.conf_id;
+        let prefix_integ = pr.integ_id;
+
+        let mut found_scan = None;
+        for ((r, p, l), val) in &self.input.relation_key_scans {
+            if *r == relation_id && p == prefix && *l == limit {
+                found_scan = Some(val);
+                break;
+            }
+        }
+        let Some((base_keys, base_conf, base_integ)) = found_scan else {
+            self.pending_needs_relation_keys = Some((relation_id, owned_str(prefix), limit));
+            return Err(StepError::NeedsRelationKeys);
+        };
+
+        let mut conf = self.input.lattice.join_conf(*base_conf, prefix_conf);
+        let mut integ = self.input.lattice.meet_integ(*base_integ, prefix_integ);
+        let mut result_keys: Vec<String> = Vec::new();
+        for k in base_keys {
+            if k.as_bytes().starts_with(prefix.as_bytes())
+                && !matches!(
+                    self.overlay.get_by_ref(relation_id, k),
+                    Some(OverlayEntry::Deleted { .. })
+                )
+            {
+                result_keys.push(owned_str(k));
+            }
+        }
+        for ((rel, pk), entry) in &self.overlay.entries {
+            if *rel == relation_id && pk.as_bytes().starts_with(prefix.as_bytes()) {
+                match entry {
+                    OverlayEntry::Written(t) => {
+                        conf = self.input.lattice.join_conf(conf, t.header.shape_conf_id);
+                        integ = self
+                            .input
+                            .lattice
+                            .meet_integ(integ, t.header.derived_integ_id);
+                        result_keys.push(owned_str(pk));
+                    }
+                    OverlayEntry::Deleted { conf_id, integ_id } => {
+                        conf = self.input.lattice.join_conf(conf, *conf_id);
+                        integ = self.input.lattice.meet_integ(integ, *integ_id);
+                    }
+                }
+            }
+        }
+        sort_dedup_strings(&mut result_keys);
+        if result_keys.len() > limit as usize {
+            result_keys.truncate(limit as usize);
+        }
+
+        let extra_fuel = result_keys.len() as u32;
+        if extra_fuel > self.fuel_remaining {
+            self.fuel_used = self.func.max_fuel;
+            self.fuel_remaining = 0;
+            return Err(StepError::Fault(FaultId::FuelExhausted));
+        }
+        self.fuel_remaining -= extra_fuel;
+        self.fuel_used += extra_fuel;
+
+        let mut joined = String::new();
+        for (idx, item) in result_keys.iter().enumerate() {
+            if idx > 0 {
+                joined.push('\n');
+            }
+            joined.push_str(item);
+        }
+        self.set_utf8(dst, pc_conf, pc_integ_opt, conf, integ, joined);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step(&mut self, pc: usize) -> Result<u32, StepError> {
         let inst = self
-            .input
             .func
             .instructions
             .get(pc)
-            .ok_or(StaticFault("InvalidPc", "pc out of bounds"))?;
+            .ok_or(FaultId::InvalidPc)?;
 
         let (pc_conf, pc_integ_opt) = current_pc_label(&self.pc_stack, &self.input.lattice);
-        match inst {
-            SsaInstruction::ConstNull { dst } => {
-                self.set_scalar(*dst, pc_conf, pc_integ_opt, 0, 0, ScalarValue::Null);
-                Ok(Some(pc + 1))
+        let mut next_pc = (pc + 1) as u32;
+        let (a, b, c, d) = (inst.a, inst.b, inst.c, inst.d);
+        match inst.op {
+            SsaOp::ConstNull => {
+                self.set_scalar(a, pc_conf, pc_integ_opt, 0, 0, ScalarValue::Null);
             }
-            SsaInstruction::ConstBool { dst, value } => {
-                self.set_bool(*dst, pc_conf, pc_integ_opt, 0, 0, *value);
-                Ok(Some(pc + 1))
+            SsaOp::ConstBool => {
+                self.set_bool(a, pc_conf, pc_integ_opt, 0, 0, b != 0);
             }
-            SsaInstruction::ConstI64 { dst, value } => {
-                self.set_i64(*dst, pc_conf, pc_integ_opt, 0, 0, *value);
-                Ok(Some(pc + 1))
+            SsaOp::ConstI64 => {
+                self.set_i64(a, pc_conf, pc_integ_opt, 0, 0, inst.extra.as_i64());
             }
-            SsaInstruction::ConstF64 { dst, value } => {
+            SsaOp::ConstF64 => {
                 self.set_scalar(
-                    *dst,
+                    a,
                     pc_conf,
                     pc_integ_opt,
                     0,
                     0,
-                    ScalarValue::F64(canonicalize_f64(*value)),
+                    ScalarValue::F64(canonicalize_f64(inst.extra.as_f64())),
                 );
-                Ok(Some(pc + 1))
             }
-            SsaInstruction::ConstUtf8 { dst, value } => {
-                self.set_utf8(*dst, pc_conf, pc_integ_opt, 0, 0, owned_str(value));
-                Ok(Some(pc + 1))
+            SsaOp::ConstUtf8 => {
+                self.set_utf8(
+                    a,
+                    pc_conf,
+                    pc_integ_opt,
+                    0,
+                    0,
+                    owned_str(inst.extra.as_str()),
+                );
             }
-            SsaInstruction::LoadArg {
-                dst,
-                arg_index,
-                expected_type,
-            } => {
-                self.exec_load_arg(*dst, *arg_index, *expected_type, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::LoadArg => {
+                self.exec_load_arg(a, b, inst.ty, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::AddI64 { dst, lhs, rhs }
-            | SsaInstruction::SubI64 { dst, lhs, rhs }
-            | SsaInstruction::MulI64 { dst, lhs, rhs }
-            | SsaInstruction::DivI64 { dst, lhs, rhs }
-            | SsaInstruction::LtI64 { dst, lhs, rhs }
-            | SsaInstruction::LeI64 { dst, lhs, rhs } => {
-                self.exec_i64_binop(inst, *dst, *lhs, *rhs, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::AddI64
+            | SsaOp::SubI64
+            | SsaOp::MulI64
+            | SsaOp::DivI64
+            | SsaOp::RemI64
+            | SsaOp::LtI64
+            | SsaOp::LeI64 => {
+                self.exec_i64_binop(inst.op, a, b, c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::AddF64 { dst, lhs, rhs }
-            | SsaInstruction::SubF64 { dst, lhs, rhs }
-            | SsaInstruction::MulF64 { dst, lhs, rhs }
-            | SsaInstruction::DivF64 { dst, lhs, rhs } => {
-                self.exec_f64_binop(inst, *dst, *lhs, *rhs, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::AddF64
+            | SsaOp::SubF64
+            | SsaOp::MulF64
+            | SsaOp::DivF64
+            | SsaOp::LtF64
+            | SsaOp::LeF64 => {
+                self.exec_f64_binop(inst.op, a, b, c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::Eq { dst, lhs, rhs } => {
-                let l = get_reg(&self.regs, *lhs)?;
-                let r = get_reg(&self.regs, *rhs)?;
+            SsaOp::Eq => {
+                let l = get_reg(&self.regs, b)?;
+                let r = get_reg(&self.regs, c)?;
                 let eq = scalar_eq(l.value.as_scalar()?, r.value.as_scalar()?)?;
-                let (c, i) = self.join_two(l, r);
-                self.set_bool(*dst, pc_conf, pc_integ_opt, c, i, eq);
-                Ok(Some(pc + 1))
+                let (jc, ji) = self.join_two(l, r);
+                self.set_bool(a, pc_conf, pc_integ_opt, jc, ji, eq);
             }
-            SsaInstruction::AndBool { dst, lhs, rhs }
-            | SsaInstruction::OrBool { dst, lhs, rhs } => {
-                let l = get_reg(&self.regs, *lhs)?;
-                let r = get_reg(&self.regs, *rhs)?;
+            SsaOp::AndBool | SsaOp::OrBool => {
+                let l = get_reg(&self.regs, b)?;
+                let r = get_reg(&self.regs, c)?;
                 let lv = as_bool(l.value.as_scalar()?)?;
                 let rv = as_bool(r.value.as_scalar()?)?;
-                let res = if matches!(inst, SsaInstruction::AndBool { .. }) {
+                let res = if inst.op == SsaOp::AndBool {
                     lv && rv
                 } else {
                     lv || rv
                 };
-                let (c, i) = self.join_two(l, r);
-                self.set_bool(*dst, pc_conf, pc_integ_opt, c, i, res);
-                Ok(Some(pc + 1))
+                let (jc, ji) = self.join_two(l, r);
+                self.set_bool(a, pc_conf, pc_integ_opt, jc, ji, res);
             }
-            SsaInstruction::NotBool { dst, src } => {
-                let s = get_reg(&self.regs, *src)?;
+            SsaOp::NotBool => {
+                let s = get_reg(&self.regs, b)?;
                 let sv = as_bool(s.value.as_scalar()?)?;
-                let (c, i) = (s.conf_id, s.integ_id);
-                self.set_bool(*dst, pc_conf, pc_integ_opt, c, i, !sv);
-                Ok(Some(pc + 1))
+                let (sc, si) = (s.conf_id, s.integ_id);
+                self.set_bool(a, pc_conf, pc_integ_opt, sc, si, !sv);
             }
-            SsaInstruction::StrConcat { dst, lhs, rhs } => {
-                self.exec_str_concat(*dst, *lhs, *rhs, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::StrConcat => {
+                self.exec_str_concat(a, b, c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::StrSliceUtf16 {
-                dst,
-                src,
-                start,
-                end,
-            } => {
-                self.exec_str_slice(*dst, *src, *start, *end, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::StrSliceUtf16 => {
+                self.exec_str_slice(a, b, c, d, true, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::StrLenUtf16 { dst, src }
-            | SsaInstruction::RegexExtract { dst, src, .. }
-            | SsaInstruction::RegexExtractAll { dst, src, .. }
-            | SsaInstruction::StrTrim { dst, src }
-            | SsaInstruction::StrToLower { dst, src }
-            | SsaInstruction::Utf8ToI64 { dst, src }
-            | SsaInstruction::StrSplitCount { dst, src, .. }
-            | SsaInstruction::IsSingleEmoji { dst, src } => {
-                self.exec_utf8_unary(inst, *dst, *src, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::StrLenUtf16
+            | SsaOp::RegexExtract
+            | SsaOp::RegexExtractAll
+            | SsaOp::RegexMatch
+            | SsaOp::StrTrim
+            | SsaOp::StrToLower
+            | SsaOp::Utf8ToI64
+            | SsaOp::StrSplitCount
+            | SsaOp::StrGraphemeCount => {
+                self.exec_utf8_unary(inst, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::CapEq { dst, lhs, rhs } => {
-                self.exec_cap_eq(*dst, *lhs, *rhs, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::CapEq => {
+                self.exec_cap_eq(a, b, c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::CapNarrow {
-                dst,
-                src,
-                target_right,
-            } => {
-                self.exec_cap_narrow(*dst, *src, *target_right, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::CapNarrow => {
+                self.exec_cap_narrow(a, b, inst.right, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::SeededRandU64 { dst, domain_tag } => {
-                let val = derive_seeded_rand(&self.input.event_id, domain_tag, self.rand_counter);
+            SsaOp::SeededRandU64 => {
+                let val = derive_seeded_rand(
+                    &self.input.event_id,
+                    inst.extra.as_str(),
+                    self.rand_counter,
+                );
                 self.rand_counter += 1;
-                self.set_i64(*dst, pc_conf, pc_integ_opt, 0, 0, val);
-                Ok(Some(pc + 1))
+                self.set_i64(a, pc_conf, pc_integ_opt, 0, 0, val);
             }
-            SsaInstruction::TupleGet {
-                dst,
-                tuple_reg,
-                slot_id,
-                expected_type,
-            } => {
-                self.exec_tuple_get(
-                    *dst,
-                    *tuple_reg,
-                    *slot_id,
-                    Some(*expected_type),
-                    pc_conf,
-                    pc_integ_opt,
-                )?;
-                Ok(Some(pc + 1))
+            SsaOp::TupleGet => {
+                self.exec_tuple_get(a, b, c as u16, Some(inst.ty), pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::ReadTuple {
-                dst,
-                relation_id,
-                key_reg,
-            } => {
-                self.exec_read_tuple(*dst, *relation_id, *key_reg, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::ReadTuple => {
+                self.exec_keyed_tuple_op(0, a, b, c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::WriteTuple {
-                relation_id,
-                key_reg,
-                slot_values,
-                target_max_conf_id,
-            } => {
-                self.exec_write_tuple(
-                    *relation_id,
-                    *key_reg,
-                    slot_values,
-                    *target_max_conf_id,
-                    pc_conf,
-                    pc_integ_opt,
-                )?;
-                Ok(Some(pc + 1))
+            SsaOp::WriteTuple => {
+                self.exec_write_tuple(a, b, inst.extra.as_slots(), c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::DeleteTuple {
-                relation_id,
-                key_reg,
-                target_max_conf_id,
-            } => {
-                let kr = get_reg(&self.regs, *key_reg)?;
+            SsaOp::DeleteTuple => {
+                let kr = get_reg(&self.regs, b)?;
                 let (pk, _) = as_utf8(kr.value.as_scalar()?)?;
-                let (existence_conf, _) =
+                let (existence_conf, existence_integ) =
                     self.apply_pc(pc_conf, pc_integ_opt, kr.conf_id, kr.integ_id);
-                if !self
-                    .input
-                    .lattice
-                    .can_flow_conf(existence_conf, *target_max_conf_id)
-                {
-                    return Err(StepError::Fault(StaticFault(
-                        "ConfidentialControlFlowLeak",
-                        "delete_tuple confidentiality cannot flow to targetMaxConfId",
-                    )));
+                if !self.input.lattice.can_flow_conf(existence_conf, c) {
+                    return Err(StepError::Fault(FaultId::DeleteConfLeak));
                 }
-                self.overlay
-                    .insert((*relation_id, owned_str(pk)), OverlayEntry::Deleted);
-                Ok(Some(pc + 1))
+                self.overlay.insert(
+                    (a, owned_str(pk)),
+                    OverlayEntry::Deleted {
+                        conf_id: existence_conf,
+                        integ_id: existence_integ,
+                    },
+                );
             }
-            SsaInstruction::StageOutbox {
-                sink_name,
-                destination_reg,
-                payload_reg,
-                idempotency_key_reg,
-                target_max_conf_id,
-            } => {
-                self.exec_stage_outbox(
-                    sink_name,
-                    *destination_reg,
-                    *payload_reg,
-                    *idempotency_key_reg,
-                    *target_max_conf_id,
-                    pc_conf,
-                    pc_integ_opt,
-                )?;
-                Ok(Some(pc + 1))
+            SsaOp::StageOutbox => {
+                self.exec_stage_outbox(inst.extra.as_str(), a, b, c, d, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::PcPush { cond_reg } => {
-                let cr = get_reg(&self.regs, *cond_reg)?;
+            SsaOp::PcPush => {
+                let cr = get_reg(&self.regs, a)?;
                 let _ = as_bool(cr.value.as_scalar()?)?;
-                self.pc_stack.push((cr.conf_id, cr.integ_id));
-                Ok(Some(pc + 1))
+                self.pc_stack
+                    .push(((cr.conf_id as u64) << 32) | (cr.integ_id as u64));
             }
-            SsaInstruction::PcPop => {
+            SsaOp::PcPop => {
                 if self.pc_stack.pop().is_none() {
-                    return Err(StepError::Fault(StaticFault(
-                        "UnbalancedPcStack",
-                        "pc_pop on empty stack",
-                    )));
+                    return Err(StepError::Fault(FaultId::UnbalancedPcPop));
                 }
-                Ok(Some(pc + 1))
             }
-            SsaInstruction::Select {
-                dst,
-                cond_reg,
-                when_true_reg,
-                when_false_reg,
-            } => {
-                self.exec_select(
-                    *dst,
-                    *cond_reg,
-                    *when_true_reg,
-                    *when_false_reg,
-                    pc_conf,
-                    pc_integ_opt,
-                )?;
-                Ok(Some(pc + 1))
+            SsaOp::Select => {
+                self.exec_select(a, b, c, d, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::BranchIfNot {
-                cond_reg,
-                target_pc,
-            } => {
-                let cr = get_reg(&self.regs, *cond_reg)?;
+            SsaOp::BranchIfNot => {
+                let cr = get_reg(&self.regs, a)?;
                 let cond = as_bool(cr.value.as_scalar()?)?;
-                Ok(Some(if cond { pc + 1 } else { *target_pc as usize }))
+                if !self.input.lattice.can_flow_conf(cr.conf_id, pc_conf) {
+                    return Err(StepError::Fault(FaultId::UnprotectedSecretBranch));
+                }
+                if !cond {
+                    next_pc = b;
+                }
             }
-            SsaInstruction::Ret { .. } => Ok(None),
-            SsaInstruction::TupleExists {
-                dst,
-                relation_id,
-                key_reg,
-            } => {
-                self.exec_tuple_exists(*dst, *relation_id, *key_reg, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::Ret => {
+                next_pc = u32::MAX;
             }
-            SsaInstruction::TupleSlotIsNull {
-                dst,
-                tuple_reg,
-                slot_id,
-            } => {
-                self.exec_tuple_get(*dst, *tuple_reg, *slot_id, None, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::TupleExists => {
+                self.exec_keyed_tuple_op(1, a, b, c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::ArgIsNull { dst, arg_index } => {
+            SsaOp::TupleSlotIsNull => {
+                self.exec_tuple_get(a, b, c as u16, None, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::ArgIsNull => {
                 let arg = self
                     .input
                     .args
-                    .get(*arg_index as usize)
-                    .ok_or(StaticFault("ArgIndexOutOfBounds", "argIndex out of bounds"))?;
+                    .get(b as usize)
+                    .ok_or(FaultId::ArgIndexOutOfBounds)?;
                 let is_null = matches!(arg.value, RuntimeVal::Scalar(ScalarValue::Null));
-                self.set_bool(*dst, pc_conf, pc_integ_opt, arg.conf_id, arg.integ_id, is_null);
-                Ok(Some(pc + 1))
+                self.set_bool(a, pc_conf, pc_integ_opt, arg.conf_id, arg.integ_id, is_null);
             }
-            SsaInstruction::AssertTrue {
-                cond_reg,
-                error_code,
-                message,
-            } => {
-                let cr = get_reg(&self.regs, *cond_reg)?;
+            SsaOp::AssertTrue => {
+                let cr = get_reg(&self.regs, a)?;
                 if !as_bool(cr.value.as_scalar()?)? {
+                    let (error_code, message) = inst.extra.as_str_pair();
                     self.pending_dynamic_fault =
                         Some(VmFault::dynamic(owned_str(error_code), owned_str(message)));
                     return Err(StepError::DynamicFault);
                 }
-                Ok(Some(pc + 1))
             }
-            SsaInstruction::I64ToUtf8 { dst, src } => {
-                let s = get_reg(&self.regs, *src)?;
+            SsaOp::I64ToUtf8 => {
+                let s = get_reg(&self.regs, b)?;
                 let n = as_i64(s.value.as_scalar()?)?;
-                let (c, i) = (s.conf_id, s.integ_id);
-                self.set_utf8(*dst, pc_conf, pc_integ_opt, c, i, format_i64_dec(n));
-                Ok(Some(pc + 1))
+                let (sc, si) = (s.conf_id, s.integ_id);
+                self.set_utf8(a, pc_conf, pc_integ_opt, sc, si, format_i64_dec(n));
             }
-            SsaInstruction::StrSplitAt {
-                dst,
-                src,
-                sep,
-                index_reg,
-            } => {
-                self.exec_str_split_at(*dst, *src, sep, *index_reg, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
-            }
-            SsaInstruction::MintCap {
-                dst,
-                target_space_reg,
-                domain_tag,
-                right,
-            } => {
-                self.exec_mint_cap(
-                    *dst,
-                    *target_space_reg,
-                    domain_tag,
-                    *right,
+            SsaOp::I64ToF64 => {
+                let s = get_reg(&self.regs, b)?;
+                let n = as_i64(s.value.as_scalar()?)?;
+                let (sc, si) = (s.conf_id, s.integ_id);
+                self.set_scalar(
+                    a,
                     pc_conf,
                     pc_integ_opt,
-                )?;
-                Ok(Some(pc + 1))
+                    sc,
+                    si,
+                    ScalarValue::F64(canonicalize_f64(n as f64)),
+                );
             }
-            SsaInstruction::CapHandleId { dst, src } => {
-                self.exec_cap_field(*dst, *src, true, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::F64ToI64 => {
+                let s = get_reg(&self.regs, b)?;
+                let f = canonicalize_f64(as_f64(s.value.as_scalar()?)?);
+                let (sc, si) = (s.conf_id, s.integ_id);
+                self.set_i64(a, pc_conf, pc_integ_opt, sc, si, f64_to_i64_sat(f));
             }
-            SsaInstruction::CapTargetSpace { dst, src } => {
-                self.exec_cap_field(*dst, *src, false, pc_conf, pc_integ_opt)?;
-                Ok(Some(pc + 1))
+            SsaOp::StrSplitAt => {
+                self.exec_str_part_at(a, b, Some(inst.extra.as_str()), c, pc_conf, pc_integ_opt)?;
             }
-            SsaInstruction::MakeTuple {
-                dst,
-                relation_id,
-                key_reg,
-                slot_values,
-            } => {
-                self.exec_make_tuple(
-                    *dst,
-                    *relation_id,
-                    *key_reg,
-                    slot_values,
-                    pc_conf,
-                    pc_integ_opt,
-                )?;
-                Ok(Some(pc + 1))
+            SsaOp::StrGraphemeAt => {
+                self.exec_str_part_at(a, b, None, c, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::StrCodepointSlice => {
+                self.exec_str_slice(a, b, c, d, false, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::StrIndexOf => {
+                self.exec_str_index_of(a, b, c, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::StrReplaceAll => {
+                self.exec_str_replace_all(a, b, c, d, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::RelationKeys => {
+                self.exec_relation_keys(a, b, c, d, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::TupleAuthorDid => {
+                self.exec_keyed_tuple_op(2, a, b, c, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::CallerHasClearance => {
+                let cleared = b == 0 || self.input.cleared_conf_ids.contains(&b);
+                self.write_reg(
+                    a,
+                    SidecarValue {
+                        conf_id: pc_conf,
+                        integ_id: pc_integ_opt.unwrap_or(0),
+                        value: RuntimeVal::Scalar(ScalarValue::Bool(cleared)),
+                    },
+                );
+            }
+            SsaOp::MintCap => {
+                self.exec_mint_cap(a, b, inst.extra.as_str(), inst.right, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::CapHandleId => {
+                self.exec_cap_field(a, b, true, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::CapTargetSpace => {
+                self.exec_cap_field(a, b, false, pc_conf, pc_integ_opt)?;
+            }
+            SsaOp::MakeTuple => {
+                self.exec_make_tuple(a, b, c, inst.extra.as_slots(), pc_conf, pc_integ_opt)?;
             }
         }
+        Ok(next_pc)
     }
 }
 
@@ -1511,6 +1737,7 @@ fn make_fault_output(fault: VmFault, fuel_used: u32) -> VmExecutionOutput {
         staged_outbox: vec![],
         fault: Some(fault),
         needs_tuple: None,
+        needs_relation_keys: None,
     }
 }
 
@@ -1529,72 +1756,112 @@ fn make_needs_tuple_output(
         staged_outbox: vec![],
         fault: None,
         needs_tuple: Some((relation_id, primary_key)),
+        needs_relation_keys: None,
     }
 }
 
+#[inline(never)]
+fn make_needs_relation_keys_output(
+    relation_id: u32,
+    prefix: String,
+    limit: u32,
+    fuel_used: u32,
+) -> VmExecutionOutput {
+    VmExecutionOutput {
+        ok: false,
+        fuel_used,
+        return_value: None,
+        written_tuples: vec![],
+        deleted_keys: vec![],
+        staged_outbox: vec![],
+        fault: None,
+        needs_tuple: None,
+        needs_relation_keys: Some((relation_id, prefix, limit)),
+    }
+}
+
+#[cold]
 #[inline(never)]
 pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
     if let Err(verr) = verify_ssa_function(&input.func) {
         return make_fault_output(VmFault::new("VerificationError", verr.message), 0);
     }
+    execute_preverified_ssa_function(&input.func, input)
+}
 
-    if input.args.len() != input.func.param_types.len() {
+pub fn execute_preverified_ssa_function(
+    func: &TypedSsaFunction,
+    input: &VmExecutionInput,
+) -> VmExecutionOutput {
+    if input.args.len() != func.param_types.len() {
         return make_fault_output(VmFault::new("TypeMismatch", "argument count mismatch"), 0);
     }
 
     let mut state = VmState {
+        func,
         input,
-        regs: vec![None; input.func.register_count as usize],
+        regs: vec![None; func.register_count as usize],
         pc_stack: Vec::new(),
         overlay: SortedMap::new(),
         staged_outbox: Vec::new(),
         rand_counter: 0,
         mint_counter: 0,
         op_idx_counter: 0,
+        fuel_remaining: func.max_fuel,
+        fuel_used: 0,
         pending_dynamic_fault: None,
         pending_needs_tuple: None,
+        pending_needs_relation_keys: None,
     };
 
-    let mut fuel_remaining = input.func.max_fuel;
-    let mut fuel_used: u32 = 0;
     let mut pc: usize = 0;
 
     loop {
-        if fuel_remaining == 0 {
+        if state.fuel_remaining == 0 {
             return make_fault_output(
                 VmFault::new("FuelExhausted", "instruction fuel exhausted"),
-                fuel_used,
+                state.fuel_used,
             );
         }
-        fuel_remaining -= 1;
-        fuel_used += 1;
+        state.fuel_remaining -= 1;
+        state.fuel_used += 1;
 
         match state.step(pc) {
-            Err(StepError::Fault(StaticFault(c, m))) => {
-                return make_fault_output(VmFault::new(c, m), fuel_used);
+            Err(StepError::Fault(fid)) => {
+                let (c, m) = fault_id_info(fid);
+                return make_fault_output(VmFault::new(c, m), state.fuel_used);
             }
             Err(StepError::DynamicFault) => {
                 let fault = state
                     .pending_dynamic_fault
                     .unwrap_or_else(|| VmFault::new("AssertionFailed", "assert_true failed"));
-                return make_fault_output(fault, fuel_used);
+                return make_fault_output(fault, state.fuel_used);
             }
             Err(StepError::NeedsTuple) => {
                 let (rel, pk) = state.pending_needs_tuple.unwrap_or((0, String::new()));
-                return make_needs_tuple_output(rel, pk, fuel_used);
+                return make_needs_tuple_output(rel, pk, state.fuel_used);
             }
-            Ok(Some(next_pc)) => pc = next_pc,
-            Ok(None) => {
-                let SsaInstruction::Ret { src } = &input.func.instructions[pc] else {
+            Err(StepError::NeedsRelationKeys) => {
+                let (rel, prefix, lim) =
+                    state
+                        .pending_needs_relation_keys
+                        .unwrap_or((0, String::new(), 0));
+                return make_needs_relation_keys_output(rel, prefix, lim, state.fuel_used);
+            }
+            Ok(next_pc) if next_pc != u32::MAX => pc = next_pc as usize,
+            Ok(_) => {
+                let ret_inst = &func.instructions[pc];
+                if ret_inst.op != SsaOp::Ret {
                     return make_fault_output(
                         VmFault::new("InvalidState", "expected ret"),
-                        fuel_used,
+                        state.fuel_used,
                     );
-                };
-                let ret_val = match get_reg(&state.regs, *src) {
+                }
+                let ret_val = match get_reg(&state.regs, ret_inst.a) {
                     Ok(v) => clone_sidecar(v),
-                    Err(StaticFault(c, m)) => {
-                        return make_fault_output(VmFault::new(c, m), fuel_used);
+                    Err(fid) => {
+                        let (c, m) = fault_id_info(fid);
+                        return make_fault_output(VmFault::new(c, m), state.fuel_used);
                     }
                 };
                 let mut written_tuples = Vec::new();
@@ -1602,18 +1869,19 @@ pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
                 for (key, entry) in state.overlay.into_vec() {
                     match entry {
                         OverlayEntry::Written(t) => written_tuples.push(t),
-                        OverlayEntry::Deleted => deleted_keys.push(key),
+                        OverlayEntry::Deleted { .. } => deleted_keys.push(key),
                     }
                 }
                 return VmExecutionOutput {
                     ok: true,
-                    fuel_used,
+                    fuel_used: state.fuel_used,
                     return_value: Some(ret_val),
                     written_tuples,
                     deleted_keys,
                     staged_outbox: state.staged_outbox,
                     fault: None,
                     needs_tuple: None,
+                    needs_relation_keys: None,
                 };
             }
         }
@@ -1621,10 +1889,12 @@ pub fn execute_ssa_function(input: &VmExecutionInput) -> VmExecutionOutput {
 }
 
 #[inline(never)]
-fn current_pc_label(pc_stack: &[(u32, u32)], lattice: &LatticeTable) -> (u32, Option<u32>) {
+fn current_pc_label(pc_stack: &[u64], lattice: &LatticeTable) -> (u32, Option<u32>) {
     let mut conf = 0u32;
     let mut integ: Option<u32> = None;
-    for &(c, i) in pc_stack {
+    for &packed in pc_stack {
+        let c = (packed >> 32) as u32;
+        let i = packed as u32;
         conf = lattice.join_conf(conf, c);
         integ = Some(match integ {
             None => i,
@@ -1651,12 +1921,13 @@ pub fn derive_seeded_rand(event_id: &str, domain_tag: &str, rand_counter: u64) -
 }
 
 #[inline(never)]
-fn get_reg(regs: &[Option<SidecarValue>], reg: u32) -> Result<&SidecarValue, StaticFault> {
+fn get_reg(regs: &[Option<SidecarValue>], reg: u32) -> Result<&SidecarValue, FaultId> {
     regs.get(reg as usize)
         .and_then(|o| o.as_ref())
-        .ok_or(StaticFault("UninitializedRegister", "register uninitialized"))
+        .ok_or(FaultId::UninitializedRegister)
 }
 
+#[cold]
 #[inline(never)]
 fn lowercase_utf8(text: &str) -> String {
     let mut out = String::new();
@@ -1715,6 +1986,7 @@ fn div_mod_10(v: u64) -> (u64, u8) {
     (v / 10, (v % 10) as u8)
 }
 
+#[cold]
 #[inline(never)]
 fn push_u64_dec(out: &mut String, mut val: u64) {
     if val == 0 {
@@ -1729,9 +2001,7 @@ fn push_u64_dec(out: &mut String, mut val: u64) {
         buf[pos] = b'0' + rem;
         val = q;
     }
-    for &b in &buf[pos..] {
-        out.push(b as char);
-    }
+    out.push_str(str_from_utf8(&buf[pos..]));
 }
 
 #[inline(never)]
@@ -1855,137 +2125,206 @@ fn split_utf8_bytes(text: &str, sep: &str, target_idx: Option<usize>) -> (i64, S
     ((count + 1) as i64, found)
 }
 
-fn is_emoji_pictographic_base(cp: u32) -> bool {
+#[inline(never)]
+fn f64_to_i64_sat(v: f64) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v >= 9_223_372_036_854_775_808.0 {
+        i64::MAX
+    } else if v <= -9_223_372_036_854_775_808.0 {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+fn is_regional_indicator(cp: u32) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&cp)
+}
+
+fn is_grapheme_extend(cp: u32) -> bool {
     matches!(
         cp,
-        0x00A9
-            | 0x00AE
-            | 0x203C
-            | 0x2049
-            | 0x2122
-            | 0x2139
-            | 0x2194..=0x21AA
-            | 0x2300..=0x23FF
-            | 0x24C2
-            | 0x25AA..=0x25FE
-            | 0x2600..=0x27BF
-            | 0x2934..=0x2935
-            | 0x2B05..=0x2B07
-            | 0x2B1B..=0x2B1C
-            | 0x2B50..=0x2B55
-            | 0x3030
-            | 0x303D
-            | 0x3297
-            | 0x3299
-            | 0x1F000..=0x1FAFF
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
     )
 }
 
-/// Validates whether `text` forms a single extended emoji cluster without
-/// external crates, matching `isSingleEmojiReference` in TypeScript.
+/// Segments `text` deterministically into extended Unicode grapheme clusters,
+/// returning `(total_count, cluster_at_target_idx)` when `target_idx` is `None`
+/// or `(idx + 1, cluster)` upon hitting `Some(idx)`.
+#[cold]
 #[inline(never)]
-pub fn is_single_emoji(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let mut cps = Vec::new();
-    for ch in text.chars() {
-        let cp = ch as u32;
-        if cp <= 0x20 || is_js_trim_whitespace_cp(cp) {
-            return false;
-        }
-        cps.push(cp);
-    }
-    let first = cps[0];
-    // Regional indicator flag pair (`0x1F1E6..=0x1F1FF` x 2).
-    if (0x1F1E6..=0x1F1FF).contains(&first) {
-        return cps.len() == 2 && (0x1F1E6..=0x1F1FF).contains(&cps[1]);
-    }
-    // Keycap sequence (`[0-9#*]` + optional `0xFE0F` + `0x20E3`).
-    if first == 0x23 || first == 0x2A || (0x30..=0x39).contains(&first) {
-        return (cps.len() == 2 && cps[1] == 0x20E3)
-            || (cps.len() == 3 && cps[1] == 0xFE0F && cps[2] == 0x20E3);
-    }
+pub fn grapheme_scan(text: &str, target_idx: Option<usize>) -> (i64, String) {
+    let chars = collect_chars(text);
+    let n = chars.len();
     let mut i = 0usize;
-    loop {
-        let Some(&base) = cps.get(i) else {
-            return false;
-        };
-        if !is_emoji_pictographic_base(base) {
-            return false;
-        }
+    let mut count = 0usize;
+    while i < n {
+        let start = i;
+        let cp = chars[i] as u32;
         i += 1;
-        if cps.get(i) == Some(&0xFE0F) {
-            i += 1;
-        }
-        if matches!(cps.get(i), Some(&(0x1F3FB..=0x1F3FF))) {
-            i += 1;
-            if cps.get(i) == Some(&0xFE0F) {
+        if cp == 0x000D {
+            if i < n && (chars[i] as u32) == 0x000A {
                 i += 1;
             }
-        }
-        if base == 0x1F3F4 && matches!(cps.get(i), Some(&(0xE0020..=0xE007E))) {
-            while matches!(cps.get(i), Some(&(0xE0020..=0xE007E))) {
+        } else if cp == 0x000A {
+            // Standalone LF forms a single cluster.
+        } else if is_regional_indicator(cp) {
+            if i < n && is_regional_indicator(chars[i] as u32) {
                 i += 1;
             }
-            if cps.get(i) != Some(&0xE007F) {
-                return false;
+        } else {
+            loop {
+                while i < n && is_grapheme_extend(chars[i] as u32) {
+                    i += 1;
+                }
+                if i + 1 < n && (chars[i] as u32) == 0x200D && !matches!(chars[i + 1], '\r' | '\n')
+                {
+                    let next_cp = chars[i + 1] as u32;
+                    i += 2;
+                    if is_regional_indicator(next_cp)
+                        && i < n
+                        && is_regional_indicator(chars[i] as u32)
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
             }
-            i += 1;
         }
-        if i == cps.len() {
-            return true;
+        if target_idx == Some(count) {
+            return ((count + 1) as i64, chars_to_string(&chars[start..i]));
         }
-        if cps[i] == 0x200D {
-            i += 1;
-            continue;
-        }
-        return false;
+        count += 1;
     }
+    (count as i64, String::new())
 }
 
 #[inline(never)]
-fn as_bool(s: &ScalarValue) -> Result<bool, StaticFault> {
+fn find_utf8_char_index(hay: &str, needle: &str) -> i64 {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return 0;
+    }
+    let hb = hay.as_bytes();
+    if nb.len() > hb.len() {
+        return -1;
+    }
+    let mut char_idx: i64 = 0;
+    let end = hb.len() - nb.len();
+    for i in 0..=end {
+        if (hb[i] & 0xC0) != 0x80 {
+            if &hb[i..i + nb.len()] == nb {
+                return char_idx;
+            }
+            char_idx += 1;
+        }
+    }
+    -1
+}
+
+#[inline(never)]
+fn replace_all_utf8(src: &str, from: &str, to: &str) -> String {
+    let fb = from.as_bytes();
+    if fb.is_empty() {
+        return owned_str(src);
+    }
+    let sb = src.as_bytes();
+    let mut out = String::new();
+    let mut start = 0usize;
+    let mut cursor = 0usize;
+    while cursor + fb.len() <= sb.len() {
+        if &sb[cursor..cursor + fb.len()] == fb {
+            out.push_str(str_from_utf8(&sb[start..cursor]));
+            out.push_str(to);
+            cursor += fb.len();
+            start = cursor;
+        } else {
+            cursor += 1;
+        }
+    }
+    out.push_str(str_from_utf8(&sb[start..]));
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn sort_dedup_strings(keys: &mut Vec<String>) {
+    let n = keys.len();
+    let mut gap = n / 2;
+    while gap > 0 {
+        for i in gap..n {
+            let mut j = i;
+            while j >= gap && keys[j - gap].as_bytes() > keys[j].as_bytes() {
+                keys.swap(j - gap, j);
+                j -= gap;
+            }
+        }
+        gap /= 2;
+    }
+    let mut write = 0usize;
+    for read in 0..keys.len() {
+        if write == 0 || keys[read] != keys[write - 1] {
+            if read != write {
+                keys.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    keys.truncate(write);
+}
+
+#[inline(never)]
+fn as_bool(s: &ScalarValue) -> Result<bool, FaultId> {
     match s {
         ScalarValue::Bool(b) => Ok(*b),
-        _ => Err(StaticFault("TypeMismatch", "expected bool")),
+        _ => Err(FaultId::ExpectedBool),
     }
 }
 
 #[inline(never)]
-fn as_i64(s: &ScalarValue) -> Result<i64, StaticFault> {
+fn as_i64(s: &ScalarValue) -> Result<i64, FaultId> {
     match s {
         ScalarValue::I64(n) => Ok(*n),
-        _ => Err(StaticFault("TypeMismatch", "expected i64")),
+        _ => Err(FaultId::ExpectedI64),
     }
 }
 
 #[inline(never)]
-fn as_f64(s: &ScalarValue) -> Result<f64, StaticFault> {
+fn as_f64(s: &ScalarValue) -> Result<f64, FaultId> {
     match s {
         ScalarValue::F64(f) => Ok(*f),
-        _ => Err(StaticFault("TypeMismatch", "expected f64")),
+        _ => Err(FaultId::ExpectedF64),
     }
 }
 
 #[inline(never)]
-fn as_utf8(s: &ScalarValue) -> Result<(&str, bool), StaticFault> {
+fn as_utf8(s: &ScalarValue) -> Result<(&str, bool), FaultId> {
     match s {
         ScalarValue::Utf8 { text, is_ascii } => Ok((text.as_str(), *is_ascii)),
-        _ => Err(StaticFault("TypeMismatch", "expected utf8")),
+        _ => Err(FaultId::ExpectedUtf8),
     }
 }
 
 #[inline(never)]
-fn as_cap(s: &ScalarValue) -> Result<&CapabilityRef, StaticFault> {
+fn as_cap(s: &ScalarValue) -> Result<&CapabilityRef, FaultId> {
     match s {
         ScalarValue::Cap(c) => Ok(c),
-        _ => Err(StaticFault("TypeMismatch", "expected cap")),
+        _ => Err(FaultId::ExpectedCap),
     }
 }
 
 #[inline(never)]
-fn scalar_eq(a: &ScalarValue, b: &ScalarValue) -> Result<bool, StaticFault> {
+fn scalar_eq(a: &ScalarValue, b: &ScalarValue) -> Result<bool, FaultId> {
     match (a, b) {
         (ScalarValue::Null, ScalarValue::Null) => Ok(true),
         (ScalarValue::Bool(x), ScalarValue::Bool(y)) => Ok(x == y),
@@ -2003,7 +2342,7 @@ fn scalar_eq(a: &ScalarValue, b: &ScalarValue) -> Result<bool, StaticFault> {
         ) => Ok(xm == ym && xs == ys),
         (ScalarValue::Utf8 { text: x, .. }, ScalarValue::Utf8 { text: y, .. }) => Ok(x == y),
         (ScalarValue::Bytes(x), ScalarValue::Bytes(y)) => Ok(x == y),
-        _ => Err(StaticFault("TypeMismatch", "eq operand type mismatch")),
+        _ => Err(FaultId::EqTypeMismatch),
     }
 }
 
@@ -2011,82 +2350,161 @@ fn scalar_eq(a: &ScalarValue, b: &ScalarValue) -> Result<bool, StaticFault> {
 // Wire codecs for VmExecutionInput / VmExecutionOutput
 //
 
+#[cold]
 #[inline(never)]
-fn read_lattice_table(r: &mut ByteReader<'_>) -> Result<LatticeTable, CodecError> {
-    let mut lattice = LatticeTable::default();
-    let join_count = r.read_u32()? as usize;
-    for _ in 0..join_count {
+fn read_lattice_triples(
+    r: &mut ByteReader<'_>,
+    canonical_order: bool,
+    bool_third: bool,
+) -> Result<Vec<[u32; 3]>, CodecError> {
+    let count = r.read_u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
         let a = r.read_u32()?;
         let b = r.read_u32()?;
-        let joined = r.read_u32()?;
-        let key = if a < b { (a, b) } else { (b, a) };
-        lattice.conf_joins.push((key, joined));
+        let c = if bool_third {
+            u32::from(r.read_u8()? != 0)
+        } else {
+            r.read_u32()?
+        };
+        let (k0, k1) = if canonical_order && a >= b {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        out.push([k0, k1, c]);
     }
-    let flow_count = r.read_u32()? as usize;
-    for _ in 0..flow_count {
-        let src = r.read_u32()?;
-        let max = r.read_u32()?;
-        let allowed = r.read_u8()? != 0;
-        lattice.conf_flows.push(((src, max), allowed));
-    }
-    let meet_count = r.read_u32()? as usize;
-    for _ in 0..meet_count {
-        let a = r.read_u32()?;
-        let b = r.read_u32()?;
-        let met = r.read_u32()?;
-        let key = if a < b { (a, b) } else { (b, a) };
-        lattice.integ_meets.push((key, met));
-    }
-    Ok(lattice)
+    Ok(out)
 }
 
+#[cold]
+#[inline(never)]
+fn read_lattice_table(r: &mut ByteReader<'_>) -> Result<LatticeTable, CodecError> {
+    Ok(LatticeTable {
+        conf_joins: read_lattice_triples(r, true, false)?,
+        conf_flows: read_lattice_triples(r, false, true)?,
+        integ_meets: read_lattice_triples(r, true, false)?,
+    })
+}
+
+#[cold]
 #[inline(never)]
 pub fn decode_vm_execution_input(bytes: &[u8]) -> Result<VmExecutionInput, CodecError> {
     let mut r = ByteReader::new(bytes);
     let func = decode_ssa_function(&mut r)?;
-    let event_id = r.read_str()?;
-    let commit_seq = r.read_u64()?;
+    decode_vm_execution_tail(func, &mut r)
+}
+
+fn decode_vm_execution_tail(
+    func: TypedSsaFunction,
+    r: &mut ByteReader<'_>,
+) -> Result<VmExecutionInput, CodecError> {
+    let mut out = VmExecutionInput {
+        func,
+        event_id: String::new(),
+        commit_seq: 0,
+        args: Vec::new(),
+        base_tuples: SortedMap::new(),
+        lattice: LatticeTable::default(),
+        on_demand_reads: false,
+        known_missing_keys: Vec::new(),
+        caller_did: String::new(),
+        cleared_conf_ids: Vec::new(),
+        relation_key_scans: Vec::new(),
+    };
+    out.event_id = r.read_str()?;
+    out.commit_seq = r.read_u64()?;
 
     let arg_count = r.read_u32()? as usize;
-    let mut args = Vec::new();
     for _ in 0..arg_count {
-        args.push(read_sidecar_value(&mut r)?);
+        out.args.push(read_sidecar_value(r)?);
     }
 
     let tuple_count = r.read_u32()? as usize;
-    let mut base_tuples = SortedMap::new();
     for _ in 0..tuple_count {
         let raw = r.read_bytes()?;
         let tuple = decode_binary_tuple(&raw)?;
-        base_tuples.insert((tuple.relation_id, tuple.primary_key.clone()), tuple);
+        out.base_tuples
+            .insert((tuple.relation_id, tuple.primary_key.clone()), tuple);
     }
 
-    let lattice = read_lattice_table(&mut r)?;
+    out.lattice = read_lattice_table(r)?;
 
-    let (on_demand_reads, known_missing_keys) = if r.is_eof() {
-        (false, Vec::new())
-    } else {
-        let on_demand = r.read_u8()? != 0;
+    if !r.is_eof() {
+        out.on_demand_reads = r.read_u8()? != 0;
         let missing_count = r.read_u32()? as usize;
-        let mut missing = Vec::new();
         for _ in 0..missing_count {
-            missing.push((r.read_u32()?, r.read_str()?));
+            out.known_missing_keys.push((r.read_u32()?, r.read_str()?));
         }
-        (on_demand, missing)
-    };
+    }
 
-    Ok(VmExecutionInput {
-        func,
-        event_id,
-        commit_seq,
-        args,
-        base_tuples,
-        lattice,
-        on_demand_reads,
-        known_missing_keys,
-    })
+    if !r.is_eof() {
+        out.caller_did = r.read_str()?;
+        out.cleared_conf_ids = read_u32_vec(r)?;
+        let scan_count = r.read_u32()? as usize;
+        for _ in 0..scan_count {
+            let rel_id = r.read_u32()?;
+            let prefix = r.read_str()?;
+            let limit = r.read_u32()?;
+            let keys = read_str_vec(r)?;
+            let conf_id = r.read_u32()?;
+            let integ_id = r.read_u32()?;
+            out.relation_key_scans
+                .push(((rel_id, prefix, limit), (keys, conf_id, integ_id)));
+        }
+    }
+
+    Ok(out)
 }
 
+const MAX_CACHED_VERIFIED_FUNCS: usize = 16;
+
+fn empty_placeholder_func() -> TypedSsaFunction {
+    TypedSsaFunction {
+        name: String::new(),
+        role: crate::core_types::FunctionRole::Kernel,
+        param_types: Vec::new(),
+        return_type: SsaValueType::Null,
+        register_count: 0,
+        max_fuel: 0,
+        declared_read_relations: Vec::new(),
+        declared_write_relations: Vec::new(),
+        instructions: Vec::new(),
+    }
+}
+
+pub fn decode_and_execute_cached(
+    bytes: &[u8],
+    cache: &mut Vec<(Vec<u8>, TypedSsaFunction)>,
+) -> Result<VmExecutionOutput, CodecError> {
+    for (func_wire, cached_func) in cache.iter() {
+        if bytes.starts_with(func_wire) {
+            let mut r = ByteReader::at(bytes, func_wire.len())?;
+            let input = decode_vm_execution_tail(empty_placeholder_func(), &mut r)?;
+            return Ok(execute_preverified_ssa_function(cached_func, &input));
+        }
+    }
+
+    let mut r = ByteReader::new(bytes);
+    let func = decode_ssa_function(&mut r)?;
+    let func_end = r.position();
+    if let Err(verr) = verify_ssa_function(&func) {
+        let _ = decode_vm_execution_tail(empty_placeholder_func(), &mut r)?;
+        return Ok(make_fault_output(
+            VmFault::new("VerificationError", verr.message),
+            0,
+        ));
+    }
+    if cache.len() >= MAX_CACHED_VERIFIED_FUNCS {
+        cache.remove(0);
+    }
+    cache.push((bytes[..func_end].to_vec(), func));
+    let input = decode_vm_execution_tail(empty_placeholder_func(), &mut r)?;
+    let (_, cached_func) = &cache[cache.len() - 1];
+    Ok(execute_preverified_ssa_function(cached_func, &input))
+}
+
+#[cold]
 #[inline(never)]
 pub fn encode_vm_execution_output(out: &VmExecutionOutput) -> Result<Vec<u8>, CodecError> {
     let mut w = ByteWriter::new();
@@ -2097,13 +2515,18 @@ pub fn encode_vm_execution_output(out: &VmExecutionOutput) -> Result<Vec<u8>, Co
         w.write_str(pk);
         return Ok(w.into_vec());
     }
+    if let Some((rel_id, prefix, limit)) = &out.needs_relation_keys {
+        w.write_u8(3);
+        w.write_u32(out.fuel_used);
+        w.write_u32(*rel_id);
+        w.write_str(prefix);
+        w.write_u32(*limit);
+        return Ok(w.into_vec());
+    }
     w.write_u8(if out.ok { 1 } else { 0 });
     w.write_u32(out.fuel_used);
     if out.ok {
-        let ret = out
-            .return_value
-            .as_ref()
-            .ok_or(CodecError("missing return_value on ok output"))?;
+        let ret = out.return_value.as_ref().ok_or(CodecError)?;
         write_sidecar_value(&mut w, ret)?;
 
         w.write_u32(out.written_tuples.len() as u32);
@@ -2131,10 +2554,7 @@ pub fn encode_vm_execution_output(out: &VmExecutionOutput) -> Result<Vec<u8>, Co
             w.write_u32(ob.payload_integ_id);
         }
     } else {
-        let fault = out
-            .fault
-            .as_ref()
-            .ok_or(CodecError("missing fault on error output"))?;
+        let fault = out.fault.as_ref().ok_or(CodecError)?;
         w.write_str(&fault.code);
         w.write_str(&fault.message);
     }
@@ -2181,7 +2601,7 @@ fn write_sidecar_value(w: &mut ByteWriter, sv: &SidecarValue) -> Result<(), Code
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core_types::{FunctionRole, SlotWrite, CANONICAL_NAN_BITS};
+    use crate::core_types::{CANONICAL_NAN_BITS, FunctionRole, InstExtra, SlotWrite};
 
     #[test]
     fn enforces_secret_branch_noninterference_and_tx_overlay() {
@@ -2195,25 +2615,25 @@ mod tests {
             declared_read_relations: vec![1],
             declared_write_relations: vec![1],
             instructions: vec![
-                SsaInstruction::LoadArg {
-                    dst: 0,
-                    arg_index: 0,
-                    expected_type: SsaValueType::Bool,
+                SsaInstruction {
+                    ty: SsaValueType::Bool,
+                    ..SsaInstruction::op2(SsaOp::LoadArg, 0, 0)
                 },
-                SsaInstruction::ConstUtf8 {
-                    dst: 1,
-                    value: "pk-1".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str("pk-1".to_string()),
+                    ..SsaInstruction::op1(SsaOp::ConstUtf8, 1)
                 },
-                SsaInstruction::ConstI64 { dst: 2, value: 99 },
-                SsaInstruction::PcPush { cond_reg: 0 },
-                SsaInstruction::WriteTuple {
-                    relation_id: 1,
-                    key_reg: 1,
-                    slot_values: vec![SlotWrite { slot_id: 0, reg: 2 }],
-                    target_max_conf_id: 0, // Public sink
+                SsaInstruction {
+                    extra: InstExtra::I64(99),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 2)
                 },
-                SsaInstruction::PcPop,
-                SsaInstruction::Ret { src: 2 },
+                SsaInstruction::op1(SsaOp::PcPush, 0),
+                SsaInstruction {
+                    extra: InstExtra::Slots(vec![SlotWrite { slot_id: 0, reg: 2 }]),
+                    ..SsaInstruction::op3(SsaOp::WriteTuple, 1, 1, 0)
+                },
+                SsaInstruction::empty(SsaOp::PcPop),
+                SsaInstruction::op1(SsaOp::Ret, 2),
             ],
         };
 
@@ -2230,6 +2650,9 @@ mod tests {
             lattice: LatticeTable::default(),
             on_demand_reads: false,
             known_missing_keys: vec![],
+            caller_did: String::new(),
+            cleared_conf_ids: vec![],
+            relation_key_scans: vec![],
         });
 
         assert!(!out.ok);
@@ -2249,13 +2672,12 @@ mod tests {
             declared_read_relations: vec![],
             declared_write_relations: vec![],
             instructions: vec![
-                SsaInstruction::ConstF64 { dst: 0, value: 0.0 },
-                SsaInstruction::DivF64 {
-                    dst: 1,
-                    lhs: 0,
-                    rhs: 0,
+                SsaInstruction {
+                    extra: InstExtra::F64(0.0),
+                    ..SsaInstruction::op1(SsaOp::ConstF64, 0)
                 },
-                SsaInstruction::Ret { src: 1 },
+                SsaInstruction::op3(SsaOp::DivF64, 1, 0, 0),
+                SsaInstruction::op1(SsaOp::Ret, 1),
             ],
         };
         let out = execute_ssa_function(&VmExecutionInput {
@@ -2267,6 +2689,9 @@ mod tests {
             lattice: LatticeTable::default(),
             on_demand_reads: false,
             known_missing_keys: vec![],
+            caller_did: String::new(),
+            cleared_conf_ids: vec![],
+            relation_key_scans: vec![],
         });
         assert!(out.ok);
         match out.return_value.unwrap().value {
@@ -2276,13 +2701,18 @@ mod tests {
     }
 
     #[test]
-    fn validates_single_emoji_clusters_and_suspends_on_demand_reads() {
-        for valid in ["👍", "❤️", "😂", "🎉", "👍🏽", "👨‍👩‍👧", "🇺🇸", "1️⃣"] {
-            assert!(is_single_emoji(valid), "expected valid emoji: {valid}");
+    fn segments_grapheme_clusters_and_suspends_on_demand_reads() {
+        for single in ["👍", "❤️", "😂", "🎉", "👍🏽", "👨‍👩‍👧", "🇺🇸", "1️⃣"]
+        {
+            assert_eq!(
+                grapheme_scan(single, None).0,
+                1,
+                "expected 1 cluster: {single}"
+            );
+            assert_eq!(grapheme_scan(single, Some(0)).1, single);
         }
-        for invalid in ["", "a", "12", "👍❤️", "hello", " ", "👍\u{200D}", "🇺"] {
-            assert!(!is_single_emoji(invalid), "expected invalid emoji: {invalid}");
-        }
+        assert_eq!(grapheme_scan("a\r\n🇺🇸👨‍👩‍👧", None).0, 4);
+        assert_eq!(grapheme_scan("👍\u{200D}", None).0, 2);
 
         let func = TypedSsaFunction {
             name: "check_exists".to_string(),
@@ -2294,16 +2724,12 @@ mod tests {
             declared_read_relations: vec![7],
             declared_write_relations: vec![],
             instructions: vec![
-                SsaInstruction::ConstUtf8 {
-                    dst: 0,
-                    value: "missing-pk".to_string(),
+                SsaInstruction {
+                    extra: InstExtra::Str("missing-pk".to_string()),
+                    ..SsaInstruction::op1(SsaOp::ConstUtf8, 0)
                 },
-                SsaInstruction::TupleExists {
-                    dst: 1,
-                    relation_id: 7,
-                    key_reg: 0,
-                },
-                SsaInstruction::Ret { src: 1 },
+                SsaInstruction::op3(SsaOp::TupleExists, 1, 7, 0),
+                SsaInstruction::op1(SsaOp::Ret, 1),
             ],
         };
 
@@ -2316,12 +2742,12 @@ mod tests {
             lattice: LatticeTable::default(),
             on_demand_reads: true,
             known_missing_keys: vec![],
+            caller_did: String::new(),
+            cleared_conf_ids: vec![],
+            relation_key_scans: vec![],
         });
         assert!(!suspended.ok);
-        assert_eq!(
-            suspended.needs_tuple,
-            Some((7, "missing-pk".to_string()))
-        );
+        assert_eq!(suspended.needs_tuple, Some((7, "missing-pk".to_string())));
 
         let resolved_missing = execute_ssa_function(&VmExecutionInput {
             func,
@@ -2332,6 +2758,9 @@ mod tests {
             lattice: LatticeTable::default(),
             on_demand_reads: true,
             known_missing_keys: vec![(7, "missing-pk".to_string())],
+            caller_did: String::new(),
+            cleared_conf_ids: vec![],
+            relation_key_scans: vec![],
         });
         assert!(resolved_missing.ok);
         assert_eq!(

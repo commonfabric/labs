@@ -12,16 +12,18 @@ pub mod vm;
 use std::cell::RefCell;
 
 use core_types::{
-    decode_ssa_function, encode_decoded_slot_frame, read_binary_tuple_slot, ByteReader, ByteWriter,
+    ByteReader, ByteWriter, TypedSsaFunction, decode_ssa_function, encode_decoded_slot_frame,
+    read_binary_tuple_slot,
 };
-use lthash::{blake3_hash, LtHash};
+use lthash::{LtHash, blake3_hash};
 use verifier::verify_ssa_function;
-use vm::{decode_vm_execution_input, encode_vm_execution_output, execute_ssa_function};
+use vm::{decode_and_execute_cached, encode_vm_execution_output};
 
 struct WasmArena {
     input_buf: Vec<u8>,
     output_buf: Vec<u8>,
     lthashes: Vec<Option<LtHash>>,
+    func_cache: Vec<(Vec<u8>, TypedSsaFunction)>,
 }
 
 impl WasmArena {
@@ -30,6 +32,7 @@ impl WasmArena {
             input_buf: Vec::new(),
             output_buf: Vec::new(),
             lthashes: Vec::new(),
+            func_cache: Vec::new(),
         }
     }
 }
@@ -97,7 +100,7 @@ pub extern "C" fn wasm_verify_function() -> u32 {
         let mut reader = ByteReader::new(&arena.input_buf);
         match decode_ssa_function(&mut reader) {
             Err(err) => {
-                write_error_frame(&mut arena.output_buf, "CodecError", err.0);
+                write_error_frame(&mut arena.output_buf, "CodecError", err.message());
                 0
             }
             Ok(func) => match verify_ssa_function(&func) {
@@ -120,24 +123,27 @@ pub extern "C" fn wasm_execute_function() -> u32 {
         let Ok(mut arena) = cell.try_borrow_mut() else {
             return 0;
         };
-        match decode_vm_execution_input(&arena.input_buf) {
+        let WasmArena {
+            input_buf,
+            output_buf,
+            func_cache,
+            ..
+        } = &mut *arena;
+        match decode_and_execute_cached(input_buf, func_cache) {
             Err(err) => {
-                write_exec_error_frame(&mut arena.output_buf, 0, "CodecError", err.0);
+                write_exec_error_frame(output_buf, 0, "CodecError", err.message());
             }
-            Ok(input) => {
-                let output = execute_ssa_function(&input);
-                match encode_vm_execution_output(&output) {
-                    Ok(encoded) => arena.output_buf = encoded,
-                    Err(err) => {
-                        write_exec_error_frame(
-                            &mut arena.output_buf,
-                            output.fuel_used,
-                            "CodecError",
-                            err.0,
-                        );
-                    }
+            Ok(output) => match encode_vm_execution_output(&output) {
+                Ok(encoded) => *output_buf = encoded,
+                Err(err) => {
+                    write_exec_error_frame(
+                        output_buf,
+                        output.fuel_used,
+                        "CodecError",
+                        err.message(),
+                    );
                 }
-            }
+            },
         }
         arena.output_buf.len() as u32
     })
@@ -159,7 +165,7 @@ pub extern "C" fn wasm_read_tuple_slot(slot_id: u32) -> u32 {
                 1
             }
             Err(err) => {
-                write_error_frame(&mut arena.output_buf, "CodecError", err.0);
+                write_error_frame(&mut arena.output_buf, "CodecError", err.message());
                 0
             }
         }
