@@ -9797,8 +9797,7 @@ export class SpaceServer implements TransactionSealDestination {
     // carries the exact failed operation's owner back here because resolving
     // every sealed transaction as a generic withdrawal loses that producer
     // type. Only this positively evidenced no-commit outcome enters the
-    // commit-finalization policy; an unattributed or ambiguous rejection keeps
-    // the ordinary requeue behavior above.
+    // commit-finalization policy as permanent.
     for (const failure of outcome.provenNoCommitDeliveryFailures) {
       const entry = this.#storedStreamEntry(
         failure.streamEntry.sidecarId,
@@ -9811,6 +9810,30 @@ export class SpaceServer implements TransactionSealDestination {
         entry,
         failure.streamEntry,
         failure,
+        "commit-finalization",
+      );
+    }
+    // An event whose run the wave refused on its own, the rejection naming
+    // no operation, enters the same policy with nothing showing the refusal
+    // is permanent: one clean retry, a retry on each input, and a
+    // `needs-attention` notice once its failed-state budget is spent
+    // (events.md §5), rather than a replay in every wave.
+    for (const { eventId, streamEntry } of outcome.isolatedRejections) {
+      const entry = this.#storedStreamEntry(
+        streamEntry.sidecarId,
+        eventId,
+        streamEntry.seq,
+      );
+      if (entry === undefined || entry.consequenced === true) continue;
+      this.#recordDeliveryFailure(
+        runtime,
+        entry,
+        streamEntry,
+        {
+          failureClass: "unknown",
+          recoveryEpoch: "wave-commit-rejected",
+          permanentEvidence: false,
+        },
         "commit-finalization",
       );
     }

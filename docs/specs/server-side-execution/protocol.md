@@ -700,8 +700,11 @@ relocated into the wave's commit step:
   delegated admission, and reports it to its own server, where the
   warm notice activates the target; the host reports nothing for it.
 - Failure: foreign fails ⇒ home never commits ⇒ the event stays
-  unconsequenced and replays; persistent failure falls to the
-  error-is-the-consequence rule (events.md §5). Through the route, the
+  unconsequenced and replays. A refused batch carrying several events'
+  writes is first isolated to the one whose writes the owner refuses
+  (serving-loop.md §3d), so the others commit or replay, and that event
+  is held to the failed-state budget of events.md §5 until a retry
+  commits it or it is covered for attention. Through the route, the
   owner's `refused` answer, `unavailable`, `internal` and a transport
   failure are each this failure. A reply lost after the owner applied
   the batch leaves the state a crash between the halves leaves, and the

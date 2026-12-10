@@ -2635,6 +2635,24 @@ The batch carries no confirmed reads, so a value pin is how a
 contribution brings a document it read and did not write into the wave's
 concurrency check.
 
+A refusal naming nothing the commit step can resolve per owner (no
+conflicted document, failed precondition or stale read, and no refused
+operation whose writer is a served event) is isolated rather than
+retried whole. The commit step groups the surviving contributions into
+units, an event with its same-wave cascade as one unit and every other
+run as one of its own, withdraws the later half of the units in seal
+order, and attempts the rest again: a withdrawn event requeues, and any
+other withdrawn run drops and is rearmed after rollback, as a database
+deferral's is. Each attempt withdraws at least one unit, so the halving
+ends in a commit of what survives or in one unit the store refuses on
+its own. The wave then withdraws everything, as for any refused wave,
+and reports that unit's served event, which the serving loop holds to
+the failed-state budget of events.md §5 as a `commit-finalization`
+failure of class `unknown` rather than replaying it in every wave. A
+foreign provisioning batch the sink refuses is isolated the same way
+among the units whose writes it carries, and a batch that has landed is
+not sent again.
+
 A home wave commit writes at most one physical SQLite database. After
 conflict resolution, the databases the surviving contributions write take
 turns: the one that has waited longest goes first, or the first one sealed
@@ -2866,8 +2884,9 @@ refuses a commit carrying such an operation (protocol.md §2), and the
 sink refuses a foreign batch carrying one, each naming the operation.
 The wave attributes a named refusal of its home batch to the one event
 that wrote it, as it does a row-label refusal; a foreign batch's
-refusal takes the ordinary foreign-failure path (home withheld, every
-event requeued). A served `.inSpace()` target's genesis is untouched by
+refusal is isolated to the event whose crossing it refuses, and that
+event takes the ordinary foreign-failure path (home withheld, every
+event requeued, the isolated one held to its failed-state budget). A served `.inSpace()` target's genesis is untouched by
 all of this: `Runtime.createSpace` signs it as the new space's own key
 over an ordinary session of its own, which reaches the space's owner
 where the host has a route (protocol.md §2b), never through a wave.
