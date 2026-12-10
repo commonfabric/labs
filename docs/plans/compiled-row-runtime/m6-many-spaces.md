@@ -52,14 +52,13 @@ time. M6.6 needs all of them.
     space.
   - A rule in one space fired by a commit in another runs once per
     triggering change, under the rule's principal, within its budget.
-  - Two overlapped commits, A's batch and B's batch that names it as a
-    dependency, with a crash at each step: nothing of either is released
-    to a session, a sink, or another space before both are durable
-    (XSPACE-12). After recovery, B's batch is kept where A's durable
-    position reached the named position and is discarded from its prior
-    values where it did not, and A's durable batch stays (XSPACE-13). A
-    discard does not pass beyond one space (XSPACE-14). A rule whose batch
-    was discarded fires again, once, with an unused ingress identifier.
+  - The two commits of a rule across spaces, A's batch and then B's, with
+    a crash at each step: B's batch is never durable before A's, and
+    nothing of a batch is released to a session, a sink, or another space
+    before it is durable (XSPACE-12). A crash after A's sync and before
+    B's leaves A's batch, and after recovery B runs the event once
+    (XSPACE-13). No batch reads state of another space that is not
+    durable (XSPACE-14).
   - The recomputation test holds for a view that joins two spaces, across
     a park and a wake of either.
 - **Done when.** Each fails for the reason it states.

@@ -429,9 +429,17 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 - **VIEW-63.** A rule's trigger is a consumer of the query it reads
   (VIEW-40). At step 4 of the sequencer, written rows are matched against
   the rule's key ranges by the mechanism of VIEW-35. A firing comes from
-  this matching and from nothing else: no caller hands the engine a change
-  and asks it to fire, and a change to a relation the trigger does not read
-  fires nothing.
+  one of three declared transitions and from nothing else. The first is
+  this matching of written rows. The second is a trigger that is gated on
+  demand gaining its first consumer while a key it would request has no
+  response row ([EFFECT-19](10-effects-and-agents.md)). The third is the
+  clock passing a time the rule declared: a schedule's due time (VIEW-71)
+  or the boundary of a freshness interval
+  ([EFFECT-27](10-effects-and-agents.md)). In the second and third cases
+  the server host submits the firing as an event of the rule's principal,
+  and the subscription or the tick itself writes nothing. No caller hands
+  the engine a change and asks it to fire, and a change to a relation the
+  trigger does not read fires nothing.
 - **VIEW-64.** The mode is one of two. A rule that fires _for each
   occurrence_ is tested against each event's writes, and fires once per
   event that matches. A rule that fires _for the latest state_ is tested

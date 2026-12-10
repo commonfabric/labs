@@ -394,6 +394,7 @@ same way a latency is.
 | --- | --- |
 | Any event | Counted for its batch as a whole: rows written to relation tables equal the sum of the handlers' own writes, and beside them the batch writes one log record in all and one `events` row for each event. Index entries and change-index entries are counted apart and are proportional to the rows written. |
 | A batch | One database transaction and one sync |
+| A batch that changes a grant, a revocation, or a consumed claim, that reserves or records an effect attempt, or that reserves a block of identifiers | One more transaction and sync, in the directory ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)) |
 | A read of a window | Rows read are proportional to the rows returned |
 | A parked view that is current | No row read |
 | A parked view catching up | Rows read are proportional to the changes that concern it |

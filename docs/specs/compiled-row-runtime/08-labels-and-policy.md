@@ -368,7 +368,9 @@ none (D6).
 
 - **LABEL-51.** Grants, revocations, the access-control list, consumed
   claims, and attempt and egress records form a monotone plane. No mechanism
-  reverts it.
+  reverts it. A copy outside the space's file keeps it through a restore
+  from a backup
+  ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)).
 - **LABEL-52.** A grant is evaluated at each use against current state. A
   revocation takes effect on the next check in the same space, and on a
   mirror as [Across spaces and servers](12-across-spaces-and-servers.md)

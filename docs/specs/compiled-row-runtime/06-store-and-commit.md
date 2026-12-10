@@ -73,22 +73,30 @@ CREATE TABLE r_4f2a (
   id      BLOB    NOT NULL,  -- 32 bytes, minted by the core
   part    INTEGER NOT NULL,  -- 0 for the space partition, else a user's
   owner   BLOB    NOT NULL,  -- the instance or row this row belongs to
-  conf    INTEGER NOT NULL,  -- confidentiality class
+  issuer  BLOB,              -- a statement's issuer, NULL for a record
+  decl    INTEGER NOT NULL,  -- declared confidentiality class
+  deriv   INTEGER NOT NULL,  -- derived confidentiality class
   integ   INTEGER NOT NULL,  -- integrity record
   exist   INTEGER NOT NULL,  -- existence label
-  link    INTEGER NOT NULL,  -- link-carried label
+  link    INTEGER NOT NULL,  -- link-carried label of the row
   expiry  INTEGER,           -- seconds, or NULL
   version INTEGER NOT NULL,  -- position of the last write, in its partition
   f_12    BLOB,              -- a field a view orders on, key-encoded
   f_17    BLOB,              -- a reference field: the target's identifier
   l_17    INTEGER,           -- label of a field that differs from its row's
+  k_17    INTEGER,           -- a reference's own link label, supplier
+                             -- integrity, and passer's requirement, where
+                             -- they differ from the row's
+  v_x1    INTEGER NOT NULL,  -- visibility class of index x1
+  v_in17  INTEGER NOT NULL,  -- visibility class of the inverse index
+  v_owner INTEGER NOT NULL,  -- visibility class of the owner index
   rest    BLOB    NOT NULL,  -- every other field, packed
   PRIMARY KEY (id)
 ) WITHOUT ROWID;
 
-CREATE INDEX r_4f2a_x1    ON r_4f2a (conf, f_12, id);   -- a declared index
-CREATE INDEX r_4f2a_in17  ON r_4f2a (conf, f_17, id);   -- inverse index
-CREATE INDEX r_4f2a_owner ON r_4f2a (conf, owner, id);
+CREATE INDEX r_4f2a_x1    ON r_4f2a (v_x1, f_12, id);   -- a declared index
+CREATE INDEX r_4f2a_in17  ON r_4f2a (v_in17, f_17, id); -- inverse index
+CREATE INDEX r_4f2a_owner ON r_4f2a (v_owner, owner, id);
 CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
 ```
 
@@ -103,11 +111,27 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   were found.
 - **STORE-6.** The plan declares the indexes: one for each key a view
   selects or orders on, one inverse index for each reference column, and one
-  on the owner column. Each of these is led by the label class, so a
+  on the owner column. Each of these is led by a _visibility class_, so a
   viewer's read seeks once per class the viewer may read and never reads an
   index entry of a class that is withheld from it. The partial index on
   `expiry` is the one index with no label class. Only the engine's expiry
   sweep reads it (VIEW-38), and no viewer's read does.
+- **STORE-73.** An index's visibility class is the class of everything that
+  decides whether a row may appear at a key of that index: the row's
+  existence label, the label of each field in the key, and, for a key that
+  is a reference, the reference's link-carried label. It is computed by the
+  core when the row is written and stored in a column of its own per
+  index. The labels of fields outside the key are not part of it, so a
+  viewer who may read some fields of a row still finds the row
+  ([LABEL-37](08-labels-and-policy.md)). The declared and the derived
+  confidentiality of a row have separate columns (LABEL-3).
+- **STORE-74.** A row whose expiry has passed stays in an index until the
+  expiry sweep removes it. A read skips it and counts it, and the sweep's
+  stated lag bounds how many such rows a window can meet.
+- **STORE-75.** A row that holds more than one reference stores, for each
+  reference field, the link-carried label, the supplier's integrity, and
+  the passer's requirement that DATA-12 and DATA-13 make part of the
+  reference, wherever they differ from the row's.
 - **STORE-7.** A field's value is stored once per row version: in its
   column or in the packed column, never both. No index stores a copy of the
   row.
@@ -131,6 +155,14 @@ struct Packed<'a> {
   types and offsets. A row names its layout, so a decoder finds a field by
   its identifier through the layout and walks no schema. A change that adds
   a field adds a layout and rewrites no row.
+- **STORE-76.** A variable-width value longer than a stated threshold,
+  proposed at 512 bytes, is stored once in `blobs` under the hash of its
+  bytes, with a count of the rows that hold it, and the row holds the
+  hash. A change to another field of the row writes none of the value's
+  bytes, to the table or to the log. The memory image holds such a value by
+  a shared pointer outside its chunk, so a change to one row copies no
+  other row's large value. No pattern, query, or client can ask whether a
+  hash is present.
 - **STORE-10.** Every fixed-width quantity in the stored format has a stated
   range. The encoder returns an error for a value outside the range, for a
   field identifier the layout lacks, and for any input the decoder would
@@ -154,25 +186,29 @@ CREATE UNIQUE INDEX events_retry ON events (principal, target, retry_key)
   WHERE retry_key IS NOT NULL;
 CREATE TABLE batch_log  (batch INTEGER PRIMARY KEY, record BLOB NOT NULL);
 CREATE TABLE change_index (
-  relation INTEGER NOT NULL, idx INTEGER NOT NULL, conf INTEGER NOT NULL,
+  relation INTEGER NOT NULL, idx INTEGER NOT NULL, part INTEGER NOT NULL,
+  vis INTEGER NOT NULL,  -- the index's visibility class for this entry
   key BLOB NOT NULL, position INTEGER NOT NULL, id BLOB NOT NULL,
   op INTEGER NOT NULL,  -- entered or left this key
-  PRIMARY KEY (relation, idx, conf, key, position, id)
+  PRIMARY KEY (relation, idx, part, vis, key, position, id)
 ) WITHOUT ROWID;
+CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
+                         bytes BLOB NOT NULL) WITHOUT ROWID;
 ```
 
 | Table | Holds | Meaning owned by |
 | --- | --- | --- |
-| `meta` | Format version, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per relation and class | This module |
+| `meta` | Format version, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per index and visibility class | This module |
 | `partitions` | Each user partition and its position | This module |
 | `layouts` | Packed-column layouts | This module |
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `batch_log` | One record per batch | This module |
-| `change_index` | Committed changes by key | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
+| `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
+| `blobs` | Large values, each stored once (STORE-76) | This module |
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
 | `plans` | Installed plans by hash | [03](03-compiler-and-plan.md) |
-| `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields | [05](05-data-model.md) |
+| `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |
 | `outbox` | Effect requests not yet settled | [10](10-effects-and-agents.md) |
 | `derived_<view>` | Rows of a derived relation | [07](07-queries-views-and-rules.md#derived-relations) |
 
@@ -196,7 +232,12 @@ runs.
   bound of the reserved block, and a new block is reserved in a synced
   transaction before any identifier in it is handed out. After a restart the
   store continues above the stored bound. An identifier is therefore never
-  given to two events, and admission costs no sync of its own.
+  given to two events, and admission costs no sync of its own. The bound is
+  also written to the restore journal
+  ([SERVER-48](11-server-host.md#configuration-deployment-and-backup))
+  before an identifier of the block is handed out, so a file restored from
+  a backup continues above every identifier given out after the backup,
+  and no allocation of DATA-17 repeats.
 - **STORE-14.** The acting principal of an event is the session's
   (LABEL-24). The target is an instance and a verb, and for a sub-pattern
   also the owning row (DATA-38).
@@ -300,10 +341,9 @@ keeps.
 | Part of a record | Content |
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
-| Dependency | For a batch run on the overlapped commit path: the other space, its generation, and the position of its batch that this one read before that batch was durable (XSPACE-13) |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments with their labels, the seed for randomness, and the outcome |
-| Prior values | For each row the batch changed: relation, identifier, and the row as it was before the batch, header and fields, or a mark that it did not exist |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments with their labels, the evidence submitted with it, the time it was admitted, the seed for randomness, and the outcome |
+| Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
 - **STORE-31.** The state at any retained earlier position is rebuilt by
@@ -316,13 +356,17 @@ keeps.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
-- **STORE-72.** A batch that read another space's sequenced root records
-  that dependency, and a batch admitted behind a fence records its remote
-  basis. Both are written in the batch's own transaction. Nothing of a batch
-  is released before the batch and everything it depends on is durable
-  (XSPACE-12).
-- **STORE-33.** A row change costs its new bytes once, in its table, and its
-  prior bytes once, in the log record. The bytes written per row change are
+- **STORE-72.** A batch admitted behind a fence records its remote basis,
+  in the batch's own transaction. Nothing of a batch is released before the
+  batch is durable (XSPACE-12).
+- **STORE-77.** An event that was admitted on evidence, such as an
+  approval bound to a digest, is replayed against the evidence and the
+  admission time its record holds. A replay asks for no new evidence,
+  consumes no claim a second time, and reproduces the rows and labels the
+  event first wrote.
+- **STORE-33.** A row change costs the new bytes of the fields it changed
+  once, in the table, and their prior bytes once, in the log record. The
+  bytes written per row change are
   reported by the results script as four numbers: the row, its index
   entries, its change-index entries, and its share of the log record.
 
@@ -406,16 +450,15 @@ A _position_ is a point in a space's order of commits.
   a user partition only when the partition is its own.
 - **STORE-46.** A space has a _sequenced_ position, of the last batch run,
   and a _durable_ position, of the last batch synced. Reads, deliveries, and
-  acknowledgments use the durable position. The one reader of a sequenced
-  root that is not yet durable is a rule in another space under the
-  overlapped commit path of
-  [Across spaces and servers](12-across-spaces-and-servers.md), which
-  records that its commit depends on the other.
+  acknowledgments use the durable position. Nothing outside the sequencer's
+  own turn reads a sequenced root that is not yet durable, in this space or
+  from another
+  ([XSPACE-14](12-across-spaces-and-servers.md#two-commits)).
 - **STORE-70.** A space has a _generation_, stored in `meta`. It is raised
   when the space's file is restored from a backup
   ([Server host](11-server-host.md), SERVER-46). A position means something
-  only within one generation: a session, a mirror, a dependency record, and
-  a remote basis each name the generation with the position, and a position
+  only within one generation: a session, a mirror, and a remote basis each
+  name the generation with the position, and a position
   of an earlier generation is refused.
 - **STORE-47.** A read that uses both the memory image and SQLite runs at
   one position. It opens a read transaction, reads the positions from
@@ -458,7 +501,9 @@ within a grace period.
 
 1. The sequencer finishes its batch, so the durable position equals the
    sequenced position.
-2. The store checkpoints the write-ahead log and truncates it.
+2. The store checkpoints the write-ahead log and restarts it, leaving the
+   file in place. The log is truncated only for an export or an archive, so
+   the first commit after a wake pays no sync to create it (T-STORE-2).
 3. The store writes the space's entry in the server's directory of parked
    spaces: the time its next rule is due, and the spaces whose commits its
    rules watch.
@@ -494,7 +539,6 @@ around it.
 | Inside the batch's transaction | SQLite discards the incomplete transaction, including a partly written last frame of the write-ahead log. Every earlier commit is readable. |
 | After the sync, before the acknowledgment | The outcome is recorded. A redelivery with the retry key returns it. |
 | After the sync, before a rule's event ran | The event is in `events` with no outcome and is queued again in ingress order. |
-| After the sync of a batch that names a dependency, before the other space's batch is durable | On open, the store asks whether the other space's durable position reached the named position in the named generation. If not, the batch is discarded by applying the prior values in its record. Neither batch was acknowledged (XSPACE-13). |
 | After the sync, before deliveries | A subscriber resumes from its cursor ([07](07-queries-views-and-rules.md#output-deltas)). |
 | During a block reservation | The stored bound is the old one or the new one. Both are above every identifier handed out. |
 | During a checkpoint | The log and the file are consistent, by SQLite's rules. |
@@ -521,7 +565,9 @@ Every table that only grows has a rule that shortens it.
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
   record is kept. A trim advances the floor and removes, in bounded
   transactions off the commit path, the `batch_log` records, `change_index`
-  entries, and `events` rows below it.
+  entries, and `events` rows below it, and the `blobs` rows nothing holds
+  any longer. The database uses incremental vacuuming, and a trim returns
+  the pages it freed, so the file shrinks when its content does.
 - **STORE-65.** The retry window is no longer than the history window, so
   an outcome is kept for as long as STORE-17 lets its event arrive.
 - **STORE-66.** An integrity record is removed from the dictionary when no
@@ -562,6 +608,13 @@ Every table that only grows has a rule that shortens it.
 | Derived values and screen nodes are stored as rows at every commit | STORE-30 | T-STORE-2 | A-034 |
 | A member's private row shares the space's sequence numbers, so others can count it | STORE-43 to STORE-45 | T-STORE-3 | A-052 |
 | A label's meaning is held in memory only, and an authorized reader is refused after the database is reopened | STORE-12 | T-STORE-11 | B-071 |
+| A file restored from a backup hands out an identifier a second time, so an outside reference resolves to another row | STORE-13, SERVER-48 | T-SERVER-14 | D-004 |
+| A replay cannot reproduce an event that was accepted on evidence, because the record holds only its arguments | STORE-77 | T-STORE-22 | D-005 |
+| An index led by confidentiality alone walks every row whose existence, key, or reference is withheld, or hides a row some of whose fields the viewer may read | STORE-73 | T-STORE-24 | D-022 |
+| Catch-up reads one partition's changes at another partition's position | The `part` column of `change_index` | T-VIEW-7 | D-022 |
+| A change to one small field of a row rewrites its large field into the table and the log, and a trim never shrinks the file | STORE-76, STORE-64 | T-STORE-23 | D-027 |
+| The first commit after a wake pays a second sync to create the log | Parking step 2 | T-STORE-2 | D-027 |
+| A row with two references has one link label for both | STORE-75 | T-DATA-5 | D-028 |
 
 ## Tests
 
@@ -572,7 +625,8 @@ after the database is closed and reopened.
   as one batch and one at a time. The rows, labels, refusals, outcomes, and
   rule firings are identical.
 - **T-STORE-2. Counts at commit.** One hundred queued events perform one
-  transaction and one sync. The count is taken for the batch as a whole:
+  transaction and one sync, and so does the first batch after a park and a
+  wake. The count is taken for the batch as a whole:
   the rows it writes to relation tables equal the sum of its handlers' own
   writes, and beside them it writes one log record in all and one `events`
   row for each event. Index entries and change-index entries are counted
@@ -650,6 +704,22 @@ after the database is closed and reopened.
 - **T-STORE-21. The image in the browser build.** The memory image's tests
   of T-STORE-18 pass in the WebAssembly build. That build links no SQLite
   binding.
+- **T-STORE-22. Replay with evidence.** An event accepted on an approval
+  bound to a content digest is replayed after a reopen. The replay writes
+  the rows and labels the event first wrote, and no approval is asked for
+  or consumed again.
+- **T-STORE-23. Large values.** A row with a 16 KiB field has one of its
+  other fields changed 1,000 times. The bytes written to the table and to
+  the log do not grow with the large field, the memory image copies no
+  other row's large value, and after the row is removed and the history is
+  trimmed the file returns to a stated size. In paired worlds that differ
+  only in whether a withheld row holds the same bytes, every observation
+  of a viewer is the same.
+- **T-STORE-24. Visibility classes.** A relation holds 5,000 rows whose
+  existence, order key, or reference is withheld from a viewer and 50 the
+  viewer may read. A window of 50 through each index reads a number of
+  entries proportional to 50. A viewer who may read one field of a row and
+  not another finds the row.
 
 ## Interfaces to other modules
 
@@ -670,9 +740,8 @@ after the database is closed and reopened.
 - [Server host](11-server-host.md) owns the threads, the queue in front of
   the sequencer, and the directory of parked spaces.
 - [Across spaces and servers](12-across-spaces-and-servers.md) owns the
-  overlapped commit path of STORE-46, the freshness fence, and what a
-  dependency and a remote basis mean, and reads the change index for
-  mirrors.
+  freshness fence and what a remote basis means, and reads the change
+  index for mirrors.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) owns undo,
   branches, recovery by an owner, the cutover to a new plan, and layouts
   across a plan upgrade.
@@ -683,9 +752,10 @@ after the database is closed and reopened.
   how long an acknowledgment can wait behind other events. It is set by
   measurement of the burst target.
 - **Running the next batch during a sync.** STORE-46 allows one sequenced
-  batch ahead of the durable position. Whether the sequencer starts another
-  while the sync is in flight is decided by the sustained-load figures, and
-  it makes STORE-28 discard more than one batch.
+  batch ahead of the durable position, and nothing reads it. Whether the
+  sequencer starts another while the sync is in flight is decided by the
+  sustained-load figures, and it makes STORE-28 discard more than one
+  batch.
 - **The retention windows.** The history window and the retry window have
   no chosen values. Undo and owner recovery in
   [Lifecycle and migration](13-lifecycle-and-migration.md) depend on the

@@ -259,10 +259,33 @@ relies on are taken outside the code they measure:
   SQLite's backup interface or a file-system snapshot. Restoring one raises
   the space's `generation`. Sessions, mirrors, and cached label translations
   that hold a position of an earlier generation are told to start again.
-- **SERVER-47.** A restored space sends no effect and spends no remote
-  authority until its outbox has been reconciled with the records of what
-  was already sent. A restored file can be older than effects that already
-  left.
+- **SERVER-47.** A restored file can be older than what the space did after
+  the backup: effects that left, grants and revocations, claims that were
+  consumed, and identifiers that were handed out. A restored space stays
+  closed to reads, to events, and to the dispatcher until SERVER-49 has
+  reconciled it.
+- **SERVER-48.** The directory keeps a _restore journal_ for each space. It
+  is append-only and holds the three things a restored file must not
+  forget: every change to the monotone plane of
+  [LABEL-51](08-labels-and-policy.md#grants-and-revocation) (a grant, a
+  revocation, a change to the access-control list, a consumed claim), the
+  reservation and the egress record of every effect attempt
+  ([EFFECT-11](10-effects-and-agents.md)), and the bound of every reserved
+  block of ingress identifiers (STORE-13). An entry is written and synced
+  after the space's own transaction is durable, and before the batch is
+  acknowledged, an effect it reserved is sent, or an identifier of the
+  block is handed out. A batch that changes none of these writes nothing
+  to the directory. After a crash between the two syncs the space holds an
+  entry the journal lacks, and opening the space appends it.
+- **SERVER-49.** Restoring a space raises its generation and then applies
+  the journal to the restored file. Each plane entry the file lacks is
+  written, so a revocation made and a claim consumed after the backup hold
+  again. Each attempt the journal shows as reserved or recorded is handled
+  as [EFFECT-12](10-effects-and-agents.md) handles an attempt it finds, so
+  nothing that left is sent again. The ingress bound is raised to the
+  journal's. Only then does the space open. A space restored with no
+  journal, or with a journal older than its file, opens only by an
+  operator's decision, which is recorded.
 
 ## Failure modes this design rules out
 
@@ -284,7 +307,8 @@ relies on are taken outside the code they measure:
 | A parked space still holds megabytes of operator state | SERVER-35 | T-SERVER-7 | A-018 |
 | A message's reported size is an estimate that differs from its encoding | SERVER-9 | T-SERVER-4 | C-146 |
 | A second path writes to a space without its checks | "The sequencer's queue", SERVER-20 | T-SERVER-10 | B-106 |
-| A restored snapshot replays an effect that already left | SERVER-46, SERVER-47 | T-SERVER-14 | A-048 |
+| A restored snapshot replays an effect that already left | SERVER-47 to SERVER-49 | T-SERVER-14 | A-048, D-025 |
+| A restored snapshot holds a grant that was revoked after the backup, or a claim that was consumed after it, and a new session is decided against that state | SERVER-47 to SERVER-49 | T-SERVER-14 | D-001 |
 | Startup pulls optional code onto the path of the first screen | SERVER-8, and the size budgets of module 09 | T-SERVER-15 | A-064 |
 
 ## Tests
@@ -337,9 +361,16 @@ relies on are taken outside the code they measure:
   this specification names, an end-to-end test through the socket exercises
   it. A build step lists public items of the core that no entry point
   reaches.
-- **T-SERVER-14. Restore.** A space is backed up, receives events and sends
-  an effect, and is restored. Its generation is higher, an old session is
-  told to start again, and the effect is not sent a second time.
+- **T-SERVER-14. Restore.** A space is backed up. It then receives events,
+  sends an effect, has a grant revoked, has a one-use claim consumed, and
+  gives out a reference to a row created after the backup. It is restored.
+  Its generation is higher and an old session is told to start again. No
+  read and no event is accepted before the journal is applied. Afterward
+  the effect is not sent a second time, a new session of the revoked
+  principal is refused, the claim cannot be used again, and a row created
+  at the same site does not get the identifier the earlier reference
+  names. A restore with the journal removed does not open without an
+  operator's decision.
 - **T-SERVER-15. Kill.** The process is killed at random moments under load.
   After each restart every acknowledged event is present, no event is half
   applied, and no ingress identifier is reused.
@@ -372,8 +403,8 @@ relies on are taken outside the code they measure:
   serve at its first release is not listed.
 - **Pipelining batches.** SERVER-3 lets one batch of a space sync at a time.
   Running the next batch on the sequenced state while the previous one syncs
-  would raise throughput and is the same mechanism as the overlapped commit
-  of module 12. Whether it is needed is decided by measurement.
+  would raise throughput. Nothing may read that sequenced state before it
+  is durable (XSPACE-14). Whether it is needed is decided by measurement.
 - **The transport between servers** uses this framing over a mutually
   authenticated connection. Whether that connection is TCP with TLS or QUIC
   is not decided.

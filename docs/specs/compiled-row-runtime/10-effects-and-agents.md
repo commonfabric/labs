@@ -107,9 +107,12 @@ and its state.
   6. **Clear and deliver.** The outbox row is cleared and the response enters
      the space as an event.
 
-- **EFFECT-12.** The state of an attempt is in the database and nowhere else.
-  A dispatcher that starts over the same database continues from what the
-  database says:
+- **EFFECT-12.** The state of an attempt is in the space's database, and
+  its reservation and its egress record are also in the restore journal
+  ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)), so
+  a file restored from a backup does not forget an attempt made after the
+  backup. A dispatcher that starts over the same database continues from
+  what the database and the journal say:
 
   | Found at start | Action |
   | --- | --- |
@@ -191,9 +194,14 @@ declares one.
   recomputed, and reading it again issues nothing. Opening a view a second
   time does not repeat a generation.
 - **EFFECT-25.** When a request value changes, its digest changes and the
-  value reads the row for the new digest. A request for the old digest with
-  no attempt reserved is canceled. A reserved one completes, and its row
-  stays for a later reader of that digest.
+  value reads the row for the new digest. Demand is counted per response
+  key: the rows and consumers that currently ask for that digest in that
+  label class. A request with no attempt reserved is canceled when its
+  count reaches zero, and not before, so a row that moves to another
+  digest does not cancel a request another row still needs. Canceling
+  removes the pending row, so a later demand for the same key enqueues the
+  request again. A reserved request completes, and its row stays for a
+  later reader of that digest.
 - **EFFECT-26.** The rule coalesces: within one interval per call site it
   fires once, for the digest that is current at the end of the interval. A
   request that changes with every keystroke is issued once the person
@@ -374,6 +382,8 @@ and the server treats its events as it treats any session's.
 | A value with no parsable destination is admitted to a sink | EFFECT-5 | T-EFFECT-1 | C-161 |
 | A response from outside is used with no check of its type | EFFECT-4 | T-EFFECT-14 | B-002 |
 | A sink response, a row per message, or a commit per token is stored as derived state | EFFECT-31, EFFECT-32 | T-EFFECT-10 | A-034 |
+| Two rows share one pending request, one of them moves to another digest, and the request the other still needs is canceled and never issued again | EFFECT-25 | T-EFFECT-5 | D-009 |
+| A request issued on demand or on a freshness interval never fires, because nothing was written and a rule fires only on written rows | VIEW-63 | T-EFFECT-5, T-EFFECT-16 | D-025 |
 
 ## Tests
 
@@ -402,7 +412,11 @@ receives. None is a function in the engine's process.
   appears: one request. A second consumer of the same label class: still
   one. A consumer of another label class: a second request. The consumer
   leaves before an attempt is reserved: the request is canceled. The view is
-  opened again after the response: zero requests.
+  opened again after the response: zero requests. Two rows at one call site
+  ask for the same digest, and one changes to another digest before an
+  attempt is reserved: the request is not canceled. A row changes from one
+  digest to another and back before an attempt is reserved: one request is
+  pending for the first digest at the end.
 - **T-EFFECT-6. A request that changes quickly.** Twenty changes to a request
   value in one second issue the number of requests the coalescing interval
   allows. The value never shows a response for a digest other than the

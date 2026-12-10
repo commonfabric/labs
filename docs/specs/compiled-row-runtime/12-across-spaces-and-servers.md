@@ -86,29 +86,27 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 ### Two commits
 
 A rule in one space that fires on a commit in another is two durable
-commits. Run one after the other they take two syncs. Where that misses the
-target, the two are overlapped:
+commits, and they run one after the other.
 
-1. Space A sequences its batch at position _p_. The batch is not yet
-   durable.
-2. Space B's rule runs against A's sequenced root. B's batch record names
-   the dependency: A, A's generation, and _p_.
-3. Both batches sync, at the same time where the store allows.
-4. Outcomes, deltas, and effects of both are released when both are
-   durable.
+1. Space A commits its batch at position _p_, with the row of XSPACE-10
+   for the event it causes, and syncs.
+2. When A's sync returns, the event is put on space B's queue in the same
+   turn of the server. No tick and no timer sits between the two.
+3. Space B runs the event in its next batch and syncs.
 
-- **XSPACE-12.** Nothing from a batch is released, to a session, a sink, or
-  another server, before the batch and everything it depends on is durable.
-- **XSPACE-13.** When a space is recovered, each batch at its tail that
-  names a dependency is kept only if the other space's durable position has
-  reached the named position in the named generation. Otherwise the batch is
-  discarded, using the prior values its log record holds. Neither commit was
-  acknowledged, so discarding it reverts nothing a reader was given.
-- **XSPACE-14.** A batch that depends on a batch that is not yet durable is
-  not itself depended on until it is durable. A discard therefore never
-  cascades past one space.
-- **XSPACE-15.** The overlap is used on one server only, and only where the
-  measured sequential path misses its target.
+- **XSPACE-12.** Nothing from a batch is released, to a session, a sink,
+  another space, or another server, before the batch is durable.
+- **XSPACE-13.** A crash between the two commits leaves A's row for the
+  event with no recorded outcome. When A is opened it delivers the event
+  again under the same retry key, and B runs it once (XSPACE-10).
+- **XSPACE-14.** No batch reads state of another space that is not
+  durable, and no batch depends on a batch that is not durable. Recovery
+  therefore never discards a durable batch, and a space is recovered from
+  its own file alone.
+- **XSPACE-15.** The two commits are not overlapped. The target for a rule
+  across two spaces is the sum of two durable events with nothing between
+  them ([Targets and measurement](01-targets-and-measurement.md)), and the
+  sequential path meets it without a reader of state that is not durable.
 
 ### Messages between servers
 
@@ -321,6 +319,8 @@ Label identifiers are local to a space
 | Two paths implement one authorization rule and disagree | XSPACE-11 | T-XSPACE-6 | B-107 |
 | A freshness check is documented as a minimum and implemented as exact | XSPACE-33, XSPACE-34 | T-XSPACE-9 | B-108 |
 | A cross-space notice exists only in memory and nothing delivers it | XSPACE-10 | T-XSPACE-6 | C-143 |
+| A rule runs against another space's batch before that batch is durable. A reader sees its result, the next batch builds on it, and a discard has to revert grants, derived rows, and queued effects | XSPACE-12, XSPACE-14 | T-XSPACE-13 | D-021 |
+| One space keeps a result that names a position of another, and after a crash other work is committed at that position | XSPACE-14 | T-XSPACE-13 | D-002 |
 | A skip-policy check reads the wrong relation's policy | XSPACE-3 | T-XSPACE-1 | A-003 |
 | Servers in a measurement are objects in one process, and the delay is a constant added to a figure | XSPACE-53 | T-XSPACE-12 | C-144, A-262 to A-265, B-109 |
 | Work reported as parallel runs serially | XSPACE-54, XSPACE-8 | T-XSPACE-12 | C-145, A-260 |
@@ -392,9 +392,12 @@ Label identifiers are local to a space
 - **T-XSPACE-12. Two processes.** The across-servers targets are measured
   with two server processes, a delay proxy between them, and concurrent
   executors, and the record says so.
-- **T-XSPACE-13. Overlapped commits.** A kill after B's sync and before A's
-  leaves neither commit after recovery. A kill after both leaves both.
-  Nothing was sent to any session before both were durable.
+- **T-XSPACE-13. Two commits.** B's batch is never durable before A's. A
+  kill before A's sync leaves neither commit. A kill after A's sync and
+  before B's leaves A's, and after recovery B runs the event once. A commit
+  that replaces work A lost in a crash never leaves B holding a result of
+  the lost work. The time between A's sync and the start of B's batch
+  holds no tick.
 - **T-XSPACE-14. Mirror equals direct read.** At each position, a read
   through a mirror equals a direct read of the source at that position for
   the same viewer.
@@ -442,5 +445,7 @@ Every row is also in
 - **A chain of hops across three servers** is rejected by XSPACE-30 unless a
   mirror holds the reference columns. Whether any existing pattern needs one
   is a question for the census.
-- **Depth of overlapped commits.** XSPACE-14 allows one level. A cascade of
-  rules across three spaces therefore takes at least two syncs.
+- **A cascade of rules across spaces.** Rules that fire across three spaces
+  take three syncs in sequence. Whether any workload needs that to be
+  faster is a question for measurement, and XSPACE-14 would have to be
+  reopened to answer it.
