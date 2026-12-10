@@ -14564,6 +14564,12 @@ const toRejectedError = (
   //    writes re-sent stand for the same slots, so the retry allow-list
   //    classifies the name terminal; flattened here, the commit would be
   //    re-sent until its budget ran out.
+  //  - `UnencodableValueError`: the boundary codec refused a value the commit
+  //    holds, either in the memory client as it encoded the request or in a
+  //    store that took the commit in process as it encoded it for its log.
+  //    Classified terminal by `isTerminalRejection`: the same value is
+  //    refused again however often it is sent. Its kind rides as `code`: the
+  //    server's `code`, or the `kind` of the refusal the client threw.
   //
   // The memory server MUST keep emitting the server-side names unchanged
   // (server.ts `transact` catch, and the ACL validation errors it returns
@@ -14571,18 +14577,24 @@ const toRejectedError = (
   if (
     name === "RowLabelCommitError" || name === "ProtocolError" ||
     name === "AuthorizationError" || name === "SessionError" ||
-    name === "InvalidMessageError" || name === "MessageTooLargeError"
+    name === "InvalidMessageError" || name === "MessageTooLargeError" ||
+    name === "UnencodableValueError"
   ) {
     const retriable = (error as { retriable?: unknown })?.retriable === true;
     const permanentEvidence =
       (error as { permanentEvidence?: unknown })?.permanentEvidence === true;
     const aclRevision = (error as { aclRevision?: unknown })?.aclRevision;
+    const code = name === "UnencodableValueError"
+      ? (error as { code?: unknown })?.code ??
+        (error as { kind?: unknown })?.kind
+      : undefined;
     return {
       name,
       message,
       ...(retriable ? { retriable: true } : {}),
       ...(permanentEvidence ? { permanentEvidence: true } : {}),
       ...(typeof aclRevision === "number" ? { aclRevision } : {}),
+      ...(typeof code === "string" ? { code } : {}),
       cause: { name: "SystemError", message, code: 500 },
       transaction: commit,
     } as unknown as TransactionError;

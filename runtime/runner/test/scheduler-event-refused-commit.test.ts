@@ -143,6 +143,26 @@ describe("scheduler-event-refused-commit", () => {
     );
   });
 
+  it("reports an `EventCommitRefusedError` for a terminal refusal of the committed data", async () => {
+    await open();
+    refuseNextTransact(server, {
+      name: "RowLabelCommitError",
+      message: "sqlite commit refused: row label verdict",
+    });
+
+    expect(await send("offer")).toBe("error");
+    await runtime.idle();
+
+    expect(handlerRuns).toBe(1);
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toBeInstanceOf(EventCommitRefusedError);
+    const refused = errors[0] as EventCommitRefusedError;
+    expect(refused.rejection).toBe("terminal");
+    expect((refused.cause as { name?: string }).name).toBe(
+      "RowLabelCommitError",
+    );
+  });
+
   it("reports nothing for a lost receipt race", async () => {
     // The same invocation already committed, so nothing was lost.
     await open();

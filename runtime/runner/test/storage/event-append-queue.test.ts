@@ -1,7 +1,10 @@
 import { expect } from "@std/expect";
 
 import { getLoggerCountsBreakdown } from "@commonfabric/logger";
-import type { ClientCommit } from "@commonfabric/memory/v2";
+import {
+  type ClientCommit,
+  encodeMemoryBoundary,
+} from "@commonfabric/memory/v2";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -157,6 +160,34 @@ describe("EventAppendQueue", () => {
         );
         expect(second).toEqual({ delivered: true });
         expect(sentIds(commits)).toEqual(["first", "second"]);
+        expect(queue.pending).toEqual([]);
+        queue.close();
+      });
+
+      it("settles an entry whose payload the boundary codec refuses as refused, after one send", async () => {
+        const commits: ClientCommit[] = [];
+        let localSeq = 1;
+        const queue = new EventAppendQueue({
+          space,
+          store: memoryEventAppendQueueStore(),
+          pacing: false,
+          // Encodes the commit as the memory client does before it sends one.
+          transact: (commit: ClientCommit) => {
+            commits.push(commit);
+            return Promise.resolve().then(() => {
+              encodeMemoryBoundary(commit);
+            });
+          },
+          nextLocalSeq: () => localSeq++,
+        });
+
+        const outcome = await queue.enqueue({
+          ...appendOf("refused"),
+          payload: { ["k".repeat(1025)]: 1 },
+        });
+
+        expect(outcome).toMatchObject({ delivered: false });
+        expect(sentIds(commits)).toEqual(["refused"]);
         expect(queue.pending).toEqual([]);
         queue.close();
       });

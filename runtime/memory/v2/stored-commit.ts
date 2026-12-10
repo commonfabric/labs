@@ -10,8 +10,39 @@
 
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { sha256 } from "@commonfabric/content-hash";
+import { UnencodableValueError } from "@commonfabric/data-model/codec-common";
 
 import { type ClientCommit, encodeMemoryBoundary } from "../v2.ts";
+
+/**
+ * An encode refusal of a value that one operation of a commit holds, naming
+ * that operation, so that a commit made of several writers' operations can
+ * be laid at the writer of this one. It is an `UnencodableValueError`, with
+ * that class's `name` and the refusal's `kind`: refused once, the same
+ * operation is refused every time.
+ */
+export class UnencodableOperationError extends UnencodableValueError {
+  /** Value for {@link #operationIndex}. */
+  readonly #operationIndex: number;
+
+  /**
+   * Constructs an instance for `refusal`, the codec's refusal of a value
+   * held by operation `operationIndex` of a commit.
+   */
+  constructor(refusal: UnencodableValueError, operationIndex: number) {
+    super(
+      refusal.kind,
+      `operation ${operationIndex} of the commit holds a value that cannot ` +
+        `be encoded: ${refusal.message}`,
+    );
+    this.#operationIndex = operationIndex;
+  }
+
+  /** Index into the commit's operations of the one whose value was refused. */
+  get operationIndex(): number {
+    return this.#operationIndex;
+  }
+}
 
 /** What stands in a stored commit for a read set the log does not keep. */
 export type CommitDigest = {
@@ -94,13 +125,47 @@ const digestForm = (commit: ClientCommit, whole: string): string => {
  * `keepReads` is true, a commit that carries reads is stored in digest form. A
  * commit that carries none is stored as submitted either way, since a digest
  * would save nothing.
+ *
+ * @throws `UnencodableOperationError` naming the first operation whose value
+ *   the codec refuses, when it refuses one; any other refusal of the commit
+ *   as the `UnencodableValueError` the codec threw; and whatever else encoding
+ *   the commit, or one of its operations on its own, throws.
  */
 export const encodeStoredCommit = (
   commit: ClientCommit,
   keepReads: boolean,
 ): string => {
-  const whole = encodeMemoryBoundary(commit);
+  let whole: string;
+  try {
+    whole = encodeMemoryBoundary(commit);
+  } catch (error) {
+    throw error instanceof UnencodableValueError
+      ? refusedOperation(commit) ?? error
+      : error;
+  }
   return keepReads || !carriesReads(commit) ? whole : digestForm(commit, whole);
+};
+
+/**
+ * Helper for {@link encodeStoredCommit}, which returns the refusal of the
+ * first of `commit`'s operations the codec refuses on its own, or `undefined`
+ * when it refuses none of them. It runs only once the whole commit has been
+ * refused, so an admitted commit is encoded once.
+ */
+const refusedOperation = (
+  commit: ClientCommit,
+): UnencodableOperationError | undefined => {
+  for (const [index, operation] of commit.operations.entries()) {
+    try {
+      encodeMemoryBoundary(operation);
+    } catch (error) {
+      if (error instanceof UnencodableValueError) {
+        return new UnencodableOperationError(error, index);
+      }
+      throw error;
+    }
+  }
+  return undefined;
 };
 
 /**

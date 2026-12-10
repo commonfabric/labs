@@ -13,6 +13,7 @@ import { setCompileCacheRuntimeVersionForTesting } from "../src/compilation-cach
 import { Engine } from "../src/harness/engine.ts";
 import type { RuntimeProgram } from "../src/harness/types.ts";
 import { Runtime } from "../src/runtime.ts";
+import { EventCommitRefusedError } from "../src/scheduler/backpressure.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import type {
   RuntimeTelemetryEvent,
@@ -194,7 +195,16 @@ describe("compiled generic writer policy", () => {
             expect(commits[0].terminal).toBe("rule");
             expect(commits[0].error).toContain("writeAuthorizedBy");
             expect(target.get()).toBe(accepted);
-            expect(errors).toEqual([]);
+            // The refused write is reported once, as the dropped write of a
+            // client event.
+            expect(errors).toHaveLength(1);
+            expect(errors[0]).toBeInstanceOf(EventCommitRefusedError);
+            const refused = errors[0] as EventCommitRefusedError;
+            expect(refused.rejection).toBe("terminal");
+            const cause = refused.cause as { name?: string; message?: string };
+            expect(cause.name).toBe("CfcCommitRefusalError");
+            expect(cause.message).toContain("writeAuthorizedBy");
+            errors.length = 0;
             commits.length = 0;
           }
         } finally {

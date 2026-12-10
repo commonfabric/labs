@@ -856,9 +856,10 @@ loop's duty).
   `dispatch-load` phase; a proven-no-commit denial while finalizing a handler
   commit uses `commit-finalization`. A `RowLabelCommitError` is a
   proven-no-commit protocol verdict in `commit-finalization` and terminalizes
-  immediately. For a refused wave, the engine attaches
-  the failed operation index and the accumulator maps that operation to
-  its owning served event; an unattributed refusal remains an ordinary
+  immediately, and so is an `UnencodableValueError`, the boundary codec's
+  refusal of a value the handler wrote. For a refused wave, the engine
+  attaches the failed operation index and the accumulator maps that operation
+  to its owning served event; an unattributed refusal remains an ordinary
   requeue and cannot terminalize unrelated events in the same wave.
   Authorization or protocol-shaped failures without positive evidence,
   and ambiguous storage-time or transport outcomes, are not authorized
