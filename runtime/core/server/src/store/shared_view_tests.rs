@@ -40,12 +40,7 @@ fn open(path: &Path) -> Store {
             true,
             false,
         ),
-        (
-            CHAT,
-            include_str!("../../../workloads/fabrichat/plan.json"),
-            false,
-            false,
-        ),
+        (CHAT, crate::FABRICHAT_PLAN, false, false),
     ]
     .map(|(name, plan, private, predict)| {
         let plan = serde_json::from_str(plan).unwrap();
@@ -76,7 +71,7 @@ impl Viewer {
         action: &str,
         args: Value,
         id: Uuid,
-        instance: Option<Uuid>,
+        instance: Option<crate::InstanceId>,
     ) -> Turn {
         let (reply, _) = oneshot::channel();
         let admission = Admission {
@@ -99,7 +94,7 @@ impl Viewer {
         &self,
         store: &mut Store,
         workload: &str,
-        instance: Option<Uuid>,
+        instance: Option<crate::InstanceId>,
         loads: usize,
     ) -> Result<Turn> {
         SNAPSHOT_LOADS.set(0);
@@ -213,7 +208,6 @@ fn private_reads_do_not_reuse_or_replace_the_shared_snapshot() {
     let directory = TempDirectory::new();
     let mut store = open(&directory.0.join("private.sqlite"));
     let [ada, bea] = std::array::from_fn(|_| Viewer::register(&store));
-    let room = Uuid::new_v4();
     for (actor, name) in [(&ada, "Ada"), (&bea, "Bea")] {
         actor.event(
             &mut store,
@@ -229,9 +223,17 @@ fn private_reads_do_not_reuse_or_replace_the_shared_snapshot() {
         HOME,
         "addRoom",
         json!({"title":"Synthetic room"}),
-        room,
+        Uuid::new_v4(),
         None,
     );
+    let home = ada.read(&mut store, HOME, None, 1).unwrap();
+    let room = crate::InstanceId::try_from(
+        home.reply["view"]["privateRooms"][0]["$key"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
+    .unwrap();
     ada.event(
         &mut store,
         CHAT,

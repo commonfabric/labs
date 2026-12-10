@@ -53,7 +53,8 @@ pub(super) enum Expr {
 }
 
 impl Expr {
-    /// Checks whether an expression uses only its input rows and constants.
+    /// Checks for actor-dependent operands. Sharing also requires every table
+    /// to be visible to all readers, since row filtering can depend on the actor.
     pub(super) fn independent(&self) -> bool {
         match self {
             Self::Actor | Self::EventId | Self::Arg(_) => false,
@@ -412,10 +413,9 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             let key = key
                 .as_str()
                 .ok_or_else(|| failure("invalid_value", "Expected a row key"))?;
-            let row = context
-                .snapshot
-                .get(name)
-                .and_then(|rows| rows.get(key))
+            let selected = context.row(name, key)?;
+            let row = selected
+                .as_deref()
                 .filter(|row| schema.allows_read(context.actor, key, row));
             match field {
                 None => Ok(json!(row.is_some())),
@@ -616,9 +616,9 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
         .iter()
         .map(|(name, value)| Ok((name, eval(context, value)?)))
         .collect::<Result<Vec<_>>>()?;
-    let mut rows: Vec<_> = context
-        .snapshot
-        .get(name)
+    let relation = context.relation(name)?;
+    let mut rows: Vec<_> = relation
+        .as_deref()
         .into_iter()
         .flatten()
         .filter(|(key, row)| table.allows_read(context.actor, key, row))
@@ -657,4 +657,58 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
             })
             .collect(),
     ))
+}
+
+/// A source relation sufficient to recompute one public, unfiltered view field.
+pub struct PublicWindow {
+    pub table: String,
+    pub order: Vec<(String, bool)>,
+    pub limit: Option<u32>,
+}
+
+impl super::CompiledPlan {
+    /// Returns sufficient source windows when every view field is a direct row
+    /// selection. A prediction snapshot always requires the full relation.
+    pub fn public_windows(&self) -> Option<Vec<PublicWindow>> {
+        if !self.all_rows_visible() {
+            return None;
+        }
+        let Expr::Object(fields) = &self.view else {
+            return None;
+        };
+        let mut windows = Vec::with_capacity(fields.len());
+        for (_, expr) in fields {
+            let Expr::Rows { table, query } = expr else {
+                return None;
+            };
+            if !query.filters.is_empty() {
+                return None;
+            }
+            // Query.limit uses usize::MAX for "all"; an explicit maximum u32
+            // on wasm also denotes the full representable collection.
+            let limit = (query.limit != usize::MAX)
+                .then(|| u32::try_from(query.limit).ok())
+                .flatten();
+            let mut order = Vec::new();
+            if limit.is_some() {
+                for col in &query.columns {
+                    if col.field != "$key"
+                        && !matches!(
+                            self.tables[table].fields.get(&col.field),
+                            Some(super::FieldType::Integer | super::FieldType::Boolean)
+                        )
+                    {
+                        return None;
+                    }
+                    order.push((col.field.clone(), col.descending));
+                }
+            }
+            windows.push(PublicWindow {
+                table: table.clone(),
+                order,
+                limit,
+            });
+        }
+        windows.iter().any(|w| w.limit.is_some()).then_some(windows)
+    }
 }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["engine", "server", "wasm"]
+members = ["engine", "floors", "ir", "oplib", "reference", "server", "verify", "wasm"]
 resolver = "3"
 
 [profile.wasm-release]

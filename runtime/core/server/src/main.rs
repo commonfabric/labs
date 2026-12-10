@@ -33,6 +33,8 @@ use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
+const FABRICHAT_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/fabrichat.json"));
+
 type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Clone, Debug)]
@@ -188,11 +190,42 @@ async fn session(State(app): State<App>, headers: HeaderMap) -> Result<Response>
     Ok(response)
 }
 
+/// Preserves links to rooms from before the host minted allocation identities.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(try_from = "String")]
+enum InstanceId {
+    Legacy(Uuid),
+    Row(commonfabric_core_ir::identity::Id),
+}
+
+impl TryFrom<String> for InstanceId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        if let Ok(id) = value.parse() {
+            return Ok(Self::Row(id));
+        }
+        value
+            .parse()
+            .map(Self::Legacy)
+            .map_err(|_| "Invalid room identity")
+    }
+}
+
+impl std::fmt::Display for InstanceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(id) => id.fmt(f),
+            Self::Row(id) => id.fmt(f),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ViewQuery {
     workload: String,
-    instance: Option<Uuid>,
+    instance: Option<InstanceId>,
 }
 
 #[derive(Deserialize)]
@@ -202,7 +235,7 @@ pub(crate) struct Event {
     workload: String,
     action: String,
     args: Value,
-    instance: Option<Uuid>,
+    instance: Option<InstanceId>,
 }
 
 async fn view(
@@ -325,9 +358,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ("topics", false, false),
         ("home", true, false),
     ] {
-        let plan = serde_json::from_slice(&std::fs::read(
-            core.join("workloads").join(id).join("plan.json"),
-        )?)?;
+        let plan = if id == "fabrichat" {
+            serde_json::from_str(FABRICHAT_PLAN)?
+        } else {
+            serde_json::from_slice(&std::fs::read(
+                core.join("workloads").join(id).join("plan.json"),
+            )?)?
+        };
         programs.insert(
             id.to_owned(),
             Program::load(plan, private, predict).map_err(|e| format!("Invalid {id} plan: {e}"))?,
@@ -339,6 +376,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     for (route, file, mime) in [
         ("/", "index.html", "text/html; charset=utf-8"),
         ("/app.js", "app.js", "text/javascript"),
+        (
+            "/src/render/template.js",
+            "src/render/template.js",
+            "text/javascript",
+        ),
+        (
+            "/src/render/workloads.js",
+            "src/render/workloads.js",
+            "text/javascript",
+        ),
         ("/style.css", "style.css", "text/css"),
         ("/wasm-worker.js", "wasm-worker.js", "text/javascript"),
     ] {

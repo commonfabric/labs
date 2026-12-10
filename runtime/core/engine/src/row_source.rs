@@ -1,0 +1,121 @@
+//! Reads a durable event base on demand, with this event's staged writes over it.
+
+use std::{borrow::Cow, collections::BTreeMap};
+
+use super::{CompiledPlan, Context, Result, Row, failure, table};
+
+/// The host binds this reader to one transaction and one authorized instance.
+/// The evaluator still checks the row schema and enforces each row policy.
+pub trait RowSource {
+    fn seek(&self, relation: &str, key: &str) -> std::result::Result<Option<Row>, String>;
+    fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String>;
+}
+
+impl Context<'_> {
+    pub(super) fn row(&self, name: &str, key: &str) -> Result<Option<Cow<'_, Row>>> {
+        let staged = self.snapshot.get(name).and_then(|rows| rows.get(key));
+        let Some((source, touched)) = self.base else {
+            return Ok(staged.map(Cow::Borrowed));
+        };
+        if staged.is_some() || touched.contains_key(&(name.into(), key.into())) {
+            return Ok(staged.map(Cow::Borrowed));
+        }
+        let result = source
+            .seek(name, key)
+            .map_err(|e| failure("store_read_failed", e))?;
+        if let Some(row) = &result {
+            self.plan.check_stored_row(name, key, row)?;
+        }
+        Ok(result.map(Cow::Owned))
+    }
+
+    pub(super) fn relation(&self, name: &str) -> Result<Option<Cow<'_, BTreeMap<String, Row>>>> {
+        let Some((source, touched)) = self.base else {
+            return Ok(self.snapshot.get(name).map(Cow::Borrowed));
+        };
+        let mut rows = source
+            .scan(name)
+            .map_err(|e| failure("store_read_failed", e))?;
+        for (key, row) in &rows {
+            self.plan.check_stored_row(name, key, row)?;
+        }
+        for (relation, key) in touched.keys() {
+            if relation == name {
+                match self.snapshot.get(name).and_then(|staged| staged.get(key)) {
+                    Some(row) => {
+                        rows.insert(key.clone(), row.clone());
+                    }
+                    None => {
+                        rows.remove(key);
+                    }
+                }
+            }
+        }
+        Ok(Some(Cow::Owned(rows)))
+    }
+}
+
+impl CompiledPlan {
+    fn check_stored_row(&self, name: &str, key: &str, row: &Row) -> Result<()> {
+        if !table(&self.tables, name)?.validate_row(key, row) {
+            return Err(failure(
+                "invalid_snapshot",
+                format!("Row does not match schema for `{name}`"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    struct Rows(Cell<u32>, BTreeMap<String, Row>);
+
+    impl RowSource for Rows {
+        fn seek(&self, table: &str, key: &str) -> std::result::Result<Option<Row>, String> {
+            assert_eq!(table, "items");
+            Ok(self.1.get(key).cloned())
+        }
+        fn scan(&self, table: &str) -> std::result::Result<BTreeMap<String, Row>, String> {
+            assert_eq!(table, "items");
+            self.0.set(self.0.get() + 1);
+            Ok(self.1.clone())
+        }
+    }
+
+    #[test]
+    fn scans_and_seeks_observe_staged_deletes_reinserts_and_net_changes() {
+        let get = json!({"$":"get","table":"items","key":"b","field":"count"});
+        let count = json!({"$":"count","rows":{"$":"rows","table":"items"}});
+        let check = |left: serde_json::Value, right: serde_json::Value| json!({"op":"require","test":{"$":"eq","left":left,"right":right}});
+        let steps = json!([
+            {"op":"delete","table":"items","key":"a"},
+            check(count.clone(),json!(1)),
+            check(json!({"$":"exists","table":"items","key":"a"}),json!(false)),
+            {"op":"put","table":"items","key":"b","fields":{"count":9}},
+            check(get,json!(9)),
+            {"op":"put","table":"items","key":"c","fields":{"count":5}},
+            {"op":"put","table":"items","key":"a","fields":{"count":1}},
+            check(count,json!(3))
+        ]);
+        let plan = CompiledPlan::compile(
+            json!({"tables":{"items":{"fields":{"count":"integer"},"write":"writer"}},
+            "events":{"edit":steps},"view":{"$":"rows","table":"items"}}),
+        )
+        .unwrap();
+        let source = Rows(
+            Cell::new(0),
+            serde_json::from_value(json!({"a":{"count":1},"b":{"count":2}})).unwrap(),
+        );
+        let reference = plan.evaluate(json!({"op":"event","event":"edit","id":"event","actor":{"id":"one","role":"writer"},"snapshot":{"items":source.1}}));
+        let actual = plan.event_on(&source, "one", "writer", "edit", &Row::new(), "event");
+        assert_eq!(actual["ok"], true, "{actual}");
+        assert_eq!(actual["patches"], reference["patches"]);
+        assert_eq!(actual["patches"].as_array().unwrap().len(), 2);
+        assert_eq!(source.0.get(), 2);
+    }
+}

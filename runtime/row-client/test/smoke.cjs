@@ -344,6 +344,27 @@ async function verifySharedProfileBootstrap(browser) {
     console.log(
       "Malformed delta stayed off-screen and recovery reopened the scoped feed",
     );
+    const salad = a.locator('[data-option="salad"]');
+    const saladNode = await salad.elementHandle();
+    await btn(a, "Neutral Salad").focus();
+    await btn(b, "Rule out Noodles").click();
+    await matchesTally(a, "noodles", "1 ruled out");
+    await first(a, "Salad");
+    assert.equal(
+      await salad.evaluate((row, original) => row === original, saladNode),
+      true,
+    );
+    assert.equal(
+      await btn(a, "Neutral Salad").evaluate((button) =>
+        button === document.activeElement &&
+        button.getAttribute("aria-pressed") === "true"
+      ),
+      true,
+    );
+    await saladNode.dispose();
+    console.log(
+      "A remote ranking reorder preserves the focused keyed option and its own mark",
+    );
     await shot(a, "lunch-poll");
     console.log(
       "Three browsers agree after recast and an exact-ID retry of a committed neutral vote",
@@ -378,6 +399,43 @@ async function verifySharedProfileBootstrap(browser) {
     );
     await shot(c, "fabrichat");
     console.log("Send and reply observed across browsers");
+    const reply = c.getByLabel("Your reply");
+    await reply.focus();
+    await reply.dispatchEvent("compositionstart");
+    await reply.fill("Draft while composing");
+    const composerNode = await reply.elementHandle();
+    await reply.evaluate((input) => input.form.requestSubmit());
+    await a.getByLabel("Message General").fill("An unrelated message");
+    await btn(a, "Send message").click();
+    await c.getByText("An unrelated message", { exact: true }).waitFor();
+    assert.equal(
+      await reply.evaluate((input, original) =>
+        input === original &&
+        input === document.activeElement &&
+        input.value === "Draft while composing", composerNode),
+      true,
+    );
+    assert.equal(
+      await c.getByText("Draft while composing", { exact: true }).count(),
+      0,
+    );
+    await reply.dispatchEvent("compositionend");
+    const submitted = c.waitForRequest((request) =>
+      eventMatches(request, "reply")
+    );
+    await btn(c, "Send reply").press("Space");
+    assert.equal(
+      (await submitted).postDataJSON().args.text,
+      "Draft while composing",
+    );
+    await c.getByText("Draft while composing", { exact: true }).waitFor();
+    await c.waitForFunction(() =>
+      document.querySelector(".thread textarea")?.value === ""
+    );
+    await composerNode.dispose();
+    console.log(
+      "Remote update preserves the composing reply and one send clears its field",
+    );
     await Promise.all([open(a, "home"), open(b, "home")]);
     await a.getByLabel("Name", { exact: true }).fill("Rina");
     await a.getByLabel("Bio").fill("Testing the compiled workspace.");
@@ -411,6 +469,9 @@ async function verifySharedProfileBootstrap(browser) {
       await b.getByRole("button", { name: "Send message" }).count(),
       0,
     );
+    const outsiderFrames = JSON.stringify(await frames(b));
+    assert.equal(outsiderFrames.includes("Private hello"), false);
+    assert.equal(outsiderFrames.includes("Rina room"), false);
     console.log(
       "Home profile/room private, private Chat works for owner and is denied to outsider",
     );

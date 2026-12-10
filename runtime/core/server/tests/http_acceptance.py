@@ -127,9 +127,12 @@ def check(binary):
 
             profile = {"name": "Ada", "bio": "Synthetic profile"}
             a.event("home", "editProfile", profile)
-            r1, r2 = str(uuid.uuid4()), str(uuid.uuid4())
-            for title, room in [("Design", r1), ("Engineering", r2)]:
-                a.event("home", "addRoom", {"title": title}, event_id=room)
+            retry = str(uuid.uuid4())
+            for title in ("Design", "Engineering"):
+                a.event("home", "addRoom", {"title": title}, event_id=retry if title == "Design" else None)
+            rooms = {room["title"]: room["$key"] for room in a.view("home")["privateRooms"]}
+            r1, r2 = rooms["Design"], rooms["Engineering"]
+            assert r1 != retry and r1.startswith("cfrow1:")
             a.event("home", "activateRoom", {"roomId": r1})
             home = a.view("home")
             assert home["profile"] == profile
@@ -143,10 +146,11 @@ def check(binary):
             a.event("fabrichat", "send", {"text": "Content"}, instance=r1, event_id=send_id)
             root, = a.view("fabrichat", instance=r1)["messages"]
             assert root["issuer"] == a.id
-            assert json.loads(root["$key"]) == [a.id, send_id]
+            issuer, minted = json.loads(root["$key"])
+            assert issuer == a.id and minted.startswith("cfrow1:") and minted != send_id
             a.event(
                 "fabrichat", "reply", {"text": "Thread", "rootId": root["$key"]},
-                instance=r1,
+                instance=r1, event_id=send_id,
             )
             messages = a.view("fabrichat", instance=r1)["messages"]
             assert [row["replyTo"] for row in messages] == ["", root["$key"]]

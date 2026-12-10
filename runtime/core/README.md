@@ -65,7 +65,7 @@ budget.
 
 The native host can prepare a verified snapshot for repeated reads by admitted
 actors of one role. The engine evaluates proven actor-independent top-level
-fields once when every source table allows all admitted readers. Each caller
+fields once when every declared table allows all admitted readers. Each caller
 evaluates the remaining fields against their own identity. The prepared read
 owns its plan and snapshot. The
 [host's read policy](server/README.md#sharing-a-read-at-one-revision) describes

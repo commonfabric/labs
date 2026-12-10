@@ -32,7 +32,7 @@ immediately. The input queue holds up to 1,024 events. If it is full, the server
 returns HTTP 503 and the browser can retry the same event ID.
 
 The transaction stores changed rows, new replay receipts, and one batch record
-containing the ordered actor and event IDs and the prior value of each touched
+containing the ordered ingress identifiers and the prior value of each touched
 row. A replay alone adds no record. Fixture rows form the baseline when a space
 first opens. The batch log starts when the table is installed in a database.
 Subscriptions observe changes after the batch commits. Opening an existing
@@ -60,7 +60,7 @@ three independent browser sessions.
 
 A browser opens `GET /api/subscribe?workload=lunch_poll` for the poll. For a
 personal chat room it opens
-`GET /api/subscribe?workload=fabrichat&instance=<room-uuid>` with the local
+`GET /api/subscribe?workload=fabrichat&instance=<room-id>` with the local
 session that owns the room. The first SSE message has kind `snapshot` with a
 revision, a view, and optional prediction input. Later messages have kind
 `delta` with a base revision, resulting revision, and changes. String path
@@ -87,3 +87,30 @@ own marks. The engine binds the prepared snapshot to one plan and role. Home,
 personal chat instances, and plans with restricted row reads follow the
 per-actor read path. A changed commit drops the old shared read. A replay or
 no-op retains it. Reopening the store clears all prepared reads.
+
+## Event identities and backups
+
+The browser sends a UUID retry key. The server matches it within the workload,
+instance, principal and verb. A retry with the same arguments returns its saved
+outcome, including a refusal. Changed arguments for the same key return 409. The
+host assigns a 64-bit ingress number to a new admitted event. Chat message and
+Home room creation use a host-minted identity. Saved links to earlier UUID rooms
+still open. The migration retains earlier receipts and the actor and retry-key
+pairs in earlier batch logs.
+
+The host owns one database and an adjacent writer lock. It reserves ingress
+numbers in blocks of 4,096, first in the database and then in its append-only
+`.restore.sqlite` journal. A restart skips unused numbers. Keep the journal at
+the database's original path across restores. Each successful restore raises the
+store generation. The current fixtures use this journal for ingress
+reservations. Deployments with external effects or revocable grants also need
+their attempt and authority records to survive a restore.
+
+Take a snapshot while the host runs. To restore it, stop this host and use the
+same database and its current journal. The restore replaces the target's rows
+and sessions with those in the snapshot.
+
+```sh
+python3 runtime/core/server/backup.py backup rows.sqlite snapshot.sqlite
+python3 runtime/core/server/backup.py restore snapshot.sqlite rows.sqlite
+```

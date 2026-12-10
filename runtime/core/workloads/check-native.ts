@@ -1,3 +1,5 @@
+import { compilePattern } from "@commonfabric/pattern-compiler";
+import { fromFileUrl } from "@std/path";
 // Runs workload meaning checks against the built native evaluator.
 
 import { assert, assertEquals } from "@std/assert";
@@ -23,11 +25,21 @@ type NativeReply = {
   error: { code: string; message: string };
 };
 
+function compiledFabriChat() {
+  const source = new URL(
+    "../../../base/pattern-compiler/fabrichat.ts",
+    import.meta.url,
+  );
+  const result = compilePattern(fromFileUrl(source));
+  assert(result.ok, JSON.stringify(result));
+  return result.plan;
+}
+
 async function open(
   executable: string,
   workload: Workload,
 ): Promise<WorkloadSession> {
-  const plan = JSON.parse(
+  const plan = workload === "fabrichat" ? compiledFabriChat() : JSON.parse(
     await Deno.readTextFile(
       new URL(`./${workload}/plan.json`, import.meta.url),
     ),

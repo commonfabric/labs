@@ -34,3 +34,35 @@ date arithmetic, effect-backed embedding, typed JSON boundary validation, and
 durable collection admission depend on separately specified behavior or a
 runtime implementation. The fixtures cover the corresponding plain JavaScript
 operations where their results are defined.
+
+## Rust operation subset
+
+Test the library from `runtime/core` with the pinned Rust toolchain.
+
+```sh
+cargo test --locked -p commonfabric-core-oplib
+cargo test --locked -p commonfabric-core-oplib --target wasm32-unknown-unknown --lib
+```
+
+The library stores strings in extended UTF-8, with ASCII paths for length,
+indexing, slicing, and searching. Comparison uses the storage bytes, which are
+also the binary index key. Operations use UTF-16 offsets and preserve unpaired
+surrogates. The implementation covers basic construction, access, search,
+concatenation, repetition, code-point iteration, and ECMAScript whitespace
+trimming. Numeric support includes basic binary64 and bounded-bigint arithmetic
+and comparison, binary64 predicates and exact rounding, min/max, square root,
+and bigint text conversion.
+
+Operations take an explicit fuel budget. A fixed-width operation charges its
+operand bytes. String operations charge input byte lengths with a minimum of one
+per input, and repetition also charges its maximum output byte length before
+allocation, with a shared 32 MiB upper bound. Search uses a linear prefix-table
+algorithm over ASCII bytes or decoded code units.
+
+The Rust suite uses all 55 bigint vectors, 225 number and math vectors, and 237
+string vectors. It also checks fuel exhaustion, signed-zero and NaN ordering,
+and storage index order. M1.3 still needs the rest of the language table,
+including number conversions and formatting, pinned approximations, Unicode case
+and normalization tables, and the regular-expression verifier and evaluator. The
+existing workload evaluator keeps its original value representation while the
+typed operation library is built out.

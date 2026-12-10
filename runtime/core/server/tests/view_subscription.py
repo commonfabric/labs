@@ -212,6 +212,7 @@ def poll(actors):
 def private_views(a, b):
     room = str(uuid.UUID(int=10481))
     a.event("home", "addRoom", {"title": "Synthetic room"}, event_id=room)
+    room = a.view("home")["privateRooms"][0]["$key"]
     with subscribe(b, "fabrichat", room, status=404):
         pass
     with subscribe(a, "home") as a_home, subscribe(b, "home") as b_home:

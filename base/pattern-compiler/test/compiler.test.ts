@@ -1,0 +1,109 @@
+import { assert, assertEquals } from "@std/assert";
+import { describe, it } from "@commonfabric/test-support/test";
+import { fromFileUrl } from "@std/path";
+import { compilePattern } from "../src/compile.ts";
+
+const fixture = new URL("./fixtures/public-message-count.ts", import.meta.url);
+
+async function withSource(
+  rewrite: (source: string) => string,
+  check: (path: string) => void,
+) {
+  const path = await Deno.makeTempFile({ suffix: ".ts" });
+  try {
+    await Deno.writeTextFile(path, rewrite(await Deno.readTextFile(fixture)));
+    check(path);
+  } finally {
+    await Deno.remove(path);
+  }
+}
+
+describe("compilePattern", () => {
+  it("lowers authored collection and event behavior", () => {
+    const result = compilePattern(fromFileUrl(fixture));
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.plan.tables, {
+      messages: {
+        fields: { issuer: "string", text: "string" },
+        write: "issuer",
+        read: "all",
+      },
+    });
+    assertEquals(result.plan.events.send[1], {
+      op: "put",
+      table: "messages",
+      key: { $: "key", parts: [{ $: "actor" }, { $: "eventId" }] },
+      fields: { text: { $: "arg", name: "text" } },
+    });
+  });
+
+  it("preserves issuer-only scope and conditional writes", () => {
+    const source = new URL("./fixtures/private-drafts.ts", import.meta.url);
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.plan.tables.drafts.read, "issuer");
+    assertEquals(result.plan.events.save[0].op, "if");
+  });
+
+  it("refuses to expose a runtime principal as a plain value", async () => {
+    await withSource(
+      (source) =>
+        source.replace("count: messages.length,", "count: viewer as never,"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assertEquals(result.diagnostics[0].code, "Unsupported");
+      },
+    );
+  });
+
+  it("resolves aliased imports and renamed bindings independently of declaration order", async () => {
+    const baseline = compilePattern(fromFileUrl(fixture));
+    assert(baseline.ok, JSON.stringify(baseline));
+    await withSource((source) => {
+      const beginning = source.indexOf("interface Message");
+      const handler = source.indexOf("const submit");
+      return source.slice(0, beginning)
+        .replace("handler,", "handler as onEvent,")
+        .replace("pattern,", "pattern as compose,") +
+        source.slice(handler, source.indexOf("export default"))
+          .replace("const submit = handler", "const renamed = onEvent")
+          .replace(/event\.text/, "input.text")
+          .replace("(event,", "(input,") +
+        source.slice(beginning, handler) +
+        source.slice(source.indexOf("export default"))
+          .replace("pattern<", "compose<")
+          .replace("submit({ messages })", "renamed({ messages })");
+    }, (path) => {
+      assertEquals(compilePattern(path), baseline);
+    });
+  });
+
+  it("refuses unsupported expressions without a partial plan", async () => {
+    await withSource(
+      (source) =>
+        source.replace("count: messages.length,", "count: Date.now(),"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assertEquals(result.diagnostics.length, 1);
+        const [diagnostic] = result.diagnostics;
+        const line =
+          Deno.readTextFileSync(path).split("\n")[diagnostic.line - 1];
+        assertEquals(line.slice(diagnostic.column - 1), "Date.now(),");
+        assertEquals(diagnostic.code, "Unsupported");
+      },
+    );
+  });
+
+  it("reports a TypeScript error before running the lowering", async () => {
+    await withSource(
+      (source) => source.replace("count: messages.length,", 'count: "bad",'),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(result.diagnostics.some(({ code }) => code.startsWith("TS")));
+      },
+    );
+  });
+});

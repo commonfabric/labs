@@ -1,9 +1,9 @@
 # Implementation plan: the compiled row runtime
 
-M0 and the independent language lane are in progress. The
-[local interactive server](../../../runtime/core/server/README.md) runs
-hand-authored plans for four workloads on the shared Rust evaluator. The
-[milestone gates](#milestones) still require their specified evidence.
+The [fork implementation record](fork-status.md) tracks the running workloads,
+verified slices, and open gates across milestones. The
+[local interactive server](../../../runtime/core/server/README.md) runs four
+workload plans on the shared Rust evaluator.
 
 This plan builds what
 [the compiled row runtime specification](../../specs/compiled-row-runtime/README.md)

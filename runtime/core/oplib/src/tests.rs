@@ -1,0 +1,394 @@
+use std::{cmp::Ordering, collections::BTreeSet};
+
+use serde_json::{Value, json};
+
+use super::{
+    Fault, Fuel,
+    numeric::{self, Arithmetic, Predicate, Relation, Unary},
+    text::Text,
+};
+
+fn cases(data: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(data).unwrap()["cases"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn text(input: &Value) -> Text {
+    if let Some(input) = input.as_str() {
+        Text::from(input)
+    } else {
+        let units: Vec<u16> = serde_json::from_value(input["utf16"].clone()).unwrap();
+        Text::from_utf16(&units)
+    }
+}
+
+fn text_out(value: Text) -> Value {
+    let units = value.to_utf16();
+    match String::from_utf16(&units) {
+        Ok(value) => json!(value),
+        Err(_) => json!({"utf16":units}),
+    }
+}
+
+fn undefined() -> Value {
+    json!({"kind":"undefined"})
+}
+
+fn number(input: &Value) -> f64 {
+    f64::from_bits(u64::from_str_radix(input["f64"].as_str().unwrap(), 16).unwrap())
+}
+
+fn number_out(value: f64) -> Value {
+    json!({"f64":format!("{:016x}",value.to_bits())})
+}
+
+fn bigint(input: &Value) -> i64 {
+    input["bigint"].as_str().unwrap().parse().unwrap()
+}
+
+fn fault(error: Fault) -> Value {
+    json!({"fault": match error {
+        Fault::Range => "RangeError",
+        Fault::Syntax => "SyntaxError",
+        Fault::Fuel => panic!("fixture consumed its entire fuel"),
+    }})
+}
+
+fn arithmetic(name: &str) -> Option<Arithmetic> {
+    Some(match name {
+        "+" => Arithmetic::Add,
+        "-" => Arithmetic::Subtract,
+        "*" => Arithmetic::Multiply,
+        "/" => Arithmetic::Divide,
+        "%" => Arithmetic::Remainder,
+        _ => return None,
+    })
+}
+
+fn relation(name: &str) -> Option<Relation> {
+    Some(match name {
+        "===" => Relation::Equal,
+        "!==" => Relation::NotEqual,
+        "<" => Relation::Less,
+        "<=" => Relation::LessEqual,
+        ">" => Relation::Greater,
+        ">=" => Relation::GreaterEqual,
+        _ => return None,
+    })
+}
+
+fn unary(name: &str) -> Option<Unary> {
+    Some(match name {
+        "unaryMinus" => Unary::Negate,
+        "abs" => Unary::Abs,
+        "ceil" => Unary::Ceil,
+        "floor" => Unary::Floor,
+        "round" => Unary::Round,
+        "trunc" => Unary::Trunc,
+        "sign" => Unary::Sign,
+        "sqrt" => Unary::Sqrt,
+        _ => return None,
+    })
+}
+
+#[test]
+fn bounded_integers_match_every_bigint_vector() {
+    let vectors = cases(include_str!("../vectors/bigint.json"));
+    assert_eq!(vectors.len(), 55);
+    for case in vectors {
+        let name = case["operation"].as_str().unwrap();
+        let input = &case["inputs"];
+        let mut fuel = Fuel::new(10_000);
+        let output = if let Some(op) = arithmetic(name) {
+            op.integer(bigint(&input[0]), bigint(&input[1]), &mut fuel)
+                .map(|n| json!({"bigint":n.to_string()}))
+                .unwrap_or_else(fault)
+        } else if let Some(op) = relation(name) {
+            json!(
+                op.integer(bigint(&input[0]), bigint(&input[1]), &mut fuel)
+                    .unwrap()
+            )
+        } else {
+            match name {
+                "BigInt(x)" => numeric::parse_integer(input[0].as_str().unwrap(), &mut fuel)
+                    .map(|n| json!({"bigint":n.to_string()}))
+                    .unwrap_or_else(fault),
+                "String" => json!(numeric::format_integer(bigint(&input[0]), &mut fuel).unwrap()),
+                "asIntN" => {
+                    assert_eq!(number(&input[0]), 64.0);
+                    let n = numeric::as_int64(bigint(&input[1]), &mut fuel).unwrap();
+                    json!({"bigint":n.to_string()})
+                }
+                _ => panic!("missing bigint operation {name}"),
+            }
+        };
+        assert_eq!(output, case["output"], "{name} {input}");
+        assert!(fuel.remaining() < 10_000);
+    }
+}
+
+#[test]
+fn binary64_subset_matches_number_and_math_vectors() {
+    let mut count = 0;
+    for data in [
+        include_str!("../vectors/number.json"),
+        include_str!("../vectors/math.json"),
+    ] {
+        for case in cases(data) {
+            let name = case["operation"].as_str().unwrap();
+            let input = &case["inputs"];
+            let mut fuel = Fuel::new(10_000);
+            let output = if let Some(op) = arithmetic(name) {
+                number_out(
+                    op.number(number(&input[0]), number(&input[1]), &mut fuel)
+                        .unwrap(),
+                )
+            } else if let Some(op) = relation(name) {
+                json!(
+                    op.number(number(&input[0]), number(&input[1]), &mut fuel)
+                        .unwrap()
+                )
+            } else if let Some(op) = unary(name) {
+                number_out(op.apply(number(&input[0]), &mut fuel).unwrap())
+            } else if matches!(name, "min" | "max") {
+                let args: Vec<_> = input.as_array().unwrap().iter().map(number).collect();
+                number_out(numeric::extremum(&args, name == "max", &mut fuel).unwrap())
+            } else {
+                let predicate = match name {
+                    "isFinite" => Predicate::Finite,
+                    "isInteger" => Predicate::Integer,
+                    "isNaN" => Predicate::Nan,
+                    "isSafeInteger" => Predicate::SafeInteger,
+                    // Conversion, formatting, and approximated math are separate work.
+                    "Number(x)" | "String" | "parseFloat" | "parseInt" | "toFixed" | "toString"
+                    | "**" | "pow" | "hypot" | "exp" | "log" | "log2" | "log10" => continue,
+                    _ => panic!("unexpected binary64 operation {name}"),
+                };
+                json!(predicate.test(number(&input[0]), &mut fuel).unwrap())
+            };
+            assert_eq!(output, case["output"], "{name} {input}");
+            assert!(fuel.remaining() < 10_000);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 225);
+}
+
+#[test]
+fn text_operations_match_code_unit_and_code_point_vectors() {
+    let mut count = 0;
+    for case in cases(include_str!("../vectors/string.json")) {
+        let name = case["operation"].as_str().unwrap();
+        let input = &case["inputs"];
+        let value = text(&input[0]);
+        let numeric = |position| number(&input[position]);
+        let mut fuel = Fuel::new(10_000);
+        let output = match name {
+            "length" => number_out(value.length(&mut fuel).unwrap() as f64),
+            "index" => value
+                .index(numeric(1), &mut fuel)
+                .unwrap()
+                .map_or_else(undefined, text_out),
+            "at" => value
+                .at(numeric(1), &mut fuel)
+                .unwrap()
+                .map_or_else(undefined, text_out),
+            "charAt" => text_out(value.char_at(numeric(1), &mut fuel).unwrap()),
+            "charCodeAt" => number_out(
+                value
+                    .char_code_at(numeric(1), &mut fuel)
+                    .unwrap()
+                    .map_or(f64::NAN, f64::from),
+            ),
+            "codePointAt" => value
+                .code_point_at(numeric(1), &mut fuel)
+                .unwrap()
+                .map_or_else(undefined, |point| number_out(f64::from(point))),
+            "slice" => text_out(
+                value
+                    .slice(numeric(1), Some(numeric(2)), &mut fuel)
+                    .unwrap(),
+            ),
+            "substring" => text_out(
+                value
+                    .substring(numeric(1), Some(numeric(2)), &mut fuel)
+                    .unwrap(),
+            ),
+            "code-point iteration" => Value::Array(
+                value
+                    .characters(&mut fuel)
+                    .unwrap()
+                    .into_iter()
+                    .map(text_out)
+                    .collect(),
+            ),
+            "trim" | "trimStart" | "trimEnd" => text_out(
+                value
+                    .trim(name != "trimEnd", name != "trimStart", &mut fuel)
+                    .unwrap(),
+            ),
+            "concat" | "+" | "template literal" => {
+                text_out(value.concat(&text(&input[1]), &mut fuel).unwrap())
+            }
+            "repeat" => value
+                .repeat(numeric(1), &mut fuel)
+                .map(text_out)
+                .unwrap_or_else(fault),
+            "compare" | "<" | ">" => {
+                let ordering = value.compare(&text(&input[1]), &mut fuel).unwrap();
+                match name {
+                    "<" => json!(ordering == Ordering::Less),
+                    ">" => json!(ordering == Ordering::Greater),
+                    _ => number_out(match ordering {
+                        Ordering::Less => -1.0,
+                        Ordering::Equal => 0.0,
+                        Ordering::Greater => 1.0,
+                    }),
+                }
+            }
+            "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith" => {
+                let needle = text(&input[1]);
+                match name {
+                    "indexOf" => number_out(
+                        value
+                            .index_of(&needle, 0.0, &mut fuel)
+                            .unwrap()
+                            .map_or(-1.0, |i| i as f64),
+                    ),
+                    "lastIndexOf" => number_out(
+                        value
+                            .last_index_of(&needle, None, &mut fuel)
+                            .unwrap()
+                            .map_or(-1.0, |i| i as f64),
+                    ),
+                    "includes" => json!(value.index_of(&needle, 0.0, &mut fuel).unwrap().is_some()),
+                    "startsWith" => json!(value.starts_with(&needle, 0.0, &mut fuel).unwrap()),
+                    _ => json!(value.ends_with(&needle, None, &mut fuel).unwrap()),
+                }
+            }
+            // Padding, replacement, normalization, sorting, and case
+            // mapping have no implementation in this subset.
+            "padStart" | "padEnd" | "split" | "replace" | "replaceAll" | "normalize" | "sort"
+            | "toLowerCase" | "toUpperCase" => continue,
+            _ => panic!("unexpected text operation {name}"),
+        };
+        assert_eq!(output, case["output"], "{name} {input}");
+        assert!(fuel.remaining() < 10_000);
+        count += 1;
+    }
+    assert_eq!(count, 237);
+}
+
+#[test]
+fn storage_keys_sort_exactly_as_the_code_point_comparator() {
+    let values = [
+        Text::from(""),
+        Text::from("ordinary ASCII"),
+        Text::from_utf16(&[0xd800]),
+        Text::from_utf16(&[0xdc00]),
+        Text::from("\u{e000}"),
+        Text::from("\u{10000}"),
+        Text::from("\u{10ffff}"),
+        Text::from_utf16(&[0x00ff, 0xd800, 0x0000]),
+    ];
+    let mut fuel = Fuel::new(10_000);
+    for a in &values {
+        for b in &values {
+            let expected = |value: &Text| {
+                char::decode_utf16(value.to_utf16())
+                    .map(|point| {
+                        point.map_or_else(
+                            |unpaired| u32::from(unpaired.unpaired_surrogate()),
+                            u32::from,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = expected(a).cmp(&expected(b));
+            assert_eq!(a.compare(b, &mut fuel).unwrap(), expected);
+            assert_eq!(a.index_key().cmp(b.index_key()), expected);
+        }
+    }
+    assert_eq!(
+        values
+            .iter()
+            .map(Text::index_key)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        values.len()
+    );
+    let high = Text::from_utf16(&[0xd800]);
+    let low = Text::from_utf16(&[0xdc00]);
+    assert_eq!(
+        high.concat(&low, &mut fuel).unwrap(),
+        Text::from("\u{10000}")
+    );
+}
+
+#[test]
+fn charges_numeric_operands_and_rejects_excessive_expansion_before_work() {
+    assert_eq!(
+        Unary::Negate
+            .apply(f64::from_bits(0xfff8_0000_0000_0001), &mut Fuel::new(8))
+            .unwrap()
+            .to_bits(),
+        0x7ff8_0000_0000_0000,
+    );
+    let mut tiny = Fuel::new(15);
+    assert_eq!(Arithmetic::Add.integer(2, 3, &mut tiny), Err(Fault::Fuel));
+    assert_eq!(tiny.remaining(), 0);
+    let mut enough = Fuel::new(16);
+    assert_eq!(Arithmetic::Add.integer(2, 3, &mut enough), Ok(5));
+    assert_eq!(enough.remaining(), 0);
+    let text = Text::from("word");
+    let mut tiny = Fuel::new(100);
+    assert_eq!(text.repeat(25.0, &mut tiny), Err(Fault::Fuel));
+    assert_eq!(tiny.remaining(), 0);
+    assert_eq!(
+        text.repeat(1e12, &mut Fuel::new(u64::MAX)),
+        Err(Fault::Range)
+    );
+    assert_eq!(
+        Arithmetic::Remainder.integer(i64::MIN, -1, &mut Fuel::new(16)),
+        Ok(0)
+    );
+    assert_eq!(
+        Arithmetic::Divide.integer(i64::MIN, -1, &mut Fuel::new(16)),
+        Err(Fault::Range)
+    );
+    assert_eq!(
+        numeric::compare_number(-0.0, 0.0, &mut Fuel::new(16)),
+        Ok(Ordering::Equal)
+    );
+    assert_eq!(
+        numeric::compare_number(f64::NAN, f64::INFINITY, &mut Fuel::new(16)),
+        Ok(Ordering::Greater)
+    );
+}
+
+#[test]
+fn searches_by_code_unit_and_respects_boundaries_for_overlapping_matches() {
+    let mut fuel = Fuel::new(1_000);
+    let repetitive = Text::from("aaaa");
+    let needle = Text::from("aa");
+    assert_eq!(repetitive.index_of(&needle, 1.0, &mut fuel), Ok(Some(1)));
+    assert_eq!(
+        repetitive.last_index_of(&needle, Some(f64::NAN), &mut fuel),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        repetitive.last_index_of(&needle, Some(1.0), &mut fuel),
+        Ok(Some(1))
+    );
+    assert_eq!(
+        repetitive.index_of(&Text::from(""), 42.0, &mut fuel),
+        Ok(Some(4))
+    );
+    let paired = Text::from("\u{10000}");
+    let unpaired = Text::from_utf16(&[0xdc00]);
+    assert_eq!(paired.index_of(&unpaired, 0.0, &mut fuel), Ok(Some(1)));
+    assert_eq!(paired.starts_with(&unpaired, 1.0, &mut fuel), Ok(true));
+    assert_eq!(paired.ends_with(&unpaired, None, &mut fuel), Ok(true));
+}

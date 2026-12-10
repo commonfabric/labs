@@ -34,13 +34,13 @@ impl Drop for TempDirectory {
     }
 }
 
-fn open(path: &Path) -> Store {
+pub(super) fn open(path: &Path) -> Store {
     let plan = serde_json::from_str(include_str!("../../../workloads/topics/plan.json")).unwrap();
     let program = Program::load(plan, false, false).unwrap();
     Store::open(path, [(TOPICS.to_owned(), program)].into()).unwrap()
 }
 
-fn prime(path: &Path) -> Store {
+pub(super) fn prime(path: &Path) -> Store {
     let mut store = open(path);
     store
         .db
@@ -55,7 +55,7 @@ fn prime(path: &Path) -> Store {
     store
 }
 
-fn filing(number: u128) -> Event {
+pub(super) fn filing(number: u128) -> Event {
     Event {
         id: Uuid::from_u128(number),
         workload: TOPICS.to_owned(),
@@ -65,7 +65,7 @@ fn filing(number: u128) -> Event {
     }
 }
 
-fn run_queue(
+pub(super) fn run_queue(
     store: &Mutex<Store>,
     subscribers: &Subscribers,
     events: impl ExactSizeIterator<Item = Event>,
@@ -102,7 +102,7 @@ pub(super) fn commit_count(db: &Connection) -> Arc<AtomicUsize> {
     count
 }
 
-fn durable_state(path: &Path) -> Value {
+pub(super) fn durable_state(path: &Path) -> Value {
     let reader = Connection::open(path).unwrap();
     let revision: i64 = reader
         .query_row(
@@ -229,9 +229,7 @@ fn queued_filings_match_individual_filings_in_one_commit() {
     let queued_log = event_batches(&queued_path);
     assert_eq!(queued_log.len(), 1);
     let (events, prior_rows) = &queued_log[0];
-    let expected_events = (1..=100)
-        .map(|index| json!([ACTOR, filing(index).id]))
-        .collect::<Vec<_>>();
+    let expected_events = (1..=100).map(|index| index.to_string()).collect::<Vec<_>>();
     assert_eq!(events, &json!(expected_events));
     assert_eq!(prior_rows["numbers"], json!({"last":{"number":0}}));
     let created_topics = prior_rows["topics"].as_object().unwrap();
@@ -305,10 +303,7 @@ fn failure_writing_second_receipt_rolls_back_queue_and_allows_exact_retry() {
     assert_eq!(after["receipts"].as_array().unwrap().len(), 2);
     let retried_log = event_batches(&path);
     assert_eq!(retried_log.len(), 1);
-    assert_eq!(
-        retried_log[0].0,
-        json!([[ACTOR, filing(1).id], [ACTOR, filing(2).id]])
-    );
+    assert_eq!(retried_log[0].0, json!(["3", "4"]));
     assert_eq!(observer.try_recv().unwrap(), TOPICS);
     assert_no_notice(&mut observer);
 
@@ -357,14 +352,7 @@ fn evaluator_refusal_keeps_its_receipt_between_successful_filings() {
     assert_eq!(commits.load(Ordering::Relaxed), 1);
     let log = event_batches(&path);
     assert_eq!(log.len(), 1);
-    assert_eq!(
-        log[0].0,
-        json!([
-            [ACTOR, filing(1).id],
-            [ACTOR, filing(2).id],
-            [ACTOR, filing(3).id]
-        ])
-    );
+    assert_eq!(log[0].0, json!(["1", "2", "3"]));
     assert_eq!(
         log[0].1,
         json!({"numbers":{"last":{"number":0}},"topics":{"[1]":null,"[2]":null}})

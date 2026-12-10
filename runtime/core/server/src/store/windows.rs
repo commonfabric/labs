@@ -1,0 +1,177 @@
+//! Reads the rows sufficient for verified, public, unfiltered view windows.
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_engine::PublicWindow;
+use rusqlite::{Connection, Transaction};
+use serde_json::{Map, Value};
+
+use super::hash;
+use crate::Result;
+
+pub(super) struct WindowRead {
+    relation: String,
+    index: Option<String>,
+    select: String,
+}
+
+fn literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+impl WindowRead {
+    pub(super) fn compile(workload: &str, window: PublicWindow) -> Option<Self> {
+        if workload.contains('\0') || window.table.contains('\0') {
+            return None;
+        }
+        let predicate = format!(
+            "workload={} AND relation={}",
+            literal(workload),
+            literal(&window.table)
+        );
+        let mut select = format!("SELECT row_key,body FROM rows WHERE {predicate} AND scope=?1");
+        let mut index = None;
+        if let Some(limit) = window.limit {
+            let mut terms = Vec::new();
+            for (field, descending) in window.order {
+                let value = if field == "$key" {
+                    "row_key".to_owned()
+                } else {
+                    if field.is_empty()
+                        || !field
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    {
+                        return None;
+                    }
+                    format!("json_extract(body,'$.\"{field}\"')")
+                };
+                terms.push(format!(
+                    "{value} {}",
+                    if descending { "DESC" } else { "ASC" }
+                ));
+            }
+            terms.push("row_key ASC".to_owned());
+            let order = terms.join(", ");
+            let index_name = hash(format!("{predicate} ORDER BY {order}").as_bytes());
+            index = Some(format!(
+                "CREATE INDEX IF NOT EXISTS window_{index_name} ON rows(scope,{order}) WHERE {predicate}"
+            ));
+            select.push_str(&format!(" ORDER BY {order} LIMIT {limit}"));
+        }
+        Some(Self {
+            relation: window.table,
+            index,
+            select,
+        })
+    }
+
+    pub(super) fn install(&self, db: &Connection) -> Result<()> {
+        if let Some(sql) = &self.index {
+            db.execute(sql, [])?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn load(tx: &Transaction<'_>, scope: &str, windows: &[WindowRead]) -> Result<Value> {
+    let mut tables = BTreeMap::<&str, Map<String, Value>>::new();
+    for window in windows {
+        let mut stmt = tx.prepare_cached(&window.select)?;
+        let mut cursor = stmt.query([scope])?;
+        let rows = tables.entry(&window.relation).or_default();
+        while let Some(row) = cursor.next()? {
+            let body: String = row.get(1)?;
+            rows.insert(row.get(0)?, serde_json::from_str(&body)?);
+        }
+    }
+    Ok(serde_json::to_value(tables)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Program, Store, batch_tests::TempDirectory, snapshot};
+    use rusqlite::{StatementStatus, params};
+    use serde_json::json;
+    use std::path::Path;
+
+    fn board(path: &Path, limit: u32) -> Store {
+        let mut plan: Value =
+            serde_json::from_str(include_str!("../../../workloads/topics/plan.json")).unwrap();
+        plan["view"]["topics"]["limit"] = json!(limit);
+        Store::open(
+            path,
+            [("topics".into(), Program::load(plan, false, false).unwrap())].into(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn indexed_board_window_matches_recomputation_with_constant_statement_steps() {
+        let mut costs = Vec::new();
+        for size in [100, 1_000, 10_000] {
+            let temp = TempDirectory::new();
+            let path = temp.0.join("window.sqlite");
+            let mut store = board(&path, 50);
+            store.read("topics", "reader", None).unwrap();
+            let tx = store.db.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare("INSERT INTO rows VALUES ('topics','','topics',?,?)")
+                    .unwrap();
+                for n in 0..size {
+                    let body = json!({"title":format!("Topic {n}"),"body":"","number":n/2,"issuer":"writer"});
+                    insert
+                        .execute(params![format!("[{n}]"), body.to_string()])
+                        .unwrap();
+                }
+            }
+            tx.execute("UPDATE spaces SET revision=1 WHERE workload='topics'", [])
+                .unwrap();
+            tx.commit().unwrap();
+            drop(store);
+            let mut store = board(&path, 50);
+            let expected = {
+                let tx = store.db.transaction().unwrap();
+                let rows = snapshot(&tx, "topics", "").unwrap();
+                store.programs["topics"].compiled.evaluate(
+                    json!({"op":"read","snapshot":rows,"actor":{"id":"reader","role":"writer"}}),
+                )["view"]
+                    .clone()
+            };
+            let read = store.read("topics", "reader", None).unwrap().reply;
+            assert_eq!(read["view"], expected);
+            let windows = store.programs["topics"].windows.as_ref().unwrap();
+            let sql = &windows
+                .iter()
+                .find(|w| w.relation == "topics")
+                .unwrap()
+                .select;
+            let mut plan = store
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let explain = plan
+                .query_map([""], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(explain.iter().any(|s| s.contains("window_")), "{explain:?}");
+            let mut stmt = store.db.prepare(sql).unwrap();
+            assert_eq!(
+                stmt.query_map([""], |_| Ok(()))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+                    .len(),
+                50
+            );
+            assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+            assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+            costs.push(stmt.get_status(StatementStatus::VmStep));
+        }
+        assert!(costs.windows(2).all(|pair| pair[0] == pair[1]), "{costs:?}");
+        eprintln!("Topics first 50, SQLite statement steps at 100/1000/10000: {costs:?}");
+    }
+}

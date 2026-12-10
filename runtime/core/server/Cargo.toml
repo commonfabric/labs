@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 axum = "0.8"
+commonfabric-core-ir = { path = "../ir" }
+getrandom = "0.4"
 commonfabric-core-engine = { path = "../engine" }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

@@ -9,6 +9,10 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "base/pattern-compiler/**"
+      - "base/pattern-language/**"
+      - "base/pattern-language/**"
+      - "base/pattern-compiler/**"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -21,6 +25,10 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "base/pattern-compiler/**"
+      - "base/pattern-language/**"
+      - "base/pattern-language/**"
+      - "base/pattern-compiler/**"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -45,6 +53,11 @@ jobs:
       - name: 🔎 Check the test catalog and assignments
         run: python3 check-test-catalog.py
 
+      - name: 🦕 Install the repository Deno version
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
       - name: 🔧 Install pinned Rust toolchain
         run: rustup show
 
@@ -55,7 +68,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: 🔎 Check WebAssembly lints
-        run: cargo clippy --locked --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+        run: cargo clippy --locked --package commonfabric-core-ir --package commonfabric-core-oplib --package commonfabric-core-reference --package commonfabric-core-verify --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
 
       - name: 🧪 Build and test natively
         run: |
@@ -64,25 +77,29 @@ jobs:
 
       - name: 🧪 Test and build WebAssembly
         run: |
+          cargo test --locked -p commonfabric-core-ir -p commonfabric-core-oplib -p commonfabric-core-reference -p commonfabric-core-verify --target wasm32-unknown-unknown --lib
           cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
           node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           bash check-wasm-size.sh
 
-      - name: 🦕 Install the repository Deno version
-        uses: ./.github/actions/deno-setup
-        with:
-          cache: "false"
-
       - name: 🧪 Check the meaning of the four workload plans
         run: |
-          deno run --frozen --allow-read=workloads --allow-run=target/debug/commonfabric-core-engine \
+          deno run --frozen --allow-read --allow-env --allow-run=target/debug/commonfabric-core-engine \
             workloads/check-native.ts target/debug/commonfabric-core-engine
+
+      - name: 🧪 Compare compiled authoring fixtures in both builds
+        run: |
+          deno run --frozen --allow-read --allow-env --allow-run=target/debug/commonfabric-core-engine \
+            ../../base/pattern-compiler/test/run-native.ts target/debug/commonfabric-core-engine \
+            target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 
       - name: 🧪 Verify interactive workloads and restart
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
+          python3 -B server/tests/legacy_store.py target/debug/commonfabric-row-server
+          python3 -B server/tests/backup_restore.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_subscription.py target/debug/commonfabric-row-server
 
       - name: 🧪 Verify interactive workloads in Chromium

@@ -1,0 +1,8 @@
+[package]
+name = "commonfabric-core-oplib"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+serde_json = "1"

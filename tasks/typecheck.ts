@@ -60,6 +60,7 @@ const DIRS = [
   "runtime/memory",
   "runtime/navigation",
   "base/pattern-contract",
+  "base/pattern-compiler",
   "base/pattern-language",
   "patterns/apps/annotation",
   "patterns/apps/annotation-manager",

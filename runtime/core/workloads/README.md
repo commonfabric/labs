@@ -1,10 +1,13 @@
 # Compiled row workload fixtures
 
-The native evaluator consumes each trusted `plan.json` as data. Initialization
-applies its embedded public synthetic seed through the evaluator. Home profile,
-room settings, and room chat instances are actor-scoped. Use synthetic values
-throughout this service, including actor-scoped settings. Roles stand for local
-fixture grants. They do not establish real grants, clearance, or profile links.
+The native evaluator consumes the trusted plan as data. Cargo compiles
+[FabriChat source](../../../base/pattern-compiler/fabrichat.ts) to the same plan
+digest as the existing SQLite stores. The other plans are authored as JSON.
+Initialization applies its embedded public synthetic seed through the evaluator.
+Home profile, room settings, and room chat instances are actor-scoped. Use
+synthetic values throughout this service, including actor-scoped settings. Roles
+stand for local fixture grants. They do not establish real grants, clearance, or
+profile links.
 
 | Plan         | Seed                                            | Executable behavior                                                                                                                                                                                                                                                                                           |
 | ------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -19,7 +22,7 @@ Run from the repository root:
 
 ```sh
 cargo build --locked --manifest-path runtime/core/Cargo.toml -p commonfabric-core-engine
-deno run --frozen --allow-read=runtime/core/workloads \
+deno run --frozen --allow-read --allow-env \
   --allow-run=runtime/core/target/debug/commonfabric-core-engine \
   runtime/core/workloads/check-native.ts \
   runtime/core/target/debug/commonfabric-core-engine

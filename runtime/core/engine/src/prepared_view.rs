@@ -116,10 +116,11 @@ fn view_context<'a>(
         args,
         id: None,
         item: None,
+        base: None,
     }
 }
 
-fn parse_role(role: &str) -> Option<Role> {
+pub(super) fn parse_role(role: &str) -> Option<Role> {
     Role::deserialize(StrDeserializer::<Error>::new(role)).ok()
 }
 

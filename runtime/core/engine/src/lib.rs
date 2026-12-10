@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 mod expression;
+mod row_source;
+pub use expression::PublicWindow;
 use expression::{Expr, compile as compile_expr, eval};
+pub use row_source::RowSource;
 mod prepared_view;
 pub use prepared_view::PreparedView;
 use prepared_view::evaluate_view;
@@ -386,23 +389,31 @@ fn compile_steps(tables: &Tables, steps: Vec<SourceMutation>) -> Result<Vec<Muta
         .collect()
 }
 
+struct EventInputs<'a> {
+    plan: &'a CompiledPlan,
+    actor: &'a Actor,
+    args: &'a Row,
+    id: Option<&'a str>,
+    source: Option<&'a dyn RowSource>,
+}
+
 impl Mutation {
     fn apply(
         &self,
-        plan: &CompiledPlan,
-        actor: &Actor,
-        args: &Row,
-        id: Option<&str>,
+        inputs: &EventInputs<'_>,
         snapshot: &mut Snapshot,
         touched: &mut TouchedRows,
     ) -> Result<()> {
+        let plan = inputs.plan;
+        let actor = inputs.actor;
         let context = Context {
             plan,
             actor,
             snapshot,
-            args,
-            id,
+            args: inputs.args,
+            id: inputs.id,
             item: None,
+            base: inputs.source.map(|s| (s, &*touched)),
         };
         if let Some(condition) = &self.condition
             && !boolean(&eval(&context, condition)?)?
@@ -422,7 +433,7 @@ impl Mutation {
                     else_steps
                 };
                 for step in steps {
-                    step.apply(plan, actor, args, id, snapshot, touched)?;
+                    step.apply(inputs, snapshot, touched)?;
                 }
                 return Ok(());
             }
@@ -443,7 +454,8 @@ impl Mutation {
             .filter(|key| !key.is_empty())
             .ok_or_else(|| failure("invalid_value", "A row key must be a nonempty string"))?;
         let schema = table(&plan.tables, name)?;
-        let existing = snapshot.get(name).and_then(|rows| rows.get(key));
+        let stored = context.row(name, key)?;
+        let existing = stored.as_deref();
         if !schema.allows_write(actor, key, existing) {
             return Err(refused("Actor may not write this row"));
         }
@@ -466,9 +478,10 @@ impl Mutation {
             None
         };
         if existing != row.as_ref() {
+            let previous = existing.cloned();
             touched
                 .entry((name.clone(), key.to_owned()))
-                .or_insert_with(|| existing.cloned());
+                .or_insert(previous);
             set_row(snapshot, name, key, row);
         }
         Ok(())
@@ -522,6 +535,7 @@ struct Context<'a> {
     args: &'a Row,
     id: Option<&'a str>,
     item: Option<&'a Value>,
+    base: Option<(&'a dyn RowSource, &'a TouchedRows)>,
 }
 
 impl CompiledPlan {
@@ -553,16 +567,18 @@ impl CompiledPlan {
                 }
             }
             Operation::Event => {
-                if actor.role == Role::Reader {
-                    return Err(refused("Actor may not dispatch events"));
-                }
-                let steps = event
-                    .as_ref()
-                    .and_then(|event| self.events.get(event))
-                    .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
-                for step in steps {
-                    step.apply(self, &actor, &args, id, &mut snapshot, &mut touched)?;
-                }
+                self.run_steps(
+                    &EventInputs {
+                        plan: self,
+                        actor: &actor,
+                        args: &args,
+                        id,
+                        source: None,
+                    },
+                    event.as_deref(),
+                    &mut snapshot,
+                    &mut touched,
+                )?;
             }
             Operation::Read => {}
         }
@@ -573,19 +589,10 @@ impl CompiledPlan {
             args: &args,
             id,
             item: None,
+            base: None,
         };
         let view = evaluate_view(&context, &self.view, None)?;
-        let patches: Vec<_> = touched
-            .into_iter()
-            .filter_map(|((table, key), previous)| {
-                let current = snapshot.get(&table).and_then(|rows| rows.get(&key));
-                (previous.as_ref() != current).then(|| Patch {
-                    table,
-                    key,
-                    row: current.cloned(),
-                })
-            })
-            .collect();
+        let patches = patches(&snapshot, touched);
         for (name, table) in &self.tables {
             let rows = snapshot.entry(name.clone()).or_default();
             rows.retain(|key, row| table.allows_read(&actor, key, row));
@@ -594,6 +601,79 @@ impl CompiledPlan {
     }
 }
 
+fn patches(snapshot: &Snapshot, touched: TouchedRows) -> Vec<Patch> {
+    touched
+        .into_iter()
+        .filter_map(|((table, key), previous)| {
+            let current = snapshot.get(&table).and_then(|rows| rows.get(&key));
+            (previous.as_ref() != current).then(|| Patch {
+                table,
+                key,
+                row: current.cloned(),
+            })
+        })
+        .collect()
+}
+
+impl CompiledPlan {
+    fn run_steps(
+        &self,
+        inputs: &EventInputs<'_>,
+        event: Option<&str>,
+        snapshot: &mut Snapshot,
+        touched: &mut TouchedRows,
+    ) -> Result<()> {
+        if inputs.actor.role == Role::Reader {
+            return Err(refused("Actor may not dispatch events"));
+        }
+        let steps = event
+            .and_then(|event| self.events.get(event))
+            .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
+        for step in steps {
+            step.apply(inputs, snapshot, touched)?;
+        }
+        Ok(())
+    }
+
+    /// Runs a handler on one stable host transaction and returns its net writes.
+    /// View evaluation is a separate read and cannot change an event's verdict.
+    pub fn event_on(
+        &self,
+        source: &dyn RowSource,
+        actor_id: &str,
+        role: &str,
+        event: &str,
+        args: &Row,
+        allocation: &str,
+    ) -> Value {
+        message((|| {
+            let role = prepared_view::parse_role(role)
+                .ok_or_else(|| failure("invalid_request", "Unknown actor role"))?;
+            if actor_id.is_empty() || allocation.is_empty() {
+                return Err(failure("invalid_request", "Missing event identity"));
+            }
+            let actor = Actor {
+                id: actor_id.to_owned(),
+                role,
+            };
+            let mut snapshot = Snapshot::new();
+            let mut touched = TouchedRows::new();
+            self.run_steps(
+                &EventInputs {
+                    plan: self,
+                    actor: &actor,
+                    args,
+                    id: Some(allocation),
+                    source: Some(source),
+                },
+                Some(event),
+                &mut snapshot,
+                &mut touched,
+            )?;
+            Ok(json!({"ok":true,"patches":patches(&snapshot,touched)}))
+        })())
+    }
+}
 fn boolean(value: &Value) -> Result<bool> {
     value
         .as_bool()

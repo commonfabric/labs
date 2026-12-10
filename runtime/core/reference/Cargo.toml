@@ -1,0 +1,10 @@
+[package]
+name = "commonfabric-core-reference"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+commonfabric-core-ir = { path = "../ir" }
+commonfabric-core-oplib = { path = "../oplib" }
+commonfabric-core-verify = { path = "../verify" }

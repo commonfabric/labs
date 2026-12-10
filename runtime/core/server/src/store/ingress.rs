@@ -1,0 +1,174 @@
+//! Reserves a host's ingress numbers before evaluation. The restore journal
+//! outlives a replacement of the workload database by an earlier backup.
+
+use std::{
+    fs::{File, OpenOptions},
+    path::Path,
+};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use uuid::Uuid;
+
+use crate::{Failure, Result};
+
+const BLOCK_SIZE: u64 = 4096;
+
+pub(super) struct Writer {
+    _lock: File,
+    journal: Connection,
+    id: String,
+    epoch: i64,
+    next: u64,
+    end: u64,
+}
+
+fn sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+impl Writer {
+    pub(super) fn lock(path: &Path) -> Result<File> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(sidecar(path, ".writer.lock"))
+            .map_err(Failure::internal)?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                Failure::new(409, "Another row server owns this database")
+            }
+            other => Failure::internal(other),
+        })?;
+        Ok(lock)
+    }
+
+    pub(super) fn open(lock: File, path: &Path, db: &mut Connection) -> Result<Self> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS writer_meta(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL,
+                epoch INTEGER NOT NULL, reserved BLOB NOT NULL CHECK(length(reserved)=8),
+                generation INTEGER NOT NULL DEFAULT 1 CHECK(generation>0)
+             )",
+        )?;
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT store_id FROM writer_meta WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let journal_path = sidecar(path, ".restore.sqlite");
+        let flags = if existing.is_some() {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+        };
+        let journal = Connection::open_with_flags(journal_path, flags)?;
+        journal.execute_batch(
+            "PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
+            CREATE TABLE IF NOT EXISTS reservations(
+                store_id TEXT NOT NULL, bound BLOB NOT NULL CHECK(length(bound)=8),
+                PRIMARY KEY(store_id,bound)
+            ) WITHOUT ROWID;",
+        )?;
+        let initialized = existing.is_some();
+        let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
+        // A genesis entry makes a missing or unrelated journal distinguishable
+        // from a crash after the first reservation but before its second sync.
+        if !initialized {
+            journal.execute("INSERT INTO reservations VALUES (?,zeroblob(8))", [&id])?;
+            db.execute("INSERT INTO writer_meta(singleton,store_id,epoch,reserved) VALUES (1,?,0,zeroblob(8))", [&id])?;
+        }
+        let epoch = db.query_row(
+            "UPDATE writer_meta SET epoch=epoch+1 WHERE singleton=1 AND epoch<9223372036854775807 RETURNING epoch",
+            [], |r| r.get(0)
+        )?;
+        let mut writer = Self {
+            _lock: lock,
+            journal,
+            id,
+            epoch,
+            next: 0,
+            end: 0,
+        };
+        writer.reserve(db)?;
+        Ok(writer)
+    }
+
+    fn reserve(&mut self, db: &mut Connection) -> Result<()> {
+        let last: [u8; 8] = self.journal.query_row(
+            "SELECT bound FROM reservations WHERE store_id=? ORDER BY bound DESC LIMIT 1",
+            [&self.id],
+            |r| r.get(0),
+        )?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let primary: [u8; 8] = tx.query_row(
+            "SELECT reserved FROM writer_meta WHERE singleton=1 AND store_id=? AND epoch=?",
+            params![self.id, self.epoch],
+            |r| r.get(0),
+        )?;
+        let high = u64::from_be_bytes(primary.max(last));
+        // Keep one past the end representable in the allocator.
+        let end = high
+            .checked_add(BLOCK_SIZE)
+            .filter(|n| *n < u64::MAX)
+            .ok_or_else(|| Failure::new(500, "Ingress identifiers are exhausted"))?;
+        tx.execute(
+            "UPDATE writer_meta SET reserved=? WHERE singleton=1",
+            [end.to_be_bytes()],
+        )?;
+        tx.commit()?;
+        #[cfg(test)]
+        super::crash_tests::point("primary-reservation");
+        let log = self.journal.transaction()?;
+        if primary > last {
+            log.execute(
+                "INSERT INTO reservations VALUES (?,?)",
+                params![self.id, primary],
+            )?;
+        }
+        log.execute(
+            "INSERT INTO reservations VALUES (?,?)",
+            params![self.id, end.to_be_bytes()],
+        )?;
+        log.commit()?;
+        #[cfg(test)]
+        super::crash_tests::point("journal-reservation");
+        self.next = high + 1;
+        self.end = end;
+        Ok(())
+    }
+
+    pub(super) fn prepare(&mut self, db: &mut Connection, count: usize) -> Result<()> {
+        if count as u64 > BLOCK_SIZE {
+            return Err(Failure::new(500, "Event batch exceeds an ingress block"));
+        }
+        if count as u64 > self.end + 1 - self.next {
+            self.reserve(db)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_epoch(&self, db: &Connection) -> Result<()> {
+        let live: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM writer_meta WHERE singleton=1 AND store_id=? AND epoch=?)",
+            params![self.id, self.epoch],
+            |r| r.get(0),
+        )?;
+        if !live {
+            return Err(Failure::new(503, "The database writer epoch changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn take(&mut self) -> u64 {
+        debug_assert!(self.next <= self.end);
+        let number = self.next;
+        self.next += 1;
+        number
+    }
+}

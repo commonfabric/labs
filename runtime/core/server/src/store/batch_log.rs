@@ -4,32 +4,25 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::{Failure, Result};
 
 #[derive(Default)]
 pub(super) struct BatchLog {
     space: Option<(String, String)>,
-    events: Vec<(String, Uuid)>,
+    events: Vec<String>,
     prior_rows: BTreeMap<String, BTreeMap<String, Option<Value>>>,
 }
 
 impl BatchLog {
-    pub(super) fn admit(
-        &mut self,
-        workload: &str,
-        scope: &str,
-        actor: &str,
-        id: Uuid,
-    ) -> Result<()> {
+    pub(super) fn admit(&mut self, workload: &str, scope: &str, ingress: u64) -> Result<()> {
         let (name, partition) = self
             .space
             .get_or_insert_with(|| (workload.into(), scope.into()));
         if name != workload || partition != scope {
             return Err(Failure::new(500, "A batch must target one space"));
         }
-        self.events.push((actor.into(), id));
+        self.events.push(ingress.to_string());
         Ok(())
     }
 
@@ -71,7 +64,11 @@ impl BatchLog {
                     serde_json::to_string(&self.prior_rows)?
                 ],
             )?;
+            #[cfg(test)]
+            super::crash_tests::point("batch-log");
             tx.commit()?;
+            #[cfg(test)]
+            super::crash_tests::point("durable");
         } else {
             // An exact replay or pre-admission refusal adds no durable state.
             tx.rollback()?;

@@ -1,0 +1,440 @@
+//! Implements code-unit operations over a canonical extended UTF-8 string.
+
+use std::cmp::Ordering;
+
+use super::{Fault, Fuel};
+
+/// A JavaScript string, including unpaired UTF-16 surrogates.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Text {
+    bytes: Vec<u8>,
+    ascii: bool,
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self {
+            bytes: text.as_bytes().to_vec(),
+            ascii: text.is_ascii(),
+        }
+    }
+}
+
+impl Text {
+    /// Encodes UTF-16, preserving each unpaired surrogate.
+    pub fn from_utf16(units: &[u16]) -> Self {
+        let mut bytes = Vec::with_capacity(units.len());
+        let mut ascii = true;
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            match decoded {
+                Ok(character) => {
+                    ascii &= character.is_ascii();
+                    bytes.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                Err(unpaired) => {
+                    let unit = unpaired.unpaired_surrogate();
+                    ascii = false;
+                    bytes.extend_from_slice(&[
+                        0xe0 | (unit >> 12) as u8,
+                        0x80 | ((unit >> 6) as u8 & 0x3f),
+                        0x80 | (unit as u8 & 0x3f),
+                    ]);
+                }
+            }
+        }
+        Self { bytes, ascii }
+    }
+
+    /// Returns the storage bytes, which also serve as the binary index key.
+    pub fn index_key(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Decodes the JavaScript code units, including unpaired surrogates.
+    pub fn to_utf16(&self) -> Vec<u16> {
+        if self.ascii {
+            return self.bytes.iter().map(|&byte| u16::from(byte)).collect();
+        }
+        self.points()
+            .flat_map(|(point, _)| {
+                if point <= 0xffff {
+                    [Some(point as u16), None]
+                } else {
+                    let scalar = point - 0x1_0000;
+                    [
+                        Some(0xd800 | (scalar >> 10) as u16),
+                        Some(0xdc00 | (scalar as u16 & 0x3ff)),
+                    ]
+                }
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Returns the number of UTF-16 code units.
+    pub fn length(&self, fuel: &mut Fuel) -> Result<usize, Fault> {
+        self.charge(fuel)?;
+        Ok(if self.ascii {
+            self.bytes.len()
+        } else {
+            self.points()
+                .map(|(point, _)| usize::from(point > 0xffff) + 1)
+                .sum()
+        })
+    }
+
+    /// Orders strings by code point and charges both input byte lengths.
+    pub fn compare(&self, other: &Self, fuel: &mut Fuel) -> Result<Ordering, Fault> {
+        self.charge(fuel)?;
+        other.charge(fuel)?;
+        Ok(self.bytes.cmp(&other.bytes))
+    }
+
+    /// Returns the code unit at an exact integral index.
+    pub fn index(&self, index: f64, fuel: &mut Fuel) -> Result<Option<Self>, Fault> {
+        self.charge(fuel)?;
+        Ok((index >= 0.0 && index.fract() == 0.0)
+            .then(|| self.unit_at(index as usize))
+            .flatten()
+            .map(|unit| Self::from_utf16(&[unit])))
+    }
+
+    /// Returns the code unit at a relative index, counting negative indices from the end.
+    pub fn at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<Self>, Fault> {
+        let len = self.length(fuel)?;
+        let index = integer(index);
+        let index = if index < 0.0 {
+            len as f64 + index
+        } else {
+            index
+        };
+        Ok((0.0..len as f64)
+            .contains(&index)
+            .then(|| self.unit_at(index as usize))
+            .flatten()
+            .map(|unit| Self::from_utf16(&[unit])))
+    }
+
+    /// Returns one code unit or an empty string if the position is outside the string.
+    pub fn char_at(&self, index: f64, fuel: &mut Fuel) -> Result<Self, Fault> {
+        Ok(self
+            .char_code_at(index, fuel)?
+            .map_or_else(|| Self::from(""), |unit| Self::from_utf16(&[unit])))
+    }
+
+    /// Returns the numeric code unit, with absence representing JavaScript NaN.
+    pub fn char_code_at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<u16>, Fault> {
+        self.charge(fuel)?;
+        let index = integer(index);
+        Ok((index >= 0.0)
+            .then(|| self.unit_at(index as usize))
+            .flatten())
+    }
+
+    /// Returns the Unicode scalar or surrogate at a UTF-16 position.
+    pub fn code_point_at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<u32>, Fault> {
+        self.charge(fuel)?;
+        let index = integer(index);
+        if index < 0.0 {
+            return Ok(None);
+        }
+        let position = index as usize;
+        if self.ascii {
+            return Ok(self.bytes.get(position).map(|&byte| u32::from(byte)));
+        }
+        let units = self.to_utf16();
+        Ok(units.get(position..).and_then(|units| {
+            char::decode_utf16(units.iter().copied())
+                .next()
+                .map(|point| {
+                    point.map_or_else(
+                        |unpaired| u32::from(unpaired.unpaired_surrogate()),
+                        u32::from,
+                    )
+                })
+        }))
+    }
+
+    /// Returns a UTF-16 range, letting negative positions count from the end.
+    pub fn slice(&self, start: f64, end: Option<f64>, fuel: &mut Fuel) -> Result<Self, Fault> {
+        let len = self.length(fuel)?;
+        let start = relative(start, len);
+        let end = end.map_or(len, |value| relative(value, len)).max(start);
+        Ok(self.units_between(start, end))
+    }
+
+    /// Returns a UTF-16 range, clamping and swapping the bounds as JavaScript does.
+    pub fn substring(&self, start: f64, end: Option<f64>, fuel: &mut Fuel) -> Result<Self, Fault> {
+        let len = self.length(fuel)?;
+        let start = clamped(start, len);
+        let end = end.map_or(len, |value| clamped(value, len));
+        Ok(self.units_between(start.min(end), start.max(end)))
+    }
+
+    /// Finds the first matching UTF-16 range at or after the position.
+    pub fn index_of(
+        &self,
+        needle: &Self,
+        from: f64,
+        fuel: &mut Fuel,
+    ) -> Result<Option<usize>, Fault> {
+        self.find(needle, from, false, fuel)
+    }
+
+    /// Finds the last matching UTF-16 range at or before the position.
+    /// An omitted or NaN position starts from the end.
+    pub fn last_index_of(
+        &self,
+        needle: &Self,
+        from: Option<f64>,
+        fuel: &mut Fuel,
+    ) -> Result<Option<usize>, Fault> {
+        let from = from
+            .filter(|position| !position.is_nan())
+            .unwrap_or(f64::INFINITY);
+        self.find(needle, from, true, fuel)
+    }
+
+    /// Tests whether the needle starts at the given code-unit position.
+    pub fn starts_with(&self, needle: &Self, from: f64, fuel: &mut Fuel) -> Result<bool, Fault> {
+        self.charge(fuel)?;
+        needle.charge(fuel)?;
+        Ok(if self.ascii && needle.ascii {
+            self.bytes[clamped(from, self.bytes.len())..].starts_with(&needle.bytes)
+        } else {
+            let units = self.to_utf16();
+            units[clamped(from, units.len())..].starts_with(&needle.to_utf16())
+        })
+    }
+
+    /// Tests whether the needle ends at the given or final code-unit position.
+    pub fn ends_with(
+        &self,
+        needle: &Self,
+        end: Option<f64>,
+        fuel: &mut Fuel,
+    ) -> Result<bool, Fault> {
+        self.charge(fuel)?;
+        needle.charge(fuel)?;
+        let end = |length| end.map_or(length, |position| clamped(position, length));
+        Ok(if self.ascii && needle.ascii {
+            self.bytes[..end(self.bytes.len())].ends_with(&needle.bytes)
+        } else {
+            let units = self.to_utf16();
+            units[..end(units.len())].ends_with(&needle.to_utf16())
+        })
+    }
+
+    fn find(
+        &self,
+        needle: &Self,
+        from: f64,
+        backward: bool,
+        fuel: &mut Fuel,
+    ) -> Result<Option<usize>, Fault> {
+        self.charge(fuel)?;
+        needle.charge(fuel)?;
+        Ok(if self.ascii && needle.ascii {
+            find(
+                &self.bytes,
+                &needle.bytes,
+                clamped(from, self.bytes.len()),
+                backward,
+            )
+        } else {
+            let units = self.to_utf16();
+            let needle = needle.to_utf16();
+            let start = clamped(from, units.len());
+            find(&units, &needle, start, backward)
+        })
+    }
+
+    /// Returns one string per code point, retaining unmatched surrogates.
+    pub fn characters(&self, fuel: &mut Fuel) -> Result<Vec<Self>, Fault> {
+        self.charge(fuel)?;
+        Ok(self
+            .points()
+            .map(|(point, bytes)| Self {
+                bytes: bytes.to_vec(),
+                ascii: point < 0x80,
+            })
+            .collect())
+    }
+
+    /// Joins two strings, pairing surrogates that meet at the boundary.
+    pub fn concat(&self, suffix: &Self, fuel: &mut Fuel) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        suffix.charge(fuel)?;
+        if self.ascii && suffix.ascii {
+            return Ok(Self {
+                bytes: [&self.bytes[..], &suffix.bytes[..]].concat(),
+                ascii: true,
+            });
+        }
+        let mut units = self.to_utf16();
+        units.extend(suffix.to_utf16());
+        Ok(Self::from_utf16(&units))
+    }
+
+    /// Repeats the string, charging input and output against a 32 MiB output bound.
+    pub fn repeat(&self, count: f64, fuel: &mut Fuel) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        let count = integer(count);
+        if !count.is_finite() || count < 0.0 {
+            return Err(Fault::Range);
+        }
+        if self.bytes.is_empty() || count == 0.0 {
+            return Ok(Self::from(""));
+        }
+        const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+        if count > (MAX_OUTPUT / self.bytes.len()) as f64 {
+            return Err(Fault::Range);
+        }
+        let count = count as usize;
+        fuel.charge((self.bytes.len() * count) as u64)?;
+        if self.ascii {
+            Ok(Self {
+                bytes: self.bytes.repeat(count),
+                ascii: true,
+            })
+        } else {
+            Ok(Self::from_utf16(&self.to_utf16().repeat(count)))
+        }
+    }
+
+    /// Strips ECMAScript white space from the chosen ends.
+    pub fn trim(&self, start: bool, end: bool, fuel: &mut Fuel) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        let mut first = None;
+        let mut last = 0;
+        let mut position = 0;
+        for (point, bytes) in self.points() {
+            if !is_whitespace(point) {
+                first.get_or_insert(position);
+                last = position + bytes.len();
+            }
+            position += bytes.len();
+        }
+        let from = if start {
+            first.unwrap_or(self.bytes.len())
+        } else {
+            0
+        };
+        let to = if end {
+            last.max(from)
+        } else {
+            self.bytes.len()
+        };
+        let bytes = self.bytes[from..to].to_vec();
+        let ascii = bytes.is_ascii();
+        Ok(Self { bytes, ascii })
+    }
+
+    fn charge(&self, fuel: &mut Fuel) -> Result<(), Fault> {
+        fuel.charge((self.bytes.len() as u64).max(1))
+    }
+
+    fn unit_at(&self, position: usize) -> Option<u16> {
+        if self.ascii {
+            self.bytes.get(position).map(|&byte| u16::from(byte))
+        } else {
+            self.to_utf16().get(position).copied()
+        }
+    }
+
+    fn units_between(&self, from: usize, to: usize) -> Self {
+        if self.ascii {
+            Self {
+                bytes: self.bytes[from..to].to_vec(),
+                ascii: true,
+            }
+        } else {
+            Self::from_utf16(&self.to_utf16()[from..to])
+        }
+    }
+
+    fn points(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        let mut rest = &self.bytes[..];
+        std::iter::from_fn(move || {
+            let &first = rest.first()?;
+            let (len, mask) = match first {
+                0x00..=0x7f => (1, 0x7f),
+                0xc2..=0xdf => (2, 0x1f),
+                0xe0..=0xef => (3, 0x0f),
+                _ => (4, 0x07),
+            };
+            let (bytes, next) = rest.split_at(len);
+            rest = next;
+            let point = bytes[1..]
+                .iter()
+                .fold(u32::from(first & mask), |point, &byte| {
+                    (point << 6) | u32::from(byte & 0x3f)
+                });
+            Some((point, bytes))
+        })
+    }
+}
+
+fn find<T: Eq>(haystack: &[T], needle: &[T], start: usize, backward: bool) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(start);
+    }
+    let (first, end) = if backward {
+        (0, start.saturating_add(needle.len()).min(haystack.len()))
+    } else {
+        (start, haystack.len())
+    };
+    if needle.len() > end - first {
+        return None;
+    }
+
+    // A prefix table keeps a failed comparison from rescanning matched input.
+    let mut prefix = vec![0; needle.len()];
+    for position in 1..needle.len() {
+        prefix[position] = extend_match(needle, &prefix, prefix[position - 1], &needle[position]);
+    }
+    let mut matched = 0;
+    let mut last = None;
+    for (offset, unit) in haystack[first..end].iter().enumerate() {
+        matched = extend_match(needle, &prefix, matched, unit);
+        if matched == needle.len() {
+            let index = Some(first + offset + 1 - needle.len());
+            if !backward {
+                return index;
+            }
+            last = index;
+            matched = prefix[matched - 1];
+        }
+    }
+    last
+}
+
+fn extend_match<T: Eq>(needle: &[T], prefix: &[usize], mut matched: usize, unit: &T) -> usize {
+    while matched != 0 && &needle[matched] != unit {
+        matched = prefix[matched - 1];
+    }
+    matched + usize::from(&needle[matched] == unit)
+}
+
+fn relative(value: f64, length: usize) -> usize {
+    let value = integer(value);
+    let value = if value < 0.0 {
+        length as f64 + value
+    } else {
+        value
+    };
+    (value as usize).min(length)
+}
+
+fn clamped(value: f64, length: usize) -> usize {
+    (integer(value) as usize).min(length)
+}
+
+fn integer(value: f64) -> f64 {
+    if value.is_nan() { 0.0 } else { value.trunc() }
+}
+
+pub(super) fn is_whitespace(point: u32) -> bool {
+    matches!(point, 0x0009..=0x000d | 0x0020 | 0x00a0 | 0x1680 | 0x2000..=0x200a
+        | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff)
+}

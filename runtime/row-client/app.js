@@ -1,3 +1,6 @@
+import { mountTemplate } from "./src/render/template.js";
+import { models, templates } from "./src/render/workloads.js";
+
 const pages = {
   lunch_poll: [
     "Lunch Poll",
@@ -28,69 +31,13 @@ let replyRoot;
 let selectedTopic;
 let worker;
 let rendered;
+let mounted;
 let subscription;
 
-function element(tag, text, attrs = {}) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  for (const [name, value] of Object.entries(attrs)) {
-    node.setAttribute(name, value);
-  }
-  return node;
-}
-
-function group(tag, children, attrs) {
-  const node = element(tag, undefined, attrs);
-  node.append(...children);
-  return node;
-}
-
-function button(text, onClick, attrs = {}) {
-  const node = element("button", text, { type: "button", ...attrs });
-  if (onClick) node.addEventListener("click", onClick);
-  return node;
-}
-
-function draft(key) {
-  if (!drafts.has(key)) drafts.set(key, {});
-  return drafts.get(key);
-}
-
-function field(key, name, label, options = {}) {
-  const { multi, value = "", ...attrs } = options;
-  const input = element(multi ? "textarea" : "input", undefined, {
-    name,
-    id: `field-${key}-${name}`,
-    ...attrs,
-  });
-  input.value = draft(key)[name] ?? value;
-  input.addEventListener("input", () => {
-    draft(key)[name] = input.value;
-  });
-  return group("label", [element("span", label), input], { class: "field" });
-}
-
-function form(key, children, label, submit, pending) {
-  const control = button(label, undefined, {
-    class: "primary",
-    type: "submit",
-  });
-  control.disabled = Boolean(pending);
-  const node = group("form", [...children, control], { class: "form" });
-  node.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const values = Object.fromEntries(new FormData(node));
-    submit(values, key);
-  });
-  return node;
-}
-
-function panel(children, className = "") {
-  return group("section", children, { class: `panel ${className}` });
-}
-
-function empty(text) {
-  return element("p", text, { class: "empty" });
+function clearTemplate() {
+  mounted?.dispose();
+  mounted = undefined;
+  rendered = undefined;
 }
 
 function showNotice(message, failure = false, retry) {
@@ -162,7 +109,7 @@ function scopedError(name, room, error) {
     state.view = undefined;
     state.prediction = undefined;
     state.revision = -1;
-    rendered = undefined;
+    clearTemplate();
     delete content.dataset.viewSource;
     delete content.dataset.revision;
   }
@@ -437,82 +384,6 @@ function showRetry(state) {
   showNotice("The server did not confirm this edit.", true, state.retry);
 }
 
-function lunch(view, pending) {
-  const { joined, ownVotes, ranking: rows } = view;
-  const votes = new Map(
-    ownVotes.map(({ optionId, color }) => [optionId, color]),
-  );
-  const ranking = rows.map((row, index) => {
-    const color = votes.get(row.$key);
-    const controls = [
-      ["green", "Like"],
-      ["yellow", "Neutral"],
-      ["red", "Rule out"],
-    ].map(([choice, label]) => {
-      const control = button(
-        label,
-        () => mutate("cast", { optionId: row.$key, color: choice }),
-        {
-          class: `vote ${choice}`,
-          id: `vote-${choice}-${row.$key}`,
-          "aria-label": `${label} ${row.title}`,
-          "aria-pressed": color === choice,
-        },
-      );
-      control.disabled = !joined || Boolean(pending);
-      return control;
-    });
-    return group("li", [
-      element("span", String(index + 1), {
-        class: "rank",
-        "aria-label": `Rank ${index + 1}`,
-      }),
-      group("div", [
-        element("h3", row.title),
-        element(
-          "p",
-          `${row.green} liked · ${row.yellow} neutral · ${row.red} ruled out`,
-          {
-            class: "meta",
-          },
-        ),
-      ]),
-      group("div", controls, { class: "votes" }),
-    ], { class: "option", "data-option": row.$key });
-  });
-  return [
-    ...joined ? [] : [panel([
-      element("h2", "Join the poll"),
-      form(
-        "join",
-        [field("join", "name", "Your name", { required: "", maxlength: 80 })],
-        "Join",
-        (args, key) => mutate("join", args, key),
-        pending,
-      ),
-    ], "join")],
-    panel([
-      element("h2", "Ranked lunch options"),
-      element("p", "Fewer rule-outs rank first. Likes break ties.", {
-        class: "meta",
-      }),
-      ranking.length
-        ? group("ol", ranking, { class: "ranking" })
-        : empty("No lunch options yet."),
-    ]),
-  ];
-}
-
-function chatMessage(message) {
-  const author = message.issuer === actor?.id
-    ? "You"
-    : `Member ${message.issuer.slice(-8)}`;
-  return group("div", [
-    element("span", author, { class: "author" }),
-    element("p", message.text, { class: "message-text" }),
-  ], { "data-message": message.$key });
-}
-
 function roomLabel() {
   return instance
     ? record("home").view?.privateRooms?.find(({ $key }) => $key === instance)
@@ -520,223 +391,39 @@ function roomLabel() {
     : "General";
 }
 
-function chat(view, pending, room) {
-  const composer = instance ? `send:${instance}` : "send";
-  const messages = view.messages;
-  const roots = messages.filter((message) => !message.replyTo);
-  const list = roots.map((root) => {
-    const replies = messages.filter((message) => message.replyTo === root.$key);
-    const opened = replyRoot === root.$key;
-    const label = replies.length === 0
-      ? "Reply"
-      : `${replies.length} ${replies.length === 1 ? "reply" : "replies"}`;
-    const children = [
-      chatMessage(root),
-      button(label, () => {
-        replyRoot = opened ? undefined : root.$key;
-        rendered = undefined;
-        render();
-      }, { class: "text-button", "aria-expanded": opened }),
-    ];
-    if (opened) {
-      const key = `reply:${instance ?? "general"}:${root.$key}`;
-      children.push(group("div", [
-        ...replies.map(chatMessage),
-        form(
-          key,
-          [field(key, "text", "Your reply", {
-            multi: true,
-            required: "",
-            maxlength: 2000,
-          })],
-          "Send reply",
-          ({ text }, draftKey) =>
-            mutate("reply", {
-              text,
-              rootId: root.$key,
-            }, draftKey),
-          pending,
-        ),
-      ], { class: "thread" }));
+const templateHost = {
+  getDraft(key, field) {
+    return drafts.get(key)?.[field];
+  },
+  setDraft(key, field, value) {
+    if (!drafts.has(key)) drafts.set(key, Object.create(null));
+    drafts.get(key)[field] = value;
+  },
+  saving() {
+    const state = record(workload, instance);
+    return Boolean(state.pending || state.retry);
+  },
+  action(verb, args, key) {
+    if (verb === "toggleReply") {
+      replyRoot = replyRoot === args.row ? undefined : args.row;
+      render();
+    } else if (verb === "openTopic") {
+      selectedTopic = args.row;
+      render();
+    } else {
+      mutate(
+        verb,
+        args,
+        key,
+        verb === "file"
+          ? () => {
+            selectedTopic = undefined;
+          }
+          : undefined,
+      );
     }
-    return group("article", children, { class: "message" });
-  });
-  return [panel([
-    element("h2", room),
-    list.length
-      ? group("div", list, { class: "messages" })
-      : empty("Start the conversation."),
-    form(
-      composer,
-      [field(composer, "text", `Message ${room}`, {
-        multi: true,
-        required: "",
-        maxlength: 2000,
-      })],
-      "Send message",
-      ({ text }, key) => mutate("send", { text }, key),
-      pending,
-    ),
-  ], "chat")];
-}
-
-function home(view, pending) {
-  const profile = view.profile ?? {};
-  const rooms = [...view.rooms, ...view.privateRooms];
-  return [group("div", [
-    panel([
-      element("h2", "Your profile"),
-      form(
-        "profile",
-        [
-          field("profile", "name", "Name", {
-            required: "",
-            maxlength: 80,
-            value: profile.name,
-          }),
-          field("profile", "bio", "Bio", {
-            multi: true,
-            maxlength: 500,
-            value: profile.bio,
-          }),
-        ],
-        "Save profile",
-        (args, key) => mutate("editProfile", args, key),
-        pending,
-      ),
-    ]),
-    panel([
-      element("h2", "Rooms"),
-      ...rooms.map((room) => {
-        const active = room.$key === view.activeRoom;
-        const select = button(
-          active ? "Selected" : "Select",
-          () => mutate("activateRoom", { roomId: room.$key }),
-        );
-        select.disabled = active || Boolean(pending);
-        return group("div", [
-          element("h3", room.title),
-          group("div", [
-            select,
-            element("a", "Open room", {
-              href: room.$key === "general"
-                ? "#fabrichat"
-                : `#fabrichat?instance=${encodeURIComponent(room.$key)}`,
-              class: "action-link",
-            }),
-          ], { class: "actions" }),
-        ], { class: "room" });
-      }),
-      ...rooms.length ? [] : [empty("No rooms are available.")],
-      form(
-        "room",
-        [field("room", "title", "Private room name", {
-          required: "",
-          maxlength: 80,
-        })],
-        "Create private room",
-        (args, key) => mutate("addRoom", args, key),
-        pending,
-      ),
-    ]),
-  ], { class: "columns" })];
-}
-
-function topics(view, pending) {
-  const all = [...view.topics].sort((left, right) =>
-    right.number - left.number
-  );
-  const current = all.find(({ $key }) => $key === selectedTopic) ?? all[0];
-  function openTopic(key) {
-    selectedTopic = key;
-    rendered = undefined;
-    render();
-  }
-  const list = all.map((topic) =>
-    button(`#${topic.number}  ${topic.title}`, () => openTopic(topic.$key), {
-      class: "topic-link",
-      "aria-pressed": topic === current,
-    })
-  );
-  const details = [];
-  if (current) {
-    const included = new Set(
-      view.references.filter((ref) => ref.sourceId === current.$key).map((
-        ref,
-      ) => ref.targetId),
-    );
-    const related = all.filter((topic) => included.has(topic.$key));
-    const choices = all.filter((topic) =>
-      topic !== current && !included.has(topic.$key)
-    );
-    details.push(panel([
-      element("h2", `#${current.number} ${current.title}`),
-      element("p", current.body, { class: "message-text" }),
-      element("h3", "References"),
-      ...(related.length
-        ? related.map((topic) =>
-          button(
-            `#${topic.number} ${topic.title}`,
-            () => openTopic(topic.$key),
-            { class: "text-button" },
-          )
-        )
-        : [empty("No related topics yet.")]),
-      ...choices.length
-        ? [form(
-          `ref:${current.$key}`,
-          [
-            group("label", [
-              element("span", "Related topic"),
-              group(
-                "select",
-                choices.map((topic) =>
-                  element("option", `#${topic.number} ${topic.title}`, {
-                    value: topic.$key,
-                  })
-                ),
-                { name: "targetId" },
-              ),
-            ], { class: "field" }),
-          ],
-          "Add reference",
-          ({ targetId }, key) =>
-            mutate("addReference", { sourceId: current.$key, targetId }, key),
-          pending,
-        )]
-        : [],
-    ]));
-  }
-  details.push(panel([
-    element("h2", "File a topic"),
-    form(
-      "file",
-      [
-        field("file", "title", "Title", { required: "", maxlength: 120 }),
-        field("file", "body", "Description", {
-          multi: true,
-          required: "",
-          maxlength: 4000,
-        }),
-      ],
-      "File topic",
-      (args, key) =>
-        mutate("file", args, key, () => {
-          selectedTopic = undefined;
-        }),
-      pending,
-    ),
-  ]));
-  return [group("div", [
-    panel([
-      element("h2", "Board"),
-      ...(list.length ? list : [empty("No topics have been filed.")]),
-    ]),
-    group("div", details, { class: "stack" }),
-  ], { class: "columns topics" })];
-}
-
-const views = { lunch_poll: lunch, fabrichat: chat, home, topics };
+  },
+};
 
 function render() {
   const state = record(workload, instance);
@@ -745,36 +432,39 @@ function render() {
   const view = pending?.revision === state.revision
     ? pending.view ?? state.view
     : state.view;
-  const saving = Boolean(pending || state.retry);
+  const saving = templateHost.saving();
   const room = workload === "fabrichat" ? roomLabel() : undefined;
-  const signature = JSON.stringify([
-    workload,
-    instance,
-    room,
+  const signature = [
     view,
     saving,
+    room,
+    replyRoot,
+    selectedTopic,
     view !== state.view,
-  ]);
+  ];
   content.dataset.revision = state.revision;
-  if (rendered === signature) return;
+  if (rendered?.every((part, index) => part === signature[index])) return;
   rendered = signature;
-  const active = document.activeElement;
-  const activeId = content.contains(active) ? active.id : null;
-  const start = activeId ? active.selectionStart : null;
-  const end = activeId ? active.selectionEnd : null;
-  content.replaceChildren(...views[workload](view, saving, room));
-  content.setAttribute(
-    "data-view-source",
-    view === state.view ? "authoritative" : "prediction",
-  );
-  content.removeAttribute("aria-busy");
-  if (activeId) {
-    const replacement = document.getElementById(activeId);
-    replacement?.focus({ preventScroll: true });
-    if (replacement && typeof start === "number" && typeof end === "number") {
-      replacement.setSelectionRange(start, end);
-    }
+  const model = models[workload](view, {
+    saving,
+    room,
+    instance,
+    actor: actor?.id,
+    replyRoot,
+    selectedTopic,
+  });
+  const focused = document.activeElement;
+  if (!mounted) {
+    content.replaceChildren();
+    mounted = mountTemplate(content, templates[workload], model, templateHost);
+  } else mounted.update(model);
+  if (content.contains(focused) && document.activeElement !== focused) {
+    focused.focus({ preventScroll: true });
   }
+  content.dataset.viewSource = view === state.view
+    ? "authoritative"
+    : "prediction";
+  content.removeAttribute("aria-busy");
 }
 
 function route() {
@@ -801,8 +491,11 @@ function route() {
   delete content.dataset.viewSource;
   delete content.dataset.revision;
   content.setAttribute("aria-busy", "true");
-  content.replaceChildren(empty("Loading…"));
-  rendered = undefined;
+  clearTemplate();
+  const loading = document.createElement("p");
+  loading.className = "empty";
+  loading.textContent = "Loading…";
+  content.replaceChildren(loading);
   render();
   if (actor) {
     subscribe(workload, instance);

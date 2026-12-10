@@ -1,0 +1,14 @@
+{
+  "name": "@commonfabric/pattern-compiler",
+  "imports": {
+    "typescript": "npm:typescript@6.0.3"
+  },
+  "exports": {
+    ".": "./src/compile.ts"
+  },
+  "tasks": {
+    "compile": "deno run --allow-read --allow-env ./src/cli.ts",
+    "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-read --allow-write --allow-env"
+  }
+}
