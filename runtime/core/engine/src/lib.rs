@@ -1,0 +1,620 @@
+//! Evaluates trusted, hand-authored relational plans for a bounded row runtime.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+mod expression;
+use expression::{Expr, compile as compile_expr, eval};
+
+type Tables = BTreeMap<String, Table>;
+type Row = Map<String, Value>;
+type Snapshot = BTreeMap<String, BTreeMap<String, Row>>;
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Debug, Serialize)]
+struct Failure {
+    code: &'static str,
+    message: String,
+}
+
+fn failure(code: &'static str, message: impl Into<String>) -> Failure {
+    Failure {
+        code,
+        message: message.into(),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Failure {
+    failure("invalid_plan", message)
+}
+
+fn refused(message: impl Into<String>) -> Failure {
+    failure("refused", message)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Actor {
+    id: String,
+    role: Role,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Role {
+    Owner,
+    Writer,
+    Reader,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum Read {
+    #[default]
+    All,
+    #[serde(rename = "self")]
+    SelfOnly,
+    Issuer,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Write {
+    Owner,
+    Writer,
+    #[serde(rename = "self")]
+    SelfOnly,
+    Issuer,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FieldType {
+    String,
+    Integer,
+    Boolean,
+    Json,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Table {
+    fields: BTreeMap<String, FieldType>,
+    #[serde(default)]
+    read: Read,
+    write: Write,
+}
+
+impl Table {
+    fn has_field(&self, field: &str) -> bool {
+        field == "$key" || self.fields.contains_key(field)
+    }
+
+    fn allows_read(&self, actor: &Actor, key: &str, row: &Row) -> bool {
+        match self.read {
+            Read::All => true,
+            Read::SelfOnly => key == actor.id,
+            Read::Issuer => row.get("issuer").and_then(Value::as_str) == Some(&actor.id),
+        }
+    }
+
+    fn allows_write(&self, actor: &Actor, key: &str, existing: Option<&Row>) -> bool {
+        if actor.role == Role::Reader {
+            return false;
+        }
+        match self.write {
+            Write::Owner => actor.role == Role::Owner,
+            Write::Writer => true,
+            Write::SelfOnly => key == actor.id,
+            Write::Issuer => {
+                (!matches!(self.read, Read::Issuer) || actor_key(key, &actor.id))
+                    && existing.is_none_or(|row| {
+                        row.get("issuer").and_then(Value::as_str) == Some(&actor.id)
+                    })
+            }
+        }
+    }
+
+    fn validate_row(&self, key: &str, row: &Row) -> bool {
+        !key.is_empty()
+            && row.len() == self.fields.len()
+            && self.fields.iter().all(|(name, field)| {
+                row.get(name).is_some_and(|value| match field {
+                    FieldType::String => value.is_string(),
+                    FieldType::Integer => safe_integer(value).is_some(),
+                    FieldType::Boolean => value.is_boolean(),
+                    FieldType::Json => true,
+                })
+            })
+            && (self.write != Write::Issuer
+                || row.get("issuer").and_then(Value::as_str).is_some_and(|id| {
+                    !id.is_empty() && (!matches!(self.read, Read::Issuer) || actor_key(key, id))
+                }))
+    }
+}
+
+fn actor_key(key: &str, actor: &str) -> bool {
+    serde_json::from_str::<Vec<Value>>(key)
+        .is_ok_and(|parts| parts.first().and_then(Value::as_str) == Some(actor))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    tables: Tables,
+    #[serde(default)]
+    initial: Snapshot,
+    events: BTreeMap<String, Vec<SourceMutation>>,
+    view: Value,
+}
+
+fn table<'a>(tables: &'a Tables, name: &str) -> Result<&'a Table> {
+    tables
+        .get(name)
+        .ok_or_else(|| invalid(format!("Unknown table `{name}`")))
+}
+
+fn validate_snapshot(tables: &Tables, snapshot: &Snapshot, code: &'static str) -> Result<()> {
+    for (name, rows) in snapshot {
+        let table = tables
+            .get(name)
+            .ok_or_else(|| failure(code, format!("Unknown table `{name}`")))?;
+        for (key, row) in rows {
+            if !table.validate_row(key, row) {
+                return Err(failure(
+                    code,
+                    format!("Row does not match schema for `{name}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A verified plan that can be reused across evaluation requests.
+pub struct CompiledPlan {
+    tables: Tables,
+    initial: Snapshot,
+    events: BTreeMap<String, Vec<Mutation>>,
+    view: Expr,
+}
+
+impl CompiledPlan {
+    /// Lowers a plan and checks every branch before dispatch can use it.
+    pub fn compile(plan: Value) -> std::result::Result<Self, String> {
+        Self::from_source(plan).map_err(|error| error.message)
+    }
+
+    /// Reports whether every declared table exposes its rows to each admitted actor.
+    pub fn all_rows_visible(&self) -> bool {
+        self.tables
+            .values()
+            .all(|table| matches!(table.read, Read::All))
+    }
+
+    /// Evaluates a request that omits the already installed plan.
+    pub fn evaluate(&self, request: Value) -> Value {
+        message(
+            self.prepare(request)
+                .and_then(|request| self.execute(request)),
+        )
+    }
+
+    fn prepare(&self, request: Value) -> Result<Request> {
+        serde_json::from_value(request)
+            .map_err(|error| failure("invalid_request", error.to_string()))
+    }
+
+    fn from_source(source: Value) -> Result<Self> {
+        let Plan {
+            tables,
+            initial,
+            events,
+            view,
+        } = serde_json::from_value(source).map_err(|error| invalid(error.to_string()))?;
+        for (name, schema) in &tables {
+            if name.is_empty()
+                || schema.fields.contains_key("$key")
+                || (matches!(schema.read, Read::SelfOnly) && schema.write != Write::SelfOnly)
+                || (matches!(schema.read, Read::Issuer) && schema.write != Write::Issuer)
+                || (schema.write == Write::Issuer
+                    && !matches!(schema.fields.get("issuer"), Some(FieldType::String)))
+            {
+                return Err(invalid(format!("Invalid schema for `{name}`")));
+            }
+        }
+        validate_snapshot(&tables, &initial, "invalid_plan")?;
+        let view = compile_expr(&tables, view)?;
+        let events = events
+            .into_iter()
+            .map(|(event, mutations)| Ok((event, compile_steps(&tables, mutations)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            tables,
+            initial,
+            events,
+            view,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum SourceMutation {
+    Put {
+        table: String,
+        key: Value,
+        fields: Row,
+        when: Option<Value>,
+    },
+    Delete {
+        table: String,
+        key: Value,
+        when: Option<Value>,
+    },
+    If {
+        test: Value,
+        #[serde(rename = "then")]
+        then_steps: Vec<SourceMutation>,
+        #[serde(rename = "else")]
+        else_steps: Vec<SourceMutation>,
+        when: Option<Value>,
+    },
+    Require {
+        test: Value,
+        when: Option<Value>,
+    },
+}
+
+struct Mutation {
+    condition: Option<Expr>,
+    operation: Instruction,
+}
+
+enum Instruction {
+    Put {
+        table: String,
+        key: Expr,
+        fields: Vec<(String, Expr)>,
+    },
+    Delete {
+        table: String,
+        key: Expr,
+    },
+    If {
+        test: Expr,
+        then_steps: Vec<Mutation>,
+        else_steps: Vec<Mutation>,
+    },
+    Require {
+        test: Expr,
+    },
+}
+
+fn compile_steps(tables: &Tables, steps: Vec<SourceMutation>) -> Result<Vec<Mutation>> {
+    let compile = |expression| compile_expr(tables, expression);
+    steps
+        .into_iter()
+        .map(|step| {
+            let (when, operation) = match step {
+                SourceMutation::Put {
+                    table: name,
+                    key,
+                    fields,
+                    when,
+                } => {
+                    let schema = table(tables, &name)?;
+                    let fields = fields
+                        .into_iter()
+                        .map(|(field, value)| {
+                            if !schema.fields.contains_key(&field)
+                                || (field == "issuer" && schema.write == Write::Issuer)
+                            {
+                                return Err(invalid(format!(
+                                    "Unwritable field `{field}` in `{name}`"
+                                )));
+                            }
+                            Ok((field, compile(value)?))
+                        })
+                        .collect::<Result<_>>()?;
+                    (
+                        when,
+                        Instruction::Put {
+                            table: name,
+                            key: compile(key)?,
+                            fields,
+                        },
+                    )
+                }
+                SourceMutation::Delete {
+                    table: name,
+                    key,
+                    when,
+                } => {
+                    table(tables, &name)?;
+                    (
+                        when,
+                        Instruction::Delete {
+                            table: name,
+                            key: compile(key)?,
+                        },
+                    )
+                }
+                SourceMutation::If {
+                    test,
+                    then_steps,
+                    else_steps,
+                    when,
+                } => (
+                    when,
+                    Instruction::If {
+                        test: compile(test)?,
+                        then_steps: compile_steps(tables, then_steps)?,
+                        else_steps: compile_steps(tables, else_steps)?,
+                    },
+                ),
+                SourceMutation::Require { test, when } => (
+                    when,
+                    Instruction::Require {
+                        test: compile(test)?,
+                    },
+                ),
+            };
+            Ok(Mutation {
+                condition: when.map(compile).transpose()?,
+                operation,
+            })
+        })
+        .collect()
+}
+
+impl Mutation {
+    fn apply(
+        &self,
+        plan: &CompiledPlan,
+        actor: &Actor,
+        args: &Row,
+        id: Option<&str>,
+        snapshot: &mut Snapshot,
+        patches: &mut Vec<Patch>,
+    ) -> Result<()> {
+        let context = Context {
+            plan,
+            actor,
+            snapshot,
+            args,
+            id,
+            item: None,
+        };
+        if let Some(condition) = &self.condition
+            && !boolean(&eval(&context, condition)?)?
+        {
+            return Ok(());
+        }
+        let (name, key, fields) = match &self.operation {
+            Instruction::If {
+                test,
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                let steps = if boolean(&eval(&context, test)?)? {
+                    then_steps
+                } else {
+                    else_steps
+                };
+                for step in steps {
+                    step.apply(plan, actor, args, id, snapshot, patches)?;
+                }
+                return Ok(());
+            }
+            Instruction::Require { test, .. } => {
+                if !boolean(&eval(&context, test)?)? {
+                    return Err(refused("Event precondition failed"));
+                }
+                return Ok(());
+            }
+            Instruction::Put {
+                table, key, fields, ..
+            } => (table, key, Some(fields)),
+            Instruction::Delete { table, key, .. } => (table, key, None),
+        };
+        let key = eval(&context, key)?;
+        let key = key
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| failure("invalid_value", "A row key must be a nonempty string"))?;
+        let schema = table(&plan.tables, name)?;
+        let existing = snapshot.get(name).and_then(|rows| rows.get(key));
+        if !schema.allows_write(actor, key, existing) {
+            return Err(refused("Actor may not write this row"));
+        }
+        let patch = if let Some(fields) = fields {
+            let mut row = existing.cloned().unwrap_or_default();
+            if schema.write == Write::Issuer {
+                row.insert("issuer".to_owned(), json!(actor.id));
+            }
+            for (name, value) in fields {
+                row.insert(name.clone(), eval(&context, value)?);
+            }
+            if !schema.validate_row(key, &row) {
+                return Err(failure(
+                    "invalid_value",
+                    format!("Row does not match schema for `{name}`"),
+                ));
+            }
+            Patch {
+                table: name.clone(),
+                key: key.to_owned(),
+                row: Some(row),
+            }
+        } else {
+            Patch {
+                table: name.clone(),
+                key: key.to_owned(),
+                row: None,
+            }
+        };
+        patch.apply(snapshot);
+        patches.push(patch);
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Patch {
+    table: String,
+    key: String,
+    row: Option<Row>,
+}
+
+impl Patch {
+    fn apply(&self, snapshot: &mut Snapshot) {
+        let rows = snapshot.entry(self.table.clone()).or_default();
+        match &self.row {
+            Some(row) => {
+                rows.insert(self.key.clone(), row.clone());
+            }
+            None => {
+                rows.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Read,
+    Event,
+    Initialize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    op: Operation,
+    #[serde(default)]
+    snapshot: Snapshot,
+    actor: Actor,
+    event: Option<String>,
+    id: Option<String>,
+    #[serde(default)]
+    args: Row,
+}
+
+struct Context<'a> {
+    plan: &'a CompiledPlan,
+    actor: &'a Actor,
+    snapshot: &'a Snapshot,
+    args: &'a Row,
+    id: Option<&'a str>,
+    item: Option<&'a Value>,
+}
+
+impl CompiledPlan {
+    fn execute(&self, request: Request) -> Result<Value> {
+        let Request {
+            op,
+            mut snapshot,
+            actor,
+            event,
+            args,
+            id,
+        } = request;
+        if actor.id.is_empty() {
+            return Err(failure("invalid_request", "Missing actor identity"));
+        }
+        let id = id.as_deref().filter(|id| !id.is_empty());
+        validate_snapshot(&self.tables, &snapshot, "invalid_snapshot")?;
+        let mut patches = Vec::new();
+        match op {
+            Operation::Initialize => {
+                if actor.role != Role::Owner || snapshot.values().any(|rows| !rows.is_empty()) {
+                    return Err(refused("Initialization requires an owner and empty state"));
+                }
+                for (table, rows) in &self.initial {
+                    for (key, row) in rows {
+                        let patch = Patch {
+                            table: table.clone(),
+                            key: key.clone(),
+                            row: Some(row.clone()),
+                        };
+                        patch.apply(&mut snapshot);
+                        patches.push(patch);
+                    }
+                }
+            }
+            Operation::Event => {
+                if actor.role == Role::Reader {
+                    return Err(refused("Actor may not dispatch events"));
+                }
+                let steps = event
+                    .as_ref()
+                    .and_then(|event| self.events.get(event))
+                    .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
+                for step in steps {
+                    step.apply(self, &actor, &args, id, &mut snapshot, &mut patches)?;
+                }
+            }
+            Operation::Read => {}
+        }
+        let context = Context {
+            plan: self,
+            actor: &actor,
+            snapshot: &snapshot,
+            args: &args,
+            id,
+            item: None,
+        };
+        let view = eval(&context, &self.view)?;
+        for (name, table) in &self.tables {
+            let rows = snapshot.entry(name.clone()).or_default();
+            rows.retain(|key, row| table.allows_read(&actor, key, row));
+        }
+        Ok(json!({ "ok": true, "view": view, "patches": patches, "snapshot": snapshot }))
+    }
+}
+
+fn boolean(value: &Value) -> Result<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| failure("invalid_value", "Expected a boolean"))
+}
+
+fn safe_integer(value: &Value) -> Option<i64> {
+    const MAX: i64 = 9_007_199_254_740_991;
+    value.as_i64().filter(|value| (-MAX..=MAX).contains(value))
+}
+
+/// Compiles and evaluates a complete request from a trusted host.
+pub fn evaluate(mut request: Value) -> Value {
+    let result = (|| {
+        let source = request
+            .as_object_mut()
+            .and_then(|request| request.remove("plan"))
+            .ok_or_else(|| failure("invalid_request", "Expected a request with a plan"))?;
+        let plan = CompiledPlan::from_source(source)?;
+        plan.execute(plan.prepare(request)?)
+    })();
+    message(result)
+}
+
+fn message(result: Result<Value>) -> Value {
+    result.unwrap_or_else(|error| json!({ "ok": false, "error": error }))
+}
+
+/// Evaluates one JSON request. Failure replies carry no row patches.
+pub fn evaluate_json(request: &[u8]) -> Vec<u8> {
+    serde_json::from_slice(request)
+        .map_or_else(
+            |error| message(Err(failure("invalid_request", error.to_string()))),
+            evaluate,
+        )
+        .to_string()
+        .into_bytes()
+}

@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "runtime/core/**"
+      - "runtime/row-client/**"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -11,6 +12,7 @@ on:
     branches: [main]
     paths:
       - "runtime/core/**"
+      - "runtime/row-client/**"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -44,7 +46,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: 🔎 Check WebAssembly lints
-        run: cargo clippy --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+        run: cargo clippy --locked --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
 
       - name: 🧪 Build and test natively
         run: |
@@ -53,6 +55,10 @@ jobs:
 
       - name: 🧪 Test and build WebAssembly
         run: |
-          cargo test --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --lib
+          cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --test evaluation
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --release
+          node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm
           bash check-wasm-size.sh
+
+      - name: 🧪 Verify interactive workloads and restart
+        run: python3 server/tests/http_acceptance.py target/debug/commonfabric-row-server

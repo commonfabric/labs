@@ -1,0 +1,618 @@
+//! Lowers plan expressions to typed operations and evaluates those operations.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use super::{
+    Context, FieldType, Result, Row, Tables, boolean, failure, invalid, safe_integer, table,
+};
+
+pub(super) enum Expr {
+    Literal(Value),
+    Array(Vec<Self>),
+    Object(Vec<(String, Self)>),
+    Actor,
+    EventId,
+    Arg(String),
+    Get {
+        table: String,
+        key: Box<Self>,
+        field: Option<String>,
+    },
+    Rows {
+        table: String,
+        query: Query,
+    },
+    Count(Box<Self>),
+    Aggregate {
+        source: Box<Self>,
+        field: String,
+        kind: Aggregate,
+    },
+    Map {
+        source: Box<Self>,
+        value: Box<Self>,
+    },
+    Item(String),
+    Sort {
+        source: Box<Self>,
+        columns: Vec<SortColumn>,
+    },
+    Key(Vec<Self>),
+    Trim(Box<Self>),
+    Not(Box<Self>),
+    If {
+        test: Box<Self>,
+        yes: Box<Self>,
+        no: Box<Self>,
+    },
+    Eq(Box<Self>, Box<Self>),
+    Add(Box<Self>, Box<Self>),
+}
+
+pub(super) enum Aggregate {
+    GroupCount,
+    Max,
+    Sum,
+}
+
+pub(super) struct Query {
+    filters: Vec<(String, Expr)>,
+    columns: Vec<SortColumn>,
+    project: Option<Vec<String>>,
+    limit: usize,
+}
+
+pub(super) struct SortColumn {
+    field: String,
+    descending: bool,
+}
+
+fn operator(object: &Row) -> Result<Option<&str>> {
+    object
+        .get("$")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| invalid("Expression operator must be a string"))
+        })
+        .transpose()
+}
+
+fn field<'a>(object: &'a Row, name: &str) -> Result<&'a Value> {
+    object
+        .get(name)
+        .ok_or_else(|| invalid(format!("Missing expression field `{name}`")))
+}
+
+fn string<'a>(object: &'a Row, name: &str) -> Result<&'a str> {
+    field(object, name)?
+        .as_str()
+        .ok_or_else(|| invalid(format!("Expression field `{name}` must be a string")))
+}
+
+fn array<'a>(object: &'a Row, name: &str) -> Result<&'a [Value]> {
+    field(object, name)?
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| invalid(format!("Expression field `{name}` must be an array")))
+}
+
+fn record(value: &Value) -> Result<&Row> {
+    value
+        .as_object()
+        .ok_or_else(|| invalid("Expected a plan object"))
+}
+
+fn verify_keys(object: &Row, keys: &[&str]) -> Result<()> {
+    if let Some(name) = object.keys().find(|key| !keys.contains(&key.as_str())) {
+        return Err(invalid(format!("Unknown expression field `{name}`")));
+    }
+    Ok(())
+}
+
+fn scalar(value: &Value) -> bool {
+    value.is_null() || value.is_boolean() || value.is_string() || safe_integer(value).is_some()
+}
+
+pub(super) fn compile(tables: &Tables, expression: Value) -> Result<Expr> {
+    lower(tables, &expression, false)
+}
+
+fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> {
+    let lower = |expression| self::lower(tables, expression, item_scope);
+    let object = match expression {
+        Value::Object(object) => object,
+        Value::Array(items) => {
+            return Ok(Expr::Array(items.iter().map(lower).collect::<Result<_>>()?));
+        }
+        _ => return Ok(Expr::Literal(expression.clone())),
+    };
+    let Some(operator) = operator(object)? else {
+        return Ok(Expr::Object(
+            object
+                .iter()
+                .map(|(name, value)| Ok((name.clone(), lower(value)?)))
+                .collect::<Result<_>>()?,
+        ));
+    };
+
+    let member = |name| Ok(Box::new(lower(field(object, name)?)?));
+    Ok(match operator {
+        "actor" | "eventId" => {
+            verify_keys(object, &["$"])?;
+            if operator == "actor" {
+                Expr::Actor
+            } else {
+                Expr::EventId
+            }
+        }
+        "arg" => {
+            verify_keys(object, &["$", "name"])?;
+            Expr::Arg(string(object, "name")?.to_owned())
+        }
+        "get" | "exists" => {
+            let name = string(object, "table")?;
+            let schema = table(tables, name)?;
+            let selected = if operator == "get" {
+                verify_keys(object, &["$", "table", "key", "field"])?;
+                let field = string(object, "field")?;
+                if !schema.has_field(field) {
+                    return Err(invalid("Unknown field in get expression"));
+                }
+                Some(field.to_owned())
+            } else {
+                verify_keys(object, &["$", "table", "key"])?;
+                None
+            };
+            Expr::Get {
+                table: name.to_owned(),
+                key: member("key")?,
+                field: selected,
+            }
+        }
+        "rows" => {
+            verify_keys(object, &["$", "table", "where", "project", "sort", "limit"])?;
+            let name = string(object, "table")?;
+            let table = table(tables, name)?;
+            let filters = object
+                .get("where")
+                .map(record)
+                .transpose()?
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| {
+                    if !table.has_field(name) {
+                        return Err(invalid("Unknown field in row filter"));
+                    }
+                    Ok((name.clone(), lower(value)?))
+                })
+                .collect::<Result<_>>()?;
+            let project = if object.contains_key("project") {
+                Some(
+                    array(object, "project")?
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_str()
+                                .filter(|name| table.has_field(name))
+                                .map(str::to_owned)
+                                .ok_or_else(|| invalid("Unknown field in row projection"))
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            } else {
+                None
+            };
+            let columns = if object.contains_key("sort") {
+                sort_columns(object)?
+            } else {
+                Vec::new()
+            };
+            for column in &columns {
+                if !table.has_field(&column.field)
+                    || matches!(table.fields.get(&column.field), Some(FieldType::Json))
+                {
+                    return Err(invalid("Sort requires a declared scalar field or row key"));
+                }
+            }
+            let limit = object
+                .get("limit")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|count| u32::try_from(count).ok())
+                        .ok_or_else(|| invalid("Row limit must be an unsigned 32-bit integer"))
+                })
+                .transpose()?
+                .map_or(usize::MAX, |limit| limit as usize);
+            Expr::Rows {
+                table: name.to_owned(),
+                query: Query {
+                    filters,
+                    columns,
+                    project,
+                    limit,
+                },
+            }
+        }
+        "item" => {
+            verify_keys(object, &["$", "field"])?;
+            if !item_scope {
+                return Err(invalid("Item expressions require a map binding"));
+            }
+            Expr::Item(string(object, "field")?.to_owned())
+        }
+        "map" => {
+            verify_keys(object, &["$", "rows", "value"])?;
+            Expr::Map {
+                source: member("rows")?,
+                value: Box::new(self::lower(tables, field(object, "value")?, true)?),
+            }
+        }
+        "sort" => {
+            verify_keys(object, &["$", "rows", "sort"])?;
+            Expr::Sort {
+                source: member("rows")?,
+                columns: sort_columns(object)?,
+            }
+        }
+        "count" => {
+            verify_keys(object, &["$", "rows"])?;
+            Expr::Count(member("rows")?)
+        }
+        "groupCount" | "max" | "sum" => {
+            verify_keys(object, &["$", "rows", "field"])?;
+            let source = member("rows")?;
+            let Expr::Rows { table: name, query } = source.as_ref() else {
+                return Err(invalid("Aggregate requires a rows expression"));
+            };
+            let name_field = string(object, "field")?;
+            let table = table(tables, name)?;
+            let kind = match operator {
+                "groupCount"
+                    if table.has_field(name_field)
+                        && !matches!(table.fields.get(name_field), Some(FieldType::Json)) =>
+                {
+                    Aggregate::GroupCount
+                }
+                "max" if matches!(table.fields.get(name_field), Some(FieldType::Integer)) => {
+                    Aggregate::Max
+                }
+                "sum" if matches!(table.fields.get(name_field), Some(FieldType::Integer)) => {
+                    Aggregate::Sum
+                }
+                _ => return Err(invalid("Unknown or incompatible aggregate field")),
+            };
+            if query
+                .project
+                .as_ref()
+                .is_some_and(|fields| !fields.iter().any(|name| name == name_field))
+            {
+                return Err(invalid("Aggregate field is missing from projection"));
+            }
+            Expr::Aggregate {
+                source,
+                field: name_field.to_owned(),
+                kind,
+            }
+        }
+        "key" => {
+            verify_keys(object, &["$", "parts"])?;
+            Expr::Key(
+                array(object, "parts")?
+                    .iter()
+                    .map(lower)
+                    .collect::<Result<_>>()?,
+            )
+        }
+        "trim" | "not" => {
+            verify_keys(object, &["$", "value"])?;
+            if operator == "trim" {
+                Expr::Trim(member("value")?)
+            } else {
+                Expr::Not(member("value")?)
+            }
+        }
+        "if" => {
+            verify_keys(object, &["$", "test", "then", "else"])?;
+            Expr::If {
+                test: member("test")?,
+                yes: member("then")?,
+                no: member("else")?,
+            }
+        }
+        "add" | "eq" => {
+            verify_keys(object, &["$", "left", "right"])?;
+            let (left, right) = (member("left")?, member("right")?);
+            if operator == "eq" {
+                Expr::Eq(left, right)
+            } else {
+                Expr::Add(left, right)
+            }
+        }
+        _ => return Err(invalid(format!("Unknown expression operator `{operator}`"))),
+    })
+}
+
+pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
+    let evaluate = |expression| eval(context, expression);
+    match expression {
+        Expr::Literal(value) => Ok(value.clone()),
+        Expr::Array(items) => Ok(Value::Array(
+            items.iter().map(evaluate).collect::<Result<_>>()?,
+        )),
+        Expr::Object(fields) => Ok(Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| Ok((name.clone(), evaluate(value)?)))
+                .collect::<Result<_>>()?,
+        )),
+        Expr::Actor => Ok(json!(context.actor.id)),
+        Expr::EventId => context
+            .id
+            .map(|id| json!(id))
+            .ok_or_else(|| failure("invalid_value", "Event ID is required")),
+        Expr::Arg(name) => context
+            .args
+            .get(name)
+            .cloned()
+            .ok_or_else(|| failure("invalid_value", "Required event argument is missing")),
+        Expr::Get {
+            table: name,
+            key,
+            field,
+        } => {
+            let schema = table(&context.plan.tables, name)?;
+            let key = evaluate(key)?;
+            let key = key
+                .as_str()
+                .ok_or_else(|| failure("invalid_value", "Expected a row key"))?;
+            let row = context
+                .snapshot
+                .get(name)
+                .and_then(|rows| rows.get(key))
+                .filter(|row| schema.allows_read(context.actor, key, row));
+            match field {
+                None => Ok(json!(row.is_some())),
+                Some(field) => Ok(row.map(|row| datum(key, row, field)).unwrap_or(Value::Null)),
+            }
+        }
+        Expr::Rows { table, query } => rows(context, table, query),
+        Expr::Item(field) => context
+            .item
+            .and_then(|item| item.get(field))
+            .cloned()
+            .ok_or_else(|| failure("invalid_value", "Mapped row is missing the requested field")),
+        Expr::Map { source, value } => {
+            let items = evaluate(source)?;
+            let mapped = values(&items)?
+                .iter()
+                .map(|item| {
+                    let scoped = Context {
+                        item: Some(item),
+                        ..*context
+                    };
+                    eval(&scoped, value)
+                })
+                .collect::<Result<_>>()?;
+            Ok(Value::Array(mapped))
+        }
+        Expr::Sort { source, columns } => {
+            let mut rows = match evaluate(source)? {
+                Value::Array(rows) => rows,
+                _ => return Err(failure("invalid_value", "Sort requires a list of rows")),
+            };
+            for row in &rows {
+                for column in columns {
+                    if !row.get(&column.field).is_some_and(scalar) {
+                        return Err(failure(
+                            "invalid_value",
+                            "Sort requires a scalar field on every row",
+                        ));
+                    }
+                }
+            }
+            rows.sort_by(|left, right| {
+                compare_columns(columns, |field| compare(&left[field], &right[field]))
+            });
+            Ok(Value::Array(rows))
+        }
+        Expr::Count(source) => Ok(json!(values(&evaluate(source)?)?.len())),
+        Expr::Aggregate {
+            source,
+            field,
+            kind,
+        } => {
+            let evaluated = evaluate(source)?;
+            let values = values(&evaluated)?
+                .iter()
+                .map(|row| {
+                    row.get(field)
+                        .ok_or_else(|| failure("invalid_value", "Missing aggregate field"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            aggregate(kind, &values)
+        }
+        Expr::Key(parts) => {
+            let parts = parts.iter().map(evaluate).collect::<Result<Vec<_>>>()?;
+            if parts.iter().any(|part| !scalar(part)) {
+                return Err(failure(
+                    "invalid_value",
+                    "Composite keys require scalar parts",
+                ));
+            }
+            Ok(json!(Value::Array(parts).to_string()))
+        }
+        Expr::Trim(value) => evaluate(value)?
+            .as_str()
+            .map(|value| json!(value.trim()))
+            .ok_or_else(|| failure("invalid_value", "Expected a string")),
+        Expr::Not(value) => Ok(json!(!boolean(&evaluate(value)?)?)),
+        Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
+        Expr::Eq(left, right) => Ok(json!(evaluate(left)? == evaluate(right)?)),
+        Expr::Add(left, right) => {
+            integer_result(integer(&evaluate(left)?)?.checked_add(integer(&evaluate(right)?)?))
+        }
+    }
+}
+
+fn values(value: &Value) -> Result<&[Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| failure("invalid_value", "Expected a list of rows"))
+}
+
+fn integer(value: &Value) -> Result<i64> {
+    safe_integer(value).ok_or_else(|| failure("invalid_value", "Expected a safe integer"))
+}
+
+fn integer_result(value: Option<i64>) -> Result<Value> {
+    value
+        .map(|value| json!(value))
+        .filter(|value| safe_integer(value).is_some())
+        .ok_or_else(|| failure("invalid_value", "Integer result exceeds range"))
+}
+
+fn aggregate(kind: &Aggregate, values: &[&Value]) -> Result<Value> {
+    if matches!(kind, Aggregate::GroupCount) {
+        let mut counts = BTreeMap::new();
+        for value in values {
+            counts.entry(value.to_string()).or_insert((*value, 0)).1 += 1;
+        }
+        let mut counts: Vec<_> = counts.into_values().collect();
+        counts.sort_by(|(left, _), (right, _)| compare(left, right));
+        return Ok(Value::Array(
+            counts
+                .into_iter()
+                .map(|(key, count)| json!({ "key": key, "count": count }))
+                .collect(),
+        ));
+    }
+    let numbers = values
+        .iter()
+        .map(|value| integer(value))
+        .collect::<Result<Vec<_>>>()?;
+    if matches!(kind, Aggregate::Max) {
+        return Ok(json!(numbers.into_iter().max().unwrap_or(0)));
+    }
+    integer_result(numbers.into_iter().try_fold(0_i64, i64::checked_add))
+}
+
+fn datum(key: &str, row: &Row, name: &str) -> Value {
+    if name == "$key" {
+        json!(key)
+    } else {
+        row.get(name).cloned().unwrap_or(Value::Null)
+    }
+}
+
+fn compare(left: &Value, right: &Value) -> Ordering {
+    fn rank(value: &Value) -> u8 {
+        match value {
+            Value::Null => 0,
+            Value::Bool(_) => 1,
+            Value::Number(_) => 2,
+            Value::String(_) => 3,
+            _ => 4,
+        }
+    }
+    rank(left)
+        .cmp(&rank(right))
+        .then_with(|| match (left, right) {
+            (Value::String(left), Value::String(right)) => left.cmp(right),
+            (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
+            (Value::Number(left), Value::Number(right)) => left.as_i64().cmp(&right.as_i64()),
+            _ => Ordering::Equal,
+        })
+}
+
+fn sort_columns(expression: &Row) -> Result<Vec<SortColumn>> {
+    array(expression, "sort")?
+        .iter()
+        .map(|item| {
+            let item = record(item)?;
+            verify_keys(item, &["field", "desc"])?;
+            let descending = item
+                .get("desc")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| invalid("Sort direction must be a boolean"))
+                })
+                .transpose()?
+                .unwrap_or(false);
+            Ok(SortColumn {
+                field: string(item, "field")?.to_owned(),
+                descending,
+            })
+        })
+        .collect()
+}
+
+fn compare_columns(columns: &[SortColumn], compare: impl Fn(&str) -> Ordering) -> Ordering {
+    for column in columns {
+        let order = compare(&column.field);
+        if order != Ordering::Equal {
+            return if column.descending {
+                order.reverse()
+            } else {
+                order
+            };
+        }
+    }
+    Ordering::Equal
+}
+
+fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
+    let table = table(&context.plan.tables, name)?;
+    let filters = query
+        .filters
+        .iter()
+        .map(|(name, value)| Ok((name, eval(context, value)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut rows: Vec<_> = context
+        .snapshot
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|(key, row)| table.allows_read(context.actor, key, row))
+        .filter(|(key, row)| {
+            filters
+                .iter()
+                .all(|(name, value)| datum(key, row, name) == *value)
+        })
+        .collect();
+    if !query.columns.is_empty() {
+        rows.sort_by(|(left_key, left), (right_key, right)| {
+            compare_columns(&query.columns, |field| {
+                compare(
+                    &datum(left_key, left, field),
+                    &datum(right_key, right, field),
+                )
+            })
+            .then_with(|| left_key.cmp(right_key))
+        });
+    }
+    Ok(Value::Array(
+        rows.into_iter()
+            .take(query.limit)
+            .map(|(key, row)| {
+                if let Some(projection) = &query.project {
+                    return Value::Object(
+                        projection
+                            .iter()
+                            .map(|name| (name.clone(), datum(key, row, name)))
+                            .collect(),
+                    );
+                }
+                let mut row = row.clone();
+                row.insert("$key".into(), json!(key));
+                Value::Object(row)
+            })
+            .collect(),
+    ))
+}

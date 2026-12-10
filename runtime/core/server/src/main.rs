@@ -1,0 +1,353 @@
+//! Loopback HTTP host for the compiled row workload plans.
+
+#![forbid(unsafe_code)]
+
+mod store;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event as Frame, KeepAlive},
+    },
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    env,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use store::{Change, Program, Store};
+use tokio::sync::broadcast;
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, Failure>;
+
+struct Failure {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl Failure {
+    fn new(status: u16, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            message,
+        }
+    }
+    fn internal(error: impl std::fmt::Display) -> Self {
+        eprintln!("Row server: {error}");
+        Self::new(500, "The server could not complete this request")
+    }
+}
+
+impl From<rusqlite::Error> for Failure {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::internal(e)
+    }
+}
+impl From<serde_json::Error> for Failure {
+    fn from(e: serde_json::Error) -> Self {
+        Self::internal(e)
+    }
+}
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({"ok":false,"error":{"code":self.status.as_u16(),"message":self.message}})),
+        )
+            .into_response()
+    }
+}
+
+/// Filter at publication so another actor's private changes cannot evict a
+/// subscriber's unread notifications. A lagged subscriber rereads its view.
+#[derive(Default)]
+struct Subscribers(Mutex<BTreeMap<String, broadcast::Sender<String>>>);
+
+impl Subscribers {
+    fn subscribe(&self, actor: String) -> Result<broadcast::Receiver<String>> {
+        let mut actors = self.0.lock().map_err(Failure::internal)?;
+        actors.retain(|_, pipe| pipe.receiver_count() > 0);
+        Ok(actors
+            .entry(actor)
+            .or_insert_with(|| broadcast::channel(64).0)
+            .subscribe())
+    }
+
+    fn publish(&self, change: Change) {
+        let mut actors = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = change.scope.split('/').next().unwrap_or("");
+        actors.retain(|actor, pipe| {
+            if pipe.receiver_count() == 0 {
+                return false;
+            }
+            if owner.is_empty() || actor == owner {
+                let _ = pipe.send(change.workload.clone());
+            }
+            true
+        });
+    }
+}
+
+#[derive(Clone)]
+struct App {
+    db: Arc<Mutex<Store>>,
+    changes: Arc<Subscribers>,
+    assets: Arc<BTreeMap<String, (&'static str, Vec<u8>)>>,
+    host: String,
+    cookie_name: String,
+}
+
+impl App {
+    async fn with_store<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut lock = db.lock().map_err(Failure::internal)?;
+            run(&mut lock)
+        })
+        .await
+        .map_err(Failure::internal)?
+    }
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_owned())
+}
+
+fn authenticated(db: &Store, token: Option<&str>) -> Result<String> {
+    db.principal(token)?
+        .ok_or_else(|| Failure::new(401, "Open a local session first"))
+}
+
+async fn session(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let (actor, cookie) = app
+        .with_store(move |db| {
+            if let Some(actor) = db.principal(token.as_deref())? {
+                return Ok((actor, None));
+            }
+            let (actor, cookie) = db.register()?;
+            Ok((actor, Some(cookie)))
+        })
+        .await?;
+    let mut response = Json(json!({"actor":{"id":actor,"role":"writer"}})).into_response();
+    if let Some(cookie) = cookie {
+        let value = HeaderValue::from_str(&format!(
+            "{}={cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
+            app.cookie_name
+        ))
+        .map_err(Failure::internal)?;
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewQuery {
+    workload: String,
+    instance: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Event {
+    id: Uuid,
+    workload: String,
+    action: String,
+    args: Value,
+    instance: Option<Uuid>,
+}
+
+async fn view(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<ViewQuery>,
+) -> Result<Json<Value>> {
+    let token = cookie(&headers, &app.cookie_name);
+    app.with_store(move |db| {
+        let actor = authenticated(db, token.as_deref())?;
+        let scope = db.instance_scope(&q.workload, &actor, q.instance)?;
+        Ok(Json(
+            db.turn(&q.workload, &actor, scope.as_deref(), None)?.reply,
+        ))
+    })
+    .await
+}
+
+async fn commit(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(event): Json<Event>,
+) -> Result<Response> {
+    if !event.args.is_object() {
+        return Err(Failure::new(400, "Event arguments must be an object"));
+    }
+    let token = cookie(&headers, &app.cookie_name);
+    let changes = app.changes.clone();
+    app.with_store(move |db| {
+        let actor = authenticated(db, token.as_deref())?;
+        let scope = db.instance_scope(&event.workload, &actor, event.instance)?;
+        let turn = db.turn(&event.workload, &actor, scope.as_deref(), Some(&event))?;
+        if let Some(change) = turn.change {
+            changes.publish(change);
+        }
+        let status = StatusCode::from_u16(turn.status).map_err(Failure::internal)?;
+        Ok((status, Json(turn.reply)).into_response())
+    })
+    .await
+}
+
+async fn changes(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let actor = app
+        .with_store(move |db| authenticated(db, token.as_deref()))
+        .await?;
+    let updates = BroadcastStream::new(app.changes.subscribe(actor)?).map(|item| {
+        Ok::<_, Infallible>(Frame::default().data(item.unwrap_or_else(|_| "*".to_owned())))
+    });
+    // A new connection can race an earlier view read. Ask it to reread once.
+    let first = tokio_stream::once(Ok::<_, Infallible>(Frame::default().data("*")));
+    Ok(Sse::new(first.chain(updates))
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+async fn plan(State(app): State<App>, Path(file): Path<String>) -> Result<Json<Value>> {
+    app.with_store(move |db| {
+        let entry = file
+            .strip_suffix(".json")
+            .and_then(|name| db.programs.get(name))
+            .ok_or_else(|| Failure::new(404, "Unknown plan"))?;
+        Ok(Json(entry.plan.clone()))
+    })
+    .await
+}
+
+async fn asset(State(app): State<App>, request: Request) -> Result<Response> {
+    let key = request.uri().path();
+    let (mime, body) = app
+        .assets
+        .get(key)
+        .ok_or_else(|| Failure::new(404, "Unknown asset"))?;
+    Ok(([(header::CONTENT_TYPE, *mime)], body.clone()).into_response())
+}
+
+async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result<Response> {
+    let headers = req.headers();
+    let expected = format!("http://{}", app.host);
+    if headers.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(app.host.as_str())
+        || headers
+            .get(header::ORIGIN)
+            .is_some_and(|v| v.as_bytes() != expected.as_bytes())
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "cross-site")
+            && req.uri().path().starts_with("/api/")
+    {
+        return Err(Failure::new(
+            403,
+            "Open this server from its loopback origin",
+        ));
+    }
+    let mut response = next.run(req).await;
+    let h = response.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"));
+    Ok(response)
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args().skip(1);
+    let file = PathBuf::from(
+        args.next()
+            .ok_or("Usage: commonfabric-row-server DATABASE [PORT]")?,
+    );
+    let port = args
+        .next()
+        .map(|s| s.parse::<u16>())
+        .transpose()?
+        .unwrap_or(17363);
+    if args.next().is_some() {
+        return Err("Unexpected argument".into());
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let host = listener.local_addr()?.to_string();
+    let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut programs = BTreeMap::new();
+    for (id, private, predict) in [
+        ("lunch_poll", false, true),
+        ("fabrichat", false, false),
+        ("topics", false, false),
+        ("home", true, false),
+    ] {
+        let plan = serde_json::from_slice(&std::fs::read(
+            core.join("workloads").join(id).join("plan.json"),
+        )?)?;
+        programs.insert(
+            id.to_owned(),
+            Program::load(plan, private, predict).map_err(|e| format!("Invalid {id} plan: {e}"))?,
+        );
+    }
+    let db = Store::open(&file, programs).map_err(|f| f.message)?;
+    let client = core.join("../row-client");
+    let mut assets = BTreeMap::new();
+    for (route, file, mime) in [
+        ("/", "index.html", "text/html; charset=utf-8"),
+        ("/app.js", "app.js", "text/javascript"),
+        ("/style.css", "style.css", "text/css"),
+        ("/wasm-worker.js", "wasm-worker.js", "text/javascript"),
+    ] {
+        assets.insert(route.to_owned(), (mime, std::fs::read(client.join(file))?));
+    }
+    let wasm = core.join("target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm");
+    assets.insert(
+        "/core.wasm".to_owned(),
+        ("application/wasm", std::fs::read(wasm)?),
+    );
+    let app = App {
+        db: Arc::new(Mutex::new(db)),
+        changes: Arc::new(Subscribers::default()),
+        assets: Arc::new(assets),
+        host: host.clone(),
+        cookie_name: format!("cf_row_session_{}", listener.local_addr()?.port()),
+    };
+    let routes = Router::new()
+        .route("/api/session", get(session))
+        .route("/api/view", get(view))
+        .route("/api/event", post(commit))
+        .route("/api/changes", get(changes))
+        .route("/plans/{file}", get(plan))
+        .fallback(get(asset))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), same_origin))
+        .with_state(app);
+    println!("Compiled row server listening on http://{host}/");
+    axum::serve(listener, routes).await?;
+    Ok(())
+}

@@ -1,0 +1,70 @@
+# Compiled row workload fixtures
+
+The native evaluator consumes each trusted `plan.json` as data. Initialization
+applies its embedded public synthetic seed through the evaluator. Home profile,
+room settings, and room chat instances are actor-scoped. Use synthetic values
+throughout this service, including actor-scoped settings. Roles stand for local
+fixture grants. They do not establish real grants, clearance, or profile links.
+
+| Plan         | Seed                                            | Executable behavior                                                                                                                                                                                                                                                                                           |
+| ------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lunch_poll` | Ten options, no participants or votes           | Writer joins as their authenticated actor. For a joined actor, a vote is keyed by actor and option. A different color replaces it. The same color removes it. Every viewer gets the same three-color tally and their own marks. The native ranking sorts by red ascending, green descending, then seed order. |
+| `fabrichat`  | One empty room                                  | Writers send a message with an engine-derived ID and can reply to an existing root in that room. Readers get the same authored rows in submission order.                                                                                                                                                      |
+| `home`       | The General room, no profile or room selections | A writer edits their own profile, creates personal rooms, and selects a room in their directory. The shared `general` selection names the default FabriChat fixture. A created room opens an actor-scoped FabriChat instance.                                                                                 |
+| `topics`     | Empty board with last number zero               | Writers file topics with a nonblank trimmed title. The counter and topic advance together. The latest 50 filings use descending number order. A topic author can add an explicit, idempotent reference between distinct topics on this public board.                                                          |
+
+## Verification
+
+Run from the repository root:
+
+```sh
+cargo build --locked --manifest-path runtime/core/Cargo.toml -p commonfabric-core-engine
+deno run --frozen --allow-read=runtime/core/workloads \
+  --allow-run=runtime/core/target/debug/commonfabric-core-engine \
+  runtime/core/workloads/check-native.ts \
+  runtime/core/target/debug/commonfabric-core-engine
+```
+
+The checker drives the native plan evaluator as two writers and a reader. The
+Lunch Poll participants join in the checker, so a fresh store has no preset
+roster or marks. The checker maintains a fresh trusted snapshot per fixture by
+applying only the returned native patches. Its assertions cover visible results
+and explicit event refusal. The separate
+[HTTP acceptance test](../server/tests/http_acceptance.py) drives the native
+server and verifies readback after a SQLite reopen.
+
+## Scope relative to the original patterns
+
+- [Lunch Poll](../../../patterns/apps/lunch-poll/main.tsx) joins by a verified,
+  resolved profile. It uses a shared clock and day-specific vote rules. This
+  fixture uses the authenticated actor as a stand-in for a fixed profile and a
+  single fixed day. Daily rollover, profile lookup and badges, host claims,
+  option changes, administrative reset, visits, and legacy votes are outside the
+  fixture.
+- [FabriChat](../../../patterns/system/fabrichat/room.tsx) has profile and
+  room-specific authorization, distinct room types, thread windows, quotes,
+  files, reactions, badges, profile switching, edits, and deletion. This fixture
+  exercises an append-only single room with flat replies. It projects root and
+  reply rows together and carries the root ID for the browser to present thread
+  membership. The engine derives the row key from the authenticated actor and
+  the request ID. The root supplied in a reply must already name a root in that
+  room.
+- [Home](../../../patterns/system/home/home.tsx) provisions private spaces and
+  resolves protected profile links through host mechanisms. The fixture scopes
+  editable profile scalars, a personal room directory, and the selected room by
+  the current actor. The host checks the room against that directory before
+  opening an actor-scoped Chat store. This local route binding covers personal
+  rooms in the fixture. Production provisioning and membership changes require
+  their own authority.
+- [Topics](../../../patterns/apps/topics/main.tsx) maintains a numbered member
+  index and orders cards by activity. This fixture has only filing activity in
+  its board sort, and can show same-board reference edges between public topic
+  IDs. [Production backlinks](../../../patterns/apps/topics/topic.tsx) carry
+  links and require the original read and policy semantics. Replies, private
+  backlinks, mentions in prose, retractions, and production policy enforcement
+  are outside this fixture.
+
+These fixtures exercise plan execution and user-visible behavior on small
+synthetic stores. Qualification for the reference benchmarks requires the
+documented authorization, durability, sizes and endpoint conditions in
+[Module 01](../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md).

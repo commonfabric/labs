@@ -1,0 +1,203 @@
+"""Check four workload plans through the loopback HTTP server and reopened SQLite."""
+
+import argparse
+import concurrent.futures
+from contextlib import contextmanager
+import http.client
+import json
+from pathlib import Path
+import selectors
+import subprocess
+import tempfile
+import threading
+import uuid
+
+
+@contextmanager
+def running_server(binary, database, port=0):
+    with subprocess.Popen(
+        [binary, database, str(port)], stdout=subprocess.PIPE, text=True
+    ) as child:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ)
+                assert ready.select(timeout=10), "Server startup did not complete"
+            line = child.stdout.readline().strip()
+            prefix = "Compiled row server listening on http://127.0.0.1:"
+            assert line.startswith(prefix), line
+            yield int(line.removeprefix(prefix).rstrip("/"))
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
+def call(port, route, cookie=None, body=None, *, status=200, headers=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        headers = dict(headers or {})
+        if cookie:
+            headers["Cookie"] = cookie
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        connection.request(
+            "GET" if body is None else "POST",
+            route,
+            json.dumps(body) if body is not None else None,
+            headers,
+        )
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        assert response.status == status, (route, response.status, result)
+        return result, response.getheader("Set-Cookie")
+    finally:
+        connection.close()
+
+
+class Actor:
+    def __init__(self, port):
+        self.port = port
+        reply, cookie = call(port, "/api/session")
+        self.id = reply["actor"]["id"]
+        self.cookie = cookie.split(";")[0]
+
+    def event(self, workload, action, args, *, instance=None, event_id=None, status=200):
+        payload = {
+            "id": event_id or str(uuid.uuid4()),
+            "workload": workload,
+            "action": action,
+            "args": args,
+        }
+        if instance:
+            payload["instance"] = instance
+        reply, _ = call(self.port, "/api/event", self.cookie, payload, status=status)
+        assert reply["ok"] == (status == 200), reply
+        return reply
+
+    def view(self, workload, *, instance=None, status=200):
+        route = f"/api/view?workload={workload}"
+        if instance:
+            route += f"&instance={instance}"
+        reply, _ = call(self.port, route, self.cookie, status=status)
+        assert reply["ok"] == (status == 200), reply
+        assert ("prediction" in reply) == (workload == "lunch_poll" and status == 200)
+        return reply.get("view")
+
+
+def check(binary):
+    with tempfile.TemporaryDirectory(prefix="compiled-row-http-") as scratch:
+        database = Path(scratch, "rows.sqlite")
+        with running_server(binary, database) as port:
+            call(port, "/api/view?workload=home", status=401)
+            a, b = Actor(port), Actor(port)
+            assert a.id != b.id
+            with running_server(binary, Path(scratch, "other.sqlite")) as other_port:
+                other = Actor(other_port)
+                assert a.cookie.split("=", 1)[0] != other.cookie.split("=", 1)[0]
+                identity, _ = call(port, "/api/session", f"{a.cookie}; {other.cookie}")
+                assert identity["actor"]["id"] == a.id
+            call(
+                port,
+                "/api/view?workload=home",
+                a.cookie,
+                status=403,
+                headers={"Origin": "https://outside.invalid"},
+            )
+
+            for actor, name in [(a, "Ada"), (b, "Bea")]:
+                actor.event("lunch_poll", "join", {"name": name})
+            vote_id = str(uuid.uuid4())
+            vote = {"optionId": "noodles", "color": "yellow"}
+            receipt = a.event("lunch_poll", "cast", vote, event_id=vote_id)
+            assert a.event("lunch_poll", "cast", vote, event_id=vote_id) == receipt
+            a.event(
+                "lunch_poll", "cast", {**vote, "color": "red"},
+                event_id=vote_id, status=409,
+            )
+            assert len(a.view("lunch_poll")["ranking"]) == 10
+            assert a.view("lunch_poll")["ownVotes"] == [vote]
+            assert b.view("lunch_poll")["ownVotes"] == []
+            assert b.view("lunch_poll")["tallies"]["yellow"] == [
+                {"key": "noodles", "count": 1}
+            ]
+
+            profile = {"name": "Ada", "bio": "Synthetic profile"}
+            a.event("home", "editProfile", profile)
+            r1, r2 = str(uuid.uuid4()), str(uuid.uuid4())
+            for title, room in [("Design", r1), ("Engineering", r2)]:
+                a.event("home", "addRoom", {"title": title}, event_id=room)
+            a.event("home", "activateRoom", {"roomId": r1})
+            home = a.view("home")
+            assert home["profile"] == profile
+            assert home["activeRoom"] == r1
+            assert {room["$key"] for room in home["privateRooms"]} == {r1, r2}
+            assert b.view("home")["privateRooms"] == []
+            assert b.view("home")["profile"] is None
+            b.view("fabrichat", instance=r1, status=404)
+            b.event("fabrichat", "send", {"text": "Refused"}, instance=r1, status=404)
+            send_id = str(uuid.uuid4())
+            a.event("fabrichat", "send", {"text": "Content"}, instance=r1, event_id=send_id)
+            root, = a.view("fabrichat", instance=r1)["messages"]
+            assert root["issuer"] == a.id
+            assert json.loads(root["$key"]) == [a.id, send_id]
+            a.event(
+                "fabrichat", "reply", {"text": "Thread", "rootId": root["$key"]},
+                instance=r1,
+            )
+            messages = a.view("fabrichat", instance=r1)["messages"]
+            assert [row["replyTo"] for row in messages] == ["", root["$key"]]
+            assert a.view("fabrichat", instance=r2)["messages"] == []
+            assert a.view("fabrichat")["messages"] == []
+
+            # Both HTTP clients start before either waits for a reply.
+            ready = threading.Barrier(2, timeout=5)
+
+            def file(actor, title, body):
+                ready.wait()
+                return actor.event("topics", "file", {"title": title, "body": body})
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                opening = pool.submit(file, a, "Opening", "  Text  ")
+                another = pool.submit(file, b, "Another", "")
+                assert opening.result()["ok"] and another.result()["ok"]
+            board = a.view("topics")["topics"]
+            assert [item["number"] for item in board] == [2, 1]
+            assert board == b.view("topics")["topics"]
+            by_title = {item["title"]: item for item in board}
+            assert by_title["Opening"]["body"] == "  Text  "
+            reference = {
+                "sourceId": by_title["Opening"]["$key"],
+                "targetId": by_title["Another"]["$key"],
+            }
+            b.event("topics", "addReference", reference, status=422)
+            a.event("topics", "addReference", reference)
+            assert b.view("topics")["references"] == [reference]
+
+        with running_server(binary, database, port):
+            assert a.event("lunch_poll", "cast", vote, event_id=vote_id) == receipt
+            assert a.view("lunch_poll")["ownVotes"] == [vote]
+            assert a.view("home") == home
+            assert a.view("fabrichat", instance=r1)["messages"] == messages
+            assert b.view("topics")["topics"] == board
+            assert b.view("topics")["references"] == [reference]
+            a.event("lunch_poll", "cast", vote)
+            assert a.view("lunch_poll")["ownVotes"] == []
+            assert b.view("lunch_poll")["tallies"]["yellow"] == []
+
+    print("Passed HTTP and SQLite restart checks for Lunch Poll, FabriChat, Home, and Topics")
+
+
+if __name__ == "__main__":
+    core = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "executable",
+        type=Path,
+        nargs="?",
+        default=core / "target/release/commonfabric-row-server",
+    )
+    check(parser.parse_args().executable.resolve())

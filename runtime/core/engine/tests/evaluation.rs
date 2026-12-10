@@ -1,0 +1,135 @@
+use commonfabric_core_engine::{CompiledPlan, evaluate};
+use serde_json::{Value, json};
+
+fn plan() -> Value {
+    json!({
+        "tables": {
+            "notes": {"fields":{"issuer":"string", "body":"string", "rank":"integer"},
+                      "write":"issuer", "read":"issuer"},
+            "items":{"fields":{"label":"string", "score":"integer"},"write":"owner"}
+        },
+        "initial": {"items":{"a":{"label":"green","score":4},
+                             "b":{"label":"green","score":2},
+                             "c":{"label":"red","score":2}}},
+        "events": {
+            "write": [{
+                "op":"put","table":"notes",
+                "key":{"$":"key","parts":[{"$":"actor"},{"$":"eventId"}]},
+                "fields":{"body":{"$":"trim","value":{"$":"arg","name":"body"}},"rank":1}
+            }],
+            "unsafeDelete": [{
+                "op":"delete","table":"notes","key":{"$":"arg","name":"key"}
+            }],
+            "atomicFailure": [
+                {"op":"put","table":"items","key":"new","fields":{"label":"green","score":12}},
+                {"op":"require","test":false}
+            ]
+        },
+        "view":{
+            "notes":{"$":"rows","table":"notes","project":["$key","body","issuer"]},
+            "groups":{"$":"groupCount","rows":{"$":"rows","table":"items"},"field":"label"},
+            "ranked":{"$":"sort","sort":[{"field":"score","desc":true}],"rows":{
+                "$":"map","rows":{"$":"rows","table":"items"},"value":{
+                    "score":{"$":"item","field":"score"},"id":{"$":"item","field":"$key"}
+                }
+            }}
+        }
+    })
+}
+
+fn request(op: &str, plan: Value, snapshot: Value, actor: &str, role: &str) -> Value {
+    json!({
+        "op": op, "plan":plan,"snapshot":snapshot,
+        "actor":{"id":actor,"role":role}
+    })
+}
+
+#[test]
+fn initializes_and_orders_projected_rows_and_counts() {
+    let result = evaluate(request("initialize", plan(), json!({}), "ada", "owner"));
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["patches"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        result["view"]["groups"],
+        json!([{"key":"green","count":2},{"key":"red","count":1}])
+    );
+    assert_eq!(
+        result["view"]["ranked"],
+        json!([{"id":"a","score":4},{"id":"b","score":2},{"id":"c","score":2}])
+    );
+}
+
+#[test]
+fn stamps_issuer_and_filters_private_rows() {
+    let mut create = request("event", plan(), json!({}), "ada", "writer");
+    create["event"] = json!("write");
+    create["id"] = json!("id1");
+    create["args"] = json!({"body":" hello ","issuer":"bea"});
+    let reply = evaluate(create);
+    assert_eq!(reply["ok"], true);
+    let key = "[\"ada\",\"id1\"]";
+    let row = json!({"body":"hello","issuer":"ada","rank":1});
+    assert_eq!(
+        reply["patches"],
+        json!([{"table":"notes","key":key,"row":row}])
+    );
+    let snapshot = json!({"notes":{key:row}});
+    let read = evaluate(request("read", plan(), snapshot.clone(), "bea", "writer"));
+    let absent = evaluate(request("read", plan(), json!({}), "bea", "writer"));
+    assert_eq!(read["snapshot"], json!({"items":{}, "notes":{}}));
+    assert_eq!(read, absent);
+    assert_eq!(read["view"]["notes"], json!([]));
+
+    for state in [snapshot, json!({})] {
+        let mut remove = request("event", plan(), state, "bea", "writer");
+        remove["event"] = json!("unsafeDelete");
+        remove["args"] = json!({"key":key});
+        let reply = evaluate(remove);
+        assert_eq!(reply["error"]["code"], "refused");
+        assert!(reply.get("patches").is_none());
+    }
+}
+
+#[test]
+fn refuses_readers_and_discards_earlier_patches_when_event_fails() {
+    for role in ["owner", "writer", "reader"] {
+        let mut dispatch = request("event", plan(), json!({}), "ada", role);
+        dispatch["event"] = json!("atomicFailure");
+        let reply = evaluate(dispatch);
+        assert_eq!(reply["error"]["code"], "refused");
+        assert!(reply.get("patches").is_none());
+        assert!(reply.get("snapshot").is_none());
+    }
+}
+
+#[test]
+fn rejects_invalid_branches_and_issuer_spoofs_before_use() {
+    let mut invalid = plan();
+    invalid["events"]["unused"] = json!([{
+        "op":"if","test":true,"then":[],"else":[{
+            "op":"put","table":"notes","key":"unused","fields":{"issuer":"spoof"}
+        }]
+    }]);
+    let reply = evaluate(request("read", invalid, json!({}), "ada", "owner"));
+    assert_eq!(reply["error"]["code"], "invalid_plan");
+    let mut invalid = plan();
+    invalid["view"]["notes"]["project"] = json!(["unknown"]);
+    let reply = evaluate(request("read", invalid, json!({}), "ada", "owner"));
+    assert_eq!(reply["error"]["code"], "invalid_plan");
+}
+
+#[test]
+fn installs_once_and_matches_one_shot_for_each_actor() {
+    let program = CompiledPlan::compile(plan()).unwrap();
+    assert!(!program.all_rows_visible());
+    let mut open = plan();
+    open["tables"]["notes"]["read"] = json!("all");
+    assert!(CompiledPlan::compile(open).unwrap().all_rows_visible());
+
+    for role in ["owner", "writer", "reader"] {
+        let complete = request("initialize", plan(), json!({}), "ada", role);
+        let mut turn = complete.clone();
+        turn.as_object_mut().unwrap().remove("plan");
+        assert_eq!(program.evaluate(turn), evaluate(complete));
+    }
+}

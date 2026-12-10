@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#152e29">
+    <title>Lunch Poll · Common Fabric</title>
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <a class="brand"
+          href="#lunch_poll"><span class="mark" aria-hidden="true">cf</span><span>Common Fabric</span></a>
+        <nav aria-label="Workspace">
+          <a href="#lunch_poll"
+            data-workload="lunch_poll"><span aria-hidden="true">◈</span>Lunch Poll</a>
+          <a href="#fabrichat"
+            data-workload="fabrichat"><span aria-hidden="true">▤</span>FabriChat</a>
+          <a href="#home"
+            data-workload="home"><span aria-hidden="true">⌂</span>Home</a>
+          <a href="#topics"
+            data-workload="topics"><span aria-hidden="true">▦</span>Topics</a>
+        </nav>
+        <p id="connection" class="connection" role="status">Connecting…</p>
+      </aside>
+      <main id="main">
+        <header class="page-header">
+          <h1 id="title">Lunch Poll</h1>
+          <p id="description"></p>
+        </header>
+        <p id="notice" role="status" hidden></p>
+        <div id="content" aria-busy="true">
+          <p>Loading…</p>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,250 @@
+{
+  "tables": {
+    "numbers": {
+      "fields": {
+        "number": "integer"
+      },
+      "write": "writer",
+      "read": "all"
+    },
+    "topics": {
+      "fields": {
+        "issuer": "string",
+        "number": "integer",
+        "title": "string",
+        "body": "string"
+      },
+      "write": "issuer",
+      "read": "all"
+    },
+    "references": {
+      "fields": {
+        "issuer": "string",
+        "sourceId": "string",
+        "targetId": "string"
+      },
+      "write": "issuer",
+      "read": "all"
+    }
+  },
+  "initial": {
+    "numbers": {
+      "last": {
+        "number": 0
+      }
+    }
+  },
+  "events": {
+    "file": [
+      {
+        "op": "require",
+        "test": {
+          "$": "eq",
+          "left": {
+            "$": "eq",
+            "left": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "title"
+              }
+            },
+            "right": ""
+          },
+          "right": false
+        }
+      },
+      {
+        "op": "put",
+        "table": "topics",
+        "key": {
+          "$": "key",
+          "parts": [
+            {
+              "$": "add",
+              "left": {
+                "$": "get",
+                "table": "numbers",
+                "key": "last",
+                "field": "number"
+              },
+              "right": 1
+            }
+          ]
+        },
+        "fields": {
+          "number": {
+            "$": "add",
+            "left": {
+              "$": "get",
+              "table": "numbers",
+              "key": "last",
+              "field": "number"
+            },
+            "right": 1
+          },
+          "title": {
+            "$": "trim",
+            "value": {
+              "$": "arg",
+              "name": "title"
+            }
+          },
+          "body": {
+            "$": "arg",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "op": "put",
+        "table": "numbers",
+        "key": "last",
+        "fields": {
+          "number": {
+            "$": "add",
+            "left": {
+              "$": "get",
+              "table": "numbers",
+              "key": "last",
+              "field": "number"
+            },
+            "right": 1
+          }
+        }
+      }
+    ],
+    "addReference": [
+      {
+        "op": "require",
+        "test": {
+          "$": "eq",
+          "left": {
+            "$": "get",
+            "table": "topics",
+            "key": {
+              "$": "arg",
+              "name": "sourceId"
+            },
+            "field": "issuer"
+          },
+          "right": {
+            "$": "actor"
+          }
+        }
+      },
+      {
+        "op": "require",
+        "test": {
+          "$": "exists",
+          "table": "topics",
+          "key": {
+            "$": "arg",
+            "name": "targetId"
+          }
+        }
+      },
+      {
+        "op": "require",
+        "test": {
+          "$": "eq",
+          "left": {
+            "$": "eq",
+            "left": {
+              "$": "arg",
+              "name": "sourceId"
+            },
+            "right": {
+              "$": "arg",
+              "name": "targetId"
+            }
+          },
+          "right": false
+        }
+      },
+      {
+        "op": "put",
+        "table": "references",
+        "key": {
+          "$": "key",
+          "parts": [
+            {
+              "$": "arg",
+              "name": "sourceId"
+            },
+            {
+              "$": "arg",
+              "name": "targetId"
+            }
+          ]
+        },
+        "fields": {
+          "sourceId": {
+            "$": "arg",
+            "name": "sourceId"
+          },
+          "targetId": {
+            "$": "arg",
+            "name": "targetId"
+          }
+        },
+        "when": {
+          "$": "eq",
+          "left": {
+            "$": "exists",
+            "table": "references",
+            "key": {
+              "$": "key",
+              "parts": [
+                {
+                  "$": "arg",
+                  "name": "sourceId"
+                },
+                {
+                  "$": "arg",
+                  "name": "targetId"
+                }
+              ]
+            }
+          },
+          "right": false
+        }
+      }
+    ]
+  },
+  "view": {
+    "topics": {
+      "$": "rows",
+      "table": "topics",
+      "project": [
+        "$key",
+        "number",
+        "title",
+        "body"
+      ],
+      "sort": [
+        {
+          "field": "number",
+          "desc": true
+        }
+      ],
+      "limit": 50
+    },
+    "references": {
+      "$": "rows",
+      "table": "references",
+      "project": [
+        "sourceId",
+        "targetId"
+      ],
+      "sort": [
+        {
+          "field": "sourceId"
+        },
+        {
+          "field": "targetId"
+        }
+      ]
+    }
+  }
+}

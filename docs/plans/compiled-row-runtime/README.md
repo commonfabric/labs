@@ -1,6 +1,9 @@
 # Implementation plan: the compiled row runtime
 
-Status: M0 and the independent language survey and authoring types are in progress.
+M0 and the independent language lane are in progress. The
+[local interactive server](../../../runtime/core/server/README.md) runs
+hand-authored plans for four workloads on the shared Rust evaluator. The
+[milestone gates](#milestones) still require their specified evidence.
 
 This plan builds what
 [the compiled row runtime specification](../../specs/compiled-row-runtime/README.md)

@@ -1,5 +1,8 @@
 # Compiled row runtime workspace
 
+To try Lunch Poll, FabriChat, Home, and Topics locally, follow the
+[interactive server guide](server/README.md).
+
 Run the Rust lane commands from this directory. Rustup reads the exact compiler
 version, target, and components from `rust-toolchain.toml`.
 
@@ -7,11 +10,12 @@ version, target, and components from `rust-toolchain.toml`.
 python3 check-test-catalog.py
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+cargo clippy --locked --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
 cargo build --workspace --locked
 cargo test --workspace --locked
-cargo test --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --lib
+cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --test evaluation
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --release
+node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm
 bash check-wasm-size.sh
 ```
 
@@ -44,7 +48,50 @@ bytes for the shell assets, session data, templates, and rows delivered on the
 same path. The remaining transfer budget and bytes determine a possible core
 allowance for each workload. Use the tighter case when proposing a ceiling.
 
-The owner must agree to the measured allowance before engine code starts. Once
-that happens, record the agreed ceiling and set the gate to that number. The
-gate measures the module with `gzip -n -9`. Verify on-wire compression against
-the same sample build when the host ships it.
+The scaffold guard is provisional for local engine development. Record an
+owner-approved ceiling after the reference measurements are available. The gate
+measures the module with `gzip -n -9`. Verify on-wire compression against the
+same sample build when the host ships it.
+
+## Evaluator
+
+The engine accepts a trusted plan, one workload snapshot, and the actor that the
+host has authenticated and authorized for that workload. The host supplies the
+per-actor dispatch ID `id` and persists successful authoritative patches in
+order in a single transaction. It keeps the full snapshot and patches on the
+authority side. The reply's `snapshot` includes only rows readable by the actor.
+Deliver it only to that actor. Each declared table has an entry, even when the
+actor sees no rows. Views and snapshots are separate reply fields.
+
+`commonfabric-core-engine` accepts one JSON request per input line. The browser
+WebAssembly module evaluates the same request using the same Rust library.
+Requests support `initialize`, `read`, and `event`. `initialize` returns the
+plan's initial snapshot as patches and requires an owner and empty state. Use
+host storage to track whether initialization has run. `event` takes an event
+name and a dictionary of arguments. Evaluating an event returns patches only if
+all its mutations and its resulting view succeed.
+
+The hand-authored plan declares typed row tables, initial rows, event mutation
+lists, and a view expression. The evaluator compiles these expressions and
+mutations into typed operations. Verification checks every event branch,
+declared table and field reference, supported operator, and operator shape. The
+server installs a verified plan once and reuses it across requests. Value types
+are checked when applying mutations. The evaluator uses deterministic key
+ordering to break query sort ties. It supports direct lookup, equality filters,
+projection, sorting, limits, mapping, grouped counts, and integer aggregates.
+Table policies use trusted owner/writer roles, actor-keyed rows, or issuer-bound
+rows. The engine stamps the issuer for an issuer-bound put. A private issuer row
+uses a composite key whose first part is the actor ID. Host authentication,
+workload membership, and dispatch deduplication belong to the authority. This
+subset exercises row policy and relational execution. Full CFC verification,
+authorization across linked spaces, compiler lowering, and incremental indexing
+are outside this evaluator.
+
+The browser interface exports `memory`, `alloc(len)`, `evaluate(ptr, len)`, and
+`dealloc(ptr, len)`. Supply UTF-8 JSON through an input buffer from `alloc`.
+`evaluate` consumes the input and returns the reply address in the upper 32 bits
+and byte length in the lower 32 bits. Read and release the reply before the next
+evaluation. A zero result reports a buffer protocol error. The browser can pass
+a plan by itself to `install(ptr, len)` and then use
+`evaluate_prepared(ptr, len)` for requests that omit the plan. A failed
+installation clears the instance’s prepared plan.

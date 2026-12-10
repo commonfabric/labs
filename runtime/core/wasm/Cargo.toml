@@ -6,3 +6,7 @@ publish = false
 
 [lib]
 crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+commonfabric-core-engine = { path = "../engine" }
+serde_json = "1"
