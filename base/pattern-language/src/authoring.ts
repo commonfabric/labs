@@ -51,8 +51,9 @@ export interface Writable<T> {
 }
 
 type OptionalCreationFields<Row> = {
-  [Key in keyof Row]-?: typeof defaultValue extends keyof Row[Key] ? Key
-    : undefined extends Row[Key] ? Key
+  [Key in keyof Row]-?: undefined extends Row[Key] ? Key
+    : [NonNullable<Row[Key]>] extends [never] ? never
+    : typeof defaultValue extends keyof NonNullable<Row[Key]> ? Key
     : never;
 }[keyof Row];
 
