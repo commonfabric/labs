@@ -27,15 +27,16 @@ API_URL=http://localhost:17360/ \
 PORT_OFFSET=9360 ./scripts/stop-local-dev.sh
 ```
 
-The proxy binds the published memory port during the run. That published origin
-matters because the development shell otherwise uses the direct Toolshed URL
-baked into its build. The driver checks the server-execution setting and CFC
-posture at `/api/meta` and the live serving loop at `/api/health/stats`. It
-probes the ACL with a nonmember identity and checks the poll's SQLite file. It
-arms a browser listener for the author's trusted click and records when each
-page's DOM contains the expected winner, tally, and vote. The captured times
-bracket the browser's DOM update. The driver does not measure compositor
-presentation.
+The proxy accepts the shell navigation during untimed setup and the browsers'
+Memory connections throughout the run. Gesture timing begins with all three
+pages open. The deployment must publish the proxy as its Memory origin because
+the development shell otherwise uses the direct Toolshed URL baked into its
+build. The driver checks the server-execution setting and CFC posture at
+`/api/meta` and the live serving loop at `/api/health/stats`. It probes the ACL
+with a nonmember identity and checks the poll's SQLite file. It arms a browser
+listener for the author's trusted click and records when each page's DOM
+contains the expected winner, tally, and vote. The captured times bracket the
+browser's DOM update. The driver does not measure compositor presentation.
 
 The author and both remote viewers start authenticated with the seeded poll on
 screen. One pair exercises the workflow and emits counts and raw samples. Counts
