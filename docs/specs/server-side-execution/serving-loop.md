@@ -879,7 +879,10 @@ it holds through two things: each space's owner, and the lease.
   route, so everything that activates a space reaches its owner, a space is
   served only by its owner, and two processes never contend for one space. The
   route never moves a space between running processes: a change to
-  the set of processes behind it drains and restarts them all. With the lease
+  the set of processes behind it drains and restarts them all. A space its
+  owner records as held by their own toolshed is reached there instead of
+  through the route, for reads alone
+  ([below](#a-space-held-by-the-owners-own-toolshed)). With the lease
   in memory, nothing stored stops an old owner from serving a space a new owner
   starts to serve, so this is what the invariant rests on across processes.
 - Each memory server keeps a map from space to holder in memory, and no more
@@ -1134,6 +1137,56 @@ successor tenure could have it admitted.
 
 The serving loop does all of this. A cross-space replica's session is revoked
 with the reason `deleted` as every session on the space is.
+
+### A space held by the owner's own toolshed
+
+A user may keep some of their spaces on a toolshed of their own, outside the
+deployment: one with a store of its own, which the deployment's route does not
+reach. That toolshed counts the deployment's serving identities as peers that
+only read (memory-v2
+[04-protocol.md §4.3.13](../memory-v2/04-protocol.md)). A serving loop reads
+such a space at that toolshed, and writes nothing into it.
+
+- **The record.** The user records where each such space is held in their home
+  space's space cell, the document at (space = the user's DID, cause = the
+  user's DID), under `spaceHolders`: a map from the space's DID to
+  `{ address }`, the toolshed's HTTP or HTTPS origin. Fields the record does
+  not define are ignored. Whoever the home's access list lets write may write
+  it: the user, and code running as the user.
+- **Whose record counts.** At the start of each tenure, before anything runs,
+  the serving runtime reads the record in the home of its space's owner, the
+  owner the space's access list resolves (`resolveSpaceOwner`). It reads no
+  other home, so a record in someone else's home redirects nothing of this
+  space's. A tenure whose space has no owner, or whose owner's record cannot be
+  read, reads none, and its reads go where they would without one. A change to
+  the record takes effect at the space's next tenure.
+- **What the deployment allows.** `SERVER_EXECUTION_HOLDER_ORIGINS` lists the
+  origins a record may name, each exact or with a first label of `*`; unset, no
+  record is read. A recorded space at an origin the list does not allow is not
+  read anywhere: its session's open fails with that reason, and nothing dials
+  the route for it instead. The setting requires owner routing.
+- **Reads.** Every session the serving runtime opens in a recorded space,
+  other than in the space it serves, dials the holder instead of the route,
+  once, signed as the serving identity with `actingAs: "space-owner"`, as a
+  routed session opens. Cell reads, watches and SQLite queries ride that
+  session, a query carrying its reader as any served foreign query does
+  ([sqlite-builtin 04](../sqlite-builtin/04-server-execution-and-transactions.md)).
+  A holder that cannot be reached fails the open, and a query on it fails with
+  that reason. A cell read stays absent, which a pattern cannot tell from an
+  empty document.
+- **No writes, no store.** The tenure's routed scope refuses every foreign
+  wave batch, event append and access-list change into a recorded space, as an
+  owner's `refused` answer, before it leaves the process; neither the holder
+  nor the route is sent one. Since no session in a recorded space reaches the
+  route, the deployment creates no store for it, and the holder refuses a peer
+  that only reads an open of a space it does not hold.
+- **What this does not do.** It writes nothing into such a space, reads no
+  scoped instance there (the grant-scoped read of
+  [protocol.md §2](protocol.md) resolves on the reading process's own server),
+  serves no social space a member reads through another member's record, and
+  leaves the route and the memory router as they are. The route with a
+  registry of holders is the end state, and replaces only how the address is
+  found.
 
 ## 3. The loop, normatively
 
