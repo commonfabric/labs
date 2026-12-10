@@ -17,7 +17,8 @@ export type BrowsingAgentRole =
   | "logged-in"
   | "reader"
   | "checker"
-  | "consent-checker";
+  | "consent-checker"
+  | "finder";
 
 /**
  * The steps of an action on a locked-down session, in the order they run;
@@ -123,8 +124,79 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
   refusedAt?: BrowsingActionStep;
 }
 
+/**
+ * A source a need's search did not ask, by the id the command host gives it:
+ * one the person switched off, or one the person never connected.
+ */
+export interface BrowsingSourceLeftOut {
+  source: string;
+  reason: "switched-off" | "not-connected";
+}
+
+/**
+ * Why a need has no outcome. Before any search: the run had released its last
+ * value to the task (`count`), or the need had no basis (`no-basis`). Of the
+ * search: it did not complete (`search-failed`), nothing was found and a
+ * source that was asked was not read (`source-unanswered`) or none was
+ * (`source-unread`), the command host refused it
+ * (`search-refused`) or had no source to search (`no-source`), a hit carried
+ * no label (`unlabeled-hit`), or a hit was not the person's alone
+ * (`not-the-persons-alone`).
+ */
+export type BrowsingNeedReason =
+  | "count"
+  | "no-basis"
+  | "search-failed"
+  | "source-unanswered"
+  | "source-unread"
+  | "search-refused"
+  | "no-source"
+  | "unlabeled-hit"
+  | "not-the-persons-alone";
+
+/**
+ * A need an agent stated: what it asked for of the person's, in what form, at
+ * what precision, to where, and for what stated reason, and whether a value
+ * was released for it.
+ */
+export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
+  type: "need";
+
+  /**
+   * The need as code checked it: the agent's words, and its schema with only
+   * what code validates.
+   */
+  need: unknown;
+
+  /**
+   * `released` and `none` are the outcomes of a need whose search answered
+   * with the person's own data. `refused` is a need that code or the command
+   * host refused, and `failed` one whose search did not complete; `reason`
+   * says which.
+   */
+  outcome: "released" | "none" | "refused" | "failed";
+
+  /** Why a need was refused or failed. */
+  reason?: BrowsingNeedReason;
+
+  /**
+   * For `none`, the sources of the person's that the search did not ask,
+   * because the person switched them off or never connected them. Absent
+   * where there are none.
+   */
+  leftOut?: BrowsingSourceLeftOut[];
+
+  /**
+   * For a release, its evidence: `NeedReleased` or `ReleaseDecided`, with
+   * `Generalized`, and `NeedConsented` where the consent checker assessed the
+   * need. Each is bound to the value by its digest and holds no value.
+   */
+  evidence?: unknown[];
+}
+
 /** One receipt. */
 export type BrowsingReceipt =
   | BrowsingSubagentReceipt
   | BrowsingAnswerReceipt
-  | BrowsingActionReceipt;
+  | BrowsingActionReceipt
+  | BrowsingNeedReceipt;

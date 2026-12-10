@@ -15,45 +15,59 @@ import {
 } from "./tiles/ci-duration.ts";
 import { labsCiTrust, cfsCiTrust, weaverCiTrust } from "./tiles/ci-trust.ts";
 import { ciHealth } from "./tiles/ci-health.ts";
-import { coverageDebt } from "./tiles/coverage-debt.ts";
+import { cfsCoverageDebt, labsCoverageDebt } from "./tiles/coverage-debt.ts";
 import { dau } from "./tiles/dau.ts";
 import { discordOnline } from "./tiles/discord-online.ts";
 import { gcpSpend } from "./tiles/gcp-spend.ts";
 import { githubCiSpend } from "./tiles/github-ci-spend.ts";
 import { githubMembers } from "./tiles/github-members.ts";
 import { modelSpend } from "./tiles/model-spend.ts";
+import { placeholder } from "./tiles/placeholder.ts";
 import { prodErrors } from "./tiles/prod-errors.ts";
 import { prodUptime } from "./tiles/prod-uptime.ts";
 import { recentCommits } from "./tiles/recent-commits.ts";
-import { testFlakes } from "./tiles/test-flakes.ts";
-import { testSelection } from "./tiles/test-selection.ts";
+import {
+  cfsSelectionTiles,
+  labsSelectionTiles,
+} from "./tiles/test-selection.ts";
 
-/** Tiles in grid order, followed by full-width tiles in display order. */
+/**
+ * Tiles in grid order, followed by full-width tiles in display order. The
+ * grid is laid out for four tiles across. Down its first five rows, the
+ * second column holds labs' tiles and the third cfs'. The fourth holds
+ * weaver's, then the placeholder, then production's. The first holds what
+ * spans repositories, with the spend at its foot.
+ */
 export const TILES: Tile[] = [
   ciHealth,
   labsCiTrust,
   cfsCiTrust,
   weaverCiTrust,
 
-  testFlakes,
+  keyBenchmarks,
   labsCiDuration,
   cfsCiDuration,
   weaverCiDuration,
 
-  testSelection,
-  coverageDebt,
   benchmark,
-  keyBenchmarks,
+  labsSelectionTiles.flakes,
+  cfsSelectionTiles.flakes,
+  placeholder,
 
+  githubCiSpend,
+  labsSelectionTiles.selection,
+  cfsSelectionTiles.selection,
   prodUptime,
+
+  gcpSpend,
+  labsCoverageDebt,
+  cfsCoverageDebt,
   prodErrors,
-  dau,
-  discordOnline,
 
   modelSpend,
-  gcpSpend,
-  githubCiSpend,
+  dau,
   githubMembers,
+  discordOnline,
 
   recentCommits,
 ];

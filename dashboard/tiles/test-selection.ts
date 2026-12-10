@@ -30,11 +30,12 @@
 import type { Manifest } from "@commonfabric/test-support/records";
 
 import { maxOf } from "@commonfabric/collections/math";
-import type { FlakyFixes } from "../flaky-fixes.ts";
+import { CFS_DATASET, type CiDataset, LABS_DATASET } from "../config.ts";
+import { FlakyFixes } from "../flaky-fixes.ts";
 import { compactSpan, groupDigits } from "../lib.ts";
 import {
   collectSelectionTile,
-  sharedTestSelection,
+  makeTestSelectionSource,
   type TestSelectionSource,
 } from "../test-selection-history.ts";
 import {
@@ -45,49 +46,56 @@ import {
   selectedSeconds,
   shareLabel,
 } from "../test-selection-manifest.ts";
+import { publisherActivity } from "../test-selection-activity.ts";
+import { makeTestFlakes } from "./test-flakes.ts";
 import {
   HEALTH_SECTION_ID,
-  TEST_SELECTION_PATH,
+  testSelectionPath,
   testSelectionResponse,
 } from "../test-selection-page.ts";
-import { REPO } from "../config.ts";
-import { publisherRunning } from "../test-selection-activity.ts";
-import type { Status, Tile, TileView } from "../types.ts";
+import type { Ctx, Status, Tile, TileView } from "../types.ts";
 
 /** Hours before a manifest is stale enough to say so. */
 export const MANIFEST_STALE_HOURS = 8;
 
-/** Builds the tile against a data source and a clock. */
+/**
+ * Builds `dataset`'s tile against a source of its manifests, the marks of its
+ * fixed tests, the reader of its publisher's activity, and a clock.
+ */
 export function makeTestSelection(
+  dataset: CiDataset,
   options: {
-    source?: TestSelectionSource;
-    fixes?: FlakyFixes;
+    source: TestSelectionSource;
+    fixes: FlakyFixes;
+    activity?: (ctx: Ctx) => Promise<boolean | undefined>;
     now?: () => number;
-  } = {},
+  },
 ): Tile {
-  const source = options.source ?? sharedTestSelection;
+  const { source, fixes } = options;
+  const path = testSelectionPath(dataset);
   return {
-    label: "test selection",
-    repo: REPO,
+    label: `${dataset.name} selection`,
+    repo: dataset.repo,
     intervalMs: MANIFEST_SHARE_MS,
     routes: [{
-      path: TEST_SELECTION_PATH,
+      path,
       handler: () =>
-        testSelectionResponse(source.latest, options.now, options.fixes),
+        testSelectionResponse(dataset, source.latest, fixes, options.now),
       live: true,
     }],
-    collectActivity: publisherRunning,
+    collectActivity: options.activity,
     collect: (_ctx, publish) =>
       collectSelectionTile(
         source,
         "selected",
-        (manifest) => selectionView(manifest, options.now),
+        (manifest) => selectionView(path, manifest, options.now),
         publish,
       ),
   };
 }
 
 function selectionView(
+  path: string,
   manifest: Manifest | undefined,
   clock?: () => number,
 ): TileView {
@@ -142,11 +150,33 @@ function selectionView(
     aside: stale
       ? `<span class="hfacet" title="${badge}">${badge}</span>`
       : undefined,
-    href: broken > 0
-      ? `${TEST_SELECTION_PATH}#${HEALTH_SECTION_ID}`
-      : TEST_SELECTION_PATH,
+    href: broken > 0 ? `${path}#${HEALTH_SECTION_ID}` : path,
     hint: "lanes ↗",
   };
 }
 
-export const testSelection = makeTestSelection();
+/**
+ * Builds `dataset`'s flaky tests and test selection tiles over one source of
+ * its manifests, one set of the marks of its fixed tests, and one reader of
+ * its publisher's activity, so that the two tiles, the page, and the routes
+ * report on one manifest and fetch it and the activity once.
+ */
+export function selectionTiles(
+  dataset: CiDataset,
+): { flakes: Tile; selection: Tile } {
+  const shared = {
+    source: makeTestSelectionSource(dataset),
+    fixes: new FlakyFixes(dataset),
+    activity: publisherActivity(dataset),
+  };
+  return {
+    flakes: makeTestFlakes(dataset, shared),
+    selection: makeTestSelection(dataset, shared),
+  };
+}
+
+/** Labs' two selection tiles. */
+export const labsSelectionTiles = selectionTiles(LABS_DATASET);
+
+/** Cfs' two selection tiles. */
+export const cfsSelectionTiles = selectionTiles(CFS_DATASET);

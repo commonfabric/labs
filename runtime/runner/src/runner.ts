@@ -222,6 +222,10 @@ import {
   type PreparedSourceUpdate,
 } from "./pattern-manager.ts";
 import {
+  pieceSourceTransitions,
+  type SuccessionTransition,
+} from "./succession-replay.ts";
+import {
   isCellResultForDereferencing,
   snapshotQueryResult,
 } from "./query-result-proxy.ts";
@@ -336,6 +340,8 @@ import {
   type TrustSnapshot,
 } from "./cfc/types.ts";
 import {
+  MODULE_SUCCESSION_MOVES,
+  MODULE_SUCCESSION_RULES,
   type ModuleDelegationMap,
   prepareSourceClosureVerification,
   readVerifiedSourceClosure,
@@ -2338,6 +2344,25 @@ export interface PieceSourceDelegations {
     identity: string;
     predecessors: { identity: string; at: number[]; terminal: number[] }[];
   }[];
+
+  /**
+   * The revision of the succession rules (`MODULE_SUCCESSION_RULES`) under
+   * which `edges` hold every earlier source update of the piece re-derived:
+   * the revision of the runtime whose source update wrote the member, carried
+   * unchanged by any other transition. Absent where no source update by a
+   * runtime that records it has written the member since, or where the one
+   * that did lacked a closure the replay needed, so the next one re-derives
+   * them (`succession-replay.ts`).
+   */
+  successionRules?: number;
+
+  /**
+   * How many pattern moves the table of that runtime recorded
+   * (`MODULE_SUCCESSION_MOVES`), written and carried with `successionRules`.
+   * A runtime whose table records more re-derives the earlier source updates
+   * again.
+   */
+  successionMoves?: number;
 }
 
 export interface PieceSourceSnapshot {
@@ -9560,7 +9585,7 @@ export class Runner {
     this.#collectResumeOwnedCells(
       pattern,
       cell,
-      [],
+      undefined,
       new Set(),
       readTx,
       instances,
@@ -9576,8 +9601,7 @@ export class Runner {
       let owesSeed = false;
       let startsApart = false;
       for (const descriptor of owner.derivedInternalCells ?? []) {
-        const link = getDerivedInternalCell(ownerCell, descriptor)
-          .getAsNormalizedFullLink();
+        const link = getDerivedInternalCellLink(ownerCell, descriptor);
         const record = presyncNamed &&
           ownedCellRecordSuffices(link, ownerScope);
         if (present(link, record)) continue;
@@ -12510,7 +12534,10 @@ export class Runner {
   ): Promise<void> {
     if (!this.#runtime.servingPosture) return;
     const manager = this.#runtime.storageManager;
-    if (!manager.loadsSettled || !manager.pendingLoadAddresses) return;
+    if (
+      !manager.loadsSettled ||
+      (!manager.pendingLoadGeneration && !manager.pendingLoadAddresses)
+    ) return;
     const awaited = new Set<string>();
     const readIdentity = identity ?? this.#runtime.scopeKeyIdentity;
     type PlanRead = {
@@ -12575,20 +12602,29 @@ export class Runner {
           ]);
         }
         logger.time(readStart, "start", "resumeCrossSpaceRead");
-        const pending = manager.pendingLoadAddresses();
-        if (pending.length === 0) continue;
+        const pending = manager.pendingLoadGeneration === undefined
+          ? manager.pendingLoadAddresses?.()
+          : undefined;
+        if ((pending?.length ?? manager.pendingLoadCount?.()) === 0) continue;
         const readKeys = new Set<string>();
-        for (const read of getTransactionReadActivities(readTx)) {
+        for (const activity of getTransactionReadActivities(readTx)) {
           if (
-            read.scopeKey !== undefined ||
-            canResolveScopeKey(read.scope, readIdentity)
+            activity.scopeKey !== undefined ||
+            canResolveScopeKey(activity.scope, readIdentity)
           ) {
-            readKeys.add(entityKey(read, readIdentity));
+            const key = entityKey(activity, readIdentity);
+            if (!awaited.has(key)) readKeys.add(key);
           }
         }
-        const planKeys = pending
-          .map((address) => entityKey(address, this.#runtime.scopeKeyIdentity))
-          .filter((key) => readKeys.has(key) && !awaited.has(key));
+        // A plan can read several paths in one document. Look up the load
+        // once per document, independently of other pieces' pending loads.
+        const planKeys = pending === undefined
+          ? [...readKeys].filter((key) =>
+            manager.pendingLoadGeneration?.(key) !== undefined
+          )
+          : pending.map((address) =>
+            entityKey(address, this.#runtime.scopeKeyIdentity)
+          ).filter((key) => readKeys.has(key));
         if (planKeys.length === 0) continue;
         for (const key of planKeys) keys.add(key);
         next.push(read);
@@ -13143,8 +13179,8 @@ export class Runner {
 
   /**
    * Walks the pattern tree — this pattern and every nested sub-pattern — and
-   * collects each one's owned (derived internal) cells into `out`, so the
-   * resume pre-sync pulls them before instantiation reads them. A sub-pattern
+   * collects each one's owned cells into `out` for the resume pre-sync.
+   * A caller that needs just the instances omits `out`. A sub-pattern
    * node's result cell is the cell reserved by the node's resolved output spot,
    * the same `resultFor` identity `instantiatePatternNode()` mints; deriving
    * owned cells from it matches what the child's setup will use. The `seen` set
@@ -13155,7 +13191,7 @@ export class Runner {
   #collectResumeOwnedCells(
     pattern: Pattern,
     resultCell: Cell<any>,
-    out: Cell<any>[],
+    out: Cell<any>[] | undefined,
     seen: Set<string>,
     tx: IExtendedStorageTransaction,
     // Every (pattern, result cell) the walk visits, for the pre-sync's
@@ -13181,8 +13217,10 @@ export class Runner {
     const argumentLink = getMetaLink(resultCell, "argument") ??
       this.#resumeArgumentStandIn(link.space, argumentInputs);
 
-    for (const descriptor of pattern.derivedInternalCells ?? []) {
-      out.push(getDerivedInternalCell(resultCell, descriptor));
+    if (out !== undefined) {
+      for (const descriptor of pattern.derivedInternalCells ?? []) {
+        out.push(getDerivedInternalCell(resultCell, descriptor));
+      }
     }
 
     for (const [nodeIndex, node] of pattern.nodes.entries()) {
@@ -13407,7 +13445,7 @@ export class Runner {
     this.#collectResumeOwnedCells(
       pattern,
       rootCell,
-      [],
+      undefined,
       new Set(),
       readTx,
       instances,
@@ -13419,8 +13457,10 @@ export class Runner {
       const ownerScope = instance.resultCell.getAsNormalizedFullLink().scope;
       let owesSeed = false;
       for (const descriptor of instance.pattern.derivedInternalCells ?? []) {
-        const derived = getDerivedInternalCell(instance.resultCell, descriptor);
-        const derivedLink = derived.getAsNormalizedFullLink();
+        const derivedLink = getDerivedInternalCellLink(
+          instance.resultCell,
+          descriptor,
+        );
         // A demander without a session owes no session instance.
         if (
           !ownedCellOwesSeed(derivedLink, ownerScope) ||
@@ -13437,7 +13477,10 @@ export class Runner {
         ) {
           // The store may hold a value the replica has not loaded; the
           // probe after the load reads what arrived.
-          await this.#syncFamilyCell(derived, identity);
+          await this.#syncFamilyCell(
+            this.#runtime.getCellFromLink(derivedLink),
+            identity,
+          );
           if (!isCurrent()) return false;
           readTx = this.#familyReadTx(identity);
           if (this.#instanceHoldsDefault(readTx, derivedLink)) continue;
@@ -18892,28 +18935,47 @@ export function getPieceSourceDelegations(
 
 /**
  * What the piece's `pieceSourceDelegations` member records for
- * `patternIdentity`, both fields, for a transition that records the member:
- * empty when the member is absent, names another pattern, or either field
- * is malformed, but in every case read at the piece's history length.
+ * `patternIdentity`, for a transition that records the member: empty when
+ * the member is absent, names another pattern, or its `delegations` or
+ * `edges` are malformed, and without succession rules where those are; in
+ * every case read at the piece's history length, with the history's
+ * transitions (`pieceSourceTransitions()`).
  */
 export function getPieceSourceRecord(
   resultCell: Cell<unknown>,
   patternIdentity: string,
 ): PieceSourceRecord {
   let position = 0;
+  let transitions: SuccessionTransition[] = [];
   try {
+    const history = getPieceSourceRevisions(resultCell);
     // One past the history's length, so that a piece with no history yet
     // still records at a position above 0.
-    position = getPieceSourceRevisions(resultCell).length + 1;
+    position = history.length + 1;
+    transitions = pieceSourceTransitions(history);
   } catch {
     // An invalid history admits no stamp; the transition reports it.
   }
   const raw = pieceSourceDelegationsFor(resultCell, patternIdentity);
   const delegations = pieceSourceDelegationEntries(raw?.delegations);
   const edges = pieceSourceStampedEdges(raw?.edges, position);
-  return delegations === undefined || edges === undefined
-    ? emptyPieceSourceRecord(position)
-    : { delegations, edges, position };
+  if (delegations === undefined || edges === undefined) {
+    return emptyPieceSourceRecord(position, transitions);
+  }
+  const rules = raw?.successionRules;
+  const moves = raw?.successionMoves;
+  return {
+    delegations,
+    edges,
+    position,
+    ...(transitions.length === 0 ? {} : { transitions }),
+    ...(Number.isSafeInteger(rules) && (rules as number) > 0
+      ? { successionRules: rules as number }
+      : {}),
+    ...(Number.isSafeInteger(moves) && (moves as number) >= 0
+      ? { successionMoves: moves as number }
+      : {}),
+  };
 }
 
 /**
@@ -19577,7 +19639,11 @@ export function applyPieceSourceTransition(
   // are and closes the next pattern's modules over them, on this trusted
   // path: a module the next pattern keeps or brings back gets what the
   // piece's history granted it, and a new module gets nothing.
-  let next: { delegations: ModuleDelegationMap; edges: StampedEdges };
+  let next: {
+    delegations: ModuleDelegationMap;
+    edges: StampedEdges;
+    rederived?: boolean;
+  };
   if (options.sourceUpdate !== undefined) {
     // A backstop: every transition appends a revision, so the snapshot check
     // above refuses one that came between preparing and here. This refuses a
@@ -19610,13 +19676,35 @@ export function applyPieceSourceTransition(
       edges: recorded.edges,
     };
   }
+  // A source update re-derived the piece's earlier ones under this runtime's
+  // rules and table of moves, unless the member said they already had been,
+  // and derived its own under them, so it records this runtime's rules and
+  // moves, unless a closure it needed was not at hand. Any other transition
+  // derives nothing, and carries what the member records.
+  const succession = next.rederived === true
+    ? {
+      successionRules: MODULE_SUCCESSION_RULES,
+      successionMoves: MODULE_SUCCESSION_MOVES,
+    }
+    : {
+      ...(recorded.successionRules === undefined
+        ? {}
+        : { successionRules: recorded.successionRules }),
+      ...(recorded.successionMoves === undefined
+        ? {}
+        : { successionMoves: recorded.successionMoves }),
+    };
   candidate.setMetaRaw(
     "pieceSourceDelegations",
-    next.delegations.size === 0 && next.edges.size === 0 ? undefined : {
-      identity: nextPattern.identity,
-      delegations: pieceSourceDelegationList(next.delegations),
-      edges: pieceSourceStampedEdgeList(next.edges),
-    },
+    next.delegations.size === 0 && next.edges.size === 0 &&
+      Object.keys(succession).length === 0
+      ? undefined
+      : {
+        identity: nextPattern.identity,
+        delegations: pieceSourceDelegationList(next.delegations),
+        edges: pieceSourceStampedEdgeList(next.edges),
+        ...succession,
+      },
     rawMetaWriteAuthorization,
   );
   if (needsBaseline && transition.baseline.kind === "retain") {

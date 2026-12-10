@@ -5,7 +5,7 @@
  */
 
 import { expect } from "@std/expect";
-import { stub } from "@std/testing/mock";
+import { spy, stub } from "@std/testing/mock";
 
 import { Identity } from "@commonfabric/identity";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
@@ -187,6 +187,31 @@ describe("runner resume cross-space pre-sync", () => {
 
   it("awaits the loads a plan's read kicks where the server reports no crossings", async () => {
     const { link, leafId } = await authoredParent();
+    using _unreported = stub(servingManager, "followsCrossings", () => false);
+    using settles = recordSettles();
+    using listings = spy(servingManager, "pendingLoadAddresses");
+
+    expect(await resume(link)).toBe("n:Ada");
+    expect(settles.keys.some((key) => key.endsWith(`/${leafId}`))).toBe(true);
+
+    // Looking up this plan's loads costs the same with other pieces loading.
+    expect(listings.calls.length).toBe(0);
+  });
+
+  it("awaits the far document when the provider only lists pending loads", async () => {
+    const { link, leafId } = await authoredParent();
+    serving.storageManager.pendingLoadGeneration = undefined;
+    using _unreported = stub(servingManager, "followsCrossings", () => false);
+    using settles = recordSettles();
+
+    expect(await resume(link)).toBe("n:Ada");
+    expect(settles.keys.some((key) => key.endsWith(`/${leafId}`))).toBe(true);
+  });
+
+  it("awaits the far document when the provider only looks up loads by key", async () => {
+    const { link, leafId } = await authoredParent();
+    serving.storageManager.pendingLoadAddresses = undefined;
+    serving.storageManager.pendingLoadCount = undefined;
     using _unreported = stub(servingManager, "followsCrossings", () => false);
     using settles = recordSettles();
 

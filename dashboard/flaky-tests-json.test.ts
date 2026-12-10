@@ -17,11 +17,13 @@ import {
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
-  FLAKY_TESTS_JSON_PATH,
+  flakyTestsJsonPath,
   flakyTestsJson,
 } from "./flaky-tests-json.ts";
 import type { TestSelectionSource } from "./test-selection-history.ts";
 import { makeTestFlakes } from "./tiles/test-flakes.ts";
+import { LABS_DATASET } from "./config.ts";
+import { FlakyFixes } from "./flaky-fixes.ts";
 
 const NOW = Date.parse("2026-08-20T04:00:00.000Z");
 
@@ -86,14 +88,14 @@ function reading(read: () => Promise<Manifest | undefined>): TestSelectionSource
 
 /** The response the flaky tests tile's route gives for `source`. */
 function served(source: TestSelectionSource): Promise<Response> {
-  const route = makeTestFlakes({ source, now: () => NOW }).routes?.find((
+  const route = makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source, now: () => NOW }).routes?.find((
     held,
-  ) => held.path === FLAKY_TESTS_JSON_PATH);
+  ) => held.path === flakyTestsJsonPath(LABS_DATASET));
   if (route === undefined) throw new Error("the tile serves no flaky.json");
   return Promise.resolve(
     route.handler(
-      new Request(`http://dashboard${FLAKY_TESTS_JSON_PATH}`),
-      new URL(`http://dashboard${FLAKY_TESTS_JSON_PATH}`),
+      new Request(`http://dashboard${flakyTestsJsonPath(LABS_DATASET)}`),
+      new URL(`http://dashboard${flakyTestsJsonPath(LABS_DATASET)}`),
     ),
   );
 }
@@ -101,7 +103,7 @@ function served(source: TestSelectionSource): Promise<Response> {
 describe("flaky-tests-json", () => {
   describe("flakyTestsJson()", () => {
     it("reports each test held back with the figures the page shows", () => {
-      const body = flakyTestsJson(heldBack(), NOW, "owner/repo");
+      const body = flakyTestsJson({ ...LABS_DATASET, repo: "owner/repo" }, heldBack(), NOW);
       expect(body).toMatchObject({
         generatedAt: "2026-08-20T04:00:00.000Z",
         manifest: {
@@ -131,17 +133,17 @@ describe("flaky-tests-json", () => {
       // about when the test last failed, which is not that it never has.
       const manifest = heldBack();
       delete manifest.entries[0]!.lastFailure;
-      expect(flakyTestsJson(manifest, NOW).tests[0]!.lastFailure).toBeNull();
+      expect(flakyTestsJson(LABS_DATASET, manifest, NOW).tests[0]!.lastFailure).toBeNull();
     });
 
     it("leaves out a test that disagreed without being held back", () => {
-      const body = flakyTestsJson(heldBack(), NOW);
+      const body = flakyTestsJson(LABS_DATASET, heldBack(), NOW);
       expect(JSON.stringify(body)).not.toContain("space > writes");
       expect(body.tests.length).toBe(1);
     });
 
     it("lists the runs each disagreement was seen across, newest first", () => {
-      const body = flakyTestsJson(heldBack(), NOW, "owner/repo");
+      const body = flakyTestsJson({ ...LABS_DATASET, repo: "owner/repo" }, heldBack(), NOW);
       expect(body.tests[0]!.disagreements).toEqual([
         {
           day: "2026-08-19",
@@ -182,6 +184,7 @@ describe("flaky-tests-json", () => {
 
     it("reads the window and threshold from the manifest's dials", () => {
       const body = flakyTestsJson(
+        LABS_DATASET,
         heldBack({
           dials: { FLAKE_WINDOW_DAYS: 30, FLAKE_EXCLUSION_RATE: 0.01 },
         }),
@@ -193,7 +196,7 @@ describe("flaky-tests-json", () => {
     });
 
     it("gives nulls for a held-back test the corpus does not hold", () => {
-      const body = flakyTestsJson(heldBack({ entries: [] }), NOW);
+      const body = flakyTestsJson(LABS_DATASET, heldBack({ entries: [] }), NOW);
       expect(body.tests).toEqual([{
         kind: "integration",
         member: "shell",
@@ -213,7 +216,7 @@ describe("flaky-tests-json", () => {
     });
 
     it("reports no manifest and no tests for a store holding none", () => {
-      expect(flakyTestsJson(undefined, NOW)).toEqual({
+      expect(flakyTestsJson(LABS_DATASET, undefined, NOW)).toEqual({
         generatedAt: "2026-08-20T04:00:00.000Z",
         marking: expect.any(String),
         manifest: null,

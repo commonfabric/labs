@@ -44,6 +44,7 @@ was last checked against the code.
 | [`pieceCreatorRecord`](#piececreatorrecord) | `EXPERIMENTAL_PIECE_CREATOR_RECORD` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | on | Bernhard Seefeld (2026-11-01) | graduate once the ruling that binds an update-added owner field to the piece's creator merges, then delete the flag | implemented, on by default |
 | [`cfcCommittedSubjectCandidates`](#cfccommittedsubjectcandidates) | `EXPERIMENTAL_CFC_COMMITTED_SUBJECT_CANDIDATES` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | on | alex-claude (2026-11-26) | graduate once [specs pull request 110](https://github.com/commonfabric/specs/pull/110) merges and the kernel is re-derived at the reconciled pin, then delete the flag | implemented, on by default |
 | [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | on | alex-claude (2026-11-25) | graduate once specs pull requests 87, 112 and 111 merge, then delete the flag; releases nothing against a store that does not enforce access lists | implemented, on by default |
+| [`cfcLabelTableEnvelopes`](#cfclabeltableenvelopes) | `EXPERIMENTAL_CFC_LABEL_TABLE_ENVELOPES` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `cfcContentAddressedLabels` | off | Bernhard Seefeld (2026-12-08) | turn on once every deployed reader reads version 3, then delete the flag | implemented, off by default |
 | [`instanceNames`](#instancenames) | `RuntimeOptions.experimental` only (mapped `null` in the canonical env registry); the shell adopts it from its deployment | off | Dan Bornstein (2026-10-23) | make it reachable on servers, turn deployments' posture on, turn it on, then delete the flag and the positional compile of `const`-bound instances | implemented, off by default, with a runtime whose naming mode differs from its space's refused that space; must not turn on before deployments' posture names instances |
 | [`connectionAuth`](#connectionauth) | Memory hello capability | advertised by a host that verifies `connection.auth`; toolshed does under `sharedMemoryConnection` | Bernhard Seefeld (2026-09-29) | retain as protocol negotiation until signed `session.open` retires | optional capability |
 | [`sessionOpenProofs`](#sessionopenproofs) | Memory hello capability; toolshed withholds it under `MEMORY_ACL_DELEGATIONS=false` or `0` | on | Robin McCollum (2026-10-26) | retain as protocol negotiation while deployments may contain servers that admit no chain | implemented end to end and on by default; a profile space owns itself and its owner's runtime presents the chain Home records |
@@ -53,7 +54,7 @@ was last checked against the code.
 | [`cfcWriteFloor`](#cfcwritefloor)                                           | `RuntimeOptions.cfcWriteFloor`                                                                                                                  | `enforce`                                                                            | Bernhard Seefeld (#4479)                              | move toward `enforce`                                                                                                                                                                                                             | implemented, on by default at `enforce`                                         |
 | [`cfcTriggerReadGating`](#cfctriggerreadgating)                             | `RuntimeOptions.cfcTriggerReadGating`                                                                                                           | `true`                                                                               | Bernhard Seefeld (#4488)                              | move toward `true`                                                                                                                                                                                                                | implemented, on by default                                                      |
 | [`cfcDecomposedEnvelopes`](#cfcdecomposedenvelopes)                         | `RuntimeOptions.cfcDecomposedEnvelopes`                                                                                                         | `false`                                                                              | Robin McCollum (CT-2062)                              | move toward `true` once every deployed reader resolves the references a stored root carries                                                                                                                                      | implemented, off by default                                                     |
-| [`cfcContentAddressedLabels`](#cfccontentaddressedlabels)                   | `RuntimeOptions.cfcContentAddressedLabels`                                                                                                      | `true`                                                                               | Bernhard Seefeld                                      | retire the dial once the default has soaked, so version 2 is the only spelling the persist path writes                                                                                                                           | implemented, on by default                                                      |
+| [`cfcContentAddressedLabels`](#cfccontentaddressedlabels)                   | `RuntimeOptions.cfcContentAddressedLabels`                                                                                                      | `true`                                                                               | Bernhard Seefeld                                      | retire the dial once the default has soaked, so the persist path no longer writes version 1                                                                                                                           | implemented, on by default                                                      |
 | [`cfcPolicyEvaluation`](#cfcpolicyevaluation)                               | `RuntimeOptions.cfcPolicyEvaluation`                                                                                                            | `enforce`                                                                            | Bernhard Seefeld (#4566)                              | move toward `enforce`                                                                                                                                                                                                             | implemented, on by default at `enforce`                                         |
 | [`cfcDeclaredMonotonicity`](#cfcdeclaredmonotonicity)                       | `RuntimeOptions.cfcDeclaredMonotonicity`                                                                                                        | `observe`                                                                            | Bernhard Seefeld (#4647)                              | `observe` first, then `enforce` (must soak before the §8.12.7 route 2b event ships)                                                                                                                                               | implemented, on by default at `observe`                                         |
 | [`cfcPrefixProvenanceStats`](#cfcprefixprovenancestats)                     | `RuntimeOptions.cfcPrefixProvenanceStats` (per-deployment; not env-wired)                                                                       | `false`                                                                              | Bernhard Seefeld (#4623)                              | stays a measurement opt-in; fold in or remove after Stage 0                                                                                                                                                                       | implemented, off by default, measurement only                                   |
@@ -1251,6 +1252,75 @@ holds the measurements and the conditions for revisiting.
   and the transaction dial. The substitution in `prepare.ts` stays, with its
   store-enforcement condition.
 
+### `cfcLabelTableEnvelopes`
+
+- **Toggle via.** `EXPERIMENTAL_CFC_LABEL_TABLE_ENVELOPES` environment
+  variable (through the canonical env registry) or
+  `RuntimeOptions.experimental.cfcLabelTableEnvelopes`. The shell adopts it
+  from its deployment, and it is server-authoritative in
+  `EXPERIMENTAL_FLAG_AUTHORITY`: which envelope version a deployment's spaces
+  hold is the deployment's decision, since every reader of those spaces has
+  to read it. The Runtime hands each transaction it creates the flag
+  (`setCfcLabelTableEnvelopes` in `#newTransaction`, in
+  [`runtime/runner/src/runtime.ts`](../../runtime/runner/src/runtime.ts)). It
+  has effect only beside
+  [`cfcContentAddressedLabels`](#cfccontentaddressedlabels): a transaction
+  that writes version 1 writes version 1 whatever this flag says.
+- **Added by.** Bernhard Seefeld, 2026-12-08.
+- **Purpose.** When on, the envelope persist path stores version-3 envelopes
+  where it would store version 2. The label map of a version-3 envelope is a
+  tree that holds each label once, under a name its content gives it, and
+  each entry as a row in nested records that follow the entries' paths
+  ([`docs/specs/cfc-stored-envelope.md`](../specs/cfc-stored-envelope.md),
+  "The tree form"). A version-3 envelope resolves to the entries its
+  version-2 spelling holds, in the same order, so no label, no read and no
+  CFC decision differs; what differs is the bytes a document's envelope takes
+  in the store and in each of its revisions. With the flag on, a stored
+  envelope of version 1 or 2 is rewritten in version 3 on its document's next
+  persist even when its labels are unchanged, which is how a store moves over
+  without a data migration. A persist over a stored version-3 envelope writes
+  the labels, rows and nodes that differ and leaves the rest of the tree as
+  the store holds it, and its commit carries a read of each row it writes, so
+  two writers of one row conflict and two writers of different rows of one
+  document both keep their rows ("Changing a tree in place" in the same
+  document). That holds for rows written by member. Where those writes
+  would take more than 4,096 characters, and more than the whole of the
+  rows, the persist writes `labelMap/rows` whole, which conflicts with
+  every other writer of a row. A persist that changes the envelope's
+  `schemaHash` or `stampPlacement` conflicts with every other writer of the
+  envelope. A persist by member adds labels and removes none, so where it would
+  leave more than 16 labels that no row names, and more than the labels in
+  use, it writes the envelope whole, which holds the labels in use alone
+  and conflicts in the same way.
+  With the flag off, a stored version 3 is left as it is by a write that
+  derives the same schema and labels and does not add
+  `stampPlacement: "committed"` to it, and is otherwise written in the
+  version `cfcContentAddressedLabels` selects.
+- **Current default and planned end state.** Off. On by default once every
+  deployed reader reads version 3, and then the spelling the persist path
+  writes wherever it writes version 2 today.
+- **Status on 2026-12-08.** Implemented, off by default. Every reader in the
+  tree interprets version 3: the runner's metadata reader, the memory
+  engine's commit and anchor readers, cf-harness's space-label reader, and
+  `cf inspect`. A build without those readers fails closed on a version-3
+  envelope and has no setting that changes that, so a deployment turns the
+  flag on only when no such build reads its spaces. The memory connection's
+  label tables share labels and paths across the envelopes of one message
+  for versions 1 and 2, and pass a version-3 label map through as stored, so
+  an inline label crosses once for each document that holds it rather than
+  once for the message. The write path is covered by
+  `runtime/runner/test/cfc-content-addressed-labels.test.ts`, the writes of
+  changed members and their conflicts by
+  `runtime/runner/test/cfc-label-tree-member-writes.test.ts`, the plumbing by
+  `runtime/runner/test/experimental-options.test.ts` and
+  `runtime/runner/test/deployment-meta.test.ts`.
+- **Path to removal.** Turn the default on once deployed readers read
+  version 3, let it soak, then remove the env mapping, the runtime option and
+  its authority and shell-source entries, the default, and the transaction
+  dial. The persist path then writes version 3 wherever it writes version 2
+  today: where `cfcContentAddressedLabels` is on while that dial exists, and
+  everywhere once it retires.
+
 ### `instanceNames`
 
 - **Toggle via.** `RuntimeOptions.experimental.instanceNames` only. It is
@@ -1635,21 +1705,27 @@ the per-epic implementation notes).
   exceeds the inline limit, so every envelope carrying the same label
   shares one document per space
   (`docs/specs/content-addressed-cfc-labels.md`). Off stores version 1,
-  every label inline. Reading resolves either version to the same
-  metadata, space-first with content verification and the realm's label
-  registry supplying what the space does not hold, and fails closed on a
-  reference nothing backs; the storage commit boundary refuses a commit
-  whose envelope references a label document it neither includes nor the
-  space stores. With the flag on, a stored version-1 envelope is rewritten
-  in version 2 on its next persist even when its labels are unchanged,
-  which is how a store migrates without a data migration; with it off, a
-  stored version 2 is left as it is.
+  every label inline. Reading resolves a stored envelope of version 1, 2
+  or 3 to the same metadata, space-first with content verification and the
+  realm's label registry supplying what the space does not hold, and fails
+  closed on a reference nothing backs; the storage commit boundary refuses
+  a commit whose envelope references a label document it neither includes
+  nor the space stores. With the flag on, a stored version-1 envelope is
+  rewritten in version 2 on its next persist even when its labels are
+  unchanged, which is how a store migrates without a data migration; with
+  it off, a stored version 2 is left as it is. A stored version-3 envelope
+  (`docs/specs/cfc-stored-envelope.md`, "The tree form") is left as it is
+  under either setting. A stored envelope is left as it is only by a write
+  that derives the same schema and labels and does not add
+  `stampPlacement: "committed"` to it: a write that changes either, or adds
+  that member, writes the envelope in the version this flag and
+  [`cfcLabelTableEnvelopes`](#cfclabeltableenvelopes) select.
 - **Current default and planned end state.** `true` by default
   (`RUNTIME_CFC_DIAL_DEFAULTS` in `runtime/runner/src/cfc/posture-report.ts`;
   no preset pins it). A transaction no runtime configured keeps the version-1
   floor. Version-1 envelopes remain readable indefinitely.
-- **Status on 2026-11-23.** Implemented, on by default. Every reader in the
-  tree interprets version 2: the runner's metadata reader, the memory
+- **Status on 2026-12-09.** Implemented, on by default. Every reader in the
+  tree interprets versions 2 and 3: the runner's metadata reader, the memory
   engine's commit and anchor readers, cf-harness's space-label reader, and
   `cf inspect`. A reader built before 2026-09-15 fails closed on a version-2
   envelope and has no setting that changes that, so while one shares a
@@ -1660,7 +1736,9 @@ the per-epic implementation notes).
   `false`, and a host that constructs its own `Runtime` passes
   `cfcContentAddressedLabels: false`.
 - **Path to removal.** Once the default has soaked, the dial retires and
-  version 2 becomes the only spelling the persist path emits.
+  the persist path no longer writes version 1. It then writes version 2, or
+  version 3 where [`cfcLabelTableEnvelopes`](#cfclabeltableenvelopes) is on
+  or has itself been removed.
 
 ### `cfcPolicyEvaluation`
 

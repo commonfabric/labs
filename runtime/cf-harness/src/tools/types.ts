@@ -450,6 +450,12 @@ export interface HarnessToolRun {
    */
   answerSchema?: TypedAnswerSchema;
 
+  /**
+   * The JSON Schema of the answer a finder owes, which takes the place of
+   * {@link answerSchema} for it.
+   */
+  answerJsonSchema?: JSONSchema;
+
   /** The subagent profiles the run may delegate to. */
   subagentProfiles?: readonly HarnessSubagentProfile[];
 }

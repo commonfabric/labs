@@ -25,16 +25,18 @@ import {
   selectedSeconds,
   selectedShare,
   shareLabel,
-  TEST_SELECTION_PREFIX,
+  selectionPrefix,
 } from "./test-selection-manifest.ts";
 import { manifestPrefix } from "../tasks/test-selection/store.ts";
 import type { TestSelectionSource } from "./test-selection-history.ts";
 import { makeTestFlakes } from "./tiles/test-flakes.ts";
 import { makeTestSelection } from "./tiles/test-selection.ts";
-import { HEALTH_SECTION_ID, TEST_SELECTION_PATH } from "./test-selection-page.ts";
+import { HEALTH_SECTION_ID, testSelectionPath } from "./test-selection-page.ts";
 import type { Ctx } from "./types.ts";
+import { LABS_DATASET } from "./config.ts";
+import { FlakyFixes } from "./flaky-fixes.ts";
 
-const PREFIX = TEST_SELECTION_PREFIX.replace(/\/$/, "");
+const PREFIX = selectionPrefix(LABS_DATASET).replace(/\/$/, "");
 
 /**
  * A store answering one listing and the objects it named. Bodies are the
@@ -70,26 +72,22 @@ test("generatedAtOf reads the time out of a manifest's name", () => {
 test("newestManifest takes the newest object under the prefix", async () => {
   const older = sampleManifest({ generatedAt: "2026-08-20T00:00:00.000Z" });
   const newer = sampleManifest({ generatedAt: "2026-08-20T04:00:00.000Z" });
-  const found = await newestManifest({
-    fetchImpl: storeOf({
+  const found = await newestManifest(LABS_DATASET, storeOf({
       [`${PREFIX}/manifest-2026-08-20T00:00:00.000Z-a.json.gz`]:
         serializeManifest(older),
       [`${PREFIX}/manifest-2026-08-20T04:00:00.000Z-b.json.gz`]:
         serializeManifest(newer),
-    }),
-  });
+    }));
   assertEquals(found?.generatedAt, "2026-08-20T04:00:00.000Z");
 });
 
 test("newestManifest reports a body that is not a manifest", async () => {
   await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: storeOf({
+      newestManifest(LABS_DATASET, storeOf({
           [`${PREFIX}/manifest-2026-08-20T04:00:00.000Z-b.json.gz`]:
             "{not a manifest",
-        }),
-      }),
+        })),
     Error,
     "not a manifest",
   );
@@ -107,9 +105,7 @@ test("newestManifest reports a manifest whose lane names a test outside its corp
   const name = `${PREFIX}/manifest-2026-08-20T04:00:00.000Z-b.json.gz`;
   await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: storeOf({ [name]: serializeManifest(manifest) }),
-      }),
+      newestManifest(LABS_DATASET, storeOf({ [name]: serializeManifest(manifest) })),
     Error,
     `manifest ${name}: lane 1 names ${stray}, which the corpus lacks`,
   );
@@ -119,7 +115,7 @@ test("the reader looks where the publisher writes", () => {
   // Two spellings of the area would part company the first time either
   // moved, and what that produces is a reader listing objects that are
   // all refused: a fault where a figure should be.
-  assertEquals(`${manifestPrefix(() => undefined)}/`, TEST_SELECTION_PREFIX);
+  assertEquals(`${manifestPrefix(() => undefined)}/`, selectionPrefix(LABS_DATASET));
 });
 
 test("a version ahead is named even where its shape dropped a field", async () => {
@@ -132,15 +128,13 @@ test("a version ahead is named even where its shape dropped a field", async () =
   const ahead = MANIFEST_SCHEMA_VERSION + 1;
   const error = await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: storeOf({
+      newestManifest(LABS_DATASET, storeOf({
           [name]: JSON.stringify({
             ...sampleManifest({}),
             schema: ahead,
             calibration: { setupCost: {}, suites: {} },
           }),
-        }),
-      }),
+        })),
     ManifestSchemaError,
   );
   assertStringIncludes(error.reason, `schema ${ahead}`);
@@ -154,15 +148,13 @@ test("a broken body of a shape this reader does read is a plain fault", async ()
   const name = `${PREFIX}/manifest-2026-08-20T04:00:00.000Z-a.json.gz`;
   const error = await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: storeOf({
+      newestManifest(LABS_DATASET, storeOf({
           [name]: JSON.stringify({
             ...sampleManifest({}),
             schema: MANIFEST_SCHEMA_VERSION - 1,
             entries: "not a list of entries",
           }),
-        }),
-      }),
+        })),
     Error,
     "not a manifest",
   );
@@ -173,14 +165,12 @@ test("a broken body of this reader's own version is a plain fault", async () => 
   const name = `${PREFIX}/manifest-2026-08-20T04:00:00.000Z-a.json.gz`;
   const error = await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: storeOf({
+      newestManifest(LABS_DATASET, storeOf({
           [name]: JSON.stringify({
             ...sampleManifest({}),
             entries: "not a list of entries",
           }),
-        }),
-      }),
+        })),
     Error,
     "not a manifest",
   );
@@ -192,14 +182,12 @@ test("newestManifest names a version it cannot read", async () => {
   const later = MANIFEST_SCHEMA_VERSION + 1;
   const error = await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: storeOf({
+      newestManifest(LABS_DATASET, storeOf({
           [name]: JSON.stringify({
             ...sampleManifest({}),
             schema: later,
           }),
-        }),
-      }),
+        })),
     ManifestSchemaError,
   );
   assertStringIncludes(error.message, name);
@@ -217,19 +205,19 @@ test("a tile and the page name a schema rather than saying nothing useful", asyn
   };
   for (
     const tile of [
-      makeTestFlakes({ source }),
-      makeTestSelection({ source }),
+      makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }),
+      makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }),
     ]
   ) {
     const view = await tile.collect(CTX);
     assertEquals(view.value, "—");
     assertEquals(view.sub, error.reason);
   }
-  const route = makeTestSelection({ source }).routes?.find((r) =>
-    r.path === TEST_SELECTION_PATH
+  const route = makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).routes?.find((r) =>
+    r.path === testSelectionPath(LABS_DATASET)
   );
   assertExists(route);
-  const url = new URL(`http://dashboard${TEST_SELECTION_PATH}`);
+  const url = new URL(`http://dashboard${testSelectionPath(LABS_DATASET)}`);
   const body = await (await route.handler(new Request(url), url)).text();
   assertStringIncludes(body, error.reason);
   assertEquals(body.includes("temporarily unavailable"), false);
@@ -242,7 +230,7 @@ test("a body that is not an object declares no version", async () => {
   const name = `${PREFIX}/manifest-2026-08-20T04:00:00.000Z-a.json.gz`;
   for (const body of ["null", "42", '"a string"']) {
     const error = await assertRejects(
-      () => newestManifest({ fetchImpl: storeOf({ [name]: body }) }),
+      () => newestManifest(LABS_DATASET, storeOf({ [name]: body })),
       Error,
       "not a manifest",
     );
@@ -260,9 +248,7 @@ test("a version inherited from the prototype is not a declared one", async () =>
   try {
     const error = await assertRejects(
       () =>
-        newestManifest({
-          fetchImpl: storeOf({ [name]: JSON.stringify({ not: "a manifest" }) }),
-        }),
+        newestManifest(LABS_DATASET, storeOf({ [name]: JSON.stringify({ not: "a manifest" }) })),
       Error,
       "not a manifest",
     );
@@ -274,7 +260,7 @@ test("a version inherited from the prototype is not a declared one", async () =>
 });
 
 test("newestManifest reports nothing when the store holds none", async () => {
-  assertEquals(await newestManifest({ fetchImpl: storeOf({}) }), undefined);
+  assertEquals(await newestManifest(LABS_DATASET, storeOf({})), undefined);
 });
 
 /**
@@ -301,11 +287,9 @@ test("newestManifest reports a refused manifest", async () => {
   for (const status of [403, 404, 500]) {
     await assertRejects(
       () =>
-        newestManifest({
-          fetchImpl: storeRefusing(() =>
+        newestManifest(LABS_DATASET, storeRefusing(() =>
             Promise.resolve(new Response("", { status }))
-          ),
-        }),
+          )),
       Error,
       `HTTP ${status}`,
     );
@@ -315,9 +299,7 @@ test("newestManifest reports a refused manifest", async () => {
 test("newestManifest reports a failed read", async () => {
   await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: storeRefusing(() => Promise.reject(new Error("no network"))),
-      }),
+      newestManifest(LABS_DATASET, storeRefusing(() => Promise.reject(new Error("no network")))),
     Error,
     "no network",
   );
@@ -326,10 +308,8 @@ test("newestManifest reports a failed read", async () => {
 test("newestManifest reports an unreachable store", async () => {
   await assertRejects(
     () =>
-      newestManifest({
-        fetchImpl: (() =>
-          Promise.reject(new Error("no network"))) as typeof fetch,
-      }),
+      newestManifest(LABS_DATASET, (() =>
+          Promise.reject(new Error("no network"))) as typeof fetch),
     Error,
     "no network",
   );
@@ -350,7 +330,7 @@ function reading(
       serializeManifest(manifest),
   });
   return {
-    latest: () => newestManifest({ fetchImpl }),
+    latest: () => newestManifest(LABS_DATASET, fetchImpl),
     history: () => Promise.resolve({ samples: [], errors: [] }),
   };
 }
@@ -362,8 +342,8 @@ test("both test tiles are unknown when there is no manifest", async () => {
   };
   for (
     const tile of [
-      makeTestFlakes({ source: empty }),
-      makeTestSelection({ source: empty }),
+      makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source: empty }),
+      makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source: empty }),
     ]
   ) {
     const view = await tile.collect(CTX);
@@ -373,7 +353,7 @@ test("both test tiles are unknown when there is no manifest", async () => {
 });
 
 test("the flake tile is green when nothing is withheld as flaky", async () => {
-  const tile = makeTestFlakes({
+  const tile = makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(sampleManifest()),
     now: () => Date.parse("2026-08-20T00:30:00.000Z"),
   });
@@ -394,7 +374,7 @@ test("the flake tile counts what selection held back, and points at them", async
     entries: [noisy],
     withheld: [{ test: noisy.test, suite: noisy.suite, reason: "flaky" }],
   });
-  const view = await makeTestFlakes({
+  const view = await makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T04:00:00.000Z"),
   }).collect(CTX);
@@ -403,8 +383,8 @@ test("the flake tile counts what selection held back, and points at them", async
   assertEquals(view.sub, `${FLAKE_WINDOW_FALLBACK_DAYS} days of runs · 4h old`);
   // A source with no history adds no chart or test names to the tile.
   assertEquals(view.extra, undefined);
-  assertEquals(view.href, "/test-selection#flaky");
-  assertEquals(view.hint, "flakes ↗ · as JSON at /test-selection/flaky.json");
+  assertEquals(view.href, "/labs/test-selection#flaky");
+  assertEquals(view.hint, "flakes ↗ · as JSON at /labs/test-selection/flaky.json");
 });
 
 test("the selection tile says what share of the corpus's tests and test time would run", async () => {
@@ -422,7 +402,7 @@ test("the selection tile says what share of the corpus's tests and test time wou
       }],
     }],
   });
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
@@ -430,7 +410,7 @@ test("the selection tile says what share of the corpus's tests and test time wou
   assertEquals(view.value, "50%<small> tests · </small>25%<small> time</small>");
   assertEquals(view.valueLabel, "50% of tests, 25% of test time");
   assertEquals(view.sub, "1 of 2 · 30m of 2h");
-  assertEquals(view.href, "/test-selection");
+  assertEquals(view.href, "/labs/test-selection");
   assertEquals(view.hint, "lanes ↗");
 });
 
@@ -483,7 +463,7 @@ test("the selection tile counts a test measured at no cost", async () => {
       batches: [{ suite: free.suite, identities: [JSON.stringify(free.test)] }],
     }],
   });
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
@@ -494,7 +474,7 @@ test("the selection tile counts a test measured at no cost", async () => {
 });
 
 test("the selection tile is unknown for a manifest with no tests", async () => {
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(sampleManifest({ entries: [] })),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
@@ -504,7 +484,7 @@ test("the selection tile is unknown for a manifest with no tests", async () => {
 });
 
 test("the selection tile goes amber once the manifest has gone stale", async () => {
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(sampleManifest()),
     now: () => Date.parse("2026-08-21T04:00:00.000Z"),
   }).collect(CTX);
@@ -535,7 +515,7 @@ test("the selection tile goes red when a lane is past its budget", async () => {
       }],
     }],
   });
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
@@ -559,7 +539,7 @@ test("the selection tile goes amber while a test is too long for any lane", asyn
       batches: [{ suite: other.suite, identities: [JSON.stringify(other.test)] }],
     }],
   });
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
@@ -568,7 +548,7 @@ test("the selection tile goes amber while a test is too long for any lane", asyn
   // the line under it.
   assertEquals(view.value, "50%<small> tests · </small>0.1%<small> time</small>");
   assertEquals(view.sub, "1 test too long for any lane");
-  assertEquals(view.href, TEST_SELECTION_PATH);
+  assertEquals(view.href, testSelectionPath(LABS_DATASET));
   assertEquals(view.hint, "lanes ↗");
 });
 
@@ -582,7 +562,7 @@ test("the selection tile counts every test no lane can hold", async () => {
       { test: heavy("b").test, suite: "cli", cost: 900 },
     ],
   });
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
@@ -602,7 +582,7 @@ test("a lane past its budget outranks the tests no lane can hold", async () => {
       batches: [{ suite: heavy.suite, identities: [JSON.stringify(heavy.test)] }],
     }],
   });
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
@@ -625,18 +605,18 @@ test("the selection tile goes red when the publisher found the cost model broken
       alarms: ["pattern-unit: a lane pays 5m51s before it runs any of it"],
     },
   });
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(manifest),
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
   assertEquals(view.status, "bad");
   // Ahead of the overrun, which a broken model is the likelier cause of.
   assertEquals(view.sub, "cost model broken: 1 alarm");
-  assertEquals(view.href, `${TEST_SELECTION_PATH}#${HEALTH_SECTION_ID}`);
+  assertEquals(view.href, `${testSelectionPath(LABS_DATASET)}#${HEALTH_SECTION_ID}`);
 });
 
 test("the selection tile stays green for a cost model that holds", async () => {
-  const view = await makeTestSelection({
+  const view = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: reading(sampleManifest({
       health: {
         suites: {},
@@ -647,28 +627,28 @@ test("the selection tile stays green for a cost model that holds", async () => {
     now: () => Date.parse("2026-08-20T05:00:00.000Z"),
   }).collect(CTX);
   assertEquals(view.status, "good");
-  assertEquals(view.href, TEST_SELECTION_PATH);
+  assertEquals(view.href, testSelectionPath(LABS_DATASET));
 });
 
 test("the selection tile serves the page both tiles link to", async () => {
-  const tile = makeTestSelection({ source: reading(sampleManifest()) });
-  const route = tile.routes?.find((r) => r.path === TEST_SELECTION_PATH);
+  const tile = makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source: reading(sampleManifest()) });
+  const route = tile.routes?.find((r) => r.path === testSelectionPath(LABS_DATASET));
   assertExists(route);
-  const url = new URL(`http://dashboard${TEST_SELECTION_PATH}`);
+  const url = new URL(`http://dashboard${testSelectionPath(LABS_DATASET)}`);
   const response = await route.handler(new Request(url), url);
   assertEquals(
     response.headers.get("content-type"),
     "text/html; charset=utf-8",
   );
-  assertStringIncludes(await response.text(), "<title>Test selection</title>");
+  assertStringIncludes(await response.text(), "<title>labs test selection</title>");
 });
 
 test("both tiles link into the page the route serves", async () => {
   const source = reading(sampleManifest());
-  const flakes = await makeTestFlakes({ source }).collect(CTX);
-  const selection = await makeTestSelection({ source }).collect(CTX);
-  assertEquals(selection.href, TEST_SELECTION_PATH);
-  assertEquals(flakes.href?.split("#")[0], TEST_SELECTION_PATH);
+  const flakes = await makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX);
+  const selection = await makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source }).collect(CTX);
+  assertEquals(selection.href, testSelectionPath(LABS_DATASET));
+  assertEquals(flakes.href?.split("#")[0], testSelectionPath(LABS_DATASET));
 });
 
 test("a tile lets a store failure through, for the dashboard to gray it", async () => {
@@ -680,8 +660,8 @@ test("a tile lets a store failure through, for the dashboard to gray it", async 
   };
   for (
     const tile of [
-      makeTestFlakes({ source: failing }),
-      makeTestSelection({ source: failing }),
+      makeTestFlakes(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source: failing }),
+      makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET), source: failing }),
     ]
   ) {
     await assertRejects(() => tile.collect(CTX), Error, "no network");
@@ -689,15 +669,15 @@ test("a tile lets a store failure through, for the dashboard to gray it", async 
 });
 
 test("the page says a store could not be read, rather than that it is empty", async () => {
-  const tile = makeTestSelection({
+  const tile = makeTestSelection(LABS_DATASET, { fixes: new FlakyFixes(LABS_DATASET),
     source: {
       latest: () => Promise.reject(new Error("no network")),
       history: () => Promise.reject(new Error("no network")),
     },
   });
-  const route = tile.routes?.find((r) => r.path === TEST_SELECTION_PATH);
+  const route = tile.routes?.find((r) => r.path === testSelectionPath(LABS_DATASET));
   assertExists(route);
-  const url = new URL(`http://dashboard${TEST_SELECTION_PATH}`);
+  const url = new URL(`http://dashboard${testSelectionPath(LABS_DATASET)}`);
   const response = await route.handler(new Request(url), url);
   assertEquals(response.status, 503);
   const body = await response.text();

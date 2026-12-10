@@ -1,12 +1,19 @@
 /**
- * Reading a stored label map in a test. A version-2 envelope holds a label
- * longer than the inline limit as a reference to a `cid:` label document
- * (`docs/specs/content-addressed-cfc-labels.md`), so a test that reads the
- * stored `cfc` member and asserts on a label follows that reference first.
- * Nothing else about an entry changes, so the assertion still reads the
- * stored shape, with no canonicalization or decoding a reader would apply.
+ * Reading a stored label map in a test. A version-2 or version-3 envelope
+ * holds a label longer than the inline limit as a reference to a `cid:`
+ * label document (`docs/specs/content-addressed-cfc-labels.md`), so a test
+ * that reads the stored `cfc` member and asserts on a label follows that
+ * reference first. A version-3 envelope holds its entries as the rows of a
+ * tree (`docs/specs/cfc-stored-envelope.md`), which are read as the entries
+ * they stand for. Nothing else about an entry changes, so the assertion
+ * still reads the stored members, with no canonicalization a reader would
+ * apply.
  */
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import {
+  isResolvableLabelTree,
+  labelTreeEntries,
+} from "@commonfabric/memory/v2/cfc-label-tree";
 import { isCfcLabelReference } from "@commonfabric/memory/v2/cfc-stored-envelope";
 
 /**
@@ -14,6 +21,24 @@ import { isCfcLabelReference } from "@commonfabric/memory/v2/cfc-stored-envelope
  * there is none. A label document holds its label at `value`.
  */
 export type StoredDocumentReader = (id: string) => unknown;
+
+/**
+ * The entries `cfc` stores, each with the members it is stored with: the
+ * list of a version-1 or version-2 label map, or the entries the rows of a
+ * version-3 tree stand for. None when `cfc` holds no label map.
+ */
+const storedEntriesOf = (cfc: unknown): readonly unknown[] => {
+  if (!isObjectNotArray(cfc)) return [];
+  const labelMap = cfc.labelMap;
+  if (cfc.version === 3) {
+    return isResolvableLabelTree(labelMap)
+      ? labelTreeEntries(labelMap, labelMap.labels)
+      : [];
+  }
+  return isObjectNotArray(labelMap) && Array.isArray(labelMap.entries)
+    ? labelMap.entries
+    : [];
+};
 
 /**
  * The entries of the label map `cfc` holds, each with its label as written
@@ -29,16 +54,13 @@ export const storedLabelEntries = <Entry = { label: unknown }>(
   cfc: unknown,
   read: StoredDocumentReader,
 ): Entry[] => {
-  const labelMap = (cfc as { labelMap?: { entries?: unknown } } | undefined)
-    ?.labelMap;
-  const entries = Array.isArray(labelMap?.entries) ? labelMap.entries : [];
-  return entries.map((entry) => {
+  return storedEntriesOf(cfc).map((entry) => {
     const label = (entry as { label?: unknown }).label;
     if (!isCfcLabelReference(label)) return entry as Entry;
     const document = read(label.$ref);
     if (!isObjectNotArray(document) || !("value" in document)) {
       throw new Error(`No label document ${label.$ref} to read`);
     }
-    return { ...entry, label: document.value } as Entry;
+    return { ...(entry as object), label: document.value } as Entry;
   });
 };

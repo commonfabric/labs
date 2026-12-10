@@ -22,7 +22,7 @@ import {
   type TestIdentity,
   testIdentityKey,
 } from "@commonfabric/test-support/records";
-import { REPO } from "./config.ts";
+import { type CiDataset, REPO } from "./config.ts";
 import type { FixState, FixStates, FlakyFixes } from "./flaky-fixes.ts";
 import { collectionSub } from "./test-selection-history.ts";
 import {
@@ -33,19 +33,26 @@ import {
   numberDial,
 } from "./test-selection-manifest.ts";
 
-/** Where the flaky tests are served. */
-export const FLAKY_TESTS_JSON_PATH = "/test-selection/flaky.json";
+/** Where `dataset`'s flaky tests are served. */
+export function flakyTestsJsonPath(dataset: CiDataset): string {
+  return `/${dataset.name}/test-selection/flaky.json`;
+}
 
-/** Where a test is marked as fixed, and where a mark is withdrawn. */
-export const FLAKY_FIXES_PATH = "/test-selection/flaky/fixes";
+/**
+ * Where one of `dataset`'s tests is marked as fixed, and where a mark is
+ * withdrawn.
+ */
+export function flakyFixesPath(dataset: CiDataset): string {
+  return `/${dataset.name}/test-selection/flaky/fixes`;
+}
 
-/** Where a commit is opened on GitHub. */
-export function commitUrl(commit: string, repo = REPO): string {
+/** Where a commit of `repo` is opened on GitHub. */
+export function commitUrl(commit: string, repo: string): string {
   return `https://github.com/${repo}/commit/${encodeURIComponent(commit)}`;
 }
 
-/** Where a job's run attempt is opened on GitHub. */
-export function runUrl(ci: CiJob, repo = REPO): string {
+/** Where a job's run attempt in `repo` is opened on GitHub. */
+export function runUrl(ci: CiJob, repo: string): string {
   return `https://github.com/${repo}/actions/runs/${
     encodeURIComponent(ci.runId)
   }/attempts/${ci.runAttempt}`;
@@ -96,29 +103,32 @@ function namesJson(test: TestIdentity) {
 }
 
 /**
- * What a reader of the tests, who may hold nothing else, is told of marking
- * the ones that have been fixed.
+ * What a reader of `dataset`'s tests, who may hold nothing else, is told of
+ * marking the ones that have been fixed.
  */
-const MARKING = "A test whose `fix.status` is `tentative` is already fixed. " +
-  "Once your fix of a test has merged, send a PUT to " +
-  `${FLAKY_FIXES_PATH} on this host, with the JSON body ` +
-  '{"commit": "<full hash of the commit on main>", "tests": [<entries of ' +
-  "`tests`>]}, so that the dashboard stops asking for it to be fixed. " +
-  '"Marking a flaky test as fixed" in dashboard/README.md of ' +
-  `${REPO} has the details.`;
+function markingOf(dataset: CiDataset): string {
+  return "A test whose `fix.status` is `tentative` is already fixed. " +
+    "Once your fix of a test has merged, send a PUT to " +
+    `${flakyFixesPath(dataset)} on this host, with the JSON body ` +
+    `{"commit": "<full hash of the commit on main of ${dataset.repo}>", ` +
+    '"tests": [<entries of `tests`>]}, so that the dashboard stops asking ' +
+    'for it to be fixed. "Marking a flaky test as fixed" in ' +
+    `dashboard/README.md of ${REPO} has the details.`;
+}
 
 /**
- * The body for one manifest, or for a store holding none, with the fix each
- * test is marked with.
+ * The body for one of `dataset`'s manifests, or for a store holding none,
+ * with the fix each test is marked with.
  */
 export function flakyTestsJson(
+  dataset: CiDataset,
   manifest: Manifest | undefined,
   now: number,
-  repo = REPO,
   fixes: FixStates = new Map(),
 ) {
+  const repo = dataset.repo;
   const generatedAt = new Date(now).toISOString();
-  const marking = MARKING;
+  const marking = markingOf(dataset);
   if (manifest === undefined) {
     return { generatedAt, marking, manifest: null, tests: [] };
   }
@@ -168,6 +178,7 @@ export function flakyTestsJson(
 
 /** Serves the body against the manifest the tiles are already reading. */
 export async function flakyTestsResponse(
+  dataset: CiDataset,
   read: ManifestReader,
   clock: () => number,
   fixes: FlakyFixes,
@@ -177,15 +188,18 @@ export async function flakyTestsResponse(
     const manifest = await read();
     return Response.json(
       flakyTestsJson(
+        dataset,
         manifest,
         clock(),
-        REPO,
         manifest && await fixes.states(manifest),
       ),
       { headers },
     );
   } catch (error) {
-    console.error("flaky tests json:", describeFailure(error));
+    console.error(
+      `${dataset.name} flaky tests json:`,
+      describeFailure(error),
+    );
     return Response.json({
       generatedAt: new Date(clock()).toISOString(),
       error: collectionSub(error),
@@ -219,6 +233,7 @@ const markingSchema = withdrawalSchema.extend({
  * none is.
  */
 export async function flakyFixesResponse(
+  dataset: CiDataset,
   request: Request,
   read: ManifestReader,
   clock: () => number,
@@ -262,19 +277,19 @@ export async function flakyFixesResponse(
       });
     }
     if (!await fixes.isOnMain(commit)) {
-      return refuse(409, "The commit is not on `main`.");
+      return refuse(409, `The commit is not on \`main\` of ${dataset.repo}.`);
     }
     await fixes.mark(tests, commit, manifest);
     const marked = new Set(tests.map(testIdentityKey));
     const states = new Map(
       [...await fixes.states(manifest)].filter(([key]) => marked.has(key)),
     );
-    const { tests: all } = flakyTestsJson(manifest, clock(), REPO, states);
+    const { tests: all } = flakyTestsJson(dataset, manifest, clock(), states);
     return Response.json({ tests: all.filter(({ fix }) => fix !== null) }, {
       headers,
     });
   } catch (error) {
-    console.error("flaky fixes:", describeFailure(error));
+    console.error(`${dataset.name} flaky fixes:`, describeFailure(error));
     return refuse(503, "temporarily unavailable");
   }
 }

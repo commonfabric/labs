@@ -623,6 +623,23 @@ marker. @danfuzz authorized landing this design ahead of the ruling, without a
 flag, on 2026-11-14. The conformance statement's §11 records the gap, what it
 gives up, and what it leaves to a separate repair.
 
+A source update that first re-derives the piece's earlier source updates under
+its runtime's succession rules (`replaySuccession()` in `succession-replay.ts`)
+amends that design ahead of the same ruling, and the marker at its deciding
+site, `PatternManager`'s `#replayedSuccession`, names specs#101 too. It admits
+more at strict, with no default-off dial: a successor inherits the authority of
+a module an earlier update recorded no edge to, and for history older than the
+piece's record the evidence is the space's source documents, which another
+piece's source update can write. It also changes what the member stores, adding
+`successionRules` and `successionMoves`. So it does not satisfy step 4 above.
+Only a source update runs it: a transition that prepares none, such as the
+default-root heal in `pieces-controller.ts`, neither re-derives the piece's
+history nor records evidence of its own for a later re-derivation, so the
+succession such a transition crosses stays unrepaired. @seefeldb authorized
+landing it ahead of the ruling, without a flag and with its evidence from before
+the piece's record, on 2026-12-09. The conformance statement's §11 records it
+and its residuals.
+
 The repair of compile-cache records that carry a flow stamp
 (`repairCompileCacheStamps()` in `compilation-cache/cell-cache.ts`) implements
 [specs#103](https://github.com/commonfabric/specs/pull/103) ahead of its
@@ -653,32 +670,78 @@ authorization does not establish specification conformance or amend this
 procedure. The conformance statement's §2 records the gap.
 
 The labels and release rules of agent browsing in separate sessions
-(`runtime/cf-harness/src/cfc-browsing.ts` and
-`runtime/cf-harness/src/browsing/`) implement
-[specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
-its ruling, as its head `2e61a4da` has it. Their deciding sites carry the
-`SPEC-PENDING` marker. One part admits more than that head: an input that enters
-a value into a field of a form with a card field is judged by checkers where the
-head has code refuse it. The conformance statement's §12 records it as an open
-problem. What labels a result, a session, a browsing scope or the person's words
-adds clauses, and what a site may receive is refused unless a rule names it, so
-each is fail-closed at the strict default. The agents' observing the person's
-account data and released values, and the main agent's acting, admit more at the
-strict default, with no default-off dial, so they do not satisfy step 4 above.
-They run only for a job whose browser host declares that it keeps sessions,
-whose command host names the person, and which the runner added reading that
-consent, and only when the person consented to its words, by an intent the
-runner minted over them or a standing grant with exactly those words, and those
-words plainly ask for the web and for nothing of the person's own. That
-condition keeps a browser host or command host that predates sessions working as
-before, and is not a dial. Ian Hickson directed landing it this way, recorded
-here as a nonconforming semantic gap pending specs#113, on 2026-12-01, in these
-words as given to the agent session coordinating the work: "you may assume
-specs#113 is going to be approved eventually; work under that assumption. do not
-put anything behind experimental flags." That direction does not supply a
-ruling: the deciding sites keep their `SPEC-PENDING` markers, and the
-conformance statement's §12 records the gap until specs#113 merges and a
-reconciled pin addresses it.
+(`runtime/cf-harness/src/cfc-browsing.ts`, `runtime/cf-harness/src/browsing/`,
+and the agent runner's `runtime/agent-runner/src/local-jobs/`) implement
+§13.13.19 as [specs#113](https://github.com/commonfabric/specs/pull/113) merged
+it, at `ce9ff248`. Where specs#118 and specs#125 have since changed it, the code
+does not yet follow, and those points are departures too. The sites where the code departs from it carry the
+`SPEC-PENDING` marker naming specs#113, and the conformance statement's §12 and
+the design document list each departure. One of them admits more than
+§13.13.19: an input that enters a value into a field of a form with a card field
+is judged by checkers where step 3 of §13.13.19.9 has code refuse it. That
+follows a direction given on 2026-12-04 to the agent session that recorded it,
+in these words: "we're going to keep hand-off as an option that agents can use,
+but never rely on it. for example, we will support the agent filling in payment
+instrument details if they have them, and not require a hand-off for that." It
+admits more at the strict default, with no default-off dial, so it does not
+satisfy step 4 above. It stands until the specification follows.
+
+The rules for releasing what a task needs
+(`runtime/cf-harness/src/browsing/needs.ts`) implement
+[specs#125](https://github.com/commonfabric/specs/pull/125), §13.13.19.13, which
+merged after the snapshot's pin. Its deciding sites carry the `SPEC-PENDING`
+marker until the snapshot is regenerated at a commit that holds the ruling. The
+module checks a need's schema, validates a value against it, says which parts of
+a value are held by reference, brings a value to the need's level with
+`Generalized` evidence, and applies R-need and R-declassify for a stated need by
+the rule on the person's `User` atom (§13.13.19.8). The two release functions,
+`releaseNeedToTask()` and `releaseNeedToSite()`, refuse unless every condition
+the section names holds, and read the need's own schema again to do so, so each
+is fail-closed at the strict default. The other functions are helpers that
+decide nothing by themselves. A string's `pattern` is checked by
+`need-pattern.ts` in time linear in the string, and a schema whose patterns
+would cost more than a fixed amount of work to check is refused when the need is
+stated. Two parts are stricter than the
+section. `needBasisOf()` gives no basis to a context that holds any caveat,
+where the section exempts the caveats of text that R-prompt covers; such a need
+goes to the consent checker. Both release functions refuse a need that gives
+`from` or `at`, since the rules for a value the starter holds (BD33) and for one
+read at a site (BD36) are not built. The `state_need` tool
+(`runtime/cf-harness/src/tools/state-need.ts`) is the only caller of the two
+release functions; `answer` and the prompt loop use the module's schema helpers
+for the finder. The ceiling of its finder subagent
+(`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
+atom, which the section requires of the agent that reads what search returns;
+that agent holds only `answer`. CFS searches only the person's own connector
+sources for a browsing run (§13.13.19.8). The tool does not rest on that: it
+refuses a need whose search answered with a hit that is not the person's alone,
+and the refusal keeps that hit's clauses.
+The count of releases to the task, the released values and their references are
+held in memory by the run's `BrowsingSessions`; a run resumed in a new process
+starts a new count, so the limit of eight holds for each process of a run and
+not across a resumption. That admission carries no `SPEC-PENDING` marker
+of its own, because the budget of forty markers is full; the markers named above
+are those of `needs.ts`. The tool admits more than the snapshot's pin at the
+strict default, with no default-off dial, so it does not satisfy step 4 above: a
+browsing run with a command host may release the person's data to its task or to
+one site. The ruling it follows has merged (specs#125, `603cc13a`), and the
+owner ruled on 2026-12-08 that the tool ships with no flag, as the browsing
+rules did under the direction recorded above. A need that ends with nothing
+found carries no evidence and is not counted toward the eight; the section does
+not say whether it should be, and the owner ruled on the same day that it is not
+counted for now. `none` is answered only where the search read every source it
+asked; otherwise nothing found is `failed`. The section has two outcomes and
+does not say what a search that read less than it asked answers; the owner ruled
+on 2026-12-08 for the "stricter reading", and which `source_status` rows count
+as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
+this implementation's reading of it. The owner ruled on 2026-12-09 that a
+source the person switched off or never connected is "Not asked", so it does not
+prevent `none`; the `none` answer and its receipt name those sources
+(`leftOut`), which the section does not have and which is the coordinating
+session's addition, under the label an outcome has. The tool sees only the sources that have a
+row, so that `none` rests on CFS sending a row for every source it asked. No
+ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
+regenerated at a commit that holds the section.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in

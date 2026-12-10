@@ -2,7 +2,8 @@ import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
-import { taggedHashStringOf } from "@commonfabric/data-model";
+import type { FabricValue } from "@commonfabric/api";
+import { hashStringOf, taggedHashStringOf } from "@commonfabric/data-model";
 import { internSchemaAsTaggedHashString } from "@commonfabric/data-model-schema";
 import {
   afterEach,
@@ -17,8 +18,10 @@ import {
   isMigrationDone,
   migrationSessionId,
   respellBareDidEnvelope,
+  respellBareDidEnvelopeWhereAble,
   retireBareDidLabels,
   runDocumentMigration,
+  UnrewritableDocumentError,
 } from "../v2/cfc-bare-did-migration.ts";
 import { applyCommit, close, type Engine, open, read } from "../v2/engine.ts";
 import { restoreBranch } from "../v2/history.ts";
@@ -319,6 +322,43 @@ describe("cfc-bare-did-migration", () => {
       });
     });
 
+    it("writes back as recorded a version-3 envelope of a restore whose label, respelled, nests deeper than a tree holds one inline", async () => {
+      let nested: unknown = "deep";
+      for (let level = 0; level < 100; level++) nested = [nested];
+      const label = { confidentiality: [OWNER, nested] };
+      const labelHash = taggedHashStringOf(label as FabricValue);
+      const name = hashStringOf(label as FabricValue).slice(0, 8);
+      const byReference = {
+        version: 3,
+        schemaHash,
+        labelMap: {
+          version: 2,
+          labels: { [name]: { $ref: `cid:${labelHash}` } },
+          rows: { k24: name },
+        },
+      };
+      commit([{ op: "set", id: `cid:${labelHash}`, value: { value: label } }]);
+      const before = seed("of:deep-by-ref", byReference).seq;
+      commit([{
+        op: "patch",
+        id: "of:deep-by-ref",
+        patches: [{ op: "replace", path: "/value/items", value: ["c"] }],
+      }]);
+      await retireBareDidLabels(engine, { space: SPACE });
+
+      restoreBranch(engine, {
+        space: SPACE,
+        sourceSeq: before,
+        sessionId: "s:restore",
+        localSeq: 1,
+      });
+
+      expect(stored("of:deep-by-ref")).toEqual({
+        value: VALUE,
+        cfc: byReference,
+      });
+    });
+
     it("writes back as recorded the labels of a restore on a store not respelled", () => {
       const before = seed("of:space-doc", STALE).seq;
       commit([{
@@ -371,6 +411,166 @@ describe("cfc-bare-did-migration", () => {
     it("returns undefined for an envelope without a label map", () => {
       expect(respellBareDidEnvelope({ version: 1 }, () => undefined))
         .toBeUndefined();
+    });
+
+    describe("of a version-3 envelope", () => {
+      // A reference of these tests names no document a store holds, so its
+      // hash is made up, and its name is the start of that.
+      const held = { $ref: "cid:fid1:heldheldheld" };
+      const HELD = "heldheld";
+      const nameOf = (label: Record<string, unknown>): string =>
+        hashStringOf(label as FabricValue).slice(0, 8);
+      const treeEnvelope = (
+        labels: Record<string, unknown>,
+        rows: Record<string, unknown>,
+      ) => ({ version: 3, schemaHash, labelMap: { version: 2, labels, rows } });
+
+      it("returns the envelope with a respelled label under the name of what it now holds, a label held by reference inline, and every other label under the name it had", () => {
+        const bare = { confidentiality: [OWNER] };
+        const kept = { confidentiality: [user(OTHER)], integrity: ["kept"] };
+        const respelledBare = { confidentiality: [user(OWNER)] };
+        const respelledHeld = { confidentiality: [user(OTHER)] };
+
+        const respelled = respellBareDidEnvelope(
+          treeEnvelope(
+            { [nameOf(bare)]: bare, [HELD]: held, [nameOf(kept)]: kept },
+            {
+              k9: nameOf(bare),
+              ".a": { k25: HELD, k24: nameOf(bare), k8: nameOf(kept) },
+            },
+          ),
+          (ref) => ref === held.$ref ? { confidentiality: [OTHER] } : undefined,
+        );
+
+        expect(respelled).toEqual(treeEnvelope(
+          {
+            [nameOf(respelledBare)]: respelledBare,
+            [nameOf(kept)]: kept,
+            [nameOf(respelledHeld)]: respelledHeld,
+          },
+          {
+            k9: nameOf(respelledBare),
+            ".a": {
+              k25: nameOf(respelledHeld),
+              k24: nameOf(respelledBare),
+              k8: nameOf(kept),
+            },
+          },
+        ));
+      });
+
+      it("returns the envelope holding one label where two labels respell to the same one", () => {
+        const bare = { confidentiality: [OWNER] };
+        const spelled = { confidentiality: [user(OWNER)] };
+
+        const respelled = respellBareDidEnvelope(
+          treeEnvelope(
+            { [nameOf(bare)]: bare, [nameOf(spelled)]: spelled },
+            { ".a": { k9: nameOf(bare) }, ".b": { k9: nameOf(spelled) } },
+          ),
+          () => undefined,
+        );
+
+        expect(respelled).toEqual(treeEnvelope(
+          { [nameOf(spelled)]: spelled },
+          { ".a": { k9: nameOf(spelled) }, ".b": { k9: nameOf(spelled) } },
+        ));
+      });
+
+      it("returns the envelope with a label the stored tree holds under a longer name still under it", () => {
+        const bare = { confidentiality: [OWNER] };
+        const kept = { confidentiality: [user(OTHER)] };
+        const longName = hashStringOf(kept).slice(0, 16);
+
+        const respelled = respellBareDidEnvelope(
+          treeEnvelope(
+            { [nameOf(bare)]: bare, [longName]: kept },
+            { ".a": { k9: nameOf(bare), k25: longName } },
+          ),
+          () => undefined,
+        ) as { labelMap: { labels: Record<string, unknown> } };
+
+        expect(Object.keys(respelled.labelMap.labels).sort()).toEqual(
+          [nameOf({ confidentiality: [user(OWNER)] }), longName].sort(),
+        );
+      });
+
+      it("returns `undefined` for an envelope whose tree holds no label to respell", () => {
+        const spelled = { confidentiality: [user(OWNER)] };
+        const gone = { $ref: "cid:fid1:gonegonegone" };
+
+        expect(
+          respellBareDidEnvelope(
+            treeEnvelope(
+              { [nameOf(spelled)]: spelled, gonegone: gone },
+              { k9: nameOf(spelled), k25: "gonegone" },
+            ),
+            () => undefined,
+          ),
+        ).toBeUndefined();
+      });
+
+      it("`respellBareDidEnvelopeWhereAble()` returns `undefined` for an envelope the respelling cannot rewrite, and throws what reading a label document throws", () => {
+        let nested: unknown = "deep";
+        for (let level = 0; level < 100; level++) nested = [nested];
+        const held = { $ref: "cid:fid1:deepdeepdeep" };
+        const envelope = treeEnvelope({ deepdeep: held }, { k9: "deepdeep" });
+
+        expect(
+          respellBareDidEnvelopeWhereAble(
+            envelope,
+            () => ({ confidentiality: [OWNER, nested] }),
+          ),
+        ).toBeUndefined();
+        expect(() =>
+          respellBareDidEnvelopeWhereAble(envelope, () => {
+            throw new RangeError("unreadable");
+          })
+        ).toThrow(RangeError);
+      });
+
+      it("throws an `UnrewritableDocumentError` for an envelope whose tree holds by reference a label that, respelled, nests deeper than a tree holds one inline", () => {
+        let nested: unknown = "deep";
+        for (let level = 0; level < 100; level++) nested = [nested];
+        const held = { $ref: "cid:fid1:deepdeepdeep" };
+
+        expect(() =>
+          respellBareDidEnvelope(
+            treeEnvelope({ deepdeep: held }, { k9: "deepdeep" }),
+            (ref) =>
+              ref === held.$ref
+                ? { confidentiality: [OWNER, nested] }
+                : undefined,
+          )
+        ).toThrow(UnrewritableDocumentError);
+      });
+
+      it("returns `undefined` for an envelope whose tree no reader can produce labels from", () => {
+        const bare = { confidentiality: [OWNER] };
+        const name = nameOf(bare);
+
+        for (
+          const labelMap of [
+            { version: 1, entries: [entry([], "declared", [OWNER])] },
+            { version: 2, labels: [bare], paths: [], entries: [[-1, 9, 0]] },
+            { version: 2, labels: { [name]: bare }, rows: { k9: "missing" } },
+            { version: 2, labels: { [name]: bare }, rows: { a: { k9: name } } },
+            { version: 2, labels: { bare }, rows: { k9: "bare" } },
+            {
+              version: 2,
+              labels: { [name]: bare, other: "not a label" },
+              rows: { k9: name },
+            },
+          ]
+        ) {
+          expect(
+            respellBareDidEnvelope(
+              { version: 3, schemaHash, labelMap },
+              () => undefined,
+            ),
+          ).toBeUndefined();
+        }
+      });
     });
   });
 
@@ -585,6 +785,44 @@ describe("cfc-bare-did-migration", () => {
         expect(valueOf("of:a")).toEqual({ stale: false });
         expect(valueOf("of:b")).toEqual({ stale: true, broken: true });
         expect(valueOf("of:c")).toEqual({ stale: false });
+        expect(isMigrationDone(engine, freshen.name)).toBe(true);
+      });
+
+      it("rewrites every other instance of a batch whose rewrite throws an `UnrewritableDocumentError` for one, reports it once with the reason, and marks the store done", async () => {
+        commit([
+          set("of:a", { stale: true }),
+          set("of:b", { stale: true, broken: true }),
+          set("of:c", { stale: true, refused: true }),
+          set("of:d", { stale: true }),
+        ]);
+        // The store refuses the batch for `of:c`, so the walk reads each
+        // instance of it a second time.
+        const unable: DocumentMigration = {
+          ...freshen,
+          rewrite: (document) => {
+            const value = document.value as {
+              broken?: boolean;
+              refused?: boolean;
+            };
+            if (value.broken === true) {
+              throw new UnrewritableDocumentError("cannot be freshened");
+            }
+            return value.refused === true
+              ? [{ op: "replace", path: "/value/missing/deep", value: 1 }]
+              : freshen.rewrite(document, () => undefined);
+          },
+        };
+
+        const report = await runDocumentMigration(engine, unable);
+
+        expect(report.done).toBe(true);
+        expect(report.rewritten).toBe(2);
+        expect(
+          report.skipped.map(({ id, reason }) => [id, reason]).slice(0, 1),
+        ).toEqual([["of:b", "cannot be freshened"]]);
+        expect(report.skipped.map(({ id }) => id)).toEqual(["of:b", "of:c"]);
+        expect(valueOf("of:b")).toEqual({ stale: true, broken: true });
+        expect(valueOf("of:d")).toEqual({ stale: false });
         expect(isMigrationDone(engine, freshen.name)).toBe(true);
       });
 

@@ -27,6 +27,7 @@ export type MemoryEnvironment = Pick<
   | "DB_PATH"
   | "MEMORY_DIR"
   | "MEMORY_SERVICE_DIDS"
+  | "MEMORY_DELEGATING_DIDS"
   | "MEMORY_MINIMUM_CLIENT_GENERATION"
   | "API_URL"
   | "MEMORY_SYNC_CID_REFERENCES"
@@ -74,8 +75,12 @@ export async function closeMemory(
  * flags `getEnv` reads, and starts its private Mode A listener when
  * `MEMORY_ROUTER_CONFIG_FILE` names one.
  *
- * @throws If Mode A is configured without directory storage and enforced
- * explicit ACLs.
+ * @throws If Mode A and `MEMORY_DELEGATING_DIDS` are both configured; if
+ * Mode A is configured without directory storage and enforced explicit ACLs,
+ * or `MEMORY_DELEGATING_DIDS` without directory storage and enforced ACLs;
+ * or if `MEMORY_DELEGATING_DIDS` is configured without server execution, or
+ * lists a DID that is not an Ed25519 DID, is this process's own identity, or
+ * is also in `MEMORY_SERVICE_DIDS`.
  */
 export async function openMemory(
   environment: MemoryEnvironment,
@@ -92,6 +97,29 @@ export async function openMemory(
   ) {
     throw new Error(
       "Mode A requires directory storage and enforced explicit ACLs",
+    );
+  }
+  const delegating = didList(environment.MEMORY_DELEGATING_DIDS);
+  // A person's toolshed: its peers read as each space's owner and change
+  // nothing, which rests on access lists being enforced over a store per
+  // space, whose absence refuses a peer's open. It does not require an
+  // explicit access list, as Mode A does: a space moved here without one
+  // stays its owner's, and the holder's own key, which is no service DID
+  // under server execution, keeps registering its disk sources.
+  if (
+    delegating.length > 0 &&
+    (environment.MEMORY_ACL_MODE !== "enforce" || environment.DB_PATH)
+  ) {
+    throw new Error(
+      "MEMORY_DELEGATING_DIDS requires directory storage and enforced ACLs",
+    );
+  }
+  // A person's toolshed is in no deployment's directory as a delegating
+  // toolshed, and a deployment's toolshed takes its peers from its directory.
+  if (delegating.length > 0 && routerPolicy !== undefined) {
+    throw new Error(
+      "MEMORY_DELEGATING_DIDS and MEMORY_ROUTER_CONFIG_FILE cannot both be " +
+        "set: a toolshed takes its delegating peers from one of them",
     );
   }
 
@@ -115,7 +143,8 @@ export async function openMemory(
   // Phase-7 implicit-OWNER blanket is retired (the serving identity never
   // writes into users' home spaces; served writes ride the wave's §2b
   // delegated carriage under the acting user). Behind the memory router each
-  // toolshed identity the directory lists is a delegating principal too: a
+  // toolshed identity the directory lists, but for one listed
+  // `delegating: false`, is a delegating principal too: a
   // crossing from the toolshed serving another space opens its session, with
   // the same binding, as that toolshed's identity. OFF the flag the
   // delegating class is empty, and the process identity is an OWNER-class
@@ -124,15 +153,14 @@ export async function openMemory(
   // (docs/features/indexed-collections.md, "Which runtime maintains").
   const serverExecutionOn = serverExecutionEnabledFromEnv(getEnv);
   const memoryAclPrincipals = memoryAclPrincipalsFor({
-    configured: environment.MEMORY_SERVICE_DIDS
-      .split(",")
-      .map((did) => did.trim())
-      .filter((did) => did.length > 0),
+    configured: didList(environment.MEMORY_SERVICE_DIDS),
+    delegating,
     processIdentityDid: identity.did(),
     serverExecution: serverExecutionOn,
     // Behind the memory router each toolshed has an identity of its own, and
     // the directory lists them: a crossing from another toolshed arrives as
-    // a session of that toolshed's identity.
+    // a session of that toolshed's identity. `listsToolshed` answers only
+    // for those not listed `delegating: false`.
     ...(routerPolicy !== undefined
       ? { listsPeer: (did: string) => routerPolicy.listsToolshed(did) }
       : {}),
@@ -144,11 +172,18 @@ export async function openMemory(
         "other served read runs under the acting user via the " +
         "actingAs binding; docs/specs/server-side-execution/protocol.md §2b)",
     );
-    if (memoryAclPrincipals.isDelegatingPeer !== undefined) {
+    if (delegating.length > 0) {
       console.log(
-        "Memory: each toolshed the memory router's directory lists is a " +
-          "DELEGATING memory principal too (crossings from the toolshed " +
-          "serving another space; docs/specs/memory-v2/routed-mode-a.md)",
+        `Memory: MEMORY_DELEGATING_DIDS names ${delegating.length} ` +
+          "delegating peer(s), which read as each space's owner and change " +
+          "nothing here (docs/specs/memory-v2/04-protocol.md §4.3.13)",
+      );
+    } else if (memoryAclPrincipals.isDelegatingPeer !== undefined) {
+      console.log(
+        "Memory: each toolshed the memory router's directory lists, but for " +
+          "one it lists `delegating: false`, is a DELEGATING memory " +
+          "principal too (crossings from the toolshed serving another " +
+          "space; docs/specs/memory-v2/routed-mode-a.md)",
       );
     }
     if (memoryAclPrincipals.serviceDids.includes(identity.did())) {
@@ -261,6 +296,13 @@ export async function openMemory(
     server,
     memory: { close: () => closeMemory(server, routedListener) },
   };
+}
+
+/** The DIDs a comma-separated environment setting lists. */
+function didList(value: string): string[] {
+  return value.split(",").map((did) => did.trim()).filter((did) =>
+    did.length > 0
+  );
 }
 
 export { memoryEngineStoreUrl };

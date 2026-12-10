@@ -4,6 +4,7 @@ import { join } from "@std/path";
 import { AliasResolver } from "@commonfabric/test-support/records";
 import { afterEach, beforeEach, describe, it, test } from "@commonfabric/test-support/test";
 
+import { LABS_DATASET } from "./config.ts";
 import {
   collectDay,
   type DayAggregate,
@@ -73,7 +74,7 @@ const FORK_PASS = JSON.stringify({
 });
 
 test("collectDay aggregates runs, failures, and durations per identity", async () => {
-  const aggregates = await collectDay("2026/08/16", {
+  const aggregates = await collectDay(LABS_DATASET, "2026/08/16", {
     fetchImpl: storeFetch([PASS, FAIL, "not a record"]),
   });
   assertEquals(aggregates, [{
@@ -107,7 +108,7 @@ test("collectDay reads durations from passing records alone", async () => {
     outcome: "fail",
     durationMs: 300_000,
   });
-  const aggregates = await collectDay("2026/08/16", {
+  const aggregates = await collectDay(LABS_DATASET, "2026/08/16", {
     fetchImpl: storeFetch([wedged, passing(100), passing(40)]),
   });
   assertEquals(aggregates, [{
@@ -133,7 +134,7 @@ test("collectDay separates variant records from default history", async () => {
     outcome: "pass",
     durationMs: 200,
   });
-  const aggregates = await collectDay("2026/08/16", {
+  const aggregates = await collectDay(LABS_DATASET, "2026/08/16", {
     fetchImpl: storeFetch([PASS, variant]),
   });
   assertEquals(aggregates.map(({ key, runs }) => ({ key, runs })), [{
@@ -156,7 +157,7 @@ test("collectDay counts nothing for a lane measuring itself", async () => {
     outcome: "pass",
     durationMs: 322_500,
   });
-  const aggregates = await collectDay("2026/08/16", {
+  const aggregates = await collectDay(LABS_DATASET, "2026/08/16", {
     fetchImpl: storeFetch([PASS, laneBatch]),
   });
   assertEquals(aggregates.map(({ key }) => key), [
@@ -223,7 +224,9 @@ test("collectDay counts a fork run's report", async () => {
       ),
     );
   }) as typeof fetch;
-  const aggregates = await collectDay("2026/08/16", { fetchImpl });
+  const aggregates = await collectDay(LABS_DATASET, "2026/08/16", {
+    fetchImpl,
+  });
   assertEquals(aggregates, [{
     key: '["unit","bakery","glaze"]',
     day: "2026/08/16",
@@ -241,7 +244,7 @@ test("collectDay resolves identities through the alias file", async () => {
     from: { k: "unit", s: "bakery", n: "glaze" },
     to: { k: "unit", s: "bakery", n: "glaze > sets" },
   }]);
-  const aggregates = await collectDay("2026/08/16", {
+  const aggregates = await collectDay(LABS_DATASET, "2026/08/16", {
     fetchImpl: storeFetch([PASS]),
     aliases,
   });
@@ -258,7 +261,7 @@ test("collectDay asks the alias file nothing about a lane measurement", async ()
     outcome: "pass",
     durationMs: 322_500,
   });
-  const aggregates = await collectDay("2026/08/16", {
+  const aggregates = await collectDay(LABS_DATASET, "2026/08/16", {
     fetchImpl: storeFetch([laneBatch]),
     aliases: new AliasResolver([{
       date: "2026-08-17",
@@ -303,15 +306,16 @@ test("the store refreshes missing days, persists, and reloads", async () => {
   const directory = await Deno.makeTempDir({ prefix: "test-records-history-" });
   try {
     const file = join(directory, "history.json");
-    const store = new TestRecordsHistoryStore(file);
+    const store = new TestRecordsHistoryStore(LABS_DATASET, file);
     const now = Date.parse("2026-08-17T12:00:00Z");
     await store.refresh(now, {
       fetchImpl: storeFetch([PASS, FAIL]),
       windowDays: 2,
+      aliases: new AliasResolver([]),
     });
     assertEquals(store.days(), ["2026/08/16", "2026/08/17"]);
 
-    const reloaded = new TestRecordsHistoryStore(file);
+    const reloaded = new TestRecordsHistoryStore(LABS_DATASET, file);
     await reloaded.load();
     assertEquals(reloaded.days(), ["2026/08/16", "2026/08/17"]);
     const identities = reloaded.identities();
@@ -351,7 +355,7 @@ test("the store discards a cache written under the old rule", async () => {
         },
       }),
     );
-    const store = new TestRecordsHistoryStore(file);
+    const store = new TestRecordsHistoryStore(LABS_DATASET, file);
     await store.load();
     assertEquals(store.days(), []);
   } finally {
@@ -364,7 +368,7 @@ test("the store ignores an invalid cache file", async () => {
   try {
     const file = join(directory, "history.json");
     await Deno.writeTextFile(file, '{"version":99}');
-    const store = new TestRecordsHistoryStore(file);
+    const store = new TestRecordsHistoryStore(LABS_DATASET, file);
     await store.load();
     assertEquals(store.days(), []);
   } finally {
@@ -393,7 +397,7 @@ test("the store ignores a cache whose day keys disagree", async () => {
         },
       }),
     );
-    const store = new TestRecordsHistoryStore(file);
+    const store = new TestRecordsHistoryStore(LABS_DATASET, file);
     await store.load();
     assertEquals(store.days(), []);
   } finally {
@@ -405,7 +409,7 @@ test("refresh prunes days that fell out of the window and survives a failing day
   const directory = await Deno.makeTempDir({ prefix: "test-records-history-" });
   try {
     const file = join(directory, "history.json");
-    const store = new TestRecordsHistoryStore(file);
+    const store = new TestRecordsHistoryStore(LABS_DATASET, file);
     const day1 = Date.parse("2026-08-17T12:00:00Z");
     await store.refresh(day1, {
       fetchImpl: storeFetch([PASS]),
@@ -432,7 +436,10 @@ test("refresh prunes days that fell out of the window and survives a failing day
 test("series returns an empty shape for an unknown identity", async () => {
   const directory = await Deno.makeTempDir({ prefix: "test-records-history-" });
   try {
-    const store = new TestRecordsHistoryStore(join(directory, "h.json"));
+    const store = new TestRecordsHistoryStore(
+      LABS_DATASET,
+      join(directory, "h.json"),
+    );
     const series = store.series('["unit","bakery","never-ran"]');
     assertEquals(series.passRateTimes, []);
     assertEquals(series.passRates, []);
@@ -446,7 +453,10 @@ test("series returns an empty shape for an unknown identity", async () => {
 test("series keeps a pass rate for a day with no passing run", async () => {
   const directory = await Deno.makeTempDir({ prefix: "test-records-history-" });
   try {
-    const store = new TestRecordsHistoryStore(join(directory, "history.json"));
+    const store = new TestRecordsHistoryStore(
+      LABS_DATASET,
+      join(directory, "history.json"),
+    );
     await store.refresh(Date.parse("2026-08-16T12:00:00Z"), {
       fetchImpl: storeFetch([FAIL]),
       windowDays: 1,
@@ -499,7 +509,7 @@ describe("test-records-history", () => {
   describe("collectDay()", () => {
     it("counts a skipped record as a run and a skip, with no duration", async () => {
       expect(
-        await collectDay("2026/08/16", {
+        await collectDay(LABS_DATASET, "2026/08/16", {
           fetchImpl: storeFetch([PASS, SKIP]),
           aliases: new AliasResolver([]),
         }),
@@ -529,7 +539,7 @@ describe("test-records-history", () => {
           it(`holds no days after reading ${what}`, async () => {
             const file = join(directory, "history.json");
             if (text !== undefined) await Deno.writeTextFile(file, text);
-            const store = new TestRecordsHistoryStore(file);
+            const store = new TestRecordsHistoryStore(LABS_DATASET, file);
 
             await store.load();
 
@@ -541,6 +551,7 @@ describe("test-records-history", () => {
       describe("series()", () => {
         it("leaves out a day that did not run the test and a day that only skipped it", async () => {
           const store = new TestRecordsHistoryStore(
+            LABS_DATASET,
             join(directory, "history.json"),
           );
           await store.refresh(Date.parse("2026-08-17T12:00:00Z"), {
@@ -569,6 +580,7 @@ describe("test-records-history", () => {
         it("fetches only the trailing days again once it holds the closed days", async () => {
           const listed: string[] = [];
           const store = new TestRecordsHistoryStore(
+            LABS_DATASET,
             join(directory, "history.json"),
           );
           const options = {
@@ -606,12 +618,14 @@ describe("test-records-history", () => {
               await Deno.writeTextFile(join(directory, leftover), "{");
             }
             const store = new TestRecordsHistoryStore(
+              LABS_DATASET,
               join(directory, "history.json"),
             );
 
             await store.refresh(Date.parse("2026-08-17T12:00:00Z"), {
               fetchImpl: storeFetch([PASS]),
               windowDays: 1,
+              aliases: new AliasResolver([]),
             });
 
             const names = [...Deno.readDirSync(directory)].map((entry) =>

@@ -1,6 +1,10 @@
 import { Command, ValidationError } from "@cliffy/command";
 import { basename, dirname } from "@std/path";
-import { LLMClient } from "@commonfabric/llm";
+import { LLMClient, type LLMRequestSigner } from "@commonfabric/llm";
+import {
+  type FirstPartyHttpSigner,
+  signFirstPartyHttpRequest,
+} from "@commonfabric/runner/toolshed-http-auth";
 import type { MemorySpace, Runtime } from "@commonfabric/runner";
 import type { ObjectGenerator } from "@commonfabric/pattern-index/privacy";
 import {
@@ -183,15 +187,24 @@ const storeFor = (
 ): PatternIndexStore =>
   store ?? new PatternIndexStore(patternIndexStoreDir(baseUrl));
 
-/** The model `cf` reaches through its fabric's toolshed. */
-const toolshedGenerator = (apiUrl: string): ObjectGenerator => {
-  const client = new LLMClient();
+/**
+ * The model `cf` reaches through its fabric's toolshed at `apiUrl`, sending
+ * its requests with `fetchFn` and signing them as `signer`.
+ */
+export const toolshedGenerator = (
+  apiUrl: string,
+  signer: FirstPartyHttpSigner,
+  fetchFn?: typeof fetch,
+): ObjectGenerator => {
+  const client = new LLMClient(fetchFn);
   const endpoint = new URL("/api/ai/llm", apiUrl);
+  const sign: LLMRequestSigner = (request) =>
+    signFirstPartyHttpRequest({ ...request, signer });
   return async ({ system, user, schema }) =>
     (await client.generateObject(
       { schema, system, messages: [{ role: "user", content: user }] },
       undefined,
-      { endpoint },
+      { endpoint, sign },
     )).object;
 };
 
@@ -293,7 +306,7 @@ async function shareOn(
           }),
         compileProgram: (program) => compileProgram(runtime, space, program),
         client,
-        generate: toolshedGenerator(config.apiUrl),
+        generate: toolshedGenerator(config.apiUrl, signer),
         modelLabel: config.apiUrl,
         uncommitted,
         readTextFile: (path) => Deno.readTextFile(path),

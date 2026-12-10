@@ -36,7 +36,7 @@ import {
 import type { CacheableModule } from "../harness/types.ts";
 import type { NormalizedFullLink } from "../link-types.ts";
 import { createSigilLinkFromParsedLink, parseLink } from "../link-utils.ts";
-import { formerPatternKeys } from "../pattern-key-moves.ts";
+import { formerPatternKeys, MOVED_PATTERN_KEYS } from "../pattern-key-moves.ts";
 import { snapshotQueryResult } from "../query-result-proxy.ts";
 import type { MemorySpace, Runtime } from "../runtime.ts";
 import { normalizeCellScope } from "../scope.ts";
@@ -329,6 +329,27 @@ export function deriveModuleDelegations<
   }
   return delegations;
 }
+
+/**
+ * The revision of the rules {@link deriveModulePredecessors} matches by, which
+ * a piece's `pieceSourceDelegations` member records beside the edges it
+ * re-derived its history under (`succession-replay.ts`). Raise it with any
+ * change that lets the matcher match a module it did not match before, and
+ * every piece re-derives its earlier source updates under the new rules at its
+ * next one. A new entry in `MOVED_PATTERN_KEYS` does not raise it, since
+ * {@link MODULE_SUCCESSION_MOVES} counts those.
+ */
+export const MODULE_SUCCESSION_RULES = 1;
+
+/**
+ * How many moves `MOVED_PATTERN_KEYS` records, which the member records beside
+ * {@link MODULE_SUCCESSION_RULES}. Each move lets the matcher match a module
+ * across it, and a source update can be made by a runtime whose table lacks a
+ * move, which matches nothing across it, so a piece whose member records fewer
+ * moves than this runtime's table re-derives its earlier source updates at its
+ * next one as well.
+ */
+export const MODULE_SUCCESSION_MOVES = Object.keys(MOVED_PATTERN_KEYS).length;
 
 /**
  * The match {@link deriveModuleDelegations} makes for each successor in

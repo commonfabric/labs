@@ -129,7 +129,7 @@ export {
   type RoomAcceptance,
   type SocialSpaceJoin,
 } from "./join-social-space.ts";
-export { accessRefused } from "./space-access.ts";
+export { accessRefused, spaceReadFailure } from "./space-access.ts";
 export {
   CHAT_ROOM_SPACE_KIND,
   LOOM_SPACE_KIND,

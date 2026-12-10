@@ -322,6 +322,90 @@ describe("conformance-fixtures", () => {
         });
     });
 
+    it("returns a patch at each registered symbol whose key is past the format's limit, under its key in UTF-16 code units, and no patch at the limit", () => {
+      // Each key holds characters outside the Basic Multilingual Plane and a
+      // lone surrogate, so that its code units and its code points differ in
+      // number and the key is written as code units.
+      const limit = SIZE_FLOORS_FOR_TESTING_ONLY.symbolKeyLength;
+      const atLimit = "\u{1F600}".repeat(limit - 2) + "\ud800k";
+      const pastLimit = `${atLimit}k`;
+      const mods = textWithModsOfForTestingOnly([
+        Symbol.for(atLimit),
+        Symbol.for(pastLimit),
+      ]);
+
+      expect(mods.patches).toEqual([
+        {
+          at: [1],
+          put: {
+            registeredSymbol: {
+              utf16: Array.from(
+                { length: pastLimit.length },
+                (_, i) => pastLimit.charCodeAt(i),
+              ),
+            },
+          },
+        },
+      ]);
+      expect(mods.text).toBe(
+        `fvj1:[{"/Symbol@1":${JSON.stringify(atLimit)}},null]`,
+      );
+    });
+
+    it("returns a patch at each record holding `null` under a key past the format's limit, under its key, and no patch at the limit", () => {
+      // Each key holds characters outside the Basic Multilingual Plane and a
+      // lone surrogate, so that its code units and its code points differ in
+      // number and the key is written as code units.
+      const limit = SIZE_FLOORS_FOR_TESTING_ONLY.recordKeyLength;
+      const atLimit = "\u{1F600}".repeat(limit - 2) + "\ud800k";
+      const pastLimit = `${atLimit}k`;
+      const mods = textWithModsOfForTestingOnly([
+        { [atLimit]: null },
+        { a: { [pastLimit]: null } },
+      ]);
+
+      expect(mods.patches).toEqual([
+        {
+          at: [1, "a"],
+          put: {
+            recordWithKey: {
+              utf16: Array.from(
+                { length: pastLimit.length },
+                (_, i) => pastLimit.charCodeAt(i),
+              ),
+            },
+          },
+        },
+      ]);
+      expect(mods.text).toBe(
+        `fvj1:[{${JSON.stringify(atLimit)}:null},{"a":null}]`,
+      );
+    });
+
+    it("throws given a record holding a key past the format's limit beside another key, over anything but `null`, or as an instance's field", () => {
+      const pastLimit = "x".repeat(
+        SIZE_FLOORS_FOR_TESTING_ONLY.recordKeyLength + 1,
+      );
+      const values: readonly FabricValue[] = [
+        { [pastLimit]: null, a: null },
+        { [pastLimit]: 1 },
+        new FabricError({
+          type: "Error",
+          message: "m",
+          stack: undefined,
+          cause: undefined,
+          extras: { [pastLimit]: null },
+        }),
+        new FabricLink({ [pastLimit]: null }),
+      ];
+      for (const value of values) {
+        expect(() => textWithModsOfForTestingOnly(value)).toThrow(
+          "No text and mods write a record holding a key longer than the " +
+            "format allows",
+        );
+      }
+    });
+
     it("returns a patch whose path steps through the fields of an instance a cycle runs through", () => {
       const record: { link?: FabricValue } = {};
       record.link = new FabricLink({ record });
@@ -521,6 +605,28 @@ describe("conformance-fixtures", () => {
       expect(typeof value).toBe("symbol");
       expect(Symbol.keyFor(value as symbol)).toBeUndefined();
       expect((value as symbol).description).toBe("local");
+    });
+
+    it("returns the registered symbol where a patch puts one under its key", () => {
+      const key = "x".repeat(SIZE_FLOORS_FOR_TESTING_ONLY.symbolKeyLength + 1);
+      const value = fabricValueOfTextWithModsForTestingOnly({
+        text: "fvj1:[null]",
+        patches: [{ at: [0], put: { registeredSymbol: key } }],
+      });
+      expect(value).toEqual([Symbol.for(key)]);
+      expect((value as symbol[])[0]).toBe(Symbol.for(key));
+    });
+
+    it("returns a record holding `null` under the key a patch puts one under", () => {
+      const key = "x".repeat(SIZE_FLOORS_FOR_TESTING_ONLY.recordKeyLength + 1);
+      const value = fabricValueOfTextWithModsForTestingOnly({
+        text: 'fvj1:{"a":null}',
+        patches: [{ at: ["a"], put: { recordWithKey: key } }],
+      }) as { a: Record<string, FabricValue> };
+
+      expect(Object.keys(value.a)).toEqual([key]);
+      expect(value.a[key]).toBe(null);
+      expect(Object.isFrozen(value.a)).toBe(true);
     });
 
     it("returns a link made again with the payload a patch puts, where the decoded one was", () => {
@@ -731,6 +837,20 @@ describe("conformance-fixtures", () => {
           },
           'No `null` to patch at ["message"]',
         ],
+        [
+          {
+            text: "fvj1:null",
+            patches: [{ at: [], put: { registeredSymbol: "k" } }],
+          },
+          'A registered symbol\'s key that the format carries: "k"',
+        ],
+        [
+          {
+            text: "fvj1:null",
+            patches: [{ at: [], put: { recordWithKey: "k" } }],
+          },
+          'A record key that the format carries: "k"',
+        ],
       ];
       for (const [stated, message] of cases) {
         expect(() => fabricValueOfTextWithModsForTestingOnly(stated))
@@ -845,6 +965,7 @@ describe("conformance-fixtures", () => {
         `fvj1:"${"x".repeat(floors.stringLength)}"`,
         `fvj1:{"/Bytes@1":"${"A".repeat(base64LengthOf(floors.bytesLength))}"}`,
         `fvj1:{"/Symbol@1":"${"x".repeat(floors.symbolKeyLength)}"}`,
+        `fvj1:{"${"x".repeat(floors.recordKeyLength)}":1}`,
         `fvj1:${nestedIn(floors.depth, "1")}`,
         ...bigintsOfBytes(floors.bigintBytes).map((value) =>
           `fvj1:{"/BigInt@1":"${bigintToUnpaddedBase64url(value)}"}`
@@ -891,16 +1012,34 @@ describe("conformance-fixtures", () => {
       });
     });
 
-    it("returns the length of a record key, and of a string in a type's state", () => {
+    it("returns the length of a string in a type's state", () => {
       const long = "x".repeat(floors.stringLength + 1);
-      const texts = [
-        `fvj1:{"${long}":1}`,
-        `fvj1:{"/Error@1":{"message":"${long}","name":null,"type":"Error"}}`,
+      const text =
+        `fvj1:{"/Error@1":{"message":"${long}","name":null,"type":"Error"}}`;
+
+      expect(requirementsOfText(text)).toEqual({
+        stringLength: floors.stringLength + 1,
+      });
+    });
+
+    it("returns `undefined` for a record key past its floor, which is also its limit, wherever the record is", () => {
+      // A key past the format's limit is no string a reader is asked to
+      // support, however long it is.
+      const keys = [
+        `"${"x".repeat(floors.recordKeyLength + 1)}"`,
+        `"${"x".repeat(floors.stringLength + 1)}"`,
       ];
-      for (const text of texts) {
-        expect(requirementsOfText(text)).toEqual({
-          stringLength: floors.stringLength + 1,
-        });
+      for (const key of keys) {
+        const texts = [
+          `fvj1:{${key}:1}`,
+          `fvj1:{"/quote":{"/a":[{${key}:1}]}}`,
+          `fvj1:{"/Error@1":{${key}:1,"message":"m","name":null,` +
+          `"type":"Error"}}`,
+        ];
+        for (const text of texts) {
+          expect({ text, requires: requirementsOfText(text) })
+            .toEqual({ text, requires: undefined });
+        }
       }
     });
 
@@ -919,12 +1058,11 @@ describe("conformance-fixtures", () => {
       }
     });
 
-    it("returns the length of a registered symbol's key past its own floor", () => {
+    it("returns `undefined` for a registered symbol's key past its floor, which is also its limit", () => {
       const key = "x".repeat(floors.symbolKeyLength + 1);
 
-      expect(requirementsOfText(`fvj1:{"/Symbol@1":"${key}"}`)).toEqual({
-        symbolKeyLength: floors.symbolKeyLength + 1,
-      });
+      expect(requirementsOfText(`fvj1:{"/Symbol@1":"${key}"}`))
+        .toBeUndefined();
     });
 
     it("returns the size of the largest bigint past the floor, in bytes of its minimal two's complement", () => {
@@ -1048,7 +1186,8 @@ describe("conformance-fixtures", () => {
           propertyCount: 2 ** 30,
           stringLength: 2 ** 26,
           bytesLength: 2 ** 27,
-          symbolKeyLength: 2 ** 26,
+          symbolKeyLength: 2 ** 10,
+          recordKeyLength: 2 ** 10,
           depth: 2 ** 9,
           bigintBytes: 2 ** 26,
         }),
@@ -1060,7 +1199,8 @@ describe("conformance-fixtures", () => {
         { arrayLength: 2 ** 26 + 1 },
         { stringLength: 2 ** 26 + 1 },
         { bytesLength: 2 ** 27 + 1 },
-        { symbolKeyLength: 2 ** 26 + 1 },
+        { symbolKeyLength: 2 ** 10 + 1 },
+        { recordKeyLength: 2 ** 10 + 1 },
         { depth: 2 ** 9 + 1 },
         { bigintBytes: 2 ** 26 + 1 },
       ];

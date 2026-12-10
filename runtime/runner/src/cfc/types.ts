@@ -1,6 +1,7 @@
 import type { FabricValue } from "@commonfabric/api";
 import type { CfcModulePolicyRefAtom } from "@commonfabric/api/cfc";
 import type { MemorySpace } from "@commonfabric/memory/interface";
+import type { StoredCfcLabelTree } from "@commonfabric/memory/v2/cfc-label-tree";
 import type { CfcConfClause } from "@commonfabric/memory/v2/cfc-release-authority";
 import type { Immutable } from "@commonfabric/js-values/types";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
@@ -415,22 +416,26 @@ export type LabelMapEntry = {
  * A stored envelope's `version`: the format gate every reader checks
  * first. Version 1 holds every label inline; version 2 may hold a label as
  * a reference to a content-addressed label document
- * (`docs/specs/content-addressed-cfc-labels.md`). A value outside this
- * union is an envelope the build cannot interpret, and every reader fails
- * closed on it rather than treating the document as unlabeled.
+ * (`docs/specs/content-addressed-cfc-labels.md`); version 3 holds its label
+ * map as a tree: each label once, under a name, and a row for each entry
+ * (`docs/specs/cfc-stored-envelope.md`). A value outside this union is an
+ * envelope the build cannot interpret, and every reader fails closed on it
+ * rather than treating the document as unlabeled.
  */
-export type CfcMetadataVersion = 1 | 2;
+export type CfcMetadataVersion = 1 | 2 | 3;
 
 /**
- * A label held by reference in a stored version-2 envelope: a single-member
- * record naming the `cid:` label document whose value is the label. An
- * inline label never carries `$ref`, so the key alone tells the two apart.
+ * A label held by reference in a stored envelope of version 2 or 3: a
+ * single-member record naming the `cid:` label document whose value is the
+ * label. An inline label never carries `$ref`, so the key alone tells the
+ * two apart.
  */
 export type CfcLabelReference = { readonly $ref: string };
 
 /**
  * A `labelMap` entry as it is stored: {@link LabelMapEntry}, except that in
- * a version-2 envelope the label may be a {@link CfcLabelReference}.
+ * an envelope of version 2 or 3 the label may be a
+ * {@link CfcLabelReference}.
  */
 export type StoredLabelMapEntry = Omit<LabelMapEntry, "label"> & {
   label: IFCLabel | CfcLabelReference;
@@ -440,10 +445,11 @@ export type StoredLabelMapEntry = Omit<LabelMapEntry, "label"> & {
  * A CFC envelope as it is stored at a document's reserved `cfc` member,
  * discriminated by version: version 1 holds every label inline, and a
  * reference in one is a spelling it does not define; version 2 may hold a
- * label by reference. Readers resolve either to a {@link CfcMetadata} —
- * every label inline — before any consumer walks it; the stored spelling
- * is visible only to the persist path, which needs to know which version
- * a document holds.
+ * label by reference; version 3 holds the same entries as a tree, each
+ * label once, inline or by reference. Readers resolve any of them to a
+ * {@link CfcMetadata} — every label inline, in a list of entries — before
+ * any consumer walks it; the stored spelling is visible only to the persist
+ * path, which needs to know which version a document holds.
  */
 export type StoredCfcMetadata =
   | {
@@ -456,6 +462,12 @@ export type StoredCfcMetadata =
     version: 2;
     schemaHash: string;
     labelMap: { version: 1; entries: Array<StoredLabelMapEntry> };
+    stampPlacement?: CfcStampPlacement;
+  }
+  | {
+    version: 3;
+    schemaHash: string;
+    labelMap: StoredCfcLabelTree<IFCLabel | CfcLabelReference>;
     stampPlacement?: CfcStampPlacement;
   };
 
@@ -487,11 +499,12 @@ export type CfcStampPlacement = "committed";
  * `CfcMetadata` holds every label inline; `version` records which stored
  * spelling it was resolved from.
  *
- * The stored label map holds payload entries and document-rooted entries in
- * one list. A reader decodes them apart (spec §4.6.4): `labelMap.entries`
- * holds the payload entries alone, so no lookup over it can match a
- * document-rooted entry, and the persist path writes both back into the one
- * stored list.
+ * The stored label map holds payload entries and document-rooted entries
+ * together: in one list in versions 1 and 2, and as the rows of one tree in
+ * version 3 (`docs/specs/cfc-stored-envelope.md`, "The tree form"). A
+ * reader decodes them apart (spec §4.6.4): `labelMap.entries` holds the
+ * payload entries alone, so no lookup over it can match a document-rooted
+ * entry, and the persist path writes both back into the one stored map.
  */
 export type CfcMetadata = {
   version: CfcMetadataVersion;
@@ -1102,15 +1115,26 @@ export const DEFAULT_CFC_DECOMPOSED_ENVELOPES: CfcDecomposedEnvelopes = false;
  * Whether the envelope persist path stores version-2 envelopes, whose
  * labels above the inline limit are references to content-addressed label
  * documents (`docs/specs/content-addressed-cfc-labels.md`). Off stores
- * version 1, every label inline. Reading resolves either version. A
- * `Runtime` writes version 2 unless told otherwise
- * (`RUNTIME_CFC_DIAL_DEFAULTS`); the constant below is the floor of a
- * transaction no runtime configured, which keeps version 1.
+ * version 1, every label inline. Reading resolves every stored version,
+ * the tree form of version 3 included. A `Runtime` writes version 2 unless
+ * told otherwise (`RUNTIME_CFC_DIAL_DEFAULTS`); the constant below is the
+ * floor of a transaction no runtime configured, which keeps version 1.
  */
 export type CfcContentAddressedLabels = boolean;
 
 export const DEFAULT_CFC_CONTENT_ADDRESSED_LABELS: CfcContentAddressedLabels =
   false;
+
+/**
+ * Whether the envelope persist path stores version-3 envelopes, whose label
+ * map is a tree (`docs/specs/cfc-stored-envelope.md`, "The tree form"),
+ * where it would store version 2 (the `cfcLabelTableEnvelopes` experimental
+ * flag). It has no effect on a transaction that stores version 1. Reading
+ * resolves every version to the same entries.
+ */
+export type CfcLabelTableEnvelopes = boolean;
+
+export const DEFAULT_CFC_LABEL_TABLE_ENVELOPES: CfcLabelTableEnvelopes = false;
 
 /**
  * Whether commit preparation stores a reclassified value's creator-releasable
@@ -1205,6 +1229,7 @@ export type CfcTxState = {
   triggerReadGating: CfcTriggerReadGating;
   decomposedEnvelopes: CfcDecomposedEnvelopes;
   contentAddressedLabels: CfcContentAddressedLabels;
+  labelTableEnvelopes: CfcLabelTableEnvelopes;
   policyEvaluationMode: CfcPolicyEvaluationMode;
   labelMetadataProtectionMode: CfcLabelMetadataProtectionMode;
   declaredMonotonicityMode: CfcDeclaredMonotonicityMode;

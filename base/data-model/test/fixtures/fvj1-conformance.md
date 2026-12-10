@@ -42,7 +42,8 @@ The file is JSON, holding only ASCII: every other character is escaped. Its
   decodes to, as with whitespace, `1.0e2`, base64 padding, an escape in
   uppercase, or record keys out of order. It is the canonical text.
 - `reencode`: `{"refused": "unencodable"}`, present where the value decoded has
-  no text, as a cycle and a symbol of no registry key have none.
+  no text, as a cycle, a symbol of no registry key, and a symbol or a record
+  whose key is past the format's limit have none.
 - `problematicAt`: present only beside `refused`, as described under
   [Lenient decoding](#lenient-decoding).
 - `divergence`: present where this package falls short of the format, as
@@ -129,6 +130,15 @@ can state and which re-encodes to a refusal.
 
 Nor is any value as large as a floor that section 12 of
 [`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md#12-implementation-guarantees)
-sets, by any measure. An implementation tests the guarantees it states itself:
-at the figures it states, in whatever way suits its host, and through each path
-it offers, whether decoding, encoding, hashing or comparing.
+sets, by any measure but two. An implementation tests the guarantees it states
+itself: at the figures it states, in whatever way suits its host, and through
+each path it offers, whether decoding, encoding, hashing or comparing.
+
+The two are the length of a registered symbol's key and the length of a record
+key, whose floors are also the format's limits, so that every implementation's
+figure for each is the same. For each, the cases hold a key at the limit, which
+round-trips, and a key one code point past it, both as a text, which is refused,
+and as a value, which is put by a patch and whose encoding is refused. The texts
+with a record key past the limit put the record where a decoder might skip the
+check: bare, nested, under `/object`, under `/quote` and below it, and in an
+error's custom properties.

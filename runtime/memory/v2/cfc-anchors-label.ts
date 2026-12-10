@@ -21,6 +21,7 @@
 import type { FabricValue } from "@commonfabric/api";
 import { taggedHashStringOf, valueEqual } from "@commonfabric/data-model";
 import { atomPropagationClass } from "./cfc-atom-classes.ts";
+import { labelTreeOf } from "./cfc-label-tree.ts";
 import { readConsumesEntry } from "./cfc-observation-classes.ts";
 import { broaderEntriesForReader } from "./cfc-scoped-instance-labels.ts";
 import {
@@ -31,8 +32,11 @@ import {
   type StoredCfcEnvelope,
   type StoredCfcEnvelopeDefect,
   storedCfcEnvelopeDefect,
+  storedCfcEnvelopeEntries,
   type StoredCfcLabelEntry,
+  storedCfcLabelHash,
   type StoredInlineCfcLabel,
+  treeLabelNestsTooDeep,
 } from "./cfc-stored-envelope.ts";
 
 /**
@@ -97,8 +101,14 @@ const DEFECT_MESSAGES: {
   "schema": (holder) => `the CFC envelope of ${holder} names no schema`,
   "label-map": (holder) =>
     `the CFC envelope of ${holder} holds no label map the engine reads`,
+  "tree-node": (holder) =>
+    `a node in the label tree of the CFC envelope of ${holder} holds a member the engine does not read`,
+  "tree-row": (holder) =>
+    `a row in the label tree of the CFC envelope of ${holder} names a label the tree does not hold`,
   "entry-path": (holder) =>
     `a label entry in the CFC envelope of ${holder} has no path`,
+  "label-name": (holder) =>
+    `a label in the CFC envelope of ${holder} is held under a name that is not a start of its content hash`,
   "entry-label": (holder) =>
     `a label in the CFC envelope of ${holder} is not one the engine reads`,
   "version-1-reference": (holder) =>
@@ -139,6 +149,23 @@ const readableEnvelopeOf = (
   if (envelope === null || typeof envelope !== "object") return undefined;
   assertReadable(envelope, holder);
   return envelope;
+};
+
+/**
+ * The label-map entries of the stored envelope `envelope`, whichever form
+ * its label map takes, or `undefined` for a document that stores no
+ * envelope.
+ *
+ * @throws AnchorsLabelError as {@link readableEnvelopeOf} does.
+ */
+const entriesOfEnvelope = (
+  envelope: Stored,
+  holder: string,
+): readonly ReadEntry[] | undefined => {
+  const readable = readableEnvelopeOf(envelope, holder);
+  return readable === undefined
+    ? undefined
+    : storedCfcEnvelopeEntries(readable);
 };
 
 /**
@@ -189,7 +216,7 @@ export const confidentialityOver = (
   labelDocument: (hash: string) => Stored,
 ): FabricValue[] => {
   const entriesOf = (envelope: Stored): readonly ReadEntry[] | undefined =>
-    readableEnvelopeOf(envelope, holder)?.labelMap.entries;
+    entriesOfEnvelope(envelope, holder);
   const counted: readonly ReadEntry[] = [
     // A label-metadata template is keyed against the stored document, not
     // the value, so it labels no field. Compared as a payload path,
@@ -230,8 +257,7 @@ export const integrityOver = (
   holder: string,
   labelDocument: (hash: string) => Stored,
 ): FabricValue[] => {
-  const entries: readonly ReadEntry[] =
-    readableEnvelopeOf(own, holder)?.labelMap.entries ?? [];
+  const entries: readonly ReadEntry[] = entriesOfEnvelope(own, holder) ?? [];
   const deepest = new Map<string, { depth: number; entries: ReadEntry[] }>();
   for (const entry of entries) {
     if (isLabelMetadataTemplateEntry(entry)) continue;
@@ -373,8 +399,10 @@ export const anchorsEnvelopeWith = (
  * Helper for {@link anchorsEnvelopeWith}, which builds the envelope it
  * returns, and refuses whatever it cannot read.
  *
- * @throws AnchorsLabelError for an envelope the engine cannot read, and for
- *   a label at an anchor's path that it cannot resolve.
+ * @throws AnchorsLabelError for an envelope the engine cannot read, for a
+ *   label at an anchor's path that it cannot resolve, and for a label that
+ *   would stand inline in a version-3 tree and nests deeper than a tree
+ *   holds one.
  */
 const labeledAnchorsEnvelope = (
   envelope: Stored,
@@ -386,7 +414,9 @@ const labeledAnchorsEnvelope = (
 ): FabricValue | undefined => {
   const stored = readableEnvelopeOf(envelope, holder);
   if (stored === undefined && confidentiality.length === 0) return undefined;
-  const held: readonly ReadEntry[] = stored?.labelMap.entries ?? [];
+  const held: readonly ReadEntry[] = stored === undefined
+    ? []
+    : storedCfcEnvelopeEntries(stored);
   const labeled = new Set(anchorIds);
   const resolved = (entry: ReadEntry) =>
     resolvedLabel(entry.label, holder, labelDocument);
@@ -427,7 +457,7 @@ const labeledAnchorsEnvelope = (
   };
 
   const written = new Set<string>();
-  const entries: FabricValue[] = [];
+  const entries: ReadEntry[] = [];
   for (const entry of held) {
     const anchor = labeledAnchorOf(entry, labeled);
     if (anchor === undefined) {
@@ -477,18 +507,41 @@ const labeledAnchorsEnvelope = (
   const unchanged = entries.length === held.length &&
     entries.every((entry, index) => valueEqual(entry, held[index]));
   if (unchanged) return undefined;
+  // A tree holds an inline label only to a bound on how deep it nests, and
+  // a tree written past it is one no reader reads.
+  if (
+    stored.version === 3 &&
+    entries.some(({ label }) =>
+      !isCfcLabelReference(label) && treeLabelNestsTooDeep(label)
+    )
+  ) {
+    throw new AnchorsLabelError(
+      `the CFC envelope of ${holder} would hold a label that nests deeper than a version-3 label map holds one`,
+    );
+  }
   // A spread copies own enumerable members only, and the check that found
   // `stored` readable also reads members a class defines, so the members it
-  // requires are copied by name.
+  // requires are copied by name. A version-3 envelope keeps its version, so
+  // its entries are written back as the tree of the new list, in which a
+  // label the stored tree holds keeps its name.
   return {
     ...stored,
     version: stored.version,
     schemaHash: stored.schemaHash,
-    labelMap: {
-      ...stored.labelMap,
-      version: stored.labelMap.version,
-      entries,
-    },
+    labelMap: stored.version === 3
+      ? labelTreeOf(
+        entries,
+        // Every label here has a content hash: one the stored tree holds
+        // was found to be named by its hash when the envelope was read,
+        // and one written above is inline.
+        (label) => storedCfcLabelHash(label) as string,
+        stored.labelMap.labels,
+      )
+      : {
+        ...stored.labelMap,
+        version: stored.labelMap.version,
+        entries,
+      },
   };
 };
 

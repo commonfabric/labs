@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { SERVER_EXECUTION_DEFAULT_ENABLED } from "@commonfabric/memory/v2/server-execution-default";
+import { Identity } from "@commonfabric/identity";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
   memoryAclPrincipalsFor,
@@ -148,6 +149,92 @@ describe("memoryAclPrincipalsFor", () => {
         listsPeer,
       }),
     ).toEqual({ serviceDids: [me], delegatingDids: [] });
+  });
+
+  describe("with `delegating`", () => {
+    // A person's toolshed: its peers are the provider's serving identities.
+
+    const provider = async (byte: number) =>
+      (await Identity.fromRaw(new Uint8Array(32).fill(byte))).did();
+
+    it('returns an `isDelegatingPeer` that answers `"reads"` for exactly the listed DIDs, in place of `listsPeer`', async () => {
+      const serving = await provider(41);
+      const other = await provider(42);
+
+      const principals = memoryAclPrincipalsFor({
+        configured: [operator],
+        processIdentityDid: me,
+        serverExecution: true,
+        listsPeer: () => true,
+        delegating: [serving],
+      });
+
+      expect(principals.serviceDids).toEqual([operator]);
+      expect(principals.delegatingDids).toEqual([me]);
+      expect(principals.isDelegatingPeer?.(serving)).toBe("reads");
+      expect(principals.isDelegatingPeer?.(other)).toBe(false);
+    });
+
+    it("returns no `isDelegatingPeer` for an empty list", () => {
+      expect(
+        memoryAclPrincipalsFor({
+          configured: [],
+          processIdentityDid: me,
+          serverExecution: true,
+          delegating: [],
+        }),
+      ).toEqual({ serviceDids: [], delegatingDids: [me] });
+    });
+
+    it("throws without server execution", async () => {
+      const serving = await provider(41);
+
+      expect(() =>
+        memoryAclPrincipalsFor({
+          configured: [],
+          processIdentityDid: me,
+          serverExecution: false,
+          delegating: [serving],
+        })
+      ).toThrow("requires server execution");
+    });
+
+    it("throws for a DID that is not an Ed25519 DID", () => {
+      expect(() =>
+        memoryAclPrincipalsFor({
+          configured: [],
+          processIdentityDid: me,
+          serverExecution: true,
+          delegating: ["did:key:z6MkNotAKey"],
+        })
+      ).toThrow("not an Ed25519 DID");
+    });
+
+    it("throws for the process identity", async () => {
+      const self = await provider(43);
+
+      expect(() =>
+        memoryAclPrincipalsFor({
+          configured: [],
+          processIdentityDid: self,
+          serverExecution: true,
+          delegating: [self],
+        })
+      ).toThrow("own identity");
+    });
+
+    it("throws for a DID `configured` lists as a service DID", async () => {
+      const serving = await provider(41);
+
+      expect(() =>
+        memoryAclPrincipalsFor({
+          configured: [serving],
+          processIdentityDid: me,
+          serverExecution: true,
+          delegating: [serving],
+        })
+      ).toThrow("both list");
+    });
   });
 
   it("operator-configured OWNER-class listing of the process identity is kept VERBATIM (scope report flag F1: explicit configuration wins; the route logs the combination)", () => {

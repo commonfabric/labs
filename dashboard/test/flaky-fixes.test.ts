@@ -12,11 +12,12 @@ import {
 import { afterEach, beforeEach, describe, it } from "@commonfabric/test-support/test";
 
 import { type Contains, containsOnGitHub, FlakyFixes } from "../flaky-fixes.ts";
-import { FLAKY_FIXES_PATH, FLAKY_TESTS_JSON_PATH } from "../flaky-tests-json.ts";
+import { flakyFixesPath, flakyTestsJsonPath } from "../flaky-tests-json.ts";
 import { testSelectionPage } from "../test-selection-page.ts";
 import { makeTestFlakes } from "../tiles/test-flakes.ts";
 import { makeTestSelection } from "../tiles/test-selection.ts";
 import type { Ctx, TileView } from "../types.ts";
+import { CFS_DATASET, LABS_DATASET, REPO } from "../config.ts";
 
 const NOW = Date.parse("2026-08-20T04:00:00.000Z");
 const NEXT_MANIFEST = "2026-08-20T07:00:00.000Z";
@@ -96,7 +97,7 @@ describe("flaky-fixes", () => {
       ? Promise.reject(new Error("HTTP 502"))
       : Promise.resolve(absent.has(commit) ? undefined : containing.has(commit));
   };
-  const fixesHere = () => new FlakyFixes({ file, contains, now: () => NOW });
+  const fixesHere = () => new FlakyFixes(LABS_DATASET, { file, contains, now: () => NOW });
 
   beforeEach(async () => {
     file = `${await Deno.makeTempDir()}/fixes.json`;
@@ -328,7 +329,7 @@ describe("flaky-fixes", () => {
           containing.add("after");
           const looking = Promise.withResolvers<void>();
           const gate = Promise.withResolvers<void>();
-          const fixes = new FlakyFixes({
+          const fixes = new FlakyFixes(LABS_DATASET, {
             file,
             now: () => NOW,
             contains: async (commit, fix) => {
@@ -360,7 +361,7 @@ describe("flaky-fixes", () => {
           containing.add("after");
           const looking = Promise.withResolvers<void>();
           const gate = Promise.withResolvers<void>();
-          const fixes = new FlakyFixes({
+          const fixes = new FlakyFixes(LABS_DATASET, {
             file,
             now: () => NOW,
             contains: async (commit, fix) => {
@@ -500,7 +501,7 @@ describe("flaky-fixes", () => {
         urls.push(input instanceof Request ? input.url : String(input));
         return Promise.resolve(answer);
       });
-      const result = await containsOnGitHub("head", FIX);
+      const result = await containsOnGitHub(REPO, "head", FIX);
       return { result, urls };
     }
 
@@ -536,6 +537,27 @@ describe("flaky-fixes", () => {
       await expect(given(new Response("down", { status: 502 }))).rejects
         .toThrow("502");
     });
+
+    it("is what a repository's marks ask about that repository's commits", async () => {
+      const urls: string[] = [];
+      using _token = stub(
+        Deno.env,
+        "get",
+        (name) => name === "GH_TOKEN" ? "test-token" : undefined,
+      );
+      using _fetch = stub(globalThis, "fetch", (input) => {
+        urls.push(input instanceof Request ? input.url : String(input));
+        return Promise.resolve(Response.json({ status: "ahead" }));
+      });
+      expect(await new FlakyFixes(CFS_DATASET).isOnMain(FIX))
+        .toBe(true);
+      expect(await new FlakyFixes(LABS_DATASET).isOnMain(FIX))
+        .toBe(true);
+      expect(urls.map((url) => new URL(url).pathname)).toEqual([
+        `/repos/${CFS_DATASET.repo}/compare/${FIX}...main`,
+        `/repos/${LABS_DATASET.repo}/compare/${FIX}...main`,
+      ]);
+    });
   });
 
   describe("what the dashboard shows", () => {
@@ -546,7 +568,7 @@ describe("flaky-fixes", () => {
 
     /** The tile's view, which needs nothing of the context. */
     function tileView(fixes: FlakyFixes): Promise<TileView> {
-      const tile = makeTestFlakes({ source: source(), fixes, now: () => NOW });
+      const tile = makeTestFlakes(LABS_DATASET, { source: source(), fixes, now: () => NOW });
       const ctx: Ctx = {
         runs: () => Promise.resolve([]),
         runsFor: () => Promise.resolve([]),
@@ -558,7 +580,7 @@ describe("flaky-fixes", () => {
     /** The response of the tile's route at `path`. */
     function served(fixes: FlakyFixes, path: string, init?: RequestInit) {
       const url = new URL(`http://dashboard${path}`);
-      const route = makeTestFlakes({ source: source(), fixes, now: () => NOW })
+      const route = makeTestFlakes(LABS_DATASET, { source: source(), fixes, now: () => NOW })
         .routes?.find((held) => held.path === path);
       if (route === undefined) throw new Error(`no route at ${path}`);
       return Promise.resolve(route.handler(new Request(url, init), url));
@@ -566,7 +588,7 @@ describe("flaky-fixes", () => {
 
     /** The response to a request to the fixes path holding `body`. */
     const request = (fixes: FlakyFixes, method: string, body: unknown) =>
-      served(fixes, FLAKY_FIXES_PATH, {
+      served(fixes, flakyFixesPath(LABS_DATASET), {
         method,
         body: JSON.stringify(body),
       });
@@ -579,7 +601,7 @@ describe("flaky-fixes", () => {
           status: "warn",
           value: "1 flaky test",
           sub: "1 tentatively fixed · 1h old",
-          href: "/test-selection#flaky",
+          href: "/labs/test-selection#flaky",
         });
       });
 
@@ -590,7 +612,7 @@ describe("flaky-fixes", () => {
           status: "good",
           value: "no unfixed flakes",
           sub: "2 tentatively fixed · 1h old",
-          href: "/test-selection#tentatively-fixed",
+          href: "/labs/test-selection#tentatively-fixed",
         });
       });
 
@@ -647,7 +669,7 @@ describe("flaky-fixes", () => {
     describe("the test selection page", () => {
       /** The page's markup. */
       const page = async (fixes: FlakyFixes) =>
-        testSelectionPage(manifest, NOW, await fixes.states(manifest!)).body;
+        testSelectionPage(LABS_DATASET, manifest, NOW, await fixes.states(manifest!)).body;
 
       it("lists the tentatively fixed apart from the rest, with the fix", async () => {
         const fixes = fixesHere();
@@ -701,8 +723,8 @@ describe("flaky-fixes", () => {
       it("is served with the marks", async () => {
         const fixes = fixesHere();
         await fixes.mark([FIRST], FIX, manifest!);
-        const url = new URL("http://dashboard/test-selection");
-        const [route] = makeTestSelection({ source: source(), fixes }).routes!;
+        const url = new URL("http://dashboard/labs/test-selection");
+        const [route] = makeTestSelection(LABS_DATASET, { source: source(), fixes }).routes!;
         const response = await route!.handler(new Request(url), url);
         expect(await response.text()).toContain('id="tentatively-fixed"');
       });
@@ -713,8 +735,8 @@ describe("flaky-fixes", () => {
 
       it("leave the page listing every test, and saying so", async () => {
         using _errors = stub(console, "error");
-        const url = new URL("http://dashboard/test-selection");
-        const [route] = makeTestSelection({
+        const url = new URL("http://dashboard/labs/test-selection");
+        const [route] = makeTestSelection(LABS_DATASET, {
           source: source(),
           fixes: fixesHere(),
         }).routes!;
@@ -729,7 +751,7 @@ describe("flaky-fixes", () => {
         using _errors = stub(console, "error");
         const fixes = fixesHere();
         const responses = await Promise.all([
-          served(fixes, FLAKY_TESTS_JSON_PATH),
+          served(fixes, flakyTestsJsonPath(LABS_DATASET)),
           request(fixes, "PUT", { commit: FIX, tests: [FIRST_NAMES] }),
           request(fixes, "DELETE", { tests: [FIRST_NAMES] }),
         ]);
@@ -740,15 +762,15 @@ describe("flaky-fixes", () => {
     describe("flaky.json", () => {
       it("says how to mark a test as fixed", async () => {
         const { marking } =
-          await (await served(fixesHere(), FLAKY_TESTS_JSON_PATH)).json();
-        expect(marking).toContain(`PUT to ${FLAKY_FIXES_PATH}`);
+          await (await served(fixesHere(), flakyTestsJsonPath(LABS_DATASET))).json();
+        expect(marking).toContain(`PUT to ${flakyFixesPath(LABS_DATASET)}`);
       });
 
       it("gives the fix of a marked test, and `null` for another", async () => {
         const fixes = fixesHere();
         await fixes.mark([FIRST], FIX, manifest!);
         const { tests } =
-          await (await served(fixes, FLAKY_TESTS_JSON_PATH)).json();
+          await (await served(fixes, flakyTestsJsonPath(LABS_DATASET))).json();
         expect(tests).toMatchObject([
           {
             name: "space > writes",
@@ -773,7 +795,7 @@ describe("flaky-fixes", () => {
         const fixes = fixesHere();
         await fixes.mark([FIRST], FIX, manifest!);
         const { tests } =
-          await (await served(fixes, FLAKY_TESTS_JSON_PATH)).json();
+          await (await served(fixes, flakyTestsJsonPath(LABS_DATASET))).json();
         const failed = {
           place: "main",
           runId: "1001",
@@ -795,7 +817,7 @@ describe("flaky-fixes", () => {
       it("marks each test it names, as `flaky.json` names them, and reports them", async () => {
         const fixes = fixesHere();
         const { tests } =
-          await (await served(fixes, FLAKY_TESTS_JSON_PATH)).json();
+          await (await served(fixes, flakyTestsJsonPath(LABS_DATASET))).json();
         const response = await request(fixes, "PUT", { commit: FIX, tests });
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({
@@ -892,7 +914,7 @@ describe("flaky-fixes", () => {
       }
 
       it("refuses a body that is not JSON", async () => {
-        const response = await served(fixesHere(), FLAKY_FIXES_PATH, {
+        const response = await served(fixesHere(), flakyFixesPath(LABS_DATASET), {
           method: "PUT",
           body: "not JSON",
         });
@@ -901,7 +923,7 @@ describe("flaky-fixes", () => {
 
       it("refuses, and gives no permission for, the methods another site's page may send", async () => {
         for (const method of ["GET", "POST", "OPTIONS"]) {
-          const response = await served(fixesHere(), FLAKY_FIXES_PATH, {
+          const response = await served(fixesHere(), flakyFixesPath(LABS_DATASET), {
             method,
           });
           expect(response.status).toBe(405);

@@ -962,7 +962,7 @@ describe("stored-argument-validation", () => {
         "unknown-source",
         { count: "many" },
         [],
-        3,
+        4,
       );
       const tx = runtime.edit();
       try {

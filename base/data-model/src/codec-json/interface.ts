@@ -21,6 +21,23 @@ import { JSON_CODEC } from "@/codec-interface/interface.ts";
 export const ENCODING_PREFIX_TAG = "fvj1:" as const;
 
 /**
+ * The most code points a registered symbol's key may have in this format, a
+ * hard limit rather than a guarantee (`3-json-encoding.md` Section 3,
+ * `Symbol@1`, and Section 12). The encoder declines a symbol whose key is
+ * longer, and the decoder refuses a `Symbol@1` state that is.
+ */
+export const SYMBOL_KEY_LIMIT = 2 ** 10;
+
+/**
+ * The most code points a record's key may have in this format, a hard limit
+ * rather than a guarantee (`3-json-encoding.md` Section 4 and Section 12). It
+ * holds every record the JSON body writes: a plain object, one under `/object`
+ * or `/quote`, and a type's state. The encoder declines a value holding a
+ * longer key, and the decoder refuses text that writes one.
+ */
+export const RECORD_KEY_LIMIT = 2 ** 10;
+
+/**
  * JSON-compatible codec value. This is the intermediate tree representation
  * used during encode tree walking -- NOT the final serialized form (which is
  * `string`). Internal to the JSON implementation.

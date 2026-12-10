@@ -14,6 +14,7 @@ import {
 } from "@commonfabric/test-support/test";
 
 import { cfcCanonicalClauseDigest } from "../v2/cfc-clause-identity.ts";
+import { type LabelTreeEntry, labelTreeOf } from "../v2/cfc-label-tree.ts";
 import {
   clauseDigestsByEntryAt,
   judgeOwnerReleaseByIntent,
@@ -34,6 +35,11 @@ import {
   type SignedOwnerReleaseByIntentRequest,
   verifyOwnerReleaseByIntentSignature,
 } from "../v2/cfc-owner-release-by-intent.ts";
+import {
+  storedCfcLabelHash,
+  type StoredCfcLabelReference,
+  type StoredInlineCfcLabel,
+} from "../v2/cfc-stored-envelope.ts";
 import { applyCommit, close, type Engine, open, read } from "../v2/engine.ts";
 import { ProtocolError } from "../v2.ts";
 
@@ -72,6 +78,26 @@ const entry = (
   origin,
   ...(observes === undefined ? {} : { observes }),
   label: { confidentiality },
+});
+
+/** A label as the envelopes of these tests hold one. */
+type StoredLabel = StoredInlineCfcLabel | StoredCfcLabelReference;
+
+/** The version-3 envelope whose tree stands for the entries of `listed`. */
+const asTree = (listed: ReturnType<typeof envelope>) => ({
+  version: 3,
+  schemaHash,
+  labelMap: labelTreeOf(
+    listed.labelMap.entries as LabelTreeEntry<
+      { readonly origin?: string; readonly observes?: string },
+      StoredLabel
+    >[],
+    (label) => {
+      const hash = storedCfcLabelHash(label);
+      if (hash === undefined) throw new Error("the label names no hash");
+      return hash;
+    },
+  ),
 });
 
 const digest = (clause: unknown) => cfcCanonicalClauseDigest(clause as never);
@@ -253,6 +279,33 @@ describe("cfc-owner-release-by-intent", () => {
       });
     });
 
+    it("returns the clauses of a version-3 tree's rows as of the same entries in a list", () => {
+      const listed = envelope([
+        entry([], "derived", [personalSpace(OWNER)], "shape"),
+        entry([], "structure", [personalSpace(OTHER)], "enumerate"),
+        entry(["rooms"], "declared", ["elsewhere"]),
+        entry(["cfc", "labels"], "label-metadata", ["template"]),
+        { path: [], origin: "declared", label: { $ref: "cid:known" } },
+      ]);
+      const resolve = (ref: string) =>
+        ref === "cid:known"
+          ? { confidentiality: [personalSpace(OWNER)] }
+          : undefined;
+
+      const byEntry = clauseDigestsByEntryAt(asTree(listed), [], resolve);
+
+      // A tree is read in the order a persist writes a list in, by origin
+      // at one path, whatever order the entries were given in.
+      expect([...byEntry!.keys()]).toEqual([
+        JSON.stringify(["declared", null]),
+        JSON.stringify(["derived", "shape"]),
+        JSON.stringify(["structure", "enumerate"]),
+      ]);
+      expect(byEntry).toEqual(clauseDigestsByEntryAt(listed, [], resolve));
+      expect(clauseDigestsByEntryAt(asTree(listed), [], () => undefined))
+        .toBeUndefined();
+    });
+
     it("resolves a label held by reference, and returns `undefined` when one at the path doesn't resolve", () => {
       const byRef = envelope([
         { path: [], origin: "derived", label: { $ref: "cid:known" } },
@@ -388,6 +441,33 @@ describe("cfc-owner-release-by-intent", () => {
         refused:
           "the envelope the commit leaves holds a label map that is not one",
       });
+    });
+
+    it("returns the release for a commit leaving a version-3 tree that holds no entry at the path", async () => {
+      expect(
+        await commitLeaving(
+          asTree(envelope([entry(["direct"], "declared", [OTHERS])])),
+        ),
+      ).toEqual(verified);
+    });
+
+    it("returns a refusal for a commit leaving a version-3 tree whose rows do not all name labels it holds, or a list in its place", async () => {
+      const tree = asTree(envelope([entry(["direct"], "declared", [])]));
+
+      for (
+        const labelMap of [
+          { ...tree.labelMap, rows: { ".direct": { k8: "missing" } } },
+          { ...tree.labelMap, rows: { direct: {} } },
+          { ...tree.labelMap, labels: [] },
+          { version: 1, entries: [] },
+          "tree",
+        ]
+      ) {
+        expect(await commitLeaving({ ...tree, labelMap })).toEqual({
+          refused:
+            "the envelope the commit leaves holds a label map that is not one",
+        });
+      }
     });
 
     it("returns a refusal for a record whose owner's clause is not on a declared entry at its root", async () => {
@@ -556,6 +636,35 @@ describe("cfc-owner-release-by-intent", () => {
         before: ownerReleaseByIntentEnvelopeDigest(STAMPED),
         after: ownerReleaseByIntentEnvelopeDigest(RELEASED),
       });
+    });
+
+    it("commits the owner's release over a stored version-3 envelope, leaving a version-3 one", async () => {
+      seed(OWNER, asTree(STAMPED));
+      const signed = await sign(
+        owner,
+        requestFor({
+          envelopeDigest: ownerReleaseByIntentEnvelopeDigest(asTree(STAMPED)),
+        }),
+      );
+
+      commitIn(OWNER, OWNER, releaseOps(signed, asTree(RELEASED)));
+
+      expect(storedCfc()).toEqual(asTree(RELEASED));
+    });
+
+    it("throws on a release over a stored version-3 envelope that removes a clause its request does not name", async () => {
+      seed(OWNER, asTree(STAMPED));
+      const signed = await sign(
+        owner,
+        requestFor({
+          releasedClauseDigests: FOREIGN.slice(1).map(digest),
+          envelopeDigest: ownerReleaseByIntentEnvelopeDigest(asTree(STAMPED)),
+        }),
+      );
+
+      expect(() => commitIn(OWNER, OWNER, releaseOps(signed, asTree(RELEASED))))
+        .toThrow(ProtocolError);
+      expect(storedCfc()).toEqual(asTree(STAMPED));
     });
 
     it("commits the drop of another principal's declared clause that a verified release names", async () => {

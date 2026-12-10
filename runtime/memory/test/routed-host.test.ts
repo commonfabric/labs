@@ -410,7 +410,7 @@ describe("routed-host", () => {
       const construct = async (
         acl: (router: string) => {
           delegatingDids?: readonly string[];
-          isDelegatingPeer?: (principal: string) => boolean;
+          isDelegatingPeer?: (principal: string) => boolean | "reads";
         },
       ): Promise<RoutedMemoryHost> => {
         const [toolshed, router] = await Promise.all(
@@ -445,6 +445,14 @@ describe("routed-host", () => {
         await expect(
           construct((router) => ({
             isDelegatingPeer: (principal) => principal === router,
+          })),
+        ).rejects.toThrow();
+      });
+
+      it("throws for a router the server's `isDelegatingPeer` admits as a peer that only reads", async () => {
+        await expect(
+          construct((router) => ({
+            isDelegatingPeer: (principal) => principal === router && "reads",
           })),
         ).rejects.toThrow();
       });

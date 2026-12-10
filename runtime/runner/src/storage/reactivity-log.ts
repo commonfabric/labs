@@ -46,6 +46,10 @@ const internalVerifierReadMarker: unique symbol = Symbol(
   "internalVerifierReadMarker",
 );
 
+const labelMemberWriteReadMarker: unique symbol = Symbol(
+  "labelMemberWriteReadMarker",
+);
+
 const linkResolutionProbeMarker: unique symbol = Symbol(
   "linkResolutionProbeMarker",
 );
@@ -90,6 +94,24 @@ export const internalVerifierRead: Metadata = {
 export const stableInternalVerifierRead: Metadata = Object.freeze({
   ...ignoreReadForScheduling,
   ...internalVerifierRead,
+});
+
+/**
+ * A persist's read of a member of a stored label map that it is about to
+ * write, of the envelope's `schemaHash` and `stampPlacement`, or of the
+ * whole envelope where it replaces that to drop the labels no row names or
+ * changes one of those two members. It is a verifier read in every way but
+ * one: the commit carries it, so the store refuses the commit where another
+ * writer changed
+ * that member, or anything above or beneath it, since this transaction read
+ * the document. A writer that changes one row of a label map leaves every
+ * other row as the store holds it, so the rows it does change are the ones
+ * its commit has to have seen.
+ */
+export const labelMemberWriteRead: Metadata = Object.freeze({
+  ...ignoreReadForScheduling,
+  ...internalVerifierRead,
+  [labelMemberWriteReadMarker]: true,
 });
 
 /**
@@ -542,6 +564,10 @@ export function isMutableTransactionReadAllowed(meta?: Metadata): boolean {
 
 export function isInternalVerifierRead(meta?: Metadata): boolean {
   return meta?.[internalVerifierReadMarker] === true;
+}
+
+export function isLabelMemberWriteRead(meta?: Metadata): boolean {
+  return meta?.[labelMemberWriteReadMarker] === true;
 }
 
 export function isLinkResolutionProbe(meta?: Metadata): boolean {

@@ -12,7 +12,7 @@
  * the span. The chart shows how many tests every available manifest held
  * back, with gaps for missing measurements. The tests are a page away,
  * and served as JSON, with the runs each disagreed across, at
- * `/test-selection/flaky.json`.
+ * the repository's `flaky.json` route.
  *
  * Following the dashboard's values (README.md): it reports on the system.
  * Neither the count nor the page behind it is aggregated per person, and
@@ -22,22 +22,17 @@
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import type { Manifest } from "@commonfabric/test-support/records";
 
+import type { CiDataset } from "../config.ts";
+import { type FixStates, type FlakyFixes, isTentative } from "../flaky-fixes.ts";
 import {
-  type FixStates,
-  type FlakyFixes,
-  isTentative,
-  sharedFlakyFixes,
-} from "../flaky-fixes.ts";
-import {
-  FLAKY_FIXES_PATH,
-  FLAKY_TESTS_JSON_PATH,
+  flakyFixesPath,
   flakyFixesResponse,
+  flakyTestsJsonPath,
   flakyTestsResponse,
 } from "../flaky-tests-json.ts";
 import { compactSpan, groupDigits } from "../lib.ts";
 import {
   collectSelectionTile,
-  sharedTestSelection,
   type TestSelectionSource,
 } from "../test-selection-history.ts";
 import {
@@ -49,11 +44,9 @@ import {
 import {
   FLAKY_SECTION_ID,
   TENTATIVE_SECTION_ID,
-  TEST_SELECTION_PATH,
+  testSelectionPath,
 } from "../test-selection-page.ts";
-import { REPO } from "../config.ts";
-import { publisherRunning } from "../test-selection-activity.ts";
-import type { Status, Tile, TileView } from "../types.ts";
+import type { Ctx, Status, Tile, TileView } from "../types.ts";
 
 /** How many flaky tests turn the dashboard amber. */
 export const FLAKES_WARN = 1;
@@ -61,30 +54,34 @@ export const FLAKES_WARN = 1;
 /** How many turn it red. */
 export const FLAKES_BAD = 10;
 
-/** Builds the tile against a data source and a clock. */
+/**
+ * Builds `dataset`'s tile against a source of its manifests, the marks of its
+ * fixed tests, the reader of its publisher's activity, and a clock.
+ */
 export function makeTestFlakes(
+  dataset: CiDataset,
   options: {
-    source?: TestSelectionSource;
-    fixes?: FlakyFixes;
+    source: TestSelectionSource;
+    fixes: FlakyFixes;
+    activity?: (ctx: Ctx) => Promise<boolean | undefined>;
     now?: () => number;
-  } = {},
+  },
 ): Tile {
-  const source = options.source ?? sharedTestSelection;
-  const fixes = options.fixes ?? sharedFlakyFixes;
+  const { source, fixes } = options;
   const now = options.now ?? Date.now;
   return {
-    label: "flaky tests",
-    repo: REPO,
+    label: `${dataset.name} flakes`,
+    repo: dataset.repo,
     intervalMs: MANIFEST_SHARE_MS,
     routes: [{
-      path: FLAKY_TESTS_JSON_PATH,
-      handler: () => flakyTestsResponse(source.latest, now, fixes),
+      path: flakyTestsJsonPath(dataset),
+      handler: () => flakyTestsResponse(dataset, source.latest, now, fixes),
     }, {
-      path: FLAKY_FIXES_PATH,
+      path: flakyFixesPath(dataset),
       handler: (request) =>
-        flakyFixesResponse(request, source.latest, now, fixes),
+        flakyFixesResponse(dataset, request, source.latest, now, fixes),
     }],
-    collectActivity: publisherRunning,
+    collectActivity: options.activity,
     collect: (_ctx, publish) =>
       collectSelectionTile(
         source,
@@ -96,14 +93,17 @@ export function makeTestFlakes(
               ? new Map()
               : await fixes.states(manifest);
           } catch (error) {
-            console.error("flaky fixes:", describeFailure(error));
+            console.error(
+              `${dataset.name} flaky fixes:`,
+              describeFailure(error),
+            );
             return {
               status: "unknown",
               value: "—",
               sub: "marks of fixes unreadable",
             };
           }
-          return flakesView(manifest, states, now);
+          return flakesView(dataset, manifest, states, now);
         },
         publish,
       ),
@@ -111,6 +111,7 @@ export function makeTestFlakes(
 }
 
 function flakesView(
+  dataset: CiDataset,
   manifest: Manifest | undefined,
   fixes: FixStates,
   clock: () => number,
@@ -158,11 +159,9 @@ function flakesView(
         ? `${groupDigits(tentative)} tentatively fixed`
         : `${days} days of runs`
     } · ${age} old`,
-    href: `${TEST_SELECTION_PATH}#${
+    href: `${testSelectionPath(dataset)}#${
       open === 0 && tentative > 0 ? TENTATIVE_SECTION_ID : FLAKY_SECTION_ID
     }`,
-    hint: `flakes ↗ · as JSON at ${FLAKY_TESTS_JSON_PATH}`,
+    hint: `flakes ↗ · as JSON at ${flakyTestsJsonPath(dataset)}`,
   };
 }
-
-export const testFlakes = makeTestFlakes();

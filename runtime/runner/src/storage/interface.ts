@@ -92,6 +92,7 @@ import type {
   CfcGrantWriteInput,
   CfcLabelMetadataObservation,
   CfcLabelMetadataProtectionMode,
+  CfcLabelTableEnvelopes,
   CfcMetadata,
   CfcPatternReclassification,
   CfcPolicyEvaluationMode,
@@ -1006,6 +1007,9 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * that kicked no loads keep their existing timing.
    */
   crossSpaceSettled?(): Promise<void>;
+
+  /** The number of distinct document instances with a load in flight. */
+  pendingLoadCount?(): number;
 
   /**
    * Documents whose load (`syncCell`) is currently in flight, as
@@ -2851,6 +2855,14 @@ export interface IExtendedStorageTransaction extends IStorageTransaction {
    * and the value is read when the transaction prepares.
    */
   setCfcContentAddressedLabels(enabled: CfcContentAddressedLabels): void;
+
+  /**
+   * Selects whether the persist path writes version 3, whose label map is a
+   * tree, where it would write version 2. A spelling dial like the one
+   * above: neither setting is pinned, and the value is read when the
+   * transaction prepares.
+   */
+  setCfcLabelTableEnvelopes(enabled: CfcLabelTableEnvelopes): void;
 
   /**
    * Whether commit preparation stores a reclassified value's
