@@ -131,4 +131,34 @@ describe("unencodable-write", () => {
       expect(target.get()).toEqual({});
     });
   });
+
+  describe("a reactive action", () => {
+    it("runs once for a write the codec refuses, and reports one `UnencodableValueError`", async () => {
+      // The action writes without reading what it writes, so the revert of
+      // its refused write is no input change to it.
+
+      const target = await emptyCell<Record<string, number>>("derived");
+      let runs = 0;
+      runtime.scheduler.subscribe(
+        (tx) => {
+          runs++;
+          if (runs > RUN_BOUND) return;
+          tx.writeValueOrThrow(target.getAsNormalizedFullLink(), {
+            [overlongKey]: runs,
+          });
+        },
+        { reads: [], shallowReads: [], writes: [] },
+        { isEffect: true },
+      );
+
+      await runtime.scheduler.idleWithPendingCommits();
+      await runtime.idle();
+
+      expect(runs).toBe(1);
+      expect(errors.map(({ name }) => name)).toEqual([
+        "UnencodableValueError",
+      ]);
+      expect(target.get()).toEqual({});
+    });
+  });
 });
