@@ -94,7 +94,11 @@ export type SuccessionClosureLoader = (
  * adds nothing. That document is the space's rather than the piece's, so a
  * source update of another piece between the same two patterns evidences a
  * transition of this one that was no source update as well, which
- * `docs/specs/cfc-conformance-statement.md` carries as a residual.
+ * `docs/specs/cfc-conformance-statement.md` carries as a residual. The
+ * listing is read once, as `load` finds it, and the transition's commit does
+ * not read it again, so a listing staged after that read leaves its edge out
+ * of this replay, which the member then records as done. Missing a late
+ * listing only narrows what the replay grants.
  *
  * Only the edges a match makes are added. The transition also took in each
  * predecessor's attested list as it was written then, and the document holding

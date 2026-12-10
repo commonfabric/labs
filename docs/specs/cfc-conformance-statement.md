@@ -1236,18 +1236,20 @@ specs#101 `SPEC-PENDING` marker.
   hundred files composes in about 90 milliseconds, measured. Only a forged
   member makes the edges dense, and one with a million edges costs one
   preparation about twelve seconds, measured.
-- A re-derivation re-runs only what an earlier source update matched, and
-  adds none of the attested lists that update took in, so a module reaches a
-  list only through edges re-derived down to the module that holds it. A
-  transition whose staging failed before the member recorded it, or whose
-  member a runtime from before the member then left naming another pattern,
-  shows no evidence, and is not re-derived. The first update after the
-  revision rises loads every earlier pattern's verified source closure once: on
-  a Home with 96 revisions over 45 patterns, about 4 to 6 seconds against a
-  remote store and 0.6 seconds with the documents loaded, and the matching
-  itself under 10 milliseconds, measured. It adds an edge per module per
-  earlier source update not already recorded at that position, 514 on that
-  Home.
+- A re-derivation re-runs only what an earlier source update matched, and adds
+  none of the attested lists that update took in, so a module reaches a list
+  only through edges re-derived down to the module that holds it. A transition
+  whose staging failed before the member recorded it, or whose member a runtime
+  from before the member then left naming another pattern, shows no evidence,
+  and is not re-derived. A transition that prepares no source update, such as
+  the default-root heal in `pieces-controller.ts`, records no evidence of its
+  own and runs no re-derivation, so the succession it crosses stays unrepaired.
+  The first update after the revision rises loads every earlier pattern's
+  verified source closure once: on a Home with 96 revisions over 45 patterns,
+  about 4 to 6 seconds against a remote store and 0.6 seconds with the documents
+  loaded, and the matching itself under 10 milliseconds, measured. It adds an
+  edge per module per earlier source update not already recorded at that
+  position, 514 on that Home.
 - An over-grant before the record's span. There the evidence that a
   transition was a source update is the next entry's source document listing
   the previous entry, and that document belongs to the space rather than to
