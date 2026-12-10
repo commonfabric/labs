@@ -4205,10 +4205,11 @@ applies them in this order:
      a path override points at the wrong place; those two cases, which are
      unlikely, read as not connected where not read is due. iMessage and Signal
      have no such note: with no store they answer `ok` with no hits, count as
-     read, and are not named. A row whose id is not a connector's id in form is
-     not read. A store that is connected and did not open (`source_store_error`,
-     or a row that raised) is not read, and neither is `no_instance_state_dir`,
-     with which a source says the search could not see the instance's stores.
+     read, and are not named. A left-out row whose id is not a connector's id in
+     form is not read. A store that is connected and did not open
+     (`source_store_error`, or a row that raised) is not read, and neither is
+     `no_instance_state_dir`, with which a source says the search could not see
+     the instance's stores.
    - **Not asked:** `skipped:filtered_out`, `skipped:not_searchable`,
      `skipped:scaffold` and `skipped:not_indexed`, and the retrieval index's own
      row (`loom.retrieval-index`) where it carries the note
