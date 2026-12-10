@@ -5307,13 +5307,17 @@ describe("runtime-processor", () => {
     describe("joining a visited room", () => {
       const ROOM_SPACE = "did:key:z6Mk-home-worker-visited-room" as DID;
 
-      it("asks Home's controller to join the room, and answers with its decision", async () => {
+      it("asks Home's controller to join the space, and answers with what came of it", async () => {
         await using worker = await homeWorker([]);
         using _housekeeping = stubHousekeeping();
+        const visit = {
+          joined: { decision: "registered", listed: true, accept: "sent" },
+          decision: "sent",
+        } as const;
         using join = stub(
           PiecesController.prototype,
           "joinVisitedRoom",
-          () => Promise.resolve("sent" as const),
+          () => Promise.resolve(visit),
         );
 
         // Routed as a client's request is, through `handleRequest()`.
@@ -5322,7 +5326,7 @@ describe("runtime-processor", () => {
           space: ROOM_SPACE,
         });
 
-        expect(response).toStrictEqual({ decision: "sent" });
+        expect(response).toStrictEqual(visit);
         expect(join.calls.map(({ args }) => args)).toEqual([[ROOM_SPACE]]);
       });
 
@@ -5332,7 +5336,7 @@ describe("runtime-processor", () => {
         using join = stub(
           PiecesController.prototype,
           "joinVisitedRoom",
-          () => Promise.resolve("sent" as const),
+          () => Promise.resolve({ decision: "sent" } as const),
         );
         worker.storeRoot(undefined);
 

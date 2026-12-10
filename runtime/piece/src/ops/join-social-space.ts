@@ -1,11 +1,12 @@
 /**
- * Joining a social space the user was let into by an invitation: the host
- * has Home register the space under its kind, has Home's chat manager accept
- * a room it newly registers, and adds the profile the user joins with to the
- * space's roster, as the share intake (`share-intake.ts`) does for a space
- * offered to the user and its sender does when offering it. An invitation has
- * no sender to write the roster, so the join writes it.
- * `docs/features/private-inbox.md` describes the whole arrangement.
+ * Joining a social space the user was let into by an invitation, or visits
+ * with Home not listing it: the host has Home register the space under its
+ * kind, has Home's chat manager accept a room it newly registers, and adds
+ * the profile the user joins with to the space's roster, as the share intake
+ * (`share-intake.ts`) does for a space offered to the user and its sender
+ * does when offering it. An invitation, like a visit, has no sender to write
+ * the roster, so the join writes it. `docs/features/private-inbox.md`
+ * describes the whole arrangement.
  */
 
 import type { DID } from "@commonfabric/identity";
@@ -19,11 +20,17 @@ import {
 } from "@commonfabric/runner";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { callVerb, type VerbCallSettled } from "../verb-call.ts";
+import {
+  type JoinVisitDecision,
+  joinVisitedRoomOf,
+} from "./join-visited-room.ts";
 import { acceptRoom, ADMITTED_SPACE_KINDS } from "./share-intake.ts";
 import {
   CHAT_ROOM_SPACE_KIND,
+  LOOM_SPACE_KIND,
   type SpaceRefusal,
   vetSpace,
+  vetWritableSpaceRoot,
 } from "./space-vetting.ts";
 
 /**
@@ -155,6 +162,84 @@ export async function joinSocialSpaceOf(
     ...(accept === undefined ? {} : { accept }),
   };
 }
+
+/**
+ * What came of a visit, as {@link joinVisitedSpaceOf} takes its steps:
+ * `joined`, what joining the space as a social space came to, absent where
+ * Home's catalog holds an entry for the space already or Home has no
+ * `registerSharedSpace`; and `decision`, what came of telling Home's chat
+ * manager of the room the space declares, as `joinVisitedRoomOf()` decides.
+ */
+export interface SocialSpaceVisit {
+  /** What joining the space came to, for a space Home's catalog lacks. */
+  joined?: SocialSpaceJoin;
+
+  /** What came of telling the chat manager of the space's room. */
+  decision: JoinVisitDecision;
+}
+
+/**
+ * Joins `identity`, whose Home's result is `home`, to `space`, a space it
+ * visits:
+ *
+ * 1. where Home's shared-space catalog holds no entry for the space, and Home
+ *    has a `registerSharedSpace`, joins it as {@link joinSocialSpaceOf} does,
+ *    by the kind the space declares, or as a Loom's where it declares none,
+ *    once the identity is found to be able to write to it, with the profile
+ *    Home's `#profile` puts first;
+ * 2. tells Home's chat manager of the room the space declares, as
+ *    `joinVisitedRoomOf()` does, so that the manager brings what it records
+ *    of a room it lists up to date, and lists a Loom's declared conversation.
+ *
+ * A space the catalog holds an entry for, archived included, is not joined
+ * again: of Home's catalog, the visit reads only that entry, which loads no
+ * other space, and it writes nothing in the space beyond what the chat
+ * manager's handling of step 2 writes, which is nothing for a room the
+ * person's chats list. That handling lists again a room the person archived,
+ * and lists nothing for a conversation whose container is archived.
+ *
+ * Resolves once the join's calls have settled and the chat manager's event is
+ * sent, which is before the manager has handled it.
+ *
+ * @throws When reading what vetting needs fails other than by a refusal of
+ *   access, or when the host cannot tell the space's kind.
+ */
+export async function joinVisitedSpaceOf(
+  runtime: Runtime,
+  home: Cell<unknown>,
+  identity: DID,
+  space: DID,
+): Promise<SocialSpaceVisit> {
+  const joined = await joinUnlistedSpaceOf(runtime, home, identity, space);
+  const decision = await joinVisitedRoomOf(runtime, home, identity, space);
+  return joined === undefined ? { decision } : { joined, decision };
+}
+
+/**
+ * Helper for {@link joinVisitedSpaceOf}, which takes its first step, and
+ * returns what came of it, or `undefined` where it joins nothing.
+ */
+async function joinUnlistedSpaceOf(
+  runtime: Runtime,
+  home: Cell<unknown>,
+  identity: DID,
+  space: DID,
+): Promise<SocialSpaceJoin | undefined> {
+  if (home.key("registerSharedSpace").getRaw() === undefined) return undefined;
+  const entry = home.key("sharedSpaceCatalog").key("entries").key(space);
+  if (await entry.asSchema(ENTRY_SCHEMA).pull() !== undefined) {
+    return undefined;
+  }
+  // The kind is read only of a space the identity can write to, as vetting
+  // reads it.
+  const root = await vetWritableSpaceRoot(runtime, space, identity);
+  if (!isCell(root)) return { decision: root };
+  const kind = await runtime.spaceKind(space) ?? LOOM_SPACE_KIND;
+  return await joinSocialSpaceOf(runtime, home, identity, space, kind);
+}
+
+/** What {@link joinUnlistedSpaceOf} reads of a catalog entry: whether it is. */
+const ENTRY_SCHEMA = { type: "object" } as const;
 
 /**
  * Helper for {@link joinSocialSpaceOf}, which returns what `call`, a settled

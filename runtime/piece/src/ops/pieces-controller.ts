@@ -124,9 +124,9 @@ import {
   PieceInputPathError,
 } from "./piece-input-path.ts";
 import {
-  type JoinVisitDecision,
-  joinVisitedRoomOf,
-} from "./join-visited-room.ts";
+  joinVisitedSpaceOf,
+  type SocialSpaceVisit,
+} from "./join-social-space.ts";
 import {
   type DeletionMarkDecision,
   markDeletedSpaceOf,
@@ -2468,20 +2468,22 @@ export class PiecesController<T = unknown> {
   }
 
   /**
-   * Tells the identity's chat manager that the identity has joined the
-   * FabriChat room declared by `space`, when the space passes vetting, as
-   * `joinVisitedRoomOf()` says. This controller must be over the identity's
-   * Home space, and Home is brought up, created where it has no root, so a
-   * caller that must not create Home checks first that it exists.
+   * Joins the identity to `space`, a space it visits, as
+   * `joinVisitedSpaceOf()` says: Home lists a social space its catalog holds
+   * no entry for, and the identity's chat manager is told of the room the
+   * space declares. This controller must be over the identity's Home space,
+   * and Home is brought up, created where it has no root, so a caller that
+   * must not create Home checks first that it exists.
    *
-   * Resolves with what was decided, once any event is sent, which is before
-   * the manager has handled it. Rejects when Home cannot be brought up, or when
-   * reading what vetting needs fails other than by a refusal of access.
+   * Resolves with what came of it, once the join's calls have settled and any
+   * event is sent, which is before the manager has handled it. Rejects when
+   * Home cannot be brought up, or when reading what vetting needs fails other
+   * than by a refusal of access.
    */
-  async joinVisitedRoom(space: DID): Promise<JoinVisitDecision> {
+  async joinVisitedRoom(space: DID): Promise<SocialSpaceVisit> {
     this.#assertHomeSpace("join a visited room");
     const home = (await this.ensureDefaultPattern()).getCell();
-    return await joinVisitedRoomOf(
+    return await joinVisitedSpaceOf(
       this.runtime,
       home,
       this.runtime.userIdentityDID,

@@ -4281,11 +4281,14 @@ export type HomePatternResponse = {
 
 /**
  * What a {@link RequestType.JoinVisitedRoom} request came to, absent where the
- * user has no Home: `sent` to the chat manager, `no-chat-manager` for a Home
- * whose chat manager has no `joinRoom`, or the reason vetting refused the
- * space or its declared chat.
+ * user has no Home, as `joinVisitedSpaceOf()` returns it: what joining a space
+ * Home's catalog holds no entry for came to, as `joined`, and, as `decision`,
+ * `sent` to the chat manager, `no-chat-manager` for a Home whose chat manager
+ * has no `joinRoom`, or the reason vetting refused the space or its declared
+ * chat.
  */
 export type JoinVisitedRoomResponse = {
+  joined?: SocialSpaceJoin;
   decision?: JoinVisitDecision;
 };
 

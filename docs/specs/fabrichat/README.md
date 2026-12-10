@@ -434,7 +434,7 @@ design, as below.
   unless an acceptance sets `keepArchived`. A successful message or reaction
   sends this declaration to `joinRoom`. The host can also join the declared
   conversation when the user visits a container
-  ([visiting rooms](../../features/private-inbox.md#joining-a-room-the-user-visits)).
+  ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 - **Request ids.** A rendered control sends no `requestId`, and the manager
   uses the event's own key (`eventKey()`), which is the same on every run of
   that event.
