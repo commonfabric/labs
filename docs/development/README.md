@@ -104,6 +104,8 @@ mapped in [`../README.md`](../README.md).
 - [`deno-coverage-guard-line-artifact.md`](deno-coverage-guard-line-artifact.md)
   — why `deno coverage` reports a one-line guard as uncovered whenever its
   branch is not taken
+- [`compiled-row-reference-hardware.md`](compiled-row-reference-hardware.md) —
+  how to qualify storage for the compiled row runtime’s durable targets
 - [`BENCHMARKS.md`](BENCHMARKS.md) — how the `deno bench` files run in
   continuous integration, where the results are charted and served as JSON
   for finding the commit behind a rise, what a bench file must do to be

@@ -1,0 +1,58 @@
+name: Compiled row core
+
+on:
+  pull_request:
+    paths:
+      - "runtime/core/**"
+      - "docs/specs/compiled-row-runtime/**"
+      - "docs/plans/compiled-row-runtime/**"
+      - ".github/workflows/compiled-row-core.yml"
+  push:
+    branches: [main]
+    paths:
+      - "runtime/core/**"
+      - "docs/specs/compiled-row-runtime/**"
+      - "docs/plans/compiled-row-runtime/**"
+      - ".github/workflows/compiled-row-core.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🔎 Check the test catalog and assignments
+        run: python3 check-test-catalog.py
+
+      - name: 🔧 Install pinned Rust toolchain
+        run: rustup show
+
+      - name: 🔎 Check formatting
+        run: cargo fmt --all --check
+
+      - name: 🔎 Check native lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: 🔎 Check WebAssembly lints
+        run: cargo clippy --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: 🧪 Build and test natively
+        run: |
+          cargo build --workspace --locked
+          cargo test --workspace --locked
+
+      - name: 🧪 Test and build WebAssembly
+        run: |
+          cargo test --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --lib
+          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --release
+          bash check-wasm-size.sh
