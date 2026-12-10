@@ -23,6 +23,7 @@ import {
   parseCfcLabelReference,
   storedCfcLabelHash,
 } from "@commonfabric/memory/v2/cfc-stored-envelope";
+import { SharedLabels } from "@commonfabric/memory/v2/shared-label-values";
 import { canonicalizeCfcLabel } from "./canonical.ts";
 import type { IFCLabel } from "./label-view-core.ts";
 import { onSchemaRegistryClear } from "../schema-registry.ts";
@@ -170,6 +171,22 @@ export const registerCfcLabelDocument = (
  */
 export const lookupCfcLabelDocument = (hash: string): IFCLabel | undefined =>
   labelsByHash.get(hash);
+
+// The one copy of each inline label that the realm's resolved envelopes hold
+// between them. A label above the inline limit is shared through the
+// registry above, by the document that holds it; a label below it is stored
+// in every entry that carries it, and this table is what gives those entries
+// one object. The table holds each copy weakly, so it needs no clearing.
+const inlineLabels = new SharedLabels<IFCLabel>();
+
+/**
+ * The realm's shared copy of `label`, a label some stored entry holds
+ * inline: the copy still held of a label with the same content, or `label`
+ * itself, which becomes that copy. A label that is not deep-frozen is
+ * returned as it is, since a shared copy must not change.
+ */
+export const sharedInlineCfcLabel = (label: IFCLabel): IFCLabel =>
+  inlineLabels.share(label);
 
 /**
  * Helper for the stored forms below, which returns what an envelope of

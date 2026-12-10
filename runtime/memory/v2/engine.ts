@@ -103,6 +103,7 @@ import { aclDocId, isDeletionTombstone } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import { deletionTombstoneOf, readAclHeads } from "./acl-heads.ts";
 import { prefixRange } from "./prefix-range.ts";
+import { SharedLabelMaps } from "./shared-label-values.ts";
 import {
   type ApplyOpOperation,
   type ApplyOpResolution,
@@ -1563,6 +1564,15 @@ export type Engine = {
    */
   heldDocuments: HeldDocuments<EntityDocument>;
 
+  /**
+   * The one copy of each label that the label maps of this engine's decoded
+   * documents hold between them. A revision is decoded with a label object
+   * and a path array for every entry of its label map, and what the cache
+   * and its readers keep is the document with those repeats replaced
+   * ({@link SharedLabelMaps.share}).
+   */
+  sharedLabelMaps: SharedLabelMaps;
+
   /** The coordinator this engine's cache reports to for the bound across
    * engines (the open option of the same name), if it has one. */
   documentCacheCoordinator?: DocumentCacheCoordinator;
@@ -2921,6 +2931,7 @@ export const open = async (
       resumes: 0,
     },
     heldDocuments: new HeldDocuments(),
+    sharedLabelMaps: new SharedLabelMaps(),
     ...(documentCacheCoordinator === undefined
       ? {}
       : { documentCacheCoordinator }),
@@ -3541,6 +3552,9 @@ const readStateForScopeKey = (
         // `sqlite` ops are never stored as revisions; unreachable.
         throw new Error(`unexpected stored revision op: ${row.op}`);
     }
+    // Before the copy is cached or held, so every reader of the revision is
+    // given the one whose label map shares its labels and paths.
+    if (document !== null) document = engine.sharedLabelMaps.share(document);
     document = cacheDocumentForRevision(engine, {
       key: cacheKey,
       address: revisionKey(resolvedBranch, id, scopeKey),
