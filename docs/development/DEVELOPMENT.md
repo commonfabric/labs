@@ -454,22 +454,83 @@ come up.
 
 ### General principles
 
-- Prefer general solutions to special cases, and less code to more. A refactor
-  aims to reduce the total amount of code, not counting new documentation and
-  tests.
+- Prioritize simplicity. Prefer general solutions to special cases, and less
+  code to more: simplicity usually shows as fewer lines of code. A refactor aims
+  to reduce the total amount of code, not counting new documentation and tests.
 - Design formats and protocols without version numbers. Build a format or
   protocol so that a reader handles data from older and newer writers alike,
   rather than marking each change with a version.
 - A function given input that violates its contract throws. It does not
   discard the input.
 - When code you are changing has a limitation, fix it rather than documenting
-  it as a known limitation.
-- Do not rely on a prompt to keep an operation safe. People approve prompts
-  without reading them, and an attacker can make a dangerous operation look
-  safe. Enforce the boundary in code. A confirmation is still right where the
-  person's decision is the input, such as consent to release their own data in
-  CFC declassification, or where it guards against a mistake, such as deleting
-  a document.
+  it as a known limitation. A bug is a bug whether it is declared or not.
+- Prompting the user for permission is not a security model. Users are not
+  qualified to advocate on their own behalf. Even among experienced users,
+  prompts lead to prompt fatigue. Attackers can always make dangerous operations
+  seem safe to a user. Security cannot rely on the user to verify what
+  operations are safe and which are not.
+- A prompt is also not a good way to obtain consent or to prevent mistakes.
+  Prompt fatigue means the user is not giving meaningful informed consent, nor
+  meaningfully understanding the mistake the prompt would guard against.
+  Interrupting the user also puts them in the wrong frame of mind for either.
+  Use other mechanisms, described in the literature on usable security and
+  interface design, such as Ka-Ping Yee's "User Interaction Design for Secure
+  Systems" (2002) and Aza Raskin's "Never Use a Warning When You Mean Undo"
+  (2007): for example, let the action that expresses the user's choice grant
+  exactly the access it names (a file the user picks is the file the code may
+  read), and offer undo instead of asking for confirmation. This applies to CFC
+  declassification consent as much as to deleting a document.
+- Avoid adding caches. Cache layers cost memory, and usually paper over
+  underlying architectural problems. Before adding a cache, consider whether the
+  performance improvements can be achieved in some other more principled
+  fashion, and quantify the improvements the cache will bring under different
+  loads and read/write patterns. If a cache introduces less than a clear 10x
+  performance benefit in normal usage, or introduces a regression in any kind
+  of usage pattern, reject it as a performance improvement.
+- Byte data must be stored as actual bytes, not base64, data: URLs, or any
+  similarly inefficient scheme. Byte data should, as much as possible, use
+  zero-copy transfers (e.g. sharing read-only buffers, not copying bytes). Byte
+  data should never be transferred over text protocols or in text formats like
+  XML or JSON. Hex byte strings are only allowed in debug output, and long
+  values must be truncated to keep logs readable.
+- Formats should not allow erroneous conditions to be expressed: avoid a bit
+  field with mutually exclusive bits, a length around data that specifies its
+  own length, and a count for repeating data that also uses a sentinel to mark
+  the last entry. "Avoid representing invalid state" below applies the same
+  rule to TypeScript types.
+- Round-tripping data should either succeed without data loss or fail loudly.
+- Prefer the simplest carrier possible. UDP is simpler than TCP, which is
+  simpler than WebSockets, which is simpler than Server Sent Events, which is
+  simpler than REST. A bespoke binary protocol is simpler than a bespoke text
+  protocol, which is simpler than a JSON vocabulary, which is simpler than an
+  XML vocabulary.
+- Code should never change the behavior of other code, e.g. dynamically
+  replacing a method implementation or using reflection or monkey-patching
+  APIs. What code appears to do should match what it does: looking at a
+  method's definition should safely tell you what that method does. A new
+  test does not replace a method by assignment either; an existing test that
+  does is moved to a seam, as "Making a private member reachable from a test"
+  describes.
+- When writing code for macOS or iOS applications that are intended for App
+  Store distribution, never use private APIs. Local tools and tests may.
+- When you see violations of these principles in code unrelated to your change,
+  fix them in a separate change, or, if you cannot, file a Topic about them on
+  Estuary (`skills/topics/SKILL.md`).
+
+#### Avoid timeouts, retry loops, sleeps, and polling
+
+A timeout puts an upper bound on success, so work that would have completed
+fails instead. A retry loop hides a failure that should not happen. A sleep sets
+a floor on how long an operation takes and depends on timings lining up. A poll
+wastes work while nothing changes and notices a change late; the component that
+changes the state sends a notification instead, for example over a long-lived
+socket. Never use a timer to trigger work, and never trigger work on a periodic
+interval. Avoid all of them. When you work in code that has any, refactor it to
+remove it, unless [`waiting-in-tests.md`](waiting-in-tests.md) lists it as a
+wait the repo keeps. For tests, that document is the canonical guidance: read it
+before removing a wait, and its companion
+[`waiting-in-tests-rationale.md`](waiting-in-tests-rationale.md) before changing
+the wait machinery.
 
 ### Error Handling
 

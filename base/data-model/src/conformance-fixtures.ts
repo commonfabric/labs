@@ -21,10 +21,19 @@ import type {
   FabricPlainObject,
   FabricValue,
 } from "@/interface.ts";
-import { ProblematicValue, UnknownValue } from "@/codec-common";
+import {
+  codePointCountOf,
+  ProblematicValue,
+  UnknownValue,
+} from "@/codec-common";
 import { CODEC_META_TAGS } from "@/codec-interface/codec-meta-tags.ts";
 import { CODEC_TYPE_TAGS } from "@/codec-interface/codec-type-tags.ts";
-import { createBaseJsonRegistry, JsonCodecEngine } from "@/codec-json";
+import {
+  createBaseJsonRegistry,
+  JsonCodecEngine,
+  RECORD_KEY_LIMIT,
+  SYMBOL_KEY_LIMIT,
+} from "@/codec-json";
 import { deepFreeze } from "@/deep-freeze.ts";
 import {
   FabricError,
@@ -78,12 +87,16 @@ export type ValuePatch = {
 
   /**
    * What is put there: the array, record or instance at the path `cycle`,
-   * which closes a cycle, or a symbol of no registry key, under its
-   * description, `null` being none.
+   * which closes a cycle; a symbol of no registry key, under its description,
+   * `null` being none; a symbol registered under a key longer than the `fvj1:`
+   * format allows; or a record holding `null` under a key longer than the
+   * format allows.
    */
   readonly put:
     | { readonly cycle: ValuePath }
-    | { readonly unregisteredSymbol: FixtureString | null };
+    | { readonly unregisteredSymbol: FixtureString | null }
+    | { readonly registeredSymbol: FixtureString }
+    | { readonly recordWithKey: FixtureString };
 };
 
 /**
@@ -121,7 +134,7 @@ export type TextWithMods = {
  * A measure of a value's size by which `3-json-encoding.md` section 12 has an
  * implementation state a guarantee: the longest array, the largest record, the
  * longest string, the longest byte sequence, the longest registered symbol's
- * key, the depth, and the largest bigint.
+ * key, the longest record key, the depth, and the largest bigint.
  */
 export type SizeMeasure =
   | "arrayLength"
@@ -129,6 +142,7 @@ export type SizeMeasure =
   | "stringLength"
   | "bytesLength"
   | "symbolKeyLength"
+  | "recordKeyLength"
   | "depth"
   | "bigintBytes";
 
@@ -262,6 +276,7 @@ const SIZE_MEASURES: readonly SizeMeasure[] = [
   "stringLength",
   "bytesLength",
   "symbolKeyLength",
+  "recordKeyLength",
   "depth",
   "bigintBytes",
 ];
@@ -269,7 +284,8 @@ const SIZE_MEASURES: readonly SizeMeasure[] = [
 /**
  * The floor `3-json-encoding.md` section 12 sets by each measure: the smallest
  * guarantee an implementation may state, and the size past which a fixture
- * entry states what it requires.
+ * entry states what it requires. The floors for a registered symbol's key and
+ * for a record key are also the format's limits on them.
  */
 export const SIZE_FLOORS: { readonly [Measure in SizeMeasure]: number } = Object
   .freeze({
@@ -277,9 +293,10 @@ export const SIZE_FLOORS: { readonly [Measure in SizeMeasure]: number } = Object
     propertyCount: 2 ** 14,
     stringLength: 2 ** 24,
     bytesLength: 2 ** 24,
-    symbolKeyLength: 2 ** 10,
+    symbolKeyLength: SYMBOL_KEY_LIMIT,
+    recordKeyLength: RECORD_KEY_LIMIT,
     depth: 2 ** 9,
-    bigintBytes: 2 ** 21,
+    bigintBytes: 2 ** 16,
   });
 
 /**
@@ -294,7 +311,8 @@ export const SIZE_GUARANTEES: {
     propertyCount: Infinity,
     stringLength: 2 ** 26,
     bytesLength: 2 ** 27,
-    symbolKeyLength: 2 ** 26,
+    symbolKeyLength: SYMBOL_KEY_LIMIT,
+    recordKeyLength: RECORD_KEY_LIMIT,
     depth: 2 ** 9,
     bigintBytes: 2 ** 26,
   });
@@ -363,8 +381,9 @@ export function meetsRequirements(
  * Returns the size by each measure of the value `stated` writes, as
  * `3-json-encoding.md` section 12 measures it, read from the text: the longest
  * array, a `/hole` run counting every hole it stands for; the largest record,
- * any object in the JSON body counting; the longest string, byte sequence and
- * registered symbol's key; the depth; and the size of the largest bigint, a
+ * any object in the JSON body counting; the longest string, byte sequence,
+ * registered symbol's key and record key; the depth; and the size of the
+ * largest bigint, a
  * `BigInt@1` value or a temporal quantity's, in bytes. Each is zero for a text
  * that is not `fvj1:` JSON.
  */
@@ -377,6 +396,7 @@ function sizesOf(
     stringLength: 0,
     bytesLength: 0,
     symbolKeyLength: 0,
+    recordKeyLength: 0,
     depth: 0,
     bigintBytes: 0,
   };
@@ -449,7 +469,12 @@ function sizesOf(
     note("depth", depth + 1);
     note("propertyCount", members.length);
     for (const [key, held] of members) {
-      note("stringLength", codePointCountOf(key));
+      // A key past the format's limit is malformed rather than large, and
+      // writes no key a reader could be asked to support.
+      const length = codePointCountOf(key);
+      if (length <= RECORD_KEY_LIMIT) {
+        note("recordKeyLength", length);
+      }
       visit(held, depth + 1, literal);
     }
   };
@@ -495,8 +520,13 @@ function measurePrimitiveState(
       noteBytes(fieldOf("hash"));
       break;
     case CODEC_TYPE_TAGS.Symbol:
+      // A key past the format's limit is malformed rather than large, and
+      // writes no key a reader could be asked to support.
       if (typeof state === "string") {
-        note("symbolKeyLength", codePointCountOf(state));
+        const length = codePointCountOf(state);
+        if (length <= SYMBOL_KEY_LIMIT) {
+          note("symbolKeyLength", length);
+        }
       }
       break;
     case CODEC_TYPE_TAGS.BigInt:
@@ -511,18 +541,6 @@ function measurePrimitiveState(
       // A number, written as a string or not at all.
       break;
   }
-}
-
-/**
- * Returns the count of Unicode code points in `text`, a lone surrogate
- * counting as one, as `3-json-encoding.md` section 12 counts them.
- */
-function codePointCountOf(text: string): number {
-  let count = 0;
-  for (const _ of text) {
-    count++;
-  }
-  return count;
 }
 
 /**
@@ -558,18 +576,21 @@ function holeCountOf(entry: unknown): number | undefined {
  * this package's encoder reserves.
  *
  * What no text carries is written as `null`, with a patch putting it there: a
- * cycle, where it closes, and a symbol of no registry key. An `UnknownValue`
- * under a tag one of this package's classes claims has that tag in
- * `unclaimed`. The walk finding these passes through arrays, records and the
- * fields of instances, by the paths `test/fixtures/value-probes.md` defines,
- * so that a cycle may pass through or close at an instance. Nor does a text
- * carry how a value was built: sharing, a `NaN`'s bits, bytes viewed through
- * part of a larger buffer.
+ * cycle, where it closes, a symbol of no registry key, a symbol whose key is
+ * longer than the format allows, and a record holding `null` under such a key.
+ * An `UnknownValue` under a tag one of this
+ * package's classes claims has that tag in `unclaimed`. The walk finding these
+ * passes through arrays, records and the fields of instances, by the paths
+ * `test/fixtures/value-probes.md` defines, so that a cycle may pass through or
+ * close at an instance. Nor does a text carry how a value was built: sharing, a
+ * `NaN`'s bits, bytes viewed through part of a larger buffer.
  *
  * @throws If the walk reaches an `UnknownValue` under one of the tags the
  *   format itself decides, which no codec can be left out for, so that no text
  *   and mods write it; if a cycle closes in place of a link's payload, which
- *   no text holds as `null`; or what this package's JSON encoder throws,
+ *   no text holds as `null`; if a record holds a key longer than the format
+ *   allows beside another key, over anything but `null`, or as an instance's
+ *   field, which no patch puts; or what this package's JSON encoder throws,
  *   refusing `value` with those replaced.
  */
 export function textWithModsOf(value: FabricValue): TextWithMods {
@@ -621,17 +642,26 @@ function replaceUntextual(
   patches: ValuePatch[],
   unknownTags: Set<string>,
 ): FabricValue {
-  if (typeof value === "symbol" && Symbol.keyFor(value) === undefined) {
-    const { description } = value;
-    patches.push({
-      at: path,
-      put: {
-        unregisteredSymbol: (description === undefined)
-          ? null
-          : fixtureStringOf(description),
-      },
-    });
-    return null;
+  if (typeof value === "symbol") {
+    const key = Symbol.keyFor(value);
+    if (key === undefined) {
+      const { description } = value;
+      patches.push({
+        at: path,
+        put: {
+          unregisteredSymbol: (description === undefined)
+            ? null
+            : fixtureStringOf(description),
+        },
+      });
+      return null;
+    } else if (codePointCountOf(key) > SYMBOL_KEY_LIMIT) {
+      patches.push({
+        at: path,
+        put: { registeredSymbol: fixtureStringOf(key) },
+      });
+      return null;
+    }
   } else if (value instanceof UnknownValue) {
     unknownTags.add(value.wireTypeTag);
   }
@@ -654,8 +684,32 @@ function replaceUntextual(
     }
     return result;
   } else if (isFabricPlainObject(value)) {
+    const keys = Object.keys(value);
+    const overlong = keys.find((key) =>
+      codePointCountOf(key) > RECORD_KEY_LIMIT
+    );
+    if (overlong !== undefined) {
+      // A patch puts the record where the text holds `null`, which an
+      // instance's field, such as an error's extras or a link's payload,
+      // cannot be.
+      const holder = enclosing.at(-1);
+      const isField = holder !== undefined && !isFabricArray(holder) &&
+        !isFabricPlainObject(holder);
+      if (keys.length !== 1 || value[overlong] !== null || isField) {
+        throw new Error(
+          "No text and mods write a record holding a key longer than the " +
+            "format allows beside another key, over anything but `null`, " +
+            "or as an instance's field.",
+        );
+      }
+      patches.push({
+        at: path,
+        put: { recordWithKey: fixtureStringOf(overlong) },
+      });
+      return null;
+    }
     const result = {};
-    for (const key of Object.keys(value).sort(utf8Compare)) {
+    for (const key of keys.sort(utf8Compare)) {
       defineOwn(result, key, replaceAt(fixtureStringOf(key), value[key]));
     }
     return result;
@@ -798,7 +852,7 @@ export function fabricValueOfTextWithMods(
   for (const { keys, put, target } of ordered) {
     const { holders } = followPath(result, keys);
     const value = (target === undefined)
-      ? symbolOf(put)
+      ? untextualOf(put)
       : containerAt(result, target);
     result = putAt(result, holders, keys, keys.length - 1, value);
   }
@@ -806,8 +860,7 @@ export function fabricValueOfTextWithMods(
   for (const { at, keys, put, target } of planned) {
     const { leaf } = followPath(result, keys);
     const holds = (target === undefined)
-      ? (typeof leaf === "symbol" && Symbol.keyFor(leaf) === undefined &&
-        leaf.description === symbolOf(put).description)
+      ? isUntextual(leaf, put)
       : (leaf === containerAt(result, target));
     if (!holds) {
       throw new Error(
@@ -1001,14 +1054,81 @@ function patchTargetOf(
     case "unregisteredSymbol": {
       return undefined;
     }
+    case "registeredSymbol": {
+      const key = stringOf(payload);
+      if (codePointCountOf(key) <= SYMBOL_KEY_LIMIT) {
+        throw new Error(
+          `A registered symbol's key that the format carries: ` +
+            JSON.stringify(payload),
+        );
+      }
+      return undefined;
+    }
+    case "recordWithKey": {
+      const key = stringOf(payload);
+      if (codePointCountOf(key) <= RECORD_KEY_LIMIT) {
+        throw new Error(
+          `A record key that the format carries: ${JSON.stringify(payload)}`,
+        );
+      }
+      return undefined;
+    }
   }
   throw new Error(`Not a patch kind: ${kind}`);
 }
 
-/** Returns the symbol of no registry key that `put` puts. */
+/**
+ * Returns what `put`, which puts no cycle, puts: a symbol, or a record holding
+ * `null` under a key the format does not carry.
+ */
+function untextualOf(put: FixtureJson): FabricValue {
+  const [kind, payload] = soleEntryOf(put);
+  if (kind === "recordWithKey") {
+    const record = {};
+    defineOwn(record, stringOf(payload), null);
+    return record;
+  }
+  return symbolOf(put);
+}
+
+/**
+ * Indicates whether `leaf` is what `put`, which puts no cycle, stands for, as
+ * {@link untextualOf} makes it.
+ */
+function isUntextual(leaf: PathLeaf, put: FixtureJson): boolean {
+  const [kind, payload] = soleEntryOf(put);
+  if (kind === "recordWithKey") {
+    const key = stringOf(payload);
+    return !(leaf instanceof ErrorExtras) && isFabricPlainObject(leaf) &&
+      Object.keys(leaf).length === 1 && Object.hasOwn(leaf, key) &&
+      leaf[key] === null;
+  }
+  return isSameSymbol(leaf, symbolOf(put));
+}
+
+/**
+ * Returns the symbol that `put` puts: one of no registry key, or one
+ * registered under a key the format does not carry.
+ */
 function symbolOf(put: FixtureJson): symbol {
-  const [, description] = soleEntryOf(put);
-  return (description === null) ? Symbol() : Symbol(stringOf(description));
+  const [kind, payload] = soleEntryOf(put);
+  if (kind === "registeredSymbol") {
+    return Symbol.for(stringOf(payload));
+  }
+  return (payload === null) ? Symbol() : Symbol(stringOf(payload));
+}
+
+/**
+ * Indicates whether `leaf` is the symbol `expected` stands for: the same
+ * registered symbol, or a symbol of no registry key under the same
+ * description.
+ */
+function isSameSymbol(leaf: PathLeaf, expected: symbol): boolean {
+  if (Symbol.keyFor(expected) !== undefined) {
+    return leaf === expected;
+  }
+  return typeof leaf === "symbol" && Symbol.keyFor(leaf) === undefined &&
+    leaf.description === expected.description;
 }
 
 /**
@@ -1512,9 +1632,12 @@ function jsonTagOf(value: FabricValue): string {
  * every JSON reader keeps.
  */
 function fixtureStringOf(value: string): FixtureString {
-  return value.isWellFormed()
-    ? value
-    : { utf16: Array.from(value, (_, i) => value.charCodeAt(i)) };
+  return value.isWellFormed() ? value : {
+    utf16: Array.from(
+      { length: value.length },
+      (_, i) => value.charCodeAt(i),
+    ),
+  };
 }
 
 /** Returns the string a fixture's string writes. */

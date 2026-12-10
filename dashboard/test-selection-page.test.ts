@@ -24,13 +24,13 @@ import {
   LANE_BUDGET_FALLBACK_SECONDS,
 } from "./test-selection-manifest.ts";
 import { livePage } from "./live-page.ts";
-import { REPO } from "./config.ts";
+import { LABS_DATASET, REPO } from "./config.ts";
 
 const NOW = Date.parse("2026-08-20T04:00:00.000Z");
 
 /** The page as the route serves it. */
 function pageHtml(manifest: Manifest | undefined, now: number): string {
-  return livePage(testSelectionPage(manifest, now));
+  return livePage(testSelectionPage(LABS_DATASET, manifest, now));
 }
 
 /** A manifest whose one test was held back as flaky. */
@@ -63,7 +63,7 @@ describe("test-selection-page", () => {
 
     it("links to the flaky tests as JSON", () => {
       expect(pageHtml(heldBack(), NOW)).toContain(
-        '<a href="/test-selection/flaky.json">',
+        '<a href="/labs/test-selection/flaky.json">',
       );
     });
 

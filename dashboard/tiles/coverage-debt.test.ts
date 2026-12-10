@@ -13,10 +13,12 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import type { Ctx } from "../types.ts";
 import { GitHubStatusError } from "../lib.ts";
+import { CFS_DATASET, LABS_DATASET } from "../config.ts";
 import {
   type CoverageDebtSample,
   type CoverageDebtSource,
   CoverageDebtStore,
+  liveCoverageDebtSource,
 } from "../coverage-debt-history.ts";
 import {
   type GitHubRun,
@@ -380,7 +382,7 @@ describe("coverage-debt", () => {
           : { workflow_runs: workflowRuns, total_count: workflowRuns.length };
         return Promise.resolve(answer as T);
       };
-      const lookup = coverageRunsOf(new RunLists(), request);
+      const lookup = coverageRunsOf(LABS_DATASET, new RunLists(), request);
       const runs = await lookup.list(NOW - 2 * DAY_MS);
 
       // Run 2 is the first created before the time asked for, which tells
@@ -403,7 +405,7 @@ describe("coverage-debt", () => {
     it("returns the view its window of days supports", async () => {
       const directory = await Deno.makeTempDir({ prefix: "coverage-tile-" });
       try {
-        const tile = makeCoverageDebt({
+        const tile = makeCoverageDebt(LABS_DATASET, {
           source: stubStore(64000),
           store: new CoverageDebtStore(join(directory, "history.json")),
           now: () => NOW,
@@ -435,7 +437,7 @@ describe("coverage-debt", () => {
         }
       }
       try {
-        const tile = makeCoverageDebt({
+        const tile = makeCoverageDebt(LABS_DATASET, {
           source: stubStore(64000),
           store: new CoverageDebtStore(join(directory, "history.json")),
           now: () => NOW,
@@ -449,7 +451,7 @@ describe("coverage-debt", () => {
       } finally {
         await Deno.remove(directory, { recursive: true });
       }
-      expect(asked).toEqual(["commonfabric/labs deno.yml coverage debt"]);
+      expect(asked).toEqual(["commonfabric/labs deno.yml labs coverage debt"]);
     });
 
     it("returns gray naming the failure when no day could be read", async () => {
@@ -458,7 +460,7 @@ describe("coverage-debt", () => {
       const error = console.error;
       console.error = (...parts: unknown[]) => void logged.push(parts[0]);
       try {
-        const tile = makeCoverageDebt({
+        const tile = makeCoverageDebt(LABS_DATASET, {
           source: stubStore(new Error("HTTP 500")),
           store: new CoverageDebtStore(join(directory, "history.json")),
           now: () => NOW,
@@ -472,7 +474,7 @@ describe("coverage-debt", () => {
         console.error = error;
         await Deno.remove(directory, { recursive: true });
       }
-      expect(logged).toEqual(["coverage debt: could not collect:"]);
+      expect(logged).toEqual(["labs coverage debt: could not collect:"]);
     });
 
     it("returns gray naming the failure, not red, when the runs it could not check leave the history stale", async () => {
@@ -488,7 +490,7 @@ describe("coverage-debt", () => {
       const error = console.error;
       console.error = () => {};
       try {
-        const tile = makeCoverageDebt({
+        const tile = makeCoverageDebt(LABS_DATASET, {
           source: stubStore(64000),
           store: new CoverageDebtStore(file),
           now: () => NOW,
@@ -509,14 +511,51 @@ describe("coverage-debt", () => {
       const previous = Deno.env.get("DASHBOARD_CACHE_DIR");
       Deno.env.set("DASHBOARD_CACHE_DIR", directory);
       try {
-        const tile = makeCoverageDebt({
+        const tile = makeCoverageDebt(LABS_DATASET, {
           source: stubStore(64000),
           now: () => NOW,
           runs: fakeCoverageRuns(steadyRuns(64000)),
         });
         expect((await tile.collect(context)).status).toBe("good");
         expect([...Deno.readDirSync(directory)].map((entry) => entry.name))
-          .toEqual(["fabric-wall-coverage-debt.json"]);
+          .toEqual(["fabric-wall-labs-coverage-debt.json"]);
+      } finally {
+        if (previous === undefined) Deno.env.delete("DASHBOARD_CACHE_DIR");
+        else Deno.env.set("DASHBOARD_CACHE_DIR", previous);
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("returns gray for a repository whose area holds no records, without reading its runs", async () => {
+      // The cfs area is listed day by day like labs', and with nothing in it
+      // there is no attempt to ask GitHub about.
+      const directory = await Deno.makeTempDir({ prefix: "coverage-tile-" });
+      const previous = Deno.env.get("DASHBOARD_CACHE_DIR");
+      Deno.env.set("DASHBOARD_CACHE_DIR", directory);
+      const prefixes = new Set<string>();
+      try {
+        const source = liveCoverageDebtSource(CFS_DATASET, (input) => {
+          const url = new URL(String(input));
+          prefixes.add(
+            String(url.searchParams.get("prefix")).split("/v1/")[0],
+          );
+          return Promise.resolve(Response.json({}));
+        });
+        const tile = makeCoverageDebt(CFS_DATASET, {
+          source,
+          now: () => NOW,
+          runs: fakeCoverageRuns([], { failure: new Error("not asked") }),
+        });
+        expect(tile.label).toBe("cfs coverage debt");
+        expect(tile.repo).toBe(CFS_DATASET.repo);
+        expect(await tile.collect(context)).toEqual({
+          status: "unknown",
+          value: "—",
+          sub: "no main run has measured coverage yet",
+        });
+        expect([...prefixes]).toEqual(["cfs/test-records/submissions/ci"]);
+        expect([...Deno.readDirSync(directory)].map((entry) => entry.name))
+          .toEqual(["fabric-wall-cfs-coverage-debt.json"]);
       } finally {
         if (previous === undefined) Deno.env.delete("DASHBOARD_CACHE_DIR");
         else Deno.env.set("DASHBOARD_CACHE_DIR", previous);

@@ -4,6 +4,7 @@ import type { FabricValue } from "@/interface.ts";
 import { BaseTerminalCodec } from "@/codec-interface/BaseTerminalCodec.ts";
 import type { LiveEnvironment } from "@/codec-interface/interface.ts";
 import { CODEC_TYPE_TAGS } from "@/codec-interface/codec-type-tags.ts";
+import { isWithinCodePointLimit } from "./isWithinCodePointLimit.ts";
 
 /**
  * Codec for registry-interned symbols, for any format whose encoded type
@@ -42,6 +43,11 @@ import { CODEC_TYPE_TAGS } from "@/codec-interface/codec-type-tags.ts";
  * "unhandled value" path instead of coercing one into a registry symbol
  * wearing its description.
  *
+ * A format may bound a key's length, in code points counted as
+ * {@link isWithinCodePointLimit} counts them. A symbol whose key is longer is
+ * declined the same way, and a state that is longer is refused as one that is
+ * not a string is, so that neither end of the wire ever carries such a key.
+ *
  * `Symbol` is a non-`new`-able pseudo-constructor, so it is cast to
  * `Constructor` (a "white lie") to seed the class fast-path; `canEncode()`
  * confirms via `typeof`.
@@ -50,6 +56,9 @@ export class SymbolCodec<Encoded>
   extends BaseTerminalCodec<Encoded, Encoded & string> {
   /** The value of {@link #keyAsEncoded}, supplied by the registering format. */
   readonly #keyAsEncoded: (key: string) => Encoded & string;
+
+  /** The constructor's `keyLimit`, supplied by the registering format. */
+  readonly #keyLimit: number;
 
   /**
    * Constructs an instance.
@@ -62,27 +71,39 @@ export class SymbolCodec<Encoded>
    *   handed back is still a string. `canDecode()` accepts only a string, and
    *   a format free to wrap the key in something its union also admits could
    *   emit state its own decoder refuses.
+   * @param keyLimit - The most code points a key this format carries may
+   *   have. A format that sets no bound omits it.
    */
-  constructor(keyAsEncoded: (key: string) => Encoded & string) {
+  constructor(
+    keyAsEncoded: (key: string) => Encoded & string,
+    keyLimit: number = Infinity,
+  ) {
     super(CODEC_TYPE_TAGS.Symbol, Symbol as unknown as Constructor);
 
     this.#keyAsEncoded = keyAsEncoded;
+    this.#keyLimit = keyLimit;
   }
 
   /** @inheritDoc */
   override canEncode(value: FabricValue): boolean {
-    return typeof value === "symbol" && Symbol.keyFor(value) !== undefined;
+    if (typeof value !== "symbol") {
+      return false;
+    }
+    const key = Symbol.keyFor(value);
+    return (key !== undefined) && isWithinCodePointLimit(key, this.#keyLimit);
   }
 
   /** @inheritDoc */
   encode(value: symbol, _env: LiveEnvironment): Encoded & string {
-    // `canEncode()` already verified the symbol has a registry key.
+    // `canEncode()` already verified the symbol has a registry key within the
+    // limit.
     return this.#keyAsEncoded(Symbol.keyFor(value)!);
   }
 
   /** @inheritDoc */
   canDecode(state: Encoded): state is Encoded & string {
-    return typeof state === "string";
+    return (typeof state === "string") &&
+      isWithinCodePointLimit(state, this.#keyLimit);
   }
 
   /** @inheritDoc */

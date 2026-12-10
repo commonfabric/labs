@@ -403,16 +403,14 @@ describe("fvj1-conformance", () => {
       expect(entry.requires).toEqual({ bigintBytes: count });
     });
 
-    it("returns entries requiring the length of a string, a byte sequence and a symbol's key past their floors, and a depth past its floor", () => {
+    it("returns entries requiring the length of a string and a byte sequence past their floors, and a depth past its floor", () => {
       const floors = SIZE_FLOORS_FOR_TESTING_ONLY;
       const string = "x".repeat(floors.stringLength + 1);
       const state = "A".repeat(Math.ceil((floors.bytesLength + 1) * 4 / 3));
-      const key = "x".repeat(floors.symbolKeyLength + 1);
       const depth = floors.depth + 1;
       const cases: readonly Fvj1ConformanceCase[] = [
         { name: "string", section: "s", text: `fvj1:"${string}"` },
         { name: "bytes", section: "s", text: `fvj1:{"/Bytes@1":"${state}"}` },
-        { name: "key", section: "s", text: `fvj1:{"/Symbol@1":"${key}"}` },
         {
           name: "deep",
           section: "s",
@@ -426,8 +424,69 @@ describe("fvj1-conformance", () => {
       expect(entries.map((entry: FixtureEntry) => entry.requires)).toEqual([
         { stringLength: floors.stringLength + 1 },
         { bytesLength: floors.bytesLength + 1 },
-        { symbolKeyLength: floors.symbolKeyLength + 1 },
         { depth },
+      ]);
+    });
+
+    it("returns entries refusing a symbol's key past the limit, both its text and its encoding, and requiring nothing", () => {
+      // The key's floor is also its limit, so a longer key is malformed for
+      // every reader rather than large for some.
+      const key = "x".repeat(SIZE_FLOORS_FOR_TESTING_ONLY.symbolKeyLength + 1);
+      const entries = JSON.parse(
+        fvj1ConformanceFixtureTextForTestingOnly([
+          { name: "text", section: "s", text: `fvj1:{"/Symbol@1":"${key}"}` },
+          { name: "made", section: "s", make: () => Symbol.for(key) },
+        ]),
+      ).cases;
+
+      expect(entries).toEqual([
+        {
+          name: "text",
+          section: "s",
+          text: `fvj1:{"/Symbol@1":"${key}"}`,
+          refused: "malformed",
+          problematicAt: [],
+        },
+        {
+          name: "made",
+          section: "s",
+          text: "fvj1:null",
+          patches: [{ at: [], put: { registeredSymbol: key } }],
+          probes: [],
+          reencode: { refused: "unencodable" },
+        },
+      ]);
+    });
+
+    it("returns entries refusing a record key past the limit, both its text and its encoding, and requiring nothing", () => {
+      // The key's floor is also its limit, so a longer key is malformed for
+      // every reader rather than large for some.
+      const key = "x".repeat(
+        SIZE_FLOORS_FOR_TESTING_ONLY.recordKeyLength + 1,
+      );
+      const entries = JSON.parse(
+        fvj1ConformanceFixtureTextForTestingOnly([
+          { name: "text", section: "s", text: `fvj1:{"${key}":1}` },
+          { name: "made", section: "s", make: () => ({ [key]: null }) },
+        ]),
+      ).cases;
+
+      expect(entries).toEqual([
+        {
+          name: "text",
+          section: "s",
+          text: `fvj1:{"${key}":1}`,
+          refused: "malformed",
+          problematicAt: [],
+        },
+        {
+          name: "made",
+          section: "s",
+          text: "fvj1:null",
+          patches: [{ at: [], put: { recordWithKey: key } }],
+          probes: [],
+          reencode: { refused: "unencodable" },
+        },
       ]);
     });
 

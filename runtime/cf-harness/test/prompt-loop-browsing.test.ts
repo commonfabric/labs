@@ -20,6 +20,7 @@ import { CfHarnessPromptLoop } from "../src/prompt-loop.ts";
 import type { SandboxRuntime } from "../src/sandbox/types.ts";
 import type { BuiltinToolId } from "../src/contracts/tool-descriptor.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "./browsing/fake-browser-host.ts";
+import { startCommandHost } from "./support/command-host.ts";
 import {
   chatViewOfRequest,
   responsesBodyFromChatFixture,
@@ -305,6 +306,7 @@ describe("prompt-loop with browser sessions", () => {
           "browser_sessions",
           "finish_task",
           "loom_search_released",
+          "state_need",
         ]);
       },
     );
@@ -425,6 +427,97 @@ describe("prompt-loop with browser sessions", () => {
       .toContainEqual({ anyOf: expect.arrayContaining([OWNER, released]) });
   });
 
+  it("answers a stated need through a finder that has only its answer, which a value outside the need's schema does not finish, and tells the main agent no value", async () => {
+    await using commandHost = startCommandHost({
+      run: () =>
+        Response.json({
+          ok: true,
+          outputs: {
+            hits: [{
+              sourceSystem: "apple.contacts",
+              title: "Work",
+              snippet: "Office: 1 Main St, 94110 San Francisco",
+              ifc: { confidentiality: [OWNER] },
+            }],
+          },
+        }),
+    });
+    const host = new FakeBrowserHost();
+    const requestBodies: unknown[] = [];
+    const receipts: BrowsingReceipt[] = [];
+    const browsing = mainAccess(host, {
+      onReceipt: (receipt) => {
+        receipts.push(receipt);
+      },
+    });
+    const need = {
+      what: "the place where the person works",
+      level: "postal code",
+      schema: { type: "string", pattern: "^[0-9]{5}$", maxLength: 5 },
+      why: "to search for dentists nearby",
+      to: "task",
+    };
+    const loop = new CfHarnessPromptLoop({
+      apiKey: "test-key",
+      engine: new CfHarnessEngine({
+        sandboxRuntime: sandbox,
+        runId: `run-browsing-${crypto.randomUUID()}`,
+        model: "gpt-5.4",
+        cfcEnforcementMode: "disabled",
+        browsing,
+        skillsShSearchClientFactory: noSkillSearch,
+        loomCommands: { url: commandHost.url, actor: "agent", runId: "job-1" },
+      }),
+      allowedToolIds: [...MAIN_TOOLS, "state_need"],
+      allowedSubagentProfiles: [],
+      fetchFn: scriptedFetch([
+        toolCallTurn("call-need", "state_need", need),
+        toolCallTurn("answer-1", "answer", {
+          value: { found: true, value: "1 Main St, 94110 San Francisco" },
+        }),
+        toolCallTurn("answer-2", "answer", {
+          value: { found: true, value: "94110" },
+        }),
+        finalTurn("Searching near your office."),
+      ], requestBodies),
+    });
+
+    const result = await loop.runPrompt({ prompt: "find me blue socks" });
+
+    const finder = chatViewOfRequest(requestBodies[1]);
+    expect(finder.tools).toEqual(["answer"]);
+    expect(JSON.stringify(finder.messages)).toContain("94110 San Francisco");
+    expect(JSON.stringify(finder.messages)).toContain(
+      "the place where the person works",
+    );
+    // The street address did not match the schema, so the finder went on.
+    expect(
+      JSON.stringify(chatViewOfRequest(requestBodies[2]).messages),
+    ).toContain("invalid_answer");
+    const main = chatViewOfRequest(requestBodies[3]);
+    const told = main.messages.find((message) =>
+      message.role === "tool" && message.tool_call_id === "call-need"
+    );
+    expect(String(told?.content)).toContain('"status":"released"');
+    expect(JSON.stringify(main.messages)).not.toContain("94110");
+    expect(JSON.stringify(main.messages)).not.toContain("Main St");
+    expect(receipts).toContainEqual(
+      expect.objectContaining({ type: "subagent", role: "finder" }),
+    );
+    expect(receipts).toContainEqual(
+      expect.objectContaining({ type: "need", outcome: "released" }),
+    );
+    expect(JSON.stringify(receipts)).not.toContain("94110");
+    expect(result.runState.cfcModelContext?.label.confidentiality)
+      .toContainEqual({
+        anyOf: [
+          OWNER,
+          browserTaskAtom({ person: PERSON, browsingScope: "want-1" }),
+        ],
+      });
+    expect(browsing.sessions.releasedToTask).toBe(1);
+  });
+
   describe("the person's words", () => {
     const INTENT = "intent_0123456789abcdef01234567";
     const FOLLOW_UP = "Yes, go and look for blue socks.";
@@ -475,6 +568,45 @@ describe("prompt-loop with browser sessions", () => {
         { authorizedBy: "intent-1", prompt: "find me blue socks" },
         { authorizedBy: INTENT, prompt: FOLLOW_UP },
       ]);
+    });
+
+    it("hold a payment card number in a message as a reference, so the model never reads it", async () => {
+      const host = new FakeBrowserHost();
+      const requestBodies: unknown[] = [];
+      const { loop, browsing } = mainLoop(
+        host,
+        [finalTurn("Noted."), finalTurn("Done.")],
+        requestBodies,
+      );
+      let given = false;
+
+      const result = await loop.runPrompt({
+        prompt: "find me blue socks",
+        takeMessages: () => {
+          if (given) return [];
+          given = true;
+          return [{
+            content: "Pay with 4111 1111 1111 1111.",
+            authorizedBy: INTENT,
+          }];
+        },
+      });
+
+      const words = browsing.sessions.consent.intents[1].prompt;
+      const token = words.match(/card-[0-9a-f-]+/)?.[0] ?? "no token";
+      expect(words).toBe(
+        `Pay with [the payment card number the person wrote, ending 1111: ${token}].`,
+      );
+      expect(result.transcript).toContainEqual({
+        role: "user",
+        content: words,
+      });
+      expect(browsing.sessions.cardRef(token)).toMatchObject({
+        digits: "4111111111111111",
+      });
+      expect(JSON.stringify(requestBodies)).toContain(token);
+      expect(JSON.stringify(requestBodies)).not.toContain("4111");
+      expect(JSON.stringify(result.transcript)).not.toContain("4111");
     });
 
     it("fail the run when a message is given to it without an intent", async () => {

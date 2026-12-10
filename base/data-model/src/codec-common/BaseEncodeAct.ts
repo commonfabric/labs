@@ -160,6 +160,18 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
     }
   }
 
+  /**
+   * Checks the state a terminal codec returned, which the walk hands to
+   * {@link #wrapTag} without descending it, against what this format requires
+   * of everything it writes. The default requires nothing beyond what the
+   * codec already ensured.
+   *
+   * @throws If `state` holds something this format does not write.
+   */
+  protected checkTerminalState(_state: Encoded): void {
+    // Nothing to check for a format that holds a state to nothing further.
+  }
+
   /** Encodes one value through the codec the registry matched to it. */
   #encodeTagged(value: FabricValue, matched: CodecForFormat<Encoded>): Encoded {
     const isObject = isObjectOrArray(value);
@@ -180,11 +192,14 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
 
     try {
       tag = matched.tagForValue(value);
-      state = (matched instanceof BaseTerminalCodec)
-        ? (matched as TerminalCodec<Encoded>).encode(value, this.env)
-        : this.encodeValue(
+      if (matched instanceof BaseTerminalCodec) {
+        state = (matched as TerminalCodec<Encoded>).encode(value, this.env);
+        this.checkTerminalState(state);
+      } else {
+        state = this.encodeValue(
           (matched as NonterminalCodec).encode(value, this.env),
         );
+      }
     } catch (e) {
       // Left on a throw too, because `tagForValue()` and a codec's `encode()`
       // can both throw. The act outlives a throw -- it belongs to the call,

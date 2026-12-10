@@ -1607,7 +1607,6 @@ const followUpRequestOf = (
  * intent, which the follow-up job holds, does. The job is still for the same
  * person.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 const withoutConsent = (request: LocalJobRequest): LocalJobRequest => {
   const { context } = request;
   if (!isObjectNotArray(context)) return request;

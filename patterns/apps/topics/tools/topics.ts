@@ -61,6 +61,7 @@ import {
 import { redact } from "./labels.ts";
 import type { Opening, WriteOutcome, WriteRequest } from "./browser.ts";
 import type { Programs } from "./browse.ts";
+import { FOLLOWED_KINDS, followTopics, recordSeen } from "./follow.ts";
 import { similarTopics } from "./similar.ts";
 import {
   type Clock,
@@ -94,6 +95,13 @@ export interface TopicsOptions {
   agentName?: string;
   offline?: boolean;
   invocation?: string;
+
+  /**
+   * The seen file `follow` reads, in which a write records the Topic it
+   * writes to as it was read before the write, when the file does not hold
+   * it yet.
+   */
+  seen?: string;
 }
 
 /** The board, its connection, and where the client keeps its files. */
@@ -849,7 +857,7 @@ async function confirm(
   find: (read: Read) => Topic | Promise<Topic>,
   wrote: (topic: Topic) => boolean | Promise<boolean>,
   done: (topic: Topic) => string,
-): Promise<void> {
+): Promise<Topic> {
   const topic = await find(await readTopics(deps, board));
   if (!await wrote(topic)) {
     throw new UnconfirmedWrite(
@@ -858,6 +866,7 @@ async function confirm(
   }
   const [shown] = redact([topic], await displayFit(deps, board));
   deps.write(`${done(shown)}\n${formatTopicLine(shown, nowFor(deps))}`);
+  return shown;
 }
 
 /**
@@ -875,7 +884,18 @@ async function writeTopic(
 ): Promise<void> {
   const board = boardFrom(deps, options);
   const agentName = agentFrom(deps, options);
-  const target = findTopic(await readTopics(deps, board), reference);
+  const read = await readTopics(deps, board);
+  const target = findTopic(read, reference);
+  if (options.seen !== undefined) {
+    const [shown] = redact([target], await displayFit(deps, board));
+    await recordSeen(
+      options.seen,
+      board.board,
+      [shown],
+      read.topics,
+      (_, was) => was === undefined,
+    );
+  }
   await invoke(
     deps,
     board,
@@ -1020,11 +1040,8 @@ export async function showAction(
   references: readonly string[],
   deps: TopicsDeps = defaultDeps,
 ): Promise<void> {
-  const read = await shownTopics(
-    deps,
-    boardFrom(deps, options),
-    { offline: options.offline },
-  );
+  const board = boardFrom(deps, options);
+  const read = await shownTopics(deps, board, { offline: options.offline });
   const found = references.map((reference) => lookUp(read, reference));
   const present = found.flatMap((topic) => topic === undefined ? [] : [topic]);
   if (options.json) {
@@ -1038,6 +1055,16 @@ export async function showAction(
       present.map((topic) =>
         formatTopic(topic, `/${topic.address}`, options.window)
       ).join("\n\n"),
+    );
+  }
+  if (options.seen !== undefined) {
+    // Shown whole, so read whole, whatever the file held.
+    await recordSeen(
+      options.seen,
+      board.board,
+      present,
+      read.topics,
+      () => true,
     );
   }
   const missing = references.filter((_, index) => found[index] === undefined);
@@ -1069,7 +1096,10 @@ export async function syncAction(
   );
 }
 
-/** Runs the `new` command. */
+/**
+ * Runs the `new` command, recording the Topic as filed, with no comments,
+ * links, or references, in the seen file `options.seen` names, if any.
+ */
 export async function newAction(
   options: TopicsOptions,
   title: string,
@@ -1105,7 +1135,7 @@ export async function newAction(
         );
       }
       await step(deps, board, topic, written);
-      await confirm(
+      const created = await confirm(
         deps,
         board,
         (read) => createdTopic(deps, board, read, topic),
@@ -1115,6 +1145,16 @@ export async function newAction(
             repeated ? REPEATED : ""
           }.`,
       );
+      if (options.seen !== undefined) {
+        const filed = { ...created, comments: [], links: [], mentions: [] };
+        await recordSeen(
+          options.seen,
+          board.board,
+          [filed],
+          [],
+          (_, was) => was === undefined,
+        );
+      }
     },
   );
 }
@@ -1310,15 +1350,16 @@ export async function mentionAction(
 const OPTIONS: Record<string, readonly string[]> = {
   search: ["limit", "offline", "in", "exclude", "json"],
   similar: ["limit", "offline", "exclude", "json"],
-  show: ["offline", "json", "last", "comments-since"],
+  show: ["offline", "json", "last", "comments-since", "seen"],
   sync: ["rebuild"],
   watch: [],
-  new: ["agent-name", "invocation"],
-  comment: ["agent-name", "invocation"],
-  body: ["agent-name", "invocation"],
-  title: ["agent-name", "invocation"],
-  link: ["agent-name", "invocation", "kind"],
-  unlink: ["agent-name", "invocation"],
+  follow: ["agent-name", "seen", "only", "match"],
+  new: ["agent-name", "invocation", "seen"],
+  comment: ["agent-name", "invocation", "seen"],
+  body: ["agent-name", "invocation", "seen"],
+  title: ["agent-name", "invocation", "seen"],
+  link: ["agent-name", "invocation", "kind", "seen"],
+  unlink: ["agent-name", "invocation", "seen"],
   browse: ["agent-name"],
   mention: ["invocation"],
   unmention: ["invocation"],
@@ -1358,6 +1399,25 @@ Reading:
       --rebuild             Read the whole board again.
   watch                     The board, live, on the whole terminal: each
                             change shown as it happens. q quits.
+  follow <topic>...         Wait until one of the Topics changes, print
+                            each change, and exit; run it again to go on
+                            waiting. For a program, such as an agent's
+                            background command, rather than a terminal.
+      --seen <file>         Where what has been printed or left out of
+                            each Topic is kept (required). A change made
+                            since the file was last written is printed at
+                            once; a Topic the file lacks is taken as seen
+                            as it stands.
+      --agent-name <name>   Leave out comments and links signed with this
+                            name (default CF_AGENT_NAME).
+      --only <kinds>        Only these kinds of change, comma-separated:
+                            ${FOLLOWED_KINDS.slice(0, 5).join(", ")},
+                            ${FOLLOWED_KINDS.slice(5).join(", ")}.
+      --match <pattern>     Only changes whose text matches: a comment,
+                            a new title or body, a link, or a Topic a
+                            reference names.
+                            A change --agent-name, --only, or --match
+                            leaves out is taken as seen.
   browse [topic]            The board to read and write on the whole
                             terminal: a list searched as you type beside
                             a Topic read whole, live, with menus, the
@@ -1378,6 +1438,15 @@ Writing:
   unlink <topic> <url>      Take back the newest link to the address.
   mention <topic> <other>   Record that one Topic references another.
   unmention <topic> <other> Remove those references.
+  --seen <file>             Record the Topic in this file, which follow
+                            --seen reads, unless the file holds it: as
+                            filed, for new, and otherwise as read before
+                            the write, so that following it prints every
+                            change made since (new, comment, body, title,
+                            link, unlink). show --seen records each Topic
+                            as shown, replacing what the file holds; the
+                            comments --last or --comments-since leave out
+                            count as seen too.
 
 A body or a text omitted from the arguments is read from stdin; give one that
 begins with - there, or after --. A Topic is named by its number (42, #42,
@@ -1414,6 +1483,9 @@ export async function main(
       "exclude",
       "last",
       "comments-since",
+      "seen",
+      "only",
+      "match",
     ],
     boolean: ["offline", "rebuild", "json", "help"],
     collect: ["exclude"],
@@ -1431,18 +1503,24 @@ export async function main(
     agentName: flags["agent-name"],
     invocation: flags.invocation,
     offline: flags.offline,
+    // Made absolute where the command was typed.
+    seen: flags.seen === undefined
+      ? undefined
+      : resolve(deps.env("INIT_CWD") ?? Deno.cwd(), flags.seen),
   };
   // The operands a command takes, at least `min` and at most `max`.
   const take = (min: number, max: number): (string | undefined)[] => {
     if (operands.length < min || operands.length > max) {
+      const range = min === max
+        ? `${min}`
+        : max === Infinity
+        ? `at least ${min}`
+        : `${min} to ${max}`;
       throw new Error(
-        `\`${command}\` takes ${
-          min === max
-            ? min
-            : max === Infinity
-            ? `at least ${min}`
-            : `${min} to ${max}`
-        } arguments; see \`--help\`.`,
+        `\`${command}\` takes ${range} argument` +
+          `${
+            min === 1 && (max === 1 || max === Infinity) ? "" : "s"
+          }; see \`--help\`.`,
       );
     }
     return operands;
@@ -1457,6 +1535,29 @@ export async function main(
     }
     return value;
   };
+  // The names a comma-separated option gives, each one of `names`.
+  const list = <T extends string>(
+    option: "in" | "only",
+    names: readonly T[],
+  ): T[] | undefined =>
+    flags[option]?.split(",").map((named) => {
+      const name = names.find((name) => name === named.trim());
+      if (name === undefined) {
+        throw new Error(
+          `\`--${option}\` takes a comma-separated list of ${
+            names.join(", ")
+          }.`,
+        );
+      }
+      return name;
+    });
+  // Where a reference may say the board is, named before the board is read,
+  // by either name of its space.
+  const where = async (board: Board) => ({
+    spaces: [board.space, await spaceDid(board.space)],
+    apiUrl: board.apiUrl,
+  });
+  const agentName = (options.agentName ?? deps.env("CF_AGENT_NAME"))?.trim();
   if (flags.help || command === undefined) {
     deps.write(USAGE);
     return;
@@ -1475,6 +1576,9 @@ export async function main(
     "in",
     "last",
     "comments-since",
+    "seen",
+    "only",
+    "match",
   ] as const;
   for (const option of valued) {
     if (flags[option] !== undefined && !allowed.includes(option)) {
@@ -1491,20 +1595,11 @@ export async function main(
   }
   switch (command) {
     case "search": {
-      const fields = flags.in?.split(",").map((named) => {
-        const field = FIELDS.find((field) => field === named.trim());
-        if (field === undefined) {
-          throw new Error(
-            `\`--in\` takes a comma-separated list of ${FIELDS.join(", ")}.`,
-          );
-        }
-        return field;
-      });
       return await searchAction(
         {
           ...options,
           limit: count("limit"),
-          fields,
+          fields: list("in", FIELDS),
           exclude: flags.exclude.map(patternOf),
           json: flags.json,
         },
@@ -1561,19 +1656,48 @@ export async function main(
         connect: () => deps.openSession(board),
       });
     }
+    case "follow": {
+      take(1, Infinity);
+      const seen = options.seen;
+      if (seen === undefined) {
+        throw new Error(
+          "`follow` records what it has seen in a file: pass `--seen <file>`.",
+        );
+      }
+      const only = list("only", FOLLOWED_KINDS);
+      const board = boardFrom(deps, options);
+      const at = await where(board);
+      return await followTopics(
+        {
+          ...board,
+          viewer: await deps.identityDid(board.identity),
+          seen,
+        },
+        operands.map((reference) => opening(at, reference)),
+        {
+          ...(agentName ? { agentName } : {}),
+          ...(only === undefined ? {} : { only: new Set(only) }),
+          ...(flags.match === undefined
+            ? {}
+            : { match: patternOf(flags.match) }),
+        },
+        {
+          connect: () => deps.openSession(board),
+          now: () => deps.clock.now(),
+          write: deps.write,
+          note: deps.warn,
+        },
+      );
+    }
     case "browse": {
       const [open] = take(0, 1);
       if (!deps.stdin.isTerminal()) {
         throw new Error("`browse` takes over a terminal; run it in one.");
       }
       const board = boardFrom(deps, options);
-      // Named before the board is read, by either name of its space.
-      const opened = open === undefined ? undefined : opening({
-        spaces: [board.space, await spaceDid(board.space)],
-        apiUrl: board.apiUrl,
-      }, open);
-      const agentName = (options.agentName ?? deps.env("CF_AGENT_NAME"))
-        ?.trim();
+      const opened = open === undefined
+        ? undefined
+        : opening(await where(board), open);
       const viewer = await deps.identityDid(board.identity);
       const { browseBoard, programHost } = await loadBrowser();
       return await browseBoard(

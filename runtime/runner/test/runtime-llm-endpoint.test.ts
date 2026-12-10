@@ -5,6 +5,7 @@
 
 import { expect } from "@std/expect";
 import { runtimePresets } from "../src/runtime-presets.ts";
+import { verifyFirstPartyHttpRequest } from "../src/toolshed-http-auth.ts";
 import type { RuntimeOptions } from "../src/runtime.ts";
 import { Runtime, signer, StorageManager } from "./engine-test-support.ts";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -14,11 +15,11 @@ const elsewhere = "did:key:z6MkElsewhereSpaceForTheLLMEndpointTest";
 
 async function withRuntime(
   options: RuntimeOptions,
-  body: (runtime: Runtime) => void,
+  body: (runtime: Runtime) => void | Promise<void>,
 ): Promise<void> {
   const runtime = new Runtime(options);
   try {
-    body(runtime);
+    await body(runtime);
   } finally {
     await runtime.dispose();
     await options.storageManager.close();
@@ -88,5 +89,48 @@ describe("the LLM endpoint a Runtime gives a space", () => {
         expect(runtime.llmEndpointFor(space)).toBeUndefined();
       },
     );
+  });
+
+  describe("the options of a space's model call", () => {
+    const options = () =>
+      runtimePresets.remoteClient({
+        apiUrl: new URL("http://toolshed.test:8022/"),
+        storageManager: StorageManager.emulate({ as: signer }),
+        experimental: { serverExecution: false },
+      });
+
+    it("name the space's endpoint", async () => {
+      await withRuntime(options(), (runtime) => {
+        expect(runtime.llmCallOptionsFor(space).endpoint?.href).toBe(
+          "http://toolshed.test:8022/api/ai/llm",
+        );
+      });
+    });
+
+    it("sign a request with a proof the toolshed verifies as the runtime's key", async () => {
+      await withRuntime(options(), async (runtime) => {
+        const url = new URL("http://toolshed.test:8022/api/ai/llm");
+        const body = JSON.stringify({ messages: [] });
+        const headers = await runtime.llmCallOptionsFor(space).sign({
+          url,
+          method: "POST",
+          headers: new Headers({ "Content-Type": "application/json" }),
+          body,
+        });
+        const request = (body: string) =>
+          new Request(url, { method: "POST", headers, body });
+
+        expect(
+          (await verifyFirstPartyHttpRequest({ request: request(body) }))
+            .userDid,
+        ).toBe(signer.did());
+        expect(new Headers(headers).get("Content-Type")).toBe(
+          "application/json",
+        );
+        await expect(
+          verifyFirstPartyHttpRequest({ request: request("{}") }),
+        ).rejects.toThrow("body SHA-256 does not match");
+      });
+    });
   });
 });

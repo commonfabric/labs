@@ -48,6 +48,77 @@ export const GREEN_BRANCHES: Readonly<Record<string, string>> = {
   [CFS_REPO]: "main-green",
 };
 
+/**
+ * Where one repository's test records and selection manifests are in the
+ * public record store: the bucket, and the folder of it holding each.
+ */
+export interface RecordStore {
+  /** The bucket, as `cf-ci-metadata`. */
+  bucket: string;
+
+  /** The folder holding the test records, as `labs/test-records`. */
+  records: string;
+
+  /** The folder holding the selection manifests, as `labs/test-selection`. */
+  selection: string;
+}
+
+/**
+ * Where one repository's continuous integration keeps its test records and
+ * selection manifests in the public record store, which of its workflows write
+ * them, and where the dashboard serves and keeps what it reads of them. The
+ * flaky tests, test selection, and coverage debt tiles each take one, so each
+ * repository's tiles are the same code reading a different entry.
+ */
+export interface CiDataset {
+  /**
+   * The repository's short name, which starts the labels of its tiles, the
+   * paths of its pages and routes, and the names of its cache files.
+   */
+  name: string;
+
+  /** The repository, as `owner/name`. */
+  repo: string;
+
+  /** Where the repository's records and manifests are. */
+  store: RecordStore;
+
+  /** The workflow whose runs on `main` upload coverage measurements. */
+  coverageWorkflow: string;
+
+  /**
+   * The workflow that publishes the repository's selection manifests, or
+   * `undefined` while it has none, which leaves its tiles without a running
+   * badge.
+   */
+  selectionWorkflow?: string;
+}
+
+/** The labs repository's dataset. */
+export const LABS_DATASET: CiDataset = {
+  name: "labs",
+  repo: "commonfabric/labs",
+  store: {
+    bucket: "cf-ci-metadata",
+    records: "labs/test-records",
+    selection: "labs/test-selection",
+  },
+  coverageWorkflow: CI_WORKFLOW,
+  selectionWorkflow: TEST_SELECTION_WORKFLOW,
+};
+
+/** The cfs repository's dataset. */
+export const CFS_DATASET: CiDataset = {
+  name: "cfs",
+  repo: "commonfabric/cfs",
+  store: {
+    bucket: "cf-ci-metadata",
+    records: "cfs/test-records",
+    selection: "cfs/test-selection",
+  },
+  coverageWorkflow: CFS_CI_WORKFLOW,
+};
+
 // The weaver repo and its CI workflow, for the weaver-repo CI tiles and the
 // recent commits tile.
 export const WEAVER_REPO = currentRepoName(

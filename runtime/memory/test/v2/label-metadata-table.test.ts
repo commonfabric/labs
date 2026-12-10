@@ -265,6 +265,49 @@ describe("label-metadata-table", () => {
     }
   });
 
+  it("returns a version-3 label tree as it is, alone and beside a list map it compresses", () => {
+    // The rows of a tree hold names of the document's own `labels`, which no
+    // dictionary of a message stands for.
+
+    const claim = { integrity: [{ type: "claim", name: "repeated-claim" }] };
+    const tree = {
+      cfc: {
+        version: 3,
+        labelMap: {
+          version: 2,
+          labels: { claim },
+          rows: {
+            ".secret": Object.fromEntries(
+              Array.from(
+                { length: 40 },
+                (_, index) => [`.long-enough-to-compress-${index}`, {
+                  k9: "claim",
+                }],
+              ),
+            ),
+          },
+        },
+      },
+    };
+
+    for (const endpoint of endpoints) {
+      const alone = endpoint.wrap([tree]);
+      expect(endpoint.compress(alone)).toBe(alone);
+      expect(endpoint.has(alone)).toBe(false);
+      expect(endpoint.expand(alone)).toBe(alone);
+
+      const source = endpoint.wrap([compressibleDocument(), tree]);
+      const before = canonical(source);
+      const compressed = endpoint.compress(source);
+      expect(endpoint.has(compressed)).toBe(true);
+      expect(canonical(compressed)).toContain(
+        canonical(tree.cfc.labelMap).slice("fvj1:".length),
+      );
+      expect(canonical(endpoint.expand(compressed))).toBe(before);
+      expect(canonical(source)).toBe(before);
+    }
+  });
+
   it("sends the envelope inline when the dictionaries would exceed the expansion budget", () => {
     const label = { confidentiality: ["x".repeat(1024 * 1024)], integrity: [] };
     const doc = {

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-env --allow-net --allow-write
+#!/usr/bin/env -S deno run --allow-read --allow-env --allow-net --allow-write --allow-run=git
 
 /**
  * The publisher: reads the record store, folds what is new into a rolling
@@ -67,6 +67,7 @@ import {
   storePrefix,
 } from "./test-records-config.ts";
 import { rollupShards, writeToken } from "./test-records-compact.ts";
+import { gitOutput } from "./ci-lane.ts";
 import { calibrate, laneObservations } from "./test-selection/calibrate.ts";
 import { calibrationHealth, healthLines } from "./test-selection/health.ts";
 import {
@@ -607,6 +608,21 @@ export async function livePrevious(
 }
 
 /**
+ * The commit checked out at `root`, as a full object id, which is the
+ * commit whose topology `loadTopology(root)` enumerates. Throws, carrying
+ * what git said, where git cannot name one.
+ */
+export async function checkoutCommit(
+  root: string = Deno.cwd(),
+): Promise<string> {
+  return (await gitOutput(
+    root,
+    ["rev-parse", "--verify", "HEAD^{commit}"],
+    "reading the checked-out commit failed",
+  )).trim();
+}
+
+/**
  * The aggregate a run folds into, with the name of the stored state it
  * came from, or undefined where the run must stop, having said why.
  *
@@ -716,6 +732,9 @@ export interface PublishDeps {
   /** The suites, read from the working tree. */
   topology?: () => Promise<readonly Suite[]>;
 
+  /** The commit of the working tree the suites are read from. */
+  checkout?: () => Promise<string>;
+
   /** The newest manifest at a moment, whose coverage baselines it carries. */
   previousManifest?: (now: Date) => Promise<Manifest | undefined>;
 
@@ -732,6 +751,7 @@ export async function publish(
     store = liveStore(storeBucket()),
     now = new Date(),
     topology = () => loadTopology(),
+    checkout = () => checkoutCommit(),
     previousManifest = livePrevious,
     aliases = loadAliasResolver,
     observationSpool,
@@ -752,6 +772,21 @@ export async function publish(
   const startedAt = now;
   const today = startedAt.toISOString().slice(0, 10);
   const asked = dayPartitions(startedAt, options.days);
+  // The manifest names the commit whose topology it was built against,
+  // which is what tells a lane which units landed after it. A manifest
+  // that cannot name it is not published, and the previous one stays the
+  // newest.
+  let commit: string;
+  try {
+    commit = await checkout();
+  } catch (error) {
+    console.warn(`test selection: ${error}`);
+    console.warn(
+      "test selection: refusing to publish a manifest that names no " +
+        "commit. The previous manifest is still the newest one.",
+    );
+    return 1;
+  }
   let previous: Manifest | undefined;
   try {
     previous = await previousManifest(startedAt);
@@ -810,13 +845,11 @@ export async function publish(
   }
   const runs = new Set<string>();
   const found: { attempt: number; baseline: CoverageBaseline }[] = [];
-  let commit = "unknown";
 
   const noteReport = (report: StoredReport): void => {
     for (const group of report.reports) {
       const id = group.context?.ci?.workflowRunId;
       if (id !== undefined) runs.add(id);
-      if (group.context?.branch === "main") commit = group.context.commit;
       const attempt = group.context?.ci?.runAttempt ?? 0;
       for (const baseline of baselinesOf(group)) {
         found.push({ attempt, baseline });

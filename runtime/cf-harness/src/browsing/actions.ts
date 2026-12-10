@@ -16,7 +16,8 @@
  * 2. `consent`: the consent checker, shown the goal and the whole action,
  *    answers that they fall within the person's consent.
  * 3. `describe`: the browser host reports facts about the target, from which
- *    the code picks the checkers.
+ *    the code picks the checkers, and refuses a value entered into a password
+ *    field.
  * 4. `checkers`: every checker picked gives the verdict that lets the action
  *    go ahead. They run concurrently.
  *
@@ -86,6 +87,7 @@ import {
   browsingCheckerModels,
   browsingCheckerQuestion,
   browsingCheckersFor,
+  browsingIsPasswordField,
 } from "./checkers.ts";
 import {
   asksThePerson,
@@ -426,6 +428,20 @@ export const performBlindAction = (
       if (password || oneTimeCode || card) {
         deps.sessions.holdAccountData(locked.session);
       }
+      if (value !== undefined && browsingIsPasswordField(described.element)) {
+        return refused(
+          "describe",
+          "no agent enters a value into a password field",
+          read,
+        );
+      }
+      if (planned.card === true && !described.element.formHas.card) {
+        return refused(
+          "describe",
+          "a payment card number goes only into a form with a field for card details",
+          read,
+        );
+      }
       const checked = await checkerStep(
         deps,
         locked.session,
@@ -454,11 +470,9 @@ export const performBlindAction = (
       for (const clause of checked.read) read.push(clause);
     }
     // The page may have changed while the checkers ran.
-    const changed = releaseProblem(
-      deps.sessions,
-      sent,
-      deps.sessions.session(request.session) ?? locked.session,
-    );
+    const now = deps.sessions.session(request.session) ?? locked.session;
+    const changed = releaseProblem(deps.sessions, sent, now) ??
+      cardProblem(planned, now);
     if (changed !== undefined) {
       return {
         ...changed,
@@ -498,7 +512,6 @@ export const performBlindAction = (
  * <site> to <purpose>" on the session's current page, and then the host
  * copies the person's sign-in. A receipt is recorded either way.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const performSignIn = (
   deps: BlindActionDeps,
   { session, from, purpose }: SignInRequest,
@@ -528,7 +541,6 @@ export const performSignIn = (
  * "have the person act on <site> (<reason>) to <purpose>". A receipt is
  * recorded either way.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const performHandOff = (
   deps: BlindActionDeps,
   { session, reason, purpose }: HandOffRequest,
@@ -684,7 +696,6 @@ const performElevated = (
  * context holds the person's state on a site. A URL reference a locked-down
  * session minted opens only in that session, never in a new one.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const performSessionOpen = async (
   deps: BlindActionDeps,
   request: SessionOpenRequest,
@@ -830,7 +841,6 @@ export const performSessionOpen = async (
  * and neither while the context holds the person's state on a site. One that
  * may not close ends with the job or the browsing scope.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const performSessionClose = async (
   deps: Pick<BlindActionDeps, "sessions" | "pcConfidentiality" | "signal">,
   name: string,
@@ -873,7 +883,6 @@ const refused = (
  * Helper for the pipelines, which joins the caveats of what those who judged
  * an action read to the label of the session `name`, which it is taken in.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 const noteJudged = (
   sessions: BrowsingSessions,
   name: string,
@@ -984,6 +993,24 @@ const releaseProblem = (
     : refused("code-checks", NOT_RELEASABLE);
 };
 
+/** Why an action that enters a payment card number the person wrote is refused. */
+const CARD_NEEDS_TLS =
+  "a payment card number goes only to a page that loaded over verified TLS";
+
+/**
+ * Helper for {@link performBlindAction}, which refuses an action that enters a
+ * payment card number the person wrote on a page of `session` that did not
+ * load over verified TLS.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+const cardProblem = (
+  planned: { card?: boolean },
+  session: BrowsingSessionRecord | undefined,
+): BrowsingRefusal | undefined =>
+  planned.card === true && session?.verified !== true
+    ? refused("code-checks", CARD_NEEDS_TLS)
+    : undefined;
+
 /**
  * Helper for {@link performBlindAction}, which returns the `https` site of
  * `address` as the browser host computes it, or `null` when it has none.
@@ -1008,6 +1035,9 @@ type PlannedOperation =
 
     /** The text the operation enters, which those who judge it are shown. */
     value?: string;
+
+    /** Whether the value is a payment card number the person wrote. */
+    card?: boolean;
 
     /**
      * The address an `open` loads: as those who judge it are shown it, which
@@ -1089,13 +1119,14 @@ const planOperation = (
   const carried = node.confidentiality;
   const aimed = (
     operation: BrowserHostPageOperation,
-    value?: { text: string; label: readonly CfcConfClause[] },
+    value?: { text: string; label: readonly CfcConfClause[]; card?: boolean },
   ): PlannedOperation => {
     const label = [...carried, ...value?.label ?? []];
     return {
       operation,
       ref,
       ...(value !== undefined ? { value: value.text } : {}),
+      card: value?.card === true,
       carried: label,
       shown: label,
     };
@@ -1124,17 +1155,44 @@ const planOperation = (
           value: { kind: "text", text: value.text },
         }, { text: value.text, label: [] });
       }
+      // A payment card number the person wrote holds the label of their words.
+      // Code sends it only to a page that loaded over verified TLS, which is
+      // checked again once the checkers have run. Those who judge it are told
+      // of it by its description and its token.
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+      const card = deps.sessions.cardRef(value.token);
+      if (card !== undefined) {
+        if (deps.sessions.session(request.session)?.verified !== true) {
+          return { error: CARD_NEEDS_TLS };
+        }
+        return aimed({
+          action: request.action,
+          ref,
+          value: {
+            kind: "handle-value",
+            text: card.digits,
+            description: card.description,
+          },
+        }, {
+          text: `${card.description} (${value.token})`,
+          label: [deps.sessions.promptConfidentiality],
+          card: true,
+        });
+      }
       const released = deps.sessions.valueRef(value.token);
       if (released === undefined) {
-        return { error: "the value reference names nothing this run holds" };
+        return {
+          error:
+            "the value reference names nothing this run holds; a payment card number from an earlier run is one the person writes again",
+        };
       }
-      if (released.release.site !== site) {
+      // A value released to the task goes wherever the task's words go.
+      if (released.release.site !== null && released.release.site !== site) {
         return {
           error: "the value was released to another site",
           carried: released.confidentiality,
         };
       }
-      // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
       // A release rests on the consent it was decided under, which this run
       // must hold.
       if (!deps.sessions.holdsConsent(released.release.intentId)) {

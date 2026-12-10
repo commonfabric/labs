@@ -178,6 +178,7 @@ describe("resolveStoredCfcMetadata()", () => {
       { path: ["a"], label: { integrity: [by("did:key:zShareV1")] } },
       { path: ["a"], label: { integrity: [by("did:key:zShareV1")] } },
     ], 1);
+    if (stored.version !== 1) throw new Error("Not a version-1 envelope.");
 
     expect(resolve(stored).labelMap.entries).toBe(stored.labelMap.entries);
   });

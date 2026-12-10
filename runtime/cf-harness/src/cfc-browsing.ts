@@ -3,10 +3,8 @@
  * session carries, what may be sent to a site, and what each agent's read
  * ceiling admits.
  *
- * Every decision here follows the proposed rulings of the CFC specification's
- * §13.13.19, "Browsing in Separate Sessions", which are pending. Each is
- * fail-closed, as the correspondence procedure requires of marked code at the
- * strict default: a label here adds clauses, and a release admits only the
+ * Every decision here follows the CFC specification's §13.13.19, "Browsing in
+ * Separate Sessions". A label here adds clauses, and a release admits only the
  * alternatives it names. The person's words, which carry no label elsewhere,
  * are labeled theirs and released to the task they state, since a run starts
  * only with words they consented with. The decisions that admit more, the
@@ -101,7 +99,6 @@ export const webAccountDataAtom = (
  * person's principal to a site, and no declassifier has a rule for a value
  * read in a session.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const webAccountDataConfidentiality = (
   person: string,
   site: string,
@@ -143,7 +140,6 @@ export const browsingPromptConfidentiality = (
  * reports none, and `sessionLabel`, the label of a locked-down session, which
  * is empty for a read-only one.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingResultConfidentiality = (
   sites: readonly string[],
   sessionLabel: readonly CfcConfClause[],
@@ -196,7 +192,6 @@ export const browsingHoldsPersonsState = (
  * that state the task go to any site, and an address back to its own, whatever
  * the audience.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingReleasableToSite = (
   confidentiality: CfcObservedConfidentiality,
   site: string,
@@ -222,7 +217,6 @@ export const browsingReleasableToSite = (
  * reference whose holder learns its site, is not inert. Typing lowers no
  * confidentiality, and the influence caveat always stays.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingInertLabel = (
   read: CfcObservedConfidentiality,
 ): IFCLabel => ({
@@ -264,7 +258,6 @@ export const browsingHoldsMaterialRisk = (
  * reference sends the reference's address to its own site, `opened`, which
  * may receive it.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingReleasableToResearch = (
   confidentiality: CfcObservedConfidentiality,
   task: BrowsingTask,
@@ -287,6 +280,13 @@ export const browsingReleasableToResearch = (
 export interface BrowsingCeiling {
   accountData: BrowsingCeilingSites;
   released: BrowsingCeilingSites;
+
+  /**
+   * Whether it admits the person's own data as such. Only the finder's does:
+   * it reads what a search of their data returned, and what it answers
+   * reaches an agent only through a need's schema and a release.
+   */
+  person?: true;
 }
 
 /** The sites of a {@link BrowsingCeiling}. */
@@ -299,7 +299,9 @@ export type BrowsingCeilingSites = "every" | readonly string[];
  * neither at any. A logged-in agent's admits account data alone, since its
  * `scroll` would send a released value to the site under no consent
  * assessment; a reader cannot scroll, and a checker's scrolls carry the
- * consent assessment of the action it judges.
+ * consent assessment of the action it judges. The finder's admits what the
+ * main agent's does, since its question carries the main agent's context, and
+ * the person's own data, which it reads (CFC §13.13.19.13).
  */
 export const browsingCeilingOf = (
   role: "main" | BrowsingAgentRole,
@@ -309,6 +311,8 @@ export const browsingCeilingOf = (
   switch (role) {
     case "main":
       return { accountData: "every", released: "every" };
+    case "finder":
+      return { accountData: "every", released: "every", person: true };
     case "research":
       return { accountData: [], released: [] };
     case "logged-in":
@@ -323,9 +327,9 @@ export const browsingCeilingOf = (
  * `confidentiality`. A clause that page caveats alone make up answers to the
  * agent's observation policy rather than to its ceiling. Every other clause
  * needs an alternative that is `task` itself, or its person's account data or
- * a value released to them at a site of the ceiling's.
+ * a value released to them at a site of the ceiling's, or, for a ceiling with
+ * `person`, the finder's, the person's own `User` atom.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingCeilingAdmits = (
   confidentiality: CfcObservedConfidentiality,
   ceiling: BrowsingCeiling,
@@ -343,6 +347,8 @@ export const browsingCeilingAdmits = (
     isCaveatClause(clause) ||
     clauseAlternatives(clause).some((atom) =>
       isBrowserTask(atom, task) ||
+      (ceiling.person === true && isObjectNotArray(atom) &&
+        atom.type === CFC_ATOM_TYPE.User && atom.subject === task.person) ||
       admits(atom, WEB_ACCOUNT_DATA_CLASS, ceiling.accountData) ||
       admits(atom, RELEASED_TO_SITE_CLASS, ceiling.released)
     )

@@ -9,7 +9,15 @@ import {
   confidentialityOver,
   integrityOver,
 } from "../v2/cfc-anchors-label.ts";
-import { storedCfcEnvelopeDefect } from "../v2/cfc-stored-envelope.ts";
+import { type LabelTreeEntry, labelTreeOf } from "../v2/cfc-label-tree.ts";
+import {
+  isReadableStoredCfcEnvelope,
+  storedCfcEnvelopeDefect,
+  storedCfcEnvelopeEntries,
+  storedCfcLabelHash,
+  type StoredCfcLabelReference,
+  type StoredInlineCfcLabel,
+} from "../v2/cfc-stored-envelope.ts";
 
 const entry = {
   path: ["text"],
@@ -87,6 +95,41 @@ const certified = (policy: string) => ({
 /** The label-map entries of `envelope`. */
 const entriesOf = (envelope: unknown) =>
   (envelope as { labelMap: { entries: unknown[] } }).labelMap.entries;
+
+/** A label as a version-3 tree of these tests holds one. */
+type TreeLabel = StoredInlineCfcLabel<FabricValue> | StoredCfcLabelReference;
+
+/** An entry a version-3 tree of these tests holds. */
+type TreeEntry = LabelTreeEntry<
+  { readonly origin?: string; readonly observes?: string },
+  TreeLabel
+>;
+
+/** The content hash a version-3 tree names `label` by. */
+const hashOfLabel = (label: TreeLabel): string => {
+  const hash = storedCfcLabelHash(label);
+  if (hash === undefined) throw new Error("the label names no hash");
+  return hash;
+};
+
+/** The name a tree holds `label` under where no other label shares it. */
+const nameOf = (label: TreeLabel): string => hashOfLabel(label).slice(0, 8);
+
+/** A version-3 envelope whose tree stands for `entries`. */
+const treeEnvelope = (entries: TreeEntry[]): FabricValue =>
+  ({
+    version: 3,
+    schemaHash: "hash",
+    labelMap: labelTreeOf(entries, hashOfLabel),
+  }) as FabricValue;
+
+/** The entries a readable envelope of any version holds. */
+const readEntriesOf = (envelope: unknown) => {
+  if (!isReadableStoredCfcEnvelope(envelope)) {
+    throw new Error("the envelope is not readable");
+  }
+  return storedCfcEnvelopeEntries(envelope);
+};
 
 describe("cfc-anchors-label", () => {
   describe("confidentialityOver()", () => {
@@ -166,6 +209,94 @@ describe("cfc-anchors-label", () => {
       expect(
         confidentialityOver(own, [], ["text"], "of:field", () => undefined),
       ).toEqual(["covering", "shape", "pointer", "followRef"]);
+    });
+
+    it("returns the clauses of a version-3 envelope's rows, of its own instance and of a broader one, as of the same entries in a list", () => {
+      const carols = { confidentiality: ["carol"] };
+      const hash = taggedHashStringOf(carols);
+      const own: TreeEntry[] = [
+        { path: [], label: { confidentiality: ["root"] } },
+        { path: ["text"], label: { $ref: `cid:${hash}` }, observes: "value" },
+        {
+          path: ["text"],
+          origin: "link",
+          label: { confidentiality: ["pointer"] },
+        },
+        { path: ["other"], label: { confidentiality: ["elsewhere"] } },
+        {
+          path: ["cfc", "labels", "value", "text"],
+          origin: "label-metadata",
+          observes: "labelMetadata",
+          label: { confidentiality: ["template"] },
+        },
+      ];
+      const broader: TreeEntry[] = [
+        { path: ["text"], label: { confidentiality: ["broader"] } },
+      ];
+      const labelDocument = (wanted: string) =>
+        wanted === hash ? carols : undefined;
+
+      const fromTree = confidentialityOver(
+        treeEnvelope(own),
+        [treeEnvelope(broader)],
+        ["text"],
+        "of:field",
+        labelDocument,
+      );
+
+      expect(fromTree).toEqual(["root", "carol", "pointer", "broader"]);
+      expect(fromTree).toEqual(
+        confidentialityOver(
+          anchorsEnvelope(own, 2),
+          [anchorsEnvelope(broader, 2)],
+          ["text"],
+          "of:field",
+          labelDocument,
+        ),
+      );
+    });
+
+    it("throws `AnchorsLabelError` for a version-3 envelope whose tree no reader can produce labels from, saying which rule it breaks", () => {
+      const secret = { confidentiality: ["secret"] };
+      const name = nameOf(secret);
+      const unreadable = (
+        labels: Record<string, FabricValue>,
+        rows: Record<string, FabricValue>,
+      ) =>
+        ({
+          version: 3,
+          schemaHash: "hash",
+          labelMap: { version: 2, labels, rows },
+        }) as FabricValue;
+
+      for (
+        const [envelope, message] of [
+          [
+            unreadable({ [name]: secret }, { ".text": { k1: "missing" } }),
+            "a row in the label tree of the CFC envelope of of:field names a label the tree does not hold",
+          ],
+          [
+            unreadable({ [name]: secret }, { text: { k1: name } }),
+            "a node in the label tree of the CFC envelope of of:field holds a member the engine does not read",
+          ],
+          [
+            unreadable({ secret }, { ".text": { k1: "secret" } }),
+            "a label in the CFC envelope of of:field is held under a name that is not a start of its content hash",
+          ],
+        ] as const
+      ) {
+        const reading = () =>
+          confidentialityOver(
+            envelope,
+            [],
+            ["text"],
+            "of:field",
+            () => undefined,
+          );
+
+        expect(reading).toThrow(AnchorsLabelError);
+        expect(reading).toThrow(message);
+      }
     });
 
     it("returns the clauses of the entries of a broader instance that a value read consumes, and none of a label of the pointer its slot holds", () => {
@@ -272,6 +403,41 @@ describe("cfc-anchors-label", () => {
 
       expect(integrityOver(stored, ["text"], "of:field", () => undefined))
         .toEqual(["field", certified("p")]);
+    });
+
+    it("returns the atoms of a version-3 envelope's rows as of the same entries in a list", () => {
+      const entries: TreeEntry[] = [
+        { path: [], origin: "declared", label: { integrity: ["root"] } },
+        {
+          path: ["text"],
+          origin: "derived",
+          observes: "value",
+          label: { integrity: ["derived"] },
+        },
+        { path: ["text"], origin: "link", label: { integrity: ["pointer"] } },
+        {
+          path: ["text", "inside"],
+          origin: "declared",
+          label: { integrity: ["inside"] },
+        },
+      ];
+
+      const fromTree = integrityOver(
+        treeEnvelope(entries),
+        ["text"],
+        "of:field",
+        () => undefined,
+      );
+
+      expect(fromTree).toEqual(["root", "derived"]);
+      expect(fromTree).toEqual(
+        integrityOver(
+          anchorsEnvelope(entries, 2),
+          ["text"],
+          "of:field",
+          () => undefined,
+        ),
+      );
     });
 
     it("returns the atoms of the entries a value read consumes, and none of a link entry with no class, a `followRef` entry or an unknown class", () => {
@@ -555,6 +721,149 @@ describe("cfc-anchors-label", () => {
           },
         )
       ).toThrow(failure);
+    });
+
+    it("returns a version-3 envelope for a stored one, whose rows stand for the entries a version-2 envelope would list", () => {
+      const carols = { confidentiality: ["carol"], integrity: ["bob-wrote"] };
+      const hash = taggedHashStringOf(carols);
+      const held: TreeEntry[] = [
+        { path: ["end"], origin: "declared", label: { integrity: ["policy"] } },
+        {
+          path: ["end"],
+          origin: "derived",
+          observes: "value",
+          label: { $ref: `cid:${hash}` },
+        },
+        {
+          path: ["start"],
+          origin: "derived",
+          observes: "value",
+          label: { $ref: `cid:${hash}` },
+        },
+      ];
+      const labelDocument = (wanted: string) =>
+        wanted === hash ? carols : undefined;
+
+      const result = movingEnd(treeEnvelope(held), labelDocument);
+
+      expect(result).toMatchObject({ version: 3, schemaHash: "hash" });
+      expect(readEntriesOf(result)).toEqual([
+        held[0],
+        {
+          path: ["end"],
+          origin: "derived",
+          observes: "value",
+          label: { confidentiality: ["carol", "alice"] },
+        },
+        held[2],
+      ]);
+      expect(readEntriesOf(result)).toEqual(
+        entriesOf(movingEnd(anchorsEnvelope(held, 2), labelDocument)),
+      );
+    });
+
+    it("returns a version-3 envelope holding each label once, under the first 8 characters of its content hash, for a stored one", () => {
+      const result = anchorsEnvelopeWith(
+        treeEnvelope([{
+          path: ["kept"],
+          origin: "declared",
+          label: { integrity: ["policy"] },
+        }]),
+        ["alice"],
+        [],
+        ["start", "end"],
+        "of:anchors",
+        () => undefined,
+      );
+
+      const policy = nameOf({ integrity: ["policy"] });
+      const alice = nameOf({ confidentiality: ["alice"] });
+
+      expect((result as { labelMap: unknown }).labelMap).toEqual({
+        version: 2,
+        labels: {
+          [policy]: { integrity: ["policy"] },
+          [alice]: { confidentiality: ["alice"] },
+        },
+        rows: {
+          ".kept": { k8: policy },
+          ".start": { k25: alice },
+          ".end": { k25: alice },
+        },
+      });
+    });
+
+    it("returns a version-3 envelope in which a label the stored tree holds keeps its name, and one it no longer names is left out", () => {
+      const policy = { integrity: ["policy"] };
+      const carried = { confidentiality: ["carried"] };
+      const longName = hashOfLabel(policy).slice(0, 16);
+      const stored = {
+        version: 3,
+        schemaHash: "hash",
+        labelMap: {
+          version: 2,
+          labels: { [longName]: policy, [nameOf(carried)]: carried },
+          rows: {
+            ".kept": { k8: longName },
+            ".end": { k25: nameOf(carried) },
+          },
+        },
+      } as FabricValue;
+
+      const result = anchorsEnvelopeWith(
+        stored,
+        ["alice"],
+        [],
+        ["end"],
+        "of:anchors",
+        () => undefined,
+      );
+
+      const joined = { confidentiality: ["carried", "alice"] };
+      expect((result as { labelMap: unknown }).labelMap).toEqual({
+        version: 2,
+        labels: { [longName]: policy, [nameOf(joined)]: joined },
+        rows: {
+          ".kept": { k8: longName },
+          ".end": { k25: nameOf(joined) },
+        },
+      });
+    });
+
+    it("returns `undefined` for a version-3 envelope whose moved anchor already holds the field's confidentiality", () => {
+      expect(
+        movingEnd(treeEnvelope([{
+          path: ["end"],
+          origin: "derived",
+          observes: "value",
+          label: { confidentiality: ["alice"] },
+        }])),
+      ).toBeUndefined();
+    });
+
+    it("throws `AnchorsLabelError` for a version-3 envelope that would hold inline a label nesting deeper than a tree holds one", () => {
+      let clause: FabricValue = "deep";
+      for (let level = 0; level < 100; level++) clause = [clause];
+
+      expect(() =>
+        anchorsEnvelopeWith(
+          treeEnvelope([{
+            path: ["start"],
+            origin: "derived",
+            observes: "value",
+            label: { confidentiality: ["bob"] },
+          }]),
+          [clause],
+          [],
+          ["end"],
+          "of:anchors",
+          () => undefined,
+        )
+      ).toThrow(
+        new AnchorsLabelError(
+          "the CFC envelope of of:anchors would hold a label that nests deeper than a version-3 label map holds one",
+        ),
+      );
     });
 
     it("returns an envelope keeping members it does not define", () => {

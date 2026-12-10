@@ -138,7 +138,7 @@ describe("llm-dialog", () => {
     }
 
     it("returns an unreadable-value failure for an envelope version this build does not interpret", async () => {
-      const unreadable = await referenceUnder("unknown envelope version", 3);
+      const unreadable = await referenceUnder("unknown envelope version", 4);
       const readable = await referenceUnder("known envelope version", 1);
 
       expect(gate(FLOOR, unreadable)).toBe(
