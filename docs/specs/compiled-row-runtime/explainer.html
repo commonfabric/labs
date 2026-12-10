@@ -1821,8 +1821,21 @@ score, a score carries the join of the counted classes, as an aggregate does
 (<span class="id">SEARCH-13</span>).</li>
 <li><strong>Kept current.</strong> The index is written in the batch's transaction and
 rebuilt from the rows in tests. A maintained text search is computed again when a commit
-changes a class it reads, because a change to the statistics changes every score
+changes a part it reads, because a change to the statistics changes every score
 (<span class="id">SEARCH-16</span>, <span class="id">SEARCH-21</span>).</li>
+<li><strong>Computed collections.</strong> A search over a map of each row alone reads the
+collection's index, with the map composed into the fields. A filter that compares a row's
+value with a parameter by <code>===</code>, such as the notes of the chosen room, divides the
+index into parts: a class with the compared values. The search reads the parts whose values
+are the parameter's, so its statistics are still exact sums. A union reads each input's index
+(<span class="id">SEARCH-38</span>, <span class="id">SEARCH-39</span>, <span class="id">SEARCH-42</span>).</li>
+<li><strong>Kept collections.</strong> Any other computed collection, such as one element per
+tag of each note or a join, reads an index only when the author types it
+<code>Kept&lt;T&gt;</code>. The engine stores it as a derived relation updated at each commit,
+and the compiler refuses the type on a collection that reads the viewer, a narrower scope, or
+the date, or that has no incremental form. Without it the search is computed at each read,
+and the compiler says so (<span class="id">LANG-83</span>, <span class="id">SEARCH-40</span>,
+<span class="id">SEARCH-41</span>).</li>
 <li><strong>Nearest, exactly.</strong> A distance is defined in 64-bit floating point with a
 fixed order of sums. A loaded relation is scanned in memory. Otherwise sqlite-vec supplies
 candidates per class in its own 32-bit arithmetic, and the core computes each candidate's
@@ -1895,7 +1908,7 @@ rule of its own. Its verdicts are compared with what the reference interpreter d
 </tbody></table></div>
 <p>Each module also lists its own numbered tests and a table that maps every failure the
 prototype's reviews found, and every finding of the reviews of the specification itself, to a
-requirement and a test. The catalog in module 14 counts 261 tests in all, and the plan assigns
+requirement and a test. The catalog in module 14 counts 265 tests in all, and the plan assigns
 each one to a work package. The plan's second standing rule ties this to measurement: no latency is reported
 for a workload before the paired-worlds test, the recomputation test, and the batch test pass
 for it.</p>
@@ -2096,7 +2109,7 @@ M9.</figcaption>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m1-core-foundations.md">M1</a></td><td>Core foundations: the Cargo workspace, both builds in continuous integration, the function representation, the operation library, identity, the reference interpreter, the structural plan verifier, and the first kernel functions.</td><td>The two builds agree on every generated case. The verifier rejects every mutation in its suite. The reference interpreter passes the paired-worlds cases. The kernel passes the shared vectors.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m2-store-and-commit.md">M2</a></td><td>Store and commit: the SQLite layout, the sequencer and its batches, event identity, the memory image, durability, and restart.</td><td>Every test passes after a close and reopen. Every crash point recovers. One transaction and one sync per batch.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m3-one-vote.md">M3</a></td><td>One vote, end to end: a hand-written plan, labels enforced, the recomputing evaluator, deltas, a minimal server host, a minimal browser host, three browsers.</td><td>The meaning tests pass in both builds. The four shared-edit targets hold. Counts hold at 100, 1,000, and 10,000 rows of unrelated history.</td></tr>
-<tr><td class="k"><a href="../../plans/compiled-row-runtime/m4-views-and-demand.md">M4</a></td><td>Views and demand: incremental operators where a count requires them, parked and cold views, the change index, text and vector search, the board and search workloads.</td><td>The read targets hold on a first read with nothing cached and on a read after a write. A parked space holds no memory, by measurement. The search targets hold with vectors given as values.</td></tr>
+<tr><td class="k"><a href="../../plans/compiled-row-runtime/m4-views-and-demand.md">M4</a></td><td>Views and demand: incremental operators where a count requires them, parked and cold views, the change index, text and vector search, kept collections, the board and search workloads.</td><td>The read targets hold on a first read with nothing cached and on a read after a write. A parked space holds no memory, by measurement. The search targets hold with vectors given as values.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m5-rows-and-composition.md">M5</a></td><td>Rows that own state, and composition: sub-patterns per row, collections of instances, bindings and overrides, the room and Home workloads, and the choice of first screen.</td><td>The room and Home targets hold. Rows read to open a room and to send are the same at 120 and 10,000 messages. The first-screen option is chosen.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m6-many-spaces.md">M6</a></td><td>Many spaces on one server: reads and rules across spaces, and waking parked spaces.</td><td>This is Gate A, below.</td></tr>
 <tr><td class="k">Gate A</td><td>A decision by the owner.</td><td>Every target holds on hand-written plans, apart from the targets across servers, which are decided at M10's gate, or the record says which do not and by how much. No count grows with unrelated history. The record holds the matched comparison of indexed tables against one document per entity. The owner reads the record and decides whether the work continues, whether a target changes, or whether a part of the design changes.</td></tr>
@@ -2468,6 +2481,8 @@ words with these meanings.</p>
 <dt>Nearest search</dt><dd>An ordering of the rows of a collection by the distance of each row's vector from a target vector.</dd>
 <dt>Token</dt><dd>One word, number, or character of a text as the search tokenizer splits it.</dd>
 <dt>Embedding</dt><dd>A vector that a model computes from a text, so that texts of similar meaning have vectors that are close.</dd>
+<dt>Part</dt><dd>The rows of a search index in one contribution class, and with one set of values where the search is over a filter. A search reads only the parts its viewer may read.</dd>
+<dt>Kept collection</dt><dd>A computed collection the author typed <code>Kept&lt;T&gt;</code>, which the engine stores as a derived relation so that an index can be read over it.</dd>
 </dl>
 <h3>Labels</h3>
 <dl>
