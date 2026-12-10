@@ -84,8 +84,8 @@ export type RoomAcceptance = "sent" | "missing";
  * 1. refuses a kind the share intake does not admit, and vets the space as a
  *    space of that kind for `identity`, as the intake vets an offered one;
  * 2. sends Home's `registerSharedSpace` the space, this runtime's host, the
- *    kind, the title the space's root shows, and the profile joined with, as
- *    the intake does for an offer;
+ *    kind, the space's title, which is a room's own title and a Loom's name,
+ *    and the profile joined with, as the intake does for an offer;
  * 3. for a `fabrichat-room` Home holds, newly or already, or registered with
  *    a result not readable here, has Home's chat manager accept the room, as
  *    the intake does for a new one (`acceptRoom()`). Joining by a link is
@@ -119,7 +119,7 @@ export async function joinSocialSpaceOf(
   const joinedWith = profile === undefined
     ? await firstProfileOf(runtime, home)
     : await rootOf(runtime, profile);
-  const title = await titleOf(root);
+  const title = await titleOf(root, kind);
   const registering = await callVerb(
     runtime,
     home.getAsNormalizedFullLink(),
@@ -306,18 +306,31 @@ async function rootOf(
 }
 
 /**
- * Helper for {@link joinSocialSpaceOf}, which returns the title `root` shows,
- * or `undefined` where it shows none.
+ * Helper for {@link joinSocialSpaceOf}, which returns the title of `root`, a
+ * root of a space of `kind`, or `undefined` where it has none: a room's is the
+ * one its `about` record holds, as the chat manager lists a room under, since
+ * the name a room shows falls back to one that names no room, as an untitled
+ * direct room's "Direct chat" does, which would stand in a direct room's list
+ * entry for its counterpart; any other root's is the name it shows.
  */
-async function titleOf(root: Cell<unknown>): Promise<string | undefined> {
-  const named = root.asSchema(TITLE_SCHEMA);
-  await named.sync();
-  const name = named.get()?.$NAME;
-  return typeof name === "string" && name !== "" ? name : undefined;
+async function titleOf(
+  root: Cell<unknown>,
+  kind: string,
+): Promise<string | undefined> {
+  const titled = root.asSchema(TITLE_SCHEMA);
+  await titled.sync();
+  const read = titled.get();
+  const title = kind === CHAT_ROOM_SPACE_KIND
+    ? read?.about?.title
+    : read?.$NAME;
+  return typeof title === "string" && title !== "" ? title : undefined;
 }
 
 /** What {@link titleOf} reads of a root. */
 const TITLE_SCHEMA = {
   type: "object",
-  properties: { $NAME: { type: "string" } },
+  properties: {
+    $NAME: { type: "string" },
+    about: { type: "object", properties: { title: { type: "string" } } },
+  },
 } as const;

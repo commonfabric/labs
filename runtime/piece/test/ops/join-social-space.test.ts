@@ -165,11 +165,13 @@ export default pattern<{
  * A stand-in for a social space's root of `kind`, titled `title`, with its
  * roster: a room's says it is a group room, as a FabriChat room's records
  * do, and a Loom's has panels and declares a conversation of its space as
- * its chat room.
+ * its chat room. An `untitled` room shows `title` as its name and holds no
+ * title of its own, as an untitled direct room shows "Direct chat".
  */
 function rootProgram(
   title: string,
   kind: "fabrichat-room" | "loom",
+  untitled = false,
 ): RuntimeProgram {
   return {
     main: "/root.tsx",
@@ -210,9 +212,9 @@ export default pattern(() => {
         kind === "loom"
           ? `panels, addPanel: addPanel({ panels }), removePanel: removePanel({ panels }),
     chatRoom: new Writable<{ about: { kind: string } }>({ about: { kind: "group" } }).for("chat"),`
-          : `about: { kind: "group", title: ${
-            JSON.stringify(title)
-          }, record: { kind: "group" } },`
+          : `about: { kind: "group", ${
+            untitled ? "" : `title: ${JSON.stringify(title)}, `
+          }record: { kind: "group" } },`
       }
   };
 });`,
@@ -283,13 +285,15 @@ describe("join-social-space", () => {
 
   /**
    * A space of the owner's, declaring `kind`, granting the joiner `WRITE`
-   * unless `granted` is false, whose root is the stand-in titled `title`, at
-   * the address the genesis reserves for a room's.
+   * unless `granted` is false, whose root is the stand-in titled `title`,
+   * `untitled` as `rootProgram()` says, at the address the genesis reserves
+   * for a room's.
    */
   async function socialSpace(
     kind: "fabrichat-room" | "loom",
     title = "Lunch",
     granted = true,
+    untitled = false,
   ): Promise<MemorySpace> {
     const space = await ownerRuntime.createSpace({
       grants: granted ? { [joiner.did()]: "WRITE" } : {},
@@ -301,7 +305,7 @@ describe("join-social-space", () => {
     await placeRoot(
       { runtime: ownerRuntime, identity: owner },
       space,
-      rootProgram(title, kind),
+      rootProgram(title, kind, untitled),
       kind === "fabrichat-room" ? inSpaceRootCause(space) : undefined,
     );
     return space;
@@ -659,6 +663,28 @@ describe("join-social-space", () => {
       expect(registration).toEqual(expect.objectContaining({ space }));
       expect(registration).not.toHaveProperty("profile");
       expect(await rosterOf(space)).toEqual([]);
+    });
+
+    it("registers a room with no title of its own under none, rather than the name it shows", async () => {
+      const space = await socialSpace(
+        "fabrichat-room",
+        "Direct chat",
+        true,
+        true,
+      );
+      const joinerHome = await home();
+
+      await joinSocialSpaceOf(
+        runtime,
+        joinerHome,
+        joiner.did(),
+        space,
+        "fabrichat-room",
+      );
+
+      const [registration] = await recorded(joinerHome, "registered");
+      expect(registration).toEqual(expect.objectContaining({ space }));
+      expect(registration).not.toHaveProperty("title");
     });
 
     it("registers a Loom, having no chat manager accept it", async () => {
