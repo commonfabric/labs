@@ -289,6 +289,50 @@ describe("memory", () => {
       expect(logged.some((line) => line.includes("Memory: NOTE"))).toBe(true);
     });
 
+    describe("with `MEMORY_DELEGATING_DIDS`", () => {
+      // A person's toolshed: the provider's serving identities are its peers.
+
+      it("admits each listed DID as a peer that only reads, and enforces explicit access lists", async () => {
+        const provider = await Identity.fromRaw(new Uint8Array(32).fill(41));
+
+        const { server, memory } = await openMemory(
+          environment({ MEMORY_DELEGATING_DIDS: ` ${provider.did()} ,` }),
+          reading({ EXPERIMENTAL_SERVER_EXECUTION: "true" }),
+          store,
+        );
+        await memory.close();
+
+        expect(server.options.acl?.delegatingDids).toEqual([identity.did()]);
+        expect(server.options.acl?.isDelegatingPeer?.(provider.did())).toBe(
+          "reads",
+        );
+        expect(server.options.acl?.isDelegatingPeer?.(space)).toBe(false);
+        expect(server.options.requireExplicitAcl).toBe(true);
+      });
+
+      it("refuses to open unless ACLs are enforced, over directory storage, without a memory router", async () => {
+        const provider = await Identity.fromRaw(new Uint8Array(32).fill(41));
+        const config = await routerConfig(freePort());
+        const open = (overrides: Partial<MemoryEnvironment>) =>
+          openMemory(
+            environment({
+              MEMORY_DELEGATING_DIDS: provider.did(),
+              ...overrides,
+            }),
+            reading({ EXPERIMENTAL_SERVER_EXECUTION: "true" }),
+            store,
+          );
+
+        await expect(open({ MEMORY_ACL_MODE: "observe" })).rejects.toThrow(
+          "MEMORY_DELEGATING_DIDS requires directory storage",
+        );
+        await expect(open({ DB_PATH: `${root}/memory.sqlite` })).rejects
+          .toThrow("MEMORY_DELEGATING_DIDS requires directory storage");
+        await expect(open({ MEMORY_ROUTER_CONFIG_FILE: config })).rejects
+          .toThrow("cannot both be set");
+      });
+    });
+
     it("logs nothing about server execution with it off", async () => {
       const { server, memory } = await openMemory(
         environment(),

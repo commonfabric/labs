@@ -82,6 +82,7 @@ const createServer = (
     mode: "off" | "observe" | "enforce";
     delegations?: boolean;
     delegatingDids?: readonly string[];
+    isDelegatingPeer?: (principal: string) => boolean | "reads";
   },
   clock: { now: number } = { now: 1_000_000 },
 ) =>
@@ -223,6 +224,41 @@ describe("v2-server-session-open-proofs", () => {
     } finally {
       await admitting.close();
       await refusing.close();
+    }
+  });
+
+  it("refuses a chain passing through a delegating peer that only reads, and admits it from a server where that principal is no peer", async () => {
+    const reading = createServer("memory://proofs-through-reading-peer", {
+      mode: "enforce",
+      delegations: true,
+      isDelegatingPeer: (principal) => principal === alice.did() && "reads",
+    });
+    const plain = createServer("memory://proofs-through-plain", {
+      mode: "enforce",
+      delegations: true,
+    });
+    try {
+      const chain = [await spaceToAlice(), await aliceToBob()];
+      await initializeSelfOwnedSpace(reading);
+      await initializeSelfOwnedSpace(plain);
+
+      const refused = await openSession(
+        await connect(reading),
+        bob.did(),
+        chain,
+      );
+      const admitted = await openSession(
+        await connect(plain),
+        bob.did(),
+        chain,
+      );
+
+      expect(refused.error?.name).toBe("AuthorizationError");
+      expect(refused.error?.message).toContain(alice.did());
+      expect(admitted.error).toBeUndefined();
+    } finally {
+      await reading.close();
+      await plain.close();
     }
   });
 

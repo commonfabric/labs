@@ -3,6 +3,7 @@ import { stub } from "@std/testing/mock";
 import { fromFileUrl } from "@std/path";
 
 import { Identity } from "@commonfabric/identity";
+import { BASE58_ALPHABET } from "@commonfabric/memory/v2/routed-directory";
 import { RoutedMemoryHost } from "@commonfabric/memory/v2/routed-host";
 import { Server } from "@commonfabric/memory/v2/server";
 import {
@@ -134,14 +135,19 @@ describe("MemoryRouterPolicy", () => {
       let router: string;
       let peer: string;
       let stranger: string;
-      const list = (toolsheds: string[]) =>
+      const list = (
+        toolsheds: (string | { did: string; delegating?: unknown })[],
+        spaces: Record<string, { toolshed: number; epoch: number }> = {},
+      ) =>
         Deno.writeTextFileSync(
           directory,
           JSON.stringify({
             version: 1,
             deployment: "test",
-            toolsheds: toolsheds.map((did) => ({ did })),
-            spaces: {},
+            toolsheds: toolsheds.map((entry) =>
+              typeof entry === "string" ? { did: entry } : entry
+            ),
+            spaces,
           }),
         );
       const configured = (): MemoryRouterPolicy => {
@@ -195,6 +201,65 @@ describe("MemoryRouterPolicy", () => {
 
         list([identity.did()]);
         expect(policy.listsToolshed(peer)).toBe(false);
+      });
+
+      it("returns `false` for a toolshed listed `delegating: false`, whose spaces stay its own", () => {
+        // A person's own toolshed holds that person's spaces for the
+        // deployment and is trusted with nothing else here.
+        list([identity.did(), { did: peer, delegating: false }], {
+          [stranger]: { toolshed: 1, epoch: 1 },
+        });
+        const policy = configured();
+
+        expect(policy.listsToolshed(peer)).toBe(false);
+        expect(policy.listsToolshed(identity.did())).toBe(true);
+        expect(policy.available).toBe(true);
+        expect(policy.owns(stranger)).toBe(false);
+      });
+
+      it("follows the directory as a toolshed is marked `delegating: false` and unmarked", () => {
+        list([identity.did(), { did: peer, delegating: true }]);
+        const policy = configured();
+        expect(policy.listsToolshed(peer)).toBe(true);
+
+        list([identity.did(), { did: peer, delegating: false }]);
+        expect(policy.listsToolshed(peer)).toBe(false);
+
+        list([identity.did(), peer]);
+        expect(policy.listsToolshed(peer)).toBe(true);
+      });
+
+      it("throws when the directory's `unlisted` rule places spaces on a toolshed listed `delegating: false`", () => {
+        const on = (index: number) =>
+          Object.fromEntries([...BASE58_ALPHABET].map((c) => [c, index]));
+        const write = (delegating: boolean) =>
+          Deno.writeTextFileSync(
+            directory,
+            JSON.stringify({
+              version: 1,
+              deployment: "test",
+              toolsheds: [{ did: identity.did() }, { did: peer, delegating }],
+              spaces: {},
+              unlisted: { epoch: 1, last_character: on(1) },
+            }),
+          );
+
+        write(true);
+        expect(configured().listsToolshed(peer)).toBe(true);
+
+        write(false);
+        expect(() => configured()).toThrow();
+      });
+
+      it("returns `false` for every DID while the directory lists a `delegating` that is not a boolean", () => {
+        using _logged = stub(console, "error");
+        list([identity.did(), peer]);
+        const policy = configured();
+
+        list([identity.did(), { did: peer, delegating: "no" }]);
+
+        expect(policy.listsToolshed(peer)).toBe(false);
+        expect(policy.available).toBe(false);
       });
 
       it("returns `false` for every DID while the directory lists a router as a toolshed", () => {

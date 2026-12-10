@@ -122,7 +122,10 @@ export class MemoryRouterPolicy {
   #owners = new Map<string, number>();
   /** Every DID the directory lists, whichever toolshed it names. */
   #listed = new Set<string>();
-  /** The identity of each toolshed the directory lists, this one included. */
+  /**
+   * The identity of each toolshed the directory lists, this one included,
+   * except those it lists `delegating: false`.
+   */
   #toolsheds = new Set<string>();
   /** This toolshed's index in the directory. */
   #here = -1;
@@ -185,9 +188,18 @@ export class MemoryRouterPolicy {
         Array.isArray(directory.toolsheds) && directory.toolsheds.length > 0 &&
         directory.toolsheds.length <= 32,
     );
+    // A toolshed listed `delegating: false` holds spaces without joining the
+    // delegating class here: a person's own toolshed, which the deployment
+    // reaches for that person's spaces and trusts with nothing else.
+    const delegating = new Set<string>();
     const sheds = directory.toolsheds.map((entry) => {
       const shed = routedObject(entry);
-      requireRouted(isCanonicalEd25519DID(shed.did));
+      requireRouted(
+        isCanonicalEd25519DID(shed.did) &&
+          (shed.delegating === undefined ||
+            typeof shed.delegating === "boolean"),
+      );
+      if (shed.delegating !== false) delegating.add(shed.did);
       return shed.did;
     });
     requireRouted(sheds.filter((did) => did === identity.did()).length === 1);
@@ -196,6 +208,15 @@ export class MemoryRouterPolicy {
     requireRouted(sheds.every((did) => !this.config.routers.has(did)));
     const here = sheds.indexOf(identity.did());
     const unlisted = parseUnlistedPlacement(directory.unlisted, sheds.length);
+    // A space the `unlisted` rule places is created where it lands, and a
+    // toolshed listed `delegating: false` holds only the spaces placed on it
+    // by name, so the rule may not land on one.
+    requireRouted(
+      unlisted === undefined ||
+        [...unlisted.lastCharacter.values()].every((index) =>
+          delegating.has(sheds[index])
+        ),
+    );
     const topology = unlisted === undefined
       ? ""
       : `${here}|${unlisted.epoch}:${
@@ -234,7 +255,7 @@ export class MemoryRouterPolicy {
       [...this.#listed].some((did) => !listed.has(did) && claimed(did));
     this.#owners = owners;
     this.#listed = listed;
-    this.#toolsheds = new Set(sheds);
+    this.#toolsheds = delegating;
     this.#here = here;
     this.#unlisted = unlisted;
     this.#source = source;
@@ -305,12 +326,14 @@ export class MemoryRouterPolicy {
 
   /**
    * Whether the directory lists `did` as the identity of one of the
-   * deployment's toolsheds, this one included. Each toolshed serves the
-   * spaces it owns and sends its crossings into other spaces to their
-   * owners as itself, so the listed identities are the ones a memory server
-   * here admits as delegating principals. Read from the current snapshot, so
-   * a toolshed added to or removed from the directory is admitted or refused
-   * from the next decision. An unavailable snapshot lists none.
+   * deployment's toolsheds, this one included, and does not list it
+   * `delegating: false`. Each toolshed serves the spaces it owns and sends
+   * its crossings into other spaces to their owners as itself, so the listed
+   * identities are the ones a memory server here admits as delegating
+   * principals. A toolshed listed `delegating: false`, a person's own, holds
+   * spaces and is not one of them. Read from the current snapshot, so a
+   * toolshed added to or removed from the directory, or marked, is admitted
+   * or refused from the next decision. An unavailable snapshot lists none.
    */
   listsToolshed(did: string): boolean {
     this.#current();

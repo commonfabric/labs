@@ -27,6 +27,7 @@ export type MemoryEnvironment = Pick<
   | "DB_PATH"
   | "MEMORY_DIR"
   | "MEMORY_SERVICE_DIDS"
+  | "MEMORY_DELEGATING_DIDS"
   | "MEMORY_MINIMUM_CLIENT_GENERATION"
   | "API_URL"
   | "MEMORY_SYNC_CID_REFERENCES"
@@ -74,8 +75,11 @@ export async function closeMemory(
  * flags `getEnv` reads, and starts its private Mode A listener when
  * `MEMORY_ROUTER_CONFIG_FILE` names one.
  *
- * @throws If Mode A is configured without directory storage and enforced
- * explicit ACLs.
+ * @throws If Mode A and `MEMORY_DELEGATING_DIDS` are both configured; if
+ * either is configured without directory storage and enforced explicit ACLs;
+ * or if `MEMORY_DELEGATING_DIDS` is configured without server execution, or
+ * lists a DID that is not an Ed25519 DID, is this process's own identity, or
+ * is also in `MEMORY_SERVICE_DIDS`.
  */
 export async function openMemory(
   environment: MemoryEnvironment,
@@ -92,6 +96,27 @@ export async function openMemory(
   ) {
     throw new Error(
       "Mode A requires directory storage and enforced explicit ACLs",
+    );
+  }
+  const delegating = didList(environment.MEMORY_DELEGATING_DIDS);
+  // A person's toolshed: its peers read as each space's owner and change
+  // nothing, which rests on the access list being enforced, explicit and
+  // held in a store per space, whose absence refuses a peer's open.
+  if (
+    delegating.length > 0 &&
+    (environment.MEMORY_ACL_MODE !== "enforce" || environment.DB_PATH)
+  ) {
+    throw new Error(
+      "MEMORY_DELEGATING_DIDS requires directory storage and enforced " +
+        "explicit ACLs",
+    );
+  }
+  // A person's toolshed is in no deployment's directory as a delegating
+  // toolshed, and a deployment's toolshed takes its peers from its directory.
+  if (delegating.length > 0 && routerPolicy !== undefined) {
+    throw new Error(
+      "MEMORY_DELEGATING_DIDS and MEMORY_ROUTER_CONFIG_FILE cannot both be " +
+        "set: a toolshed takes its delegating peers from one of them",
     );
   }
 
@@ -124,10 +149,8 @@ export async function openMemory(
   // (docs/features/indexed-collections.md, "Which runtime maintains").
   const serverExecutionOn = serverExecutionEnabledFromEnv(getEnv);
   const memoryAclPrincipals = memoryAclPrincipalsFor({
-    configured: environment.MEMORY_SERVICE_DIDS
-      .split(",")
-      .map((did) => did.trim())
-      .filter((did) => did.length > 0),
+    configured: didList(environment.MEMORY_SERVICE_DIDS),
+    delegating,
     processIdentityDid: identity.did(),
     serverExecution: serverExecutionOn,
     // Behind the memory router each toolshed has an identity of its own, and
@@ -144,7 +167,13 @@ export async function openMemory(
         "other served read runs under the acting user via the " +
         "actingAs binding; docs/specs/server-side-execution/protocol.md §2b)",
     );
-    if (memoryAclPrincipals.isDelegatingPeer !== undefined) {
+    if (delegating.length > 0) {
+      console.log(
+        `Memory: MEMORY_DELEGATING_DIDS names ${delegating.length} ` +
+          "delegating peer(s), which read as each space's owner and change " +
+          "nothing here (docs/specs/memory-v2/04-protocol.md §4.3.13)",
+      );
+    } else if (memoryAclPrincipals.isDelegatingPeer !== undefined) {
       console.log(
         "Memory: each toolshed the memory router's directory lists is a " +
           "DELEGATING memory principal too (crossings from the toolshed " +
@@ -241,6 +270,8 @@ export async function openMemory(
         createsSpace: (space: string) => routerPolicy.creates(space),
         requireExplicitAcl: true,
       }
+      : delegating.length > 0
+      ? { requireExplicitAcl: true }
       : {}),
     documentCacheBudgetBytes: environment.MEMORY_DOCUMENT_CACHE_BUDGET_BYTES,
     documentCacheMaxEntries: environment.MEMORY_DOCUMENT_CACHE_MAX_ENTRIES,
@@ -261,6 +292,13 @@ export async function openMemory(
     server,
     memory: { close: () => closeMemory(server, routedListener) },
   };
+}
+
+/** The DIDs a comma-separated environment setting lists. */
+function didList(value: string): string[] {
+  return value.split(",").map((did) => did.trim()).filter((did) =>
+    did.length > 0
+  );
 }
 
 export { memoryEngineStoreUrl };
