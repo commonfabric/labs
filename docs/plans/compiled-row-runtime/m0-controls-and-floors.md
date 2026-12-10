@@ -201,9 +201,9 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   rows in 1,000 classes of 100 rows each, and F19, F20, and F23 with their
   readable vectors in 1,000 classes of 50 vectors each. In each, the rows
   or vectors the viewer does not read are divided the same way. This is
-  what many small contribution classes give. The record says whether FTS5 with qualified
-  tokens, sqlite-vec's partitions, and the ordinary table hold the search
-  targets there. If sqlite-vec does not, the owner is told before M4.10
+  what many small contribution classes give. The record says whether FTS5
+  with qualified tokens, sqlite-vec's partitions, and the ordinary table
+  hold the search targets there. If sqlite-vec does not, the owner is told before M4.10
   starts
   ([Search](../../specs/compiled-row-runtime/15-search.md#open-questions)).
 
