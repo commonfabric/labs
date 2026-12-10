@@ -210,6 +210,12 @@ declares one.
 - **EFFECT-29.** The rule has a budget per call site and label class: fuel,
   requests per interval, and what the sink charges. A request over budget is
   not issued, and its value reads as an error that says so.
+- **EFFECT-53.** Who pays for a request that demand triggers is
+  configuration and not a rule of the engine. The budget of EFFECT-29 names
+  a payer, chosen per sink from the principal that installed the instance,
+  the viewer whose demand fired the rule, and a budget the space's owner
+  sets. A request with no payer configured is not issued, and its value
+  reads as an error that says so.
 - **EFFECT-30.** A response row removed by retention is issued again on the
   next demand. This is safe because the sink is repeatable.
 
@@ -472,10 +478,13 @@ through a reference with the supplier's integrity counted.
 
 ## Open questions
 
-- **Who pays for a request that demand triggers.** The rule needs a
-  principal and a budget. The candidates are the principal that installed
-  the instance, the viewer whose demand fired the rule, and a budget the
-  space's owner sets per sink. The owner decides.
+- **Who pays for a request that demand triggers.** EFFECT-53 makes the
+  payer configuration. Which payer is the default, and who may change it,
+  are not decided.
+- **Read-only access to SQLite for connectors.** A connector may need to
+  read a space's data from outside the engine. If it does, it reads a
+  snapshot through an interface that enforces labels, and never the store's
+  file. No such interface is designed here.
 - **The write a read causes.** A viewer's demand produces a commit in the
   space. Whether that commit is in the space's partition or the viewer's, and
   what label it carries, waits for the ruling.

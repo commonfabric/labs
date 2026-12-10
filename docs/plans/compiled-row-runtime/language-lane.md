@@ -3,8 +3,9 @@
 Part of [the implementation plan](README.md). It runs beside milestones 0 to
 6 and needs no engine. It settles the pattern language by writing the hardest
 existing patterns in it and by checking every existing pattern against it.
-It emits no plans. Lowering to plans is [M7](m7-compiler.md), which starts
-after Gate A.
+It also builds the static flow check, whose diagnostics reach authors of
+patterns on today's runtime before any engine exists. It emits no plans.
+Lowering to plans is [M7](m7-compiler.md), which starts after Gate A.
 
 Specification:
 [Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md),
@@ -24,7 +25,7 @@ compiler exists.
 
 L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1 and
 L.4. L.6 can start with L.2. L.7 needs L.1 and
-[M3](m3-one-vote.md).
+[M3](m3-one-vote.md). L.8 needs L.3, and L.9 needs L.8.
 
 ### L.1 Four patterns written in the language
 
@@ -116,6 +117,9 @@ L.4. L.6 can start with L.2. L.7 needs L.1 and
   [Core execution](../../specs/compiled-row-runtime/04-core-execution.md),
   the operation library.
 - **Files owned.** `runtime/core/oplib/vectors/` and the generator.
+- **Rules.** String comparison and sorting are generated with a code point
+  comparator and not with the JavaScript engine's `<`
+  ([CORE-79](../../specs/compiled-row-runtime/04-core-execution.md#the-operation-library)).
 - **Tests.** The generator is deterministic. The vectors include strings
   with characters outside the basic plane, unpaired surrogates, numbers at
   the edges of exact integers, negative zero, and not-a-number.
@@ -136,8 +140,64 @@ L.4. L.6 can start with L.2. L.7 needs L.1 and
   on a generated sequence of events. This holds the hand-written plans to
   the meaning of the source before a compiler exists.
 
+### L.8 The static flow check for handler writes
+
+- [ ] **Goal.** The checker reports a handler write that the pattern's
+      declarations forbid, at the write, with the read that caused it. It
+      runs from `deno task cfcheck` and `cf check` on patterns that run on
+      today's runtime.
+- **Read first.** Compiler and plan:
+  [static flow checking](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking),
+  label derivations.
+  [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#labels-inside-a-function):
+  labels inside a function, observations.
+  [The correspondence procedure](../../development/cfc-spec-correspondence.md),
+  to classify the change before writing it.
+- **Files owned.** `base/pattern-compiler/src/flow/` and its tests. The
+  wiring in the command that runs the checker.
+- **Rules.** The check holds no rule about which label flows to which. It
+  takes the flow decision as a parameter (PLAN-86): the caller passes
+  today's runtime's decision now, and the kernel's `check_flows` once
+  [M1.7](m1-core-foundations.md) has it. `base/` imports nothing from
+  `runtime/` for this. The check tracks, for each write, what influenced
+  the value, the destination, and whether the write runs, through helper
+  calls. A site is an error only when every path to it is refused. A site
+  whose decision depends on a row's label, a grant, or the caller compiles
+  and keeps its check at run time. The diagnostics start as reports that do
+  not fail a build, and the owner decides when a refused site fails it.
+- **Tests.** T-PLAN-19 and T-PLAN-20, written first. The three cases of
+  T-PLAN-19 are the acceptance test: a public write that happens only when
+  a private row exists is reported with both locations, a permitted write
+  compiles, and a write whose legality depends on the caller compiles and
+  is allowed and refused by today's runtime, caller by caller, as the
+  check's influences predict.
+- **Out of scope.** What a query reveals, which is L.9. Skipping any check
+  at run time, which is [M7.7](m7-compiler.md).
+- **Done when.** The three cases pass, the check has run over every pattern
+  `deno task cfcheck` compiles, and a record under `docs/history/` counts
+  the sites by verdict and lists each site reported as refused, with
+  whether a person judged it a real defect.
+
+### L.9 The static flow check for queries, and the site of a refusal
+
+- [ ] **Goal.** The check covers what a query or a view reveals through
+      membership, order, and counts. A refusal at run time on today's
+      runtime is explained from the same influences.
+- **Read first.** Compiler and plan: PLAN-48, PLAN-82, PLAN-84. Labels and
+  policy: projections, LABEL-88.
+- **Files owned.** `base/pattern-compiler/src/flow/`, and the part of the
+  test runner that prints a refusal.
+- **Rules.** The explanation of a refusal is shown only to a caller who may
+  read what the refusal depends on. In a test that an author runs as the
+  acting principal, that is the author.
+- **Tests.** T-PLAN-22. For T-PLAN-19's third case, the refusal printed by
+  the test runner names the lookup and the write.
+- **Done when.** L.8's record is extended with the sites found in queries.
+
 ## Gate
 
+- The static flow check passes its three acceptance cases, and its record
+  over the tree exists.
 - The four workload patterns are written in the language with nothing
   encoded around it.
 - The census finds no existing pattern that needs something the language, a

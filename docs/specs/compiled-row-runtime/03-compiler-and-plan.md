@@ -36,7 +36,7 @@ and a list of diagnostics.
 | 2. Check | Walks every executable body and every declaration, and tests each construct against the language | Every construct outside the language, with its location and a typed rewrite |
 | 3. Resolve | Resolves every call and every special function by the checker's symbols, closes the call graph, converts closures to functions with explicit captures, and infers each function's effects through its helpers | Unresolved calls, captures that change, effects where none are allowed |
 | 4. Lower | Turns declarations into relations and policies, derived values into operators, bodies into the function representation, and JSX into templates | Shapes that have no operator are lowered to the recomputing form, with a cost notice |
-| 5. Derive | Computes each function's declared reads, writes, and effects, each view's inputs, each element's identity, and each label derivation | Untraceable identities, flows that are refused statically |
+| 5. Derive | Computes each function's declared reads, writes, and effects, each view's inputs, each element's identity, each label derivation, and the static verdict of each sink site | Untraceable identities, and flows the declarations forbid, each with the reads that cause it |
 | 6. Emit | Encodes the plan canonically and computes its hash | Nothing |
 
 - **PLAN-1.** A stage that reports an error emits no plan. There is no
@@ -424,6 +424,116 @@ The instructions, by group:
   represented principal, and authorized writers as its own entry. A
   declaration the compiler cannot carry exactly is an error.
 
+### Static flow checking
+
+The compiler reports a flow that a pattern's declarations forbid, at the
+line that causes it, while the author is still looking at that line. It
+decides nothing. The kernel decides every flow
+([Labels and policy](08-labels-and-policy.md#where-checks-run)). This
+analysis asks the kernel before the code runs and says which reads led to
+the answer.
+
+A _sink site_ is a place in a body where information leaves a run: a write
+to a field, the creation or removal of a row, a send to a verb, an enqueued
+effect request, a `throw`, and the result of an exported query or view.
+
+An invented example. A taster's notes are confidential to that taster, and
+the shelf is readable by everyone in the space.
+
+```tsx
+// Shown for illustration only.
+const markTasted = handler<{ flavor: Flavor }, State>(
+  ({ flavor }, { notes, shelf }, { issuer }) => {
+    const note = notes.find((n) =>
+      n.issuer === issuer && n.flavor === flavor
+    );
+    const card = shelf.find((c) => c.flavor === flavor);
+    if (note !== undefined && card !== undefined) card.status = "tasted";
+  },
+);
+```
+
+The value written is a constant, and anyone may read it. Whether the write
+happens is decided by a lookup among confidential rows, so a reader of the
+shelf learns whether the note exists. The compiler reports:
+
+```text
+error: this write to a field anyone in the space may read reveals whether
+       a confidential row exists
+  shelf.tsx:7:51  card.status = "tasted"
+                  the write
+  shelf.tsx:3:18  notes.find(...)
+                  decides whether the write runs; readable by the note's
+                  taster only
+  help: write to a field whose readers are the note's readers, or decide
+        from a value that readers of the shelf may read
+```
+
+- **PLAN-76.** For each sink site the compiler computes three label
+  derivations, each a `LabelExpr` (PLAN-47): of the _value_ that leaves, of
+  the _destination_ the site selects, which is the reference, the key, or
+  the row the write goes to, and of _whether the site runs_, which is the
+  branch label at the site (LABEL-29, LABEL-30): the join over every
+  condition, lookup, loop bound, early return, and `throw` on a path to it.
+- **PLAN-77.** Each term of a derivation keeps its _influences_: the source
+  location of the read that contributed the term, which of the three
+  derivations it entered, and the chain of calls between the read and the
+  site. The analysis follows calls into helpers as effect inference does
+  (PLAN-45), so a lookup inside a helper is named at its own line, with the
+  calls that lead from the handler to it.
+- **PLAN-78.** Each sink site gets one _static verdict_:
+
+  | Verdict | When | Result |
+  | --- | --- | --- |
+  | Refused | Every term of the three derivations and the destination's label are declared, and the kernel refuses the flow | A diagnostic, as PLAN-80 says |
+  | Allowed | The same, and the kernel allows the flow | The site compiles, and its pairs are known before the handler runs (LABEL-21) |
+  | Decided at run time | A term depends on a row's label, a grant, the acting principal, the label of an argument, or is `Dynamic` | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
+
+- **PLAN-79.** The verdict is the kernel's. The compiler passes the
+  derivations and the declared policies, in the portable policy
+  representation, to the kernel's flow decision
+  ([CORE-99](04-core-execution.md#the-entry-points)) and reports the
+  answer. The compiler holds no rule about which label flows to which.
+- **PLAN-80.** A site is an error when the kernel refuses it on every path
+  that reaches it. The error names the site, each influence the refusal
+  depends on with its kind, its location, and its chain of calls, the
+  readers of the source and of the destination in the words of the author's
+  declarations, and at least one rewrite: a destination whose readers are
+  the source's readers, or a decision taken from a value the destination's
+  readers may read. A site refused on some paths and allowed on others is a
+  notice that names a refused path, because the analysis cannot tell
+  whether that path can run.
+- **PLAN-81.** No annotation in source turns a flow diagnostic off. A flow
+  is permitted only by a policy declaration to which the CFC specification
+  gives that meaning, and such a declaration reaches the kernel like any
+  other (PLAN-50).
+- **PLAN-82.** The influences of every sink site are written to the plan's
+  debug section, keyed by function and instruction. They take no part in
+  execution or in the plan hash (PLAN-60). A refusal at run time records
+  the function and instruction of its site
+  ([LABEL-88](08-labels-and-policy.md#observations)), and a tool that has
+  the debug section shows for it the same locations a compile error would
+  have named.
+- **PLAN-83.** A static verdict removes no check. A check is skipped at run
+  time only where the verifier accepted the derivation (CORE-47). A plan
+  compiled with this analysis turned off, or by another compiler, is
+  allowed and refused at run time exactly as one compiled with it.
+- **PLAN-84.** For a query or a view, the analysis covers what the result
+  reveals apart from its values: which rows are members, their order, and
+  their count. The source is PLAN-48's derivation of existence and order.
+  The sink is the declared label of an exported output, a write by a rule
+  or a handler that read the result, or an effect request computed from it.
+  The influences are the predicates, the join keys, the order keys, the
+  references followed, and the bounds of a window or an aggregate.
+- **PLAN-85.** The analysis is part of the checker (PLAN-67). It needs type
+  checking, resolution, and label derivation, and it needs no lowering and
+  no engine. It reports on every body the checker accepts, so a handler is
+  checked even when another body of its module is not yet in the language.
+- **PLAN-86.** The checker takes the flow decision as a parameter. The
+  decision is the kernel's (PLAN-79). While today's runtime is also in use,
+  a caller may pass that runtime's flow decision, so that a pattern running
+  there gets diagnostics that match the refusals it would get there.
+
 ### The interface
 
 The interface is what another plan, a binding, or an installation needs to
@@ -494,7 +604,8 @@ reports a cost and does not.
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
-| Refused flow | A flow whose two labels are both static is not allowed | Error |
+| Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
+| Flow refused on a path | The same, on some paths to the site and not on others | Notice |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
@@ -602,6 +713,9 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
 | A field's meaning changes when a declaration moves, or a compiler change renumbers a pattern | PLAN-8 to PLAN-12 | T-PLAN-16 | A-193 |
 | A cost that grows with a relation is accepted without anyone seeing it | PLAN-24, PLAN-52, PLAN-53, PLAN-64 | T-PLAN-17 | A-062, A-076 |
 | A language restriction is adopted that gives the runtime no static knowledge | PLAN-45, PLAN-25, PLAN-26 | T-PLAN-8 | A-029 |
+| A flow the declarations forbid is found only when an event is refused at run time, and the refusal does not say which read caused it | PLAN-76 to PLAN-82, LABEL-88 | T-PLAN-19, T-PLAN-20, T-LABEL-28 | B-171, B-172 |
+| A check done ahead of time and the check done at run time are two implementations of one decision, and they disagree | PLAN-79, PLAN-83, CORE-99 | T-PLAN-21 | B-173, B-053 |
+| A query's membership, order, or count carries what its values do not, and no check names the predicate that carried it | PLAN-48, PLAN-84 | T-PLAN-22 | B-174 |
 
 ## Tests
 
@@ -681,6 +795,28 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
 - **T-PLAN-18. Compile time.** The results script reports the time to
   compile and to verify each workload pattern, cold and after a one-line
   change, at one commit.
+- **T-PLAN-19. Three flows.** A handler that writes a constant to a field
+  everyone may read, only when a confidential row exists, fails to compile,
+  and the error names the lookup and the write. A handler whose write the
+  declarations permit compiles with no diagnostic. A handler whose write is
+  legal for some callers compiles, and for each of a set of callers the
+  reference interpreter and the executor give the same decision. Each
+  refusal among them records a site whose influences in the debug section
+  name the same lookup.
+- **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
+  value written, a confidential value that selects the destination, and a
+  confidential value that decides whether the site runs through an `if`, a
+  loop bound, an early return, and a `throw`. In each, the read is also
+  placed two calls down in a helper. Every error names the read's own line
+  and the chain of calls. Renaming the helpers changes no report.
+- **T-PLAN-21. Static verdicts hold.** Over generated handlers and
+  generated declarations, a site the compiler reports as refused is refused
+  by the reference interpreter in every generated state that reaches it,
+  and a site it reports as allowed is never refused. Compiling the same
+  sources with the analysis off changes no outcome of any event.
+- **T-PLAN-22. What a query reveals.** A count, a filter, and an order over
+  confidential rows, each reaching an output everyone may read, produce a
+  diagnostic that names the aggregate, the predicate, or the order key.
 
 ## Interfaces to other modules
 
@@ -697,7 +833,9 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
 - [Queries, views, and rules](07-queries-views-and-rules.md) defines each
   operator, reorders queries, and checks a view's inputs.
 - [Labels and policy](08-labels-and-policy.md) defines the portable policy
-  representation and decides whether a static derivation is accepted.
+  representation, decides whether a static derivation is accepted, decides
+  every flow the static check asks about, and says who may see the site of
+  a refusal.
 - [Client and rendering](09-client-and-rendering.md) defines the template.
 - [Effects and agents](10-effects-and-agents.md) defines effect nodes.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) defines what a
@@ -707,6 +845,13 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
 
 ## Open questions
 
+- **How precise the static check should be about paths.** PLAN-80 makes a
+  site an error only when every path to it is refused. Whether a site
+  refused on some paths should also stop the build is for the owner, after
+  the census shows how many such sites the tree has.
+- **Suggested rewrites.** PLAN-80 names two. Whether the compiler should
+  also name the policy declaration that would permit the flow, where the
+  specification has one, is not decided.
 - **Where the lock lives and what a lineage is.** PLAN-8 puts one lock
   beside a pattern's source. How a lineage is named, and how a pattern that
   is copied starts a new one, has to agree with

@@ -59,7 +59,7 @@ knowledge a review needs.
 | [00 Terms](00-terms.md) | The vocabulary every module uses | Everyone, once |
 | [01 Targets and measurement](01-targets-and-measurement.md) | Latency and work targets, how a figure is taken, controls, floors, and the gate | Performance work and the benchmark harness |
 | [02 Pattern language](02-pattern-language.md) | What an author writes: types that declare state, handlers, derived values, views, sub-patterns, effects | Pattern authoring and the existing pattern corpus |
-| [03 Compiler and plan](03-compiler-and-plan.md) | The compiler, the plan format, the function representation, plan identity, diagnostics | The TypeScript compiler API and the current transformers |
+| [03 Compiler and plan](03-compiler-and-plan.md) | The compiler, the plan format, the function representation, plan identity, static flow checking, diagnostics | The TypeScript compiler API and the current transformers |
 | [04 Core execution](04-core-execution.md) | The Rust core: verifier, reference interpreter, executor, fuel, the operation library, the two builds | Rust, interpreters, and WebAssembly |
 | [05 Data model](05-data-model.md) | Entities, records, statements, references, identity, scopes, instances, row-owned state, where a value comes from | The data model and how patterns compose |
 | [06 Store and commit](06-store-and-commit.md) | SQLite layout, the sequencer, batches, event identity, the log, the memory image, parking, recovery | Storage, SQLite, and durability |
@@ -111,6 +111,7 @@ open to review.
 | D15 | The server host is its own Rust process. Services that are not about spaces stay where they are and are reached as connectors. | Proposed |
 | D16 | The compiler is TypeScript, runs at build time, and is not trusted. The plan verifier in the core is what an installation trusts. | Proposed |
 | D17 | Work proceeds one end-to-end slice at a time, with controls and floors recorded first, and no latency is reported for a slice before its meaning tests pass. | Proposed |
+| D18 | The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations. The check is built in the language lane and reports on patterns running on today's runtime first. | Ruled as a capability to build. The mechanism is proposed. |
 
 ## Conventions
 

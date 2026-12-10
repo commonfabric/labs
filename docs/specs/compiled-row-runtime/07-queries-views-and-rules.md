@@ -670,6 +670,7 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   rule, have no chosen values.
 - **A held firing.** VIEW-69 holds a firing that is over budget. Whether a
   rule may instead declare that such a firing is dropped is not decided.
-- **Offsets.** VIEW-16 walks an offset. A consumer that needs to jump to a
-  far position in a large list, such as a scroll bar, needs a count per
-  class and a way to seek by rank, which no index here provides.
+- **Offsets.** VIEW-16 walks an offset. A jump to a far position in a large
+  list, such as from a scroll bar, would need a count per class and a way to
+  seek by rank. No index here provides one, and none is planned. If a
+  product needs it, it gets a structure built for that case.

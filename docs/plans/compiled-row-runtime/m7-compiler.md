@@ -28,8 +28,8 @@ counts a compiled plan has to match.
 1. M7.1 first.
 2. M7.2 to M7.5 by construct, at the same time, each owning its lowering
    module and its fixtures.
-3. M7.6 and M7.7 after M7.2.
-4. M7.8 last.
+3. M7.6, M7.7, and M7.8 after M7.2.
+4. M7.9 last.
 
 ## Work packages
 
@@ -105,7 +105,23 @@ counts a compiled plan has to match.
 - **Tests.** The paired-worlds test with static derivations on. A plan with
   a derivation narrower than its function's reads is rejected.
 
-### M7.8 The workloads compiled, and the census
+### M7.8 Static verdicts in the plan
+
+- [ ] **Goal.** The static flow check of the
+      [language lane](language-lane.md) calls the kernel's `check_flows`,
+      its influences are written to the plan's debug section, and a refusal
+      by the core records its site.
+- **Read first.** Compiler and plan: PLAN-76 to PLAN-86. Core execution:
+  CORE-99, CORE-100. Labels and policy: LABEL-88, LABEL-89.
+- **Files owned.** `base/pattern-compiler/src/flow/`, the debug section's
+  writer, and the tool that maps a refusal's site to source locations.
+- **Tests.** T-PLAN-19 against the reference interpreter and the executor
+  in both builds. T-PLAN-21. T-LABEL-28. A plan compiled with the analysis
+  off gives the same outcome for every event of the workloads.
+- **Done when.** The four workloads compile with no refused site, and each
+  site decided at run time is listed in the compile's report.
+
+### M7.9 The workloads compiled, and the census
 
 - [ ] **Goal.** The four workload patterns compile from source, pass every
       meaning test their hand-written plans pass, and hold Gate A's targets.

@@ -265,17 +265,14 @@ and a case that shows it:
   ([Server host](11-server-host.md#the-directory)).
 - **LIFE-46.** A link from a space on one engine to a space on the other
   reads as unavailable
-  ([XSPACE-1](12-across-spaces-and-servers.md#what-a-source-can-answer))
-  unless a gateway is installed.
-- **LIFE-47.** A _gateway_, if one is built, lives in the server host and is
-  read-only. To a reader on today's runtime a row appears as a document with
-  a label envelope, at an address the existing reference parser accepts. To
-  this engine a document of today's runtime appears as a row of an opaque
-  relation. Nothing gains authority by passing through it, and it is tested
-  against real data of both engines.
-- **LIFE-48.** A gateway is built only if the links between live spaces
-  cannot be moved together: the import tool reports, for a set of spaces to
-  import, every link that would cross engines afterward.
+  ([XSPACE-1](12-across-spaces-and-servers.md#what-a-source-can-answer)).
+- **LIFE-47.** There is no gateway between the engines. Moving to this
+  engine is a migration done once: nothing translates a read from one
+  engine to the other while both run.
+- **LIFE-48.** Spaces that link to each other are imported together. The
+  import tool reports, for a set of spaces to import, every link that would
+  cross engines afterward, and the set is widened until the report is
+  empty.
 
 ### Tools
 
@@ -413,11 +410,14 @@ Every row is also in
 ## Open questions
 
 - **One version per space.** LIFE-15 upgrades every instance of a pattern in
-  a space together. Whether two versions of one pattern must ever run in one
-  space is not decided.
-- **Whether a gateway is needed** depends on how many links cross between
-  spaces that cannot be imported together. The import tool's report answers
-  it.
+  a space together, so a space holds one layout of that pattern's relations
+  and one set of handlers, and an upgrade is one event. The alternative is
+  a version per instance: each instance names its own plan, as each piece
+  names its own source today, and two instances of one pattern in a space
+  can differ. That lets one instance be upgraded or held back alone. It
+  costs a relation layout per version in use, queries over all instances
+  that read every layout, and a migration that can stop halfway. Whether
+  two versions of one pattern must ever run in one space is not decided.
 - **Who writes the parity map,** and how an original test written against
   today's interfaces is shown to have a faithful counterpart.
 - **The retention of the batch log** sets how far undo and recovery reach,

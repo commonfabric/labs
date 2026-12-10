@@ -31,7 +31,7 @@ the fix its source proposed:
   prototype's own plan, validation record, README, and description say. Its
   authors' lessons, its mechanisms, its measurements, its open problems, its
   targets, and the places where its documents disagree.
-- [Ledger B](ledger-b-reviews.md), entries `B-001` to `B-170`: what the
+- [Ledger B](ledger-b-reviews.md), entries `B-001` to `B-174`: what the
   reviews posted on the pull request found.
 - [Ledger C](ledger-c-further-review.md), entries `C-001` to `C-201`: what a
   further review found by running the code, with its measured floors and
@@ -44,7 +44,7 @@ modes then maps the entries to a numbered requirement and a test.
 ## Sources
 
 Every comment and review on the pull request as of 2026-12-09 was read in
-full and is in a ledger:
+full and is in a ledger, and so is one comment posted on 2026-12-10:
 
 | Source | Where | Ledger |
 | --- | --- | --- |
@@ -59,6 +59,7 @@ full and is in a ledger:
 | Review by Claude for seefeldb, with its probes and evidence | [review 6272382330](https://github.com/commonfabric/labs/pull/10472#pullrequestreview-6272382330) | C |
 | Follow-up: profile, hand-written control, proposed changes | [comment 7572264916](https://github.com/commonfabric/labs/pull/10472#issuecomment-7572264916) | C |
 | Follow-up: guidance on the pattern surface | [comment 7572818682](https://github.com/commonfabric/labs/pull/10472#issuecomment-7572818682) | C |
+| "Build static CFC checking for pattern authors", posted 2026-12-10 | [comment 7577239924](https://github.com/commonfabric/labs/pull/10472#issuecomment-7577239924) | B |
 | Decisions for the next implementation | [comment 7575960547](https://github.com/commonfabric/labs/pull/10472#issuecomment-7575960547) | In the specification |
 
 No other pull request referred to this one at that date.
@@ -251,6 +252,22 @@ C-041. Answered by
 **L-29. The compiler's choices of plan are checked against recomputation.**
 The lowering ran a map over every row before a window and a filter after a
 left join. Evidence: C-044.
+
+**L-69. A forbidden flow is reported where it is written.** The prototype
+checked flows when an event ran. A handler that wrote a public constant
+only when a private row existed would be refused at run time, with nothing
+that named the lookup that controlled the write. A review comment
+recommended a static check as the next compiler milestone: track what
+influences a write's value, its destination, and whether it happens,
+through helper calls, report a flow the declarations forbid as a compile
+error at the write, keep the check at run time where the decision depends
+on a row, a grant, or the caller, and explain a refusal from the same
+source locations. It named three cases as the first acceptance test, and
+queries as the second step. Evidence: B-171 to B-174. Answered by
+[Compiler and plan](../../../specs/compiled-row-runtime/03-compiler-and-plan.md),
+"Static flow checking", and by
+[Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md),
+LABEL-88.
 
 ## Core execution
 

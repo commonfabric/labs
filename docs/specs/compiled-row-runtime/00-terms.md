@@ -146,6 +146,15 @@ defined once, here or in the module that owns it, and the module is named.
   the same classes share work.
 - **Branch label.** The label of everything a run of a function has branched
   on. It only grows during the run.
+- **Sink site.** A place in a body where information leaves a run: a write,
+  a creation or removal of a row, a send, an effect request, a `throw`, and
+  the result of an exported query or view.
+- **Influence.** A read that contributed to a sink site's label, with its
+  source location, its chain of calls, and its kind: it affected the value,
+  the destination chosen, or whether the site runs.
+- **Static verdict.** The kernel's answer for a sink site whose labels are
+  all declared, obtained by the compiler before the code runs: refused or
+  allowed. A site without one is decided at run time.
 - **Observation.** Anything a caller can tell apart: a result, a refusal, a
   fault and its code, fuel used, a count of rows, an audit record. Each
   carries a label.

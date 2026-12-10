@@ -49,8 +49,9 @@ milestones 0 to 6.
       holds on hand-written plans, apart from the targets across servers. The
       result is recorded, and a person decides whether the work continues.
 - [ ] [The language lane](language-lane.md), beside M0 to M6. The language
-      survey, the strict checker, and the language's definition. It emits no
-      plans before Gate A.
+      survey, the strict checker, the static flow check with its diagnostics
+      for patterns on today's runtime, and the language's definition. It
+      emits no plans before Gate A.
 - [ ] [M7 The compiler](m7-compiler.md). Lowering to plans, the complete plan
       verifier, the plain-evaluation test, and the four workload patterns
       compiled from source and holding Gate A's targets.

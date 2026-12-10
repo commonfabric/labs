@@ -481,6 +481,12 @@ express.
   carries the guest's integrity and not the pattern's.
 - **CLIENT-77.** Events from a guest are input a machine paces, and are
   capped as LABEL-58 states.
+- **CLIENT-78.** The bridge between a guest and its host is designed for
+  this engine. It keeps nothing of today's bridge for its own sake. A guest
+  gets no SQLite database: what it stores, it stores as rows through verbs,
+  and what it queries, it reads through the views it is passed. State a
+  guest shares with other sessions without storing it goes over the
+  realtime channel named under "Open questions".
 
 ## Failure modes this design rules out
 
@@ -683,9 +689,10 @@ Three further items may be semantic gaps. They are also in that table:
 - **Worker hop and the one-frame target.** A gesture crosses to the worker
   and back before the screen changes. T-CLIENT-18 measures whether that fits
   one frame at the 95th percentile on the reference client.
-- **What a guest frame's bridged database and its presence channel become.**
-  Today's guests can use a bridged SQLite database and an ephemeral channel
-  for presence. Neither has a design here.
+- **A realtime channel.** State that is shared between sessions and never
+  stored, such as cursors and who is present, needs a new realtime system.
+  It is required and has no design here. CLIENT-78 leaves the guest's side
+  of it to that design.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.

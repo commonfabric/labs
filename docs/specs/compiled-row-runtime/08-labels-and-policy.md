@@ -156,7 +156,7 @@ Checks run in four places:
 
 | Place | What is checked | Cost |
 | --- | --- | --- |
-| Compile time | A flow whose two labels are both static | None at run time |
+| Compile time | A flow whose labels are all declared, asked of the kernel by the compiler ([static flow checking](03-compiler-and-plan.md#static-flow-checking)) | None at run time, where the verifier accepts the derivation |
 | Commit | Each written row, each outbox entry, each fault | One memoized lookup per distinct pair of source and destination label in the commit |
 | Delivery | Each row or delta sent to a session | One memoized lookup per distinct label class in the delivery |
 | Consumption | Exchange rules, which never change a stored label | Per consumption point |
@@ -267,6 +267,19 @@ timing the engine reports, and an audit record.
 - **LABEL-34.** Fuel used, work counters, and timings are not returned to a
   caller who could not read everything the run read. They are available to
   an operator through the server's instrumentation.
+- **LABEL-88.** A refusal by a commit check records the site whose flow was
+  refused, as a function and an instruction of the plan, and the
+  identifiers of the source and destination labels. The record is an
+  observation, labeled with what the refusal depends on. A caller who may
+  read that label receives it, and a tool that has the plan's debug section
+  shows the source locations of the site and of its influences (PLAN-82).
+  Any other caller receives the uniform refusal of LABEL-33, with no site.
+  The record holds positions in the plan and label identifiers, and never a
+  value of a row.
+- **LABEL-89.** A verdict given at compile time is the kernel's answer over
+  declared labels (CORE-99). A site whose decision depends on a row's
+  label, a grant, or the acting principal is checked at commit, whatever
+  the compiler reported.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -468,6 +481,7 @@ requirements are changed to say so when this engine implements D13.
 | A label that packs expiry and per-row provenance into one identifier makes the dictionary grow with the rows | LABEL-1, LABEL-4 | T-LABEL-15 | A-041 |
 | An outbox entry is sent with no check of its label against the sink's ceiling | LABEL-8, and the outbox rules of [Effects and agents](10-effects-and-agents.md) | T-LABEL-21 | C-104 |
 | Nothing shapes or batches delivery, handlers read a millisecond clock, and a document claims timing bounds that no code implements | LABEL-54 to LABEL-60, LABEL-68, LABEL-87 | T-LABEL-16 | C-105, A-427 to A-430 |
+| A refusal says only that a write was refused, so its author cannot find the read that caused it, or it names the cause to a caller who may not read it | LABEL-88, LABEL-33 | T-LABEL-28 | B-172 |
 
 ## Tests
 
@@ -579,6 +593,12 @@ requirements are changed to say so when this engine implements D13.
   gesture evidence built by the client is refused, or the field is ignored
   and the decision is the session's. Evidence under a keyed hash that the
   verifier itself could have produced is not accepted as a signature.
+- **T-LABEL-28. The site of a refusal.** In two states that differ only in
+  a confidential row, a handler's write is refused in one and not reached
+  in the other. A viewer who may not read the row receives the same uniform
+  refusal or the same absence in both, with no site. A viewer who may read
+  it receives the site, and the debug section maps it to the lookup and the
+  write. The record contains no value of any row.
 
 ## Interfaces to other modules
 
@@ -643,7 +663,10 @@ its ruling.
 - **The rate of the bound per principal and the size of the cap on
   machine-paced input** are not decided.
 - **How a refusal names the requirement it failed** without revealing a
-  label, under LABEL-50, needs a design that an author can use.
+  label, under LABEL-50, needs a design that an author can use. LABEL-88
+  gives the site and its influences to a caller who may read what the
+  refusal depends on. What an author who may not read it can be told is
+  open.
 - **Whether a narrowing at the end of a branch is worth its proof** under
   LABEL-31 is decided by measurement of how many checks it removes.
 - **Viewers that share nothing.** When every row's label derives from its

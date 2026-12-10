@@ -183,6 +183,18 @@ that `abi` defines.
   thread, and they read a snapshot without waiting for the sequencer.
   `submit`, `deliver`, and `park` for one space are called by that space's
   sequencer only. [Server host](11-server-host.md) assigns the threads.
+- **CORE-99.** The kernel's flow decision over declared labels is callable
+  with no space and no store: `check_flows` takes a policies section and a
+  list of pairs of label expressions, and answers each pair as allowed,
+  refused, or not static. The verifier's check of a static derivation
+  (CORE-47) and the compiler's static flow check
+  ([PLAN-79](03-compiler-and-plan.md#static-flow-checking)) call this one
+  function, in the build each of them runs in.
+- **CORE-100.** A refused commit check puts the function and instruction of
+  the refused site, and the identifiers of the two labels, into the refusal
+  record that [LABEL-88](08-labels-and-policy.md#observations) governs.
+  Both are positions in the hashed plan, so they mean the same with and
+  without a debug section.
 
 ### The plan verifier
 
@@ -474,14 +486,18 @@ then evaluated as something else.
 **Strings.**
 
 - **CORE-79.** A string is a sequence of UTF-16 code units, as in
-  JavaScript, and may hold an unpaired surrogate. Length, indexing, slicing,
-  and the default comparison are by code unit.
-- **CORE-80.** A string is stored as bytes in an encoding that represents
-  every such sequence, with a flag that says whether it is all ASCII. An
-  operation on an ASCII string works on bytes directly.
-- **CORE-81.** A string used as an index key is encoded so that the order of
-  the bytes equals the order of the code units. An index and a comparison in
-  a function therefore agree on every pair of strings.
+  JavaScript, and may hold an unpaired surrogate. Length, indexing, and
+  slicing are by code unit. The default comparison is by code point, with
+  an unpaired surrogate ordered at its own value.
+- **CORE-80.** A string is stored as UTF-8, extended so that an unpaired
+  surrogate has an encoding, with a flag that says whether it is all ASCII.
+  An operation on an ASCII string works on bytes directly.
+- **CORE-81.** The order of two strings is the order of their stored bytes.
+  An index key is the stored bytes with no second encoding, so SQLite's
+  binary collation, an index of the memory image, a sort, and a comparison
+  in a function agree on every pair of strings. Code in TypeScript that
+  orders strings for this engine, in the compiler and in a host, uses
+  `@commonfabric/text/utf8`.
 - **CORE-82.** Case mapping, trimming, normalization, and segmentation
   follow the ECMAScript definitions, complete for every code point, from
   tables generated from one version of the Unicode Character Database. The
@@ -527,7 +543,7 @@ then evaluated as something else.
 
 - **CORE-91.** Each type has one total order, used by sorting, by windows,
   and by index keys: numbers by value with not-a-number last and the two
-  zeros equal, strings by code unit, integers and decimals by value, and
+  zeros equal, strings by code point, integers and decimals by value, and
   false before true. Rows that are equal in every order key are ordered by
   their identifier's bytes, which is deterministic and carries no meaning.
   Sorting is stable.
@@ -716,7 +732,8 @@ which CORE-20, CORE-21, and CORE-61 remove.
   mark, hold an unpaired surrogate, or hold a character outside the basic
   plane return from the core with every code unit intact, in the server host
   and in the browser host. The byte order of index keys equals the
-  comparison's order on generated pairs of strings.
+  comparison's order on generated pairs of strings, including pairs of a
+  character outside the basic plane with one from U+E000 to U+FFFF.
 - **T-CORE-13. Discarded effects.** A handler that creates a row, appends to
   a collection, enqueues an outbox entry, and then faults leaves no row, no
   order key, no identifier ordinal, and no outbox entry, and the next event
@@ -761,11 +778,13 @@ ruled, every function's labels are computed dynamically.
 
 ## Open questions
 
-- **Strings by code unit.** CORE-79 to CORE-81 are a proposed answer.
-  Today's runtime sorts strings by code point for agreement across
-  platforms. Keeping JavaScript's order makes a comparison in pattern source
-  and an index agree, at the cost of an order that differs from today's for
-  characters outside the basic plane.
+- **Strings by code point.** CORE-79 to CORE-81 are a proposed answer. It
+  keeps today's order, needs no second encoding for index keys, and lets
+  SQLite's binary collation serve every string index. Its cost is that `<`
+  on two strings differs from a JavaScript engine's for a character outside
+  the basic plane against one from U+E000 to U+FFFF, so the vectors and the
+  plain-evaluation test compare strings with a supplied comparator and not
+  with the engine's own `<`.
 - **Approximated mathematical functions.** Under CORE-84 the engine's result
   can differ from a JavaScript engine's in the last place. Whether such a
   function may decide membership or order in a view is not settled.

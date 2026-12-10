@@ -60,7 +60,11 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   a row at an identifier a caller chooses, so a create cannot replace a row
   that exists. Creating and updating are separate operations, and an update
   names a row the handler read or was given.
-- **DATA-57.** A statement is changed or removed only by its issuer. Two
+- **DATA-57.** A statement is changed only by its issuer. It is removed by
+  its issuer, or by the owner of the space that holds it. Removal by the
+  owner is the rule for now and may be withdrawn, so no pattern's meaning
+  depends on it: it is an act of the owner through the space's tools and
+  not a verb a pattern can declare. Two
   issuers who state the same thing about the same entities never share a
   row, whatever the statement's fields hold.
 - **DATA-58.** The system derives the identifiers of relations and fields

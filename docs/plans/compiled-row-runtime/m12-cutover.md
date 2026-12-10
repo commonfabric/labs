@@ -48,14 +48,16 @@ something others depend on. Each is confirmed by the owner before it runs.
   documents indexed in `docs/development/README.md`.
 - **Rules.** A backup is restored once, as a test, before any space moves.
 
-### M12.3 The gateway, if it is needed
+### M12.3 The groups that move together
 
-- [ ] **Goal.** If a space on the new engine has to read a space still on
-      today's runtime during the transition, a gateway serves that read
-      under a stated trust assumption.
-- **Read first.** Lifecycle and migration: "One engine per space".
-- **Rules.** It is built only if M12.1 shows a space that cannot move
-  together with what it reads. It is removed in M12.6.
+- [ ] **Goal.** Every space is in a group that is imported together, and no
+      link crosses from a group that has moved to one that has not.
+- **Read first.** Lifecycle and migration: "One engine per space". There is
+  no gateway between the engines (LIFE-47).
+- **Rules.** The import tool's report of crossing links is empty for each
+  group before the group moves. A group that cannot be made closed is
+  brought to the owner, and nothing is built to translate reads between the
+  engines.
 
 ### M12.4 Spaces move
 

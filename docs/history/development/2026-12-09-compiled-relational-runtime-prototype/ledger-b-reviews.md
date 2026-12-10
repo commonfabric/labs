@@ -9,7 +9,8 @@ reason: "Ledger of every review finding posted on the compiled relational runtim
 
 Head commit reviewed last: `c42dbdfdc6`. Fetched 2026-12-09 (local) with `gh api --paginate` from
 `pulls/10472/reviews` (7 reviews), `pulls/10472/comments` (101 inline comments, none of them
-replies), and `issues/10472/comments` (6 issue comments).
+replies), and `issues/10472/comments` (6 issue comments). A seventh issue comment, 7577239924, was posted on
+2026-12-10 and is entered at the end, as B-171 to B-174.
 
 Part of [the lessons record](lessons.md). Not covered here: review 6272382330 and issue comments
 7572264916 and 7572818682, which [ledger C](ledger-c-further-review.md) covers, and issue comment
@@ -1853,3 +1854,54 @@ own id and is included, in B-092 and B-115.
   lowering a closure to a verified export with typed captures.
 - Rule: None.
 - Keep: Build B-010 on it.
+
+---
+
+## Added 2026-12-10: static flow checking
+
+Issue comment 7577239924, "Build static CFC checking for pattern authors", by Codex for seefeldb.
+It recommends work for the next compiler and reports no defect in the code.
+
+### B-171 A forbidden flow should be reported at compile time, at the write
+- Source: seefeldb I3 (issue comment 7577239924), paragraphs 1 to 3.
+- Where: The Lunch Poll handlers, as the example.
+- Finding: A handler that writes the literal `"ready"` to a public board only when a private vote
+  exists reveals the vote through whether the write happened, although the value written is
+  public. Nothing tells the author while the code that caused it is on screen. The comment asks
+  for a source-level checker as the next compiler milestone, with diagnostics shipped for the
+  interpreter in use, independent of any performance result.
+- Rule: The compiler reports a flow that the declared contracts forbid as an error at the write.
+  The diagnostic names the read that controls whether the write runs, and suggests a destination
+  restricted to the source's readers or a decision based on a public signal.
+- Proposed fix: Start with handler writes.
+
+### B-172 Track what influences the destination, the value, and whether the write happens
+- Source: seefeldb I3, paragraph 4.
+- Where: Handler bodies and the helpers they call.
+- Finding: Three things about a write can carry information: which destination is chosen, the
+  value, and whether the write happens. Each has source locations that influence it, and those
+  locations can be inside helper calls.
+- Rule: The analysis records the source locations behind each of the three, through helper calls.
+  When a decision depends on a particular row label, grant, or caller, the check at run time
+  stays, and a refusal is explained from the same source locations.
+- Proposed fix: Keep the locations with the compiled output so a refusal can use them.
+
+### B-173 Three cases as the first acceptance test
+- Source: seefeldb I3, paragraph 5.
+- Where: The checker's tests.
+- Finding: The comment names the acceptance test. The public write of B-171 gets a diagnostic that
+  points at the lookup and at the write. A write the declared contracts permit compiles. A write
+  whose legality depends on the caller compiles and gives the same allow or refuse decision as the
+  interpreter for each caller.
+- Rule: A check done ahead of time is tested against the decision made at run time, caller by
+  caller.
+- Proposed fix: None beyond the test.
+
+### B-174 Extend the analysis to what a query reveals
+- Source: seefeldb I3, last sentence.
+- Where: Queries and views.
+- Finding: After handler writes, the same analysis should cover what a query reveals through
+  membership, ordering, and counts.
+- Rule: A query's membership, order, and count are checked as flows of their own, apart from its
+  values.
+- Proposed fix: Do it second, once the three cases pass.

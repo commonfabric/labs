@@ -135,7 +135,9 @@ M1.5. M1.9 needs all of them.
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
   lists is built.
 - **Tests.** T-LABEL-2: the shared vectors pass here and in today's
-  implementation. T-LABEL-4, T-LABEL-7, T-LABEL-8.
+  implementation. T-LABEL-4, T-LABEL-7, T-LABEL-8. `check_flows` (CORE-99)
+  answers the pairs of T-PLAN-19's three cases as the vectors say, with no
+  space and no store.
 
 ### M1.8 The entry points, and plans written by hand
 

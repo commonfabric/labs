@@ -290,6 +290,15 @@ ends.
 - **LANG-43.** Helper functions may read, check, and write. The compiler
   follows calls into helpers, so an authorization check written once in a
   helper is the check for every handler that calls it.
+- **LANG-80.** A write that the pattern's declarations forbid is a compile
+  error at the write, and the error names the read that caused it. Three
+  things about a write are checked: the value written, which row or field
+  is chosen, and whether the write happens at all. A constant written only
+  when a confidential row exists reveals that the row exists, and is
+  reported
+  ([Compiler and plan](03-compiler-and-plan.md#static-flow-checking)). The
+  author changes the destination, the decision, or the declarations. No
+  comment or annotation silences the report.
 - **LANG-44.** Removing a row removes what it owns
   ([Data model](05-data-model.md#removal)). A handler does not list the
   dependents. A statement about a removed row stays with its issuer and
@@ -299,9 +308,12 @@ ends.
 ### Derived values
 
 - **LANG-45.** A derived value is an expression in the pattern function's
-  body, or a helper it calls. It needs no wrapper. The existing wrapper
-  functions `computed`, `lift`, and `derive` are accepted and mean the value
-  of the function they are given.
+  body, or a helper it calls. It needs no wrapper, and the language has
+  none: `computed`, `lift`, and `derive` are not in it. A function declared
+  at module scope and called with reactive values is what `lift` produced,
+  so the call is written directly. The checker reports each use of a
+  wrapper with its rewrite, which is to remove the wrapper and keep the
+  function or the expression it was given.
 - **LANG-46.** A derived value writes nothing and enqueues nothing except a
   repeatable effect (D14). A derived value that reaches a write through a
   helper is a compile error reported at the call.
@@ -427,9 +439,13 @@ ends.
   recognized by the symbol the type checker resolves and never by the
   spelling of a name. Renaming a helper, renaming a row type, or reordering
   declarations changes no behavior.
-- **LANG-75.** Strings keep JavaScript's semantics: length, indexing, and
-  the default comparison are by UTF-16 code unit, and iteration is by code
-  point.
+- **LANG-75.** Strings keep JavaScript's semantics for length and indexing,
+  which are by UTF-16 code unit, and for iteration, which is by code point.
+  Comparison with `<` and `>`, and a sort with no comparator, are by code
+  point, which is the order of the string's UTF-8 bytes and this
+  repository's rule for an order that is the same on every platform. It
+  differs from JavaScript's order for one kind of pair: a character outside
+  the basic plane against a character from U+E000 to U+FFFF.
 
 ### The standard library
 
@@ -642,15 +658,13 @@ implementation plan sets out.
 - **The spellings of the added names.** `Statement`, `issuer`, `remove`,
   `Writable`, and the collection's insert and move methods are placeholders.
   The survey settles them.
-- **Whether `computed`, `lift`, and `derive` stay.** LANG-45 accepts them to
-  keep rewrites small. The survey may show they are not worth keeping.
 - **One empty value.** LANG-17 uses `undefined` for a field with no value.
   Whether `null` is also a field value, or appears only inside decoded
   external data, is not decided.
 - **A comparison function for strings.** JavaScript's only function that
   compares two strings is `localeCompare`, which is excluded. A comparator
-  can be written with `<` and `>`. Whether the language adds a `compare`
-  function is for the survey.
+  can be written with `<` and `>`, which compare by code point (LANG-75).
+  Whether the language adds a `compare` function is for the survey.
 - **Graphemes.** Whether segmentation by grapheme is in the standard
   library, through `Intl.Segmenter` with a pinned Unicode version, depends
   on whether the workload patterns need it.
