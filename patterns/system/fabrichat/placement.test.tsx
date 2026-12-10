@@ -4,6 +4,7 @@
  * renders it shows and re-exports.
  */
 import {
+  action,
   type AddIntegrity,
   assert,
   type Cell,
@@ -19,6 +20,7 @@ import {
   propValue,
   readValue,
 } from "../../tools/test-support/vnode-helpers.ts";
+import type { ParticipantRoster } from "../loom/participants.tsx";
 import FabriChatAdapter from "./adapter.tsx";
 import FabriChatPlacement, {
   type PlacedRoom,
@@ -84,7 +86,11 @@ export default pattern(() => {
     messages,
   };
   const room = FabriChatRoomCore(
-    { myProfile: aliceProfile, ...records } as RoomArg,
+    {
+      myProfile: aliceProfile,
+      roster: Writable.of<ParticipantRoster>({}),
+      ...records,
+    } as RoomArg,
   );
   const aliceOnFirst = FabriChatMessageRow({
     message: messages.key(0),
@@ -130,8 +136,19 @@ export default pattern(() => {
       {
         assertion: assert(() => placement[VIEWS].chat.messages?.count === 1),
       },
-      // Alice, having written in the room, is its one participant, which the
-      // placement lists under the room's title.
+      // Writing in the room lists no one; once Alice joins, she is its one
+      // participant, which the placement lists under the room's title.
+      {
+        assertion: assert(() =>
+          placement[NAME] === "Team" &&
+          placement[VIEWS].chat.participants.length === 0
+        ),
+      },
+      {
+        action: action(() =>
+          room.addParticipant.send({ profile: aliceProfile })
+        ),
+      },
       {
         assertion: assert(() =>
           placement[NAME] === "Team" &&
