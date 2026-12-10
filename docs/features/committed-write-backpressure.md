@@ -139,8 +139,10 @@ so the log would otherwise be its only trace. Three such drops are not
 reported, because none loses a write: a handler's own `tx.abort()`, a
 `receipt-exists` precondition (the same invocation already committed), and an
 `origin-committed` refusal of a follow-up whose origin runs again and sends its
-own. A `retries: false` opt-out falls outside this report. A CFC refusal is
-also reported through `reportDroppedCfcRejectedWrite`, as described below.
+own. A stale-basis rejection of an event sent with `retries: false`, which
+gives up rather than entering the window, falls outside this report. A CFC
+refusal is also reported through `reportDroppedCfcRejectedWrite`, as described
+below.
 With server execution on, a client event is the echo of the server's run, which
 reports its own outcome.
 
