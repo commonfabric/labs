@@ -27,6 +27,7 @@ import {
   Writable,
 } from "commonfabric";
 import type { SharedSpaceCatalogStorage } from "../shared-space/shared-space-catalog.ts";
+import { shortDid } from "../social-space/short-did.ts";
 import {
   findElement,
   findNodeById,
@@ -260,8 +261,23 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       {
         assertion: assert(() =>
           chatDisplay(aliceChip[UI]) === "inline-flex" &&
-          chatDisplay(ownChip[UI]) === "none" &&
-          chatDisplay(profilelessChip[UI]) === "none"
+          chatDisplay(ownChip[UI]) === "none"
+        ),
+      },
+      // A member with no profile is shown by their principal, and offers no
+      // chat: the manager is told whom to chat with by a profile.
+      {
+        assertion: assert(() =>
+          setup.aliceDid.get() !== "" &&
+          propValue(
+              findElement(profilelessChip[UI], "cf-profile-badge"),
+              "fallbackName",
+            ) === shortDid(setup.aliceDid.get()) &&
+          findNodeByProp(
+              profilelessChip[UI],
+              "data-ui-pattern",
+              CHAT_START_SURFACE,
+            ) === undefined
         ),
       },
       // Alice's chip names her by her profile, and its click is the viewer's

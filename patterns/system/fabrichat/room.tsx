@@ -59,6 +59,7 @@ import {
 import { FileStoreView } from "../fabrifile/view.tsx";
 import {
   addParticipant,
+  type ParticipantProfile,
   type ParticipantRosterCell,
   rosterProfiles,
 } from "../loom/participants.tsx";
@@ -235,8 +236,18 @@ export interface MemberChipOutput {
  */
 export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
   ({ member, myProfile, startDirect }) => {
-    const profile = member.profiles[0];
-    const shortPrincipal = computed(() => shortDid(member.principal));
+    // A badge resolves the profile it is bound to once, when it is bound, and
+    // a member is listed before the owner of a profile of theirs is known. So
+    // the badge that shows a profile is mapped from a list that holds the
+    // profile only once it is known, and is bound to it from the start; the
+    // one that shows the principal is mapped from a list that holds it only
+    // while there is no profile.
+    const faces = computed((): ParticipantProfile[] =>
+      member.profiles.slice(0, 1)
+    );
+    const faceless = computed((): string[] =>
+      member.profiles.length === 0 ? [shortDid(member.principal)] : []
+    );
     // Who may start a chat differs by viewer, so the control is hidden by a
     // prop rather than built as a different tree (see `FabriChatMessageRow`),
     // and the prop is derived once for each user. The binding's name is its
@@ -244,7 +255,7 @@ export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
     // moves its data.
     const chatDisplayForUser = computed((): PerUser<ChatDisplay> => {
       const viewer = viewerProfileOf(myProfile);
-      return viewer !== undefined && member.profiles.length > 0 &&
+      return viewer !== undefined &&
           profileOwnerOf(viewer) !== member.principal
         ? "inline-flex"
         : "none";
@@ -256,27 +267,30 @@ export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
           style={{ display: "inline-flex", gap: "0.25rem" }}
           title={member.principal}
         >
-          <cf-profile-badge
-            variant="chip"
-            $profile={profile}
-            fallbackName={shortPrincipal}
-          />
-          <span
-            data-ui-pattern={CHAT_START_SURFACE}
-            data-ui-event-integrity={CHAT_START_SURFACE}
-            hidden
-            style={{ display: chatDisplayForUser }}
-          >
-            <cf-button
-              data-ui-action={CHAT_START_ACTION}
-              $name={profile}
-              size="sm"
-              variant="ghost"
-              onClick={startDirect}
-            >
-              Chat
-            </cf-button>
-          </span>
+          {faces.map((face) => (
+            <span style={{ display: "inline-flex", gap: "0.25rem" }}>
+              <cf-profile-badge variant="chip" $profile={face} />
+              <span
+                data-ui-pattern={CHAT_START_SURFACE}
+                data-ui-event-integrity={CHAT_START_SURFACE}
+                hidden
+                style={{ display: chatDisplayForUser }}
+              >
+                <cf-button
+                  data-ui-action={CHAT_START_ACTION}
+                  $name={face}
+                  size="sm"
+                  variant="ghost"
+                  onClick={startDirect}
+                >
+                  Chat
+                </cf-button>
+              </span>
+            </span>
+          ))}
+          {faceless.map((shown) => (
+            <cf-profile-badge variant="chip" fallbackName={shown} />
+          ))}
         </span>
       ),
     };
