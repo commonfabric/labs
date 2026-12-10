@@ -2917,11 +2917,40 @@ export async function readRunningPattern(
   }
 }
 
+/**
+ * The source state `cf piece getsrc` saved files from, named as
+ * `cf piece inspect --pattern-identity --json` names a piece's source pin.
+ */
+export interface SavedPieceSource {
+  /** The piece's id. */
+  piece: string;
+
+  patternIdentity: string;
+
+  /** The entry export the identity runs. */
+  symbol: string;
+
+  /** The current source revision, when the piece keeps a source log. */
+  revisionId?: string;
+
+  /** The origin the piece follows, as it records it; absent when detached. */
+  origin?: string;
+}
+
+/**
+ * Writes the source of the pattern the piece runs under `outPath`, and
+ * returns the source state it was read at. The state is read once and the
+ * files are the ones its pattern identity names, so a caller that pins a
+ * later `setsrc --expect` to the returned identity pins it to these files.
+ *
+ * @throws Error when the piece carries no pattern identity, or the space does
+ * not hold its pattern's source.
+ */
 export async function savePiecePattern(
   config: PieceConfig,
   outPath: string,
   deps: PieceResolutionDeps = {},
-): Promise<void> {
+): Promise<SavedPieceSource> {
   await ensureDir(outPath);
   const pieces = await (deps.loadPieces ?? loadPieces)(config);
   const resolvedConfig = await resolvePieceConfigWithPieces(
@@ -2935,7 +2964,7 @@ export async function savePiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
-  const program = await piece.getPatternSourceProgram();
+  const { snapshot, program } = await piece.getSourceSnapshotProgram();
   if (!program) {
     throw new Error(
       `Piece "${resolvedConfig.piece}" does not contain a pattern source.`,
@@ -2952,7 +2981,23 @@ export async function savePiecePattern(
     "./undeclared-data-files.ts"
   );
   const warning = undeclaredDataFileWarning(program);
-  if (warning !== undefined) console.log(warning);
+  // Under `jsonOutput` stdout is the machine surface, so prose goes beside it.
+  if (warning !== undefined) {
+    (config.jsonOutput ? console.error : console.log)(warning);
+  }
+  return {
+    piece: piece.id,
+    patternIdentity: snapshot.pattern.identity,
+    symbol: snapshot.pattern.symbol,
+    ...(snapshot.revisionId === null
+      ? {}
+      : { revisionId: snapshot.revisionId }),
+    // An empty recorded origin names nowhere to follow, and reads as detached
+    // here as it does in `readPiecePin`.
+    ...(snapshot.origin === null || snapshot.origin === ""
+      ? {}
+      : { origin: snapshot.origin }),
+  };
 }
 
 /**

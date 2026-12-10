@@ -2772,6 +2772,10 @@ export const piece = targetOptions(
     `Retrieve the source for "${EX_PIECE}" and place in ./out`,
   )
   .option("-c,--cell, --piece <cell:string>", PIECE_OPTION_HELP)
+  .option(
+    "--json",
+    "Print the source state the saved files were read at as JSON: piece, patternIdentity, symbol, revisionId when the piece keeps a source log, and origin when it follows one.",
+  )
   .arguments("<outpath:string>")
   .action(savePiecePatternFromCommand)
   /* piece setsrc */
@@ -2780,9 +2784,10 @@ export const piece = targetOptions(
     cliText(`Update the pattern source for the given piece.
 
 --expect makes the update conditional on the pattern a caller read ('cf piece
-inspect --pattern-identity --json' reports it): a piece on another pattern,
-when the update reads it or when it commits, is refused, writing nothing, with
-exit status 3.`),
+inspect --pattern-identity --json' or 'cf piece getsrc --json' reports it): a
+piece on another pattern, when the update reads it or when it commits, is
+refused, writing nothing, with exit status 3. --json prints the update's
+receipt as JSON.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
@@ -2799,9 +2804,9 @@ exit status 3.`),
   )
   .example(
     cliText(
-      `cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --expect <identity>#default ./main.tsx`,
+      `cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --expect <identity>#default --json ./main.tsx`,
     ),
-    `Update the source only while "${EX_PIECE}" runs that pattern.`,
+    `Update the source only while "${EX_PIECE}" runs that pattern, and print the receipt as JSON.`,
   )
   .option("-c,--cell, --piece <cell:string>", PIECE_OPTION_HELP)
   .option(
@@ -2846,6 +2851,11 @@ exit status 3.`),
   .option(
     "--check",
     "Report whether the source could replace the piece's current one, without issuing storage writes. Exits non-zero when it could not.",
+  )
+  .option(
+    "--json",
+    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, and origin when the piece follows one.",
+    { conflicts: ["check"] },
   )
   .arguments("<main:string>")
   .action(setsrcFromCommand)
@@ -3393,13 +3403,21 @@ export async function applyPieceInputFromCommand(
   );
 }
 
-/** The `cf piece getsrc <outpath>` action. */
+/**
+ * The `cf piece getsrc <outpath>` action. Under `--json` it prints the source
+ * state the files were read at, which `setsrc --expect` takes as its pin.
+ */
 export async function savePiecePatternFromCommand(
   options: PieceCLIOptions,
   outPath: string,
   deps: PieceCommandDependencies = {},
 ): Promise<void> {
-  await savePiecePattern(parsePieceOptions(options), absPath(outPath), deps);
+  const saved = await savePiecePattern(
+    parsePieceOptions(options),
+    absPath(outPath),
+    deps,
+  );
+  if (options.json) (deps.render ?? render)(saved, { json: true });
 }
 
 /** The flags `cf piece setsrc` takes beyond the shared piece flags. */
@@ -6233,8 +6251,33 @@ export function parseRevisionPin(spec: string): string | null {
 }
 
 /**
- * Applies `piece setsrc` and renders the receipt returned by the commit. A
- * piece off the `--expect` pin ends the command with
+ * The receipt `piece setsrc --json` prints, named as
+ * `cf piece inspect --pattern-identity --json` names a piece's source pin.
+ */
+export function setsrcReceiptJson(
+  config: PieceConfig,
+  update: PatternUpdateReceipt,
+): {
+  piece: string;
+  patternIdentity: string;
+  symbol: string;
+  revisionId: string;
+  seq: number;
+  origin?: string;
+} {
+  return {
+    piece: config.piece,
+    patternIdentity: update.ref.identity,
+    symbol: update.ref.symbol,
+    revisionId: update.revisionId,
+    seq: update.seq,
+    ...(update.origin === undefined ? {} : { origin: update.origin }),
+  };
+}
+
+/**
+ * Applies `piece setsrc` and renders the receipt returned by the commit, as
+ * JSON under `--json`. A piece off the `--expect` pin ends the command with
  * {@link PIN_REFUSED_EXIT_CODE} and one line on stderr, having written
  * nothing.
  */
@@ -6271,7 +6314,11 @@ export async function applyPieceSourceCommandAction(
     return;
   }
   const { config, update } = applied;
-  (deps.render ?? render)(setsrcSuccessLine(config, update));
+  (deps.render ?? render)(
+    options.json
+      ? safeStringify(setsrcReceiptJson(config, update))
+      : setsrcSuccessLine(config, update),
+  );
   await version.settle();
   const refreshWarning = setsrcRefreshWarning(update);
   if (refreshWarning !== undefined) {

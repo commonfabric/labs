@@ -148,6 +148,7 @@ export {
   PieceSourceChangedError,
   type PieceSourceCompatibilityIssues,
   type PieceSourcePreparation,
+  type PieceSourceProgram,
   type PreparedPieceSourceChange,
 } from "./piece-controller.ts";
 export {

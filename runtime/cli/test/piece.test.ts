@@ -3506,6 +3506,52 @@ describe("cli piece parsing", () => {
     expect(hinted).toEqual([]);
   });
 
+  it("renders the setsrc receipt as JSON under `json`", async () => {
+    const rendered: string[] = [];
+    const exitCodes: number[] = [];
+
+    await applyPieceSourceCommandAction(
+      {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: "/tmp/test.key",
+        cell: PIECE,
+        json: true,
+      },
+      "/repo/pattern.tsx",
+      {
+        setPieceSourceFromCommand: (options) =>
+          Promise.resolve({
+            config: parsePieceOptions(options),
+            update: {
+              status: "committed" as const,
+              ref: { identity: "B".repeat(43), symbol: "default" },
+              revisionId: "revision-2",
+              detachedOrigin: null,
+              origin: "system:origin.tsx",
+              space: SPACE_DID,
+              seq: 12,
+              refresh: { status: "completed" as const },
+            },
+          }),
+        render: (message) => rendered.push(message),
+        hint: () => {},
+        setExitCode: (code) => exitCodes.push(code),
+      },
+    );
+
+    expect(rendered).toHaveLength(1);
+    expect(JSON.parse(rendered[0])).toEqual({
+      piece: PIECE,
+      patternIdentity: "B".repeat(43),
+      symbol: "default",
+      revisionId: "revision-2",
+      seq: 12,
+      origin: "system:origin.tsx",
+    });
+    expect(exitCodes).toEqual([]);
+  });
+
   it("prints the committed pattern pointer and revision in the setsrc success line", () => {
     expect(setsrcSuccessLine(
       {

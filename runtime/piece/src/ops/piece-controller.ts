@@ -475,6 +475,18 @@ export function pinnedSourceMoved(
   );
 }
 
+/** A pattern's authored source program, as a piece recovers it. */
+export interface PieceSourceProgram {
+  main: string;
+
+  /** The export of `main` the piece runs. */
+  mainExport?: string;
+
+  files: { name: string; contents: string }[];
+  sourceRoots?: string[];
+  dataFiles?: string[];
+}
+
 export type PieceSourceAction =
   | { kind: "detach" }
   | { kind: "restore"; revisionId: string }
@@ -4661,25 +4673,38 @@ export class PieceController<T = unknown> {
    * attached data files. Returns undefined when no verified source closure
    * exists (the source docs are written by every cold compile).
    */
-  async getPatternSourceProgram(): Promise<
-    | {
-      main: string;
-      mainExport?: string;
-      files: { name: string; contents: string }[];
-      sourceRoots?: string[];
-      dataFiles?: string[];
-    }
-    | undefined
-  > {
-    const ref = this.#patternPointer();
-    if (!ref) throw new Error("piece missing pattern identity");
+  async getPatternSourceProgram(): Promise<PieceSourceProgram | undefined> {
+    return (await this.getSourceSnapshotProgram()).program;
+  }
+
+  /**
+   * The piece's source state, and the program of the pattern it names, as
+   * {@link getPatternSourceProgram} recovers one. The state is read once and
+   * the program loaded by the identity in it, so the two describe one version
+   * even when a write moves the piece while the program loads.
+   *
+   * @throws Error when the piece carries no pattern identity.
+   */
+  async getSourceSnapshotProgram(): Promise<{
+    snapshot: PieceSourceSnapshot;
+    program: PieceSourceProgram | undefined;
+  }> {
+    const snapshot = getPieceSourceSnapshot(
+      this.#metaView(),
+      this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
+    );
+    if (!snapshot) throw new Error("piece missing pattern identity");
     const program = await this.#pieces.runtime.patternManager
       .getPatternSourceProgramByIdentity(
-        ref.identity,
+        snapshot.pattern.identity,
         this.#pieces.getSpace(),
       );
-    if (!program) return undefined;
-    return { ...program, mainExport: ref.symbol };
+    return {
+      snapshot,
+      program: program === undefined
+        ? undefined
+        : { ...program, mainExport: snapshot.pattern.symbol },
+    };
   }
 
   /**

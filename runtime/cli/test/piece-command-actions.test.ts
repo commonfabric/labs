@@ -206,6 +206,36 @@ describe("piece-command-actions", () => {
         await Deno.remove(outDir, { recursive: true });
       }
     });
+
+    it("renders the source state the files were read at as JSON under `json`", async () => {
+      const card = await create(CARD, { title: "Saved" });
+      const snapshot = getPieceSourceSnapshot(card.getCell())!;
+      const outDir = await Deno.makeTempDir();
+      try {
+        await savePiecePatternFromCommand(
+          { ...target(card.id), json: true },
+          outDir,
+          deps,
+        );
+
+        expect(rendered).toEqual([{
+          value: {
+            piece: card.id,
+            patternIdentity: snapshot.pattern.identity,
+            symbol: "default",
+            ...(snapshot.revisionId === null
+              ? {}
+              : { revisionId: snapshot.revisionId }),
+          },
+          json: true,
+        }]);
+        expect(await Deno.readTextFile(join(outDir, "main.tsx"))).toBe(
+          CARD.files[0].contents,
+        );
+      } finally {
+        await Deno.remove(outDir, { recursive: true });
+      }
+    });
   });
 
   describe("checkPieceSourceFromCommand()", () => {
