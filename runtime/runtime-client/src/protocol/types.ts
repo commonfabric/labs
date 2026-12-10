@@ -3784,9 +3784,10 @@ export type SpaceInvitePreviewRequest = BaseRequest & {
 /**
  * What a {@link RequestType.SpaceInvitePreview} request found: the space the
  * invitation is for, what the invitation shows, and whether the worker's
- * principal holds access there already; or why it cannot be read, as the
- * invitation service's code, or `invite-foreign-host` for an invitation of a
- * service other than the worker's.
+ * principal is a member there already, through an access-list entry of its
+ * own; or why it cannot be read, as the invitation service's code, or
+ * `invite-foreign-host` for an invitation of a service other than the
+ * worker's.
  */
 export type SpaceInvitePreviewResponse =
   | { space: DID; preview: InvitePreview; member: boolean }

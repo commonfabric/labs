@@ -18,6 +18,7 @@ import {
   type MemorySpace,
   Runtime,
   type RuntimeProgram,
+  spaceMemberListAt,
 } from "@commonfabric/runner";
 import {
   parseInviteLink,
@@ -203,6 +204,39 @@ describe("social-space requests", () => {
             headers: { "Content-Type": "application/json" },
           }),
         ),
+    );
+  }
+
+  /**
+   * Stands in for the invitation service's HTTP route on `on`, which hands
+   * each request to the test server's invitation service as `as` would be
+   * authenticated there, and returns the stub. The test's sessions cannot
+   * carry an invitation, so a redemption goes over HTTP.
+   */
+  function servedAs(
+    on: Runtime,
+    as: Identity,
+  ): { restore(): void; calls: unknown[] } & Disposable {
+    return stub(
+      on,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname.split("/");
+        const result = await server.invite(
+          {
+            host: HOST,
+            space: decodeURIComponent(path.at(-3)!) as MemorySpace,
+            principal: as.did(),
+            now: Date.now(),
+            operation: path.at(-1),
+            body: JSON.parse(String(init?.body)),
+          } as Parameters<MemoryV2Server.Server["invite"]>[0],
+        );
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
     );
   }
 
@@ -600,6 +634,21 @@ describe("social-space requests", () => {
       });
     });
 
+    it("returns that a principal the grant to every principal admits is no member", async () => {
+      const space = await roomSpace();
+      await new ACLManager(runtime, space).set("*", "WRITE");
+      const link = await linkTo(space);
+      const theirs = await processorAs(joiner);
+      using _served = servedAs(theirs.runtime, joiner);
+
+      expect(
+        await theirs.processor.handleSpaceInvitePreview({
+          type: RequestType.SpaceInvitePreview,
+          link,
+        }),
+      ).toMatchObject({ space, member: false });
+    });
+
     it("returns that a principal the space refuses holds no access", async () => {
       const link = await linkTo(await roomSpace());
       using _previewing = previewing(runtime, { access: "WRITE" });
@@ -706,6 +755,51 @@ describe("social-space requests", () => {
         space,
         joined: { decision: "registered", listed: false, accept: "missing" },
       });
+    });
+
+    it("redeems the invitation for a principal the grant to every principal admits, which makes them a member", async () => {
+      const space = await roomSpace();
+      await new ACLManager(runtime, space).set("*", "WRITE");
+      const link = await linkTo(space);
+      const theirs = await processorAs(joiner);
+      using served = servedAs(theirs.runtime, joiner);
+
+      expect(
+        await theirs.processor.handleSpaceInviteJoin({
+          type: RequestType.SpaceInviteJoin,
+          link,
+        }),
+      ).toEqual({ space });
+      expect(served.calls.length).toBe(2);
+      const fresh = (await processorAs(owner)).runtime;
+      expect(await new ACLManager(fresh, space).get()).toMatchObject({
+        [joiner.did()]: "WRITE",
+        "*": "WRITE",
+      });
+      expect(spaceMemberListAt(fresh, fresh.edit(), space)?.principals)
+        .toHaveProperty(joiner.did(), "WRITE");
+    });
+
+    it("redeems nothing for a principal with an entry of its own beside the grant to every principal", async () => {
+      const space = await roomSpace();
+      await new ACLManager(runtime, space).set("*", "WRITE");
+      await new ACLManager(runtime, space).set(joiner.did(), "READ");
+      const link = await linkTo(space);
+      const theirs = await processorAs(joiner);
+      using served = servedAs(theirs.runtime, joiner);
+
+      expect(
+        await theirs.processor.handleSpaceInviteJoin({
+          type: RequestType.SpaceInviteJoin,
+          link,
+        }),
+      ).toEqual({ space });
+      expect(served.calls.length).toBe(1);
+      const listed = await runtime.storageManager.administerInvites!(space, {
+        operation: "receipts",
+        body: {},
+      });
+      expect(listed).toEqual([]);
     });
 
     it("returns the code the invitation service refuses a join with", async () => {

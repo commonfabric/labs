@@ -990,9 +990,13 @@ anyone once it cannot; and one of another service than the shell's as
 `invite-foreign-host`.
 
 Join (`RuntimeClient.joinSpaceInvite()`) redeems the invitation on the open of
-a memory session on its space, unless the space's access list grants the user
-access already, through an entry of their own or the grant to every principal,
-in which case the dialog offers the space to open and redeems nothing. For a
+a memory session on its space, unless the user is a member of the space
+already, through an entry of their own in its access list, in which case the
+dialog offers the space to open and redeems nothing. The grant to every
+principal (`*`) admits a user without making them a member, so a user it
+admits alone is offered the invitation to join, and redeeming it gives them
+an entry of their own wherever that grant is no stronger than the invitation's
+access, as `runtime/toolshed/README.md` says of redemption. For a
 user with a Home it then joins the space by the path the share intake takes
 for an offered space of the kind the preview names, or as a Loom's where it
 names none (`joinSocialSpaceOf()` in
