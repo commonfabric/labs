@@ -2,7 +2,8 @@
 members = ["engine", "server", "wasm"]
 resolver = "3"
 
-[profile.release]
+[profile.wasm-release]
+inherits = "release"
 codegen-units = 1
 lto = true
 opt-level = "s"

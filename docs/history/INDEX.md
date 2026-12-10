@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Batching votes on the compiled row fork](development/2026-12-10-compiled-row-batch-trial.md) — 2026-12-10, queue ordering, rollback, vote meaning, and browser checks on the interactive service.
 - [Four playable workloads on the compiled row engine](development/2026-12-10-compiled-row-playable-workloads.md) — 2026-12-10, implementation decisions, browser and restart results, and gaps against the milestone gates.
 - [Browser controls on the compiled row runtime fork](development/2026-12-10-compiled-row-browser-controls.md) — 2026-12-10, observed endpoints and control gaps for Home, FabriChat and Topics.
 - [Starting the compiled row runtime](development/2026-12-10-compiled-row-runtime-m0-start.md) — 2026-12-10, decisions, checks, and open gates from M0 and the language survey on the fork of pull request 10481.

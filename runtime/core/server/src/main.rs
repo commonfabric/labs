@@ -2,10 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod sequencer;
 mod store;
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -31,6 +33,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone, Debug)]
 struct Failure {
     status: StatusCode,
     message: &'static str,
@@ -103,7 +106,8 @@ impl Subscribers {
 struct App {
     db: Arc<Mutex<Store>>,
     changes: Arc<Subscribers>,
-    assets: Arc<BTreeMap<String, (&'static str, Vec<u8>)>>,
+    sequencer: sequencer::Sequencer,
+    assets: Arc<BTreeMap<String, (&'static str, Bytes)>>,
     host: String,
     cookie_name: String,
 }
@@ -114,12 +118,27 @@ impl App {
         run: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut lock = db.lock().map_err(Failure::internal)?;
-            run(&mut lock)
-        })
-        .await
-        .map_err(Failure::internal)?
+        tokio::task::spawn_blocking(move || with_store_lock(&db, run))
+            .await
+            .map_err(Failure::internal)?
+    }
+}
+
+fn with_store_lock<T>(db: &Mutex<Store>, run: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    let mut store = db.lock().unwrap_or_else(|poison| poison.into_inner());
+    if store.needs_reopen {
+        store.reopen()?;
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut store))) {
+        Ok(result) => result,
+        Err(_) => {
+            // Transaction guards have rolled back. Rebuild the connection before its next use.
+            store.needs_reopen = true;
+            Err(Failure::new(
+                500,
+                "The row engine could not finish this operation",
+            ))
+        }
     }
 }
 
@@ -187,10 +206,7 @@ async fn view(
     let token = cookie(&headers, &app.cookie_name);
     app.with_store(move |db| {
         let actor = authenticated(db, token.as_deref())?;
-        let scope = db.instance_scope(&q.workload, &actor, q.instance)?;
-        Ok(Json(
-            db.turn(&q.workload, &actor, scope.as_deref(), None)?.reply,
-        ))
+        Ok(Json(db.read(&q.workload, &actor, q.instance)?.reply))
     })
     .await
 }
@@ -204,18 +220,9 @@ async fn commit(
         return Err(Failure::new(400, "Event arguments must be an object"));
     }
     let token = cookie(&headers, &app.cookie_name);
-    let changes = app.changes.clone();
-    app.with_store(move |db| {
-        let actor = authenticated(db, token.as_deref())?;
-        let scope = db.instance_scope(&event.workload, &actor, event.instance)?;
-        let turn = db.turn(&event.workload, &actor, scope.as_deref(), Some(&event))?;
-        if let Some(change) = turn.change {
-            changes.publish(change);
-        }
-        let status = StatusCode::from_u16(turn.status).map_err(Failure::internal)?;
-        Ok((status, Json(turn.reply)).into_response())
-    })
-    .await
+    let turn = app.sequencer.submit(token, event).await?;
+    let status = StatusCode::from_u16(turn.status).map_err(Failure::internal)?;
+    Ok((status, Json(turn.reply)).into_response())
 }
 
 async fn changes(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
@@ -277,7 +284,12 @@ async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    h.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"));
+    const POLICY: &str = concat!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; ",
+        "style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; ",
+        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+    );
+    h.insert("content-security-policy", HeaderValue::from_static(POLICY));
     Ok(response)
 }
 
@@ -323,16 +335,30 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ("/style.css", "style.css", "text/css"),
         ("/wasm-worker.js", "wasm-worker.js", "text/javascript"),
     ] {
-        assets.insert(route.to_owned(), (mime, std::fs::read(client.join(file))?));
+        assets.insert(
+            route.to_owned(),
+            (mime, Bytes::from(std::fs::read(client.join(file))?)),
+        );
     }
-    let wasm = core.join("target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm");
+    let browser_target = core.join("target/wasm32-unknown-unknown");
+    let wasm = std::fs::read(browser_target.join("wasm-release/commonfabric_core_wasm.wasm"))
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                std::fs::read(browser_target.join("release/commonfabric_core_wasm.wasm"))
+            }
+            _ => Err(error),
+        })?;
     assets.insert(
         "/core.wasm".to_owned(),
-        ("application/wasm", std::fs::read(wasm)?),
+        ("application/wasm", Bytes::from(wasm)),
     );
+    let db = Arc::new(Mutex::new(db));
+    let subscribers = Arc::new(Subscribers::default());
+    let sequencer = sequencer::Sequencer::start(db.clone(), subscribers.clone())?;
     let app = App {
-        db: Arc::new(Mutex::new(db)),
-        changes: Arc::new(Subscribers::default()),
+        db,
+        changes: subscribers,
+        sequencer,
         assets: Arc::new(assets),
         host: host.clone(),
         cookie_name: format!("cf_row_session_{}", listener.local_addr()?.port()),

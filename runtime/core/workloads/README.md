@@ -33,6 +33,31 @@ and explicit event refusal. The separate
 [HTTP acceptance test](../server/tests/http_acceptance.py) drives the native
 server and verifies readback after a SQLite reopen.
 
+## Generated Lunch Poll acceptance
+
+After building the server and the WebAssembly worker as described in the
+[core README](../README.md), run this command from the repository root:
+
+```sh
+python3 -B runtime/core/server/tests/lunch_poll_generated.py \
+  runtime/core/target/release/commonfabric-row-server
+```
+
+This local M3.1 check drives ten voters over ten options and checks three
+viewers, including a viewer opening the read path during the sequence. It
+recomputes the tally, rankings, and each viewer's own marks solely from the
+accepted gestures. It checks actor binding, pre-join refusal, a second option
+after reopening the database, and delivery of the original event ID after
+reopen. Use `--seed` to replay a generated sequence.
+
+The current check covers HTTP reads of the public fixture. It leaves labeled
+paired worlds and fuel observations, voter removal, grant revocation, batch
+equivalence, WebAssembly parity, and browser subscription delivery to their
+corresponding verification paths. The
+[queued vote test](../server/src/store/lunch_batch_tests.rs) compares 100
+envelopes against serial submission and replays accepted and refused receipts
+after reopening the database.
+
 ## Scope relative to the original patterns
 
 - [Lunch Poll](../../../patterns/apps/lunch-poll/main.tsx) joins by a verified,

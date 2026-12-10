@@ -56,9 +56,43 @@ jobs:
       - name: 🧪 Test and build WebAssembly
         run: |
           cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --test evaluation
-          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --release
-          node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm
+          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
+          node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           bash check-wasm-size.sh
 
+      - name: 🦕 Install the repository Deno version
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🧪 Check the meaning of the four workload plans
+        run: |
+          deno run --frozen --allow-read=workloads --allow-run=target/debug/commonfabric-core-engine \
+            workloads/check-native.ts target/debug/commonfabric-core-engine
+
       - name: 🧪 Verify interactive workloads and restart
-        run: python3 server/tests/http_acceptance.py target/debug/commonfabric-row-server
+        run: |
+          python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
+          python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
+
+      - name: 🧪 Verify interactive workloads in Chromium
+        run: |
+          npm ci --prefix ../row-client/test --no-audit --no-fund
+          ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
+          scratch=$(mktemp -d)
+          target/debug/commonfabric-row-server "$scratch/runtime.sqlite" 17367 >"$scratch/server.log" 2>&1 &
+          server_pid=$!
+          cleanup() {
+            kill "$server_pid" 2>/dev/null || true
+            wait "$server_pid" 2>/dev/null || true
+            cat "$scratch/server.log"
+          }
+          trap cleanup EXIT
+          for attempt in {1..50}; do
+            if curl --fail --silent http://127.0.0.1:17367/api/session > /dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          curl --fail --silent --show-error http://127.0.0.1:17367/api/session > /dev/null
+          ROW_SMOKE_PORT=17367 node ../row-client/test/smoke.cjs

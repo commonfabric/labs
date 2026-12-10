@@ -153,8 +153,15 @@ main {
 .empty {
   color: var(--muted);
 }
-#notice {
+.feedback {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+}
+.feedback:has(#notice:not(:empty)) {
   margin-bottom: .85rem;
+}
+#notice {
   color: #285f43;
   font-size: .9rem;
 }

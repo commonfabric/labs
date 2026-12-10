@@ -16,8 +16,13 @@ export interface WorkloadSession {
   ): Promise<unknown>;
 }
 
-function assertRefused(run: () => Promise<unknown>) {
-  return assertRejects(run, RefusedWorkloadEvent);
+function assertRefused(
+  run: () => Promise<unknown>,
+  reason = "Event precondition failed",
+) {
+  return assertRejects(run, RefusedWorkloadEvent).then((error) => {
+    assertEquals(error.message, reason);
+  });
 }
 
 /** Checks the fixture's meaning through its public views and event surface. */
@@ -45,20 +50,22 @@ export async function checkLunchPoll(session: WorkloadSession) {
   );
   assertEquals(initial.ownVotes, []);
   assertEquals(initial.participants, []);
-  await assertRefused(() =>
-    session.event("ada", "cast", { optionId: "noodles", color: "red" })
+  await assertRefused(
+    () => session.event("ada", "cast", { optionId: "noodles", color: "red" }),
   );
-  await assertRefused(() =>
-    session.event("reader", "join", { name: "Reader" })
+  await assertRefused(
+    () => session.event("reader", "join", { name: "Reader" }),
+    "Actor may not dispatch events",
   );
   await session.event("ada", "join", { name: "Ada" });
   await session.event("ada", "join", { name: "Ada" });
   await session.event("bea", "join", { name: "Bea" });
-  await assertRefused(() =>
-    session.event("ada", "cast", { optionId: "ghost", color: "red" })
+  await assertRefused(
+    () => session.event("ada", "cast", { optionId: "ghost", color: "red" }),
   );
-  await assertRefused(() =>
-    session.event("ada", "cast", { optionId: "noodles", color: "purple" })
+  await assertRefused(
+    () =>
+      session.event("ada", "cast", { optionId: "noodles", color: "purple" }),
   );
   await session.event("ada", "cast", { optionId: "noodles", color: "red" });
   await session.event("bea", "cast", { optionId: "noodles", color: "green" });
@@ -125,13 +132,22 @@ export async function checkFabriChat(session: WorkloadSession) {
   const root = JSON.stringify(["ada", sentId]);
   const reply = JSON.stringify(["bea", sentId]);
   assertEquals((await session.read("reader")).messages, []);
-  await assertRefused(() => session.event("reader", "send", { text: "Hello" }));
-  await session.event("ada", "send", { id: "ignored", text: "Hello" }, sentId);
-  await assertRefused(() =>
-    session.event("ada", "send", { text: "Replacement" }, sentId)
+  await assertRefused(
+    () => session.event("reader", "send", { text: "Hello" }),
+    "Actor may not dispatch events",
   );
-  await assertRefused(() =>
-    session.event("bea", "reply", { text: "Lost", rootId: "ghost" })
+  await session.event("ada", "send", { id: "ignored", text: "Hello" }, sentId);
+  await assertRefused(
+    () => session.event("ada", "send", { text: "Replacement" }, sentId),
+  );
+  await assertRefused(
+    () =>
+      session.event(
+        "bea",
+        "reply",
+        { text: "Welcome", rootId: "ghost" },
+        sentId,
+      ),
   );
   await session.event(
     "bea",
@@ -139,8 +155,8 @@ export async function checkFabriChat(session: WorkloadSession) {
     { text: "Welcome", rootId: root },
     sentId,
   );
-  await assertRefused(() =>
-    session.event("ada", "reply", { text: "Nested", rootId: reply })
+  await assertRefused(
+    () => session.event("ada", "reply", { text: "Nested", rootId: reply }),
   );
   assertEquals((await session.read("reader")).messages, [
     { $key: root, issuer: "ada", text: "Hello", replyTo: "" },
@@ -156,11 +172,15 @@ export async function checkHome(session: WorkloadSession) {
   assertEquals(initial.rooms, [{ $key: "general", title: "General" }]);
   await session.event("ada", "editProfile", { name: "Ada", bio: "Hello" });
   await session.event("bea", "editProfile", { name: "Bea", bio: "Welcome" });
-  await assertRefused(() =>
-    session.event("reader", "editProfile", { name: "Reader", bio: "" })
+  await assertRefused(
+    () => session.event("reader", "editProfile", { name: "Reader", bio: "" }),
+    "Actor may not dispatch events",
   );
-  await assertRefused(() =>
-    session.event("ada", "activateRoom", { roomId: "https://outside.example" })
+  await assertRefused(
+    () =>
+      session.event("ada", "activateRoom", {
+        roomId: "https://outside.example",
+      }),
   );
   assertEquals((await session.read("ada")).activeRoom, null);
   await session.event("ada", "activateRoom", { roomId: "general" });
@@ -169,8 +189,8 @@ export async function checkHome(session: WorkloadSession) {
   assertEquals((await session.read("ada")).activeRoom, "general");
   await session.event("ada", "addRoom", { title: "Design" }, first);
   await session.event("ada", "addRoom", { title: "Engineering" }, second);
-  await assertRefused(() =>
-    session.event("bea", "activateRoom", { roomId: first })
+  await assertRefused(
+    () => session.event("bea", "activateRoom", { roomId: first }),
   );
   await session.event("ada", "activateRoom", { roomId: second });
   assertEquals(await session.read("ada"), {
@@ -203,11 +223,12 @@ export async function checkHome(session: WorkloadSession) {
 
 export async function checkTopics(session: WorkloadSession) {
   assertEquals((await session.read("reader")).topics, []);
-  await assertRefused(() =>
-    session.event("reader", "file", { title: "Denied", body: "" })
+  await assertRefused(
+    () => session.event("reader", "file", { title: "Denied", body: "" }),
+    "Actor may not dispatch events",
   );
-  await assertRefused(() =>
-    session.event("ada", "file", { title: "  ", body: "Rejected" })
+  await assertRefused(
+    () => session.event("ada", "file", { title: "  ", body: "Rejected" }),
   );
   await session.event("ada", "file", {
     title: "  Opening  ",
@@ -217,14 +238,34 @@ export async function checkTopics(session: WorkloadSession) {
   const board = await session.read("reader");
   assertEquals(board.topics, [
     { $key: "[2]", number: 2, title: "Another", body: "" },
-    { $key: "[1]", number: 1, title: "Opening", body: "  Original  " },
+    {
+      $key: "[1]",
+      number: 1,
+      title: "Opening",
+      body: "  Original  ",
+    },
   ]);
   assertEquals(board.references, []);
-  await assertRefused(() =>
-    session.event("bea", "addReference", { sourceId: "[1]", targetId: "[2]" })
+  await assertRefused(
+    () =>
+      session.event("bea", "addReference", {
+        sourceId: "[1]",
+        targetId: "[2]",
+      }),
   );
-  await assertRefused(() =>
-    session.event("ada", "addReference", { sourceId: "[1]", targetId: "ghost" })
+  await assertRefused(
+    () =>
+      session.event("ada", "addReference", {
+        sourceId: "[1]",
+        targetId: "ghost",
+      }),
+  );
+  await assertRefused(
+    () =>
+      session.event("ada", "addReference", {
+        sourceId: "[1]",
+        targetId: "[1]",
+      }),
   );
   await session.event("ada", "addReference", {
     sourceId: "[1]",
@@ -236,5 +277,22 @@ export async function checkTopics(session: WorkloadSession) {
   });
   assertEquals((await session.read("reader")).references, [
     { sourceId: "[1]", targetId: "[2]" },
+  ]);
+
+  for (let number = 3; number <= 51; ++number) {
+    await session.event("bea", "file", { title: `Topic ${number}`, body: "" });
+  }
+  const latest = (await session.read("reader")).topics;
+  assertEquals(latest, [
+    ...Array.from({ length: 49 }, (_, index) => {
+      const number = 51 - index;
+      return {
+        $key: `[${number}]`,
+        number,
+        title: `Topic ${number}`,
+        body: "",
+      };
+    }),
+    { $key: "[2]", number: 2, title: "Another", body: "" },
   ]);
 }

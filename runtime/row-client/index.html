@@ -30,7 +30,10 @@
           <h1 id="title">Lunch Poll</h1>
           <p id="description"></p>
         </header>
-        <p id="notice" role="status" hidden></p>
+        <div class="feedback">
+          <p id="notice" role="status" aria-atomic="true"></p>
+          <button id="notice-retry" type="button" hidden>Retry</button>
+        </div>
         <div id="content" aria-busy="true">
           <p>Loading…</p>
         </div>

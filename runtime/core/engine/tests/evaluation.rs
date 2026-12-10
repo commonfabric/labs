@@ -133,3 +133,39 @@ fn installs_once_and_matches_one_shot_for_each_actor() {
         assert_eq!(program.evaluate(turn), evaluate(complete));
     }
 }
+
+#[test]
+fn emits_only_final_changes_for_each_row() {
+    let mut program = plan();
+    program["events"]["roundTrip"] = json!([
+        {"op":"put","table":"items","key":"a","fields":{"label":"green","score":4}},
+        {"op":"delete","table":"items","key":"absent"},
+        {"op":"delete","table":"items","key":"a"},
+        {"op":"put","table":"items","key":"a","fields":{"label":"green","score":4}},
+        {"op":"put","table":"items","key":"temporary","fields":{"label":"red","score":1}},
+        {"op":"delete","table":"items","key":"temporary"}
+    ]);
+    let snapshot = program["initial"].clone();
+    let mut turn = request("event", program.clone(), snapshot.clone(), "ada", "owner");
+    turn["event"] = json!("roundTrip");
+    let reply = evaluate(turn);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["patches"], json!([]));
+    assert_eq!(reply["snapshot"]["items"], snapshot["items"]);
+
+    program["events"]["roundTrip"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"op":"put","table":"items","key":"a","fields":{"score":5}}),
+            json!({"op":"put","table":"items","key":"a","fields":{"score":6}}),
+        ]);
+    let mut turn = request("event", program, snapshot, "ada", "owner");
+    turn["event"] = json!("roundTrip");
+    let reply = evaluate(turn);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(
+        reply["patches"],
+        json!([{"table":"items","key":"a","row":{"label":"green","score":6}}])
+    );
+}

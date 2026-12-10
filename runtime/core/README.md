@@ -14,8 +14,8 @@ cargo clippy --locked --package commonfabric-core-engine --package commonfabric-
 cargo build --workspace --locked
 cargo test --workspace --locked
 cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --test evaluation
-cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --release
-node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm
+cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
+node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 bash check-wasm-size.sh
 ```
 
@@ -26,6 +26,11 @@ Rust test executable on every invocation. Run the native test command for test
 filters and libtest options such as `--nocapture`. The browser target's Rust
 standard library has no process argument source and the Node launcher invokes
 the exported entry point directly.
+
+The native host uses Cargo’s standard `--release` profile. The browser’s
+`wasm-release` profile uses size optimization, link-time optimization, and
+symbol stripping across the browser build. `server/run-local.sh` builds both
+profiles and checks the browser artifact before starting the native host.
 
 The workspace keeps Rust's target panic strategies. A native release can unwind
 to the server boundary required by CORE-76. A browser trap ends its WebAssembly
@@ -48,20 +53,25 @@ bytes for the shell assets, session data, templates, and rows delivered on the
 same path. The remaining transfer budget and bytes determine a possible core
 allowance for each workload. Use the tighter case when proposing a ceiling.
 
-The scaffold guard is provisional for local engine development. Record an
-owner-approved ceiling after the reference measurements are available. The gate
-measures the module with `gzip -n -9`. Verify on-wire compression against the
-same sample build when the host ships it.
+**CORE-17 approval is open.** The specification requires an owner-approved
+ceiling before implementing core behavior. This experimental implementation
+proceeds ahead of that approval. The 250,000-byte check is a provisional
+regression guard for this local build. Use the first-screen measurements above
+to establish an approved budget. The guard measures the size-optimized module
+with `gzip -n -9`. Measure the delivered bytes when evaluating the first-screen
+budget.
 
 ## Evaluator
 
 The engine accepts a trusted plan, one workload snapshot, and the actor that the
 host has authenticated and authorized for that workload. The host supplies the
-per-actor dispatch ID `id` and persists successful authoritative patches in
-order in a single transaction. It keeps the full snapshot and patches on the
-authority side. The reply's `snapshot` includes only rows readable by the actor.
-Deliver it only to that actor. Each declared table has an entry, even when the
-actor sees no rows. Views and snapshots are separate reply fields.
+per-actor dispatch ID `id` and persists successful authoritative patches in a
+single transaction. The evaluator emits at most one patch per row, only when its
+final value differs from its initial value. It keeps the full snapshot and
+patches on the authority side. The reply's `snapshot` includes only rows
+readable by the actor. Deliver it only to that actor. Each declared table has an
+entry, even when the actor sees no rows. Views and snapshots are separate reply
+fields.
 
 `commonfabric-core-engine` accepts one JSON request per input line. The browser
 WebAssembly module evaluates the same request using the same Rust library.

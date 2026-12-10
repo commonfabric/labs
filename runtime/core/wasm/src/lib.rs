@@ -1,6 +1,6 @@
 //! Exchanges one request and reply at a time with a WebAssembly host.
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(unsafe_code)]
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -16,6 +16,7 @@ mod browser {
     }
 
     /// Reserves an input buffer and returns its address, or zero if unavailable.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn alloc(len: u32) -> u32 {
         const MAX_REQUEST: u32 = 32 * 1024 * 1024;
@@ -34,12 +35,14 @@ mod browser {
     }
 
     /// Consumes the matching input buffer and returns the reply address and length.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn evaluate(address: u32, len: u32) -> u64 {
         exchange(address, len, commonfabric_core_engine::evaluate_json)
     }
 
     /// Installs a verified plan in this instance for subsequent prepared requests.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn install(address: u32, len: u32) -> u64 {
         exchange(address, len, |input| {
@@ -65,6 +68,7 @@ mod browser {
     }
 
     /// Evaluates a request against the installed plan.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn evaluate_prepared(address: u32, len: u32) -> u64 {
         exchange(address, len, |input| {
@@ -102,6 +106,7 @@ mod browser {
     }
 
     /// Releases a matching input or reply buffer.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn dealloc(address: u32, len: u32) {
         for buffer in [&INPUT, &OUTPUT] {

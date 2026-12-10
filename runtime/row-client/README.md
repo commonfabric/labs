@@ -14,18 +14,20 @@ and payload.
 
 ## Browser smoke
 
-Start the row server with a new disposable SQLite path and port 17367. Use a
-recent Node.js and install Playwright in any directory outside this repository.
-Set `ROW_PLAYWRIGHT_MODULE` to its installed package directory and `CHROME_PATH`
-to a local Chrome binary if needed.
+Start the row server with a new disposable SQLite path and port 17367. From the
+repository root, install the pinned browser test dependencies, install Chromium,
+and run the smoke.
 
 ```sh
-ROW_SMOKE_PORT=17367 ROW_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright \
-  node runtime/row-client/test/smoke.cjs
+npm ci --prefix runtime/row-client/test
+runtime/row-client/test/node_modules/.bin/playwright install --only-shell chromium
+ROW_SMOKE_PORT=17367 node runtime/row-client/test/smoke.cjs
 ```
 
 The smoke opens three isolated browser contexts and writes fixture data. It
-holds one Lunch Poll request to observe a real prediction, retries a committed
-vote after a simulated disconnect, checks General conversation and replies,
-verifies private room authorization, and files linked topics. Set
-`ROW_SMOKE_ARTIFACTS` to save screenshots in an external directory.
+verifies a predicted vote rolls back on a real receipt conflict and that an
+interrupted request can retry a committed vote. It also checks General
+conversation and replies, confirms a private room keeps its title and messages
+after reload, verifies outsider denial, and files linked topics. Set
+`ROW_SMOKE_ARTIFACTS` to save screenshots in an external directory. Set
+`CHROME_PATH` to use an existing Chrome binary.

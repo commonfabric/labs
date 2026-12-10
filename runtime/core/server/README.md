@@ -25,19 +25,31 @@ restart. Restart on the same port with the same database to reopen the data.
 Each space records its plan digest. If you change its plan, use a different
 trial database or implement a migration for that space.
 
-The server compiles the four hand-authored plans on startup. It passes events to
-the shared Rust evaluator and commits the resulting patches and replay receipt
-in a single SQLite transaction. Lunch Poll also installs the plan in a browser
-worker. That worker can predict a vote from the local public rows. Other views
-refresh from the server following a change notice. The local session model,
-synthetic data and per-workload scope are described in the
-[fixture notes](../workloads/README.md).
+The server compiles the four hand-authored plans on startup. A single writer
+drains up to 128 queued events at once. It batches consecutive events for the
+same space in one SQLite transaction. An idle writer starts the first event
+immediately. The input queue holds up to 1,024 events. If it is full, the server
+returns HTTP 503 and the browser can retry the same event ID.
+
+The transaction stores changed rows, new replay receipts, and one batch record
+containing the ordered actor and event IDs and the prior value of each touched
+row. A replay alone adds no record. Fixture rows form the baseline when a space
+first opens. The batch log starts when the table is installed in a database.
+Readers receive a change notice once a changed batch commits. Opening an
+existing database preserves its sessions, spaces, and receipts.
+
+Lunch Poll installs the same plan in a browser worker. The worker predicts a
+vote from the local public rows and the server reconciles it. Other views
+refresh from the server following a change notice. The
+[fixture notes](../workloads/README.md) describe the local session model and
+per-workload scope.
 
 To check the built server against a fresh database, run this from the checkout
 root. The test starts and stops its own listeners.
 
 ```sh
-python3 runtime/core/server/tests/http_acceptance.py
+python3 -B runtime/core/server/tests/http_acceptance.py
+python3 -B runtime/core/server/tests/lunch_poll_generated.py
 ```
 
 The [browser test](../../row-client/README.md) drives all four workloads from

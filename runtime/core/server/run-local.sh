@@ -12,6 +12,7 @@ case "$1" in
 esac
 mkdir -p "$(dirname "$database")"
 cd "$(dirname "$0")/.."
-cargo build --locked --release --target-dir target --target wasm32-unknown-unknown -p commonfabric-core-wasm
+cargo build --locked --profile wasm-release --target-dir target --target wasm32-unknown-unknown -p commonfabric-core-wasm
+bash check-wasm-size.sh >&2
 cargo build --locked --release --target-dir target -p commonfabric-row-server
 exec target/release/commonfabric-row-server "$database" "${2:-17363}"

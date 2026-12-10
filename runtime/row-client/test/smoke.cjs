@@ -1,4 +1,4 @@
-const { chromium } = require(process.env.ROW_PLAYWRIGHT_MODULE ?? "playwright");
+const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const port = process.env.ROW_SMOKE_PORT || 17364;
@@ -57,9 +57,17 @@ const first = (page, title) =>
     await a.getByLabel("Your name").fill("Rina");
     await btn(a, "Join").click();
     await a.getByLabel("Your name").waitFor({ state: "hidden" });
-    const hold = Promise.withResolvers();
+    let releaseCast;
+    const holdCast = new Promise((resolve) => {
+      releaseCast = resolve;
+    });
+    let committedCastId;
     await a.route("**/api/event", async (route) => {
-      if (route.request().postDataJSON().action === "cast") await hold.promise;
+      const event = route.request().postDataJSON();
+      if (event.action === "cast") {
+        committedCastId = event.id;
+        await holdCast;
+      }
       return route.continue();
     });
     try {
@@ -72,13 +80,58 @@ const first = (page, title) =>
       assert.ok(wasm > 0);
       console.log("Rust Wasm predicted Salad first while the POST was held");
     } finally {
-      hold.resolve();
+      releaseCast();
     }
     await Promise.all(pages.map(async (p) => {
       await source(p, "authoritative");
       await first(p, "Salad");
       await matchesTally(p, "salad", "1 liked");
     }));
+    await a.unroute("**/api/event");
+    const settledRevision = await a.locator("#content").getAttribute(
+      "data-revision",
+    );
+    assert.ok(committedCastId);
+    let releaseRefusal;
+    const holdRefusal = new Promise((resolve) => {
+      releaseRefusal = resolve;
+    });
+    let refusalStatus;
+    await a.route("**/api/event", async (route) => {
+      await holdRefusal;
+      const event = route.request().postDataJSON();
+      // Reuse a committed receipt with different input to get a real server refusal.
+      const response = await route.fetch({
+        postData: { ...event, id: committedCastId },
+      });
+      refusalStatus = response.status();
+      await route.fulfill({ response });
+    });
+    try {
+      await btn(a, "Rule out Salad").click();
+      await source(a, "prediction");
+      await first(a, "Noodles");
+      await matchesTally(a, "salad", "1 ruled out");
+    } finally {
+      releaseRefusal();
+    }
+    await a.getByRole("status").filter({
+      hasText: "Event ID was already used with different input",
+    }).waitFor();
+    assert.equal(refusalStatus, 409);
+    assert.equal(await btn(a, "Retry").count(), 0);
+    await Promise.all(pages.map(async (p) => {
+      await source(p, "authoritative");
+      await first(p, "Salad");
+      await matchesTally(p, "salad", "1 liked");
+      assert.equal(
+        await p.locator("#content").getAttribute("data-revision"),
+        settledRevision,
+      );
+    }));
+    console.log(
+      "Real server refusal rolled back the Wasm prediction at the same revision",
+    );
     await a.unroute("**/api/event");
     await btn(a, "Rule out Salad").click();
     await Promise.all(pages.map(async (p) => {
@@ -140,6 +193,10 @@ const first = (page, title) =>
     await link.click();
     await a.getByLabel("Message Rina room").fill("Private hello");
     await btn(a, "Send message").click();
+    await a.getByText("Private hello", { exact: true }).waitFor();
+    await a.reload();
+    await a.getByRole("heading", { name: "Rina room", exact: true }).waitFor();
+    await a.getByLabel("Message Rina room").waitFor();
     await a.getByText("Private hello", { exact: true }).waitFor();
     await b.goto(url + "/" + hash);
     await b.locator("#notice.error").waitFor();

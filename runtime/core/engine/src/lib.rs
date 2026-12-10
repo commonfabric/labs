@@ -13,6 +13,7 @@ use expression::{Expr, compile as compile_expr, eval};
 type Tables = BTreeMap<String, Table>;
 type Row = Map<String, Value>;
 type Snapshot = BTreeMap<String, BTreeMap<String, Row>>;
+type TouchedRows = BTreeMap<(String, String), Option<Row>>;
 type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug, Serialize)]
@@ -380,7 +381,7 @@ impl Mutation {
         args: &Row,
         id: Option<&str>,
         snapshot: &mut Snapshot,
-        patches: &mut Vec<Patch>,
+        touched: &mut TouchedRows,
     ) -> Result<()> {
         let context = Context {
             plan,
@@ -408,7 +409,7 @@ impl Mutation {
                     else_steps
                 };
                 for step in steps {
-                    step.apply(plan, actor, args, id, snapshot, patches)?;
+                    step.apply(plan, actor, args, id, snapshot, touched)?;
                 }
                 return Ok(());
             }
@@ -433,7 +434,7 @@ impl Mutation {
         if !schema.allows_write(actor, key, existing) {
             return Err(refused("Actor may not write this row"));
         }
-        let patch = if let Some(fields) = fields {
+        let row = if let Some(fields) = fields {
             let mut row = existing.cloned().unwrap_or_default();
             if schema.write == Write::Issuer {
                 row.insert("issuer".to_owned(), json!(actor.id));
@@ -447,20 +448,16 @@ impl Mutation {
                     format!("Row does not match schema for `{name}`"),
                 ));
             }
-            Patch {
-                table: name.clone(),
-                key: key.to_owned(),
-                row: Some(row),
-            }
+            Some(row)
         } else {
-            Patch {
-                table: name.clone(),
-                key: key.to_owned(),
-                row: None,
-            }
+            None
         };
-        patch.apply(snapshot);
-        patches.push(patch);
+        if existing != row.as_ref() {
+            touched
+                .entry((name.clone(), key.to_owned()))
+                .or_insert_with(|| existing.cloned());
+            set_row(snapshot, name, key, row);
+        }
         Ok(())
     }
 }
@@ -472,16 +469,14 @@ struct Patch {
     row: Option<Row>,
 }
 
-impl Patch {
-    fn apply(&self, snapshot: &mut Snapshot) {
-        let rows = snapshot.entry(self.table.clone()).or_default();
-        match &self.row {
-            Some(row) => {
-                rows.insert(self.key.clone(), row.clone());
-            }
-            None => {
-                rows.remove(&self.key);
-            }
+fn set_row(snapshot: &mut Snapshot, table: &str, key: &str, row: Option<Row>) {
+    let rows = snapshot.entry(table.to_owned()).or_default();
+    match row {
+        Some(row) => {
+            rows.insert(key.to_owned(), row);
+        }
+        None => {
+            rows.remove(key);
         }
     }
 }
@@ -531,7 +526,7 @@ impl CompiledPlan {
         }
         let id = id.as_deref().filter(|id| !id.is_empty());
         validate_snapshot(&self.tables, &snapshot, "invalid_snapshot")?;
-        let mut patches = Vec::new();
+        let mut touched = TouchedRows::new();
         match op {
             Operation::Initialize => {
                 if actor.role != Role::Owner || snapshot.values().any(|rows| !rows.is_empty()) {
@@ -539,13 +534,8 @@ impl CompiledPlan {
                 }
                 for (table, rows) in &self.initial {
                     for (key, row) in rows {
-                        let patch = Patch {
-                            table: table.clone(),
-                            key: key.clone(),
-                            row: Some(row.clone()),
-                        };
-                        patch.apply(&mut snapshot);
-                        patches.push(patch);
+                        touched.insert((table.clone(), key.clone()), None);
+                        set_row(&mut snapshot, table, key, Some(row.clone()));
                     }
                 }
             }
@@ -558,7 +548,7 @@ impl CompiledPlan {
                     .and_then(|event| self.events.get(event))
                     .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
                 for step in steps {
-                    step.apply(self, &actor, &args, id, &mut snapshot, &mut patches)?;
+                    step.apply(self, &actor, &args, id, &mut snapshot, &mut touched)?;
                 }
             }
             Operation::Read => {}
@@ -572,6 +562,17 @@ impl CompiledPlan {
             item: None,
         };
         let view = eval(&context, &self.view)?;
+        let patches: Vec<_> = touched
+            .into_iter()
+            .filter_map(|((table, key), previous)| {
+                let current = snapshot.get(&table).and_then(|rows| rows.get(&key));
+                (previous.as_ref() != current).then(|| Patch {
+                    table,
+                    key,
+                    row: current.cloned(),
+                })
+            })
+            .collect();
         for (name, table) in &self.tables {
             let rows = snapshot.entry(name.clone()).or_default();
             rows.retain(|key, row| table.allows_read(&actor, key, row));

@@ -16,6 +16,7 @@ const pages = {
 
 const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
+const retryButton = document.querySelector("#notice-retry");
 const connection = document.querySelector("#connection");
 const records = new Map();
 const drafts = new Map();
@@ -92,10 +93,12 @@ function empty(text) {
 }
 
 function showNotice(message, failure = false, retry) {
-  notice.hidden = !message;
   notice.className = failure ? "error" : "";
-  notice.textContent = message ?? "";
-  if (retry) notice.append(" ", button("Retry", retry));
+  if (notice.textContent !== (message ?? "")) {
+    notice.textContent = message ?? "";
+  }
+  retryButton.hidden = !retry;
+  retryButton.onclick = retry ?? null;
 }
 
 function record(name, room) {
@@ -132,12 +135,13 @@ async function refresh(name, room) {
     state.view = result.view;
     state.prediction = result.prediction;
   }
-  if (isCurrent(name, room)) render();
+  if (isCurrent(name, room) || (name === "home" && instance)) render();
 }
 
 function readCurrent() {
   const name = workload;
   const room = instance;
+  if (room) readRoomLabel();
   refresh(name, room).catch((error) => {
     if (isCurrent(name, room)) {
       content.removeAttribute("aria-busy");
@@ -147,6 +151,11 @@ function readCurrent() {
       else showNotice(error.message, true);
     }
   });
+}
+
+function readRoomLabel() {
+  // The room read has its own authorization and remains usable without a label.
+  refresh("home").catch(() => {});
 }
 
 function predict(id, action, args, state) {
@@ -317,11 +326,14 @@ function chatMessage(message) {
   ], { "data-message": message.$key });
 }
 
-function chat(view, pending) {
-  const room = instance
+function roomLabel() {
+  return instance
     ? record("home").view?.privateRooms?.find(({ $key }) => $key === instance)
       ?.title ?? "Private room"
     : "General";
+}
+
+function chat(view, pending, room) {
   const composer = instance ? `send:${instance}` : "send";
   const messages = view.messages;
   const roots = messages.filter((message) => !message.replyTo);
@@ -547,9 +559,11 @@ function render() {
     ? pending.view ?? state.view
     : state.view;
   const saving = Boolean(pending || state.retry);
+  const room = workload === "fabrichat" ? roomLabel() : undefined;
   const signature = JSON.stringify([
     workload,
     instance,
+    room,
     view,
     saving,
     view !== state.view,
@@ -561,7 +575,7 @@ function render() {
   const activeId = content.contains(active) ? active.id : null;
   const start = activeId ? active.selectionStart : null;
   const end = activeId ? active.selectionEnd : null;
-  content.replaceChildren(...views[workload](view, saving));
+  content.replaceChildren(...views[workload](view, saving, room));
   content.setAttribute(
     "data-view-source",
     view === state.view ? "authoritative" : "prediction",
@@ -622,6 +636,7 @@ try {
   };
   events.onmessage = ({ data }) => {
     if (data === "*" || data === workload) readCurrent();
+    else if (data === "home" && instance) readRoomLabel();
   };
   readCurrent();
 } catch (error) {
