@@ -786,6 +786,10 @@ export async function selectForeignStaleInstances(
   scope: { branch: string; space: string },
   engineForSpace: (space: MemorySpace) => Promise<Engine.Engine>,
   alreadyStale: ReadonlyArray<{ action: string; actionScopeKey: string }>,
+  /** Whether another server holds `space` (a space at a host the launch
+   * names): its head is not in this process's store, and opening an engine
+   * there would make one, so an instance that read it counts as stale. */
+  heldElsewhere: (space: MemorySpace) => boolean = () => false,
 ): Promise<Array<{ action: string; actionScopeKey: string }>> {
   const foreignRows = selectForeignBasisRows(engine, scope);
   const staleKeys = new Set(
@@ -795,6 +799,11 @@ export async function selectForeignStaleInstances(
   for (const row of foreignRows) {
     const key = `${row.action}\0${row.actionScopeKey}`;
     if (staleKeys.has(key)) continue;
+    if (heldElsewhere(row.entitySpace as MemorySpace)) {
+      staleKeys.add(key);
+      added.push({ action: row.action, actionScopeKey: row.actionScopeKey });
+      continue;
+    }
     const foreignEngine = await engineForSpace(row.entitySpace as MemorySpace);
     const head = Engine.selectDocHead(foreignEngine, {
       id: row.entity,
@@ -2149,7 +2158,19 @@ export class SpaceServer implements TransactionSealDestination {
     const foreignScopedReadGrant: ForeignScopedReadGrant = (
       foreignSpace,
       principal,
-    ) => this.#options.server.foreignReadAuthorityFor(foreignSpace, principal);
+    ) => {
+      // This process's server keeps no access list of a space at a host the
+      // launch names, or only a stale copy of one, so it grants no scoped
+      // read there.
+      const host = this.#seeds.get(foreignSpace);
+      return host !== undefined
+        ? Promise.resolve({
+          granted: false as const,
+          reason: `space ${foreignSpace} is read at ${host}, whose access ` +
+            "list this process does not hold",
+        })
+        : this.#options.server.foreignReadAuthorityFor(foreignSpace, principal);
+    };
     const { runtime, dispose } = await this.#options.createRuntime({
       foreignScopedReadGrant,
       ...(storeReadThrough === undefined ? {} : { storeReadThrough }),
@@ -2382,6 +2403,7 @@ export class SpaceServer implements TransactionSealDestination {
           { branch: "", space },
           (foreignSpace) => this.#options.server.engineForSpace(foreignSpace),
           stale,
+          (foreignSpace) => this.#seeds.has(foreignSpace),
         );
         for (const entry of foreignStale) stale.push(entry);
       } catch (error) {
@@ -2514,6 +2536,10 @@ export class SpaceServer implements TransactionSealDestination {
   /** The spaces the tenure's owner's own toolshed hosts. */
   #ownerHosts: OwnerSpaceHosts | undefined;
 
+  /** The spaces at a host the launch names, each with that host, once the
+   * tenure's runtime is built (`#openSeededSpaces`). */
+  #seeds: ReadonlyMap<MemorySpace, string> = new Map();
+
   #foreignEngineFor(space: MemorySpace): Engine.Engine {
     const engine = this.#foreignEngines.get(space);
     if (engine === undefined) {
@@ -2564,6 +2590,14 @@ export class SpaceServer implements TransactionSealDestination {
   ): Promise<ReadonlyMap<MemorySpace, string>> {
     const seeds = runtime.storageManager.spaceHostSeeds?.() ??
       new Map<MemorySpace, string>();
+    this.#seeds = seeds;
+    const servedHost = seeds.get(this.#options.space);
+    if (servedHost !== undefined) {
+      throw new Error(
+        `space ${this.#options.space} is held at ${servedHost}, as the ` +
+          "launch names; this process does not serve it from a copy of its own",
+      );
+    }
     if (seeds.size > 0 && this.#options.route === undefined) {
       throw new Error(
         "a serving runtime that reads spaces at a host the launch names " +
@@ -2572,7 +2606,11 @@ export class SpaceServer implements TransactionSealDestination {
       );
     }
     for (const [space, host] of seeds) {
-      if (space === this.#options.space) continue;
+      // A runtime kept from an earlier tenure still holds that tenure's
+      // refusal; this tenure asks the host again.
+      if (runtime.storageManager.spaceAccessError?.(space) !== undefined) {
+        await runtime.storageManager.retrySpaceAccess?.(space);
+      }
       await runtime.storageManager.awaitSpaceAnswer?.(space);
       const refusal = runtime.storageManager.spaceAccessError?.(space);
       if (refusal !== undefined) {

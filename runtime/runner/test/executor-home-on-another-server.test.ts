@@ -22,7 +22,10 @@ import { resolveSpaceStoreUrl } from "@commonfabric/memory/v2/storage-path";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { Runtime } from "../src/runtime.ts";
 import type { MemorySpace } from "../src/storage/interface.ts";
-import { ExecutorHost } from "../src/executor/host.ts";
+import {
+  ExecutorHost,
+  type ExecutorHostOptions,
+} from "../src/executor/host.ts";
 import { LoopbackStorageManager } from "../src/executor/loopback-storage.ts";
 import { servedRequestHandler } from "../src/executor/served-requests.ts";
 import { stampWaveRunContext } from "../src/executor/wave.ts";
@@ -117,49 +120,53 @@ describe("a person's own toolshed whose home another server holds", () => {
    * route to every space but the served one is its own memory (`MEMORY_URL`
    * names the toolshed itself), and its launch names the deployment as
    * Alice's home's host. */
+  const hostOptions = (
+    signer: Identity = aliceSigner,
+  ): ExecutorHostOptions => ({
+    server: toolshed,
+    route: {
+      createTransport: () =>
+        MemoryClient.loopback(toolshed, { inProcess: false }),
+      sessionOpenAuth: testPrincipalSessionOpenAuthFactory(signer),
+    },
+    serviceIdentity: signer.did(),
+    createRuntime: (space, context) => {
+      const manager = LoopbackStorageManager.connect(toolshed, {
+        as: signer,
+        servingHomeSpace: space,
+        spaceHostTransport: (address) => {
+          dialed.push(address.origin);
+          return MemoryClient.loopback(deployment, { inProcess: false });
+        },
+        ...(context.route === undefined ? {} : { route: context.route }),
+        spaceHostMap: { [alice]: DEPLOYMENT_ORIGIN },
+      });
+      const runtime = new Runtime({
+        apiUrl: new URL(import.meta.url),
+        storageManager: manager,
+        servingPosture: true,
+        experimental: { serverExecution: true },
+      });
+      servingRuntime = runtime;
+      return Promise.resolve({
+        runtime,
+        dispose: async () => {
+          await runtime.dispose();
+          await manager.close();
+        },
+      });
+    },
+    policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
+    onWaveCycle: (space) => {
+      if (space === servedSpace) waveCycles.record();
+    },
+    onActivationSettled: (space, outcome) => {
+      if (space === servedSpace) activations.record(outcome);
+    },
+  });
+
   const newHost = (signer: Identity = aliceSigner): ExecutorHost =>
-    new ExecutorHost({
-      server: toolshed,
-      route: {
-        createTransport: () =>
-          MemoryClient.loopback(toolshed, { inProcess: false }),
-        sessionOpenAuth: testPrincipalSessionOpenAuthFactory(signer),
-      },
-      serviceIdentity: signer.did(),
-      createRuntime: (space, context) => {
-        const manager = LoopbackStorageManager.connect(toolshed, {
-          as: signer,
-          servingHomeSpace: space,
-          spaceHostTransport: (address) => {
-            dialed.push(address.origin);
-            return MemoryClient.loopback(deployment, { inProcess: false });
-          },
-          ...(context.route === undefined ? {} : { route: context.route }),
-          spaceHostMap: { [alice]: DEPLOYMENT_ORIGIN },
-        });
-        const runtime = new Runtime({
-          apiUrl: new URL(import.meta.url),
-          storageManager: manager,
-          servingPosture: true,
-          experimental: { serverExecution: true },
-        });
-        servingRuntime = runtime;
-        return Promise.resolve({
-          runtime,
-          dispose: async () => {
-            await runtime.dispose();
-            await manager.close();
-          },
-        });
-      },
-      policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
-      onWaveCycle: (space) => {
-        if (space === servedSpace) waveCycles.record();
-      },
-      onActivationSettled: (space, outcome) => {
-        if (space === servedSpace) activations.record(outcome);
-      },
-    });
+    new ExecutorHost(hostOptions(signer));
 
   /** Activates the served space through a client demanding a document in
    * it, and returns its serving runtime once active. */
@@ -361,5 +368,31 @@ describe("a person's own toolshed whose home another server holds", () => {
       atDeployment: "alice's note",
       onToolshed: "a stale note",
     });
+  });
+
+  it("does not serve the home itself from a copy of the toolshed's own", async () => {
+    const homeActivations = new ArrivalLog<string>();
+    host = new ExecutorHost({
+      ...hostOptions(),
+      onActivationSettled: (space, outcome) => {
+        if (space === alice) homeActivations.record(outcome);
+      },
+    });
+    const manager = EmulatedStorageManager.connectTo(toolshed, {
+      as: viewerSigner,
+    });
+    managers.push(manager);
+    const runtime = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: manager,
+    });
+    runtimes.push(runtime);
+    cleanups.push(
+      runtime.getCell<{ n: number }>(alice, "home-elsewhere-demand", undefined)
+        .sink(() => {}),
+    );
+    await homeActivations.reached(1);
+
+    expect(homeActivations.entries[0]).toBe("failed");
   });
 });

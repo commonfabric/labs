@@ -938,7 +938,7 @@ describe("spaceHostOriginsFromEnv()", () => {
 
 describe("spaceHostMapFromEnv()", () => {
   const memoryUrl = new URL("http://localhost:8000");
-  const home = "did:key:z6MkhomeOfTheToolshedsPerson";
+  const home = "did:key:z6MkHomeOfTheToolshedsPerson";
 
   it("returns `undefined` when the setting is unset or blank", () => {
     expect(spaceHostMapFromEnv(envOf({}), memoryUrl)).toBeUndefined();
@@ -948,6 +948,18 @@ describe("spaceHostMapFromEnv()", () => {
         memoryUrl,
       ),
     ).toBeUndefined();
+  });
+
+  it("takes an HTTP host on this machine", () => {
+    using _log = stub(console, "log");
+    expect(
+      spaceHostMapFromEnv(
+        envOf({
+          SERVER_EXECUTION_SPACE_HOSTS: `${home}=http://127.0.0.1:8000`,
+        }),
+        memoryUrl,
+      ),
+    ).toEqual({ [home]: "http://127.0.0.1:8000" });
   });
 
   it("returns each named space with its host's origin", () => {
@@ -969,6 +981,9 @@ describe("spaceHostMapFromEnv()", () => {
         `${home}=estuary.example`,
         `${home}=https://estuary.example/api`,
         `${home}=https://a.example,${home}=https://b.example`,
+        `${home}=http://estuary.example`,
+        `did:=https://estuary.example`,
+        `did:key:a b=https://estuary.example`,
       ]
     ) {
       expect(() =>
