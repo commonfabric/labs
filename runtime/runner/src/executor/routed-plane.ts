@@ -612,8 +612,10 @@ export class RoutedPlane {
 /**
  * `scope` with every append, commit, access-list change and watch in a space
  * for which `refusal` gives a reason refused with that reason, as a served
- * refusal (`isServedRefusal()` with code `refused`), so the outbox and the
- * wave treat it as a deterministic one.
+ * refusal (`isServedRefusal()` with code `refused`), which the outbox and an
+ * access-list change treat as a deterministic one. A wave's commit refused
+ * here fails as any foreign commit does, and its event replays, so a caller
+ * whose refusal never lifts also refuses the write when the run seals.
  */
 export function refusingSpaces(
   scope: RoutedScope,

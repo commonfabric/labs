@@ -383,6 +383,8 @@ describe("a person's own toolshed whose home another server holds", () => {
     await tx.commit().settled;
     await waveCycles.reached(waveCycles.entries.length + 1);
 
+    // Refused as the run's own write, once: a refusal left to the route
+    // would fail the wave's commit as a foreign one and replay the event.
     expect({
       read: note.get(),
       atDeployment: readDoc(await deployment.engineForSpace(alice), {
@@ -391,10 +393,12 @@ describe("a person's own toolshed whose home another server holds", () => {
       onToolshed: readDoc(await toolshed.engineForSpace(alice), {
         id: NOTE_ID,
       })?.value,
+      refusedAtSeal: host.stats().foreignWriteRefusals,
     }).toEqual({
       read: "alice's note",
       atDeployment: "alice's note",
       onToolshed: "a stale note",
+      refusedAtSeal: 1,
     });
   });
 

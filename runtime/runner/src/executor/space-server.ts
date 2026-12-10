@@ -82,7 +82,10 @@ import {
   refusingOwnerHostedSpaces,
   type SpaceHostOrigins,
 } from "./owner-space-hosts.ts";
-import { refusingSeededSpaces } from "./seeded-space-hosts.ts";
+import {
+  refusingSeededSpaces,
+  seededSpaceWriteRefusal,
+} from "./seeded-space-hosts.ts";
 import { routedWaveCommitSink } from "./routed-wave-sink.ts";
 import type {
   ParkedRuntimeHandle,
@@ -3338,6 +3341,23 @@ export class SpaceServer implements TransactionSealDestination {
         // reason is logged here; the wave's refusal message stays
         // generic.
         foreignWriteGrant: async (foreignSpace, acting) => {
+          // A space at a host the launch names takes no served write
+          // (serving-loop.md §2, "A space at a host the launch names"), and
+          // a copy of it on this process's store grants nothing. Refused
+          // here, the write is the run's own deterministic refusal; refused
+          // only at the route, the wave's commit would fail as a foreign
+          // one and its event would replay into the same refusal.
+          const seededRefusal = seededSpaceWriteRefusal(
+            this.#seeds,
+            foreignSpace,
+          );
+          if (seededRefusal !== undefined) {
+            logger.warn("foreign-write-ungranted", () => [
+              `foreign write to ${foreignSpace} by acting identity ` +
+              `${acting.user} refused: ${seededRefusal}`,
+            ]);
+            return false;
+          }
           const verdict = await this.#options.server
             .foreignWriteAuthorityFor(foreignSpace, acting.user);
           if (!verdict.granted) {
