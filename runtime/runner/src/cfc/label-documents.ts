@@ -1,6 +1,6 @@
 /**
- * Content-addressed label documents: the `cid:` documents a version-2 CFC
- * envelope names its labels by, the canonical content that decides a
+ * Content-addressed label documents: the `cid:` documents a CFC envelope
+ * of version 2 or 3 names its labels by, the canonical content that decides a
  * label's document id, the inline limit below which a label stays inline,
  * and the realm-wide registry of verified label documents. The design is
  * `docs/specs/content-addressed-cfc-labels.md`. Nothing here reads
@@ -8,7 +8,7 @@
  */
 
 import { deepFreeze, taggedHashStringOf } from "@commonfabric/data-model";
-import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { isObjectNotArray, isPlainObject } from "@commonfabric/js-values/types";
 import {
   isCfcLabelDocumentContent as isStoredLabelDocumentContent,
   isCfcLabelReference,
@@ -187,10 +187,11 @@ export const storedLabelMapEntries = (
 /**
  * The label document hashes a stored envelope's entries reference, in
  * entry order and deduplicated. A reference outside the `cid:` namespace
- * contributes nothing here; resolution refuses it.
+ * contributes nothing here; resolution refuses it. Only an entry's `label`
+ * is read, and it may hold any value.
  */
 export const referencedCfcLabelDocumentHashes = (
-  entries: readonly StoredLabelMapEntry[],
+  entries: readonly { readonly label?: unknown }[],
 ): string[] => {
   const hashes: string[] = [];
   const seen = new Set<string>();
@@ -206,19 +207,28 @@ export const referencedCfcLabelDocumentHashes = (
 
 /**
  * The label document hashes the value at a document's reserved `cfc`
- * member references, for a value of any shape: none unless it is a
- * version-2 envelope with an entries array, since only version 2 defines
- * the reference, and otherwise {@link referencedCfcLabelDocumentHashes}
- * over whatever entries it holds. This is the one scan every delivery seam
- * — traversal, direct loads, arrival hydration — applies, so they agree on
- * which documents an envelope is owed.
+ * member references, for a value of any shape: those of the entries of a
+ * version-2 envelope with an entries array, those of the labels a
+ * version-3 envelope holds in the `labels` of its tree, and none for any
+ * other value, since no other version defines the reference. Each is
+ * {@link referencedCfcLabelDocumentHashes} over whatever is held there.
+ * This is the one scan every delivery seam — traversal, direct loads,
+ * arrival hydration — applies, so they agree on which documents an envelope
+ * is owed.
  */
 export const cfcEnvelopeLabelDocumentHashes = (cfc: unknown): string[] => {
-  if (!isObjectNotArray(cfc) || cfc.version !== 2) return [];
+  if (!isObjectNotArray(cfc)) return [];
   const labelMap = cfc.labelMap;
-  const entries = isObjectNotArray(labelMap) ? labelMap.entries : undefined;
-  if (!Array.isArray(entries)) return [];
+  if (!isObjectNotArray(labelMap)) return [];
+  if (cfc.version === 3) {
+    return isPlainObject(labelMap.labels)
+      ? referencedCfcLabelDocumentHashes(
+        Object.values(labelMap.labels).map((label) => ({ label })),
+      )
+      : [];
+  }
+  if (cfc.version !== 2 || !Array.isArray(labelMap.entries)) return [];
   return referencedCfcLabelDocumentHashes(
-    entries.filter(isObjectNotArray) as StoredLabelMapEntry[],
+    labelMap.entries.filter(isObjectNotArray),
   );
 };

@@ -61,7 +61,7 @@ describe("runOutcomeIsWithheld()", () => {
   };
 
   it("returns `true` for a run whose join cannot be derived", async () => {
-    const tx = await runThatRead("underivable-join", 3);
+    const tx = await runThatRead("underivable-join", 4);
 
     expect(() => processedClaimJoinIsForeign(tx, space)).toThrow(
       UnknownCfcMetadataVersionError,

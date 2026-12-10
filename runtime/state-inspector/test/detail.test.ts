@@ -14,6 +14,8 @@
 
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
+import { labelTreeOf } from "@commonfabric/memory/v2/cfc-label-tree";
+import { storedCfcLabelHash } from "@commonfabric/memory/v2/cfc-stored-envelope";
 
 import { openSpace, type SpaceDb } from "../db.ts";
 import { buildAllDetails, type EntityDetail } from "../detail.ts";
@@ -195,6 +197,33 @@ describe("detail", () => {
           },
         }),
       );
+      const plain: Record<string, unknown> = { confidentiality: ["plain"] };
+      const signed: Record<string, unknown> = {
+        integrity: [{ type: "a/b/Signed", symbol: "sig" }],
+      };
+      rev.run(
+        "of:tree",
+        JSON.stringify({
+          value: { a: 1, b: 2 },
+          cfc: {
+            version: 3,
+            schemaHash: "fid1:schema",
+            labelMap: labelTreeOf(
+              [
+                { path: ["a", "deep"], origin: "declared", label: plain },
+                {
+                  path: ["b"],
+                  origin: "derived",
+                  observes: "value",
+                  label: signed,
+                },
+                { path: ["b"], origin: "declared", label: plain },
+              ],
+              (label) => storedCfcLabelHash(label)!,
+            ),
+          },
+        }),
+      );
       rev.run("of:odd", JSON.stringify({ unexpected: 1 }));
       db.close();
       space = openSpace(path);
@@ -219,6 +248,20 @@ describe("detail", () => {
         "7",
       ]);
       expect(entry.integrity).toEqual(["Signed:sig"]);
+    });
+
+    it("renders the rows of a version-3 label tree as the entries they stand for, by path, then origin", () => {
+      const cfc = details.get("of:tree")!.cfc!;
+      expect(cfc.schemaHash).toBe("fid1:schema");
+      expect(cfc.entries.map((entry) => [
+        entry.path,
+        entry.confidentiality,
+        entry.integrity,
+      ])).toEqual([
+        ["a/deep", ["plain"], []],
+        ["b", ["plain"], []],
+        ["b", [], ["Signed:sig"]],
+      ]);
     });
 
     it("gives an entity of no recognized kind the generic role", () => {

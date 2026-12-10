@@ -16600,7 +16600,10 @@ export function* prepareBoundaryCommitSteps(
 
 /**
  * Writes `metadata` as the envelope stored at the reserved `["cfc"]` member of
- * `target`, in the stored spelling of its `version`. The schema document
+ * `target`, in the stored spelling of its `version`: version 1, or version 2
+ * for any other. Metadata resolved from a version-3 envelope is written in
+ * version 2, which holds the same labels, inline or by reference, as a list
+ * of entries. The schema document
  * `metadata.schemaHash` names must already be in place or staged. Called
  * inside the runtime's privileged persistence scope: the write is the
  * runtime's own bookkeeping, and from outside that scope it is recorded as an
@@ -16630,7 +16633,7 @@ export const writeStoredCfcEnvelope = (
   const stampPlacement = metadata.stampPlacement === undefined
     ? {}
     : { stampPlacement: metadata.stampPlacement };
-  const storedEnvelope: StoredCfcMetadata = metadata.version === 2
+  const storedEnvelope: StoredCfcMetadata = metadata.version !== 1
     ? {
       version: 2,
       schemaHash: metadata.schemaHash,

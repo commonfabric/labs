@@ -17,6 +17,7 @@ import {
 import { Runtime } from "../src/runtime.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { isCfcLabelReference } from "../src/cfc/label-documents.ts";
+import { storedCfcMetadataEntries } from "../src/cfc/metadata.ts";
 import type { StoredCfcMetadata } from "../src/cfc/types.ts";
 import { stampWaveRunContext, WaveAccumulator } from "../src/executor/wave.ts";
 import { EngineWaveCommitSink } from "../src/executor/engine-wave-sink.ts";
@@ -78,7 +79,8 @@ describe("CFC write-destination reads: the served event append", () => {
     const replica = storageManager.open(space).replica as unknown as {
       getDocument(id: string): { cfc?: StoredCfcMetadata } | undefined;
     };
-    return (replica.getDocument(id)?.cfc?.labelMap.entries ?? [])
+    const cfc = replica.getDocument(id)?.cfc;
+    return (cfc ? storedCfcMetadataEntries(cfc) : [])
       .filter((entry) => entry.origin === "derived")
       .flatMap((entry) =>
         isCfcLabelReference(entry.label)

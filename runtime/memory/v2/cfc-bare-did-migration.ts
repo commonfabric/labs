@@ -60,7 +60,20 @@ import {
   type PatchOperation,
   scopeOfScopeKey,
 } from "../v2.ts";
+import {
+  labelTreeEntries,
+  type LabelTreeEntryMembers,
+  labelTreeOf,
+  type StoredCfcLabelTree,
+} from "./cfc-label-tree.ts";
 import { type CfcConfClause, isOrClause } from "./cfc-release-authority.ts";
+import {
+  storedCfcLabelHash,
+  type StoredCfcLabelReference,
+  storedCfcLabelTreeDefect,
+  type StoredInlineCfcLabel,
+  treeLabelNestsTooDeep,
+} from "./cfc-stored-envelope.ts";
 import { resolveStoredLabel } from "./cfc-stored-label-map.ts";
 import * as Engine from "./engine.ts";
 
@@ -152,14 +165,25 @@ const respellBareDidLabel = (
     : undefined;
 };
 
+/** A label as a version-3 tree holds one, inline or by reference. */
+type StoredLabel = StoredInlineCfcLabel | StoredCfcLabelReference;
+
 /**
  * The `cfc` member of a stored document with every label-map entry's label
  * respelled, or `undefined` when no entry needs it. Every origin is
  * respelled alike, and only the entry's `label` changes. An entry holding its
  * label by `cid:` reference, whose label document needs respelling, gets the
- * respelled label inline, which both envelope versions allow; the label
- * document stays as it is. `resolveLabel` returns the content of the label
- * document a `cid:` reference names.
+ * respelled label inline, which every envelope version allows; the label
+ * document stays as it is. A version-3 envelope holds each label once,
+ * under a name that is a start of its content hash, and a respelled label
+ * has other content. So its tree is written again from its entries: a
+ * respelled label gets the name of what it now holds, and a label that
+ * needs no respelling keeps the name it has. A version-3 envelope whose
+ * tree no reader can produce labels from is left as it is. `resolveLabel`
+ * returns the content of the label document a `cid:` reference names.
+ *
+ * @throws UnrewritableDocumentError for a version-3 envelope with a label
+ *   that, respelled, nests deeper than a tree holds one inline.
  */
 export const respellBareDidEnvelope = (
   cfc: unknown,
@@ -167,6 +191,47 @@ export const respellBareDidEnvelope = (
 ): Record<string, unknown> | undefined => {
   if (!isObjectNotArray(cfc)) return undefined;
   const labelMap = cfc.labelMap;
+  if (cfc.version === 3) {
+    if (storedCfcLabelTreeDefect(labelMap) !== undefined) return undefined;
+    const tree = labelMap as StoredCfcLabelTree<StoredLabel>;
+    let changed = false;
+    // Kept as pairs, so each name is a member of its own in the record
+    // built from them, whatever string it is.
+    const labels: [string, StoredLabel][] = [];
+    for (const [name, label] of Object.entries(tree.labels)) {
+      const next = respellBareDidLabel(resolveStoredLabel(label, resolveLabel));
+      if (next === undefined) {
+        labels.push([name, label]);
+        continue;
+      }
+      // A tree holding this label inline would be one no reader reads, so
+      // the envelope keeps the label it holds, and the run reports it.
+      if (treeLabelNestsTooDeep(next)) {
+        throw new UnrewritableDocumentError(
+          `the label \`${name}\` of its version-3 CFC label map nests deeper respelled than a tree holds a label inline`,
+        );
+      }
+      changed = true;
+      // A respelled label is the label it was read from with other clauses.
+      labels.push([name, next as StoredInlineCfcLabel]);
+    }
+    if (!changed) return undefined;
+    const respelled: Record<string, StoredLabel> = Object.fromEntries(labels);
+    return {
+      ...cfc,
+      labelMap: {
+        ...tree,
+        ...labelTreeOf(
+          labelTreeEntries<LabelTreeEntryMembers, StoredLabel>(tree, respelled),
+          // Every label here has a content hash: one the tree holds was
+          // found above to be named by its hash, and a respelled one is
+          // inline.
+          (label) => storedCfcLabelHash(label) as string,
+          tree.labels,
+        ),
+      },
+    };
+  }
   if (!isObjectNotArray(labelMap) || !Array.isArray(labelMap.entries)) {
     return undefined;
   }
@@ -186,6 +251,22 @@ export const respellBareDidEnvelope = (
 /** A scope a migration reaches, as its scope keys begin. */
 export type MigrationScope = "space" | "user" | "session";
 
+/**
+ * What `respellBareDidEnvelope()` returns, or `undefined` for an envelope it
+ * cannot rewrite, which a caller then leaves as stored.
+ */
+export const respellBareDidEnvelopeWhereAble = (
+  cfc: unknown,
+  resolveLabel: (ref: string) => unknown,
+): Record<string, unknown> | undefined => {
+  try {
+    return respellBareDidEnvelope(cfc, resolveLabel);
+  } catch (error) {
+    if (!(error instanceof UnrewritableDocumentError)) throw error;
+    return undefined;
+  }
+};
+
 /** A one-shot rewrite of a store's documents. */
 export interface DocumentMigration {
   /**
@@ -201,7 +282,9 @@ export interface DocumentMigration {
   /**
    * The patches that rewrite `document`, or `undefined` when it needs none.
    * `readDocument` returns a document of the same branch at space scope,
-   * such as a `cid:` document the instance names.
+   * such as a `cid:` document the instance names. It throws an
+   * {@link UnrewritableDocumentError} for a document that needs the rewrite
+   * and cannot take it, which the run reports as skipped.
    */
   readonly rewrite: (
     document: EntityDocument,
@@ -209,7 +292,18 @@ export interface DocumentMigration {
   ) => PatchOp[] | undefined;
 }
 
-/** An instance the store refused to take the rewrite of. */
+/**
+ * What a migration's `rewrite` throws for a document that needs the rewrite
+ * and that it cannot rewrite. The message says why.
+ */
+export class UnrewritableDocumentError extends Error {
+  override name = "UnrewritableDocumentError";
+}
+
+/**
+ * An instance the run left as stored though it needs the rewrite: the store
+ * refused the rewrite, or the migration could not make it.
+ */
 export interface SkippedInstance {
   readonly id: string;
   readonly scopeKey: string;
@@ -228,8 +322,9 @@ export interface DocumentMigrationReport {
   readonly rewritten: number;
 
   /**
-   * The instances the store refused the rewrite of, with the reasons. They
-   * keep the labels they store, and no later run tries them again.
+   * The instances the store refused the rewrite of or the migration could
+   * not rewrite, with the reasons. They keep the labels they store, and no
+   * later run tries them again.
    */
   readonly skipped: readonly SkippedInstance[];
 }
@@ -271,20 +366,36 @@ export const runDocumentMigration = async (
   }
   const sessionId = migrationSessionId(migration);
   let localSeq = nextLocalSeq(engine, sessionId);
-  const skipped: SkippedInstance[] = [];
+  // By scope key and id, so an instance read again when its batch is
+  // retried one at a time is reported once.
+  const skipped = new Map<string, SkippedInstance>();
+  const skip = (instance: Instance, reason: string): void => {
+    skipped.set(`${instance.scopeKey}\n${instance.id}`, {
+      ...instance,
+      reason,
+    });
+  };
   let rewritten = 0;
 
   // Reads each instance and commits its rewrite under the store's write
   // lock, so a write another process makes to the store between the two
   // cannot be overwritten. Returns how many instances it rewrote. The store
-  // refusing the commit throws a `Refused`; a rewrite that throws is a fault
-  // of the migration, and stops the run.
+  // refusing the commit throws a `Refused`. A rewrite that throws an
+  // `UnrewritableDocumentError` skips its instance; one that throws anything
+  // else is a fault of the migration, and stops the run.
   const rewrite = (instances: readonly Instance[]): number =>
     Engine.runAtomicCommit(engine, (apply) => {
       const operations: PatchOperation[] = [];
       const scopeKeys = new Map<number, string>();
       for (const { id, scopeKey } of instances) {
-        const patches = rewriteOf(engine, migration, id, scopeKey);
+        let patches: PatchOp[] | undefined;
+        try {
+          patches = rewriteOf(engine, migration, id, scopeKey);
+        } catch (error) {
+          if (!(error instanceof UnrewritableDocumentError)) throw error;
+          skip({ id, scopeKey }, error.message);
+          continue;
+        }
         if (patches === undefined) continue;
         const scope = scopeOfScopeKey(scopeKey);
         if (scope !== "space") scopeKeys.set(operations.length, scopeKey);
@@ -319,7 +430,7 @@ export const runDocumentMigration = async (
           rewritten += rewrite([instance]);
         } catch (error) {
           if (!(error instanceof Refused)) throw error;
-          skipped.push({ ...instance, reason: error.message });
+          skip(instance, error.message);
         }
       }
     }
@@ -332,7 +443,7 @@ export const runDocumentMigration = async (
   engine.prepare(
     `INSERT OR IGNORE INTO store_migration (name) VALUES (:name)`,
   ).run({ name: migration.name });
-  return { done: true, rewritten, skipped };
+  return { done: true, rewritten, skipped: [...skipped.values()] };
 };
 
 /** The store's refusal of a migration's commit. */

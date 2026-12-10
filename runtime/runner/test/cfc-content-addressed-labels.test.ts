@@ -1,8 +1,12 @@
 import { expect } from "@std/expect";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
+import { hashStringOf } from "@commonfabric/data-model";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { Identity } from "@commonfabric/identity";
 import type { URI } from "@commonfabric/memory/interface";
+import { labelTreeOf } from "@commonfabric/memory/v2/cfc-label-tree";
+import { storedCfcLabelHash } from "@commonfabric/memory/v2/cfc-stored-envelope";
+import { encodePointer } from "@commonfabric/memory/v2/path";
 import { describe, it } from "@commonfabric/test-support/test";
 import type { JSONSchema } from "../src/builder/types.ts";
 import { canonicalizeCfcMetadata } from "../src/cfc/canonical.ts";
@@ -22,14 +26,19 @@ import {
 import { cfcLabelViewForDereference } from "../src/cfc/label-view-state.ts";
 import type { IFCLabel } from "../src/cfc/label-view-core.ts";
 import {
+  cfcMetadataPresent,
+  interpretStoredEnvelope,
   readStoredCfcMetadata,
+  resolveStoredCfcMetadata,
   storedCfcMetadataAppliesToPath,
+  storedCfcMetadataEntries,
   StoredCfcMetadataError,
   UnreadableCfcMetadataError,
   UnresolvableCfcLabelDocumentError,
 } from "../src/cfc/metadata.ts";
 import { loadStoredCfcEnvelope } from "../src/cfc/prepare.ts";
 import type {
+  CfcLabelReference,
   CfcMetadata,
   LabelMapEntry,
   StoredCfcMetadata,
@@ -265,7 +274,7 @@ describe("CFC content-addressed labels", () => {
       // Every fixture label is well above the inline limit, so every entry
       // holds a reference, and the six distinct labels are six documents.
       expect(
-        stored.labelMap.entries.every((entry) =>
+        storedCfcMetadataEntries(stored).every((entry) =>
           isCfcLabelReference(entry.label)
         ),
       ).toBe(true);
@@ -291,8 +300,9 @@ describe("CFC content-addressed labels", () => {
           ],
         },
       });
-      expect(stored.labelMap.entries[0].label).toEqual(short);
-      expect(isCfcLabelReference(stored.labelMap.entries[1].label)).toBe(true);
+      const entries = storedCfcMetadataEntries(stored);
+      expect(entries[0].label).toEqual(short);
+      expect(isCfcLabelReference(entries[1].label)).toBe(true);
       expect(cfcLabelTakesReference(short)).toBe(false);
       expect(cfcLabelTakesReference(FIXTURE_LABELS[0])).toBe(true);
       // The rule is the canonical JSON length against the limit, exactly.
@@ -411,7 +421,9 @@ describe("CFC content-addressed labels", () => {
 
     it("lists the distinct documents a stored map references, in order", () => {
       const { stored, documents } = storedForm(FIXTURE_METADATA);
-      const hashes = referencedCfcLabelDocumentHashes(stored.labelMap.entries);
+      const hashes = referencedCfcLabelDocumentHashes(
+        storedCfcMetadataEntries(stored),
+      );
       expect(hashes.length).toBe(6);
       expect(new Set(hashes)).toEqual(new Set(documents.keys()));
     });
@@ -444,7 +456,7 @@ describe("CFC content-addressed labels", () => {
           true,
         );
         expect(stored?.version).toBe(2);
-        const entries = stored!.labelMap.entries;
+        const entries = storedCfcMetadataEntries(stored!);
         const referenced = entries.filter((entry) =>
           isCfcLabelReference(entry.label)
         );
@@ -579,7 +591,7 @@ describe("CFC content-addressed labels", () => {
         expect(runtime.cfcContentAddressedLabels).toBe(true);
         expect(stored?.version).toBe(2);
         expect(
-          stored!.labelMap.entries.some((entry) =>
+          storedCfcMetadataEntries(stored!).some((entry) =>
             isCfcLabelReference(entry.label)
           ),
         ).toBe(true);
@@ -603,7 +615,7 @@ describe("CFC content-addressed labels", () => {
         expect(runtime.cfcContentAddressedLabels).toBe(false);
         expect(stored?.version).toBe(1);
         expect(
-          stored!.labelMap.entries.some((entry) =>
+          storedCfcMetadataEntries(stored!).some((entry) =>
             isCfcLabelReference(entry.label)
           ),
         ).toBe(false);
@@ -886,7 +898,7 @@ describe("CFC content-addressed labels", () => {
       const tx = {
         readOrThrow: () => ({
           cfc: {
-            version: 3,
+            version: 4,
             schemaHash: "future-format",
             labelMap: { version: 1, entries: [] },
           },
@@ -1002,6 +1014,542 @@ describe("CFC content-addressed labels", () => {
         expect(resolved?.labelMap.entries[0].label).toEqual(content);
         tx.abort();
         return Promise.resolve();
+      });
+    });
+  });
+
+  describe("version-3 envelope", () => {
+    // A version-3 envelope holds the entries of a version-2 one as a tree:
+    // each label once, under a name that is a start of its content hash,
+    // and a row per entry in the node of the entry's path. A reader gets
+    // the same entries from either.
+
+    type StoredLabel = IFCLabel | CfcLabelReference;
+
+    /** The content hash a version-3 tree names `label` by. */
+    const labelHash = (label: StoredLabel): string =>
+      storedCfcLabelHash(label)!;
+
+    /** The name a label gets where no other label of its tree shares it. */
+    const nameOf = (label: StoredLabel): string => labelHash(label).slice(0, 8);
+
+    /** The version-3 spelling of `stored`: its entries as a tree. */
+    const treeForm = (stored: StoredCfcMetadata): StoredCfcMetadata => ({
+      version: 3,
+      schemaHash: stored.schemaHash,
+      labelMap: labelTreeOf<
+        Pick<LabelMapEntry, "origin" | "observes">,
+        StoredLabel
+      >(storedCfcMetadataEntries(stored), labelHash),
+      ...(stored.stampPlacement === undefined
+        ? {}
+        : { stampPlacement: stored.stampPlacement }),
+    });
+
+    /**
+     * `entries` in the order a persist writes a list in, which is the order
+     * a tree's rows are read in: by path as a JSON Pointer, then origin,
+     * then class, an absent one as the empty string.
+     */
+    const inPersistOrder = (entries: readonly LabelMapEntry[]) =>
+      entries.toSorted((left, right) => {
+        const keys = [left, right].map((entry) => [
+          encodePointer(entry.path),
+          entry.origin ?? "",
+          entry.observes ?? "",
+        ]);
+        const differs = keys[0].findIndex((key, index) =>
+          key !== keys[1][index]
+        );
+        return differs < 0 ? 0 : keys[0][differs] < keys[1][differs] ? -1 : 1;
+      });
+
+    /** Reads a label document out of `documents`, counting the reads. */
+    const readerOf = (documents: Map<string, IFCLabel>) => {
+      const reads: string[] = [];
+      const read = (id: URI): unknown => {
+        reads.push(id);
+        const label = documents.get(id.slice("cid:".length));
+        return label === undefined ? undefined : { value: label };
+      };
+      return { read, reads };
+    };
+
+    /** A version-3 envelope around `labelMap`, whatever it holds. */
+    const treeEnvelope = (labelMap: unknown): unknown => ({
+      version: 3,
+      schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
+      labelMap,
+    });
+
+    it("resolves to the entries its version-2 spelling resolves to, in the order a persist writes them", () => {
+      const { stored, documents } = storedForm(FIXTURE_METADATA);
+      const tree = treeForm(stored);
+      expect(tree.version).toBe(3);
+      const fromList = resolveStoredCfcMetadata(
+        stored,
+        readerOf(documents).read,
+      );
+      const fromTree = resolveStoredCfcMetadata(
+        tree,
+        readerOf(documents).read,
+      );
+      expect(fromTree.version).toBe(3);
+      expect(fromTree.schemaHash).toBe(fromList.schemaHash);
+      // The fixture lists its entries in another order than a persist
+      // would, and a tree holds no order of its own to keep.
+      expect(fromTree.labelMap).toEqual({
+        ...fromList.labelMap,
+        entries: inPersistOrder(fromList.labelMap.entries),
+      });
+      expect(fromTree.labelMap.entries.map((entry) => entry.path.join("/")))
+        .toEqual([
+          "members/*",
+          "messages",
+          "messages/*",
+          "messages/*/attachments/*",
+          "messages/*/author",
+          "messages/*/text",
+          "messages/*/ts",
+          "title",
+        ]);
+      expect(canonicalizeCfcMetadata(fromTree)).toEqual(
+        canonicalizeCfcMetadata(FIXTURE_METADATA),
+      );
+    });
+
+    it("resolves to the label map of a version-2 envelope whose list is in the order a persist writes", () => {
+      const { stored, documents } = storedForm({
+        ...FIXTURE_METADATA,
+        labelMap: {
+          version: 1,
+          entries: inPersistOrder(FIXTURE_ENTRIES),
+        },
+      });
+      expect(
+        resolveStoredCfcMetadata(treeForm(stored), readerOf(documents).read)
+          .labelMap,
+      ).toEqual(
+        resolveStoredCfcMetadata(stored, readerOf(documents).read).labelMap,
+      );
+    });
+
+    it("stores the fixture's envelope in fewer bytes than its version-2 spelling", () => {
+      const { stored } = storedForm(FIXTURE_METADATA);
+      expect(bytesOf(treeForm(stored))).toBeLessThan(bytesOf(stored));
+    });
+
+    it("holds each label under the first 8 characters of its content hash, inline or by reference", () => {
+      const short: IFCLabel = { confidentiality: ["short"] };
+      const { stored, documents } = storedForm({
+        ...FIXTURE_METADATA,
+        labelMap: {
+          version: 1,
+          entries: [
+            { path: ["a"], origin: "declared", label: short },
+            { path: ["b"], origin: "declared", label: FIXTURE_LABELS[0] },
+            { path: ["c"], origin: "derived", label: short },
+          ],
+        },
+      });
+      const [document] = [...documents.keys()];
+      const tree = treeForm(stored);
+      if (tree.version !== 3) throw new Error("not a version-3 envelope");
+
+      // A label document's id is the label's content hash behind the tag
+      // that names the hash algorithm.
+      expect(document.startsWith("fid1:")).toBe(true);
+      expect(tree.labelMap).toEqual({
+        version: 2,
+        labels: {
+          [hashStringOf(short).slice(0, 8)]: short,
+          [document.slice("fid1:".length, "fid1:".length + 8)]: {
+            $ref: `cid:${document}`,
+          },
+        },
+        rows: {
+          ".a": { k8: hashStringOf(short).slice(0, 8) },
+          ".b": { k8: document.slice("fid1:".length, "fid1:".length + 8) },
+          ".c": { k24: hashStringOf(short).slice(0, 8) },
+        },
+      });
+    });
+
+    it("reads a referenced label once for the rows that share it", () => {
+      // The fixture's eight entries hold six distinct labels, so the list
+      // form names two of them twice.
+      const { stored, documents } = storedForm(FIXTURE_METADATA);
+      const { read, reads } = readerOf(documents);
+      const resolved = resolveStoredCfcMetadata(treeForm(stored), read);
+      expect(reads.length).toBe(6);
+      expect(new Set(reads).size).toBe(6);
+      const labelAt = (path: string) =>
+        resolved.labelMap.entries.find((entry) => entry.path.join("/") === path)
+          ?.label;
+      expect(labelAt("title")).toBeDefined();
+      expect(labelAt("title")).toBe(labelAt("messages/*/text"));
+      expect(labelAt("messages")).toBe(labelAt("messages/*/author"));
+    });
+
+    it("holds one frozen path array for the rows at a path", () => {
+      const label: IFCLabel = { confidentiality: ["short"] };
+      const tree = treeForm({
+        version: 2,
+        schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
+        labelMap: {
+          version: 1,
+          entries: [
+            { path: ["a", "b"], origin: "declared", label },
+            { path: ["a", "b"], origin: "derived", observes: "value", label },
+            { path: ["a"], origin: "structure", observes: "enumerate", label },
+          ],
+        },
+      });
+      const { entries } = resolveStoredCfcMetadata(tree, () => undefined)
+        .labelMap;
+      expect(entries.map((entry) => [entry.path, entry.origin])).toEqual([
+        [["a"], "structure"],
+        [["a", "b"], "declared"],
+        [["a", "b"], "derived"],
+      ]);
+      expect(entries[2].path).toBe(entries[1].path);
+      expect(Object.isFrozen(entries[1].path)).toBe(true);
+    });
+
+    it("keeps a label-metadata template row out of the payload entries", () => {
+      const label: IFCLabel = { confidentiality: ["short"] };
+      const template: LabelMapEntry = {
+        path: ["cfc", "labels", "value", "secret", "confidentiality"],
+        origin: "label-metadata",
+        observes: "labelMetadata",
+        label,
+      };
+      const payload: LabelMapEntry = {
+        path: ["secret"],
+        origin: "declared",
+        label,
+      };
+      const resolved = resolveStoredCfcMetadata(
+        treeForm({
+          version: 2,
+          schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
+          labelMap: { version: 1, entries: [template, payload] },
+        }),
+        () => undefined,
+      );
+      expect(resolved.labelMap.entries).toEqual([payload]);
+      expect(resolved.labelMap.documentEntries).toEqual([template]);
+    });
+
+    it("throws for a label naming a document nothing holds", () => {
+      const reference: CfcLabelReference = {
+        $ref: `cid:${
+          cfcLabelDocumentHash(cfcLabelDocumentContent({
+            confidentiality: ["a label of a version-3 tree nothing registered"],
+          }))
+        }`,
+      };
+      const stored = interpretStoredEnvelope(
+        "of:tree-missing-label",
+        treeEnvelope({
+          version: 2,
+          labels: { [nameOf(reference)]: reference },
+          rows: { k0: nameOf(reference) },
+        }),
+      );
+      expect(stored?.version).toBe(3);
+      expect(() => resolveStoredCfcMetadata(stored!, () => undefined)).toThrow(
+        UnresolvableCfcLabelDocumentError,
+      );
+    });
+
+    it("reads a label held under a longer start of its content hash", () => {
+      const label: IFCLabel = { confidentiality: ["vaulted"] };
+      for (const length of [9, 16, 32, labelHash(label).length]) {
+        const name = labelHash(label).slice(0, length);
+        const stored = interpretStoredEnvelope(
+          "of:tree-long-name",
+          treeEnvelope({
+            version: 2,
+            labels: { [name]: label },
+            rows: { ".secret": { k8: name } },
+          }),
+        );
+        expect(
+          resolveStoredCfcMetadata(stored!, () => undefined).labelMap.entries,
+        ).toEqual([{ path: ["secret"], origin: "declared", label }]);
+      }
+    });
+
+    it("lists the documents its labels reference, each once", () => {
+      const { stored, documents } = storedForm(FIXTURE_METADATA);
+      const hashes = cfcEnvelopeLabelDocumentHashes(treeForm(stored));
+      expect(hashes.length).toBe(6);
+      expect(new Set(hashes)).toEqual(new Set(documents.keys()));
+      expect(hashes).toEqual(cfcEnvelopeLabelDocumentHashes(stored));
+      // A value that is no tree references nothing a reader could name.
+      expect(cfcEnvelopeLabelDocumentHashes(treeEnvelope({ version: 2 })))
+        .toEqual([]);
+      expect(cfcEnvelopeLabelDocumentHashes(treeEnvelope([]))).toEqual([]);
+      expect(
+        cfcEnvelopeLabelDocumentHashes(
+          treeEnvelope({ version: 2, labels: [{ $ref: "cid:fid1:listed" }] }),
+        ),
+      ).toEqual([]);
+    });
+
+    it("lists the document of a label no row names", () => {
+      const reference: CfcLabelReference = {
+        $ref: "cid:fid1:unnamed-by-a-row",
+      };
+      expect(
+        cfcEnvelopeLabelDocumentHashes(
+          treeEnvelope({
+            version: 2,
+            labels: { [nameOf(reference)]: reference },
+            rows: {},
+          }),
+        ),
+      ).toEqual(["fid1:unnamed-by-a-row"]);
+    });
+
+    describe("of a tree no reader can produce labels from", () => {
+      // Each is an envelope a reader cannot produce every label from, so
+      // each is refused rather than read as the labels it can produce.
+
+      const label = { confidentiality: ["vaulted"] };
+      const NAME = nameOf(label);
+      const labels = { [NAME]: label };
+      const unreadable: Record<string, unknown> = {
+        "a list where the tree belongs": {
+          version: 1,
+          entries: [{ path: [], label }],
+        },
+        "no rows": { version: 2, labels },
+        "no labels": { version: 2, rows: {} },
+        "a tree of a version this build does not know": {
+          version: 3,
+          labels,
+          rows: { k0: NAME },
+        },
+        "arrays where the tree's records belong": {
+          version: 2,
+          labels: [label],
+          rows: [[NAME]],
+        },
+        "a row naming a label the tree does not hold": {
+          version: 2,
+          labels,
+          rows: { k0: nameOf({ confidentiality: ["another"] }) },
+        },
+        "a row holding a list of one name": {
+          version: 2,
+          labels,
+          rows: { k0: [NAME] },
+        },
+        "a member named as neither a child node nor a row": {
+          version: 2,
+          labels,
+          rows: { secret: { k0: NAME } },
+        },
+        "a child node that is not a record": {
+          version: 2,
+          labels,
+          rows: { ".secret": NAME },
+        },
+        "a row whose number denotes no origin and class": {
+          version: 2,
+          labels,
+          rows: { k6: NAME },
+        },
+        "an array where a label belongs": {
+          version: 2,
+          labels: { [NAME]: [] },
+          rows: { k0: NAME },
+        },
+        "a label under a name that is not a start of its content hash": {
+          version: 2,
+          labels: { vaulted0: label },
+          rows: { k0: "vaulted0" },
+        },
+        "a label under the name of another label": {
+          version: 2,
+          labels: { [nameOf({ confidentiality: ["another"] })]: label },
+          rows: { k0: nameOf({ confidentiality: ["another"] }) },
+        },
+        "a label under a start of its content hash shorter than 8 characters": {
+          version: 2,
+          labels: { [NAME.slice(0, 7)]: label },
+          rows: { k0: NAME.slice(0, 7) },
+        },
+        "a misnamed label no row names": {
+          version: 2,
+          labels: { ...labels, vaulted0: label },
+          rows: { k0: NAME },
+        },
+        "a reference outside the `cid:` namespace": {
+          version: 2,
+          labels: { elsewhere: { $ref: "of:elsewhere" } },
+          rows: { k0: "elsewhere" },
+        },
+        "a reference that names no hash": {
+          version: 2,
+          labels: { "": { $ref: "cid:fid1:" } },
+          rows: { k0: "" },
+        },
+        "a template row keyed at a payload path": {
+          version: 2,
+          labels,
+          rows: { ".secret": { k61: NAME } },
+        },
+      };
+
+      for (const [name, labelMap] of Object.entries(unreadable)) {
+        it(`throws from the envelope reader for ${name}`, () => {
+          const cfc = treeEnvelope(labelMap);
+          expect(() => interpretStoredEnvelope("of:tree-defect", cfc))
+            .toThrow(UnreadableCfcMetadataError);
+          expect(cfcMetadataPresent(cfc)).toBe(true);
+        });
+      }
+
+      for (
+        const name of [
+          "a label under a name that is not a start of its content hash",
+          "a reference outside the `cid:` namespace",
+        ]
+      ) {
+        it(`throws from the metadata reader, loads as \`unreadable\`, and applies policy to every path for ${name}`, () => {
+          // A store refuses to hold such a tree, so the readers are given
+          // one by a transaction that returns it for every read.
+
+          const cfc = treeEnvelope(unreadable[name]);
+          const id = "of:tree-unreadable" as URI;
+          const tx = {
+            readOrThrow: () => cfc,
+          } as unknown as IExtendedStorageTransaction;
+          expect(() => readStoredCfcMetadata(tx, { space, id })).toThrow(
+            UnreadableCfcMetadataError,
+          );
+          expect(loadStoredCfcEnvelope(tx, { space, id }).status).toBe(
+            "unreadable",
+          );
+          expect(storedCfcMetadataAppliesToPath(tx, {
+            space,
+            id,
+            scope: "space",
+            path: ["anything"],
+          })).toBe(true);
+        });
+      }
+    });
+
+    describe("in a store", () => {
+      /**
+       * Writes `name` under the declared schema, then stores the envelope
+       * that write left in its version-3 spelling, as a version-3 writer
+       * would have left it.
+       */
+      const storeAsTree = async (
+        runtime: Runtime,
+        name: string,
+      ): Promise<{ id: URI; written: StoredCfcMetadata }> => {
+        const first = await declaredWrite(runtime, name, {
+          secret: "classified",
+          note: "n",
+        }, true);
+        await runtime.storageManager.synced();
+        const id = first.id as URI;
+        const seed = runtime.edit();
+        seedStoredEnvelope(
+          seed,
+          { space, scope: "space", id, path: ["cfc"] },
+          treeForm(first.stored!) as never,
+        );
+        expect((await seed.commit().settled).ok).toBeDefined();
+        await runtime.storageManager.synced();
+        expect(replicaOf(runtime).getDocument(id)?.cfc?.version).toBe(3);
+        return { id, written: first.stored! };
+      };
+
+      it("reads the label map the version-2 envelope it replaced held", async () => {
+        await withRuntime(async (runtime) => {
+          const { id, written } = await storeAsTree(runtime, "tree-read");
+          const tx = runtime.edit();
+          const resolved = readStoredCfcMetadata(tx, { space, id });
+          expect(resolved?.version).toBe(3);
+          expect(resolved?.labelMap).toEqual(
+            resolveStoredCfcMetadata(
+              written,
+              (document) => replicaOf(runtime).getDocument(document),
+            ).labelMap,
+          );
+          const secret = resolved!.labelMap.entries.find((entry) =>
+            entry.path.join("/") === "secret" && entry.origin === "declared"
+          );
+          expect(secret?.label.confidentiality).toEqual(LONG_ATOMS);
+          expect(loadStoredCfcEnvelope(tx, { space, id }).status).toBe(
+            "loaded",
+          );
+          expect(
+            storedCfcMetadataAppliesToPath(tx, {
+              space,
+              scope: "space",
+              id,
+              path: ["secret"],
+            }),
+          ).toBe(true);
+          tx.abort();
+        });
+      });
+
+      it("keeps the stored envelope when a write derives the same labels", async () => {
+        await withRuntime(async (runtime) => {
+          await storeAsTree(runtime, "tree-idempotent");
+          for (const contentAddressed of [true, false]) {
+            const again = await declaredWrite(runtime, "tree-idempotent", {
+              secret: `updated-${contentAddressed}`,
+              note: "n",
+            }, contentAddressed);
+            expect(again.envelopeWritten).toBe(false);
+            expect(again.cidWrites).toEqual([]);
+            expect(again.stored?.version).toBe(3);
+            await runtime.storageManager.synced();
+          }
+        });
+      });
+
+      it("writes a version-2 envelope when a write changes the labels", async () => {
+        await withRuntime(async (runtime) => {
+          const { id } = await storeAsTree(runtime, "tree-rewrite");
+          const tx = runtime.edit();
+          tx.setCfcContentAddressedLabels(true);
+          const cell = runtime.getCell(space, "tree-rewrite", {
+            ...DECLARED_SCHEMA,
+            properties: {
+              ...DECLARED_SCHEMA.properties,
+              extra: { type: "string", ifc: { confidentiality: ["extra"] } },
+            },
+          }, tx);
+          cell.set({ secret: "classified", note: "n", extra: "e" });
+          tx.prepareCfc();
+          expect((await tx.commit().settled).ok).toBeDefined();
+          const stored = replicaOf(runtime).getDocument(id)?.cfc;
+          expect(stored?.version).toBe(2);
+          const entries = storedCfcMetadataEntries(stored!);
+          expect(entries.some((entry) => isCfcLabelReference(entry.label)))
+            .toBe(true);
+
+          const read = runtime.edit();
+          const resolved = readStoredCfcMetadata(read, { space, id });
+          const labelAt = (path: string) =>
+            resolved!.labelMap.entries.find((entry) =>
+              entry.path.join("/") === path && entry.origin === "declared"
+            )?.label.confidentiality;
+          expect(labelAt("secret")).toEqual(LONG_ATOMS);
+          expect(labelAt("extra")).toEqual(["extra"]);
+          read.abort();
+        });
       });
     });
   });

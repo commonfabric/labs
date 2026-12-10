@@ -6,9 +6,11 @@ document holds. The envelope names the schema its labels were derived
 against and carries a label map: one entry per labeled path, each entry
 holding the path and the label that applies there. Its stored shapes are
 `StoredCfcMetadata` in
-[types.ts](../../runtime/runner/src/cfc/types.ts), and version 2's
+[types.ts](../../runtime/runner/src/cfc/types.ts), version 2's
 content-addressed labels are
-[content-addressed-cfc-labels.md](content-addressed-cfc-labels.md).
+[content-addressed-cfc-labels.md](content-addressed-cfc-labels.md), and
+version 3's label map, which holds the same entries as a tree, is
+[the tree form](#the-tree-form) below.
 
 This document says what a reader of that envelope does with a value it
 cannot interpret.
@@ -55,16 +57,20 @@ store resolves.
 - **Nothing stored.** The position holds `null`, a scalar, or nothing at
   all. The reader returns `undefined` and the document carries no labels.
 - **An envelope.** The position holds a record whose `version` this build
-  interprets, holding a label map of the one map version there is, whose
-  every entry carries a path of strings and a label a consumer can read
-  clauses out of. The reader resolves the labels and returns them. Both
-  versions are checked: the envelope's and the label map's own, which the
-  format carries so the map can rev on its own.
+  interprets, holding a label map in the form that version holds one in.
+  For versions 1 and 2 that is a map of version 1, whose every entry
+  carries a path of strings and a label a consumer can read clauses out of.
+  For version 3 it is a tree, a map of version 2, whose every row names a
+  label the tree holds, and whose every label is one a consumer can read
+  clauses out of, held under a name its content gives it. The reader
+  resolves the labels and returns them.
+  Both versions are checked: the envelope's and the label map's own, which
+  the format carries so the map can rev on its own.
 - **Fail closed.** Everything else, as a `StoredCfcMetadataError`:
   `UnknownCfcMetadataVersionError` for a `version` outside the list this
   build knows, `UnreadableCfcMetadataError` for a label map it cannot walk,
-  and `UnresolvableCfcLabelDocumentError` for a version-2 entry naming a
-  label document nothing can back.
+  and `UnresolvableCfcLabelDocumentError` for a version-2 entry, or a label
+  of a version-3 tree, naming a label document nothing can back.
 
 Three consequences of that classification are worth stating, because each
 one is a place a looser reader would read a labeled document as unlabeled:
@@ -133,6 +139,166 @@ carry. The reader builds its answer from the members it validated, so a
 stored label map's own `documentEntries` member, which no stored format
 defines, never stands in for the templates the reader decodes out of
 `entries`.
+
+## The tree form
+
+The entries of one document repeat a few labels and share most of their
+path prefixes. A version-3 envelope holds its label map as a tree: each
+label once, under a name, and each entry as a row in a tree of records that
+follows the entries' paths.
+
+```jsonc
+{
+  "version": 3,
+  "schemaHash": "fid1:…",
+  "labelMap": {
+    "version": 2,
+    "labels": {
+      "Qm8xLr2v": { "$ref": "cid:fid1:Qm8xLr2v…" },
+      "t0aZ_e4N": { "confidentiality": ["room-title"] },
+    },
+    "rows": {
+      ".messages": {
+        "k35": "Qm8xLr2v",
+        ".*": {
+          ".text": { "k8": "Qm8xLr2v" },
+        },
+      },
+      ".title": { "k24": "t0aZ_e4N" },
+    },
+  },
+}
+```
+
+- `labels` holds each label once, inline or as a
+  `{ "$ref": "cid:…" }` reference to a label document, under the inline
+  limit and the rules version 2 holds an entry's label to
+  ([content-addressed-cfc-labels.md](content-addressed-cfc-labels.md)).
+- `rows` is the node of the root path `[]`. A node is a record. A member
+  named `.` followed by a segment holds the node of the path one segment
+  longer, so `.` alone is the node of the empty segment. Above, the node
+  holding `k8` is the path `["messages", "*", "text"]`.
+- Every other member of a node is a row: an entry at the node's path. The
+  member's name is the entry's kind, and its value is the name of the
+  entry's label in `labels`. Where a map holds more than one entry of one
+  path and kind, the row holds the list of their labels' names, in the
+  entries' order.
+- A kind holds what an entry holds beside its path and its label. Where
+  that is an origin and an observation class from the two lists below, or
+  neither, the kind is `k` followed by the number
+  `origin * 8 + observes`, each taken by its position in its list. Above,
+  `k8` is `declared` with no class, `k24` is `derived` with no class, and
+  `k35` is `structure` observing `enumerate`.
+
+  | Position | Origin            | Observation class |
+  | -------- | ----------------- | ----------------- |
+  | 0        | none              | none              |
+  | 1        | `declared`        | `value`           |
+  | 2        | `link`            | `shape`           |
+  | 3        | `derived`         | `enumerate`       |
+  | 4        | `structure`       | `followRef`       |
+  | 5        | `minted`          | `labelMetadata`   |
+  | 6        | `external-ingest` |                   |
+  | 7        | `label-metadata`  |                   |
+
+  The positions are part of the stored format: a name is added at the end
+  of its list, and none is moved or removed. An entry holding an origin or
+  a class neither list holds, or a member beside the two, has for its kind
+  the JSON of its members other than `path` and `label`, with the keys in
+  order and no space. So an entry no number denotes is stored all the same,
+  where those members hold strings, finite numbers other than negative
+  zero, booleans or `null`, each of which JSON reads back as written.
+
+No member of the form names a position in a list. A row, or a node with
+everything beneath it, is added, replaced or removed by the name of that
+member alone, and a label is added or removed by its name.
+
+### The name of a label
+
+A label's name is a start of its content hash. For an inline label that is
+the hash of the label, and for a reference it is the hash its label
+document is addressed by, each without the tag that names the hash
+algorithm. A label document's content is the label, so a label has one
+hash whichever way an envelope holds it, and it keeps its name when an
+envelope moves it from one spelling to the other.
+
+A writer gives a label the first 8 characters of its hash. Where the
+document already holds another label under those 8 characters, the label
+takes the first 16, then the first 32, then the whole hash. A label the
+stored map already holds keeps the name it has. Eight characters of a
+base64url hash carry 48 bits, which no two labels of one document are
+expected to share, and most rows hold nothing but a name, so the length of
+a name sets most of the size of a tree. A shared start costs a longer name
+and nothing else, because three checks keep a name from standing for the
+wrong label:
+
+- A reader refuses a tree holding a label under a name that is not a start
+  of that label's hash, or that is shorter than 8 characters and not the
+  whole hash. A reference outside the `cid:` namespace names no hash, so no
+  name is right for it.
+- The store refuses a commit that leaves such a tree
+  ([What the store refuses of a handed envelope](#what-the-store-refuses-of-a-handed-envelope)).
+- The store refuses a commit that changes which label a name stands for:
+  where the stored envelope and the one the commit leaves both hold a
+  name, it holds the same label in both, inline or by reference.
+
+So a row read from the store names the label its writer named, for as long
+as the tree holds that name.
+
+### Reading a tree
+
+The rows read as the entries of the list form, so a reader of entries
+reads either form, and a version-3 envelope resolves to the metadata the
+version-2 envelope holding those entries resolves to. A tree holds no
+order of its own. Its entries are read in the order the persist path
+writes a list in: the entries of every origin but `label-metadata`, then
+those of that origin, each group by path as a JSON Pointer, then origin,
+then observation class. Entries of one path and kind keep the order of
+their row's list. Entries of one path that agree in origin and class and
+differ in another member come in the order of their rows' names: the one
+a number denotes first, then the others by the JSON that names them.
+
+The codec is
+[cfc-label-tree.ts](../../runtime/memory/v2/cfc-label-tree.ts):
+`labelTreeEntries` reads a tree as entries, and `labelTreeOf` writes the
+tree of a list of entries, which reads back as those entries in the order
+above. The runner resolves each label of a tree once, however many rows
+name it, so the entries that share a label share the resolved label, and
+the entries of one node share one path array. Both walk a tree without a
+call for each level, so how deep a tree is does not decide whether it is
+read.
+
+A tree is read whole or not at all. Each of these makes the envelope
+unreadable, as one entry no label can be produced from does in the list
+form:
+
+- a label map that is not a record of map version 2 holding `labels` and
+  `rows`, each a record, and no other member;
+- a member of a node that is neither a child node nor a row: a name that
+  starts with `.` holding anything but a record, a `k` name whose number
+  denotes no origin and class of the two lists, or a JSON name that is not
+  the JSON this form writes for an entry no number denotes;
+- a row that holds neither the name of a label the tree holds nor a list
+  of two or more such names, one at every index;
+- a label that is neither a label nor a reference, or an inline label
+  that holds more than 64 levels of arrays and records within itself,
+  whether or not a row names it;
+- a label held under a name that is not a start of its content hash, as
+  [The name of a label](#the-name-of-a-label) says;
+- a row that stands for a template-origin entry not keyed and classed as a
+  template.
+
+A tree may hold a label no row names, and a node with no members. A
+reader reads the rows it has.
+
+The runtime's persist path writes versions 1 and 2. It leaves a stored
+version-3 envelope as it is when a write derives the same schema and labels
+and does not add `stampPlacement: "committed"` to it. A write that changes
+either, or adds that member, writes the version its flag selects. The store's
+labeling of the anchors an edit moves rewrites an envelope in the version
+it holds, so a version-3 envelope it adds a label to stays a tree, in
+which every label that was there keeps its name. A build that predates
+version 3 fails closed on one, as on any version it does not know.
 
 ## What each consumer owes the rule
 
@@ -215,7 +381,7 @@ such a release names is admitted. Any write to an id under the record scheme
 other than that one creation is refused, so a record is never forged, altered
 or removed by a commit.
 
-This is the interim rule of
+The refusal of a dropped declared path is the interim rule of
 [specs#89](https://github.com/commonfabric/specs/pull/89), which this
 runtime implements ahead of the ruling. The rule that pull request proposes
 also refuses a lowering that keeps a declared entry at the path, and a
@@ -225,6 +391,37 @@ runtime here until its own declared-monotonicity gate
 runs at `enforce`. The derived and link-carried components are the
 runtime's to get right under either rule, since judging them means
 re-deriving them.
+
+The store holds a version-3 envelope to two more checks, because a row of
+its tree holds the name of its label and nothing else of it.
+
+It refuses a commit that leaves a document whose version-3 label map
+breaks a rule of [Reading a tree](#reading-a-tree) other than the last:
+one that is no tree, one with a node member that is neither a child node
+nor a row, one with a row naming a label the tree does not hold, one with
+a label that is neither a label nor a reference or that nests too deep, or
+one with a label under a name that is not a start of its content hash. The
+rule for template-origin entries is the readers' alone, for a tree as for
+a list. The check reads the document a `set` writes and the document a
+patch that can reach `cfc` produces (`requireInlineLabelMetadata` in
+[engine.ts](../../runtime/memory/v2/engine.ts)). A document already stored
+with such a map stays writable by a write that leaves the map exactly as
+stored, the exception the store makes for a numeric label or path in the
+list form ([04-protocol.md](memory-v2/04-protocol.md)). The store does not
+ask such a write for the label documents the map references: no reader
+produces labels from the map, so nothing reads them.
+
+It also refuses a commit that changes which label a name stands for. Where
+the stored envelope and the one a commit leaves are both of version 3, a
+name both hold has to hold the same label in both: the same content,
+inline in one and by reference in the other or the same way in both
+(`reboundCfcLabelName` in
+[cfc-stored-envelope.ts](../../runtime/memory/v2/cfc-stored-envelope.ts)).
+A commit may add a name, and may remove one no row of the tree it leaves
+holds. Two labels whose hashes share the start that names one of them are
+the case this check exists for: the second writer's tree is well formed by
+every other rule, and without the check the rows the first writer stored
+would stand for the second writer's label.
 
 ## Recovery
 
@@ -246,7 +443,23 @@ are memoized by the identity of the stored label map, never failures.
 - [cfc-content-addressed-labels.test.ts](../../runtime/runner/test/cfc-content-addressed-labels.test.ts)
   — a version-2 entry naming a label document nothing backs, one naming a
   document that does not hold a label, one whose content does not hash to
-  its id, and a reference in a version-1 envelope.
+  its id, and a reference in a version-1 envelope; a version-3 envelope
+  resolving to the label map its version-2 spelling resolves to, each
+  tree the reader refuses, and what the persist path does with a stored
+  one.
+- [v2-cfc-label-tree.test.ts](../../runtime/memory/test/v2-cfc-label-tree.test.ts)
+  — the tree codec: a list of entries and the tree written from it read
+  back the same, across empty maps, labels held by reference, deep and
+  shared paths, and entries no kind number denotes; the name a label gets,
+  and the longer one it gets where another label holds the shorter; each
+  defect of a tree.
+- [v2-cfc-stored-envelope.test.ts](../../runtime/memory/test/v2-cfc-stored-envelope.test.ts)
+  — the envelope checks every reader shares, for each version; the hash a
+  label is named by, and each name a reader refuses.
+- [v2-engine-validation.test.ts](../../runtime/memory/test/v2-engine-validation.test.ts)
+  — the store refuses a commit leaving a version-3 label map no reader can
+  produce labels from, one whose tree references a label document nothing
+  backs, and one that changes which label a held name stands for.
 - [v2-envelope-admission.test.ts](../../runtime/memory/test/v2-envelope-admission.test.ts)
   — the store refuses a commit dropping another principal's declared label,
   by erasure, by a rewrite or patch leaving its entry out, or through a
