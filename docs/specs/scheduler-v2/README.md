@@ -536,12 +536,15 @@ and the optimistic chain re-settles. The revert of a write the space refused
 deterministically is self-suppressed for one reader under P5: it does not
 invalidate the writer whose transaction it reverts, since that writer read the
 restored value before it wrote and would recompute the refused write. A refusal
-is deterministic when it is terminal (`isTerminalRejection()`: a commit-rule or
-CFC verdict, or a value the boundary codec cannot encode) or a refusal for lack
-of a grant (an `AuthorizationError` carrying the server's permanent evidence).
-A revert for any other reason, a stale basis above all, still invalidates its
-writer, whose re-run against the restored value is how it converges. Every
-other reader of the reverted document re-invalidates as usual.
+is deterministic when it is a terminal refusal of the committed data
+(`isTerminalDataRefusal()`: a commit-rule or CFC verdict, a value the boundary
+codec cannot encode, or a commit too large to send) or a refusal for lack of a
+grant (an `AuthorizationError` carrying the server's permanent evidence). A
+revert for any other reason still invalidates its writer: after a stale basis,
+its re-run against the restored value is how it converges, and after a
+refusal of a speculative read basis (`SpeculativeBasisError`, terminal but not
+a verdict on the data), its re-run once that basis settles is how the write is
+made. Every other reader of the reverted document re-invalidates as usual.
 
 ### 6.2 First-run dependencies — no prefetch
 
@@ -677,10 +680,11 @@ a permanent or terminal refusal, or a refusal for lack of a grant (an
 `AuthorizationError` carrying the server's permanent evidence) of a write the
 replica reverted clears them even if its registration has retired; terminal
 refusals still reach the error channel. A terminal or grant refusal takes no
-attempt beyond the one refused, and the revert of the refused write is
-self-suppressed for its writer as P5 suppresses the writer's own commit (§6.1),
-so the writer runs again when another input changes rather than against the
-same refusal, and a terminal refusal reaches the error channel once. A grant
+attempt beyond the one refused. For a grant refusal or a terminal refusal of
+the data, the revert of the refused write is also self-suppressed for its
+writer as P5 suppresses the writer's own commit (§6.1), so the writer runs
+again when another input changes rather than against the same refusal, and a
+terminal refusal reaches the error channel once. A grant
 refusal of a write the replica kept as a local fold takes the bounded retry,
 whose run reads the kept value. Waking consumers on success requires the
 committing run's registration to remain active.

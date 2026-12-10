@@ -130,6 +130,19 @@ export function isTerminalRejection(
 }
 
 /**
+ * A {@link isTerminalRejection} of the committed data itself: every terminal
+ * name but `SpeculativeBasisError`, which refuses the commit's read basis, a
+ * speculative layer that settles in time, rather than what the commit writes.
+ * Running the writer again over the same inputs recomputes the write that was
+ * refused, and it is refused again.
+ */
+export function isTerminalDataRefusal(
+  error: { name?: string } | undefined | null,
+): boolean {
+  return isTerminalRejection(error) && error?.name !== "SpeculativeBasisError";
+}
+
+/**
  * The store refused the commit for standing for more than it admits in one
  * message, or the memory client refused it, unsent, for more than its
  * connection takes in one request. The size grows with what the write

@@ -349,6 +349,11 @@ describe("invalidation", () => {
           name: "TransactionError",
           message: "unclassified",
         },
+        "a speculative read basis": {
+          name: "SpeculativeBasisError",
+          message: "authored commit refused: its read basis names " +
+            "speculative overlay layer(s) 3",
+        },
       };
 
       for (const [what, reason] of Object.entries(convergent)) {

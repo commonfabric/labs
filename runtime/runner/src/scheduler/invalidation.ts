@@ -11,7 +11,7 @@ import type {
 } from "../storage/interface.ts";
 import {
   isPermanentAuthorizationRefusal,
-  isTerminalRejection,
+  isTerminalDataRefusal,
 } from "../storage/rejection.ts";
 import { normalizeCellScope } from "../scope.ts";
 import { summarizeTriggerTraceValue } from "./diagnostics.ts";
@@ -230,17 +230,19 @@ export function processStorageNotification(
       // flip of its OWN output to the authoritative value. The `revert` of a
       // write the space refused deterministically is the same case: a
       // refusal for lack of a grant, or a terminal refusal of the data itself
-      // (`isTerminalRejection()`: a commit-rule or CFC verdict, a value the
-      // codec cannot encode). The revert restores what the writer read before
-      // it wrote, and a run over that would recompute the write the space just
-      // refused. A revert for any other reason stays a trigger for its writer,
-      // whose re-run against the restored state is how a stale basis
-      // converges.
+      // (`isTerminalDataRefusal()`: a commit-rule or CFC verdict, a value the
+      // codec cannot encode, a commit too large to send). The revert restores
+      // what the writer read before it wrote, and a run over that would
+      // recompute the write the space just refused. A revert for any other
+      // reason stays a trigger for its writer, whose re-run against the
+      // restored state is how a stale basis converges, and how a commit
+      // refused for a speculative read basis is made again once that basis
+      // settles.
       const isOwnCommitSource =
         (notification.type === "commit" || notification.type === "integrate" ||
           (notification.type === "revert" &&
             (isPermanentAuthorizationRefusal(notification.reason) ||
-              isTerminalRejection(notification.reason)))) &&
+              isTerminalDataRefusal(notification.reason)))) &&
         notification.source !== undefined &&
         notification.source.sourceAction === action;
       const plan = planPullTriggeredAction({
