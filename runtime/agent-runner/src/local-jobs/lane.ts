@@ -15,7 +15,7 @@
  * when a job is enqueued, and when a job ends.
  */
 
-import { join, resolve } from "@std/path";
+import { basename, dirname, join, resolve } from "@std/path";
 
 import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
 import type { CfHarnessHostMountConfig } from "@commonfabric/cf-harness/host-mounts";
@@ -44,12 +44,12 @@ import {
 import { LocalJobBrowserHost } from "./browser-host.ts";
 import type { LocalJobProfile, LocalJobProfiles } from "./profiles.ts";
 import {
+  hostPathsOverlap,
   type LocalJobFabric,
   localJobForeignSpaces,
   narrowLocalJobProfile,
   OUTBOX_MOUNT_NAME,
   OUTBOX_SANDBOX_PATH,
-  within,
 } from "./profiles.ts";
 import {
   LOCAL_JOB_TERMINAL_STATES,
@@ -472,6 +472,23 @@ export const localJobSpecOf = async (
   };
 };
 
+/**
+ * Where the absolute `path` leads, or, when it is not there yet, where it
+ * will be made: the nearest folder above it that is there, resolved, with
+ * the rest of `path` below it.
+ */
+const realPathToBe = async (path: string): Promise<string> => {
+  try {
+    return await Deno.realPath(path);
+  } catch (error) {
+    const parent = dirname(path);
+    if (!(error instanceof Deno.errors.NotFound) || parent === path) {
+      throw error;
+    }
+    return join(await realPathToBe(parent), basename(path));
+  }
+};
+
 /** The name of a job's folder in a profile's outboxes: the job's id. */
 const JOB_FOLDER =
   /^job-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -746,17 +763,9 @@ export class LocalJobLane {
         profile.outboxes ?? []
       ),
     );
-    const work = await Deno.realPath(this.#options.workRoot).catch(
-      (error) => {
-        // a work root not made yet is where it will be made
-        if (error instanceof Deno.errors.NotFound) {
-          return resolve(this.#options.workRoot);
-        }
-        throw error;
-      },
-    );
+    const work = await realPathToBe(resolve(this.#options.workRoot));
     for (const folder of outboxes) {
-      if (within(folder, work) || within(work, folder)) {
+      if (hostPathsOverlap(folder, work)) {
         throw new Error(
           `The outboxes ${folder} and the work root ${work} overlap.`,
         );

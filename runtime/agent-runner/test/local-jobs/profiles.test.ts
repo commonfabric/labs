@@ -377,6 +377,21 @@ describe("local-jobs/profiles", () => {
         expect(resolved.get("ask")!.outboxes).toBe(`${dir}/files/outboxes`);
         await expect(read({ ask: beside(`${dir}/missing`, `${dir}/files`) }))
           .rejects.toThrow("`outboxes` must be a folder");
+        await Deno.writeTextFile(`${dir}/a-file`, "");
+        await expect(read({ ask: { ...ASK, outboxes: `${dir}/a-file` } }))
+          .rejects.toThrow("`outboxes` must be a folder");
+        await expect(read({ ask: { ...ASK, outboxes: "/" } })).rejects
+          .toThrow("`outboxes` must not be the root folder");
+        // profiles share their outboxes, or keep them apart
+        await Deno.mkdir(`${dir}/files-beside/inner`);
+        await expect(read({
+          ask: { ...ASK, outboxes: `${dir}/files-beside` },
+          other: { ...ASK, outboxes: `${dir}/files-beside` },
+        })).resolves.toBeDefined();
+        await expect(read({
+          ask: { ...ASK, outboxes: `${dir}/files-beside` },
+          other: { ...ASK, outboxes: `${dir}/files-beside/inner` },
+        })).rejects.toThrow("must be `other`'s, or neither hold nor be inside");
       } finally {
         await Deno.remove(dir, { recursive: true });
       }

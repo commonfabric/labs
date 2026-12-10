@@ -3192,13 +3192,17 @@ describe("local-jobs/lane", () => {
       const root = await Deno.realPath(
         await Deno.makeTempDir({ prefix: "local-job-work-" }),
       );
+      const elsewhere = await Deno.makeTempDir({ prefix: "local-job-link-" });
       const store = LocalJobStore.open(":memory:");
       try {
+        // a work root not made yet, reached through a link into the outboxes
+        await Deno.symlink(root, join(elsewhere, "link"));
         for (
           const [outboxes, workRoot] of [
             [root, root],
             [root, join(root, "runs")],
             [join(root, "runs"), root],
+            [root, join(elsewhere, "link", "later", "runs")],
           ]
         ) {
           await Deno.mkdir(outboxes, { recursive: true });
@@ -3213,6 +3217,7 @@ describe("local-jobs/lane", () => {
       } finally {
         store.close();
         await Deno.remove(root, { recursive: true });
+        await Deno.remove(elsewhere, { recursive: true });
       }
     });
 

@@ -55,6 +55,7 @@ import {
 import { isDID } from "@commonfabric/identity/did";
 import type { MemorySpace } from "@commonfabric/runner";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { isPrefixPath, pathsOverlap } from "@commonfabric/memory/v2/path";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 /** The name of the mount that holds a job's outbox, in its sandbox. */
@@ -112,6 +113,8 @@ export interface LocalJobProfile extends HarnessModelLimits {
    * removes it when the job ends, so the host reads a file there while the
    * job runs, as the job may have left a link or a pipe: following none. A
    * request selects the outbox, by the name `outbox`, as it selects a mount.
+   * A job that browses in sessions keeps none of its profile's grants, this
+   * among them.
    */
   outboxes?: string;
 
@@ -322,10 +325,12 @@ const toolsBackedBy = (
 const FABRIC_TOOLS = toolsBackedBy("fabricSessionAvailable");
 const PATTERN_INDEX_TOOLS = toolsBackedBy("patternIndexAvailable");
 
-/** Whether `path` is `folder` or inside it, both resolved. */
-export const within = (path: string, folder: string): boolean =>
-  path === folder ||
-  path.startsWith(folder.endsWith("/") ? folder : `${folder}/`);
+/** The names that make up the absolute path `path`. */
+const segmentsOf = (path: string): string[] => path.split("/").filter(Boolean);
+
+/** Whether one of two absolute paths is the other or inside it. */
+export const hostPathsOverlap = (left: string, right: string): boolean =>
+  pathsOverlap(segmentsOf(left), segmentsOf(right));
 
 /**
  * Helper for reading, which resolves the folder `value` names as a profile's
@@ -342,9 +347,11 @@ const outboxesOf = async (
   let folder: string;
   try {
     folder = await Deno.realPath(value);
+    if (!(await Deno.stat(folder)).isDirectory) throw new Error("not a folder");
   } catch (error) {
     return fail(`\`outboxes\` must be a folder: ${describeFailure(error)}`);
   }
+  if (folder === "/") return fail("`outboxes` must not be the root folder");
   try {
     formatHostMountSpec({
       name: OUTBOX_MOUNT_NAME,
@@ -553,7 +560,10 @@ const profileOf = async (
     outboxFolder !== undefined &&
     mounts?.some((mount) =>
       mount.name === OUTBOX_MOUNT_NAME ||
-      within(mount.sandboxPath, OUTBOX_SANDBOX_PATH)
+      isPrefixPath(
+        segmentsOf(OUTBOX_SANDBOX_PATH),
+        segmentsOf(mount.sandboxPath),
+      )
     )
   ) {
     fail(
@@ -729,17 +739,25 @@ export const readLocalJobProfiles = async (
     ),
   );
   // A mount of any profile that holds a profile's outboxes would show its
-  // jobs every job's outbox, and one inside them would be swept with them.
+  // jobs every job's outbox, and one inside them would be swept with them;
+  // outboxes inside another profile's would be swept as one of its jobs.
   for (const [name, { outboxes }] of profiles) {
-    for (const [other, { hostMounts }] of profiles) {
-      const mount = outboxes === undefined
-        ? undefined
-        : hostMounts?.find(({ hostPath }) =>
-          within(outboxes, hostPath) || within(hostPath, outboxes)
-        );
+    if (outboxes === undefined) continue;
+    for (const [other, { hostMounts, outboxes: theirs }] of profiles) {
+      const mount = hostMounts?.find(({ hostPath }) =>
+        hostPathsOverlap(outboxes, hostPath)
+      );
       if (mount !== undefined) {
         throw new Error(
           `Local job profile \`${name}\`: \`outboxes\` must neither hold nor be inside a host mount (\`${other}\`'s \`${mount.name}\`).`,
+        );
+      }
+      if (
+        theirs !== undefined && theirs !== outboxes &&
+        hostPathsOverlap(outboxes, theirs)
+      ) {
+        throw new Error(
+          `Local job profile \`${name}\`: \`outboxes\` must be \`${other}\`'s, or neither hold nor be inside them.`,
         );
       }
     }
