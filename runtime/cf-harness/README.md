@@ -4183,19 +4183,74 @@ applies them in this order:
    did not complete, and `refused` when the command host refused it or had no
    source to search, when a hit has no label, and when a clause of the hits'
    joined label is neither a caveat nor one that holds the person's `User` atom.
-   A need for which nothing is found, in a search in which a source that was
-   asked did not answer, is `failed` too, whether the search had no hits or the
-   finder found nothing in them: the value may be in that source. A source did
-   not answer when its `source_status` row says it raised, ran out of time, had
-   no store to read, warned that it could not answer, or had no provider. That
-   it had no store may be the reason in its status or one of the row's `notes`
-   (`no_instance_state_dir`, `no_db_path`, `no_file_cabinet`, `no_channel`,
-   `no_configured_connection`). A row with hits has answered whatever its
-   status, and so has a row with any other note or warning. A `skipped:` row for
-   a source left out of the search was not asked. A status the tool does not
-   recognise reads as an answer, so a reason CFS adds later leaves `none` where
-   `failed` is due. CFS, the command host, searches only the person's own
-   connector sources for a browsing run
+   `none` says that the search read every source it asked and the need is in
+   none of them. A need for which nothing is found, in a search that did not
+   read every source it asked, is `failed` too, whether the search had no hits
+   or the finder found nothing in them: the value may be in a source that was
+   not read. The receipt's reason is `source-unanswered` where some source was
+   read and `source-unread` where none was, which includes a search that sends
+   no `source_status`. The tool reads each `source_status` row by its status and
+   notes alone:
+   - **Left out by the person, and so not asked:** a row that would count as
+     read (`ok`, `note:` or `warning:filter_ignored`, with no other note outside
+     those of a source that was read) and carries the note `operator_disabled`
+     or `no_db_path` or `no_catalog`. Such a source does not prevent `none`. The
+     `none` answer and its receipt name each in `leftOut`, as
+     `{ source, reason }`, in the order of the source ids, so that the main
+     agent can say what was not searched. `operator_disabled` is named
+     `switched-off`, and covers a source the person never turned on as well as
+     one they turned off. `no_db_path` and `no_catalog` are named
+     `not-connected`: the source has no store. Telegram and WhatsApp also say
+     `no_db_path` where the instance's state directory is not visible at all or
+     a path override points at the wrong place; those two cases, which are
+     unlikely, read as not connected where not read is due. iMessage and Signal
+     have no such note: with no store they answer `ok` with no hits, count as
+     read, and are not named. A left-out row whose id is not a connector's id in
+     form is not read. A store that is connected and did not open
+     (`source_store_error`, or a row that raised) is not read, and neither is
+     `no_instance_state_dir`, with which a source says the search could not see
+     the instance's stores.
+   - **Not asked:** `skipped:filtered_out`, `skipped:not_searchable`,
+     `skipped:scaffold` and `skipped:not_indexed`, and the retrieval index's own
+     row (`loom.retrieval-index`) where it carries the note
+     `umbrella_fallback_served`, since the stores were then searched in its
+     place and their rows say what was read.
+   - **Read:** `ok`; `note:` followed by notes joined with `+`; and
+     `warning:filter_ignored`. Each note, in the status or in the row's `notes`,
+     must be one a source that was read in full carries: `filter_ignored`,
+     `operator_ignored`, `indexed_through`, `not in the index`,
+     `umbrella_fallback_served`, `chat_metadata_unavailable` or
+     `replies_unreadable`, by the part before its first colon, or
+     `filter_axis:observed`.
+   - **Not read:** every other row. That covers a source that raised, ran out of
+     time, had no store or no provider, or warned that it could not answer; one
+     that says it was not read, such as `note:sync_state_unreadable` and
+     `note:source_store_error`; one that was read in part, which is a row with
+     `truncated: true`, `warning:index_lagging`, `warning:malformed_hits`,
+     `filter_axis:none` and the notes `body_searched_through`, `recent-window`,
+     `coverage`, `events_dropped_unparseable`, `never folded` and
+     `person_scope`; a row whose `notes` is no list of strings; and a status or
+     note the tool does not know, so one CFS adds later leaves `failed` where
+     `none` may be due and never `none` where a source was not read.
+
+   A search whose outputs say `truncated: true` has not shown all it read, so
+   nothing found in it is `failed` too: `source-unanswered` where it read a
+   source, and `source-unread` where it read none. Nothing found covers a search
+   with no hits, a finder that found nothing in them, and a value the release
+   did not take. The tool sees only the sources that have a row, and rests on
+   CFS to send one for every source it asked.
+
+   The count of hits on a row does not enter. A connector's row carries the
+   worst status of its collections, so a row with hits and a failing status
+   holds a collection that was not read: its hits may support a release, and
+   they do not support `none`. The owner ruled on 2026-12-08 for the "stricter
+   reading" of nothing found, and on 2026-12-09 that a switched-off or
+   never-connected source is "Not asked". Which rows count as read, and which
+   notes say a source was never connected, is this implementation's reading of
+   those rulings; naming the sources left out is the coordinating session's
+   addition. At least one source must have been read: a search whose sources
+   were all left out is `failed` (`source-unread`). CFS, the command host,
+   searches only the person's own connector sources for a browsing run
    (`docs/specs/agent-browsing-sessions.md`). The tool checks each hit's label
    all the same: where one is someone else's too, its clauses stay on the error,
    and the main agent that reads it can then send nothing to a site.

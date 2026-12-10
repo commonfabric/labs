@@ -1316,11 +1316,13 @@ Where the implementation departs from that text:
   misled agent and checker release; the code adds no bound of its own. The gap
   closes when the snapshot is regenerated at a commit that holds the section.
 - The sources a search reads are the command host's to keep to the person's own.
-  A hit with a clause that is not exactly `User(p)` or caveats alone is withheld,
-  and joins that clause to the label of the answer, which an agent observes only
-  where its ceiling admits it. Since specs#118, §13.13.19.8 releases a clause that has `User(p)`
-  among its alternatives and withholds only for a clause with no `User(p)`. This
-  admits less than the specification.
+  A hit of `loom_search_released` with a clause that is not exactly `User(p)` or
+  caveats alone is withheld, and joins that clause to the label of the answer,
+  which an agent observes only where its ceiling admits it. Since specs#118,
+  §13.13.19.8 releases a clause that has `User(p)` among its alternatives and
+  withholds only for a clause with no `User(p)`, which is what `state_need`
+  does (`personRelease`). For `loom_search_released` this admits less than the
+  specification.
 - Whether a job browses is decided once, before its first model turn, by a fixed
   rule over the person's words that refuses any sign of the person's own. Since
   specs#125, BD33 has the job's own agent decide by its judgment, at any point,
