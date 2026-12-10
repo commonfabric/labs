@@ -1,0 +1,312 @@
+//! An explicitly enabled local effect capability and its loopback connector.
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response, Sse, sse::Event as Frame},
+};
+use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+use commonfabric_core_store::effects as db_effects;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    sync::{mpsc, watch},
+};
+use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
+
+use crate::{App, Failure, Result, cookie};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    endpoint: SocketAddr,
+    idempotent: bool,
+    #[serde(default)]
+    protected_ceiling: bool,
+}
+
+/// The installed, origin-fixed text effect capability.
+pub(crate) struct Fixture {
+    endpoint: SocketAddr,
+    address: String,
+    idempotent: bool,
+    ceiling: Label,
+    reply: Label,
+    pub(crate) protected: Label,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    active: Mutex<Option<Active>>,
+}
+
+struct Active {
+    id: String,
+    actor: String,
+    cancel: watch::Sender<bool>,
+}
+
+impl Fixture {
+    pub(crate) fn parse(config: &str) -> std::result::Result<Self, String> {
+        let config: Config = serde_json::from_str(config).map_err(|error| error.to_string())?;
+        if !config.endpoint.ip().is_loopback() || config.endpoint.port() == 0 {
+            return Err("The installed effect fixture requires a bound loopback socket".into());
+        }
+        let protected = Label {
+            confidentiality: vec![vec![Atom::DisplayableToUser("effect-fixture".into())]],
+            integrity: vec![],
+        };
+        let ceiling = if config.protected_ceiling {
+            protected.clone()
+        } else {
+            Label::default()
+        };
+        Ok(Self {
+            endpoint: config.endpoint,
+            address: config.endpoint.to_string(),
+            idempotent: config.idempotent,
+            ceiling,
+            reply: Label {
+                confidentiality: vec![],
+                integrity: vec![IntegrityAtom::PolicyCertified {
+                    policy_id: "loopback-effect-fixture".into(),
+                }],
+            },
+            protected,
+            gate: Arc::default(),
+            active: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn sink(&self) -> db_effects::Sink<'_> {
+        db_effects::Sink {
+            name: "loopback-text/v1",
+            endpoint: &self.address,
+            ceiling: &self.ceiling,
+            reply: &self.reply,
+            idempotent: self.idempotent,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Submit {
+    event_id: Uuid,
+    handler: Handler,
+    text: String,
+    ttl_seconds: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Handler {
+    PublicEcho,
+    ProtectedEcho,
+}
+
+fn configured(app: &App) -> Result<Arc<Fixture>> {
+    app.effects
+        .clone()
+        .ok_or_else(|| Failure::new(404, "Effect unavailable"))
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+pub(crate) async fn queue(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<Submit>,
+) -> Result<Json<Value>> {
+    let fixture = configured(&app)?;
+    if body.ttl_seconds > 300 {
+        return Err(Failure::new(400, "Invalid effect expiry"));
+    }
+    let token = cookie(&headers, &app.cookie_name);
+    let id = app
+        .with_store(move |store| {
+            store.queue_effect(
+                token.as_deref(),
+                &fixture,
+                &body.event_id.to_string(),
+                &body.text,
+                matches!(body.handler, Handler::ProtectedEcho),
+                now() + i64::from(body.ttl_seconds),
+            )
+        })
+        .await?;
+    Ok(Json(json!({"id":id})))
+}
+
+pub(crate) async fn status(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    configured(&app)?;
+    let token = cookie(&headers, &app.cookie_name);
+    app.with_store(move |store| store.effect_status(token.as_deref(), &id, now() as u64))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn cancel(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let fixture = configured(&app)?;
+    let token = cookie(&headers, &app.cookie_name);
+    let current = id.clone();
+    let (actor, cancelled) = app
+        .with_store(move |store| store.cancel_effect(token.as_deref(), &current))
+        .await?;
+    let active = fixture
+        .active
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let signalled = active
+        .as_ref()
+        .filter(|attempt| attempt.actor == actor && attempt.id == id)
+        .is_some_and(|attempt| attempt.cancel.send(true).is_ok());
+    Ok(Json(json!({"cancelled":cancelled || signalled})))
+}
+
+type FrameSender = mpsc::Sender<std::result::Result<Frame, Infallible>>;
+
+pub(crate) async fn dispatch(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let fixture = configured(&app)?;
+    let gate = fixture
+        .gate
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| Failure::new(409, "Effect dispatcher is busy"))?;
+    let token = cookie(&headers, &app.cookie_name);
+    let spec = fixture.clone();
+    let current = id.clone();
+    let (actor, outcome) = app
+        .with_store(move |store| store.reserve_effect(token.as_deref(), &spec, &current, now()))
+        .await?;
+    let attempt = match outcome {
+        db_effects::Dispatch::Refused => return Err(Failure::new(422, "Effect refused")),
+        db_effects::Dispatch::Finish { stream_allowed } => {
+            app.with_store(move |store| store.finish_effect(&id))
+                .await?;
+            let reply = if stream_allowed {
+                json!({"finished":true})
+            } else {
+                json!({"accepted":true})
+            };
+            return Ok(Json(reply).into_response());
+        }
+        db_effects::Dispatch::Send(attempt) => attempt,
+    };
+    let (cancel, mut cancelled) = watch::channel(false);
+    *fixture
+        .active
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(Active {
+        id: id.clone(),
+        actor,
+        cancel,
+    });
+    let (send, receive) = mpsc::channel(8);
+    let publish = attempt.stream_allowed;
+    tokio::spawn(async move {
+        let _gate = gate;
+        let current = id.clone();
+        let outcome = match app
+            .with_store(move |store| store.effect_cancelled(&current))
+            .await
+        {
+            Ok(false) => tokio::select! {
+            _ = cancelled.changed() => db_effects::Outcome::Cancelled,
+            result = tokio::time::timeout(Duration::from_secs(5), connect(&fixture, &attempt, &send)) =>
+                result.ok().and_then(std::result::Result::ok).unwrap_or(db_effects::Outcome::Error),
+            },
+            Ok(true) => db_effects::Outcome::Cancelled,
+            Err(_) => db_effects::Outcome::Error,
+        };
+        let spec = fixture.clone();
+        let current = id.clone();
+        let recorded = app
+            .with_store(move |store| store.record_effect(&spec, &current, outcome))
+            .await;
+        let done = if recorded.is_ok() {
+            app.with_store(move |store| store.finish_effect(&id)).await
+        } else {
+            recorded
+        };
+        fixture
+            .active
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        let _ = send
+            .send(Ok(Frame::default()
+                .event(if done.is_ok() { "finished" } else { "failed" })
+                .data("{}")))
+            .await;
+    });
+    if publish {
+        Ok(Sse::new(ReceiverStream::new(receive)).into_response())
+    } else {
+        Ok(Json(json!({"accepted":true})).into_response())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Part {
+    Chunk(String),
+    End,
+}
+
+async fn connect(
+    fixture: &Fixture,
+    attempt: &db_effects::Attempt,
+    send: &FrameSender,
+) -> std::result::Result<db_effects::Outcome, Box<dyn std::error::Error + Send + Sync>> {
+    let mut socket = TcpStream::connect(fixture.endpoint).await?;
+    let mut request = serde_json::to_vec(&json!({"key":attempt.key(),"text":attempt.payload}))?;
+    request.push(b'\n');
+    socket.write_all(&request).await?;
+    let mut decoder = BufReader::new(socket.take(128 * 1024)).lines();
+    let mut text = String::new();
+    while let Some(frame) = decoder.next_line().await? {
+        match serde_json::from_str::<Part>(&frame)? {
+            Part::Chunk(chunk) => {
+                if text.len().saturating_add(chunk.len()) > 32 * 1024 {
+                    return Ok(db_effects::Outcome::Error);
+                }
+                text.push_str(&chunk);
+                if attempt.stream_allowed {
+                    let _ = send
+                        .send(Ok(Frame::default()
+                            .event("chunk")
+                            .data(serde_json::to_string(&chunk)?)))
+                        .await;
+                }
+            }
+            Part::End => return Ok(db_effects::Outcome::Text(text)),
+        }
+    }
+    Ok(db_effects::Outcome::Error)
+}

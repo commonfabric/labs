@@ -70,6 +70,8 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 /** The kernel directory, repository-relative, with its trailing slash. */
 export const KERNEL_DIR = "runtime/runner/src/cfc/kernel/";
 
+const RUST_DECISIONS = /^runtime\/core\/kernel\/src\/decisions\/.*\.rs$/;
+
 /**
  * The files under the kernel directory that are the ledger rather than kernel
  * functions: the manifest, the header format, and the snapshot. They carry no
@@ -106,6 +108,7 @@ const MEMORY_CFC_SOURCE: readonly RegExp[] = [
  * in step by hand.
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
+  /^runtime\/core\/(?:kernel\/src|store\/src\/labels)\/.*\.rs$/,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
   /^runtime\/runner\/src\/cfc\.ts$/,
   /^runtime\/runner\/test\/cfc[^/]*\.test\.tsx?$/,
@@ -235,6 +238,9 @@ export interface CheckInput {
 
   /** Every TypeScript file under the kernel directory. */
   kernelFiles: readonly SourceFile[];
+
+  /** Rust modules with pinned pure decisions. */
+  rustDecisionFiles?: readonly SourceFile[];
 
   /** Every TypeScript file whose `§` citations are held to the snapshot. */
   citationFiles: readonly SourceFile[];
@@ -512,12 +518,65 @@ function kernelFileFindings(
 /**
  * Every finding over `input`. Pure: all reading happens in `gatherInput`.
  */
+function rustDecisionFindings(
+  files: readonly SourceFile[],
+  byKey: ReadonlyMap<string, SpecHeader>,
+): Finding[] {
+  const findings: Finding[] = [];
+  for (const file of files) {
+    const lines = file.text.split("\n");
+    let doc: string[] = [];
+    for (const [offset, line] of lines.entries()) {
+      if (line.startsWith("///")) {
+        doc.push(line.slice(3).trim());
+        continue;
+      }
+      if (
+        line.startsWith("use ") && !/^use (?:std|super|crate|self)::/.test(line)
+      ) {
+        findings.push({
+          file: file.path,
+          line: offset + 1,
+          message: "A Rust kernel decision imports outside the kernel",
+        });
+      }
+      const declaration = /^pub(?:\([^)]+\))? (?:const )?fn (\w+)/.exec(line);
+      if (declaration) {
+        const [_, name] = declaration;
+        const headers = parseSpecHeaders(doc.join("\n"));
+        const normalize = (name: string) =>
+          name.replaceAll("_", "").toLowerCase();
+        const header = headers[0];
+        if (
+          headers.length !== 1 ||
+          normalize(header.name) !== normalize(name) ||
+          byKey.get(functionKey(header))?.sha256 !== header.sha256
+        ) {
+          findings.push({
+            file: file.path,
+            line: offset + 1,
+            message:
+              `Rust kernel decision \`${name}()\` needs one matching pinned \`@spec\` header`,
+          });
+        }
+      }
+      if (!line.startsWith("#[")) doc = [];
+    }
+  }
+  return findings;
+}
+
 export function collectFindings(input: CheckInput): Finding[] {
   const findings: Finding[] = [];
   const byKey = new Map(
     input.snapshot.functions.map((entry) => [functionKey(entry), entry]),
   );
   const sections = new Set(input.snapshot.sections);
+  for (
+    const finding of rustDecisionFindings(input.rustDecisionFiles ?? [], byKey)
+  ) {
+    findings.push(finding);
+  }
 
   // The kernel directory: headers against the snapshot, and imports.
   const exported = new Map<string, KernelExport>();
@@ -814,12 +873,14 @@ export async function gatherInput(
     text: await read(path),
   });
   const kernelFiles: SourceFile[] = [];
+  const rustDecisionFiles: SourceFile[] = [];
   const citationFiles: SourceFile[] = [];
   const markerFiles: SourceFile[] = [];
   for (const path of files) {
     if (path.startsWith(KERNEL_DIR) && SOURCE.test(path)) {
       kernelFiles.push(await source(path));
     }
+    if (RUST_DECISIONS.test(path)) rustDecisionFiles.push(await source(path));
     if (CITATION_SOURCE.some((pattern) => pattern.test(path))) {
       citationFiles.push(await source(path));
     }
@@ -845,6 +906,7 @@ export async function gatherInput(
     companions: COMPANIONS,
     criticalSections: CRITICAL_SECTIONS,
     kernelFiles,
+    rustDecisionFiles,
     citationFiles,
     exemptions: EXEMPTIONS,
     markerFiles,

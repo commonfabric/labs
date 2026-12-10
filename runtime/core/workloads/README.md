@@ -1,13 +1,13 @@
 # Compiled row workload fixtures
 
-The native evaluator consumes the trusted plan as data. Cargo compiles
-[FabriChat source](../../../base/pattern-compiler/fabrichat.ts) to the same plan
-digest as the existing SQLite stores. The other plans are authored as JSON.
-Initialization applies its embedded public synthetic seed through the evaluator.
-Home profile, room settings, and room chat instances are actor-scoped. Use
-synthetic values throughout this service, including actor-scoped settings. Roles
-stand for local fixture grants. They do not establish real grants, clearance, or
-profile links.
+Cargo compiles the four
+[workload sources](../../../base/pattern-compiler/README.md) and embeds their
+plans in the server. The native evaluator verifies each plan with its existing
+SQLite digest. Initialization applies its embedded public synthetic seed through
+the evaluator. Home profile, room settings, and room chat instances are
+actor-scoped. Use synthetic values throughout this service, including
+actor-scoped settings. Roles stand for local fixture grants. They do not
+establish real grants, clearance, or profile links.
 
 | Plan         | Seed                                            | Executable behavior                                                                                                                                                                                                                                                                                           |
 | ------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -21,18 +21,21 @@ profile links.
 Run from the repository root:
 
 ```sh
-cargo build --locked --manifest-path runtime/core/Cargo.toml -p commonfabric-core-engine
-deno run --frozen --allow-read --allow-env \
-  --allow-run=runtime/core/target/debug/commonfabric-core-engine \
+cargo build --locked --manifest-path runtime/core/Cargo.toml \
+  -p commonfabric-core-engine -p commonfabric-row-server
+deno run --frozen \
+  --allow-run=runtime/core/target/debug/commonfabric-core-engine,runtime/core/target/debug/commonfabric-row-server \
   runtime/core/workloads/check-native.ts \
-  runtime/core/target/debug/commonfabric-core-engine
+  runtime/core/target/debug/commonfabric-core-engine \
+  runtime/core/target/debug/commonfabric-row-server
 ```
 
-The checker drives the native plan evaluator as two writers and a reader. The
-Lunch Poll participants join in the checker, so a fresh store has no preset
-roster or marks. The checker maintains a fresh trusted snapshot per fixture by
-applying only the returned native patches. Its assertions cover visible results
-and explicit event refusal. The separate
+The checker reads the server's embedded plans through its print command and
+drives the native evaluator as two writers and a reader. Its permissions cover
+only those two executables. The Lunch Poll participants join in the checker, so
+a fresh store has no preset roster or marks. The checker maintains a fresh
+trusted snapshot per fixture by applying only the returned native patches. Its
+assertions cover visible results and explicit event refusal. The separate
 [HTTP acceptance test](../server/tests/http_acceptance.py) drives the native
 server and verifies readback after a SQLite reopen.
 

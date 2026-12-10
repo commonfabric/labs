@@ -5,3 +5,5 @@
 pub mod identity;
 
 pub mod function;
+
+pub mod partition;

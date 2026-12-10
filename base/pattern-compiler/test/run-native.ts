@@ -1,4 +1,4 @@
-/** Compares compiled fixtures with their own JavaScript under plain evaluation. */
+/** Runs the fixed authored cases as JavaScript and as verified engine plans. */
 
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl } from "@std/path";
@@ -8,7 +8,7 @@ import { compilePattern } from "../src/compile.ts";
 const [executable, wasmPath] = Deno.args;
 assert(
   executable && Deno.args.length <= 2,
-  "Pass the native engine executable and optionally the WebAssembly build",
+  "Pass the native engine executable and optionally WebAssembly",
 );
 
 type CoreExports = {
@@ -21,6 +21,8 @@ const wasm = wasmPath
   ? (await WebAssembly.instantiate(await Deno.readFile(wasmPath))).instance
     .exports as unknown as CoreExports
   : undefined;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 function wasmEvaluate(input: Uint8Array) {
   assert(wasm);
@@ -31,23 +33,31 @@ function wasmEvaluate(input: Uint8Array) {
   assert(packed);
   const start = Number(BigInt.asUintN(32, packed >> 32n));
   const length = Number(BigInt.asUintN(32, packed));
-  const result = new TextDecoder().decode(
+  const result = decoder.decode(
     new Uint8Array(wasm.memory.buffer, start, length),
   );
   wasm.dealloc(start, length);
   return result;
 }
 
-type Row = { text: string; issuer: string };
-type Rows = Record<string, Row>;
-type Snapshot = Record<string, Rows>;
-type Patch = { table: string; key: string; row: Row | null };
-type Event = { text: string };
-type PlainView = Record<string, number | ((event: Event) => void)>;
-type PlainPattern = (
-  state: Record<string, Row[]>,
+type Scalar = string | number | boolean | null;
+type Event = Record<string, Scalar>;
+type Row = Record<string, Scalar>;
+type Snapshot = Record<string, Record<string, Row>>;
+type Effect = { table: string; key: string; row: Row | null };
+type Pattern = (
+  state: Record<string, unknown>,
   context: { viewer: string },
-) => PlainView;
+) => Record<string, unknown>;
+type Play = readonly [actor: string, verb: string, args: Event, id?: string];
+type Fixture = {
+  source: URL;
+  tables: Record<
+    string,
+    "public" | "public-statement" | "self" | "own-statement"
+  >;
+  events: readonly Play[];
+};
 type Request = {
   op: "initialize" | "event" | "read";
   actor: { id: string; role: "owner" | "writer" };
@@ -56,43 +66,178 @@ type Request = {
   args?: Event;
 };
 
-async function plainPattern(fixture: URL) {
-  const javascript = ts.transpileModule(await Deno.readTextFile(fixture), {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ESNext,
-    },
-    fileName: fromFileUrl(fixture),
-  }).outputText;
-  const authoring = {
-    pattern: (body: PlainPattern) => body,
-    handler:
-      <Input, State>(body: (event: Input, state: State) => void) =>
-      (state: State) =>
-      (event: Input) => body(event, state),
-  };
-  const exports: { default?: PlainPattern } = {};
-  // The test runs only its fixed, trusted fixtures. The compiler evaluates no source code.
-  const load = new Function("require", "exports", javascript);
-  load((specifier: string) => {
-    assertEquals(specifier, "@commonfabric/pattern-language");
-    return authoring;
-  }, exports);
-  assert(exports.default);
-  return exports.default;
+class Refused extends Error {}
+
+function byText(left: string, right: string): number {
+  const a = Array.from(left, (part) => part.codePointAt(0)!);
+  const b = Array.from(right, (part) => part.codePointAt(0)!);
+  for (let index = 0; index < Math.min(a.length, b.length); ++index) {
+    if (a[index] !== b[index]) return a[index] - b[index];
+  }
+  return a.length - b.length;
 }
 
-async function check(
-  file: string,
-  table: string,
-  verb: string,
-  scoped: boolean,
-) {
-  const fixture = new URL(`./fixtures/${file}.ts`, import.meta.url);
-  const result = compilePattern(fromFileUrl(fixture));
-  assert(result.ok, JSON.stringify(result));
-  const plan = result.plan;
-  const pattern = await plainPattern(fixture);
+/** Supplies authoring primitives to only the fixed, repository-owned test sources. */
+async function plain(fixture: Fixture) {
+  const javascript =
+    ts.transpileModule(await Deno.readTextFile(fixture.source), {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ESNext,
+      },
+      fileName: fromFileUrl(fixture.source),
+    }).outputText;
+  const keys = new WeakMap<object, string>();
+  const rowKey = (row: Row) => {
+    const value = keys.get(row);
+    assert(value !== undefined, "Each visible row has a host-assigned key");
+    return value;
+  };
+  let requestId: string | undefined;
+  const prototype = {
+    rowKey,
+    compareRowKeys: (left: Row, right: Row) =>
+      byText(rowKey(left), rowKey(right)),
+    compareText: byText,
+    compositeKey: (...parts: Scalar[]) => JSON.stringify(parts),
+    requestId: () => {
+      assert(requestId !== undefined, "Request identity is handler-only");
+      return requestId;
+    },
+    require: (condition: boolean) => {
+      if (!condition) throw new Refused();
+    },
+    seedRows: (seed: Snapshot) => seed,
+    countBy: (rows: Row[], field: string) => {
+      const counts = new Map<string, number>();
+      for (const row of rows) {
+        const value = row[field];
+        assert(typeof value === "string");
+        counts.set(value, (counts.get(value) ?? 0) + 1);
+      }
+      return [...counts].sort(([left], [right]) => byText(left, right))
+        .map(([key, count]) => ({ key, count }));
+    },
+  };
+  const authoring = {
+    pattern: (body: Pattern) => body,
+    handler: <State>(
+      body: (event: Event, state: State, context: { issuer: string }) => void,
+    ) =>
+    (state: State) =>
+    (event: Event, context: { issuer: string }) => body(event, state, context),
+  };
+  const exports: { default?: Pattern; initial?: Snapshot } = {};
+  // The build never runs source code. This fixed test evaluates its trusted fixtures.
+  const load = new Function("require", "exports", javascript);
+  load((specifier: string) => {
+    if (specifier === "@commonfabric/pattern-language") return authoring;
+    assertEquals(specifier, "@commonfabric/pattern-language/prototype");
+    return prototype;
+  }, exports);
+  const pattern = exports.default;
+  assert(pattern);
+  let committed = structuredClone(exports.initial ?? {});
+  const readRows = (table: string, source: Snapshot, actor: string) => {
+    const access = fixture.tables[table];
+    return Object.fromEntries(
+      Object.entries(source[table] ?? {}).filter(([key, row]) =>
+        access === "self"
+          ? key === actor
+          : access === "own-statement"
+          ? row.issuer === actor
+          : true
+      ),
+    );
+  };
+
+  const state = (source: Snapshot, actor: string) =>
+    Object.fromEntries(
+      Object.entries(fixture.tables).map(([table, access]) => {
+        const current = Object.fromEntries(
+          Object.entries(readRows(table, source, actor))
+            .map(([key, row]) => {
+              const visible = { ...row };
+              keys.set(visible, key);
+              return [key, visible];
+            }),
+        );
+        const visible = Object.values(current);
+        const putKey = (key: string, row: Row, when = true) => {
+          if (!when) return;
+          const stamped =
+            access === "own-statement" || access === "public-statement"
+              ? { ...row, issuer: actor }
+              : { ...row };
+          (source[table] ??= {})[key] = stamped;
+        };
+        if (access === "self") {
+          return [table, {
+            get: () => current[actor] ?? null,
+            set: (row: Row) => putKey(actor, row),
+          }];
+        }
+        return [
+          table,
+          Object.assign(visible, {
+            hasKey: (key: string) => Object.hasOwn(current, key),
+            field: (key: string, field: string) =>
+              current[key]?.[field] ?? null,
+            putKey,
+            deleteKey: (key: string, when = true) => {
+              if (when) delete source[table][key];
+            },
+            push: (row: Row) => {
+              const key = JSON.stringify([actor, prototype.requestId()]);
+              putKey(key, row);
+              return visible.length + 1;
+            },
+          }),
+        ];
+      }),
+    );
+
+  return {
+    event(actor: string, verb: string, args: Event, id: string) {
+      const stage = structuredClone(committed);
+      const bound = pattern(state(stage, actor), { viewer: actor })[verb];
+      assert(typeof bound === "function");
+      requestId = id;
+      try {
+        bound(args, { issuer: actor });
+        committed = stage;
+        return true;
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        return false;
+      } finally {
+        requestId = undefined;
+      }
+    },
+    view(actor: string) {
+      return Object.fromEntries(
+        Object.entries(pattern(state(committed, actor), { viewer: actor }))
+          .filter(([, part]) => typeof part !== "function"),
+      );
+    },
+    rows(actor?: string) {
+      return Object.fromEntries(
+        Object.keys(fixture.tables).map((
+          table,
+        ) => [
+          table,
+          actor ? readRows(table, committed, actor) : committed[table] ?? {},
+        ]),
+      );
+    },
+  };
+}
+
+async function check(fixture: Fixture) {
+  const compiled = compilePattern(fromFileUrl(fixture.source));
+  assert(compiled.ok, JSON.stringify(compiled));
+  const plan = compiled.plan;
+  const reference = await plain(fixture);
   const snapshot: Snapshot = {};
 
   async function native(request: Request) {
@@ -103,7 +248,6 @@ async function check(
     const finished = child.output();
     const stdin = child.stdin.getWriter();
     const payload = JSON.stringify({ plan, snapshot, ...request });
-    const encoder = new TextEncoder();
     try {
       await stdin.write(encoder.encode(payload + "\n"));
     } finally {
@@ -111,81 +255,154 @@ async function check(
     }
     const output = await finished;
     assertEquals(output.code, 0);
-    const serialized = new TextDecoder().decode(output.stdout).trimEnd();
+    const serialized = decoder.decode(output.stdout).trimEnd();
     if (wasm) assertEquals(wasmEvaluate(encoder.encode(payload)), serialized);
-    const reply = JSON.parse(serialized) as {
-      ok: boolean;
-      patches: Patch[];
-      snapshot: Snapshot;
-      view: Record<string, number>;
-    };
-    assert(reply.ok === true, JSON.stringify(reply));
-    for (const { table, key, row } of reply.patches) {
-      const rows = snapshot[table] ??= {};
-      if (row === null) delete rows[key];
-      else rows[key] = row;
+    const reply = JSON.parse(serialized) as
+      | {
+        ok: true;
+        patches: Effect[];
+        snapshot: Snapshot;
+        view: Record<string, unknown>;
+      }
+      | { ok: false; error: { code: string; message: string } };
+    if (reply.ok) {
+      for (const { table, key, row } of reply.patches) {
+        const rows = snapshot[table] ??= {};
+        if (row === null) delete rows[key];
+        else rows[key] = row;
+      }
     }
     return reply;
   }
 
-  const plain: Row[] = [];
-  const ordered = (rows: Row[]) =>
-    rows.sort((a, b) => a.text.localeCompare(b.text));
-  const visible = (viewer: string) =>
-    plain.filter(({ issuer }) => !scoped || issuer === viewer);
-  await native({
+  const tables = Object.keys(fixture.tables);
+  const engineRows = (source: Snapshot) =>
+    Object.fromEntries(tables.map((table) => [table, source[table] ?? {}]));
+  const initialized = await native({
     op: "initialize",
     actor: { id: "fixture-owner", role: "owner" },
   });
+  assert(initialized.ok, JSON.stringify(initialized));
+  assertEquals(engineRows(snapshot), reference.rows());
   for (
-    const [index, [id, text]] of [
-      ["ada", "First message"],
-      ["bea", "Second"],
-      ["ada", ""],
-      ["ada", "Third"],
-    ].entries()
+    const [index, [actor, verb, args, givenId]] of fixture.events.entries()
   ) {
-    const rows = visible(id);
-    rows.push = (...drafts) => {
-      for (const { text } of drafts) plain.push({ text, issuer: id });
-      return plain.length;
-    };
-    const handler = pattern({ [table]: rows }, { viewer: id })[verb];
-    assert(typeof handler === "function");
-    handler({ text });
-    await native({
+    const id = givenId ?? `request-${index}`;
+    const expected = reference.event(actor, verb, args, id);
+    const reply = await native({
       op: "event",
-      actor: { id, role: "writer" },
-      id: `fixture-request-${index}`,
+      actor: { id: actor, role: "writer" },
+      id,
       event: verb,
-      args: { text },
+      args,
     });
     assertEquals(
-      ordered(Object.values(snapshot[table] ?? {})),
-      ordered([...plain]),
+      reply.ok,
+      expected,
+      `${fixture.source.pathname} ${verb}: ${JSON.stringify(reply)}`,
     );
+    if (!reply.ok) assertEquals(reply.error.code, "refused");
+    assertEquals(engineRows(snapshot), reference.rows());
     for (const viewer of ["ada", "bea", "cy"]) {
-      const expected = pattern({ [table]: visible(viewer) }, { viewer });
-      const reply = await native({
+      const read = await native({
         op: "read",
         actor: { id: viewer, role: "writer" },
       });
+      assert(read.ok, JSON.stringify(read));
       assertEquals(
-        reply.view,
-        Object.fromEntries(
-          Object.entries(expected).filter(([, field]) =>
-            typeof field !== "function"
-          ),
-        ),
+        read.view,
+        reference.view(viewer),
+        `${fixture.source.pathname} ${viewer}`,
       );
-      assertEquals(
-        ordered(Object.values(reply.snapshot[table] ?? {})),
-        ordered(visible(viewer)),
-      );
+      assertEquals(engineRows(read.snapshot), reference.rows(viewer));
     }
   }
-  console.log(`${file}: compiled and plain evaluation agree for three viewers`);
+  console.log(
+    `${
+      fixture.source.pathname.split("/").at(-1)
+    }: native and plain agree for three viewers`,
+  );
 }
 
-await check("public-message-count", "messages", "send", false);
-await check("private-drafts", "drafts", "save", true);
+const playback = (name: string) =>
+  new URL(`../../../row-patterns/playable/${name}.ts`, import.meta.url);
+const firstMessage = JSON.stringify(["ada", "open"]);
+const firstReply = JSON.stringify(["bea", "reply"]);
+const firstRoom = "00000000-0000-4000-8000-000000000001";
+const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/public-message-count.ts", import.meta.url),
+    tables: { messages: "public-statement" },
+    events: [["ada", "send", { text: "A" }], ["bea", "send", { text: "B" }]],
+  },
+  {
+    source: new URL("./fixtures/private-drafts.ts", import.meta.url),
+    tables: { drafts: "own-statement" },
+    events: [["ada", "save", { text: "A" }], ["bea", "save", { text: "" }], [
+      "bea",
+      "save",
+      { text: "B" },
+    ]],
+  },
+  {
+    source: playback("fabrichat"),
+    tables: { messages: "public-statement" },
+    events: [
+      ["ada", "send", { text: "  " }],
+      ["ada", "send", { text: "  Open thread  " }, "open"],
+      ["bea", "reply", { rootId: "missing", text: "Lost" }],
+      ["bea", "reply", { rootId: firstMessage, text: "Welcome" }, "reply"],
+      ["ada", "reply", { rootId: firstReply, text: "Nested" }],
+    ],
+  },
+  {
+    source: playback("home"),
+    tables: {
+      rooms: "public",
+      profiles: "self",
+      activations: "self",
+      privateRooms: "own-statement",
+    },
+    events: [
+      ["ada", "editProfile", { name: " Ada ", bio: "Hello" }],
+      ["bea", "editProfile", { name: "Bea", bio: "" }],
+      ["ada", "addRoom", { title: "Design" }, firstRoom],
+      ["bea", "activateRoom", { roomId: firstRoom }],
+      ["ada", "activateRoom", { roomId: firstRoom }],
+      ["bea", "activateRoom", { roomId: "general" }],
+    ],
+  },
+  {
+    source: playback("topics"),
+    tables: {
+      numbers: "public",
+      topics: "public-statement",
+      references: "public-statement",
+    },
+    events: [
+      ["ada", "file", { title: "  ", body: "" }],
+      ["ada", "file", { title: " First ", body: "  Text preserved  " }],
+      ["bea", "file", { title: "Second", body: "" }],
+      ["bea", "addReference", { sourceId: "[1]", targetId: "[2]" }],
+      ["ada", "addReference", { sourceId: "[1]", targetId: "[3]" }],
+      ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
+      ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
+    ],
+  },
+  {
+    source: playback("lunch_poll"),
+    tables: { options: "public", roster: "public", votes: "public-statement" },
+    events: [
+      ["ada", "cast", { optionId: "noodles", color: "red" }],
+      ["ada", "join", { name: " Ada " }],
+      ["bea", "join", { name: "Bea" }],
+      ["ada", "cast", { optionId: "noodles", color: "red" }],
+      ["bea", "cast", { optionId: "noodles", color: "yellow" }],
+      ["ada", "cast", { optionId: "noodles", color: "green" }],
+      ["ada", "cast", { optionId: "salad", color: "green" }],
+      ["ada", "cast", { optionId: "noodles", color: "green" }],
+    ],
+  },
+];
+
+for (const fixture of fixtures) await check(fixture);

@@ -26,7 +26,11 @@ fn child_with_fault() {
         return;
     };
     let store = Mutex::new(open(Path::new(&path)));
-    let _ = run_queue(&store, &Subscribers::default(), std::iter::once(filing(2)));
+    let _ = run_queue(
+        &store,
+        &Subscribers::default(),
+        [filing(2), filing(3)].into_iter(),
+    );
     panic!("the requested fault point was not reached");
 }
 
@@ -72,18 +76,41 @@ fn killed_writer_never_reuses_a_reservation_or_publishes_a_partial_batch() {
         let reopened = Mutex::new(open(&path));
         let recovered = durable_state(&path);
         if fault == "durable" {
-            assert_eq!(recovered["revision"], 2);
+            assert_eq!(recovered["revision"], 3);
+            assert_eq!(recovered["receipts"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                recovered["rows"].as_array().unwrap().len(),
+                baseline["rows"].as_array().unwrap().len() + 2
+            );
         } else {
             assert_eq!(recovered, baseline, "half-committed event at {fault}");
         }
-        assert!(run_queue(&reopened, &subscribers, std::iter::once(filing(2)))[0].is_ok());
-        assert!(run_queue(&reopened, &subscribers, std::iter::once(filing(3)))[0].is_ok());
+        let turns = run_queue(
+            &reopened,
+            &subscribers,
+            [filing(2), filing(3), filing(4)].into_iter(),
+        );
+        assert!(
+            turns
+                .iter()
+                .all(|result| result.as_ref().unwrap().status == 200)
+        );
         let store = reopened.lock().unwrap();
-        let last: [u8; 8] = store
-            .db
-            .query_row("SELECT max(ingress) FROM receipts", [], |r| r.get(0))
-            .unwrap();
-        assert!(last > reserved, "ingress reused after {fault}");
-        assert_eq!(durable_state(&path)["revision"], 3);
+        let first_new = if fault == "durable" { 4 } else { 2 };
+        for number in first_new..=4 {
+            let assigned: [u8; 8] = store
+                .db
+                .query_row(
+                    "SELECT ingress FROM receipts WHERE event_id = ?",
+                    [filing(number).id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                assigned > reserved,
+                "filing {number} reused ingress after {fault}"
+            );
+        }
+        assert_eq!(durable_state(&path)["revision"], 4);
     }
 }

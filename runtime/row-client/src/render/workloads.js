@@ -90,12 +90,12 @@ const thread = node("article", cls("message"), [
   ),
   when(slot("opened"), [node("div", cls("thread"), [
     each(slot("replies"), message),
-    within(
+    when(slot("canWrite"), [within(
       slot("reply"),
       form("reply", "Send reply", [
         field("text", "Your reply", 2000, { multi: true, required: true }),
       ], { rootId: slot("rootId") }),
-    ),
+    )]),
   ])]),
 ]);
 const fabriChat = [panel([
@@ -103,44 +103,46 @@ const fabriChat = [panel([
   when(slot("hasMessages"), [
     node("div", cls("messages"), [each(slot("threads"), thread)]),
   ], [empty("Start the conversation.")]),
-  within(
+  when(slot("canWrite"), [within(
     slot("send"),
     form("send", "Send message", [
       field("text", slot("label"), 2000, { multi: true, required: true }),
     ]),
-  ),
+  )]),
 ], "panel chat")];
 
 const room = node("div", cls("room"), [
   text("h3", slot("title")),
   node("div", cls("actions"), [
-    command(slot("selection"), { disabled: slot("locked") }, "activateRoom", {
-      roomId: slot("key"),
-    }),
+    when(slot("canWrite"), [
+      command(slot("selection"), { disabled: slot("locked") }, "activateRoom", {
+        roomId: slot("key"),
+      }),
+    ]),
     text("a", "Open room", { href: slot("link"), class: "action-link" }),
   ]),
 ]);
 const home = [node("div", cls("columns"), [
   panel([
     text("h2", "Your profile"),
-    within(
+    when(slot("canWrite"), [within(
       slot("profile"),
       form("editProfile", "Save profile", [
         field("name", "Name", 80, { required: true }),
         field("bio", "Bio", 500, { multi: true }),
       ]),
-    ),
+    )], [text("p", slot("profileSummary"), cls("meta"))]),
   ]),
   panel([
     text("h2", "Rooms"),
     each(slot("rooms"), room),
     when(slot("emptyRooms"), [empty("No rooms are available.")]),
-    within(
+    when(slot("canWrite"), [within(
       slot("addRoom"),
       form("addRoom", "Create private room", [
         field("title", "Private room name", 80, { required: true }),
       ]),
-    ),
+    )]),
   ]),
 ])];
 
@@ -180,13 +182,23 @@ const topicDetail = panel([
 const topics = [node("div", cls("columns topics"), [
   panel([
     text("h2", "Board"),
+    within(
+      slot("searchForm"),
+      form("searchTopics", "Search", [
+        field("query", "Search topics", 500, { required: true }),
+      ]),
+    ),
+    text("p", slot("searchNotice"), { class: "meta", role: "status" }),
+    when(slot("searching"), [
+      command("Clear search", cls("text-button"), "clearTopicSearch"),
+    ]),
     when(slot("hasTopics"), [each(slot("rows"), topicButton)], [
-      empty("No topics have been filed."),
+      empty(slot("emptyNotice")),
     ]),
   ]),
   node("div", cls("stack"), [
     each(slot("detail"), topicDetail),
-    panel([
+    when(slot("canWrite"), [panel([
       text("h2", "File a topic"),
       within(
         slot("file"),
@@ -195,7 +207,7 @@ const topics = [node("div", cls("columns topics"), [
           field("body", "Description", 4000, { multi: true, required: true }),
         ]),
       ),
-    ]),
+    ])]),
   ]),
 ])];
 
@@ -213,12 +225,12 @@ const formModel = (formKey, saving, fields = {}) => ({
 });
 const choices = [["green", "Like"], ["yellow", "Neutral"], ["red", "Rule out"]];
 
-function lunchModel(view, { saving }) {
+function lunchModel(view, { saving, canWrite }) {
   const ownVotes = new Map(
     view.ownVotes.map(({ optionId, color }) => [optionId, color]),
   );
   return {
-    unjoined: !view.joined,
+    unjoined: !view.joined && canWrite,
     hasOptions: view.ranking.length > 0,
     join: formModel("join", saving),
     rows: view.ranking.map((
@@ -239,7 +251,7 @@ function lunchModel(view, { saving }) {
         style: `vote ${color}`,
         description: `${label} ${title}`,
         selected: ownVotes.get(key) === color,
-        disabled: !view.joined || saving,
+        disabled: !view.joined || saving || !canWrite,
       })),
     })),
   };
@@ -254,7 +266,10 @@ function namedMessage(actor, message) {
   };
 }
 
-function chatModel(view, { saving, room, instance, actor, replyRoot }) {
+function chatModel(
+  view,
+  { saving, room, instance, actor, replyRoot, canWrite },
+) {
   const replies = new Map();
   const roots = [];
   for (const row of view.messages) {
@@ -266,6 +281,7 @@ function chatModel(view, { saving, room, instance, actor, replyRoot }) {
   }
   return {
     room,
+    canWrite,
     hasMessages: roots.length > 0,
     send: formModel(instance ? `send:${instance}` : "send", saving, {
       label: `Message ${room}`,
@@ -276,6 +292,7 @@ function chatModel(view, { saving, room, instance, actor, replyRoot }) {
       return {
         ...base,
         opened: replyRoot === base.key,
+        canWrite,
         replies: rows,
         replyLabel: rows.length
           ? `${rows.length} ${rows.length === 1 ? "reply" : "replies"}`
@@ -288,13 +305,16 @@ function chatModel(view, { saving, room, instance, actor, replyRoot }) {
   };
 }
 
-function homeModel(view, { saving }) {
+function homeModel(view, { saving, canWrite }) {
   const rows = [...view.rooms, ...view.privateRooms];
   return {
+    canWrite,
+    profileSummary: view.profile?.name ?? "No profile has been set.",
     emptyRooms: rows.length === 0,
     rooms: rows.map(({ $key: key, title }) => ({
       key,
       title,
+      canWrite,
       selection: view.activeRoom === key ? "Selected" : "Select",
       locked: view.activeRoom === key || saving,
       link: key === "general"
@@ -306,17 +326,37 @@ function homeModel(view, { saving }) {
   };
 }
 
-function topicModel(view, { saving, selectedTopic }) {
+function topicModel(view, { saving, selectedTopic, canWrite, search }) {
   const all = view.topics.toSorted((left, right) => right.number - left.number);
-  const current = all.find(({ $key }) => $key === selectedTopic) ?? all[0];
+  const matches = search?.hits?.map(({ key, ...hit }) => ({
+    ...hit,
+    $key: key,
+  }));
+  const displayed = matches ?? all;
+  const current = displayed.find(({ $key }) => $key === selectedTopic) ??
+    all.find(({ $key }) => $key === selectedTopic) ?? displayed[0];
+  const searchNotice = search?.error ??
+    (search?.loading
+      ? "Searching…"
+      : matches
+      ? `${matches.length} ${matches.length === 1 ? "match" : "matches"}`
+      : "");
   const item = ({ $key: key, number, title }) => ({
     key,
     label: `#${number} ${title}`,
   });
   const model = {
     file: formModel("file", saving),
-    hasTopics: all.length > 0,
-    rows: all.map((topic) => ({ ...item(topic), selected: topic === current })),
+    searchForm: formModel("topic-search", Boolean(search?.loading)),
+    searching: Boolean(search),
+    searchNotice,
+    canWrite,
+    emptyNotice: search ? "No matching topics." : "No topics have been filed.",
+    hasTopics: displayed.length > 0,
+    rows: displayed.map((topic) => ({
+      ...item(topic),
+      selected: topic === current,
+    })),
     detail: [],
   };
   if (current) {
@@ -334,7 +374,7 @@ function topicModel(view, { saving, selectedTopic }) {
       body: current.body,
       references,
       hasReferences: references.length > 0,
-      canReference: choices.length > 0,
+      canReference: canWrite && choices.length > 0,
       addReference: formModel(`ref:${key}`, saving, { sourceId: key, choices }),
     });
   }

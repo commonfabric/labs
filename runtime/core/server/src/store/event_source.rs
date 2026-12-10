@@ -31,7 +31,13 @@ impl RowSource for EventSource<'_> {
     }
 
     fn scan(&self, relation: &str) -> Result<BTreeMap<String, Map<String, Value>>, String> {
-        let mut stmt = self.tx.prepare_cached("SELECT row_key,body FROM rows WHERE workload=? AND scope=? AND relation=? ORDER BY row_key").map_err(|e|e.to_string())?;
+        let mut stmt = self
+            .tx
+            .prepare_cached(
+                "SELECT row_key,body FROM rows
+             WHERE workload=? AND scope=? AND relation=? ORDER BY row_key",
+            )
+            .map_err(|e| e.to_string())?;
         let mut cursor = stmt
             .query(params![self.workload, self.scope, relation])
             .map_err(|e| e.to_string())?;

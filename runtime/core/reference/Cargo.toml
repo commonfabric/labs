@@ -8,3 +8,4 @@ publish = false
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-oplib = { path = "../oplib" }
 commonfabric-core-verify = { path = "../verify" }
+commonfabric-core-kernel = { path = "../kernel" }

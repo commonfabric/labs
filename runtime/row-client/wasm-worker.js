@@ -33,8 +33,8 @@ function invoke(core, operation, input) {
 
 async function loadEngine() {
   const [wasm, plan] = await Promise.all([
-    fetchAsset("/core.wasm").then((response) => response.arrayBuffer()),
-    fetchAsset("/plans/lunch_poll.json").then((response) => response.text()),
+    fetchAsset("./core.wasm").then((response) => response.arrayBuffer()),
+    fetchAsset("./plans/lunch_poll.json").then((response) => response.text()),
   ]);
   const { instance } = await WebAssembly.instantiate(wasm);
   const core = instance.exports;

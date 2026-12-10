@@ -83,6 +83,13 @@ async function startServer(source: string) {
 }
 
 type Observation = Awaited<ReturnType<typeof exchange>>;
+
+function median(ranked: readonly number[]) {
+  const center = Math.floor(ranked.length / 2);
+  return ranked.length % 2 === 0
+    ? (ranked[center - 1] + ranked[center]) / 2
+    : ranked[center];
+}
 function report(name: string, result: Observation, route: string) {
   if (
     result.route !== route || result.delayed.length !== samples ||
@@ -95,7 +102,7 @@ function report(name: string, result: Observation, route: string) {
     value - result.baseline[index]
   )
     .toSorted((a, b) => a - b);
-  const medianAddedMs = added[Math.ceil(samples / 2) - 1];
+  const medianAddedMs = median(added);
   if (Math.abs(medianAddedMs - transportBudgetMs) > 15) {
     throw new Error(
       `Median added delay ${medianAddedMs} ms is outside 50 ± 15 ms`,
@@ -104,7 +111,7 @@ function report(name: string, result: Observation, route: string) {
   console.log(JSON.stringify({
     floor: name,
     count: samples,
-    medianMs: ranked[Math.ceil(samples / 2) - 1],
+    medianMs: median(ranked),
     p95Ms: ranked[Math.ceil(samples * .95) - 1],
     medianAddedMs,
     samples: result.delayed,

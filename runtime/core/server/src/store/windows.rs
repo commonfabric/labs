@@ -9,7 +9,9 @@ use serde_json::{Map, Value};
 use super::hash;
 use crate::Result;
 
+#[derive(Clone)]
 pub(super) struct WindowRead {
+    pub(super) output: String,
     relation: String,
     index: Option<String>,
     select: String,
@@ -61,6 +63,7 @@ impl WindowRead {
         }
         Some(Self {
             relation: window.table,
+            output: window.output,
             index,
             select,
         })
@@ -97,8 +100,7 @@ mod tests {
     use std::path::Path;
 
     fn board(path: &Path, limit: u32) -> Store {
-        let mut plan: Value =
-            serde_json::from_str(include_str!("../../../workloads/topics/plan.json")).unwrap();
+        let mut plan: Value = serde_json::from_str(crate::TOPICS_PLAN).unwrap();
         plan["view"]["topics"]["limit"] = json!(limit);
         Store::open(
             path,

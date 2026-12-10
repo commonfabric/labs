@@ -44,8 +44,7 @@ fn token(voter: usize) -> String {
 }
 
 fn open(path: &Path) -> Store {
-    let plan =
-        serde_json::from_str(include_str!("../../../workloads/lunch_poll/plan.json")).unwrap();
+    let plan = serde_json::from_str(crate::LUNCH_POLL_PLAN).unwrap();
     let program = Program::load(plan, false, true).unwrap();
     Store::open(path, [(POLL.to_owned(), program)].into()).unwrap()
 }

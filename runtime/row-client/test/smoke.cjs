@@ -2,7 +2,8 @@ const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const port = process.env.ROW_SMOKE_PORT || 17364;
-const url = "http://127.0.0.1:" + port;
+const url =
+  new URL(process.env.ROW_SMOKE_PATH || "/", "http://127.0.0.1:" + port).href;
 const out = process.env.ROW_SMOKE_ARTIFACTS;
 if (out) fs.mkdirSync(out, { recursive: true });
 const source = (page, value) =>
@@ -31,7 +32,7 @@ const first = (page, title) =>
     title,
   );
 const eventMatches = (request, action) =>
-  new URL(request.url()).pathname === "/api/event" &&
+  new URL(request.url()).pathname.endsWith("/api/event") &&
   request.method() === "POST" && request.postDataJSON().action === action;
 
 async function joinConfirmed(page, name) {
@@ -73,7 +74,7 @@ function observeScopedFrames() {
   globalThis.EventSource = class extends BrowserEventSource {
     constructor(url, options) {
       super(url, options);
-      if (new URL(url, location.href).pathname === "/api/subscribe") {
+      if (new URL(url, location.href).pathname.endsWith("/api/subscribe")) {
         globalThis.lastScopedSource = this;
         this.addEventListener("message", ({ data }) => {
           globalThis.scopedFrames.push(JSON.parse(data));
@@ -118,7 +119,7 @@ async function verifySharedProfileBootstrap(browser) {
       [first, second].map(frames),
     );
     const cookieActor = await first.evaluate(async () =>
-      (await (await fetch("/api/session")).json()).actor.id
+      (await (await fetch("api/session")).json()).actor.id
     );
     assert.equal(firstFeed[0].prediction.actor.id, cookieActor);
     assert.equal(secondFeed[0].prediction.actor.id, cookieActor);
@@ -127,6 +128,42 @@ async function verifySharedProfileBootstrap(browser) {
     );
   } finally {
     release();
+    await context.close();
+  }
+}
+
+async function verifyReader(browser) {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    await page.goto(new URL("?plan=topics&role=reader", url).href);
+    await scoped(page);
+    assert.equal(await btn(page, "File topic").count(), 0);
+    await page.getByLabel("Search topics", { exact: true }).fill("collect sug");
+    await btn(page, "Search").click();
+    await page.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
+    assert.deepEqual(await page.locator(".topic-link").allTextContents(), [
+      "#1 Lunch venue shortlist",
+    ]);
+    await open(page, "fabrichat");
+    await page.getByText("Lunch at twelve?", { exact: true }).waitFor();
+    assert.equal(await btn(page, "Send message").count(), 0);
+    await btn(page, "2 replies").click();
+    await page.getByText("Yes, see you there.", { exact: true }).waitFor();
+    assert.equal(await btn(page, "Send reply").count(), 0);
+    await open(page, "home");
+    await page.getByRole("link", { name: "Open room" }).waitFor();
+    assert.equal(await btn(page, "Save profile").count(), 0);
+    assert.equal(await btn(page, "Create private room").count(), 0);
+    await open(page, "lunch_poll");
+    await page.getByRole("heading", { name: "Ranked lunch options" }).waitFor();
+    assert.equal(await btn(page, "Join").count(), 0);
+    assert.equal(await btn(page, "Like Noodles").isDisabled(), true);
+    console.log(
+      "Reader can search and view each workload with write controls unavailable",
+    );
+  } finally {
     await context.close();
   }
 }
@@ -148,7 +185,7 @@ async function verifySharedProfileBootstrap(browser) {
     for (const page of pages) {
       await page.addInitScript(observeScopedFrames);
       page.on("request", (request) => {
-        if (new URL(request.url()).pathname === "/api/view") {
+        if (new URL(request.url()).pathname.endsWith("/api/view")) {
           viewRequests.get(page).push(request.url());
         }
       });
@@ -160,7 +197,7 @@ async function verifySharedProfileBootstrap(browser) {
     const ids = await Promise.all(
       pages.map((p) =>
         p.evaluate(() =>
-          fetch("/api/session").then((r) => r.json()).then((d) => d.actor.id)
+          fetch("api/session").then((r) => r.json()).then((d) => d.actor.id)
         )
       ),
     );
@@ -301,7 +338,7 @@ async function verifySharedProfileBootstrap(browser) {
     await matchesTally(c, "salad", "1 neutral · 0 ruled out");
     assert.equal(
       await c.evaluate(async () =>
-        (await (await fetch("/api/session")).json()).actor.id
+        (await (await fetch("api/session")).json()).actor.id
       ),
       ids[2],
     );
@@ -459,7 +496,7 @@ async function verifySharedProfileBootstrap(browser) {
     await a.getByRole("heading", { name: "Rina room", exact: true }).waitFor();
     await a.getByLabel("Message Rina room").waitFor();
     await a.getByText("Private hello", { exact: true }).waitFor();
-    await b.goto(url + "/" + hash);
+    await b.goto(url + hash);
     await b.locator("#notice.error").waitFor();
     assert.equal(
       await b.getByText("Private hello", { exact: true }).count(),
@@ -499,8 +536,20 @@ async function verifySharedProfileBootstrap(browser) {
       .waitFor();
     await shot(c, "topics");
     console.log("Two topics and reference converge on third browser");
+    await c.getByLabel("Search topics", { exact: true }).fill("collect sug");
+    await btn(c, "Search").click();
+    await c.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
+    assert.deepEqual(await c.locator(".topic-link").allTextContents(), [
+      "#1 Lunch venue shortlist",
+    ]);
+    await btn(c, "Clear search").click();
+    await c.getByRole("button", { name: /Friday team schedule/ }).waitFor();
+    console.log(
+      "Topics search matches an indexed body prefix and restores the board",
+    );
+
     await c.route(
-      (requestUrl) => requestUrl.pathname === "/api/subscribe",
+      (requestUrl) => requestUrl.pathname.endsWith("/api/subscribe"),
       (route) => route.fulfill({ status: 404, body: "Not found" }),
     );
     const beforeLegacy = viewRequests.get(c).length;
@@ -513,6 +562,7 @@ async function verifySharedProfileBootstrap(browser) {
     );
     assert.deepEqual(failures, []);
     await verifySharedProfileBootstrap(browser);
+    await verifyReader(browser);
   } finally {
     await browser.close();
   }

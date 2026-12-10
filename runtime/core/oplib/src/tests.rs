@@ -386,9 +386,151 @@ fn searches_by_code_unit_and_respects_boundaries_for_overlapping_matches() {
         repetitive.index_of(&Text::from(""), 42.0, &mut fuel),
         Ok(Some(4))
     );
+    // ECMAScript clamps negative lastIndexOf positions to zero.
+    let letters = Text::from("abc");
+    for position in [-1.0, -0.5, f64::NEG_INFINITY] {
+        assert_eq!(
+            letters.last_index_of(&Text::from("a"), Some(position), &mut fuel),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            letters.last_index_of(&Text::from("b"), Some(position), &mut fuel),
+            Ok(None)
+        );
+        assert_eq!(
+            letters.last_index_of(&Text::from(""), Some(position), &mut fuel),
+            Ok(Some(0))
+        );
+    }
     let paired = Text::from("\u{10000}");
     let unpaired = Text::from_utf16(&[0xdc00]);
     assert_eq!(paired.index_of(&unpaired, 0.0, &mut fuel), Ok(Some(1)));
     assert_eq!(paired.starts_with(&unpaired, 1.0, &mut fuel), Ok(true));
     assert_eq!(paired.ends_with(&unpaired, None, &mut fuel), Ok(true));
+}
+
+#[test]
+fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
+    use crate::{search, tokenize, vector};
+    let vectors = cases(include_str!("../vectors/search.json"));
+    assert_eq!(vectors.len(), 22);
+    for case in vectors {
+        let input = case["inputs"].as_array().unwrap();
+        let operation = case["operation"].as_str().unwrap();
+        let mut fuel = Fuel::new(1_000_000);
+        fn as_vector(value: &Value, fuel: &mut Fuel) -> Option<vector::Vector> {
+            let values = value.as_array()?.iter().map(number).collect::<Vec<_>>();
+            Some(vector::Vector::new("numbers", &values, fuel).unwrap())
+        }
+        let actual = match operation {
+            "tokenize" => json!(
+                tokenize::tokenize(&text(&input[0]), &mut fuel)
+                    .unwrap()
+                    .into_iter()
+                    .map(|token| json!({
+                        "term": token.term,
+                        "start": number_out(token.start as f64),
+                        "end": number_out(token.end as f64),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+            "searchText" => {
+                let records = input[0].as_array().unwrap();
+                let rows = records
+                    .iter()
+                    .map(|row| row["fields"].as_array().unwrap().iter().map(text).collect())
+                    .collect::<Vec<_>>();
+                let query = text(&input[1]);
+                let options = search::Options {
+                    weights: input[2]["weights"]
+                        .as_array()
+                        .map(|weights| weights.iter().map(number).collect()),
+                    any: input[2]["match"] == "any",
+                    prefix: input[2]["prefix"] == true,
+                };
+                match search::search_text(&rows, &query, &options, &mut fuel) {
+                    Ok(hits) => json!(
+                        hits.into_iter()
+                            .map(|hit| json!({
+                                "row": records[hit.position]["id"],
+                                "score": number_out(hit.score),
+                                "spans": hit.spans.into_iter().map(|span| json!({
+                                    "field": number_out(span.field as f64),
+                                    "start": number_out(span.start as f64),
+                                    "end": number_out(span.end as f64),
+                                })).collect::<Vec<_>>(),
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                    Err(error) => fault(error),
+                }
+            }
+            "nearest" => {
+                let target = as_vector(&input[1], &mut fuel);
+                let metric = if input[2]["metric"] == "euclidean" {
+                    vector::Metric::Euclidean
+                } else {
+                    vector::Metric::Cosine
+                };
+                let mut matches = Vec::new();
+                if let Some(target) = target {
+                    for (position, row) in input[0].as_array().unwrap().iter().enumerate() {
+                        if let Some(values) = as_vector(row, &mut fuel)
+                            && let Some(distance) =
+                                vector::distance(&values, &target, metric, &mut fuel).unwrap()
+                        {
+                            matches.push((position, distance));
+                        }
+                    }
+                }
+                matches.sort_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap());
+                json!(
+                    matches
+                        .into_iter()
+                        .map(|(position, distance)| json!({
+                            "row":number_out(position as f64), "distance":number_out(distance)
+                        }))
+                        .collect::<Vec<_>>()
+                )
+            }
+            "toVector" => {
+                let values = input[0]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(number)
+                    .collect::<Vec<_>>();
+                match vector::Vector::new("numbers", &values, &mut fuel) {
+                    Ok(values) => json!(
+                        values
+                            .components()
+                            .iter()
+                            .map(|value| number_out(f64::from(*value)))
+                            .collect::<Vec<_>>()
+                    ),
+                    Err(error) => fault(error),
+                }
+            }
+            _ => panic!("unknown search fixture {operation}"),
+        };
+        assert_eq!(actual, case["output"], "{operation} with {input:?}");
+    }
+}
+
+#[test]
+fn search_utf8_token_offsets_and_vector_types_are_distinct() {
+    use crate::{tokenize, vector};
+    let mut fuel = Fuel::new(1_000);
+    let tokens = tokenize::utf8("🧪 Café '猫'", &mut fuel).unwrap();
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[0].term, "cafe");
+    assert_eq!((tokens[0].start, tokens[0].end), (3, 7));
+    assert_eq!((tokens[0].start_byte, tokens[0].end_byte), (5, 10));
+    assert_eq!(tokens[1].term, "猫");
+    let a = vector::Vector::new("public", &[1.0], &mut fuel).unwrap();
+    let b = vector::Vector::new("private", &[1.0], &mut fuel).unwrap();
+    assert_eq!(
+        vector::distance(&a, &b, vector::Metric::Euclidean, &mut fuel),
+        Ok(None)
+    );
 }

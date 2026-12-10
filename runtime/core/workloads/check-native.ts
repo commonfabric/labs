@@ -1,5 +1,3 @@
-import { compilePattern } from "@commonfabric/pattern-compiler";
-import { fromFileUrl } from "@std/path";
 // Runs workload meaning checks against the built native evaluator.
 
 import { assert, assertEquals } from "@std/assert";
@@ -25,25 +23,16 @@ type NativeReply = {
   error: { code: string; message: string };
 };
 
-function compiledFabriChat() {
-  const source = new URL(
-    "../../../base/pattern-compiler/fabrichat.ts",
-    import.meta.url,
-  );
-  const result = compilePattern(fromFileUrl(source));
-  assert(result.ok, JSON.stringify(result));
-  return result.plan;
-}
-
 async function open(
   executable: string,
+  server: string,
   workload: Workload,
 ): Promise<WorkloadSession> {
-  const plan = workload === "fabrichat" ? compiledFabriChat() : JSON.parse(
-    await Deno.readTextFile(
-      new URL(`./${workload}/plan.json`, import.meta.url),
-    ),
-  );
+  const printed = await new Deno.Command(server, {
+    args: ["--print-compiled-plan", workload],
+  }).output();
+  assert(printed.success, new TextDecoder().decode(printed.stderr));
+  const plan: unknown = JSON.parse(new TextDecoder().decode(printed.stdout));
   const snapshot = new Map<string, Map<string, Row>>();
 
   async function execute(request: Row) {
@@ -108,10 +97,10 @@ async function open(
 }
 
 if (import.meta.main) {
-  const [executable] = Deno.args;
+  const [executable, server] = Deno.args;
   assert(
-    executable && Deno.args.length === 1,
-    "Pass the native engine executable",
+    executable && server && Deno.args.length === 2,
+    "Pass the native engine and server executables",
   );
   const cases = [
     ["lunch_poll", checkLunchPoll],
@@ -120,7 +109,7 @@ if (import.meta.main) {
     ["topics", checkTopics],
   ] as const;
   for (const [workload, check] of cases) {
-    await check(await open(executable, workload));
+    await check(await open(executable, server, workload));
     console.log(`${workload}: meaning checks passed`);
   }
 }

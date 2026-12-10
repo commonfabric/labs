@@ -8,6 +8,9 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
+from effect_restore import reconcile_effects
+from label_restore import reconcile_labels
+
 
 def connect(path, mode):
     return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True))
@@ -78,6 +81,8 @@ def restore(snapshot, database):
             with connect(Path(temp) / "restored.sqlite", "rwc") as stage:
                 src.backup(stage)
                 with stage:
+                    reconcile_labels(stage, dst, journal, store)
+                    reconcile_effects(stage, dst, journal, store)
                     stage.execute(
                         "UPDATE writer_meta SET generation=?,epoch=?,reserved=? WHERE singleton=1",
                         (generation + 1, epoch, high),

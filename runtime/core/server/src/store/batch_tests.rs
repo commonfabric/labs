@@ -35,7 +35,7 @@ impl Drop for TempDirectory {
 }
 
 pub(super) fn open(path: &Path) -> Store {
-    let plan = serde_json::from_str(include_str!("../../../workloads/topics/plan.json")).unwrap();
+    let plan = serde_json::from_str(crate::TOPICS_PLAN).unwrap();
     let program = Program::load(plan, false, false).unwrap();
     Store::open(path, [(TOPICS.to_owned(), program)].into()).unwrap()
 }

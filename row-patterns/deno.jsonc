@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "jsxImportSource": "@commonfabric/pattern-language"
+  },
+  "tasks": {
+    "test": "echo 'No tests defined.'"
+  }
+}

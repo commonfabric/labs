@@ -95,8 +95,20 @@ impl Writer {
             next: 0,
             end: 0,
         };
+        commonfabric_core_store::labels::journal::install_schema(&writer.journal)
+            .map_err(Failure::internal)?;
+        commonfabric_core_store::labels::journal::checkpoint(db, &mut writer.journal, &writer.id)
+            .map_err(Failure::internal)?;
+        commonfabric_core_store::effects::journal::install_schema(&writer.journal)
+            .map_err(Failure::internal)?;
+        writer.sync_effects(db)?;
         writer.reserve(db)?;
         Ok(writer)
+    }
+
+    pub(super) fn sync_effects(&mut self, db: &Connection) -> Result<()> {
+        commonfabric_core_store::effects::journal::checkpoint(db, &mut self.journal, &self.id)
+            .map_err(Failure::internal)
     }
 
     fn reserve(&mut self, db: &mut Connection) -> Result<()> {

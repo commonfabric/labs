@@ -1,0 +1,1616 @@
+/** Lowers verified source constructs into the local row engine plan format. */
+
+import ts from "typescript";
+import {
+  authoring,
+  authoringImport,
+  prototype,
+  prototypeImport,
+} from "./authoring-modules.ts";
+
+type Scalar = string | number | boolean | null;
+type Expr = Scalar | Expr[] | { [field: string]: Expr };
+type RowQuery = { $: "rows"; table: string; where?: Record<string, Expr> };
+type ScalarField = "string" | "boolean" | "integer";
+type Fields = Record<string, ScalarField>;
+type Table = {
+  fields: Fields;
+  write: "owner" | "writer" | "self" | "issuer";
+  read: "issuer" | "self" | "all";
+};
+type Put = {
+  op: "put";
+  table: string;
+  key: Expr;
+  fields: Record<string, Expr>;
+  when?: Expr;
+};
+type Instruction =
+  | Put
+  | { op: "delete"; table: string; key: Expr; when?: Expr }
+  | { op: "require"; test: Expr }
+  | {
+    op: "if";
+    test: Expr;
+    then: Instruction[];
+    else: Instruction[];
+  };
+export type Plan = {
+  tables: Record<string, Table>;
+  initial: Record<string, Record<string, Record<string, Scalar>>>;
+  events: Record<string, Instruction[]>;
+  view: Record<string, Expr>;
+};
+
+export class Refusal extends Error {
+  constructor(readonly node: ts.Node, code: string, message: string) {
+    super(message);
+    this.name = code;
+  }
+}
+
+function refuse(node: ts.Node, message: string): never {
+  throw new Refusal(node, "Unsupported", message);
+}
+
+type Bindings = Map<
+  ts.Symbol,
+  { kind: "table"; name: string } | { kind: "actor" } | {
+    kind: "item";
+    table: string;
+  } | {
+    kind: "expression";
+    node: ts.Expression;
+  } | { kind: "lowered"; value: Expr }
+>;
+
+function propertyName(node: ts.PropertyName | ts.BindingName): string {
+  if (ts.isIdentifier(node) || ts.isStringLiteral(node)) {
+    if (node.text === "__proto__") {
+      return refuse(node, "Choose a property other than __proto__");
+    }
+    return node.text;
+  }
+  return refuse(node, "Use a static named property");
+}
+
+function object(node: ts.Expression): ts.ObjectLiteralExpression {
+  if (ts.isObjectLiteralExpression(node)) return node;
+  return ts.isParenthesizedExpression(node)
+    ? object(node.expression)
+    : refuse(node, "Use an object literal for this row, binding, or view");
+}
+
+function callback(node: ts.Expression): ts.ArrowFunction {
+  if (
+    ts.isArrowFunction(node) &&
+    !node.modifiers?.some((modifier) =>
+      modifier.kind === ts.SyntaxKind.AsyncKeyword
+    ) &&
+    node.parameters.every((parameter) =>
+      !parameter.initializer && !parameter.dotDotDotToken
+    )
+  ) return node;
+  return refuse(node, "Use an inline arrow function");
+}
+
+export class Lowering {
+  #checker: ts.TypeChecker;
+  #program: ts.Program;
+  #tables: Record<string, Table> = {};
+  #ownedValues = new Set<string>();
+  #helpers = new Map<ts.Symbol, ts.ArrowFunction>();
+  #activeHelpers = new Set<ts.Symbol>();
+  #usedHelpers = new Set<ts.Symbol>();
+
+  constructor(program: ts.Program) {
+    this.#program = program;
+    this.#checker = program.getTypeChecker();
+  }
+
+  #symbol(node: ts.Node): ts.Symbol {
+    return this.#checker.getSymbolAtLocation(node) ??
+      refuse(node, "Resolve this name in the module");
+  }
+
+  #intrinsic(node: ts.Node, name: string, file = authoring): boolean {
+    let symbol = this.#symbol(node);
+    if (symbol.flags & ts.SymbolFlags.Alias) {
+      symbol = this.#checker.getAliasedSymbol(symbol);
+    }
+    return symbol.name === name &&
+      (symbol.declarations ?? []).some((declaration) =>
+        declaration.getSourceFile().fileName === file
+      );
+  }
+
+  #call(node: ts.Expression, name: string): ts.CallExpression {
+    if (
+      !ts.isCallExpression(node) || !ts.isIdentifier(node.expression) ||
+      !this.#intrinsic(node.expression, name) || node.arguments.length !== 1
+    ) {
+      return refuse(
+        node,
+        `Use the authoring ${name} declaration with one callback`,
+      );
+    }
+    return node;
+  }
+
+  module(source: ts.SourceFile): Plan {
+    let root: ts.ExportAssignment | undefined;
+    let seed: ts.Expression | undefined;
+    const handlers = new Map<ts.Symbol, ts.ArrowFunction>();
+    for (const statement of source.statements) {
+      if (ts.isImportDeclaration(statement)) {
+        if (
+          !ts.isStringLiteral(statement.moduleSpecifier) ||
+          ![authoringImport, prototypeImport].includes(
+            statement.moduleSpecifier.text,
+          ) ||
+          !statement.importClause
+        ) {
+          refuse(statement, "Use named imports from the row authoring module");
+        }
+      } else if (
+        ts.isInterfaceDeclaration(statement) ||
+        ts.isTypeAliasDeclaration(statement)
+      ) {
+        continue;
+      } else if (
+        ts.isExportAssignment(statement) && !statement.isExportEquals && !root
+      ) {
+        root = statement;
+      } else if (
+        ts.isVariableStatement(statement) &&
+        statement.declarationList.flags & ts.NodeFlags.Const
+      ) {
+        for (const declaration of statement.declarationList.declarations) {
+          if (!declaration.initializer) {
+            refuse(declaration, "Initialize the handler");
+          }
+          if (this.#isCall(declaration.initializer, "seedRows", prototype)) {
+            if (seed) refuse(declaration, "Declare a single initial row set");
+            seed = declaration.initializer.arguments[0];
+            continue;
+          }
+          if (
+            ts.isArrowFunction(declaration.initializer) &&
+            ts.isIdentifier(declaration.name)
+          ) {
+            const helper = callback(declaration.initializer);
+            if (
+              ts.isBlock(helper.body) ||
+              helper.parameters.some((parameter) =>
+                !ts.isIdentifier(parameter.name)
+              )
+            ) {
+              refuse(
+                helper,
+                "Declare a pure expression helper with named parameters",
+              );
+            }
+            this.#helpers.set(this.#symbol(declaration.name), helper);
+            continue;
+          }
+          const call = this.#call(declaration.initializer, "handler");
+          handlers.set(
+            this.#symbol(declaration.name),
+            callback(call.arguments[0]),
+          );
+        }
+      } else {
+        refuse(
+          statement,
+          "The public row subset accepts types, handlers, and one default pattern",
+        );
+      }
+    }
+    if (!root) return refuse(source, "Export a default pattern");
+    const call = this.#call(root.expression, "pattern");
+    const body = callback(call.arguments[0]);
+    if (!call.typeArguments?.length) {
+      return refuse(call, "Declare the pattern input type");
+    }
+    this.#declarations(call.typeArguments[0]);
+    const bindings = this.#state(body.parameters[0]);
+    const viewer = body.parameters[1];
+    if (viewer) {
+      if (!ts.isObjectBindingPattern(viewer.name)) {
+        refuse(viewer, "Destructure the viewer from pattern context");
+      }
+      for (const item of viewer.name.elements) {
+        if (
+          propertyName(item.propertyName ?? item.name) !== "viewer" ||
+          item.initializer || item.dotDotDotToken || !ts.isIdentifier(item.name)
+        ) {
+          refuse(item, "Only the declared viewer is available");
+        }
+        bindings.set(this.#symbol(item.name), { kind: "actor" });
+      }
+    }
+    const view: [string, Expr][] = [];
+    const events: [string, Instruction[]][] = [];
+    const used = new Set<ts.Symbol>();
+    for (const property of object(this.#result(body, bindings)).properties) {
+      if (
+        !ts.isPropertyAssignment(property) &&
+        !ts.isShorthandPropertyAssignment(property)
+      ) {
+        refuse(property, "Use named view values or bound verbs");
+      }
+      const name = propertyName(property.name);
+      if (name === "$") refuse(property, "Choose a view name other than $");
+      const value = ts.isPropertyAssignment(property)
+        ? property.initializer
+        : property.name;
+      if (
+        ts.isCallExpression(value) && ts.isIdentifier(value.expression) &&
+        handlers.has(this.#symbol(value.expression))
+      ) {
+        const symbol = this.#symbol(value.expression);
+        const handler = handlers.get(symbol)!;
+        if (used.has(symbol)) {
+          refuse(value, "Bind each handler once in this subset");
+        }
+        used.add(symbol);
+        events.push([name, this.#handler(handler, value, bindings)]);
+      } else {
+        view.push([name, this.#expr(value, bindings)]);
+      }
+    }
+    for (const [symbol, handler] of handlers) {
+      if (!used.has(symbol)) {
+        refuse(handler, "Export each declared handler as a bound verb");
+      }
+    }
+    for (const [symbol, helper] of this.#helpers) {
+      if (!this.#usedHelpers.has(symbol)) {
+        refuse(helper, "Remove this unused helper or call it from the pattern");
+      }
+    }
+    return {
+      tables: this.#tables,
+      initial: seed ? this.#seed(seed) : {},
+      events: Object.fromEntries(events),
+      view: Object.fromEntries(view),
+    };
+  }
+
+  #declarations(input: ts.TypeNode) {
+    const type = this.#checker.getTypeFromTypeNode(input);
+    if (
+      type.isUnionOrIntersection() || !(type.flags & ts.TypeFlags.Object) ||
+      this.#checker.getIndexInfosOfType(type).length
+    ) {
+      return refuse(input, "Declare a fixed record of scoped row arrays");
+    }
+    const tables: [string, Table][] = [];
+    for (const symbol of this.#checker.getPropertiesOfType(type)) {
+      const member = symbol.valueDeclaration;
+      if (
+        !member || !ts.isPropertySignature(member) || member.questionToken ||
+        !member.type || !ts.isTypeReferenceNode(member.type) ||
+        !(this.#intrinsic(member.type.typeName, "PerSpace") ||
+          this.#intrinsic(member.type.typeName, "PerUser"))
+      ) {
+        return refuse(
+          member ?? input,
+          "Declare a required PerSpace<Row[]> or PerUser<Row[]> table",
+        );
+      }
+      const collection = member.type.typeArguments?.[0];
+      const value = collection && ts.isTypeReferenceNode(collection) &&
+          this.#intrinsic(collection.typeName, "Writable") &&
+          this.#intrinsic(member.type.typeName, "PerUser")
+        ? collection.typeArguments?.[0]
+        : undefined;
+      const owned =
+        value && ts.isUnionTypeNode(value) && value.types.length === 2 &&
+          value.types.some((item) =>
+            ts.isLiteralTypeNode(item) &&
+            item.literal.kind === ts.SyntaxKind.NullKeyword
+          )
+          ? value.types.find((item) =>
+            !ts.isLiteralTypeNode(item) ||
+            item.literal.kind !== ts.SyntaxKind.NullKeyword
+          )
+          : undefined;
+      if (owned) this.#ownedValues.add(propertyName(member.name));
+      const explicit = collection && ts.isTypeReferenceNode(collection) &&
+          this.#intrinsic(collection.typeName, "LocalRelation", prototype)
+        ? collection
+        : undefined;
+      const element = collection &&
+        (ts.isArrayTypeNode(collection)
+          ? collection.elementType
+          : explicit?.typeArguments?.[0] ?? owned);
+      if (!element) {
+        return refuse(member, "Use a scoped row array or LocalRelation");
+      }
+      const writeNode = explicit?.typeArguments?.[1];
+      const readNode = explicit?.typeArguments?.[2];
+      const write = owned
+        ? "self"
+        : writeNode
+        ? this.#access(writeNode, ["owner", "writer", "self", "issuer"])
+        : "issuer";
+      const read = owned
+        ? "self"
+        : readNode
+        ? this.#access(readNode, ["all", "self", "issuer"])
+        : this.#intrinsic(member.type.typeName, "PerUser")
+        ? "issuer"
+        : "all";
+      if (this.#intrinsic(member.type.typeName, "PerUser") && read === "all") {
+        return refuse(member, "Keep PerUser rows in an actor-scoped relation");
+      }
+      const row = this.#checker.getTypeFromTypeNode(element);
+      if (
+        row.isUnionOrIntersection() || !(row.flags & ts.TypeFlags.Object) ||
+        this.#checker.getIndexInfosOfType(row).length
+      ) {
+        return refuse(element, "Declare a fixed row record");
+      }
+      const statement = row.getProperties().find((field) =>
+        field.name === "issuer"
+      );
+      if (
+        write === "issuer" &&
+        !statement?.declarations?.some((field) =>
+          field.getSourceFile().fileName === authoring &&
+          ts.isInterfaceDeclaration(field.parent) &&
+          this.#intrinsic(field.parent.name, "Statement")
+        )
+      ) {
+        return refuse(
+          element,
+          "Extend Statement for engine-attested rows",
+        );
+      }
+      if (write !== "issuer" && statement) {
+        return refuse(element, "Use issuer access for a Statement");
+      }
+      const fields: [string, ScalarField][] = write === "issuer"
+        ? [["issuer", "string"]]
+        : [];
+      for (const field of row.getProperties()) {
+        if (
+          field === statement ||
+          field.declarations?.every((node) =>
+            node.getSourceFile().fileName === authoring
+          )
+        ) continue;
+        const declaration = field.valueDeclaration;
+        if (
+          !declaration || !ts.isPropertySignature(declaration) ||
+          declaration.questionToken ||
+          !declaration.type
+        ) {
+          return refuse(
+            declaration ?? element,
+            "Declare required scalar fields",
+          );
+        }
+        const kind = declaration.type.kind;
+        const integer = ts.isTypeReferenceNode(declaration.type) &&
+          this.#intrinsic(declaration.type.typeName, "Integer", prototype);
+        if (
+          kind !== ts.SyntaxKind.StringKeyword &&
+          kind !== ts.SyntaxKind.BooleanKeyword && !integer
+        ) {
+          return refuse(
+            declaration.type,
+            "Only required string and boolean fields lower to this IR",
+          );
+        }
+        fields.push([
+          propertyName(declaration.name),
+          integer
+            ? "integer"
+            : kind === ts.SyntaxKind.StringKeyword
+            ? "string"
+            : "boolean",
+        ]);
+      }
+      tables.push([propertyName(member.name), {
+        fields: Object.fromEntries(fields.sort(byName)),
+        write,
+        read,
+      }]);
+    }
+    this.#tables = Object.fromEntries(tables.sort(byName));
+  }
+
+  #access<const Mode extends string>(
+    node: ts.TypeNode,
+    modes: readonly Mode[],
+  ): Mode {
+    if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) {
+      const mode = modes.find((item) =>
+        item === node.literal.getText().slice(1, -1)
+      );
+      if (mode) return mode;
+    }
+    return refuse(node, "Declare a supported literal storage access mode");
+  }
+
+  #seed(node: ts.Expression): Plan["initial"] {
+    const properties = (expression: ts.Expression) =>
+      object(expression).properties.map((item) => {
+        if (!ts.isPropertyAssignment(item)) {
+          return refuse(item, "Write initial values as named literals");
+        }
+        return [propertyName(item.name), item.initializer] as const;
+      });
+    return Object.fromEntries(
+      properties(node).map(([table, rows]) => {
+        if (
+          !Object.hasOwn(this.#tables, table) ||
+          this.#tables[table].write === "issuer"
+        ) {
+          return refuse(rows, "Seed only declared ordinary local rows");
+        }
+        const schema = this.#tables[table].fields;
+        return [
+          table,
+          Object.fromEntries(
+            properties(rows).map(([key, row]) => {
+              const fields = properties(row);
+              if (fields.length !== Object.keys(schema).length || !key) {
+                return refuse(row, "Seed every declared row field");
+              }
+              return [
+                key,
+                Object.fromEntries(fields.map(([field, value]) => {
+                  const item = this.#expr(value, new Map());
+                  if (
+                    !Object.hasOwn(schema, field) ||
+                    schema[field] === "integer" &&
+                      (!ts.isNumericLiteral(value) ||
+                        !Number.isSafeInteger(item)) ||
+                    schema[field] !== "integer" && typeof item !== schema[field]
+                  ) {
+                    return refuse(
+                      value,
+                      "Seed a literal matching its declared field",
+                    );
+                  }
+                  return [field, item as Scalar];
+                })),
+              ];
+            }),
+          ),
+        ];
+      }),
+    );
+  }
+
+  #ownedMethod(node: ts.Expression, bindings: Bindings, method: "get" | "set") {
+    if (
+      !ts.isCallExpression(node) ||
+      !ts.isPropertyAccessExpression(node.expression) ||
+      node.expression.name.text !== method ||
+      !ts.isIdentifier(node.expression.expression) ||
+      this.#checker.getResolvedSignature(node)?.declaration?.getSourceFile()
+          .fileName !== authoring
+    ) {
+      return undefined;
+    }
+    const binding = this.#binding(node.expression.expression, bindings);
+    return binding?.kind === "table" && this.#ownedValues.has(binding.name)
+      ? binding.name
+      : undefined;
+  }
+
+  #relationMethod(node: ts.CallExpression, bindings: Bindings) {
+    if (
+      !ts.isPropertyAccessExpression(node.expression) ||
+      !ts.isIdentifier(node.expression.expression) ||
+      this.#checker.getResolvedSignature(node)?.declaration?.getSourceFile()
+          .fileName !== prototype
+    ) return undefined;
+    const binding = this.#binding(node.expression.expression, bindings);
+    return binding?.kind === "table"
+      ? { table: binding.name, method: node.expression.name.text }
+      : undefined;
+  }
+
+  #state(parameter: ts.ParameterDeclaration | undefined): Bindings {
+    const bindings: Bindings = new Map();
+    if (!parameter) return bindings;
+    if (!ts.isObjectBindingPattern(parameter.name)) {
+      return refuse(parameter, "Destructure named tables from state");
+    }
+    for (const item of parameter.name.elements) {
+      if (
+        item.initializer || item.dotDotDotToken || !ts.isIdentifier(item.name)
+      ) {
+        return refuse(item, "Use a simple destructured table binding");
+      }
+      const name = propertyName(item.propertyName ?? item.name);
+      if (!Object.hasOwn(this.#tables, name)) {
+        return refuse(item, "Bind a declared table");
+      }
+      bindings.set(this.#symbol(item.name), { kind: "table", name });
+    }
+    return bindings;
+  }
+
+  #result(body: ts.ArrowFunction, bindings: Bindings): ts.Expression {
+    if (!ts.isBlock(body.body)) return body.body;
+    const statements = [...body.body.statements];
+    const last = statements.pop();
+    if (!last || !ts.isReturnStatement(last) || !last.expression) {
+      return refuse(body, "Return the view object explicitly");
+    }
+    for (const statement of statements) {
+      if (
+        !ts.isVariableStatement(statement) ||
+        !(statement.declarationList.flags & ts.NodeFlags.Const)
+      ) {
+        refuse(statement, "Use immutable local bindings in derived values");
+      }
+      for (const declaration of statement.declarationList.declarations) {
+        if (!declaration.initializer || !ts.isIdentifier(declaration.name)) {
+          refuse(declaration, "Initialize a named immutable binding");
+        }
+        this.#expr(declaration.initializer, bindings, undefined, {
+          allowRows: true,
+        });
+        bindings.set(this.#symbol(declaration.name), {
+          kind: "expression",
+          node: declaration.initializer,
+        });
+      }
+    }
+    return last.expression;
+  }
+
+  #binding(node: ts.Identifier, bindings: Bindings) {
+    const shorthand = ts.isShorthandPropertyAssignment(node.parent)
+      ? this.#checker.getShorthandAssignmentValueSymbol(node.parent)
+      : undefined;
+    return bindings.get(shorthand ?? this.#symbol(node));
+  }
+
+  #rows(node: ts.Expression, bindings: Bindings): RowQuery | undefined {
+    if (ts.isIdentifier(node)) {
+      const binding = this.#binding(node, bindings);
+      if (binding?.kind === "table") return { $: "rows", table: binding.name };
+      if (binding?.kind === "expression") {
+        return this.#rows(binding.node, bindings);
+      }
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      this.#libraryMethod(node, "filter") && node.arguments.length === 1 &&
+      ts.isIdentifier(node.expression.expression)
+    ) {
+      const table = this.#binding(node.expression.expression, bindings);
+      if (table?.kind !== "table") return undefined;
+      const predicate = callback(node.arguments[0]);
+      const parameter = predicate.parameters[0]?.name;
+      if (
+        !parameter || !ts.isIdentifier(parameter) || ts.isBlock(predicate.body)
+      ) {
+        return refuse(predicate, "Use a row equality predicate");
+      }
+      const terms = splitBinary(
+        predicate.body,
+        ts.SyntaxKind.AmpersandAmpersandToken,
+      );
+      const fields = new Map<string, Expr>();
+      for (const term of terms) {
+        if (
+          !ts.isBinaryExpression(term) ||
+          term.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          !ts.isPropertyAccessExpression(term.left) ||
+          this.#symbol(term.left.expression) !== this.#symbol(parameter)
+        ) {
+          return refuse(
+            term,
+            "Filter with strict equality on declared row fields",
+          );
+        }
+        const field = term.left.name.text;
+        if (
+          !Object.hasOwn(this.#tables[table.name].fields, field) ||
+          fields.has(field)
+        ) {
+          return refuse(term.left, "Filter each declared column once");
+        }
+        fields.set(
+          field,
+          this.#expr(term.right, bindings, undefined, {
+            allowActor: field === "issuer",
+          }),
+        );
+      }
+      return {
+        $: "rows",
+        table: table.name,
+        where: Object.fromEntries(fields),
+      };
+    }
+    return undefined;
+  }
+
+  #isCall<Name extends string>(
+    node: ts.Expression,
+    name: Name,
+    file: string,
+    arity = 1,
+  ): node is ts.CallExpression & { readonly recognizedCallee: Name } {
+    return ts.isCallExpression(node) && !node.questionDotToken &&
+      ts.isIdentifier(node.expression) && node.arguments.length === arity &&
+      this.#intrinsic(node.expression, name, file);
+  }
+
+  #find(
+    node: ts.Expression,
+    bindings: Bindings,
+    event: ts.Symbol | undefined,
+  ): { table: string; key: Expr } | undefined {
+    if (ts.isIdentifier(node)) {
+      const binding = this.#binding(node, bindings);
+      if (binding?.kind === "expression") {
+        return this.#find(binding.node, bindings, event);
+      }
+    }
+    if (
+      !ts.isCallExpression(node) || !this.#libraryMethod(node, "find") ||
+      node.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(node.expression) ||
+      !ts.isIdentifier(node.expression.expression)
+    ) return undefined;
+    const table = this.#binding(node.expression.expression, bindings);
+    if (table?.kind !== "table") return undefined;
+    const find = callback(node.arguments[0]);
+    const parameter = find.parameters[0]?.name;
+    if (
+      !parameter || !ts.isIdentifier(parameter) ||
+      !ts.isBinaryExpression(find.body) ||
+      find.body.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      !this.#isCall(find.body.left, "rowKey", prototype) ||
+      this.#symbol(find.body.left.arguments[0]) !== this.#symbol(parameter)
+    ) {
+      return refuse(find, "Find an existing statement by its opaque row key");
+    }
+    return {
+      table: table.name,
+      key: this.#expr(find.body.right, bindings, event),
+    };
+  }
+
+  #max(node: ts.CallExpression, bindings: Bindings): Expr | undefined {
+    if (
+      !this.#libraryMethod(node, "reduce") ||
+      !ts.isPropertyAccessExpression(node.expression) ||
+      !ts.isIdentifier(node.expression.expression) ||
+      node.arguments.length !== 2
+    ) {
+      return undefined;
+    }
+    const table = this.#binding(node.expression.expression, bindings);
+    if (table?.kind !== "table") return undefined;
+    const fold = callback(node.arguments[0]);
+    const [max, row] = fold.parameters;
+    if (
+      !max || !row || !ts.isIdentifier(max.name) ||
+      !ts.isIdentifier(row.name) ||
+      !ts.isCallExpression(fold.body) ||
+      !this.#libraryMethod(fold.body, "max") ||
+      fold.body.arguments.length !== 2 ||
+      !ts.isPropertyAccessExpression(fold.body.expression) ||
+      !ts.isIdentifier(fold.body.expression.expression) ||
+      fold.body.expression.expression.text !== "Math" ||
+      !this.#program.isSourceFileDefaultLibrary(
+        this.#symbol(fold.body.expression.expression).declarations![0]
+          .getSourceFile(),
+      )
+    ) return refuse(fold, "Reduce integer rows with the standard Math.max");
+    const [left, right] = fold.body.arguments;
+    if (
+      !ts.isIdentifier(left) || this.#symbol(left) !== this.#symbol(max.name) ||
+      !ts.isPropertyAccessExpression(right) ||
+      !ts.isIdentifier(right.expression) ||
+      this.#symbol(right.expression) !== this.#symbol(row.name) ||
+      this.#tables[table.name].fields[right.name.text] !== "integer"
+    ) {
+      return refuse(fold, "Reduce the maximum of one Integer field");
+    }
+    const seed = node.arguments[1];
+    if (
+      !ts.isBinaryExpression(seed) ||
+      seed.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken ||
+      !ts.isNumericLiteral(seed.right) || Number(seed.right.text) !== 0 ||
+      !ts.isPropertyAccessExpression(seed.left) ||
+      !seed.left.questionDotToken ||
+      seed.left.name.text !== right.name.text ||
+      !ts.isElementAccessExpression(seed.left.expression) ||
+      !ts.isIdentifier(seed.left.expression.expression) ||
+      this.#symbol(seed.left.expression.expression) !==
+        this.#symbol(node.expression.expression) ||
+      !ts.isNumericLiteral(seed.left.expression.argumentExpression) ||
+      Number(seed.left.expression.argumentExpression.text) !== 0
+    ) {
+      return refuse(
+        seed,
+        "Seed with the first row's field or zero for an empty table",
+      );
+    }
+    return {
+      $: "max",
+      rows: { $: "rows", table: table.name },
+      field: right.name.text,
+    };
+  }
+
+  #orderedProjection(
+    node: ts.CallExpression,
+    bindings: Bindings,
+  ): Expr | undefined {
+    if (
+      !this.#libraryMethod(node, "map") || node.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(node.expression)
+    ) return undefined;
+    let sorted: ts.Expression = node.expression.expression;
+    let limit: number | undefined;
+    if (
+      ts.isCallExpression(sorted) && this.#libraryMethod(sorted, "slice") &&
+      ts.isPropertyAccessExpression(sorted.expression) &&
+      sorted.arguments.length === 2
+    ) {
+      const [start, end] = sorted.arguments;
+      if (
+        !ts.isNumericLiteral(start) || Number(start.text) !== 0 ||
+        !ts.isNumericLiteral(end) || !Number.isSafeInteger(Number(end.text)) ||
+        Number(end.text) > 0xffff_ffff
+      ) {
+        return refuse(sorted, "Limit sorted rows with .slice(0, integer)");
+      }
+      limit = Number(end.text);
+      sorted = sorted.expression.expression;
+    }
+    if (
+      !ts.isCallExpression(sorted) ||
+      !this.#libraryMethod(sorted, "toSorted") ||
+      sorted.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(sorted.expression)
+    ) return undefined;
+    const query = this.#rows(sorted.expression.expression, bindings);
+    if (!query) return undefined;
+    const sorter = sorted.arguments[0];
+    const sort = ts.isIdentifier(sorter) &&
+        this.#intrinsic(sorter, "compareRowKeys", prototype)
+      ? [{ field: "$key" }]
+      : this.#columns(callback(sorter), this.#tables[query.table].fields);
+    const map = callback(node.arguments[0]);
+    const parameter = map.parameters[0]?.name;
+    if (!parameter || !ts.isIdentifier(parameter) || ts.isBlock(map.body)) {
+      return refuse(map, "Project named fields of the sorted row");
+    }
+    const projected = object(map.body).properties.map((property) => {
+      if (!ts.isPropertyAssignment(property)) {
+        return refuse(property, "Name each projected field");
+      }
+      const field = propertyName(property.name);
+      if (
+        field === "$key" &&
+        this.#isCall(property.initializer, "rowKey", prototype) &&
+        this.#symbol(property.initializer.arguments[0]) ===
+          this.#symbol(parameter)
+      ) {
+        return [field, field];
+      }
+      if (
+        !ts.isPropertyAccessExpression(property.initializer) ||
+        this.#symbol(property.initializer.expression) !==
+          this.#symbol(parameter) ||
+        !Object.hasOwn(
+          this.#tables[query.table].fields,
+          property.initializer.name.text,
+        )
+      ) {
+        return refuse(property, "Project a named field from the sorted row");
+      }
+      return [field, property.initializer.name.text];
+    });
+    const source: Expr = {
+      ...query,
+      project: [...new Set(projected.map(([, field]) => field))],
+      sort,
+      ...(limit !== undefined ? { limit } : {}),
+    };
+    return projected.every(([name, field]) => name === field) ? source : {
+      $: "map",
+      rows: source,
+      value: Object.fromEntries(
+        projected.map(([name, field]) => [name, { $: "item", field }]),
+      ),
+    };
+  }
+
+  #columns(
+    compare: ts.ArrowFunction,
+    fields: Fields,
+    keyTie = true,
+  ): { field: string; desc?: true }[] {
+    const [a, b] = compare.parameters;
+    if (
+      !a || !b || !ts.isIdentifier(a.name) || !ts.isIdentifier(b.name) ||
+      ts.isBlock(compare.body)
+    ) {
+      return refuse(
+        compare,
+        "Use a row comparator followed by stable row keys",
+      );
+    }
+    const aSymbol = this.#symbol(a.name);
+    const bSymbol = this.#symbol(b.name);
+    const columns: { field: string; desc?: true }[] = [];
+    const criteria = splitBinary(compare.body, ts.SyntaxKind.BarBarToken);
+    if (keyTie) {
+      const tail = criteria.pop()!;
+      if (
+        !this.#isCall(tail, "compareRowKeys", prototype, 2) ||
+        this.#symbol(tail.arguments[0]) !== aSymbol ||
+        this.#symbol(tail.arguments[1]) !== bSymbol
+      ) {
+        return refuse(tail, "Use stable row order to break ties");
+      }
+    }
+    for (const part of criteria) {
+      let comparisons: readonly ts.Expression[];
+      let type: ScalarField;
+      if (
+        ts.isBinaryExpression(part) &&
+        part.operatorToken.kind === ts.SyntaxKind.MinusToken
+      ) {
+        comparisons = [part.left, part.right];
+        type = "integer";
+      } else if (this.#isCall(part, "compareText", prototype, 2)) {
+        comparisons = part.arguments;
+        type = "string";
+      } else {
+        return refuse(part, "Compare one declared integer or string column");
+      }
+      const [left, right] = comparisons;
+      if (
+        !ts.isPropertyAccessExpression(left) ||
+        !ts.isPropertyAccessExpression(right) ||
+        left.name.text !== right.name.text ||
+        fields[left.name.text] !== type
+      ) {
+        return refuse(part, "Compare the same declared column on both rows");
+      }
+      const first = this.#symbol(left.expression);
+      const last = this.#symbol(right.expression);
+      if (first === aSymbol && last === bSymbol) {
+        columns.push({ field: left.name.text });
+      } else if (first === bSymbol && last === aSymbol) {
+        columns.push({ field: left.name.text, desc: true });
+      } else {return refuse(
+          part,
+          "Compare the two rows supplied to this comparator",
+        );}
+    }
+    return columns.length ? columns : [{ field: "$key" }];
+  }
+
+  #derivedSort(node: ts.CallExpression, bindings: Bindings): Expr | undefined {
+    if (
+      !this.#libraryMethod(node, "toSorted") ||
+      !ts.isPropertyAccessExpression(node.expression) ||
+      node.arguments.length !== 1 ||
+      !ts.isCallExpression(node.expression.expression)
+    ) return undefined;
+    const map = node.expression.expression;
+    if (
+      !this.#libraryMethod(map, "map") || map.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(map.expression)
+    ) return undefined;
+    const source = this.#rows(map.expression.expression, bindings);
+    if (!source) return undefined;
+    const callbackNode = callback(map.arguments[0]);
+    const parameter = callbackNode.parameters[0]?.name;
+    if (
+      !parameter || !ts.isIdentifier(parameter) || ts.isBlock(callbackNode.body)
+    ) {
+      return refuse(callbackNode, "Project the source row with an expression");
+    }
+    const nested = new Map(bindings).set(this.#symbol(parameter), {
+      kind: "item",
+      table: source.table,
+    });
+    const value = this.#expr(callbackNode.body, nested);
+    if (
+      !value || typeof value !== "object" || Array.isArray(value) ||
+      "$" in value
+    ) {
+      return refuse(callbackNode.body, "Sort a mapped record of named values");
+    }
+    const project = new Set<string>();
+    const visit = (expression: Expr) => {
+      if (!expression || typeof expression !== "object") return;
+      if (
+        !Array.isArray(expression) && expression.$ === "item" &&
+        typeof expression.field === "string"
+      ) project.add(expression.field);
+      for (const child of Object.values(expression)) visit(child);
+    };
+    visit(value);
+    const type = (value: Expr): ScalarField | undefined => {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        if (value.$ === "item" && typeof value.field === "string") {
+          return this.#tables[source.table].fields[value.field];
+        }
+        if (value.$ === "count") return "integer";
+      }
+      return undefined;
+    };
+    const sortable: [string, ScalarField][] = [];
+    for (const [key, expression] of Object.entries(value)) {
+      const kind = type(expression);
+      if (kind) sortable.push([key, kind]);
+    }
+    return {
+      $: "sort",
+      rows: { $: "map", rows: { ...source, project: [...project] }, value },
+      sort: this.#columns(
+        callback(node.arguments[0]),
+        Object.fromEntries(sortable),
+        false,
+      ),
+    };
+  }
+
+  #libraryMethod(call: ts.CallExpression, name: string): boolean {
+    if (
+      !ts.isPropertyAccessExpression(call.expression) ||
+      call.expression.name.text !== name
+    ) {
+      return false;
+    }
+    const declaration = this.#checker.getResolvedSignature(call)?.declaration;
+    return declaration !== undefined &&
+      this.#program.isSourceFileDefaultLibrary(declaration.getSourceFile());
+  }
+
+  #expr(
+    node: ts.Expression,
+    bindings: Bindings,
+    event?: ts.Symbol,
+    { allowRows = false, allowActor = false } = {},
+  ): Expr {
+    if (
+      this.#checker.getTypeAtLocation(node).flags &
+      (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+    ) {
+      return refuse(node, "Use a statically known value");
+    }
+    if (allowRows) {
+      const rows = this.#rows(node, bindings);
+      if (rows) return rows;
+    }
+    if (
+      ts.isNonNullExpression(node) && ts.isCallExpression(node.expression) &&
+      this.#relationMethod(node.expression, bindings)?.method === "field"
+    ) {
+      return this.#expr(node.expression, bindings, event, {
+        allowRows,
+        allowActor,
+      });
+    }
+    if (ts.isParenthesizedExpression(node)) {
+      return this.#expr(node.expression, bindings, event, {
+        allowRows,
+        allowActor,
+      });
+    }
+    if (ts.isStringLiteral(node)) return node.text;
+    if (ts.isNumericLiteral(node) && Number.isSafeInteger(Number(node.text))) {
+      return Number(node.text);
+    }
+    if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (node.kind === ts.SyntaxKind.NullKeyword) return null;
+    if (ts.isIdentifier(node)) {
+      const binding = this.#binding(node, bindings);
+      if (binding?.kind === "actor") {
+        if (!allowActor) {
+          return refuse(node, "Compare viewer identity to a row issuer");
+        }
+        return { $: "actor" };
+      }
+      if (binding?.kind === "lowered") return binding.value;
+      if (binding?.kind === "expression") {
+        return this.#expr(binding.node, bindings, event, {
+          allowRows,
+          allowActor,
+        });
+      }
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+      ts.isPropertyAccessExpression(node.left) && node.left.questionDotToken &&
+      node.right.kind === ts.SyntaxKind.NullKeyword
+    ) {
+      const table = this.#ownedMethod(node.left.expression, bindings, "get");
+      if (
+        table && Object.hasOwn(this.#tables[table].fields, node.left.name.text)
+      ) {
+        return {
+          $: "get",
+          table,
+          key: { $: "actor" },
+          field: node.left.name.text,
+        };
+      }
+    }
+    const owned = this.#ownedMethod(node, bindings, "get");
+    if (owned) {
+      const key = { $: "actor" };
+      return {
+        $: "if",
+        test: { $: "exists", table: owned, key },
+        then: Object.fromEntries(
+          Object.keys(this.#tables[owned].fields).map((
+            field,
+          ) => [field, { $: "get", table: owned, key, field }]),
+        ),
+        else: null,
+      };
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      return Object.fromEntries(node.properties.map((property) => {
+        if (!ts.isPropertyAssignment(property)) {
+          return refuse(property, "Name each record field");
+        }
+        const name = propertyName(property.name);
+        if (name === "$") {
+          return refuse(property, "Choose a record field other than $");
+        }
+        return [name, this.#expr(property.initializer, bindings, event)];
+      }));
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
+      this.#checker.getTypeAtLocation(node.left).flags &
+        ts.TypeFlags.BooleanLike &&
+      this.#checker.getTypeAtLocation(node.right).flags &
+        ts.TypeFlags.BooleanLike
+    ) {
+      return {
+        $: "if",
+        test: this.#expr(node.left, bindings, event),
+        then: true,
+        else: this.#expr(node.right, bindings, event),
+      };
+    }
+    if (
+      this.#isCall(node, "rowKey", prototype) &&
+      ts.isIdentifier(node.arguments[0]) &&
+      this.#binding(node.arguments[0], bindings)?.kind === "item"
+    ) {
+      return { $: "item", field: "$key" };
+    }
+    if (
+      this.#isCall(node, "countBy", prototype, 2) &&
+      ts.isStringLiteral(node.arguments[1])
+    ) {
+      const rows = this.#rows(node.arguments[0], bindings);
+      const field = node.arguments[1].text;
+      if (rows && Object.hasOwn(this.#tables[rows.table].fields, field)) {
+        return { $: "groupCount", rows, field };
+      }
+      return refuse(node, "Count groups by a declared field on visible rows");
+    }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const symbol = this.#symbol(node.expression);
+      const helper = this.#helpers.get(symbol);
+      if (helper && !ts.isBlock(helper.body)) {
+        if (this.#activeHelpers.has(symbol)) {
+          return refuse(node, "Use a non-recursive helper");
+        }
+        if (helper.parameters.length !== node.arguments.length) {
+          return refuse(node, "Supply every named helper argument");
+        }
+        const local: Bindings = new Map();
+        for (const [index, parameter] of helper.parameters.entries()) {
+          local.set(this.#symbol(parameter.name), {
+            kind: "lowered",
+            value: this.#expr(node.arguments[index], bindings, event),
+          });
+        }
+        this.#activeHelpers.add(symbol);
+        this.#usedHelpers.add(symbol);
+        try {
+          return this.#expr(helper.body, local, event);
+        } finally {
+          this.#activeHelpers.delete(symbol);
+        }
+      }
+    }
+    if (ts.isCallExpression(node)) {
+      if (this.#isCall(node, "requestId", prototype, 0)) {
+        if (!event) {
+          return refuse(
+            node,
+            "Request identity is available only in a handler",
+          );
+        }
+        return { $: "eventId" };
+      }
+      if (
+        ts.isIdentifier(node.expression) &&
+        this.#intrinsic(node.expression, "compositeKey", prototype)
+      ) {
+        return {
+          $: "key",
+          parts: node.arguments.map((item) =>
+            this.#expr(item, bindings, event, { allowActor: true })
+          ),
+        };
+      }
+      const method = this.#relationMethod(node, bindings);
+      if (method?.method === "hasKey" && node.arguments.length === 1) {
+        return {
+          $: "exists",
+          table: method.table,
+          key: this.#expr(node.arguments[0], bindings, event, {
+            allowActor: true,
+          }),
+        };
+      }
+      if (
+        method?.method === "field" && node.arguments.length === 2 &&
+        ts.isStringLiteral(node.arguments[1])
+      ) {
+        return {
+          $: "get",
+          table: method.table,
+          key: this.#expr(node.arguments[0], bindings, event, {
+            allowActor: true,
+          }),
+          field: node.arguments[1].text,
+        };
+      }
+      const sorted = this.#derivedSort(node, bindings);
+      if (sorted) return sorted;
+      const projection = this.#orderedProjection(node, bindings);
+      if (projection) return projection;
+      const maximum = this.#max(node, bindings);
+      if (maximum) return maximum;
+      if (
+        this.#libraryMethod(node, "trim") && !node.arguments.length &&
+        ts.isPropertyAccessExpression(node.expression)
+      ) {
+        return {
+          $: "trim",
+          value: this.#expr(node.expression.expression, bindings, event),
+        };
+      }
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      if (
+        event && ts.isIdentifier(node.expression) &&
+        this.#symbol(node.expression) === event
+      ) return { $: "arg", name: node.name.text };
+      const item = ts.isIdentifier(node.expression)
+        ? this.#binding(node.expression, bindings)
+        : undefined;
+      if (
+        item?.kind === "item" &&
+        Object.hasOwn(this.#tables[item.table].fields, node.name.text)
+      ) {
+        return { $: "item", field: node.name.text };
+      }
+      const row = this.#find(node.expression, bindings, event);
+      if (row) {
+        if (!Object.hasOwn(this.#tables[row.table].fields, node.name.text)) {
+          return refuse(node.name, "Read a declared field on this row");
+        }
+        return { $: "get", ...row, field: node.name.text };
+      }
+      if (node.name.text === "length") {
+        const rows = this.#rows(node.expression, bindings);
+        if (rows) return { $: "count", rows };
+      }
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+      ts.isCallExpression(node.left) && ts.isNumericLiteral(node.right) &&
+      Number(node.right.text) === 1
+    ) {
+      const max = this.#max(node.left, bindings);
+      if (max) return { $: "add", left: max, right: 1 };
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+      ts.isNonNullExpression(node.left) &&
+      ts.isCallExpression(node.left.expression) &&
+      ts.isNumericLiteral(node.right) &&
+      Number.isSafeInteger(Number(node.right.text)) &&
+      this.#relationMethod(node.left.expression, bindings)?.method === "field"
+    ) {
+      return {
+        $: "add",
+        left: this.#expr(node.left, bindings, event),
+        right: Number(node.right.text),
+      };
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+      ts.isIdentifier(node.right) && node.right.text === "undefined" &&
+      !this.#symbol(node.right).declarations?.length
+    ) {
+      const row = this.#find(node.left, bindings, event);
+      if (row) return { $: "exists", ...row };
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+    ) {
+      const comparison = {
+        $: "eq",
+        left: this.#expr(node.left, bindings, event, { allowActor: true }),
+        right: this.#expr(node.right, bindings, event, { allowActor: true }),
+      };
+      return node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+        ? comparison
+        : { $: "eq", left: comparison, right: false };
+    }
+    if (
+      ts.isConditionalExpression(node) &&
+      this.#checker.getTypeAtLocation(node.condition).flags &
+        ts.TypeFlags.BooleanLike
+    ) {
+      return {
+        $: "if",
+        test: this.#expr(node.condition, bindings, event),
+        then: this.#expr(node.whenTrue, bindings, event),
+        else: this.#expr(node.whenFalse, bindings, event),
+      };
+    }
+    return refuse(
+      node,
+      `Cannot lower ${ts.SyntaxKind[node.kind]} in the public row subset`,
+    );
+  }
+
+  #handler(
+    body: ts.ArrowFunction,
+    bound: ts.CallExpression,
+    bindings: Bindings,
+  ): Instruction[] {
+    if (
+      bound.arguments.length !== 1 || !ts.isBlock(body.body) ||
+      (body.parameters.length !== 2 && body.parameters.length !== 3) ||
+      !ts.isIdentifier(body.parameters[0].name)
+    ) {
+      return refuse(
+        body,
+        "Bind one append handler with named event and destructured state",
+      );
+    }
+    const state = this.#state(body.parameters[1]);
+    const argument = object(bound.arguments[0]);
+    for (const [symbol, table] of state) {
+      if (table.kind !== "table") return refuse(body, "Bind a declared table");
+      const property = argument.properties.find((item) =>
+        item.name && propertyName(item.name) === table.name
+      );
+      const value = property &&
+        (ts.isPropertyAssignment(property)
+          ? property.initializer
+          : ts.isShorthandPropertyAssignment(property)
+          ? property.name
+          : undefined);
+      if (!value || !ts.isIdentifier(value)) {
+        return refuse(argument, "Bind this handler's table");
+      }
+      const provided = this.#binding(value, bindings);
+      if (provided?.kind !== "table" || provided.name !== table.name) {
+        return refuse(value, "Bind this handler to the same declared table");
+      }
+      state.set(symbol, provided);
+    }
+    if (argument.properties.length !== state.size) {
+      return refuse(
+        argument,
+        "Bind exactly the handler's declared table fields",
+      );
+    }
+    const context = body.parameters[2];
+    if (context) {
+      if (!ts.isObjectBindingPattern(context.name)) {
+        return refuse(context, "Destructure handler context");
+      }
+      for (const item of context.name.elements) {
+        if (
+          !ts.isIdentifier(item.name) || item.initializer || item.dotDotDotToken
+        ) {
+          return refuse(item, "Destructure a named handler context field");
+        }
+        const field = propertyName(item.propertyName ?? item.name);
+        if (field !== "issuer") {
+          return refuse(item, "Only the trusted issuer is supported here");
+        }
+        state.set(this.#symbol(item.name), { kind: "actor" });
+      }
+    }
+    const instructions = this.#steps(
+      body.body,
+      state,
+      this.#symbol(body.parameters[0].name),
+    );
+    checkReadAfterWrite(instructions, new Set(), body);
+    return instructions;
+  }
+
+  #steps(step: ts.Statement, state: Bindings, event: ts.Symbol): Instruction[] {
+    if (ts.isBlock(step)) {
+      const block = new Map(state);
+      const output: Instruction[] = [];
+      for (let i = 0; i < step.statements.length; ++i) {
+        const statement = step.statements[i];
+        if (
+          ts.isVariableStatement(statement) &&
+          statement.declarationList.flags & ts.NodeFlags.Const
+        ) {
+          for (const local of statement.declarationList.declarations) {
+            if (!local.initializer || !ts.isIdentifier(local.name)) {
+              return refuse(local, "Initialize a named immutable binding");
+            }
+            if (!this.#find(local.initializer, block, event)) {
+              this.#expr(local.initializer, block, event);
+            }
+            block.set(this.#symbol(local.name), {
+              kind: "expression",
+              node: local.initializer,
+            });
+          }
+        } else if (
+          ts.isExpressionStatement(statement) &&
+          this.#isCall(statement.expression, "require", prototype)
+        ) {
+          output.push({
+            op: "require",
+            test: this.#expr(statement.expression.arguments[0], block, event),
+          });
+        } else {
+          if (
+            i !== step.statements.length - 1 &&
+            (!ts.isExpressionStatement(statement) ||
+              !ts.isCallExpression(statement.expression) ||
+              this.#relationMethod(statement.expression, block)?.method !==
+                "putKey")
+          ) {
+            return refuse(
+              statement,
+              "Put the single append or branch after the validations",
+            );
+          }
+          for (const instruction of this.#steps(statement, block, event)) {
+            output.push(instruction);
+          }
+        }
+      }
+      return output;
+    }
+    if (ts.isIfStatement(step)) {
+      if (
+        !(this.#checker.getTypeAtLocation(step.expression).flags &
+          ts.TypeFlags.BooleanLike)
+      ) {
+        return refuse(step.expression, "Give the condition a Boolean value");
+      }
+      return [{
+        op: "if",
+        test: this.#expr(step.expression, state, event),
+        then: this.#steps(step.thenStatement, state, event),
+        else: step.elseStatement
+          ? this.#steps(step.elseStatement, state, event)
+          : [],
+      }];
+    }
+    if (ts.isReturnStatement(step) && !step.expression) return [];
+    if (
+      ts.isExpressionStatement(step) && ts.isCallExpression(step.expression)
+    ) {
+      const call = step.expression;
+      const owned = this.#ownedMethod(call, state, "set");
+      if (owned && call.arguments.length === 1) {
+        return [{
+          op: "put",
+          table: owned,
+          key: { $: "actor" },
+          fields: this.#writeFields(
+            call.arguments[0],
+            this.#tables[owned],
+            state,
+            event,
+          ),
+        }];
+      }
+      const target = this.#relationMethod(call, state);
+      if (
+        target?.method === "putKey" &&
+        (call.arguments.length === 2 || call.arguments.length === 3)
+      ) {
+        const [input, row, guard] = call.arguments;
+        const schema = this.#tables[target.table];
+        const fields = this.#writeFields(row, schema, state, event);
+        return [{
+          op: "put",
+          table: target.table,
+          key: this.#expr(input, state, event, { allowActor: true }),
+          fields,
+          ...(guard ? { when: this.#expr(guard, state, event) } : {}),
+        }];
+      }
+      if (
+        target?.method === "deleteKey" &&
+        (call.arguments.length === 1 || call.arguments.length === 2)
+      ) {
+        const [input, guard] = call.arguments;
+        return [{
+          op: "delete",
+          table: target.table,
+          key: this.#expr(input, state, event, { allowActor: true }),
+          ...(guard ? { when: this.#expr(guard, state, event) } : {}),
+        }];
+      }
+    }
+    if (
+      !ts.isExpressionStatement(step) ||
+      !ts.isCallExpression(step.expression) ||
+      !ts.isPropertyAccessExpression(step.expression.expression) ||
+      !ts.isIdentifier(step.expression.expression.expression) ||
+      step.expression.arguments.length !== 1
+    ) return refuse(step, "Append one new Statement using collection.push");
+    const append = step.expression;
+    const access = append.expression as ts.PropertyAccessExpression;
+    const collection = this.#binding(access.expression as ts.Identifier, state);
+    const declaration = this.#checker.getResolvedSignature(append)?.declaration;
+    if (
+      access.name.text !== "push" || collection?.kind !== "table" ||
+      declaration?.getSourceFile().fileName !== authoring
+    ) {
+      return refuse(step, "Use the authoring collection's push method");
+    }
+    const fields = this.#writeFields(
+      append.arguments[0],
+      this.#tables[collection.name],
+      state,
+      event,
+    );
+    const key = { $: "key", parts: [{ $: "actor" }, { $: "eventId" }] };
+    return [{
+      op: "require",
+      test: {
+        $: "eq",
+        left: { $: "exists", table: collection.name, key },
+        right: false,
+      },
+    }, {
+      op: "put",
+      table: collection.name,
+      key,
+      fields,
+    }];
+  }
+
+  #writeFields(
+    row: ts.Expression,
+    schema: Table,
+    state: Bindings,
+    event: ts.Symbol,
+  ) {
+    const values = object(row);
+    const fields: [string, Expr][] = [];
+    for (const field of values.properties) {
+      if (!ts.isPropertyAssignment(field)) {
+        return refuse(field, "Specify each new row field");
+      }
+      const name = propertyName(field.name);
+      if (
+        name === "issuer" && schema.write === "issuer" ||
+        !Object.hasOwn(schema.fields, name)
+      ) {
+        return refuse(
+          field,
+          "Only write declared fields. The engine assigns issuer",
+        );
+      }
+      fields.push([name, this.#expr(field.initializer, state, event)]);
+    }
+    if (
+      Object.keys(schema.fields).length !==
+        fields.length + Number(schema.write === "issuer") ||
+      new Set(fields.map(([name]) => name)).size !== fields.length
+    ) {
+      return refuse(values, "Initialize each declared field once");
+    }
+    return Object.fromEntries(fields.sort(byName));
+  }
+}
+
+function byName(
+  left: readonly [string, unknown],
+  right: readonly [string, unknown],
+): number {
+  return left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0;
+}
+
+function splitBinary(
+  node: ts.Expression,
+  operator: ts.SyntaxKind,
+): ts.Expression[] {
+  if (ts.isParenthesizedExpression(node)) {
+    return splitBinary(node.expression, operator);
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === operator) {
+    return [
+      ...splitBinary(node.left, operator),
+      ...splitBinary(node.right, operator),
+    ];
+  }
+  return [node];
+}
+
+function checkReadAfterWrite(
+  instructions: readonly Instruction[],
+  written: Set<string>,
+  node: ts.Node,
+) {
+  // The prototype evaluates expression trees at each mutation. A captured read
+  // may need a local slot to keep its JavaScript value across an earlier write.
+  const visit = (expression: Expr) => {
+    if (!expression || typeof expression !== "object") return;
+    if (
+      !Array.isArray(expression) &&
+      (expression.$ === "rows" || expression.$ === "get" ||
+        expression.$ === "exists") &&
+      typeof expression.table === "string" && written.has(expression.table)
+    ) {
+      refuse(
+        node,
+        "Keep a read and a preceding write to the same table in separate handlers until local slots are supported",
+      );
+    }
+    for (const value of Object.values(expression)) visit(value);
+  };
+  for (const instruction of instructions) {
+    switch (instruction.op) {
+      case "require":
+        visit(instruction.test);
+        break;
+      case "put":
+        visit(instruction.fields);
+        visit(instruction.key);
+        if (instruction.when !== undefined) visit(instruction.when);
+        written.add(instruction.table);
+        break;
+      case "delete":
+        visit(instruction.key);
+        if (instruction.when !== undefined) visit(instruction.when);
+        written.add(instruction.table);
+        break;
+      case "if":
+        visit(instruction.test);
+        checkReadAfterWrite(instruction.then, new Set(written), node);
+        checkReadAfterWrite(instruction.else, new Set(written), node);
+        break;
+    }
+  }
+}

@@ -39,7 +39,7 @@ needs L.3, and L.9 needs L.8.
   [Data model](../../specs/compiled-row-runtime/05-data-model.md):
   collections, state owned by a row, where a value comes from. The lessons
   the Pattern language module's failure table cites.
-- **Files owned.** `base/pattern-language/survey/`, one directory per
+- **Files owned.** `row-patterns/survey/`, one directory per
   pattern, with the source and a `NEEDS.md`. They are here as the
   language's fixtures, outside `patterns/`, because `deno task cfcheck`
   compiles every source file under `patterns/` with today's compiler.

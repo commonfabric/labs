@@ -2,13 +2,13 @@ use super::{Result, measure};
 use rusqlite::{Connection, params};
 use std::{cmp::Ordering, collections::BinaryHeap, path::Path};
 
-const DIMENSIONS: usize = 768;
-const PER_POLICY: usize = 50_000;
-const RETURNED: usize = 20;
+pub(super) const DIMENSIONS: usize = 768;
+pub(super) const PER_POLICY: usize = 50_000;
+pub(super) const RETURNED: usize = 20;
 
 #[derive(PartialEq)]
-struct Neighbor {
-    distance: f64,
+pub(super) struct Neighbor {
+    pub(super) distance: f64,
     id: usize,
 }
 impl Eq for Neighbor {}
@@ -25,7 +25,7 @@ impl Ord for Neighbor {
     }
 }
 
-fn distance(values: impl Iterator<Item = f32>, target: &[f32; DIMENSIONS]) -> f64 {
+pub(super) fn distance(values: impl Iterator<Item = f32>, target: &[f32; DIMENSIONS]) -> f64 {
     let mut lanes = [0.0; 8];
     for (index, (value, desired)) in values.zip(target).enumerate() {
         let delta = f64::from(value) - f64::from(*desired);
@@ -35,7 +35,7 @@ fn distance(values: impl Iterator<Item = f32>, target: &[f32; DIMENSIONS]) -> f6
     (((a + b) + (c + d)) + ((e + f) + (g + h))).sqrt()
 }
 
-fn keep(heap: &mut BinaryHeap<Neighbor>, id: usize, distance: f64) {
+pub(super) fn keep(heap: &mut BinaryHeap<Neighbor>, id: usize, distance: f64) {
     let candidate = Neighbor { id, distance };
     if heap.len() < RETURNED {
         heap.push(candidate);
@@ -46,11 +46,11 @@ fn keep(heap: &mut BinaryHeap<Neighbor>, id: usize, distance: f64) {
     }
 }
 
-fn target(sample: usize) -> [f32; DIMENSIONS] {
+pub(super) fn target(sample: usize) -> [f32; DIMENSIONS] {
     [((sample * 43 + 17) % PER_POLICY) as f32; DIMENSIONS]
 }
 
-fn verify(sample: usize, actual: Vec<Neighbor>) {
+pub(super) fn verify(sample: usize, actual: Vec<Neighbor>) {
     // Every vector component equals its ID, so the reference can expand from the target.
     let center = target(sample)[0] as usize;
     let first = center.saturating_sub(RETURNED);

@@ -1,16 +1,12 @@
 //! Bounded admission of socket events to the SQLite writer.
 
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-    thread,
-};
-use tokio::sync::{mpsc, oneshot};
+use std::{collections::VecDeque, sync::Arc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::{
     Event, Failure, Result, Subscribers,
+    directory::Space,
     store::{Store, Turn},
-    with_store_lock,
 };
 
 // HTTP bodies are capped at 32 KiB, bounding a drain to 4 MiB of wire input.
@@ -28,16 +24,38 @@ pub(crate) struct Sequencer(mpsc::Sender<Admission>);
 
 impl Sequencer {
     pub(crate) fn start(
-        db: Arc<Mutex<Store>>,
+        db: Arc<Space>,
         subscribers: Arc<Subscribers>,
-    ) -> std::io::Result<Self> {
-        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        thread::Builder::new()
-            .name("row-sequencer".into())
-            .spawn(move || {
-                run(receiver, &db, &subscribers);
-            })?;
-        Ok(Self(sender))
+        workers: Arc<Semaphore>,
+    ) -> Self {
+        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        tokio::spawn(async move {
+            while let Some(first) = receiver.recv().await {
+                let Ok(permit) = workers.clone().acquire_owned().await else {
+                    break;
+                };
+                let mut batch = VecDeque::from([first]);
+                while batch.len() < MAX_BATCH {
+                    let Ok(next) = receiver.try_recv() else { break };
+                    batch.push_back(next);
+                }
+                let store = db.clone();
+                let changes = subscribers.clone();
+                // Only this task owns the receiver. It joins the fair semaphore
+                // queue again after each turn without retaining a worker.
+                let joined = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    drain(batch, &changes, |batch, count| {
+                        store.with(|s| submit_prefix(s, batch, count))
+                    });
+                })
+                .await;
+                if let Err(e) = joined {
+                    Failure::internal(e);
+                }
+            }
+        });
+        Self(sender)
     }
 
     pub(crate) async fn submit(&self, token: Option<String>, event: Event) -> Result<Turn> {
@@ -58,9 +76,10 @@ impl Sequencer {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run(
     mut receiver: mpsc::Receiver<Admission>,
-    db: &Mutex<Store>,
+    db: &std::sync::Mutex<Store>,
     subscribers: &Subscribers,
 ) {
     let mut arrivals = VecDeque::with_capacity(MAX_BATCH);
@@ -71,33 +90,50 @@ pub(crate) fn run(
             arrivals.push_back(next);
         }
 
-        while !arrivals.is_empty() {
-            let batch = arrivals.make_contiguous();
-            let mut count = 1;
-            let result = with_store_lock(db, |store| {
-                count += batch[1..]
+        drain(
+            std::mem::take(&mut arrivals),
+            subscribers,
+            |batch, count| crate::with_store_lock(db, |store| submit_prefix(store, batch, count)),
+        );
+    }
+}
+
+fn submit_prefix(
+    store: &mut Store,
+    batch: &[Admission],
+    count: &mut usize,
+) -> Result<Vec<Result<Turn>>> {
+    *count += batch[1..]
+        .iter()
+        .take_while(|next| store.same_space(&batch[0], next))
+        .count();
+    store.submit(&batch[..*count])
+}
+
+fn drain(
+    mut arrivals: VecDeque<Admission>,
+    subscribers: &Subscribers,
+    mut submit: impl FnMut(&[Admission], &mut usize) -> Result<Vec<Result<Turn>>>,
+) {
+    while !arrivals.is_empty() {
+        let mut count = 1;
+        let result = submit(arrivals.make_contiguous(), &mut count);
+        match result {
+            Ok(outcomes) => {
+                if let Some(change) = outcomes
                     .iter()
-                    .take_while(|next| store.same_space(&batch[0], next))
-                    .count();
-                store.submit(&batch[..count])
-            });
-            match result {
-                Ok(outcomes) => {
-                    if let Some(change) = outcomes
-                        .iter()
-                        .filter_map(|outcome| outcome.as_ref().ok()?.change.as_ref())
-                        .next()
-                    {
-                        subscribers.publish(change.clone());
-                    }
-                    for (admission, outcome) in arrivals.drain(..count).zip(outcomes) {
-                        let _ = admission.reply.send(outcome);
-                    }
+                    .filter_map(|outcome| outcome.as_ref().ok()?.change.as_ref())
+                    .next()
+                {
+                    subscribers.publish(change.clone());
                 }
-                Err(error) => {
-                    for admission in arrivals.drain(..count) {
-                        let _ = admission.reply.send(Err(error.clone()));
-                    }
+                for (admission, outcome) in arrivals.drain(..count).zip(outcomes) {
+                    let _ = admission.reply.send(outcome);
+                }
+            }
+            Err(error) => {
+                for admission in arrivals.drain(..count) {
+                    let _ = admission.reply.send(Err(error.clone()));
                 }
             }
         }

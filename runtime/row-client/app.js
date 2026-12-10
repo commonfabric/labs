@@ -90,7 +90,7 @@ function acceptView(name, room, revision, { view, prediction }) {
 }
 
 async function refresh(name, room, expectedSubscription) {
-  const result = await request(`/api/view?${scope(name, room)}`);
+  const result = await request(`api/view?${scope(name, room)}`);
   if (!expectedSubscription || subscription === expectedSubscription) {
     acceptView(name, room, result.revision, result);
   }
@@ -204,7 +204,7 @@ function openLegacy(current) {
       if (subscription === current) scopedError(name, room, error);
     });
   // Older hosts provide invalidation hints; the scoped endpoint normally owns refreshes.
-  const events = new EventSource("/api/changes");
+  const events = new EventSource("api/changes");
   current.events = events;
   events.onopen = () => {
     if (subscription !== current) return;
@@ -225,7 +225,7 @@ function openLegacy(current) {
 function subscribe(name, room, recovered = false) {
   subscription?.events?.close();
   status("Connecting…");
-  const events = new EventSource(`/api/subscribe?${scope(name, room)}`);
+  const events = new EventSource(`api/subscribe?${scope(name, room)}`);
   const current = { events, name, room };
   subscription = current;
   let base;
@@ -294,7 +294,7 @@ function subscribe(name, room, recovered = false) {
 function predict(id, action, args, state) {
   if (!state.prediction || !globalThis.Worker) return;
   if (!worker) {
-    worker = new Worker("/wasm-worker.js", { type: "module" });
+    worker = new Worker("./wasm-worker.js", { type: "module" });
     worker.onerror = () => {
       worker.terminate();
       worker = undefined;
@@ -316,6 +316,7 @@ function predict(id, action, args, state) {
 }
 
 function mutate(action, args, key, afterSave) {
+  if (actor?.role !== "writer") return;
   const name = workload;
   const room = instance;
   const state = record(name, room);
@@ -346,7 +347,7 @@ function mutate(action, args, key, afterSave) {
     }
     let receipt;
     try {
-      receipt = await request("/api/event", {
+      receipt = await request("api/event", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(event),
@@ -391,6 +392,30 @@ function roomLabel() {
     : "General";
 }
 
+function clearTopicSearch() {
+  const state = record("topics");
+  state.search = undefined;
+  drafts.delete("topic-search");
+  selectedTopic = undefined;
+  if (workload === "topics") render();
+}
+
+async function searchTopics(query) {
+  const state = record("topics");
+  const pending = { loading: true };
+  state.search = pending;
+  selectedTopic = undefined;
+  render();
+  const params = new URLSearchParams({ query, prefix: "true" });
+  try {
+    const result = await request(`api/search?${params}`);
+    if (state.search === pending) state.search = { hits: result.hits };
+  } catch (error) {
+    if (state.search === pending) state.search = { error: error.message };
+  }
+  if (workload === "topics") render();
+}
+
 const templateHost = {
   getDraft(key, field) {
     return drafts.get(key)?.[field];
@@ -407,6 +432,10 @@ const templateHost = {
     if (verb === "toggleReply") {
       replyRoot = replyRoot === args.row ? undefined : args.row;
       render();
+    } else if (verb === "searchTopics") {
+      void searchTopics(args.query);
+    } else if (verb === "clearTopicSearch") {
+      clearTopicSearch();
     } else if (verb === "openTopic") {
       selectedTopic = args.row;
       render();
@@ -415,11 +444,7 @@ const templateHost = {
         verb,
         args,
         key,
-        verb === "file"
-          ? () => {
-            selectedTopic = undefined;
-          }
-          : undefined,
+        verb === "file" ? clearTopicSearch : undefined,
       );
     }
   },
@@ -437,6 +462,8 @@ function render() {
   const signature = [
     view,
     saving,
+    actor?.role,
+    state.search,
     room,
     replyRoot,
     selectedTopic,
@@ -450,6 +477,8 @@ function render() {
     room,
     instance,
     actor: actor?.id,
+    canWrite: actor?.role === "writer",
+    search: state.search,
     replyRoot,
     selectedTopic,
   });
@@ -504,7 +533,9 @@ function route() {
 }
 
 function openSession() {
-  const read = () => request("/api/session");
+  const requested = new URLSearchParams(location.search).get("role");
+  const read = () =>
+    request(requested === "reader" ? "api/session?role=reader" : "api/session");
   // First visits in this profile share the session cookie across tabs.
   return navigator.locks
     ? navigator.locks.request("commonfabric-row-session", read)

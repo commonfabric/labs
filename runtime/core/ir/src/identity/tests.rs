@@ -211,7 +211,13 @@ fn accepts_only_the_new_exact_text_form() {
     ] {
         assert_eq!(invalid.parse::<Id>(), Err(InvalidId), "{invalid}");
     }
-    for invalid in ["zQmYwAPJzv5CZsnAzt8auVZRnGi2CzFfdfB9DA", "~injected-cell"] {
+    for invalid in [
+        "fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "of:fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "computed:fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "zQmYwAPJzv5CZsnAzt8auVZRnGi2CzFfdfB9DA",
+        "~injected-cell",
+    ] {
         assert_eq!(invalid.parse::<Id>(), Err(InvalidId), "{invalid}");
     }
 }

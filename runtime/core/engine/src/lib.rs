@@ -454,6 +454,8 @@ impl Mutation {
             .filter(|key| !key.is_empty())
             .ok_or_else(|| failure("invalid_value", "A row key must be a nonempty string"))?;
         let schema = table(&plan.tables, name)?;
+        let address = (name.clone(), key.to_owned());
+        let first_write = !touched.contains_key(&address);
         let stored = context.row(name, key)?;
         let existing = stored.as_deref();
         if !schema.allows_write(actor, key, existing) {
@@ -478,10 +480,10 @@ impl Mutation {
             None
         };
         if existing != row.as_ref() {
-            let previous = existing.cloned();
-            touched
-                .entry((name.clone(), key.to_owned()))
-                .or_insert(previous);
+            if first_write {
+                let previous = existing.cloned();
+                touched.insert(address, previous);
+            }
             set_row(snapshot, name, key, row);
         }
         Ok(())

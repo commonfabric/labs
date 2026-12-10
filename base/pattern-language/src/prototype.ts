@@ -1,18 +1,56 @@
 /** Compatibility primitives for compiling the existing local row workload wire shape. */
 
-import type { Statement } from "./authoring.ts";
+import type { Principal, Statement } from "./authoring.ts";
 
 /** Integer validated by the prototype row engine at the storage boundary. */
 export type Integer = number;
 
 /** Reads the existing opaque wire key of a verified local statement. */
-export declare function rowKey(row: Statement): string;
+export declare function rowKey(row: object): string;
 
 /** Compares two existing statement keys in the prototype's stable row order. */
 export declare function compareRowKeys(
-  left: Statement,
-  right: Statement,
+  left: object,
+  right: object,
 ): number;
 
 /** Refuses the event without applying any row edits when a condition fails. */
 export declare function require(condition: boolean): asserts condition;
+
+/** A key from a verified local row or the existing workload's key contract. */
+export type LocalKey = string | Principal;
+
+/** Builds a composite key for a legacy workload whose wire IDs already use it. */
+export declare function compositeKey(
+  ...parts: (string | Integer | Principal)[]
+): LocalKey;
+
+/** Compares strings in the local engine's locale-independent order. */
+export declare function compareText(left: string, right: string): number;
+
+type RowValue<Row> = Row extends Statement ? Omit<Row, keyof Statement> : Row;
+
+/** A row array with the existing workload's indexed read and write surfaces. */
+export type LocalRelation<
+  Row extends object,
+  Write extends "owner" | "writer" | "self" | "issuer",
+  Read extends "all" | "self" | "issuer" = "all",
+> = Row[] & {
+  readonly storageAccess?: [Write, Read];
+  hasKey(key: LocalKey): boolean;
+  field<Field extends keyof Row>(key: LocalKey, name: Field): Row[Field] | null;
+  putKey(key: LocalKey, row: RowValue<Row>, when?: boolean): void;
+  deleteKey(key: LocalKey, when?: boolean): void;
+};
+
+/** Declares deterministic initial records for a local synthetic workload. */
+export declare function seedRows<Seed extends object>(rows: Seed): Seed;
+
+/** Reads the locally bound request identifier inside a compiled handler. */
+export declare function requestId(): string;
+
+/** Counts occurrences by one scalar field of visible local rows. */
+export declare function countBy<Row extends object, Field extends keyof Row>(
+  rows: readonly Row[],
+  field: Field,
+): { key: Row[Field]; count: Integer }[];

@@ -1,3 +1,6 @@
+#[cfg(feature = "sqlite-vec-floor")]
+mod indexed_vector;
+mod text;
 mod vector;
 
 use commonfabric_core_floors::event;
@@ -54,7 +57,7 @@ fn measure_batch<T>(
     println!(
         "{}",
         json!({
-            "floor":floor,"count":samples,"operationsPerSample":operations,"medianMs":rank[samples.div_ceil(2)-1],
+            "floor":floor,"count":samples,"operationsPerSample":operations,"medianMs":(rank[(samples-1)/2]+rank[samples/2])/2.0,
             "p95Ms":rank[(samples*95).div_ceil(100)-1],"samples":raw,"endpoint":detail,
             "eligibility":"local diagnostic; no reference-hardware or stable-media validation"
         })
@@ -298,38 +301,40 @@ fn native_reads(samples: usize, scratch: &Path) -> Result<()> {
     let stores = (0..100)
         .map(|space| (0..100).map(|id| (space + id) % 32).collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    measure(
-        "F13",
-        samples,
-        "100 array lookups sharded across ten threads with label checks",
-        |sample| {
-            thread::scope(|scope| {
-                let memo = &memo;
-                stores
-                    .chunks(10)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .filter(|storage| memo[storage[sample % 100]])
-                                .count()
+    for (fanout, floor) in [(100, "F13"), (20, "F13-20")] {
+        measure(
+            floor,
+            samples,
+            &format!("{fanout} array lookups across worker threads with label checks"),
+            |sample| {
+                thread::scope(|scope| {
+                    let memo = &memo;
+                    stores[..fanout]
+                        .chunks(10)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .filter(|storage| memo[storage[sample % 100]])
+                                    .count()
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|worker| worker.join().unwrap())
-                    .sum::<usize>()
-            })
-        },
-        |sample, actual| {
-            assert_eq!(
-                actual,
-                (0..100)
-                    .filter(|space| (space + sample % 100) % 32 % 3 == 0)
-                    .count()
-            );
-        },
-    );
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|worker| worker.join().unwrap())
+                        .sum::<usize>()
+                })
+            },
+            |sample, actual| {
+                assert_eq!(
+                    actual,
+                    (0..fanout)
+                        .filter(|space| (space + sample % 100) % 32 % 3 == 0)
+                        .count()
+                );
+            },
+        );
+    }
     measure(
         "F14",
         samples,
@@ -405,23 +410,27 @@ fn file_floors(samples: usize, scratch: &Path) -> Result<()> {
         |sample| open(&files[0], sample % 100),
         |sample, actual| assert_eq!(actual, (sample % 100) * 3),
     );
-    measure(
-        "F9-parallel",
-        samples,
-        "Open 100 closed SQLite files on concurrent threads and read one indexed key per file; OS cache residency uncontrolled",
-        |sample| {
-            thread::scope(|scope| {
-                files
-                    .iter()
-                    .map(|file| scope.spawn(move || open(file, sample % 100)))
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|worker| worker.join().unwrap())
-                    .sum::<usize>()
-            })
-        },
-        |sample, actual| assert_eq!(actual, 100 * (sample % 100) * 3),
-    );
+    for (fanout, floor) in [(100, "F9-parallel"), (20, "F9-parallel-20")] {
+        measure(
+            floor,
+            samples,
+            &format!(
+                "Open {fanout} closed SQLite files on concurrent threads and read one indexed key per file; OS cache residency uncontrolled"
+            ),
+            |sample| {
+                thread::scope(|scope| {
+                    files[..fanout]
+                        .iter()
+                        .map(|file| scope.spawn(move || open(file, sample % 100)))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|worker| worker.join().unwrap())
+                        .sum::<usize>()
+                })
+            },
+            |sample, actual| assert_eq!(actual, fanout * (sample % 100) * 3),
+        );
+    }
     Ok(())
 }
 
@@ -440,6 +449,9 @@ pub(super) fn run() -> Result<()> {
     fs::create_dir(&scratch.0)?;
     match std::env::args().nth(2).as_deref() {
         Some("vector") => vector::run(samples, &scratch.0)?,
+        #[cfg(feature = "sqlite-vec-floor")]
+        Some("indexed-vector") => indexed_vector::run(samples, &scratch.0)?,
+        Some("text") => text::run(samples, &scratch.0)?,
         None => {
             native_reads(samples, &scratch.0)?;
             file_floors(samples, &scratch.0)?;

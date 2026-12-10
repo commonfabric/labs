@@ -45,16 +45,27 @@ across the two engines. It does not load arbitrary source as JavaScript.
 - A single module with imports from `@commonfabric/pattern-language`, a default
   pattern, and named handlers exposed as bound verbs.
 - Required `PerSpace<Row[]>` and `PerUser<Row[]>` statement tables with string
-  or Boolean fields. The prototype's PerSpace rows are public to admitted
-  fixture viewers. PerUser rows use the engine's issuer scope.
+  Boolean, or prototype Integer fields. The prototype's PerSpace rows are public
+  to admitted fixture viewers. PerUser rows use the engine's issuer scope.
 - One statement append per handler path, optional Boolean branching, and literal
   or event field values.
 - Named scalar view fields, immutable derived values, collection counts, and
   counts filtered by a strict equality over one row field.
 
 Type errors and unsupported constructs report a file, line and column and
-produce no plan. The emitter targets the current prototype format, which uses
-declared table and column names for storage. Stable declaration locks, portable
-CFC policies and label derivations, numeric field semantics, JSX templates,
-search lowering, ordered output, references, and sub-pattern composition remain
-open. The playable service still uses its existing plans.
+produce no plan. All four local service workloads compile from source at Cargo
+build time. Rust verifies the artifacts at installation and the server tests pin
+the canonical plan digests used by existing SQLite stores.
+
+| Source                                                  | Behavior                                                            |
+| ------------------------------------------------------- | ------------------------------------------------------------------- |
+| [FabriChat](../../row-patterns/playable/fabrichat.ts)   | Issuer-stamped sends and flat thread replies, ordered messages      |
+| [Home](../../row-patterns/playable/home.ts)             | Actor-scoped profiles, activated room and personal room listing     |
+| [Topics](../../row-patterns/playable/topics.ts)         | Consecutive numbering, windowed board, author-controlled references |
+| [Lunch Poll](../../row-patterns/playable/lunch_poll.ts) | Membership, three-color votes, own marks, and ranking               |
+
+The local compatibility types describe existing storage keys and indexed row
+surfaces. They preserve the wire contracts and do not specify a production
+capability, portable policy, or language-level identity. Stable declaration
+locks, portable CFC and label derivations, JSX templates, general numeric
+expressions, search, and sub-pattern composition remain open.

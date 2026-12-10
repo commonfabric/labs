@@ -10,6 +10,9 @@ use commonfabric_core_ir::function::{
 use commonfabric_core_oplib::{Fault, Fuel, numeric, text::Text};
 use commonfabric_core_verify::{VerifiedFunction, verify_value};
 
+mod confidentiality;
+pub use confidentiality::ConfidentialityKernel;
+
 const MAX_INPUT_UNITS: usize = 1_048_576;
 
 /// Supplies the empty label and join from a caller's correspondence-checked kernel.

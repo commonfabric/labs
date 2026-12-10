@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Four authored workloads across independently stored spaces](development/2026-12-10-compiled-row-authored-spaces.md) — 2026-12-10, compiler compatibility, contention, authenticated peer reads and the vector storage choice.
 - [Durable identities and the first indexed Topics window](development/2026-12-10-compiled-row-ingress-and-windows.md) — 2026-12-10, crash boundaries, restore reconciliation and window work at three board sizes.
 - [Sharing the Lunch Poll tally across readers](development/2026-12-10-compiled-row-shared-reads.md) — 2026-12-10, evaluator and SQLite counts, actor boundaries, and matched local browser results.
 - [Shipping scoped view changes to three browsers](development/2026-12-10-compiled-row-view-subscriptions.md) — 2026-12-10, snapshot and delta delivery, reconnect behavior, byte counts and remaining M3.5 work.

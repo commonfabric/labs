@@ -14,7 +14,7 @@ import uuid
 
 
 @contextmanager
-def running_server(binary, database, port=0):
+def running_process(binary, database, port=0):
     with subprocess.Popen(
         [binary, database, str(port)], stdout=subprocess.PIPE, text=True
     ) as child:
@@ -25,7 +25,7 @@ def running_server(binary, database, port=0):
             line = child.stdout.readline().strip()
             prefix = "Compiled row server listening on http://127.0.0.1:"
             assert line.startswith(prefix), line
-            yield int(line.removeprefix(prefix).rstrip("/"))
+            yield child, int(line.removeprefix(prefix).rstrip("/"))
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -34,6 +34,12 @@ def running_server(binary, database, port=0):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
+
+
+@contextmanager
+def running_server(binary, database, port=0):
+    with running_process(binary, database, port) as (_, bound):
+        yield bound
 
 
 def call(port, route, cookie=None, body=None, *, status=200, headers=None):

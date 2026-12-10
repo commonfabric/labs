@@ -8,10 +8,11 @@ const fixture = new URL("./fixtures/public-message-count.ts", import.meta.url);
 async function withSource(
   rewrite: (source: string) => string,
   check: (path: string) => void,
+  source = fixture,
 ) {
   const path = await Deno.makeTempFile({ suffix: ".ts" });
   try {
-    await Deno.writeTextFile(path, rewrite(await Deno.readTextFile(fixture)));
+    await Deno.writeTextFile(path, rewrite(await Deno.readTextFile(source)));
     check(path);
   } finally {
     await Deno.remove(path);
@@ -79,6 +80,66 @@ describe("compilePattern", () => {
     });
   });
 
+  it("compiles a pure helper by symbol regardless of its name or placement", async () => {
+    const source = new URL(
+      "../../../row-patterns/playable/fabrichat.ts",
+      import.meta.url,
+    );
+    const baseline = compilePattern(fromFileUrl(source));
+    assert(baseline.ok, JSON.stringify(baseline));
+    await withSource((text) => {
+      const declaration =
+        "const cleanText = (value: string): string => value.trim();";
+      assert(text.includes(declaration));
+      return text.replace(declaration, "").replaceAll(
+        "cleanText(",
+        "normalizeText(",
+      ) +
+        "\n" + declaration.replace("cleanText", "normalizeText") + "\n";
+    }, (path) => {
+      assertEquals(compilePattern(path), baseline);
+    }, source);
+  });
+
+  it("lowers the named Integer field used to order authored messages", () => {
+    const source = new URL(
+      "../../../row-patterns/playable/fabrichat.ts",
+      import.meta.url,
+    );
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.plan.tables.messages.fields.sequence, "integer");
+    assertEquals(result.plan.view.messages, {
+      $: "rows",
+      table: "messages",
+      project: ["$key", "issuer", "text", "replyTo"],
+      sort: [{ field: "sequence" }],
+    });
+  });
+
+  it("rejects inherited properties on a row returned by find", async () => {
+    const source = new URL(
+      "../../../row-patterns/playable/fabrichat.ts",
+      import.meta.url,
+    );
+    await withSource(
+      (text) =>
+        text.replace(
+          'require(root.replyTo === "");',
+          "require(root.toString === root.toString);",
+        ),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assertEquals(
+          result.diagnostics[0].message,
+          "Read a declared field on this row",
+        );
+      },
+      source,
+    );
+  });
+
   it("refuses unsupported expressions without a partial plan", async () => {
     await withSource(
       (source) =>
@@ -93,6 +154,30 @@ describe("compilePattern", () => {
         assertEquals(line.slice(diagnostic.column - 1), "Date.now(),");
         assertEquals(diagnostic.code, "Unsupported");
       },
+    );
+  });
+
+  it("refuses to re-read an inlined capture after its table changed", async () => {
+    const source = new URL(
+      "../../../row-patterns/playable/topics.ts",
+      import.meta.url,
+    );
+    await withSource(
+      (text) =>
+        text.replace(
+          "    topics.putKey(",
+          '    numbers.putKey("last", { number: number });\n    topics.putKey(',
+        ),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          result.diagnostics[0].message.includes(
+            "until local slots are supported",
+          ),
+        );
+      },
+      source,
     );
   });
 

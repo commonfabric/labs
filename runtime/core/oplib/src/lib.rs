@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod numeric;
+pub mod search;
 pub mod text;
+pub mod tokenize;
+pub mod vector;
 
 /// An operation failed before producing a value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

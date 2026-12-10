@@ -1,0 +1,287 @@
+"""Exercise the installed text capability with a socket sink the test controls."""
+
+import argparse
+from contextlib import contextmanager
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import queue
+import selectors
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from backup import backup, connect, restore
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(6)
+        request = json.loads(self.rfile.readline(65000))
+        with self.server.guard:
+            first = request["key"] not in self.server.received
+            self.server.received.add(request["key"])
+        self.server.calls.put(request)
+        text = request["text"]
+        try:
+            if text in ("stream", "cancel-active", "held") and first:
+                self.part({"chunk": "first"})
+                if not self.server.release.wait(6):
+                    return
+                self.part({"chunk": "second"})
+            elif text == "late":
+                if not self.server.release.wait(6):
+                    return
+                self.part({"chunk": "late answer"})
+            elif text == "broken":
+                self.part({"unrecognized": True})
+                return
+            else:
+                self.part({"chunk": "echo:" + text})
+            self.part("end")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def part(self, value):
+        self.wfile.write(json.dumps(value).encode() + b"\n")
+        self.wfile.flush()
+
+
+@contextmanager
+def sink():
+    class Sink(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+
+    with Sink(("127.0.0.1", 0), Handler) as server:
+        server.calls = queue.Queue()
+        server.received = set()
+        server.guard = threading.Lock()
+        server.release = threading.Event()
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.release.set()
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+@contextmanager
+def host(binary, db, server, *, idempotent=True, protected=False, port=0):
+    endpoint = "%s:%s" % server.server_address
+    config = {"endpoint": endpoint, "idempotent": idempotent, "protected_ceiling": protected}
+    with subprocess.Popen(
+        [binary, db, str(port)], stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "CF_ROW_LOOPBACK_EFFECT_FIXTURE": json.dumps(config)},
+    ) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=10), "Effect server failed to start"
+            line = process.stdout.readline()
+            prefix = "Compiled row server listening on http://127.0.0.1:"
+            assert line.startswith(prefix), line
+            yield int(line[len(prefix):].rstrip("/\n")), process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+@contextmanager
+def request(port, path, cookie=None, payload=None):
+    connection = HTTPConnection("127.0.0.1", port, timeout=8)
+    try:
+        reply = json.dumps(payload) if payload is not None else None
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        connection.request("POST" if payload is not None else "GET", path, reply, headers)
+        yield connection.getresponse()
+    finally:
+        connection.close()
+
+
+def action(port, path, cookie=None, payload=None, status=200):
+    with request(port, path, cookie, payload) as reply:
+        data = json.loads(reply.read())
+        assert reply.status == status, (path, reply.status, data)
+        return data
+
+
+def actor(port):
+    with request(port, "/api/session") as reply:
+        assert reply.status == 200
+        return json.loads(reply.read())["actor"]["id"], reply.getheader("Set-Cookie").split(";")[0]
+
+
+def enqueue(port, cookie, text, handler="public_echo", status=200, event_id=None):
+    return action(port, "/api/effects", cookie, {
+        "event_id": event_id or str(uuid.uuid4()), "handler": handler,
+        "text": text, "ttl_seconds": 60,
+    }, status=status)
+
+
+def effect_path(request_id, action_name=None):
+    return f"/api/effects/{request_id}" + (f"/{action_name}" if action_name else "")
+
+
+def dispatch(port, cookie, effect_id):
+    return request(port, effect_path(effect_id, "dispatch"), cookie, {})
+
+
+def first_frame(http_reply):
+    lines = []
+    while True:
+        line = http_reply.readline()
+        assert line, lines
+        if line in (b"\n", b"\r\n"):
+            return b"".join(lines)
+        lines.append(line)
+
+
+def basic(binary, root):
+    with sink() as server:
+        database = root / "effects.sqlite"
+        with host(binary, database, server) as (port, _):
+            _, cookie = actor(port)
+            _, other_cookie = actor(port)
+            enqueue(port, cookie, "secret", "protected_echo", status=422)
+            immediate = enqueue(port, cookie, "immediate")["id"]
+            with dispatch(port, cookie, immediate) as reply:
+                assert reply.status == 200
+                payload = reply.read()
+                assert b"event: chunk" in payload and b"echo:immediate" in payload and b"event: finished" in payload
+            assert server.calls.get(timeout=3)["key"] == immediate
+            assert action(port, effect_path(immediate), cookie) == {"kind":"text","text":"echo:immediate"}
+            action(port, effect_path(immediate), other_cookie, status=404)
+
+            late = enqueue(port, cookie, "late")["id"]
+            with dispatch(port, cookie, late) as reply:
+                assert server.calls.get(timeout=3)["key"] == late
+                assert action(port, effect_path(late), cookie)["kind"] == "pending"
+                server.release.set()
+                assert b"late answer" in reply.read()
+            assert action(port, effect_path(late), cookie)["text"] == "late answer"
+            server.release.clear()
+
+            streamed = enqueue(port, cookie, "stream")["id"]
+            with dispatch(port, cookie, streamed) as reply:
+                assert reply.status == 200
+                assert b'first' in first_frame(reply)
+                assert server.calls.get(timeout=3)["key"] == streamed
+                assert action(port, effect_path(streamed), cookie) == {"kind":"pending"}
+                server.release.set()
+                assert b"second" in reply.read()
+            assert action(port, effect_path(streamed), cookie) == {"kind":"text","text":"firstsecond"}
+            server.release.clear()
+
+            pending_cancel = enqueue(port, cookie, "never-send")["id"]
+            assert action(port, effect_path(pending_cancel, "cancel"), cookie, {})["cancelled"]
+            action(port, effect_path(pending_cancel, "dispatch"), cookie, {}, status=422)
+            assert action(port, effect_path(pending_cancel), cookie)["kind"] == "cancelled"
+
+            active = enqueue(port, cookie, "cancel-active")["id"]
+            with dispatch(port, cookie, active) as reply:
+                assert b"first" in first_frame(reply)
+                assert server.calls.get(timeout=3)["key"] == active
+                assert action(port, effect_path(active, "cancel"), cookie, {})["cancelled"]
+                assert b"event: finished" in reply.read()
+            assert action(port, effect_path(active), cookie)["kind"] == "cancelled"
+            assert server.calls.empty()
+            server.release.set()
+
+            broken = enqueue(port, cookie, "broken")["id"]
+            with dispatch(port, cookie, broken) as reply:
+                assert b"event: finished" in reply.read()
+            assert server.calls.get(timeout=3)["key"] == broken
+            assert action(port, effect_path(broken), cookie)["kind"] == "error"
+
+            actor_id, victim = actor(port)
+            revoked = enqueue(port, victim, "authority changed")["id"]
+            expired = enqueue(port, cookie, "expired")["id"]
+            with connect(database, "rw") as conn, conn:
+                conn.execute("INSERT INTO session_observers VALUES (?)", [actor_id])
+                conn.execute("UPDATE crr_outbox SET expires=0 WHERE id=?", [expired])
+            action(port, effect_path(revoked, "dispatch"), victim, {}, status=422)
+            action(port, effect_path(expired, "dispatch"), cookie, {}, status=422)
+            assert action(port, effect_path(revoked), victim)["kind"] == "error"
+            assert action(port, effect_path(expired), cookie)["kind"] == "error"
+            assert server.calls.empty()
+
+
+def tightened_ceiling(binary, root):
+    with sink() as server:
+        db = root / "tighten.sqlite"
+        with host(binary, db, server, protected=True) as (port, _):
+            _, cookie = actor(port)
+            private = enqueue(port, cookie, "protected fixture text", "protected_echo")["id"]
+            action(port, effect_path(private), cookie, status=404)
+            assert server.calls.empty()
+        with host(binary, db, server, port=port) as (port, _):
+            action(port, effect_path(private, "dispatch"), cookie, {}, status=422)
+            action(port, effect_path(private), cookie, status=404)
+            assert server.calls.empty()
+
+
+def crash_restore(binary, root, idempotent):
+    with sink() as server:
+        db = root / f"crash-{idempotent}.sqlite"
+        snapshot = root / f"snapshot-{idempotent}.sqlite"
+        with host(binary, db, server, idempotent=idempotent) as (port, process):
+            _, cookie = actor(port)
+            retry = str(uuid.uuid4())
+            backup(db, snapshot)
+            queued = enqueue(port, cookie, "held", event_id=retry)["id"]
+            with dispatch(port, cookie, queued) as reply:
+                assert b"first" in first_frame(reply)
+                request = server.calls.get(timeout=3)
+                assert request["key"] == queued
+                process.kill()
+                process.wait(timeout=5)
+        server.release.set()
+        restore(snapshot, db)
+        with host(binary, db, server, port=port, idempotent=idempotent) as (port, _):
+            assert enqueue(port, cookie, "held", event_id=retry)["id"] == queued
+            with dispatch(port, cookie, queued) as reply:
+                assert reply.status == 200
+                reply.read()
+            if idempotent:
+                assert server.calls.get(timeout=3) == request
+                assert action(port, effect_path(queued), cookie) == {"kind":"text","text":"echo:held"}
+            else:
+                assert server.calls.empty()
+                assert action(port, effect_path(queued), cookie) == {"kind":"unknown","text":None}
+            assert len(server.received) == 1
+        restore(snapshot, db)
+        with host(binary, db, server, port=port, idempotent=idempotent) as (port, _):
+            kind = "text" if idempotent else "unknown"
+            assert action(port, effect_path(queued), cookie)["kind"] == kind
+            action(port, effect_path(queued, "dispatch"), cookie, {})
+            assert server.calls.empty()
+
+
+def check(binary):
+    with tempfile.TemporaryDirectory(prefix="row-effect-fixture-") as directory:
+        root = Path(directory)
+        basic(binary, root)
+        tightened_ceiling(binary, root)
+        crash_restore(binary, root, True)
+        crash_restore(binary, root, False)
+    print("Passed authenticated loopback effect commit, live chunks, cancellation, rechecks, crash and restore")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    check(parser.parse_args().binary.resolve())

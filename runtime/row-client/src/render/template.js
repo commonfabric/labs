@@ -59,7 +59,7 @@ function compileElement(template) {
   const { children, tag, attrs = {}, action, field } = template;
   for (const name of Object.keys(attrs)) {
     if (
-      !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength)$/
+      !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role)$/
         .test(name)
     ) {
       throw new Error(`Unsupported template attribute ${name}`);

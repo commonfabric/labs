@@ -1,0 +1,162 @@
+import {
+  handler,
+  pattern,
+  type PerSpace,
+  type Statement,
+  type Verb,
+} from "@commonfabric/pattern-language";
+import {
+  compareRowKeys,
+  compareText,
+  compositeKey,
+  countBy,
+  type Integer,
+  type LocalRelation,
+  require,
+  rowKey,
+  seedRows,
+} from "@commonfabric/pattern-language/prototype";
+
+interface Option {
+  title: string;
+  ordinal: Integer;
+}
+
+interface Participant {
+  name: string;
+}
+
+interface Vote extends Statement {
+  optionId: string;
+  color: string;
+}
+
+interface Poll {
+  options: PerSpace<LocalRelation<Option, "owner">>;
+  roster: PerSpace<LocalRelation<Participant, "self">>;
+  votes: PerSpace<LocalRelation<Vote, "issuer">>;
+}
+
+interface Cast {
+  optionId: string;
+  color: string;
+}
+
+interface OptionCard {
+  $key: string;
+  title: string;
+}
+
+interface Tally {
+  key: string;
+  count: Integer;
+}
+
+interface RankedOption extends OptionCard {
+  ordinal: Integer;
+  red: Integer;
+  green: Integer;
+  yellow: Integer;
+}
+
+interface Output {
+  options: OptionCard[];
+  joined: boolean;
+  tallies: { red: Tally[]; green: Tally[]; yellow: Tally[] };
+  ownVotes: Cast[];
+  participants: Participant[];
+  ranking: RankedOption[];
+  join: Verb<Participant>;
+  cast: Verb<Cast>;
+}
+
+export const initial = seedRows({
+  options: {
+    noodles: { title: "Noodles", ordinal: 0 },
+    salad: { title: "Salad", ordinal: 1 },
+    tacos: { title: "Tacos", ordinal: 2 },
+    pizza: { title: "Pizza", ordinal: 3 },
+    sushi: { title: "Sushi", ordinal: 4 },
+    dumplings: { title: "Dumplings", ordinal: 5 },
+    soup: { title: "Soup", ordinal: 6 },
+    curry: { title: "Curry", ordinal: 7 },
+    sandwiches: { title: "Sandwiches", ordinal: 8 },
+    falafel: { title: "Falafel", ordinal: 9 },
+  },
+});
+
+const join = handler<Participant, Pick<Poll, "roster">>(
+  (event, { roster }, { issuer }) => {
+    const name = event.name.trim();
+    require(name !== "");
+    roster.putKey(issuer, { name: name }, roster.hasKey(issuer) === false);
+  },
+);
+
+const cast = handler<Cast, Poll>(
+  (event, { roster, options, votes }, { issuer }) => {
+    require(roster.hasKey(issuer));
+    require(options.hasKey(event.optionId));
+    require(
+      event.color === "red"
+        ? true
+        : event.color === "green"
+        ? true
+        : event.color === "yellow",
+    );
+    const key = compositeKey(issuer, event.optionId);
+    if (votes.field(key, "color") === event.color) {
+      votes.deleteKey(key);
+    } else {
+      votes.putKey(key, { optionId: event.optionId, color: event.color });
+    }
+  },
+);
+
+export default pattern<Poll, Output>((
+  { options, roster, votes },
+  { viewer },
+) => ({
+  options: options.toSorted((a, b) =>
+    (a.ordinal - b.ordinal) || compareRowKeys(a, b)
+  )
+    .map((row) => ({ $key: rowKey(row), title: row.title })),
+  joined: roster.hasKey(viewer),
+  tallies: {
+    red: countBy(votes.filter((vote) => vote.color === "red"), "optionId"),
+    green: countBy(votes.filter((vote) => vote.color === "green"), "optionId"),
+    yellow: countBy(
+      votes.filter((vote) => vote.color === "yellow"),
+      "optionId",
+    ),
+  },
+  ownVotes: votes.filter((vote) => vote.issuer === viewer)
+    .toSorted((a, b) =>
+      compareText(a.optionId, b.optionId) || compareRowKeys(a, b)
+    )
+    .map((vote) => ({ optionId: vote.optionId, color: vote.color })),
+  participants: roster.toSorted(compareRowKeys).map((row) => ({
+    name: row.name,
+  })),
+  ranking: options.map((row) => ({
+    $key: rowKey(row),
+    title: row.title,
+    ordinal: row.ordinal,
+    red:
+      votes.filter((vote) =>
+        vote.optionId === rowKey(row) && vote.color === "red"
+      ).length,
+    green:
+      votes.filter((vote) =>
+        vote.optionId === rowKey(row) && vote.color === "green"
+      ).length,
+    yellow:
+      votes.filter((vote) =>
+        vote.optionId === rowKey(row) && vote.color === "yellow"
+      ).length,
+  })).toSorted((a, b) =>
+    (a.red - b.red) || (b.green - a.green) || (a.ordinal - b.ordinal)
+  ),
+  join: join({ roster }),
+  cast: cast({ options, roster, votes }),
+}));

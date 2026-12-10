@@ -28,18 +28,8 @@ fn count_snapshot_load(sql: &str) {
 
 fn open(path: &Path) -> Store {
     let programs = [
-        (
-            POLL,
-            include_str!("../../../workloads/lunch_poll/plan.json"),
-            false,
-            true,
-        ),
-        (
-            HOME,
-            include_str!("../../../workloads/home/plan.json"),
-            true,
-            false,
-        ),
+        (POLL, crate::LUNCH_POLL_PLAN, false, true),
+        (HOME, crate::HOME_PLAN, true, false),
         (CHAT, crate::FABRICHAT_PLAN, false, false),
     ]
     .map(|(name, plan, private, predict)| {

@@ -661,6 +661,7 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
 
 /// A source relation sufficient to recompute one public, unfiltered view field.
 pub struct PublicWindow {
+    pub output: String,
     pub table: String,
     pub order: Vec<(String, bool)>,
     pub limit: Option<u32>,
@@ -677,7 +678,7 @@ impl super::CompiledPlan {
             return None;
         };
         let mut windows = Vec::with_capacity(fields.len());
-        for (_, expr) in fields {
+        for (output, expr) in fields {
             let Expr::Rows { table, query } = expr else {
                 return None;
             };
@@ -704,11 +705,84 @@ impl super::CompiledPlan {
                 }
             }
             windows.push(PublicWindow {
+                output: output.clone(),
                 table: table.clone(),
                 order,
                 limit,
             });
         }
         windows.iter().any(|w| w.limit.is_some()).then_some(windows)
+    }
+}
+
+impl super::CompiledPlan {
+    /// Describes the public projected fields of an installed row selection.
+    /// Opaque JSON and private tables require richer contracts.
+    pub fn public_export_schema(&self, output: &str) -> Option<BTreeMap<String, &'static str>> {
+        let (_, expr) = self.public_selection(output)?;
+        let Expr::Rows { table, query } = expr else {
+            return None;
+        };
+        let schema = &self.tables[table];
+        let projected = query.project.as_ref()?;
+        projected
+            .iter()
+            .map(|key| {
+                let kind = if key == "$key" {
+                    "string"
+                } else {
+                    match schema.fields.get(key)? {
+                        FieldType::String => "string",
+                        FieldType::Integer => "integer",
+                        FieldType::Boolean => "boolean",
+                        FieldType::Json => return None,
+                    }
+                };
+                Some((key.clone(), kind))
+            })
+            .collect()
+    }
+
+    fn public_selection(&self, output: &str) -> Option<&(String, Expr)> {
+        if !self.all_rows_visible() {
+            return None;
+        }
+        let Expr::Object(fields) = &self.view else {
+            return None;
+        };
+        fields.iter().find(|(name, expr)| name==output && matches!(expr,Expr::Rows{query,..} if query.filters.is_empty() && query.limit!=usize::MAX))
+    }
+
+    /// Runs the installed export expression under the requesting actor.
+    pub fn read_public_export(
+        &self,
+        output: &str,
+        actor_id: &str,
+        input: Value,
+    ) -> std::result::Result<Value, String> {
+        if actor_id.is_empty() {
+            return Err("Missing export viewer".into());
+        }
+        let (_, expr) = self.public_selection(output).ok_or("Unavailable export")?;
+        let snapshot = serde_json::from_value(input).map_err(|e| e.to_string())?;
+        super::validate_snapshot(&self.tables, &snapshot, "invalid_snapshot")
+            .map_err(|e| e.message)?;
+        let actor = super::Actor {
+            id: actor_id.to_owned(),
+            role: super::Role::Reader,
+        };
+        eval(
+            &Context {
+                plan: self,
+                actor: &actor,
+                snapshot: &snapshot,
+                args: &Row::new(),
+                id: None,
+                item: None,
+                base: None,
+            },
+            expr,
+        )
+        .map_err(|e| e.message)
     }
 }

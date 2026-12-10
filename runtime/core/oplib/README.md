@@ -59,10 +59,10 @@ per input, and repetition also charges its maximum output byte length before
 allocation, with a shared 32 MiB upper bound. Search uses a linear prefix-table
 algorithm over ASCII bytes or decoded code units.
 
-The Rust suite uses all 55 bigint vectors, 225 number and math vectors, and 237
-string vectors. It also checks fuel exhaustion, signed-zero and NaN ordering,
-and storage index order. M1.3 still needs the rest of the language table,
-including number conversions and formatting, pinned approximations, Unicode case
-and normalization tables, and the regular-expression verifier and evaluator. The
-existing workload evaluator keeps its original value representation while the
-typed operation library is built out.
+The Rust suite uses all 55 bigint vectors, 225 of 287 number and math vectors,
+and 237 of 273 string vectors. It also checks fuel exhaustion, signed-zero and
+NaN ordering, and storage index order. M1.3 still needs the rest of the language
+table, including number conversions and formatting, pinned approximations,
+Unicode case and normalization tables, and the regular-expression verifier and
+evaluator. The existing workload evaluator keeps its original value
+representation while the typed operation library is built out.

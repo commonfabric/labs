@@ -1,0 +1,156 @@
+"""Use four compiled hosts, independent TLS keys, and externally signed viewer statements."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import select
+import socket
+import socketserver
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+from http_acceptance import call, running_server
+from many_spaces import session
+
+
+class Relay(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, target_port):
+        self.target_port = target_port
+        self.opens = 0
+        self.bytes_forwarded = 0
+        self.held = threading.Event()
+        self.release = threading.Event()
+        self.release.set()
+        super().__init__(("127.0.0.1", 0), Tunnel)
+
+
+class Tunnel(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.server.opens += 1
+        with socket.create_connection(("127.0.0.1", self.server.target_port)) as upstream:
+            try:
+                while True:
+                    readable, _, _ = select.select([self.request, upstream], [], [], 10)
+                    if not readable:
+                        return
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        if source is self.request and not self.server.release.is_set():
+                            self.server.held.set()
+                            if not self.server.release.wait(timeout=5):
+                                return
+                        time.sleep(0.025)
+                        (upstream if source is self.request else self.request).sendall(data)
+                        self.server.bytes_forwarded += len(data)
+            except (OSError, ValueError):
+                return
+
+
+def run(args, cwd):
+    return subprocess.check_output(args, cwd=cwd, stderr=subprocess.PIPE, text=True).strip()
+
+
+def sign(key, request=None):
+    tool = Path(__file__).with_name("peer-proof.ts")
+    args = ["deno", "run", "--frozen", "--allow-read=" + str(key), str(tool), str(key)]
+    if request is not None:
+        args.append(json.dumps(request))
+    return run(args, tool.parents[2])
+
+
+def credentials(path, ca_root):
+    path.mkdir()
+    run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", "key.pem"], path)
+    run(["openssl", "req", "-new", "-key", "key.pem", "-subj", "/CN=localhost", "-out", "request.pem"], path)
+    (path / "extensions").write_text("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n")
+    run(["openssl", "x509", "-req", "-in", "request.pem", "-CA", str(ca_root/"ca.pem"), "-CAkey", str(ca_root/"ca-key.pem"), "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "cert.pem"], path)
+    (path/"ca.pem").write_bytes((ca_root/"ca.pem").read_bytes())
+    return sign(path/"key.pem")
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        return sock.getsockname()[1]
+
+
+def config(path, listen, spaces, *, exports=(), imports=(), bindings=()):
+    (path/"spaces.json").write_text(json.dumps({"spaces":spaces,"bindings":bindings}))
+    (path/"peers.json").write_text(json.dumps({"listen":f"127.0.0.1:{listen}","certificate":"cert.pem","key":"key.pem","ca":"ca.pem","imports":imports,"exports":exports}))
+
+
+def check(binary):
+    with tempfile.TemporaryDirectory(prefix="row-mtls-") as temp, ExitStack() as stack:
+        root = Path(temp)
+        run(["openssl","req","-x509","-newkey","ed25519","-nodes","-keyout","ca-key.pem","-out","ca.pem","-days","1","-subj","/CN=Test CA","-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=critical,keyCertSign,cRLSign"],root)
+        hosts = [root/f"host-{i}" for i in range(4)]
+        did = [credentials(path, root) for path in hosts]
+        client_key = root/"viewer.pem"
+        run(["openssl","genpkey","-algorithm","ED25519","-out",str(client_key)],root)
+        viewer = sign(client_key)
+        source_port = port()
+        relay = Relay(source_port)
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        stack.callback(relay.server_close)
+        stack.callback(relay.shutdown)
+        handle = "recent-topics"
+        binding = {"consumer":"bridge","source":"board","name":"latest","workload":"topics","export":"topics","lock":{"title":{"id":3}},"fields":[{"id":7,"name":"title","kind":"string"}]}
+        exports = [{"consumer_did":d,"handle":handle,"space":"bridge","binding":"latest"} for d in did[1:]]
+        config(hosts[0], source_port, ["board","bridge"], exports=exports, bindings=[binding])
+        source_http = stack.enter_context(running_server(binary,hosts[0]))
+        prefix, owner, _ = session(source_http,"board")
+        call(source_http,prefix+"/event",owner,{"workload":"topics","action":"file","id":str(uuid.uuid4()),"args":{"title":"Shared","body":"Not exported"}})
+        with sqlite3.connect(hosts[0]/"board.sqlite") as db:
+            digest=db.execute("SELECT plan_hash FROM spaces WHERE workload='topics' AND scope=''").fetchone()[0]
+        grants=[{"peer":d,"consumer":"bridge","binding":"latest","workload":"topics","export":"topics","viewer":viewer,"fields":{"3":"title"},"plan_digest":digest} for d in did[1:]]
+        grant_file=hosts[0]/"board.exports.json"
+        grant_file.write_text(json.dumps(grants))
+        clients=[]
+        for path,client_did in zip(hosts[1:],did[1:]):
+            imports=[{"space":"desk","name":"recent","source_did":did[0],"handle":handle,"address":f"127.0.0.1:{relay.server_address[1]}","tls_name":"localhost"}]
+            config(path,port(),["desk"],imports=imports)
+            channel=stack.enter_context(running_server(binary,path))
+            client,cookie,recipient=session(channel,"desk")
+            args={"consumer":client_did,"recipient":recipient,"source":did[0],"export":handle,"generation":1,"expires":int(time.time())+180}
+            proof=json.loads(sign(client_key,args))
+            clients.append((channel,client+"/remote/recent",cookie,proof))
+            data,_=call(*clients[-1])
+            assert data["rows"]==[{"7":"Shared"}] and data["position"]==1
+        assert relay.opens==3 and relay.bytes_forwarded>0
+        one, two, _ = clients
+        assert call(*one)[0]["rows"]==[{"7":"Shared"}]
+        assert relay.opens==3, "expected TLS connection reuse"
+        call(*two[:3],one[3],status=403)
+        call(*one[:3],{**one[3],"export":"another"},status=403)
+        call(*one[:3],{**one[3],"signature":""},status=403)
+        old=json.loads(sign(client_key,{**one[3],"generation":2}))
+        missing,_=call(*one[:3],old,status=503)
+        assert missing=={"kind":"unavailable"}
+        relay.release.clear()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            pending=workers.submit(call,*one,status=403)
+            try:
+                assert relay.held.wait(timeout=4)
+                grant_file.write_text(json.dumps(grants[1:]))
+            finally:
+                relay.release.set()
+            assert pending.result()[0]=={"kind":"refused"}
+        assert call(*two)[0]["rows"]==[{"7":"Shared"}]
+        print(f"Passed four mTLS hosts, three persistent delayed links, signed viewer scope, generation and in-flight source revocation ({relay.bytes_forwarded} encrypted bytes)")
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary",type=Path)
+    check(parser.parse_args().binary.resolve())

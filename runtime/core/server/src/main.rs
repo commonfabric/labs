@@ -2,7 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod binding;
+mod directory;
+mod effects;
+mod peers;
 mod sequencer;
+mod session_role;
 mod store;
 mod subscription;
 mod view_delta;
@@ -34,6 +39,16 @@ use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
 const FABRICHAT_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/fabrichat.json"));
+const HOME_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/home.json"));
+const LUNCH_POLL_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/lunch_poll.json"));
+const TOPICS_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/topics.json"));
+
+const WORKLOADS: [(&str, &str, bool, bool); 4] = [
+    ("lunch_poll", LUNCH_POLL_PLAN, false, true),
+    ("fabrichat", FABRICHAT_PLAN, false, false),
+    ("topics", TOPICS_PLAN, false, false),
+    ("home", HOME_PLAN, true, false),
+];
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -112,13 +127,18 @@ impl Subscribers {
 
 #[derive(Clone)]
 struct App {
-    db: Arc<Mutex<Store>>,
+    peers: Option<Arc<peers::Peers>>,
+    space_name: String,
+    bindings: Arc<BTreeMap<String, Arc<binding::Binding>>>,
+    db: Arc<directory::Space>,
     changes: Arc<Subscribers>,
     sequencer: sequencer::Sequencer,
     assets: Arc<BTreeMap<String, (&'static str, Bytes)>>,
     host: String,
     cookie_name: String,
+    cookie_path: String,
     frame_epoch: tokio::time::Instant,
+    effects: Option<Arc<effects::Fixture>>,
 }
 
 impl App {
@@ -127,18 +147,23 @@ impl App {
         run: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || with_store_lock(&db, run))
+        tokio::task::spawn_blocking(move || db.with(run))
             .await
             .map_err(Failure::internal)?
     }
 }
 
+#[cfg(test)]
 fn with_store_lock<T>(db: &Mutex<Store>, run: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
     let mut store = db.lock().unwrap_or_else(|poison| poison.into_inner());
+    with_open_store(&mut store, run)
+}
+
+fn with_open_store<T>(store: &mut Store, run: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
     if store.needs_reopen {
         store.reopen()?;
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut store))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(store))) {
         Ok(result) => result,
         Err(_) => {
             // Transaction guards have rolled back. Rebuild the connection before its next use.
@@ -162,27 +187,38 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, value)| value.to_owned())
 }
 
-fn authenticated(db: &Store, token: Option<&str>) -> Result<String> {
+fn authenticated(db: &Store, token: Option<&str>) -> Result<session_role::Session> {
     db.principal(token)?
         .ok_or_else(|| Failure::new(401, "Open a local session first"))
 }
 
-async fn session(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionQuery {
+    #[serde(default)]
+    role: session_role::Role,
+}
+
+async fn session(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<SessionQuery>,
+) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let (actor, cookie) = app
         .with_store(move |db| {
             if let Some(actor) = db.principal(token.as_deref())? {
                 return Ok((actor, None));
             }
-            let (actor, cookie) = db.register()?;
+            let (actor, cookie) = db.register_session(query.role)?;
             Ok((actor, Some(cookie)))
         })
         .await?;
-    let mut response = Json(json!({"actor":{"id":actor,"role":"writer"}})).into_response();
+    let mut response = Json(json!({"actor": actor})).into_response();
     if let Some(cookie) = cookie {
         let value = HeaderValue::from_str(&format!(
-            "{}={cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
-            app.cookie_name
+            "{}={cookie}; Path={}; HttpOnly; SameSite=Strict; Max-Age=31536000",
+            app.cookie_name, app.cookie_path
         ))
         .map_err(Failure::internal)?;
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -238,6 +274,27 @@ pub(crate) struct Event {
     instance: Option<InstanceId>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchQuery {
+    query: String,
+    #[serde(default)]
+    prefix: bool,
+}
+
+async fn search_topics(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>> {
+    let token = cookie(&headers, &app.cookie_name);
+    app.with_store(move |db| {
+        authenticated(db, token.as_deref())?;
+        Ok(Json(db.search_topics(&query.query, query.prefix)?))
+    })
+    .await
+}
+
 async fn view(
     State(app): State<App>,
     headers: HeaderMap,
@@ -246,7 +303,7 @@ async fn view(
     let token = cookie(&headers, &app.cookie_name);
     app.with_store(move |db| {
         let actor = authenticated(db, token.as_deref())?;
-        Ok(Json(db.read(&q.workload, &actor, q.instance)?.reply))
+        Ok(Json(db.read_as(&q.workload, &actor, q.instance)?.reply))
     })
     .await
 }
@@ -270,7 +327,7 @@ async fn changes(State(app): State<App>, headers: HeaderMap) -> Result<Response>
     let actor = app
         .with_store(move |db| authenticated(db, token.as_deref()))
         .await?;
-    let updates = BroadcastStream::new(app.changes.subscribe(actor)?).map(|item| {
+    let updates = BroadcastStream::new(app.changes.subscribe(actor.id)?).map(|item| {
         Ok::<_, Infallible>(Frame::default().data(item.unwrap_or_else(|_| "*".to_owned())))
     });
     // A new connection can race an earlier view read. Ask it to reread once.
@@ -336,6 +393,20 @@ async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
+    if env::args().nth(1).as_deref() == Some("--print-compiled-plan") {
+        args.next();
+        let workload = args.next().ok_or("Pass a workload ID")?;
+        if args.next().is_some() {
+            return Err("Unexpected argument".into());
+        }
+        let (_, source, _, _) = WORKLOADS
+            .iter()
+            .find(|(name, _, _, _)| *name == workload)
+            .ok_or("Unknown workload ID")?;
+        print!("{source}");
+        return Ok(());
+    }
+
     let file = PathBuf::from(
         args.next()
             .ok_or("Usage: commonfabric-row-server DATABASE [PORT]")?,
@@ -352,25 +423,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let host = listener.local_addr()?.to_string();
     let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut programs = BTreeMap::new();
-    for (id, private, predict) in [
-        ("lunch_poll", false, true),
-        ("fabrichat", false, false),
-        ("topics", false, false),
-        ("home", true, false),
-    ] {
-        let plan = if id == "fabrichat" {
-            serde_json::from_str(FABRICHAT_PLAN)?
-        } else {
-            serde_json::from_slice(&std::fs::read(
-                core.join("workloads").join(id).join("plan.json"),
-            )?)?
-        };
+    for (id, source, private, predict) in WORKLOADS {
+        let plan = serde_json::from_str(source)?;
         programs.insert(
             id.to_owned(),
             Program::load(plan, private, predict).map_err(|e| format!("Invalid {id} plan: {e}"))?,
         );
     }
-    let db = Store::open(&file, programs).map_err(|f| f.message)?;
+    let programs = Arc::new(programs);
     let client = core.join("../row-client");
     let mut assets = BTreeMap::new();
     for (route, file, mime) in [
@@ -401,30 +461,112 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         "/core.wasm".to_owned(),
         ("application/wasm", Bytes::from(wasm)),
     );
-    let db = Arc::new(Mutex::new(db));
-    let subscribers = Arc::new(Subscribers::default());
-    let sequencer = sequencer::Sequencer::start(db.clone(), subscribers.clone())?;
-    let app = App {
-        db,
-        changes: subscribers,
-        sequencer,
-        assets: Arc::new(assets),
-        host: host.clone(),
-        frame_epoch: tokio::time::Instant::now(),
-        cookie_name: format!("cf_row_session_{}", listener.local_addr()?.port()),
+    let assets = Arc::new(assets);
+    let workers = Arc::new(tokio::sync::Semaphore::new(4));
+    let fixture = env::var("CF_ROW_LOOPBACK_EFFECT_FIXTURE")
+        .ok()
+        .map(|value| effects::Fixture::parse(&value))
+        .transpose()?
+        .map(Arc::new);
+    if file.is_dir() && fixture.is_some() {
+        return Err("The loopback effect fixture needs a dedicated database".into());
+    }
+    let make_app = |db: Arc<directory::Space>, cookie_name: String, cookie_path: String| {
+        let subscribers = Arc::new(Subscribers::default());
+        let sequencer =
+            sequencer::Sequencer::start(db.clone(), subscribers.clone(), workers.clone());
+        App {
+            bindings: Arc::default(),
+            space_name: String::new(),
+            peers: None,
+            db,
+            changes: subscribers,
+            sequencer,
+            assets: assets.clone(),
+            host: host.clone(),
+            cookie_name,
+            cookie_path,
+            frame_epoch: tokio::time::Instant::now(),
+            effects: fixture.clone(),
+        }
     };
-    let routes = Router::new()
+    let port = listener.local_addr()?.port();
+    let _directory_lock = file
+        .is_dir()
+        .then(|| directory::Manifest::lock(&file))
+        .transpose()?;
+    let routes = if file.is_dir() {
+        let manifest = directory::Manifest::load(&file)?;
+        let entries: BTreeMap<_, _> = manifest
+            .spaces
+            .into_iter()
+            .map(|name| {
+                let space = Arc::new(directory::Space::parked(
+                    file.join(format!("{name}.sqlite")),
+                    programs.clone(),
+                ));
+                (name, space)
+            })
+            .collect();
+        let mut consumers: BTreeMap<String, BTreeMap<String, Arc<binding::Binding>>> =
+            BTreeMap::new();
+        for spec in manifest.bindings {
+            let binding = spec.bind(&file, &entries, &programs)?;
+            if consumers
+                .entry(spec.consumer)
+                .or_default()
+                .insert(spec.name, Arc::new(binding))
+                .is_some()
+            {
+                return Err("Duplicate consumer binding".into());
+            }
+        }
+        let peers = peers::Peers::start(&file, &consumers).await?;
+        let mut root = Router::new();
+        for (name, space) in &entries {
+            let mut app = make_app(
+                space.clone(),
+                format!("cf_row_session_{port}_{name}"),
+                format!("/spaces/{name}/"),
+            );
+            app.peers = peers.clone();
+            app.space_name = name.clone();
+            app.bindings = Arc::new(consumers.remove(name).unwrap_or_default());
+            root = root.nest(&format!("/spaces/{name}/"), routes(app));
+        }
+        let entries = entries.into_values().collect();
+        tokio::spawn(directory::sweep(
+            entries,
+            std::time::Duration::from_secs(manifest.idle_seconds),
+        ));
+        root
+    } else {
+        let db = Arc::new(directory::Space::parked(file, programs));
+        db.with(|_| Ok(())).map_err(|e| e.message)?;
+        routes(make_app(db, format!("cf_row_session_{port}"), "/".into()))
+    };
+    println!("Compiled row server listening on http://{host}/");
+    axum::serve(listener, routes).await?;
+    Ok(())
+}
+
+fn routes(app: App) -> Router {
+    Router::new()
         .route("/api/session", get(session))
         .route("/api/view", get(view))
+        .route("/api/search", get(search_topics))
         .route("/api/event", post(commit))
+        .route("/api/effects", post(effects::queue))
+        .route("/api/effects/{id}", get(effects::status))
+        .route("/api/effects/{id}/dispatch", post(effects::dispatch))
+        .route("/api/effects/{id}/cancel", post(effects::cancel))
+        .route("/api/remote/{name}", post(peers::read))
+        .route("/api/bindings/{name}", get(binding::read))
         .route("/api/changes", get(changes))
         .route("/api/subscribe", get(subscription::subscribe))
         .route("/plans/{file}", get(plan))
         .fallback(get(asset))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), same_origin))
-        .with_state(app);
-    println!("Compiled row server listening on http://{host}/");
-    axum::serve(listener, routes).await?;
-    Ok(())
+        .with_state(app)
 }

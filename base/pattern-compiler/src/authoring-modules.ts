@@ -1,0 +1,17 @@
+/** The only modules the local workload compiler resolves. */
+
+import { fromFileUrl } from "@std/path";
+
+export const authoring = fromFileUrl(
+  new URL("../../pattern-language/src/authoring.ts", import.meta.url),
+);
+export const authoringImport = "@commonfabric/pattern-language";
+export const prototypeImport = `${authoringImport}/prototype`;
+export const prototype = fromFileUrl(
+  new URL("../../pattern-language/src/prototype.ts", import.meta.url),
+);
+export const permitted = new Map([
+  [authoringImport, authoring],
+  [prototypeImport, prototype],
+  ["./authoring.ts", authoring],
+]);

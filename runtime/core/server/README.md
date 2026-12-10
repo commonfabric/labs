@@ -19,17 +19,24 @@ open browsers. Use a separate browser profile to try a second voter.
 - **Topics** lets you file a numbered topic and reference another topic from one
   you authored. The board shows the reverse link.
 
-The server listens on loopback. Local browser profiles receive writer sessions.
-The port-specific cookie identifies the actor, including after a process
-restart. Restart on the same port with the same database to reopen the data.
-Each space records its plan digest. If you change its plan, use a different
-trial database or implement a migration for that space.
+The server listens on loopback. A new local browser profile receives a writer
+session by default. To open a read-only fixture session, start with a fresh
+profile and open the server URL with `?role=reader` before its workload hash. A
+previously assigned cookie keeps its role. Readers receive authorized views,
+including public updates, without mutation controls or prediction inputs. These
+local roles do not provision production space grants. The port-specific cookie
+identifies the actor, including after a process restart. Restart on the same
+port with the same database to reopen the data. Each space records its plan
+digest. If you change its plan, use a different trial database or implement a
+migration for that space.
 
-The server compiles the four hand-authored plans on startup. A single writer
-drains up to 128 queued events at once. It batches consecutive events for the
-same space in one SQLite transaction. An idle writer starts the first event
-immediately. The input queue holds up to 1,024 events. If it is full, the server
-returns HTTP 503 and the browser can retry the same event ID.
+The build compiles the four
+[authored row workloads](../../../row-patterns/README.md). The server verifies
+their plans at startup. A single writer drains up to 128 queued events at once.
+It batches consecutive events for the same space in one SQLite transaction. An
+idle writer starts the first event immediately. The input queue holds up to
+1,024 events. If it is full, the server returns HTTP 503 and the browser can
+retry the same event ID.
 
 The transaction stores changed rows, new replay receipts, and one batch record
 containing the ordered ingress identifiers and the prior value of each touched
@@ -51,6 +58,7 @@ root. The test starts and stops its own listeners.
 python3 -B runtime/core/server/tests/http_acceptance.py
 python3 -B runtime/core/server/tests/lunch_poll_generated.py
 python3 -B runtime/core/server/tests/view_subscription.py
+python3 -B runtime/core/server/tests/observer_session.py
 ```
 
 The [browser test](../../row-client/README.md) drives all four workloads from
@@ -95,16 +103,16 @@ instance, principal and verb. A retry with the same arguments returns its saved
 outcome, including a refusal. Changed arguments for the same key return 409. The
 host assigns a 64-bit ingress number to a new admitted event. Chat message and
 Home room creation use a host-minted identity. Saved links to earlier UUID rooms
-still open. The migration retains earlier receipts and the actor and retry-key
-pairs in earlier batch logs.
+still open. The receipt table retains the actor, verb, retry key and outcome.
+The batch log records ingress order and prior row values.
 
 The host owns one database and an adjacent writer lock. It reserves ingress
 numbers in blocks of 4,096, first in the database and then in its append-only
 `.restore.sqlite` journal. A restart skips unused numbers. Keep the journal at
 the database's original path across restores. Each successful restore raises the
-store generation. The current fixtures use this journal for ingress
-reservations. Deployments with external effects or revocable grants also need
-their attempt and authority records to survive a restore.
+store generation. The journal also retains fixture authority changes and
+loopback effect attempts. The restore reconciles those records before the writer
+reopens.
 
 Take a snapshot while the host runs. To restore it, stop this host and use the
 same database and its current journal. The restore replaces the target's rows
@@ -114,3 +122,23 @@ and sessions with those in the snapshot.
 python3 runtime/core/server/backup.py backup rows.sqlite snapshot.sqlite
 python3 runtime/core/server/backup.py restore snapshot.sqlite rows.sqlite
 ```
+
+## Named spaces and peer reads
+
+Pass an existing directory as the database argument to host several spaces. Its
+`spaces.json` can contain `{"spaces":["family","work"],"idle_seconds":60}`. Open
+`/spaces/family/` or `/spaces/work/` on the same listener. The server opens each
+SQLite database on demand and releases its descriptors when idle. Keep each
+database together with its own current restore journal.
+
+Local bindings select fields of bounded public exports. An explicit source grant
+in `<source>.exports.json` names the viewer, binding, plan digest and fields.
+The source checks it on each read. The
+[local binding test](tests/across_spaces.py) builds a complete configuration.
+
+An optional `peers.json` installs trusted TLS peers, local exports and remote
+bindings. A viewer signs a bounded statement for a destination session, source,
+export, generation and expiry. The consumer requires the configured source
+identity, and the source requires the configured consumer identity and current
+export grant. The [peer test](tests/peer_reads.py) starts four hosts with a
+temporary certificate authority and exercises the HTTP and peer protocols.

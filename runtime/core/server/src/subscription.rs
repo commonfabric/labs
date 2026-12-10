@@ -22,10 +22,7 @@ use tokio::{
 };
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
-use crate::{
-    App, Failure, Result, ViewQuery, authenticated, cookie, store::Change, view_delta,
-    with_store_lock,
-};
+use crate::{App, Failure, Result, ViewQuery, authenticated, cookie, store::Change, view_delta};
 
 /// A watch coalesces dirty notifications until this subscriber can read again.
 #[derive(Default)]
@@ -132,9 +129,11 @@ async fn deliver(
         let target = query.clone();
         let db = app.db.clone();
         let evaluated = tokio::task::spawn_blocking(move || -> Result<_> {
-            let reply = with_store_lock(&db, |store| {
+            let reply = db.with(|store| {
                 let actor = authenticated(store, session.as_deref())?;
-                Ok(store.read(&target.workload, &actor, target.instance)?.reply)
+                Ok(store
+                    .read_as(&target.workload, &actor, target.instance)?
+                    .reply)
             })?;
             let current = revision(&reply)?;
             if current == base {

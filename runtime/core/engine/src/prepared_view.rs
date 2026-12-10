@@ -165,11 +165,30 @@ thread_local! {
 mod tests {
     use super::*;
 
-    fn lunch_fixture() -> (Value, Value) {
+    fn ranked_ballot_fixture() -> (Value, Value) {
         EVALUATIONS.with_borrow_mut(BTreeMap::clear);
-        let plan: Value =
-            serde_json::from_str(include_str!("../../workloads/lunch_poll/plan.json"))
-                .expect("valid Lunch Poll plan");
+        let plan = json!({
+            "tables":{
+                "options":{"fields":{"title":"string"},"write":"owner"},
+                "roster":{"fields":{"name":"string"},"write":"self"},
+                "votes":{"fields":{"issuer":"string","optionId":"string","color":"string"},"write":"issuer"}
+            },
+            "events":{},
+            "initial":{"options":{"salad":{"title":"Salad"},"sushi":{"title":"Sushi"}}},
+            "view":{
+                "joined":{"$":"exists","table":"roster","key":{"$":"actor"}},
+                "ownVotes":{"$":"rows","table":"votes","where":{"issuer":{"$":"actor"}},"project":["optionId","color"]},
+                "tallies":{"$":"groupCount","rows":{"$":"rows","table":"votes","where":{"color":"green"}},"field":"optionId"},
+                "ranking":{"$":"sort","sort":[{"field":"green","desc":true}],"rows":{
+                    "$":"map","rows":{"$":"rows","table":"options"},"value":{
+                        "title":{"$":"item","field":"title"},
+                        "green":{"$":"count","rows":{"$":"rows","table":"votes","where":{
+                            "color":"green","optionId":{"$":"item","field":"$key"}
+                        }}}
+                    }
+                }}
+            }
+        });
         let mut snapshot = plan["initial"].clone();
         snapshot["roster"] = json!({"ada":{"name":"Ada"},"bea":{"name":"Bea"}});
         snapshot["votes"] = json!({
@@ -190,8 +209,8 @@ mod tests {
     }
 
     #[test]
-    fn shares_actual_lunch_ranking_and_tallies_across_three_distinct_readers() {
-        let (source, snapshot) = lunch_fixture();
+    fn shares_ranking_and_tallies_across_three_distinct_readers() {
+        let (source, snapshot) = ranked_ballot_fixture();
         let plan = Arc::new(CompiledPlan::compile(source).unwrap());
         let prepared = plan.prepare_view(snapshot.clone(), "writer").unwrap();
         assert_eq!(evaluation_count("ranking"), 1);
@@ -221,7 +240,7 @@ mod tests {
 
     #[test]
     fn binds_cached_values_to_one_snapshot_and_one_role() {
-        let (source, snapshot) = lunch_fixture();
+        let (source, snapshot) = ranked_ballot_fixture();
         let plan = Arc::new(CompiledPlan::compile(source).unwrap());
         let old = plan.prepare_view(snapshot.clone(), "writer").unwrap();
         let mut updated = snapshot.clone();
@@ -248,7 +267,7 @@ mod tests {
 
     #[test]
     fn restricted_plan_evaluates_each_view_under_the_actual_actor() {
-        let (mut source, snapshot) = lunch_fixture();
+        let (mut source, snapshot) = ranked_ballot_fixture();
         source["tables"]["votes"]["read"] = json!("issuer");
         let plan = Arc::new(CompiledPlan::compile(source).unwrap());
         assert!(!plan.all_rows_visible());
@@ -267,7 +286,7 @@ mod tests {
 
     #[test]
     fn request_dependencies_in_inactive_branches_are_excluded_from_the_cache() {
-        let (mut source, snapshot) = lunch_fixture();
+        let (mut source, snapshot) = ranked_ballot_fixture();
         source["view"]["conditional"] = json!({
             "$":"if","test":true,"then":"visible","else":[{"$":"eventId"},{"$":"arg","name":"unused"}]
         });

@@ -3,8 +3,10 @@
 mod batch_log;
 #[cfg(test)]
 mod crash_tests;
+mod effects;
 mod event_source;
 mod ingress;
+mod topics_search;
 mod windows;
 use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity};
 use ingress::Writer;
@@ -25,20 +27,31 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use uuid::Uuid;
 
-use crate::{Failure, InstanceId, Result, sequencer::Admission};
+use crate::{
+    Failure, InstanceId, Result,
+    sequencer::Admission,
+    session_role::{self, Role, Session},
+};
 
+#[derive(Clone)]
 pub(crate) struct Program {
     pub(crate) plan: Value,
     compiled: Arc<CompiledPlan>,
-    digest: String,
+    pub(crate) digest: String,
     private_space: bool,
     predict: bool,
     windows: Option<Vec<windows::WindowRead>>,
 }
 
 impl Program {
+    pub(crate) fn export_schema(&self, field: &str) -> Option<BTreeMap<String, &'static str>> {
+        if self.private_space {
+            return None;
+        }
+        self.compiled.public_export_schema(field)
+    }
+
     pub(crate) fn load(
         plan: Value,
         private_space: bool,
@@ -58,7 +71,7 @@ impl Program {
     }
 }
 
-fn hash(input: &[u8]) -> String {
+pub(crate) fn hash(input: &[u8]) -> String {
     format!("{:x}", Sha256::digest(input))
 }
 
@@ -114,6 +127,10 @@ impl Store {
         let lock = Writer::lock(&path)?;
         let mut db = Self::connection(&path)?;
         let writer = Writer::open(lock, &path, &mut db)?;
+        if let Some(program) = programs.get("topics") {
+            topics_search::install(&mut db, program)?;
+        }
+
         for (name, program) in &mut programs {
             if !program.predict
                 && let Some(windows) = program.compiled.public_windows()
@@ -137,6 +154,57 @@ impl Store {
         })
     }
 
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        self.db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    pub(crate) fn public_export(
+        &mut self,
+        workload: &str,
+        field: &str,
+        viewer: &str,
+    ) -> Result<(i64, i64, Value)> {
+        let program = self
+            .programs
+            .get(workload)
+            .filter(|p| !p.private_space)
+            .ok_or_else(|| Failure::new(404, "Unavailable export"))?;
+        let window = program
+            .windows
+            .as_ref()
+            .and_then(|ws| ws.iter().find(|w| w.output == field))
+            .ok_or_else(|| Failure::new(404, "Unavailable export"))?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let revision = open_space(&tx, workload, "", program)?;
+        let generation = tx.query_row(
+            "SELECT generation FROM writer_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        let inputs = windows::load(&tx, "", std::slice::from_ref(window))?;
+        let rows = program
+            .compiled
+            .read_public_export(field, viewer, inputs)
+            .map_err(Failure::internal)?;
+        tx.commit()?;
+        Ok((generation, revision, rows))
+    }
+
+    pub(crate) fn search_topics(&mut self, query: &str, prefix: bool) -> Result<Value> {
+        let program = self
+            .programs
+            .get("topics")
+            .ok_or_else(|| Failure::new(404, "Topics search is unavailable"))?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let output = topics_search::read(&tx, program, query, prefix)?;
+        tx.commit()?;
+        Ok(output)
+    }
+
     pub(crate) fn reopen(&mut self) -> Result<()> {
         self.db = Self::connection(&self.path)?;
         self.shared_views.clear();
@@ -146,6 +214,7 @@ impl Store {
 
     fn connection(path: &Path) -> Result<Connection> {
         let mut db = Connection::open(path)?;
+        commonfabric_core_store::search::register(&db)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let (tables, known): (u32,u32) = db.query_row(
@@ -210,24 +279,24 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        session_role::install(&db)?;
+        commonfabric_core_store::labels::install_schema(&db).map_err(Failure::internal)?;
+        commonfabric_core_store::effects::install_schema(&db).map_err(Failure::internal)?;
         Ok(db)
     }
 
-    pub(crate) fn principal(&self, cookie: Option<&str>) -> Result<Option<String>> {
-        principal(&self.db, cookie)
+    pub(crate) fn principal(&self, cookie: Option<&str>) -> Result<Option<Session>> {
+        session_role::lookup(&self.db, cookie)
     }
 
+    pub(crate) fn register_session(&self, role: Role) -> Result<(Session, String)> {
+        session_role::register(&self.db, role)
+    }
+
+    #[cfg(test)]
     pub(crate) fn register(&self) -> Result<(String, String)> {
-        let actor = Uuid::new_v4().to_string();
-        let cookie = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let tx = self.db.unchecked_transaction()?;
-        self.writer.check_epoch(&tx)?;
-        tx.execute(
-            "INSERT INTO sessions(token_hash,actor) VALUES (?1,?2)",
-            params![hash(cookie.as_bytes()), actor],
-        )?;
-        tx.commit()?;
-        Ok((actor, cookie))
+        let (actor, cookie) = self.register_session(Role::Writer)?;
+        Ok((actor.id, cookie))
     }
 
     pub(crate) fn same_space(&self, first: &Admission, next: &Admission) -> bool {
@@ -240,10 +309,27 @@ impl Store {
             && (public || first.token == next.token)
     }
 
+    #[cfg(test)]
     pub(crate) fn read(
         &mut self,
         name: &str,
         actor: &str,
+        instance: Option<InstanceId>,
+    ) -> Result<Turn> {
+        self.read_as(
+            name,
+            &Session {
+                id: actor.to_owned(),
+                role: Role::Writer,
+            },
+            instance,
+        )
+    }
+
+    pub(crate) fn read_as(
+        &mut self,
+        name: &str,
+        actor: &Session,
         instance: Option<InstanceId>,
     ) -> Result<Turn> {
         self.read_scoped(name, actor, instance)
@@ -253,7 +339,7 @@ impl Store {
     pub(crate) fn read_scoped(
         &mut self,
         name: &str,
-        actor: &str,
+        actor: &Session,
         instance: Option<InstanceId>,
     ) -> Result<(Change, Turn)> {
         let tx = self.db.transaction()?;
@@ -277,18 +363,34 @@ impl Store {
     /// Process one space's arrivals in order. A store failure rolls back
     /// earlier events in the transaction before any response is released.
     pub(crate) fn submit(&mut self, batch: &[Admission]) -> Result<Vec<Result<Turn>>> {
-        self.writer.prepare(&mut self.db, batch.len())?;
+        let actors = batch
+            .iter()
+            .map(|entry| {
+                self.principal(entry.token.as_deref()).map(|session| {
+                    let actor =
+                        session.ok_or_else(|| Failure::new(401, "Open a local session first"))?;
+                    actor.require_writer()?;
+                    Ok(actor)
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let admitted = actors.iter().filter(|actor| actor.is_ok()).count();
+        if admitted == 0 {
+            return Ok(actors
+                .into_iter()
+                .map(|actor| actor.map(|_| unreachable!()))
+                .collect());
+        }
+        self.writer.prepare(&mut self.db, admitted)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut log = BatchLog::default();
-        for admission in batch {
+        for (admission, actor) in batch.iter().zip(actors) {
             let event = &admission.event;
-            let outcome = (|| {
-                let actor = principal(&tx, admission.token.as_deref())?
-                    .ok_or_else(|| Failure::new(401, "Open a local session first"))?;
+            let outcome = actor.and_then(|actor| {
                 let scope =
                     instance_scope(&tx, &self.programs, &event.workload, &actor, event.instance)?;
                 let program = self
@@ -298,7 +400,7 @@ impl Store {
                 let scope =
                     scope
                         .as_deref()
-                        .unwrap_or(if program.private_space { &actor } else { "" });
+                        .unwrap_or(if program.private_space { &actor.id } else { "" });
                 apply_event(
                     &tx,
                     program,
@@ -308,7 +410,7 @@ impl Store {
                     &mut log,
                     &mut self.writer,
                 )
-            })();
+            });
             match outcome {
                 Err(error) if error.status.is_server_error() => return Err(error),
                 other => outcomes.push(other),
@@ -326,24 +428,11 @@ impl Store {
     }
 }
 
-fn principal(db: &Connection, cookie: Option<&str>) -> Result<Option<String>> {
-    let Some(cookie) = cookie.filter(|s| s.len() == 64) else {
-        return Ok(None);
-    };
-    Ok(db
-        .query_row(
-            "SELECT actor FROM sessions WHERE token_hash=?1",
-            [hash(cookie.as_bytes())],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
 fn instance_scope(
     tx: &Transaction<'_>,
     programs: &BTreeMap<String, Program>,
     name: &str,
-    actor: &str,
+    actor: &Session,
     instance: Option<InstanceId>,
 ) -> Result<Option<String>> {
     let Some(id) = instance else { return Ok(None) };
@@ -361,24 +450,27 @@ fn instance_scope(
     if !present {
         return Err(Failure::new(404, "Unknown instance"));
     }
-    Ok(Some(format!("{actor}/{id}")))
+    Ok(Some(format!("{}/{id}", actor.id)))
 }
 
 fn read_view(
     tx: &Transaction<'_>,
     programs: &BTreeMap<String, Program>,
     name: &str,
-    actor: &str,
+    actor: &Session,
     instance: Option<&str>,
     cache: Option<&mut SharedViews>,
 ) -> Result<(Change, Turn)> {
     let program = programs
         .get(name)
         .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
-    let scope = instance.unwrap_or(if program.private_space { actor } else { "" });
+    let scope = instance.unwrap_or(if program.private_space { &actor.id } else { "" });
     let revision = open_space(tx, name, scope, program)?;
-    let context = json!({"id":actor,"role":"writer"});
-    let shared = cache.filter(|_| scope.is_empty() && program.compiled.all_rows_visible());
+    let context = json!(actor);
+    let predict = program.predict && actor.role == Role::Writer;
+    let shared = cache.filter(|_| {
+        actor.role == Role::Writer && scope.is_empty() && program.compiled.all_rows_visible()
+    });
     let view_inputs = || match &program.windows {
         Some(windows) => windows::load(tx, scope, windows),
         None => snapshot(tx, name, scope),
@@ -387,14 +479,14 @@ fn read_view(
         if let Some((saved, prepared)) = cache.get(name)
             && *saved == revision
         {
-            prepared.read(actor, "writer", program.predict)
+            prepared.read(&actor.id, actor.role.wire(), predict)
         } else {
             // A revision identifies immutable inputs while this connection holds the transaction.
             let prepared = program
                 .compiled
-                .prepare_view(view_inputs()?, "writer")
+                .prepare_view(view_inputs()?, actor.role.wire())
                 .map_err(Failure::internal)?;
-            let output = prepared.read(actor, "writer", program.predict);
+            let output = prepared.read(&actor.id, actor.role.wire(), predict);
             cache.insert(name.into(), (revision, prepared));
             output
         }
@@ -406,7 +498,7 @@ fn read_view(
     require_success(&output)?;
     let mut reply =
         json!({"ok":true,"revision":revision,"view":output["view"].take(),"actor":context});
-    if program.predict {
+    if predict {
         reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"].take()});
     }
     Ok((
@@ -426,7 +518,7 @@ fn apply_event(
     tx: &Transaction<'_>,
     program: &Program,
     scope: &str,
-    actor: &str,
+    actor: &Session,
     event: &crate::Event,
     log: &mut BatchLog,
     writer: &mut Writer,
@@ -439,7 +531,7 @@ fn apply_event(
     let prior: Option<(String, u16, String)> = tx
         .query_row(
             receipt_sql,
-            params![name, scope, actor, event.action, event.id.to_string()],
+            params![name, scope, actor.id, event.action, event.id.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -470,14 +562,18 @@ fn apply_event(
             workload: name,
             scope,
         },
-        actor,
-        "writer",
+        &actor.id,
+        actor.role.wire(),
         &event.action,
         args,
         &allocation,
     );
     let (reply, status, changed) = if output["ok"] == true {
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
+        if name == "topics" && scope.is_empty() && topics_search::supported(program) {
+            topics_search::apply(tx, &output["patches"])?;
+        }
+
         #[cfg(test)]
         crash_tests::point("patched");
         if changed {
@@ -506,7 +602,7 @@ fn apply_event(
         params![
             name,
             scope,
-            actor,
+            actor.id,
             event.action,
             event.id.to_string(),
             request,
@@ -608,6 +704,10 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
         params![name, scope, program.digest],
     )?;
     apply(tx, name, scope, &result["patches"], None)?;
+    if name == "topics" && scope.is_empty() && topics_search::supported(program) {
+        topics_search::apply(tx, &result["patches"])?;
+    }
+
     Ok(0)
 }
 
@@ -657,11 +757,31 @@ fn apply(
 }
 
 #[test]
-fn compiled_fabrichat_keeps_existing_store_digest() {
-    let plan = serde_json::from_str(crate::FABRICHAT_PLAN).unwrap();
-    let program = Program::load(plan, false, false).unwrap();
-    assert_eq!(
-        program.digest,
-        "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b",
-    );
+fn compiled_workloads_keep_existing_store_digests() {
+    for (source, digest, private) in [
+        (
+            crate::FABRICHAT_PLAN,
+            "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b",
+            false,
+        ),
+        (
+            crate::HOME_PLAN,
+            "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286",
+            true,
+        ),
+        (
+            crate::TOPICS_PLAN,
+            "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db",
+            false,
+        ),
+        (
+            crate::LUNCH_POLL_PLAN,
+            "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d",
+            false,
+        ),
+    ] {
+        let plan = serde_json::from_str(source).unwrap();
+        let program = Program::load(plan, private, false).unwrap();
+        assert_eq!(program.digest, digest);
+    }
 }

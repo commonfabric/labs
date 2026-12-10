@@ -1,0 +1,71 @@
+//! Pure decisions corresponding to the pinned CFC spec functions.
+
+use super::{Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal};
+
+/// Joins confidentiality by concatenating the two conjunctions.
+/// @spec 03-core-concepts.md §3.1.2 joinConfidentiality sha256:88d90dc528a9b95a9af8fdeab46bdc0bfa1547050fe4ca5585388b8a8e14edd6
+pub fn join_confidentiality(a: &[Clause], b: &[Clause]) -> Confidentiality {
+    a.iter().chain(b).cloned().collect()
+}
+
+/// Retains hereditary integrity witnesses present in both operands.
+/// @spec 03-core-concepts.md §3.1.6.2 joinIntegrity sha256:2f94b090c52c363040faf44fdb43aba29cc1e8ec2d97b7abdd97e4c1bdfde4bc
+pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<IntegrityAtom> {
+    a.iter()
+        .filter(|atom| {
+            let hereditary = match atom {
+                IntegrityAtom::PolicyCertified { .. } => true,
+                IntegrityAtom::AuthoredBy { .. } => false,
+            };
+            hereditary && b.contains(atom)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Computes both components of a joined label.
+/// @spec 03-core-concepts.md §3.1.7 joinLabels sha256:83343e87261fc50eae2f56a60aaa6a34a96b8395aac5175315b871dff7856d34
+pub fn join_labels(a: &Label, b: &Label) -> Label {
+    Label {
+        confidentiality: join_confidentiality(&a.confidentiality, &b.confidentiality),
+        integrity: join_integrity(&a.integrity, &b.integrity),
+    }
+}
+
+/// Forms one access context from authenticated facts and current time.
+/// @spec 04-label-representation.md §4.4.5 makePrincipal sha256:57d8b0439c7fbb2a55002f8ef9bbf1b93082c9c911f0bdd842710081194b5c2a
+pub fn make_principal(now: u64, facts: &[Atom]) -> Principal<'_> {
+    Principal { now, facts }
+}
+
+/// Tests whether the context satisfies at least one alternative per clause.
+/// @spec 04-label-representation.md §4.4.5 canAccess sha256:7c7b6c047a3769dc9e45df7c530361163aef5fd2c645958409f90da2790253a4
+pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
+    label.confidentiality.iter().all(|clause| {
+        clause.iter().any(|atom| match atom {
+            Atom::Expires(timestamp) => principal.now <= *timestamp,
+            Atom::Ttl(_) => false,
+            Atom::User(_) | Atom::DisplayableToUser(_) => principal.facts.contains(atom),
+        })
+    })
+}
+
+/// Tests whether satisfying the proposed atom also satisfies the current atom.
+/// @spec 08-12-store-label-monotonicity.md §8.12.1 atomLe sha256:dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89
+pub fn atom_le(proposed: &Atom, current: &Atom) -> bool {
+    match (proposed, current) {
+        (Atom::Expires(proposed), Atom::Expires(current)) => proposed <= current,
+        _ => proposed == current,
+    }
+}
+
+/// Tests the pinned sufficient confidentiality ordering for storage labels.
+/// @spec 08-12-store-label-monotonicity.md §8.12.1 isMoreRestrictiveCNF sha256:dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89
+pub fn is_more_restrictive_cnf(current: &[Clause], proposed: &[Clause]) -> bool {
+    current.iter().all(|old| {
+        proposed.iter().any(|new| {
+            new.iter()
+                .all(|candidate| old.iter().any(|atom| atom_le(candidate, atom)))
+        })
+    })
+}

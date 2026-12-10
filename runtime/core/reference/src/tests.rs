@@ -266,3 +266,67 @@ fn invalid_arguments_and_missing_kernel_join_fail_closed() {
         Err(InterpretError::LabelJoin)
     );
 }
+
+#[test]
+fn two_secret_worlds_have_the_same_public_observations_with_the_pinned_kernel() {
+    use commonfabric_core_kernel::{Atom, Confidentiality, Label, can_access, make_principal};
+
+    let choose = |result| {
+        Box::new(Arm {
+            arguments: vec![],
+            body: Block {
+                parameters: vec![],
+                instructions: vec![instruction(
+                    Type::Int,
+                    Operation::Constant(Value::Int(result)),
+                )],
+                exit: Exit::Yield(ValueId(0)),
+            },
+        })
+    };
+    let function = function(
+        vec![Type::Bool],
+        Type::Int,
+        vec![instruction(
+            Type::Int,
+            Operation::If {
+                condition: ValueId(0),
+                yes: choose(70),
+                no: choose(20),
+            },
+        )],
+        Exit::Return(ValueId(1)),
+    );
+    let program = verify(&function).unwrap();
+    let owner = [Atom::User("owner".into())];
+    let worlds = [true, false].map(|branch| {
+        interpret(
+            &program,
+            &[Labeled {
+                value: Value::Bool(branch),
+                label: vec![owner.to_vec()],
+            }],
+            100,
+            &ConfidentialityKernel,
+        )
+        .unwrap()
+    });
+    let present = |value: &Labeled<Value, Confidentiality>, facts| {
+        let label = Label {
+            confidentiality: value.label.clone(),
+            integrity: vec![],
+        };
+        can_access(&make_principal(0, facts), &label).then(|| value.value.clone())
+    };
+    let first = worlds[0].result.as_ref().unwrap();
+    let second = worlds[1].result.as_ref().unwrap();
+    assert_eq!(present(first, &[]), None);
+    assert_eq!(present(second, &[]), None);
+    assert_eq!(present(first, &owner), Some(Value::Int(70)));
+    assert_eq!(present(second, &owner), Some(Value::Int(20)));
+    assert!(
+        worlds
+            .iter()
+            .all(|world| world.fuel.label == vec![owner.to_vec()])
+    );
+}

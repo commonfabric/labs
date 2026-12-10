@@ -16,7 +16,8 @@ function result(floor, values, endpoint) {
     floor,
     samples: values,
     count: values.length,
-    medianMs: ranked[Math.ceil(values.length / 2) - 1],
+    medianMs: (ranked[Math.floor((ranked.length - 1) / 2)] +
+      ranked[Math.floor(ranked.length / 2)]) / 2,
     p95Ms: ranked[Math.ceil(values.length * .95) - 1],
     endpoint,
     eligibility:
@@ -27,7 +28,6 @@ function result(floor, values, endpoint) {
 const fixture = `<!DOCTYPE html><meta charset="utf-8">
 <ul id="rows"></ul>
 <script>
-  const now = () => performance.timeOrigin + performance.now();
   const target = document.querySelector("#rows");
   const initial = ${JSON.stringify(rows)};
   const start = performance.now();
@@ -46,11 +46,11 @@ const fixture = `<!DOCTYPE html><meta charset="utf-8">
     const before = performance.now();
     for (const [row, value] of changes) target.children[row].textContent = value;
     target.getBoundingClientRect();
-    const endpoint = now();
+    const ended = performance.now();
     if (changes.some(([row, value]) => target.children[row].textContent !== value)) {
       throw new Error("Fixture delta mismatch");
     }
-    return { endpoint, renderMs: endpoint - performance.timeOrigin - before };
+    return { endpoint: performance.timeOrigin + ended, renderMs: ended - before };
   };
   const probe = new URLSearchParams(location.search).get("feed");
   if (probe !== null) {
@@ -164,7 +164,7 @@ async function main() {
         );
         const event = instance.exports.floor_event;
         const results = [];
-        const batch = 1000;
+        const batch = 20000;
         if (event(2, 3, 0) !== 2n << 32n) {
           throw new Error("Label denial changed the row");
         }
@@ -184,7 +184,7 @@ async function main() {
       result(
         "F5-wasm",
         eventTimes,
-        "Browser-to-Wasm event calls, amortized over 1,000 calls; setup excluded",
+        "Browser-to-Wasm event calls, amortized over 20,000 calls; setup excluded",
       );
     }
 
