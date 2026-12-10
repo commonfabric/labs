@@ -32,7 +32,9 @@ import {
 
 import {
   applyPieceInputFromCommand,
+  applyPieceSourceCommandAction,
   checkPieceSourceFromCommand,
+  inspectPieceFromCommand,
   linkPiecesFromCommand,
   listPieceVerbsFromCommand,
   mapSpaceFromCommand,
@@ -42,13 +44,15 @@ import {
   renderPieceFromCommand,
   savePiecePatternFromCommand,
   setPieceSlugFromCommand,
+  setPieceSourceFromCommand,
   setsrcFromCommand,
   type SignalListeners,
   stepPieceFromCommand,
   untilInterrupted,
   viewPieceFromCommand,
 } from "../commands/piece.ts";
-import { checkPiecePattern } from "../lib/piece.ts";
+import { readSourcePin } from "../lib/bulk.ts";
+import { checkPiecePattern, setPiecePattern } from "../lib/piece.ts";
 import { resetWriteReceipts } from "../lib/write-receipt.ts";
 
 const signer = await Identity.fromPassphrase("piece-command-actions");
@@ -749,6 +753,114 @@ describe("piece-command-actions", () => {
       expect(applied).toEqual(["./main.tsx"]);
       expect(checked).toEqual([]);
       expect(rendered).toEqual([]);
+    });
+  });
+
+  describe("the piece the three source commands name, on a serving deployment", () => {
+    it("prints the same piece id from `setsrc --json`, `getsrc --json` and `inspect --pattern-identity --json`, however the piece is addressed", async () => {
+      const card = await create(CARD, { title: "Served" });
+      const pattern = getPieceSourceSnapshot(card.getCell())!.pattern;
+      // A second client of the same store, on a deployment that serves the
+      // lifecycle verbs: `setsrc` goes out as the `setsrc` verb on its memory
+      // session, which this stand-in answers as the serving side does, with
+      // the receipt naming the piece the request named.
+      const servedStorage = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const sent: Record<string, unknown>[] = [];
+      const servedRuntime = new Runtime({
+        apiUrl: new URL("http://localhost:9999"),
+        storageManager: Object.assign(servedStorage, {
+          serverFlags: () => Promise.resolve({}),
+          runPatternLifecycle: (
+            _space: unknown,
+            verb: string,
+            body: Record<string, unknown>,
+          ) => {
+            expect(verb).toBe("setsrc");
+            sent.push(body);
+            return Promise.resolve({
+              pieceId: body.piece,
+              pattern,
+              revisionId: "revision-served",
+              seq: 1,
+              detachedOrigin: null,
+            });
+          },
+        }),
+        experimental: { serverExecution: true },
+      });
+      const servedPieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space }),
+        servedRuntime,
+      );
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      const served = {
+        ...deps,
+        loadPieces: () => Promise.resolve(servedPieces),
+      };
+      try {
+        await servedPieces.synced();
+        const printed: Record<string, unknown[]> = {};
+        for (const address of [card.id, `of:${card.id}`, `/of:${card.id}`]) {
+          const options = {
+            ...target(address),
+            json: true,
+            indexVersion: false,
+          };
+          const setsrcOut: string[] = [];
+          await applyPieceSourceCommandAction(options, mainPath, {
+            setPieceSourceFromCommand: (o, m, d) =>
+              setPieceSourceFromCommand(o, m, {
+                ...d,
+                // The refresh asks the serving loop for the result, which
+                // no loop runs here to answer.
+                setPiecePattern: (config, entry, opts) =>
+                  setPiecePattern(config, entry, opts, {
+                    ...served,
+                    pullServed: () => Promise.resolve(),
+                  }),
+              }),
+            render: (message) => setsrcOut.push(message),
+            hint: () => {},
+            warn: () => {},
+            setExitCode: () => {},
+          });
+          rendered = [];
+          const outDir = await Deno.makeTempDir({ dir: directory });
+          await savePiecePatternFromCommand(options, outDir, served);
+          const getsrcOut = rendered.map((entry) => entry.value);
+          rendered = [];
+          await inspectPieceFromCommand(
+            { ...options, patternIdentity: true },
+            {
+              readSourcePin: (config) => readSourcePin(config, served),
+              render: (value, opts) =>
+                rendered.push({ value, json: opts?.json === true }),
+            },
+          );
+          const inspectOut = rendered.map((entry) => entry.value);
+          printed[address] = [
+            JSON.parse(setsrcOut[0]).piece,
+            (getsrcOut[0] as { piece: string }).piece,
+            (inspectOut[0] as { piece: string }).piece,
+          ];
+        }
+
+        for (const address of Object.keys(printed)) {
+          expect([address, printed[address]]).toEqual([
+            address,
+            [card.id, card.id, card.id],
+          ]);
+        }
+        expect(sent).toHaveLength(3);
+      } finally {
+        await servedRuntime.dispose();
+        await servedStorage.close();
+        await Deno.remove(directory, { recursive: true });
+      }
     });
   });
 

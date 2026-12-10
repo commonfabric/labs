@@ -2733,7 +2733,7 @@ async function followOnServer(
 
 /** A source update's setup transaction receipt, and the piece it changed. */
 export type PieceSourceUpdate = PatternUpdateReceipt & {
-  /** The id of the piece the update changed, the address it was given resolved. */
+  /** The id of the piece the update changed, as its controller names it. */
   pieceId: string;
 };
 
@@ -2765,6 +2765,17 @@ export async function setPiecePattern(
   const program = await (deps.getPinnedProgramFromFile ??
     getPinnedProgramFromFile)(pieces, entry);
   if (servesLifecycleVerbs(pieces)) {
+    // The id the piece's controller carries in process, read off the cell the
+    // address opens: resolution passes a handle through as typed, so the
+    // address is not yet the id `getsrc` and `inspect` print.
+    const id = pieceId(
+      await pieces.getPieceCell(
+        resolvedConfig.piece,
+        false,
+        undefined,
+        resolvedConfig.pieceScope,
+      ),
+    );
     const served = await updateOnServer(
       config,
       pieces,
@@ -2781,7 +2792,7 @@ export async function setPiecePattern(
       program,
       patternId: () => Promise.resolve(patternId),
     });
-    return { ...served, pieceId: resolvedConfig.piece };
+    return { ...served, pieceId: id };
   }
   const piece = await pieces.get(
     resolvedConfig.piece,

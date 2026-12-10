@@ -5,6 +5,7 @@ import { ValidationError } from "@cliffy/command";
 import { BaseFabricSpecialObject } from "@commonfabric/data-model/fabric-bases";
 import { FabricError } from "@commonfabric/data-model/fabric-instances";
 import { FabricHash } from "@commonfabric/data-model/fabric-primitives";
+import { entityRefFromString } from "@commonfabric/data-model/cell-rep";
 import { Identity } from "@commonfabric/identity";
 import { pieceId, SlugResolutionError } from "@commonfabric/piece";
 import {
@@ -94,6 +95,19 @@ import {
 const API_URL = "https://cf.dev";
 const SPACE = "common-knowledge";
 const PIECE = "abcdefghijklmnopqrstuvwxyz";
+/**
+ * The id a serving deployment's update reports for the piece its stand-in
+ * opens, whatever address named it: `servedPieceCell()`'s.
+ */
+const SERVED_PIECE_ID = `fid1:${"A".repeat(43)}`;
+/**
+ * A piece cell as far as reading its id goes. Its reference is built when the
+ * stand-in opens it, in the cell representation active then, as a real open
+ * builds one.
+ */
+const servedPieceCell = () => ({
+  entityId: entityRefFromString(SERVED_PIECE_ID),
+});
 const ID = "~/.my.key";
 // The 43-character id length matches the entity ids the runtime mints, and
 // clears the runner parser's handle-length threshold.
@@ -1458,7 +1472,6 @@ describe("cli piece parsing", () => {
     // is asking the server for the piece's result, whose outcome the receipt
     // reports the way a client-side update's does.
     const program = { main: "/main.tsx", files: [] };
-    const cell = { name: "the piece's cell" };
     const result = { name: "the piece's result" };
     const seen: { requests: unknown[]; pulled: unknown[] } = {
       requests: [],
@@ -1468,7 +1481,7 @@ describe("cli piece parsing", () => {
     const controller = {
       runtime: { experimental: { serverExecution: true } },
       getSpace: () => SPACE_DID,
-      getPieceCell: () => Promise.resolve(cell),
+      getPieceCell: () => Promise.resolve(servedPieceCell()),
       getResult: () => result,
     };
     const deps = {
@@ -1503,7 +1516,7 @@ describe("cli piece parsing", () => {
     const receipt = await setPiecePattern(config, entry, {}, deps);
     expect(receipt).toEqual({
       status: "committed",
-      pieceId: PIECE,
+      pieceId: SERVED_PIECE_ID,
       ref: { identity: "B".repeat(43), symbol: "default" },
       space: SPACE_DID,
       seq: 12,
@@ -1547,7 +1560,7 @@ describe("cli piece parsing", () => {
         Promise.resolve({
           runtime: { experimental: { serverExecution: true } },
           getSpace: () => SPACE_DID,
-          getPieceCell: () => Promise.resolve({}),
+          getPieceCell: () => Promise.resolve(servedPieceCell()),
           getResult: () => ({}),
         } as any),
       resolvePieceAddress: () => Promise.resolve(PIECE),
@@ -1643,7 +1656,7 @@ describe("cli piece parsing", () => {
         Promise.resolve({
           runtime,
           getSpace: () => SPACE_DID,
-          getPieceCell: () => Promise.resolve({}),
+          getPieceCell: () => Promise.resolve(servedPieceCell()),
           getResult: () => ({}),
         } as any),
       resolvePieceAddress: () => Promise.resolve(PIECE),
@@ -1684,7 +1697,7 @@ describe("cli piece parsing", () => {
         Promise.resolve({
           runtime: { experimental: { serverExecution: true } },
           getSpace: () => SPACE_DID,
-          getPieceCell: () => Promise.resolve({}),
+          getPieceCell: () => Promise.resolve(servedPieceCell()),
           getResult: () => ({}),
         } as any),
       resolvePieceAddress: () => Promise.resolve(PIECE),
@@ -1743,7 +1756,7 @@ describe("cli piece parsing", () => {
             scope: unknown,
           ) => {
             opened.push([id, scope]);
-            return Promise.resolve({});
+            return Promise.resolve(servedPieceCell());
           },
           getResult: () => ({}),
           get: () => {
@@ -1788,9 +1801,13 @@ describe("cli piece parsing", () => {
       undefined,
     ]);
     expect(requests[2]).not.toHaveProperty("scope");
+    // Each update opens the instance once for its id and once to refresh it.
     expect(opened).toEqual([
       [PIECE, "user"],
+      [PIECE, "user"],
       [PIECE, "session"],
+      [PIECE, "session"],
+      [PIECE, "space"],
       [PIECE, "space"],
     ]);
   });
