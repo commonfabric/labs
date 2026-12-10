@@ -63,6 +63,7 @@ import {
   type ParticipantRosterCell,
   rosterProfiles,
 } from "../loom/participants.tsx";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
 import {
   sameNameMarks,
@@ -1413,6 +1414,15 @@ export interface ChatRoomView {
    */
   addParticipant: Stream<JoinRoomEvent>;
 
+  /**
+   * Lists the sender among those who joined the room: adds the sender's own
+   * profile through `addParticipant`. Nothing is listed while that profile is
+   * unresolved, so a host that admits its user to the room sends it when they
+   * join, on each open, and again while `members` shows them with no profile
+   * of theirs.
+   */
+  joinAsViewer: Stream<void>;
+
   /** The room's messages. */
   messages: ChatMessageList;
 
@@ -1900,6 +1910,7 @@ export const FabriChatRoomCore = pattern<
     memberSet(listed, spaceMembers(messages))
   );
   const join = addParticipant({ roster });
+  const joinViewer = joinAsViewer({ join, profile: myProfile });
   // What the room says about its reader, `canSend`, `viewer` and
   // `messageRights`, is each session's own, derived from the profile the
   // session finds for itself. A session's profile can resolve later than
@@ -2283,6 +2294,7 @@ export const FabriChatRoomCore = pattern<
     roster: roster.key("items"),
     members: membersForUser,
     addParticipant: join,
+    joinAsViewer: joinViewer,
     messages: {
       count: facts.list.count,
       oldestAt: facts.list.oldestAt,
@@ -2692,6 +2704,7 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
       roster: room.roster,
       members: room.members,
       addParticipant: room.addParticipant,
+      joinAsViewer: room.joinAsViewer,
       messages: room.messages,
       canSend: room.canSend,
       viewer: room.viewer,

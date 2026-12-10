@@ -31,6 +31,9 @@ interface ChatRoomOutput {
   /** Adds a profile to those who joined the room, once. */
   addParticipant: Stream<{ profile: Cell<ChatProfile> }>;
 
+  /** Adds the sender's own profile to those who joined the room, once. */
+  joinAsViewer: Stream<void>;
+
   /** The room's messages: facts, the newest, and its threads. */
   messages: ChatMessageList;
 
@@ -701,12 +704,32 @@ the participants it keeps for its space. Unlike the streams in the table, it
 takes no `requestId`: a profile already listed is not added again, so a repeat
 changes nothing. Like them, and like `addMember`, it is in `[VIEWS]`. Any
 participant may add any profile, so an entry is a claim. A member's chat
-manager adds its user when it creates or accepts the room.
+manager adds its user when it creates or accepts the room, and a host lists its
+user with [`joinAsViewer`](#joinasviewer).
 
 - **Admitted:** without a reviewed gesture.
 - **Effect:** adds the profile to the room's participants, unless it is listed
   already. The profile's document must carry a label, as a profile does; one
   that carries none is refused.
+
+### `joinAsViewer()`
+
+Adds the sender's profile to those who joined the room, through
+[`addParticipant`](#addparticipantprofile-cellchatprofile), as every social
+space's root does with its own roster. The event carries nothing: the profile
+it adds is always the sender's own. A host that admits its user to the room
+sends it when they join, on each open, and again while `members` shows them
+with no profile of theirs, as it does for a member whom the roster misses. Like
+`addParticipant`, it takes no `requestId`, since a repeat changes nothing, and
+it is in `[VIEWS]`.
+
+- **Admitted:** without a reviewed gesture, from anyone who can write in the
+  room's space; the space's access list decides.
+- **Effect:** adds the sender's profile to the room's participants, unless it
+  is listed already. While the sender's profile is unresolved, it adds nothing,
+  and the next send adds it. The entry is a claim, as any other is: it makes no
+  one a member, and counts toward the sender in `members` only while the
+  space's access list names them, at the level the list grants.
 
 ### `setTitle(requestId: string, title: string)`
 
