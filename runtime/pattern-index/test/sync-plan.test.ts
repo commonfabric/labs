@@ -57,6 +57,22 @@ export default 1;
   }),
 };
 
+/**
+ * The plan entry at `index`, which the test expects compiled. When it did
+ * not, the error carries the entry, with the reason the compile failed, and
+ * what the plan step wrote to stderr: the test's process is the only place
+ * either is seen.
+ */
+const compiledEntry = (plan: RepoSyncPlan, index: number, stderr: string) => {
+  const entry = plan.entries[index];
+  if (entry?.status !== "compiled") {
+    throw new Error(
+      `not compiled: ${JSON.stringify(entry)}\nplan stderr:\n${stderr}`,
+    );
+  }
+  return entry;
+};
+
 /** Runs `git` in `cwd`, failing the test when it fails. */
 const git = async (cwd: string, ...args: string[]) => {
   const { code, stderr } = await new Deno.Command("git", {
@@ -145,8 +161,7 @@ describe("sync-plan", () => {
         ["patterns/counter/main.tsx", "compiled"],
         ["patterns/quiet/main.tsx", "undescribed"],
       ]);
-    const counter = plan.entries[1];
-    if (counter.status !== "compiled") throw new Error("not compiled");
+    const counter = compiledEntry(plan, 1, output.stderr);
     expect(counter.request.description).toBe("Counts clicks.");
     expect(counter.request.hashtags).toEqual(["demo"]);
     // No `--moves-table`, so no moves, though the repository keeps a table.
@@ -173,8 +188,7 @@ describe("sync-plan", () => {
     const plan: RepoSyncPlan = JSON.parse(
       await Deno.readTextFile(`${repo}/moved.json`),
     );
-    const [counter] = plan.entries;
-    if (counter.status !== "compiled") throw new Error("not compiled");
+    const counter = compiledEntry(plan, 0, output.stderr);
     expect(counter.formerPaths).toEqual([
       "patterns/tally/main.tsx",
       "patterns/count.tsx",
@@ -198,8 +212,7 @@ describe("sync-plan", () => {
     const plan: RepoSyncPlan = JSON.parse(
       await Deno.readTextFile(`${repo}/module-moved.json`),
     );
-    const [counter] = plan.entries;
-    if (counter.status !== "compiled") throw new Error("not compiled");
+    const counter = compiledEntry(plan, 0, output.stderr);
     expect(counter.formerPaths).toEqual(["patterns/tally/main.tsx"]);
   });
 
@@ -267,8 +280,7 @@ describe("sync-plan", () => {
       const plan: RepoSyncPlan = JSON.parse(
         await Deno.readTextFile(`${repo}/${out}`),
       );
-      const [counter] = plan.entries;
-      if (counter.status !== "compiled") throw new Error("not compiled");
+      const counter = compiledEntry(plan, 0, output.stderr);
       ids.push([counter.sourceHash, counter.request.patternId]);
     }
     expect(ids[1]).toEqual(ids[0]);
