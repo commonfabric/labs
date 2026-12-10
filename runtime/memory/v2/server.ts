@@ -8980,6 +8980,11 @@ export class Server {
           );
           const routedDeny = session.routedAuthority?.() === false
             ? toError("SessionRevokedError", "Routed memory authority ended")
+            : this.#bindingEnded(session)
+            ? toError(
+              "SessionRevokedError",
+              "The session's principal is no longer a delegating principal",
+            )
             : null;
           // The session's own principal is asked as well as a chain's root,
           // so a peer the host has since made read-only commits nothing.
