@@ -62,8 +62,9 @@ M11.1's parity harness exists.
   - A recovery writes rows back to their values at an earlier position,
     leaves grants and revocations as they are, and leaves out rows whose
     expiry has passed. A grant made and a revocation made after that
-    position are both still in force afterward. When one row would fail a floor raised since, the whole
-    recovery is refused with a report and nothing is written (LIFE-24).
+    position are both still in force afterward. When one row would fail a
+    floor raised since, the whole recovery is refused with a report and
+    nothing is written (LIFE-24).
   - An imported space gives, for each pattern, the rows its handlers would
     have written from the same events. Identities are kept byte for byte.
     Each label is compared with the original's and the difference is
