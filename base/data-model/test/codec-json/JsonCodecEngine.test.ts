@@ -34,6 +34,7 @@ import {
   NULL_LIVE_ENVIRONMENT,
   ProblematicStateError,
   ProblematicValue,
+  UnencodableValueError,
   UnknownValue,
 } from "@/codec-common";
 import { JsonCodecEngine, SlotLimitError } from "@/codec-json";
@@ -773,10 +774,20 @@ describe("JsonCodecEngine", () => {
       });
 
       it("throws encoding a key past 1,024 code points", () => {
-        expect(() =>
-          codecWith(keyedProbe(pastLimit)).encode(new ProbeInstance())
-        )
-          .toThrow("past the limit of 1024");
+        let thrown: unknown = undefined;
+        try {
+          codecWith(keyedProbe(pastLimit)).encode(new ProbeInstance());
+        } catch (e) {
+          thrown = e;
+        }
+
+        expect(thrown).toBeInstanceOf(UnencodableValueError);
+        expect((thrown as UnencodableValueError).kind)
+          .toBe("record-key-too-long");
+        expect((thrown as UnencodableValueError).message).toBe(
+          "Cannot encode a record key of 1025 code points, past the limit " +
+            `of 1024: \`"${"x".repeat(46)}...\``,
+        );
       });
 
       it("throws a `ProblematicStateError` decoding a key past 1,024 code points when not lenient, and hands the codec nothing", () => {
