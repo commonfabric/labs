@@ -77,7 +77,6 @@ import {
 import type { HostMemoryServer } from "./host-memory-server.ts";
 import type { RoutedPlane, RouteOptions } from "./routed-plane.ts";
 import {
-  heldSpaceWriteRefusal,
   type HolderOrigins,
   readSpaceHolders,
   refusingHeldSpaces,
@@ -2568,13 +2567,6 @@ export class SpaceServer implements TransactionSealDestination {
   async #resolveForeignEngines(wave: WaveAccumulator): Promise<void> {
     for (const space of wave.foreignSpaces) {
       if (this.#foreignEngines.has(space)) continue;
-      // A space its owner's own toolshed holds has no engine here, and
-      // resolving one would create its store.
-      const heldElsewhere = heldSpaceWriteRefusal(this.#holders, space);
-      if (heldElsewhere !== undefined) {
-        wave.failForeignSpace(space, heldElsewhere);
-        continue;
-      }
       try {
         this.#foreignEngines.set(
           space,
