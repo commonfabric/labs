@@ -89,10 +89,17 @@ engine's own `<` orders a few pairs differently.
 
 **A batch equals its events.** A batch of events gives the same rows,
 labels, refusals, and outcomes as the same events committed one at a time
-in the same order. A rule that fires for each occurrence fires the same
-number of times. A rule declared to fire for the latest state fires once
-for the batch ([STORE-24](06-store-and-commit.md#the-sequencer)), and the
-test compares the state after rules have run.
+in the same order, for everything handlers write. A rule that fires for
+each occurrence fires the same number of times. A rule declared to fire
+for the latest state fires once for the batch
+([STORE-24](06-store-and-commit.md#the-sequencer)), so the number of its
+firings depends on how events were batched, and that is observable
+wherever a firing writes. The test therefore compares three things: the
+writes of handlers, the firings of occurrence rules, and, for a
+latest-state rule, that it fired after the last change that matched it
+and that the state after rules have run is the same. The last holds
+because a latest-state rule's handler gives the same state however often
+it runs, which the compiler checks (VIEW-64).
 
 **A mirror equals a direct read.** A read through a binding, a mirror, or a
 remote stage equals a direct read of the source at the same position, for
@@ -196,7 +203,8 @@ One library of generators serves every test, in `runtime/core/testgen/`:
   expression of the function representation, and fails if one has no case.
 - **T-VERIFY-4.** A script compares the catalog below with the modules and
   fails if a module has a `T-` identifier outside the range the catalog
-  gives it, or a gap in its numbering.
+  gives it, or a gap in its numbering. It also fails if the implementation
+  plan assigns a test to no work package.
 
 ## Catalog
 
@@ -208,22 +216,22 @@ code it tests.
 
 | Module | Tests | Count | Written in |
 | --- | --- | --- | --- |
-| [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-12` | 12 | M0, and the benchmark work package of each milestone |
-| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-16` | 16 | The language lane, then M7 |
-| [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-22` | 22 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering |
+| [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-13` | 13 | M0, and the benchmark work package of each milestone |
+| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-17` | 17 | The language lane, then M7, M8 for the example in a browser, and M11 for parity |
+| [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-23` | 23 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering |
 | [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-16` | 16 | M1, and M3 for the executor |
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-21` | 21 | M1 for identity, M2 for events, M5 for composition |
-| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-21` | 21 | M2 |
-| [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-20` | 20 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces |
-| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-28` | 28 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, and with each ruling |
-| [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-19` | 19 | M3 for the first browser host, M8 |
+| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-24` | 24 | M2, and M8 for evidence of a gesture |
+| [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-23` | 23 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces |
+| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-28` | 28 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M7 for static verdicts, M8 for trusted actions, M11 for carried data, and with each ruling |
+| [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-20` | 20 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8 |
 | [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-17` | 17 | M9 |
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-15` | 15 | M3 for the first server host, M6 |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-14` | 14 | M6 on one server, M10 across servers |
-| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-12` | 12 | M11, M12 |
-| [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-4` | 4 | M1 to M4, as each of the six tests first applies |
+| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-12` | 12 | M7 for the lock, M11, M12 |
+| [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-4` | 4 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies |
 
-There are 237 tests in all. The six tests of this module run for every
+There are 247 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

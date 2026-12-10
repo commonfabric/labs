@@ -126,7 +126,8 @@ answers differently.
       its work stops and the view is parked: it keeps its state and its
       positions for the grace period, in a cache bounded in bytes. Its
       memory is released when it becomes cold, which is when the cache
-      drops it, the grace period ends, or the space parks (VIEW-43).
+      drops it, the grace period ends, the space parks (VIEW-43), or the
+      change index no longer reaches back to its position (VIEW-59).
 - **Read first.** Queries, views, and rules: demand.
 - **Files owned.** The demand module of `runtime/core/exec/`.
 - **Tests.** T-VIEW-10. A commit to a relation with no consumer performs no
@@ -135,7 +136,10 @@ answers differently.
   returns within the grace period reads the parked state, by T-VIEW-7's
   counts. Memory after the last consumer leaves and the view has become
   cold returns to the level before the first arrived, measured from outside
-  the executor, for each of the three ways a view becomes cold.
+  the executor, for each of the four ways a view becomes cold. A parked
+  view whose position is below the history floor after a trim is read
+  from the index, returns what a fresh read returns, and keeps nothing of
+  its old state (VIEW-59, STORE-67).
 
 ### M4.6 Parking with views
 

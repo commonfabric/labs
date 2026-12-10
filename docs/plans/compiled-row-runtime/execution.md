@@ -104,6 +104,35 @@ itself.
 
 A subagent's statement that something works is not one of these.
 
+## Tests a work package does not name
+
+A work package writes the tests of the module passages it reads. Where a
+package's entry names no identifier for a test, this table says which
+package writes it. The script of T-VERIFY-4 fails when a `T-` identifier
+of the specification is named neither by a work package nor here.
+
+| Test | Written in |
+| --- | --- |
+| T-VERIFY-1 | M1.3 for the string comparison, with M1.9 for the two builds. M3.1 for the branch label and the batch. M4.1 for the capped window and the missing input. M10.1 for the mirror. |
+| T-VERIFY-2 | M1.5, and M7.7 for the checks it adds |
+| T-VERIFY-3 | M1.4 |
+| T-VERIFY-4 | M0.4, as a task beside the Rust checks |
+| T-LANG-2, T-LANG-3 | The language lane's L.7 on plain evaluation alone, and M7.1 against the engine |
+| T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
+| T-LANG-17 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
+| T-PLAN-23 | M1.1 |
+| T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
+| T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
+| T-LABEL-11 | M8.6 |
+| T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
+| T-STORE-22 | M2, in the package that writes the event record, and M8.6 for evidence of a gesture |
+| T-STORE-23, T-STORE-24 | M2.1 |
+| T-VIEW-21, T-VIEW-23 | M4.1 |
+| T-VIEW-22 | M4.1, with M3.4 for the audit record |
+| T-TGT-13 | M6.6 |
+| T-CLIENT-15 | M8.5, for the WebAssembly build and for the JavaScript of the whole client |
+| T-CLIENT-20 | M8.3 for a text field, M8.5 for the first screen, M8.6 for evidence |
+
 ## Pull requests
 
 - One pull request per work package, into the milestone's integration
@@ -116,8 +145,8 @@ A subagent's statement that something works is not one of these.
   binding for an existing component ([M8](m8-client.md)) changes the
   component only where today's renderer sees no difference. An adapter in a
   tool ([M11](m11-lifecycle-and-rewrite.md)) is a new module that the tool
-  selects only for a space the directory marks as on this engine. A
-  rewritten pattern (M11) is a new file beside its original, and the
+  selects only when it connects to a server of this engine. A rewritten
+  pattern (M11) is a new file in a root that today's checks skip, and the
   original stays the one today's runtime loads.
 - A new workspace package follows `.claude/rules/workspace-packages.md`.
 - Each pull request is reviewed through the `cf-review` skill before it is
@@ -210,7 +239,9 @@ A failed gate is recorded the same way. The owner decides what follows.
 ## Failure modes these rules rule out
 
 The entries are in the ledgers of
-[the lessons record](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md).
+[the lessons record](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md),
+and those that begin with `D` are in
+[Ledger D](../../history/development/2026-12-10-compiled-row-runtime-specification-review/ledger-d-specification-review.md).
 
 | Failure | Prevented by | Evidence |
 | --- | --- | --- |
@@ -228,3 +259,6 @@ The entries are in the ledgers of
 | A seeder or a harness swallows the failures of what it drives | "What counts as done"; TGT-14 | B-095 |
 | A memory figure is taken from a baseline recorded after the work started | "Figures"; the results script records its baseline before the first event | B-125 |
 | A subagent's summary is taken as evidence | Standing rule 8; "What counts as done" | C-190, C-191 |
+| A server's target is timed through a browser's drawing, and a floor sums work that runs at the same time | "Figures"; M3.8 and M0.7 state where each clock ends | D-013, D-015 |
+| A test compares an implementation with itself | "What counts as done"; M3.3 names an independent expected side and two copies that must fail | D-014 |
+| A test is assigned to no work package, and packages said to run at once share files or need one another | "Tests a work package does not name"; each milestone's order | D-030 |

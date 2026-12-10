@@ -27,9 +27,11 @@ it. A row has a header and fields.
 - **DATA-2.** A row is one of two kinds. A _record_ is what an owner keeps
   about an entity, written under the owner's authority. A _statement_ is a
   row an issuer writes about entities it may not own. A statement records its
-  issuer in its header, is stored in the issuer's partition, and carries the
-  issuer's label and integrity. Two issuers who state the same thing hold two
-  rows.
+  issuer in its header and carries the issuer's label and integrity. Which
+  partition holds it follows its existence label (LABEL-65): a statement
+  whose existence is confidential is in its issuer's partition (LABEL-44),
+  and any other is in the space's. Two issuers who state the same thing
+  hold two rows.
 - **DATA-3.** A set or a relation between things is a query over statements
   and not a stored array on either thing. For an invented example, a bakery
   and a delivery driver each record that an order belongs on a route. Each
@@ -50,8 +52,11 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   is upgraded, as [Lifecycle and migration](13-lifecycle-and-migration.md)
   decides. Creating an instance creates no relation and no table.
 - **DATA-6.** A field has a permanent identifier within its relation. It is
-  never reused for a different field. A reader and a writer agree on a field
-  by its identifier and never by its position or its name.
+  never reused for a different field. Inside one pattern's lineage, which
+  covers storage, the wire, and a plan upgrade, a reader and a writer agree
+  on a field by its identifier and never by its position or its name. Two
+  patterns written apart have separate locks and so separate identifiers,
+  and a binding between them matches fields once, as DATA-34 says.
 - **DATA-7.** A field's type distinguishes three things: a field that holds
   no value, a field that holds a value, and, in an update, a field the update
   does not mention. A read of a row that does not exist is a fourth thing,
@@ -121,10 +126,9 @@ A _reference_ is a value that names something. There are five kinds:
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
 
-- **DATA-60.** A value that arrives from outside takes the data path. An
-  imported value, a connector's response, and a client's argument never
-  become a reference because of their shape. An importer creates a
-  reference only where the source store recorded a link.
+- **DATA-60.** A value that arrives from outside takes the data path. A
+  connector's response, a client's argument, and a value the transition
+  tool carries never become a reference because of their shape.
 - **DATA-61.** An event that names a row is decided by the dereference rule.
   A row the session's principal may not read gives the same refusal as an
   identifier that names nothing.
@@ -150,7 +154,7 @@ decided by the person's access.
   | An instance | The same, for the site that applies the pattern |
   | A row of state owned by a row or an instance | The owner's identifier, the site, and for user and session scope the partition's key |
   | An occurrence in a collection | The collection, the event's ingress identifier, and the ordinal |
-  | An element of a derived collection | The site, and the identifiers of the stored rows it came from |
+  | An element of a derived collection | The site, and what DATA-41 gives for the operator: the input row's identifier, the pair's identifiers, the grouping value, the distinct value, or a row's identifier with a sub-key |
 
 - **DATA-18.** The same event, delivered again, mints the same identifiers.
   Two different events never mint the same identifier, whether or not the
@@ -160,13 +164,13 @@ decided by the person's access.
   the row, because the secret is not readable by patterns or clients.
 - **DATA-20.** There is one recipe: one hash function, one canonical byte
   encoding of each cause, one digest length, and one text encoding. Test
-  vectors for it are shared by the native build, the WebAssembly build, and
-  the importer, and all three produce the same bytes.
-- **DATA-21.** The text form of an identifier names its version. An
-  identifier imported from today's runtime keeps its existing bytes and its
-  existing text form, so addresses that were given out stay resolvable. A
-  newly minted identifier uses a new version tag. Nothing produces an
-  identifier under an existing version tag by a different recipe.
+  vectors for it are shared by the native build and the WebAssembly build,
+  and both produce the same bytes.
+- **DATA-21.** The text form of an identifier names its version. No
+  identifier of today's runtime is accepted or kept
+  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing
+  produces an identifier under an existing version tag by a different
+  recipe.
 - **DATA-22.** Choosing a hash function and choosing what counts as the same
   entity are separate decisions. The cause table decides the second.
 
@@ -176,9 +180,8 @@ decided by the person's access.
 - **DATA-65.** A removed row's identifier is never minted again. A row
   created later, with the same content or the same name, is a different row,
   and nothing that referred to the removed row comes to refer to it.
-- **DATA-66.** No counter that an import could leave behind takes part in
-  minting. Identifiers minted after an import use the new version tag, so
-  they cannot equal an imported identifier.
+- **DATA-66.** No counter takes part in minting, so nothing that writes
+  rows can leave one behind the identifiers already given out.
 
 The proposed hash is HMAC-SHA-256, because the repository already pins
 SHA-256 for content addressing. Whether a faster function is worth a second
@@ -204,7 +207,10 @@ A relation is in one of three scopes, as
   carries its partition's label. Writing it to a field of a wider scope is a
   flow that [Labels and policy](08-labels-and-policy.md) decides like any
   other, and it is refused where the partition's label does not flow to the
-  field's.
+  field's. A value of a confidential space-scope row written into a user-scope
+  or session-scope field is the other direction, and what label it is
+  stored under is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
 
 ### Collections
 
@@ -238,10 +244,16 @@ that holds its plan's hash and its owner.
   or a reference of one of the five kinds. A binding is a row, and changing
   it is an event that is admitted like any other write.
 - **DATA-34.** When a binding is made or changed, the core checks the
-  source's exported shape against the shape the reader's plan states: field
-  identifiers, types, which fields may hold no value, and whether a row-set
-  read may skip withheld rows. A binding that fails the check is refused when
-  it is made.
+  source's exported shape against the shape the reader's plan states. A
+  field is matched by its exported name, or by a former name that the
+  source's lock records for it, and then by its type, by whether it may
+  hold no value, and by whether a row-set read may skip withheld rows. A
+  source may export fields the reader does not ask for. No registry of
+  field identifiers is shared between patterns. The binding stores the map
+  from each of the reader's field identifiers to the source's, and from
+  then on the two agree by identifier, so a rename that either lock
+  records keeps the binding. A binding that fails the check is refused
+  when it is made.
 - **DATA-35.** A read through a binding whose source refuses, and a read
   through a binding that has no source, return a refusal to the reader. They
   never return an empty collection or a row of defaults.
@@ -264,10 +276,14 @@ instance per row (D8).
 - **DATA-40.** Removing the owning row removes its state, through the
   inverse index on the owner column.
 - **DATA-41.** An element of a derived collection takes its identity from
-  the stored rows it came from: the input row for a filter, a map, or a sort,
-  the pair of rows for a join, and the grouping value for a group. State an
-  element owns is keyed by that identity and by the site that applies the
-  sub-pattern.
+  what it came from: the input row for a filter, a map, or a sort, the pair
+  of rows for a join, the grouping value for a group, and the value for a
+  distinct. A group's or a distinct's element therefore keeps its identity
+  when a contributor arrives or leaves. An operator that gives several
+  elements from one row, such as the mentions found in a note, gives each
+  the row's identifier and a sub-key that the plan states and that is a
+  pure function of the element. State an element owns is keyed by that
+  identity and by the site that applies the sub-pattern.
 - **DATA-42.** Where the compiler cannot trace an element to stored rows,
   the element has no stable identity, and applying a sub-pattern with state
   to it is a compile error.
@@ -367,14 +383,16 @@ pattern that owns it, or kept somewhere else and referred to.
 | A reader has to restate a provider's columns to read from it | DATA-34, DATA-43, DATA-48 | T-DATA-9, T-DATA-10 | C-016 |
 | A pattern cannot be given a query that captures a provider's data and takes the remaining parameters, and a source is fetched whole on every read | DATA-52 | T-DATA-18 | B-010, B-101, C-134 |
 | A row type invented after a reader shipped has no place in the reader's list | DATA-43 to DATA-45 | T-DATA-12 | B-011 |
-| An importer leaves an allocator behind the identifiers it imported, so the next row reuses one | DATA-21, DATA-66 | T-DATA-1, T-DATA-2 | B-138 |
+| An importer leaves an allocator behind the identifiers it imported, so the next row reuses one | DATA-66. There is no importer ([LIFE-28](13-lifecycle-and-migration.md#the-transition)). | T-DATA-1, T-DATA-2 | B-138 |
 | A member adds a private row to a shared relation and makes every strict read of it fail | DATA-4 | T-LABEL-13 | A-052 |
 | A decoder at the executor's boundary changes the bytes of a string that is used as a key | DATA-1. No string is an identity, so a changed string cannot select another row. | The two-builds test in [Verification](14-verification.md) | C-058 |
+| A binding between two patterns written apart is matched by field identifier, which only a registry shared by every author could make equal | DATA-6, DATA-34 | T-DATA-9 | D-016 |
+| An element of a group or a distinct changes identity when a contributor arrives, and two elements made from one row collide | DATA-41 | T-DATA-8 | D-026 |
 
 ## Tests
 
-- **T-DATA-1. Identity vectors.** The native build, the WebAssembly build,
-  and the importer mint the shared vectors' identifiers byte for byte.
+- **T-DATA-1. Identity vectors.** The native build and the WebAssembly
+  build mint the shared vectors' identifiers byte for byte.
 - **T-DATA-2. A retry and a new action.** An event delivered twice yields
   one row. Two events with the same content yield two rows. Both hold after
   the database is closed and reopened between the two deliveries.
@@ -424,7 +442,7 @@ pattern that owns it, or kept somewhere else and referred to.
 - **T-DATA-15. Sites are independent.** Adding an allocation at another site
   of a handler leaves the identifiers minted at the first site unchanged.
   Reordering a list keeps each element's identifier and state.
-- **T-DATA-16. Outside values.** An imported value, a connector's response,
+- **T-DATA-16. Outside values.** A carried value, a connector's response,
   and an event argument that each have the shape of a reference are stored
   as data. None can be dereferenced.
 - **T-DATA-17. One field, two instances.** Two instances are bound to the
@@ -459,8 +477,7 @@ pattern that owns it, or kept somewhere else and referred to.
 - [Labels and policy](08-labels-and-policy.md) decides every read and write
   this module describes.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) decides which
-  relation and which state a site keeps across an upgrade, and how imported
-  identifiers are kept.
+  relation and which state a site keeps across an upgrade.
 
 ## Open questions
 

@@ -11,9 +11,10 @@ drawn from templates and row deltas.
 The specification is written for a clean implementation. It reuses no code
 from the runtime it replaces, keeps no stored format, and runs no pattern
 unchanged. Existing patterns are rewritten in the language that
-[the pattern language](02-pattern-language.md) defines, and existing spaces
-are imported as [Lifecycle and migration](13-lifecycle-and-migration.md)
-describes.
+[the pattern language](02-pattern-language.md) defines. The deployment moves
+to this engine once, and data is carried for a few kinds of pattern on a
+best effort, as [Lifecycle and migration](13-lifecycle-and-migration.md)
+describes. Nothing in the design exists to make that move easier.
 
 [The explainer](explainer.html) is one illustrated page for a reader who
 wants the whole design before reading a module. It summarizes these
@@ -47,7 +48,8 @@ depends on a ruling is built before the ruling exists.
 | `runtime/piece`, the serving loop in `runtime/toolshed` | Replaced by the server host ([11](11-server-host.md)) |
 | `patterns/` | Rewritten in the new language, each against the tests of its original |
 | The CFC specification in `commonfabric/specs` | Kept, and the authority |
-| `runtime/ui`: the `cf-*` components | Kept, and bound to templates through handles |
+| `runtime/ui`: the `cf-*` components | Kept, and bound to templates through handles. Most of its source files import `runtime-client`, `runner`, or `html` today. Before any component is bound it is moved onto an interface of handles and services that imports none of them, and the components that exist only to show cells are retired ([09](09-client-and-rendering.md)). |
+| `runtime/shell`, `runtime/lib-shell`, `runtime/navigation` | Kept as the application around the engine. The shell loads the WebAssembly build, signs gesture evidence, and draws confirmation surfaces ([09](09-client-and-rendering.md)). Its views import the replaced packages today and are moved onto the browser host. |
 | `base/identity`: principals, keys, signatures | Kept as the format. The core verifies the same signatures. |
 | Language-model, blob, and connector services | Kept, and reached as connectors ([10](10-effects-and-agents.md)) |
 | `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol ([13](13-lifecycle-and-migration.md)) |
@@ -73,7 +75,7 @@ knowledge a review needs.
 | [10 Effects and agents](10-effects-and-agents.md) | Sinks and connectors, fetch and generation as derived values, dialogs and agents as rules, streaming | Language-model features and the agent harness |
 | [11 Server host](11-server-host.md) | The server process: transport, sessions, threads, parking, operations | The server and its deployment |
 | [12 Across spaces and servers](12-across-spaces-and-servers.md) | Reads across spaces, mirrors, leases, remote stages, the freshness fence | Multi-space and multi-server behavior |
-| [13 Lifecycle and migration](13-lifecycle-and-migration.md) | Schema and plan changes, undo, branches, recovery, import of existing spaces, tools | Pattern updates and operations |
+| [13 Lifecycle and migration](13-lifecycle-and-migration.md) | Schema and plan changes, undo, branches, recovery, the one transition from today's runtime, tools | Pattern updates and operations |
 | [14 Verification](14-verification.md) | The tests that define what correct means, the rules every test follows, and the catalog of each module's tests | Testing and continuous integration |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03.
@@ -89,6 +91,9 @@ Two documents sit beside the specification:
   records what a first prototype of this design got wrong and what held up.
   Three ledgers beside it hold every finding with its evidence, and each
   module's table of failure modes cites them by entry.
+- [Ledger D](../../history/development/2026-12-10-compiled-row-runtime-specification-review/ledger-d-specification-review.md)
+  records the findings of two reviews of this specification, which the
+  failure tables cite in the same way.
 
 ## Decisions
 
@@ -99,7 +104,7 @@ open to review.
 | | Decision | Status |
 | --- | --- | --- |
 | D1 | The engine is one Rust library, built as native code for the server and as WebAssembly for the browser. Hosts carry bytes and hold no meaning. | Ruled |
-| D2 | Existing patterns are rewritten. There is no second way to run a pattern, no compatibility with today's stored format, and no compatibility with today's plan or cell identities beyond what import preserves. | Ruled |
+| D2 | Existing patterns are rewritten. There is no second way to run a pattern, no compatibility with today's stored format, and no compatibility with today's plan or cell identities. | Ruled |
 | D3 | The authoring language is TypeScript and JSX. Types declare state. Code uses JavaScript's own methods, and a name is added only where JavaScript has nothing for the job. | Ruled |
 | D4 | The language is strictly typed, so that a function can later be compiled and not only interpreted. The interpreter is the default and the oracle. | Ruled |
 | D5 | The system mints every identity. An author declares no key and builds none. | Ruled |
@@ -116,6 +121,8 @@ open to review.
 | D16 | The compiler is TypeScript, runs at build time, and is not trusted. The plan verifier in the core is what an installation trusts. | Proposed |
 | D17 | Work proceeds one end-to-end slice at a time, with controls and floors recorded first, and no latency is reported for a slice before its meaning tests pass. | Proposed |
 | D18 | The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations. The check is built in the language lane and reports on patterns running on today's runtime first. | Ruled as a capability to build. The mechanism is proposed. |
+| D19 | The deployment moves to this engine once, with every space at the same time. Data is carried for a few kinds of pattern the owner chooses, on a best effort, by a tool that is an ordinary client. Nothing in the design exists for the move, and the deployment does not move back. | Ruled |
+| D20 | All instances of a pattern in a space run one version of its plan and are upgraded together. | Ruled |
 
 ## Conventions
 
@@ -128,7 +135,8 @@ open to review.
 - **Evidence** is cited by ledger entry, as `B-076` or `C-012`. The ledgers
   are part of the lessons record: `A` holds what the prototype's own
   documents say, `B` what its reviewers found, and `C` what a further review
-  measured. A module's table of failure modes says, for each failure, which
+  measured. `D` holds what reviewers of this specification found. A
+  module's table of failure modes says, for each failure, which
   requirement prevents it, which test finds it, and which entries show it
   happening.
 - **CFC.** No module states a rule about what CFC decides on its own

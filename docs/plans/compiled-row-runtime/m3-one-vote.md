@@ -97,8 +97,12 @@ screen. A defect in any layer shows here, at a size where it can be found.
 - **Out of scope.** Any incremental form, any cache, any kept state.
 - **Tests.** Differential against the reference interpreter on generated
   rows.
-- **Done when.** M3.1's recomputation tests pass with this evaluator as both
-  sides, and its counts of rows read are instrumented outside it.
+- **Done when.** M3.1's recomputation tests pass with the reference
+  interpreter of M1.4, run over the rows each viewer may read, as the
+  expected side and this evaluator as the other, and its counts of rows
+  read are instrumented outside it. A copy of this evaluator with a wrong
+  count, and one that picks the other of two tied winners, each fail those
+  tests.
 
 ### M3.4 Labels in the slice
 
@@ -183,9 +187,13 @@ screen. A defect in any layer shows here, at a size where it can be found.
   [How to execute this plan](execution.md#figures).
 - **Role.** One implementer adds the benchmarks to the results script. The
   measurer runs it on the reference machine and writes the record.
-- **Rules.** The burst ends when all hundred votes are durably settled and
-  the last browser shows the correct winner, which is where its control
-  ends.
+- **Rules.** The burst is two measurements. The server row is taken in one
+  process with no client, from the core's ingress to the last durable
+  outcome, as TGT-2 defines it, and is compared with the server target.
+  The browser row runs the same burst through the proxy to the last
+  browser showing the correct winner, and is compared with a control that
+  ends at the same place. A server that meets its target does not fail on
+  transport or drawing.
 
 ## Gate
 

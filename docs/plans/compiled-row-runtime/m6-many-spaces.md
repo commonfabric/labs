@@ -42,8 +42,14 @@ time. M6.6 needs all of them.
   - A refusal in the source reaches the reader as a refusal. A source that
     does not exist reaches it as unavailable, the result XSPACE-1 names.
     Neither reads as empty.
-  - A field is matched by its permanent identifier. A source whose field
-    order differs gives the same result.
+  - A binding between two patterns with separate locks matches fields by
+    exported name and type and stores the match (DATA-34). A source whose
+    field order differs gives the same result, and a field renamed with a
+    recorded former name stays bound. Each of these refuses the binding
+    when it is made: a field of another type, a field the reader requires
+    that the source may leave without a value, and a reader that reads a
+    row set strictly from a source that exports it as one that may skip
+    withheld rows.
   - A bound query with parameters reads, in the source, a number of rows
     proportional to its matches.
   - Per-field integrity and provenance of a row are the same after it is
@@ -52,14 +58,13 @@ time. M6.6 needs all of them.
     space.
   - A rule in one space fired by a commit in another runs once per
     triggering change, under the rule's principal, within its budget.
-  - Two overlapped commits, A's batch and B's batch that names it as a
-    dependency, with a crash at each step: nothing of either is released
-    to a session, a sink, or another space before both are durable
-    (XSPACE-12). After recovery, B's batch is kept where A's durable
-    position reached the named position and is discarded from its prior
-    values where it did not, and A's durable batch stays (XSPACE-13). A
-    discard does not pass beyond one space (XSPACE-14). A rule whose batch
-    was discarded fires again, once, with an unused ingress identifier.
+  - The two commits of a rule across spaces, A's batch and then B's, with
+    a crash at each step: B's batch is never durable before A's, and
+    nothing of a batch is released to a session, a sink, or another space
+    before it is durable (XSPACE-12). A crash after A's sync and before
+    B's leaves A's batch, and after recovery B runs the event once
+    (XSPACE-13). No batch reads state of another space that is not
+    durable (XSPACE-14).
   - The recomputation test holds for a view that joins two spaces, across
     a park and a wake of either.
 - **Done when.** Each fails for the reason it states.
@@ -111,7 +116,8 @@ time. M6.6 needs all of them.
       queue, and any space worker may take it. A flag on the space keeps two
       workers from running it together, and no thread is dedicated to a
       space (SERVER-1). One turn of a space is one batch, after which the
-      space goes to the back of the queue (SERVER-2). Reads run on other
+      space goes to the back of the queue only if it has more work
+      (SERVER-2). Reads run on other
       threads against a durable root. One busy space does not delay
       another's commits beyond a stated bound.
 - **Read first.** Server host: "The process", "The sequencer's queue",
@@ -137,7 +143,12 @@ time. M6.6 needs all of them.
 - **Rules.** The record is the results script's table at one commit on the
   reference machine. It states for each row: the target, the figure at
   median and at the 95th percentile, the floor, the control, the counts at
-  three sizes, and what the figure does not exercise.
+  three sizes, and what the figure does not exercise. The measurer also
+  runs the matched comparison of TGT-41: the implementer adds to
+  `runtime/core/workloads/` an arrangement of each workload's rows as one
+  encoded document per entity, with no index beyond the identifier, behind
+  the same store interface. The record states both arrangements' figures
+  for each target (T-TGT-13). Gate A is not decided without them.
 
 ## Gate A
 

@@ -228,8 +228,9 @@ defined once, here or in the module that owns it, and the module is named.
 - **Freshness fence.** A check, before a commit, that remote state the commit
   relies on has not changed.
 - **Contract.** What an exported view promises a reader: its fields by
-  permanent identifier, their types, its parameters, its order, and its row
-  mode. It is checked when a binding is made.
+  name and type, its parameters, its order, and its row mode. It is checked
+  when a binding is made, and the binding then holds which permanent field
+  identifier of the source each of the reader's fields was matched to.
 - **Directory.** The server's record of its spaces, with what is needed to
   decide whether to wake a parked one ([11](11-server-host.md)).
 
@@ -240,8 +241,13 @@ defined once, here or in the module that owns it, and the module is named.
   upgrade ([13](13-lifecycle-and-migration.md)).
 - **Migration function.** A pure function that transforms rows from one
   version of a relation to the next.
-- **Import map.** For a rewritten pattern, how the documents of an existing
-  space become its rows.
+- **Transition.** The one move of the whole deployment from today's runtime
+  to this engine ([13](13-lifecycle-and-migration.md#the-transition)).
+- **Carry list, carry map.** The kinds of pattern whose data the transition
+  carries, and, for one kind, which source documents become which calls of
+  the rewritten pattern's verbs. Both belong to the transition tool.
+- **Transition principal.** The principal the transition tool acts as. It
+  is the issuer of everything the tool carries.
 - **Parity map.** For a rewritten pattern, which test of the original each
   of its tests answers.
 - **History floor.** The oldest batch whose log record a space keeps.

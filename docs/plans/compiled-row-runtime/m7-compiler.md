@@ -28,8 +28,9 @@ counts a compiled plan has to match.
 1. M7.1 first.
 2. M7.2 to M7.5 by construct, at the same time, each owning its lowering
    module and its fixtures.
-3. M7.6, M7.7, and M7.8 after M7.2.
-4. M7.9 last.
+3. M7.6 and M7.7 after M7.2.
+4. M7.8 after M7.3 to M7.7.
+5. M7.9 last.
 
 ## Work packages
 
@@ -123,13 +124,18 @@ counts a compiled plan has to match.
 ### M7.8 Static verdicts in the plan
 
 - [ ] **Goal.** The static flow check of the
-      [language lane](language-lane.md) calls the kernel's `check_flows`,
-      its influences are written to the plan's debug section, and a refusal
-      by the core records its site.
+      [language lane](language-lane.md) is given the kernel's `check_flows`
+      as its flow decision, its influences are written to the plan's debug
+      section, and a refusal by the core records its site.
 - **Read first.** Compiler and plan: PLAN-76 to PLAN-86. Core execution:
   CORE-99, CORE-100. Labels and policy: LABEL-88, LABEL-89.
 - **Files owned.** `base/pattern-compiler/src/flow/`, the debug section's
   writer, and the tool that maps a refusal's site to source locations.
+- **Rules.** `base/pattern-compiler` still imports nothing from `runtime/`.
+  The command that runs the checker, which lives in `runtime/`, loads the
+  kernel's WebAssembly build and passes `check_flows` in as the parameter
+  the language lane's L.8 defined, so `deno task check-dependency-direction`
+  passes.
 - **Tests.** T-PLAN-19 against the reference interpreter and the executor
   in both builds. T-PLAN-21. T-LABEL-28. A plan compiled with the analysis
   off gives the same outcome for every event of the workloads.

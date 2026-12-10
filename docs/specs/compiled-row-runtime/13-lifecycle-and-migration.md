@@ -2,17 +2,19 @@
 
 Module 13 of [the compiled row runtime](README.md). It specifies what
 happens to a space over time: how a schema and a plan change on a space that
-holds data, undo, branches, and recovery, how an existing space is imported,
-what a rewritten pattern has to pass before a space moves to it, and how the
-command line, the inspector, and the file-system mount reach the engine.
+holds data, undo, branches, and recovery, the one transition from today's
+runtime, what a rewritten pattern has to pass, and how the command line, the
+inspector, and the file-system mount reach the engine.
 Review it with knowledge of pattern updates and operations.
 
 ## Scope
 
 Patterns are rewritten for this engine and there is no compatibility path
-for today's pattern source (D2). This module covers the data: a populated
-space keeps its rows, identities, and labels through a plan upgrade and
-through an import from today's runtime.
+for today's pattern source (D2). This module covers the data. A populated
+space of this engine keeps its rows, identities, and labels through a plan
+upgrade. Data of today's runtime is carried once, for a few kinds of
+pattern and on a best effort, and nothing in this engine is shaped by that
+(LIFE-27).
 
 The plane of grants and revocations that nothing reverts is in
 [Labels and policy](08-labels-and-policy.md#grants-and-revocation). What the
@@ -111,8 +113,10 @@ that space's queue.
   matched to its verb by identifier. It runs under the new plan if the
   verb's argument contract still accepts it, and is otherwise refused with
   an outcome that tells the client to load the new plan.
-- **LIFE-15.** All instances of a pattern in a space run one version. An
-  upgrade moves them together.
+- **LIFE-15.** All instances of a pattern in a space run one version of its
+  plan. An upgrade is one event and moves them together. No instance names
+  a plan of its own, and none is upgraded or held back alone, so a space
+  holds one layout of the pattern's relations and one set of its handlers.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -158,74 +162,91 @@ anything in this section.
 - **LIFE-25.** Undo and recovery reach as far back as the batch log is
   retained.
 
-### Import
+### The transition
 
-An existing space is imported offline, on a copy, and the original is not
-written.
+The deployment moves to this engine once, with every space at the same
+time. Today's runtime has not been launched to the public, so the move is
+closer to starting over than to a migration: data is carried for a few
+kinds of pattern, on a best effort, and the rest is left behind in an
+archive.
 
-1. The importer reads the copy's database through the existing store's own
-   reader.
-2. It maps documents to rows by the rewritten pattern's _import map_.
-3. It writes the rows through the engine's commit path, as one or more
-   import inputs.
-4. It compares labels and gives a verdict.
-5. It compares what the two engines show.
-6. It sets the engine mark, as LIFE-54 orders it for a space in use.
+- **LIFE-26.** There is one transition for the whole deployment. Today's
+  runtime stops serving every space, the transition tool runs, and this
+  engine starts serving. At no time do both engines serve spaces. There is
+  no mark that says which engine a space is on, no routing by engine, no
+  gateway that translates a read between the engines, and no link between a
+  space on one engine and a space on the other.
+- **LIFE-27.** Nothing in the pattern language, the plan format, the core,
+  the kernel, the store, or the protocol exists for the transition. A
+  requirement in any module that only the transition could justify is not
+  part of this design. Where carrying data well and the design disagree,
+  the data is carried less well.
+- **LIFE-28.** The transition tool is a client. It reads the databases of
+  today's runtime offline, through the existing store's own reader and
+  types, and its tests run against copies of real spaces. It writes to
+  this engine through the server's protocol, by calling the verbs of the
+  rewritten patterns as a _transition principal_, and each write passes the
+  ordinary commit path ([SERVER-38](11-server-host.md#faults)). The
+  core has no entry point for importing rows.
+- **LIFE-29.** Data is carried for the kinds of pattern on a _carry list_
+  that the owner chooses. For each kind, a _carry map_ in the transition
+  tool says which source documents, identified by the source pattern and
+  its schema, become which calls of which verbs. No document is classified
+  by a prefix of its identifier. A carry map is part of the tool and not of
+  the pattern. Data of a pattern that is not on the list is not carried.
+- **LIFE-30.** Carrying is best effort and covers current values only.
+  History, derived values, view nodes, pending events, effects in flight,
+  and state scoped to a session are not carried. The tool reports, per
+  kind, each entity it carried and each thing it left behind with the
+  reason. A thing it cannot carry does not stop the transition.
+- **LIFE-31.** Every carried entity gets a new identifier, minted by this
+  engine as for any other creation (D5). No identifier of today's runtime
+  is kept, and an address of today's runtime does not resolve afterward. A
+  reference between two carried entities becomes a reference to the new
+  identifier. A reference to something that was not carried is left out
+  and reported.
+- **LIFE-32.** A value becomes a reference only where the carry map says
+  the field is one. A value that merely has the shape of a reference is
+  carried as data.
+- **LIFE-33.** The tool reads every source value through one serializer,
+  the repository's canonical value encoding, which accepts every value the
+  existing store can hold. The fingerprint of a source value is the
+  repository's canonical value hash over that encoding. A source value that
+  the destination's type cannot hold is left out and reported.
+- **LIFE-34.** A carried value is the argument of an ordinary event by the
+  transition principal, so it has the label and the integrity that event
+  gives it and no other. The author and the time that the source recorded
+  are carried only as data, where the rewritten pattern has a field for
+  them, and nothing treats them as the issuer or the time of the event. A
+  carry map names, for each label class of source document it accepts, the
+  verb and the destination. A source document with no label, or with a
+  label class the carry map does not name, is not carried.
+- **LIFE-35.** What was carried is checked against the source. For each
+  kind on the carry list and a stated set of viewers, the fields of each
+  carried entity, read through today's runtime on the copy, are compared
+  with what the rewritten pattern's views return here. The check never
+  compares the tool's output with itself. Its differences are in the
+  report, and the owner decides whether they are acceptable.
+- **LIFE-36.** The transition runs in this order. Today's runtime stops
+  admitting events for every space, runs each event it has admitted to an
+  outcome, and syncs. The tool reads copies taken at that position and
+  writes to this engine, which serves no client yet. The check of LIFE-35
+  runs and the report is printed. The owner then says whether this engine
+  opens. If the owner says no, today's runtime resumes with its databases
+  as they were, and what the tool wrote is discarded.
+- **LIFE-37.** After this engine opens, the deployment does not move back.
+  The databases of today's runtime are kept, unwritten, as an archive for
+  a stated period. A defect found afterward is repaired on this engine, by
+  a new plan or by a recovery (LIFE-24).
+- **LIFE-38.** The whole transition is first run on copies of every space,
+  as many times as it takes for the owner to accept its report. A rehearsal
+  writes nothing to the originals.
 
-- **LIFE-26.** The importer reads real databases of today's runtime. Its
-  types are the existing store's types, and its tests run against copies of
-  real spaces.
-- **LIFE-27.** An _import map_ is part of the rewritten pattern. For each
-  shape of source document, identified by the source pattern and its schema,
-  it names the relation and fields the document becomes. No document is
-  classified by a prefix of its identifier.
-- **LIFE-28.** Derived values and view nodes are not imported. They are
-  identified by their role in the source pattern's result, and the new plan
-  computes them.
-- **LIFE-29.** Every imported entity keeps its identifier, bytes and text
-  form ([DATA-21](05-data-model.md#identity)). A reference in the source
-  becomes a reference to the same identifier.
-- **LIFE-30.** A value becomes a reference or carries authority only where
-  the import map says the field is one. A value that merely has the shape of
-  a reference is imported as data.
-- **LIFE-31.** The importer uses one serializer for every step, the
-  repository's canonical value encoding, which accepts every value the
-  existing store can hold. The fingerprint of the source is the repository's
-  canonical value hash over that encoding.
-- **LIFE-32.** After an import, a pattern-level sequence, such as a number
-  shown to people, continues after the highest imported value. The engine's
-  own identities need no counter.
-- **LIFE-33.** Each imported row's label is derived from the source
-  document's label by a stated mapping and compared with the label the new
-  plan declares for the row. The verdict per class of row is equal,
-  tighter, looser, or not comparable. Equal and tighter are accepted and
-  reported. Looser and not comparable stop the import. A source document
-  with no label to compare against stops the import.
-- **LIFE-34.** Integrity the source recorded, which the kernel cannot
-  verify, is not converted into integrity the kernel would have required
-  evidence for. It is carried as imported under a named trust assumption
-  that states which store, at which position, is trusted. The
-  source's bytes and fingerprint are kept with the import record.
-- **LIFE-35.** Equivalence is checked against the source. For a stated set
-  of viewers, each value the source pattern's result exposes on the copy,
-  read through today's runtime, equals what the corresponding view returns
-  on the new engine. The check never compares the import with its own
-  output.
-- **LIFE-36.** Tables a pattern owns in SQLite
-  ([SQLite builtin](../sqlite-builtin/README.md)) commit together with the
-  pattern's other writes today, so they are imported in the same import as
-  the rest of the space. They hold no history to carry.
-- **LIFE-37.** An importer that seeds data for a test or a benchmark gives
-  the state the pattern's handlers give from the same source events:
-  identifiers, authors, and field values. A test imports and replays the
-  same events and compares.
-- **LIFE-38.** A failed import leaves the copy marked as not imported and
-  the original as it was.
+### Rewritten patterns
 
-### Parity
-
-A space moves to a rewritten pattern only when the rewritten pattern passes
-what the original passed.
+The owner also chooses which existing patterns are rewritten for this
+engine. A pattern that is not rewritten is removed with today's runtime. A
+pattern that is rewritten is held to what the original passed.
 
 - **LIFE-39.** Each test of the original pattern has a counterpart for the
   rewritten one, or a recorded decision that the behavior is dropped. A
@@ -241,7 +262,7 @@ what the original passed.
 - **LIFE-43.** Every input of an original handler is kept, or its removal is
   a recorded decision. Empty values and text-matching rules are kept as the
   original has them.
-- **LIFE-44.** Readiness to migrate is reported per whole pattern: a pattern
+- **LIFE-44.** Readiness of a rewrite is reported per whole pattern: a pattern
   counts when every construct it reaches is accepted by the compiler and its
   parity map is complete
   ([Compiler and plan](03-compiler-and-plan.md)).
@@ -255,38 +276,8 @@ and a case that shows it:
 | Collections, attachments, and nested values | A membership relation with minted order keys; each field has its own label and its own demand | FabriChat attachments: duplicates, moving an item, deleting a linked file, and losing permission to read it |
 | Session, user, and space scope | A scope is declared by a type and carried through storage and rendering | Two tabs for one user and a second user: a draft stays in its tab, a preference follows the user through a reopen, a shared change reaches both users |
 | A computation that writes, or issues a request | A rule, or a derived value that issues a repeatable effect ([Effects and agents](10-effects-and-agents.md)) | The computation runs again and nothing is written or sent twice |
-| A populated piece after a code change | Permanent identifiers, a plan upgrade, and an import | Reopen after an upgrade: an old consumer, references and grants held from before, defaults for old rows, and a receipt whose recorded values stay fixed |
+| A populated piece after a code change | Permanent identifiers and a plan upgrade | Reopen after an upgrade: an old consumer, references and grants held from before, defaults for old rows, and a receipt whose recorded values stay fixed |
 | Who may act | Parity of handlers and of controls | Lunch Poll: a person with a profile who has not joined sees no vote control, and a vote sent anyway changes neither the roster nor the tally |
-
-### One engine per space
-
-- **LIFE-45.** A space is on one engine. The directory records it with a
-  mark that is set once, by an import, and never cleared
-  ([Server host](11-server-host.md#the-directory)).
-- **LIFE-46.** A link from a space on one engine to a space on the other
-  reads as unavailable
-  ([XSPACE-1](12-across-spaces-and-servers.md#what-a-source-can-answer)).
-- **LIFE-47.** There is no gateway between the engines. Moving to this
-  engine is a migration done once: nothing translates a read from one
-  engine to the other while both run.
-- **LIFE-48.** Spaces that link to each other are imported together. The
-  import tool reports, for a set of spaces to import, every link that would
-  cross engines afterward, and the set is widened until the report is
-  empty.
-- **LIFE-54.** A space that is in use moves in this order. Today's runtime
-  stops admitting events for the space, runs every event it has admitted
-  to an outcome, and syncs. The importer reads a copy taken at that
-  position, so the import holds every committed event and no other. The
-  equivalence check of LIFE-35 runs. The directory then sets the engine
-  mark and changes which engine answers for the space, in one transaction.
-  An event that arrives between the stop and the switch is refused with an
-  outcome that tells the client to send it again. If the import or the
-  check fails, admission resumes on today's runtime and the mark is not
-  set.
-- **LIFE-55.** After the mark is set, a space does not move back. The
-  original database is kept, unwritten, for a stated period, and is used
-  only for comparison. A defect found after the switch is repaired on this
-  engine, by a new plan or by a recovery (LIFE-24).
 
 ### Tools
 
@@ -303,10 +294,9 @@ and a case that shows it:
 - **LIFE-52.** An address a tool accepts or prints for a row or a field is
   accepted by the repository's reference parser.
 - **LIFE-53.** These commands exist: check a pattern against the language
-  and report each rejected construct; run the census; import a space on a
-  copy and report the label verdicts and the equivalence check; rehearse a
-  plan upgrade and report its changes; list the links that would cross
-  engines. Each is described in a live document.
+  and report each rejected construct; run the census; rehearse the
+  transition on copies and print its report; rehearse a plan upgrade and
+  report its changes. Each is described in a live document.
 
 ## Failure modes this design rules out
 
@@ -318,18 +308,19 @@ and a case that shows it:
 | Scope is not carried from the type through storage and rendering | The migration cases | T-LIFE-10 | B-134 |
 | A populated piece has no path through a code change | LIFE-1 to LIFE-17 | T-LIFE-1 to T-LIFE-4 | B-135, A-193, A-194 |
 | Readiness is counted per accepted callback and not per whole pattern | LIFE-44 | T-LIFE-9 | B-136 |
-| An importer and the live handlers produce different rows from the same events | LIFE-37 | T-LIFE-7 | B-137 |
-| An import leaves a sequence where the next value collides with an imported one | LIFE-32, and system-minted identity (D5) | T-LIFE-7 | B-138, A-023 |
-| A value shaped like a capability is imported as one | LIFE-30 | T-LIFE-6 | B-139 |
-| A label comparison with no baseline accepts a downgrade | LIFE-33 | T-LIFE-6 | B-140 |
-| A bridge emits an address the old reference parser refuses | LIFE-47, LIFE-52 | T-LIFE-11 | B-141 |
-| A fingerprint maps two different values to one | LIFE-31 | T-LIFE-6 | B-142 |
-| One value the old store can hold aborts the whole migration | LIFE-31 | T-LIFE-6 | B-143 |
+| An importer and the live handlers produce different rows from the same events | LIFE-28: there is no importer, and the tool calls the handlers | T-LIFE-7 | B-137 |
+| An import leaves a sequence where the next value collides with an imported one | LIFE-28, LIFE-31, and system-minted identity (D5) | T-LIFE-7 | B-138, A-023 |
+| A value shaped like a capability is imported as one | LIFE-32 | T-LIFE-6 | B-139 |
+| A label comparison with no baseline accepts a downgrade | LIFE-34 | T-LIFE-6 | B-140 |
+| A bridge emits an address the old reference parser refuses | LIFE-26: there is no bridge. LIFE-52 | T-LIFE-11 | B-141 |
+| A fingerprint maps two different values to one | LIFE-33 | T-LIFE-6 | B-142 |
+| One value the old store can hold aborts the whole migration | LIFE-30, LIFE-33 | T-LIFE-6 | B-143 |
 | A view of the rewritten pattern is not scoped to its parent | LIFE-42 | T-LIFE-9 | B-144, B-145 |
 | A window keeps the wrong end of its order | LIFE-42 | T-LIFE-9 | B-146 |
 | A handler input is dropped in the rewrite, or an empty value is treated differently | LIFE-43 | T-LIFE-9 | B-147, B-148 |
 | A text-matching rule changes in the rewrite | LIFE-43 | T-LIFE-9 | B-149 |
-| A migration is tested on stand-in types, classifies documents by identifier prefix, and checks equivalence against its own output | LIFE-26, LIFE-27, LIFE-35 | T-LIFE-5, T-LIFE-6 | C-141, A-197, A-266 |
+| A migration is tested on stand-in types, classifies documents by identifier prefix, and checks equivalence against its own output | LIFE-28, LIFE-29, LIFE-35 | T-LIFE-5, T-LIFE-6 | C-141, A-197, A-266 |
+| A design carries rules that exist only to keep old data, and a partial move leaves links that cross engines | LIFE-26, LIFE-27 | T-LIFE-12 | D-006, D-020 |
 | A rehearsal of a policy change on a branch changes the main line | LIFE-22 | T-LIFE-8 | A-047 |
 | A raised integrity floor trusts old rows without checking them | The schema-change table, LIFE-24 | T-LIFE-2, T-LIFE-8 | A-054 |
 | A migration stalls live events | LIFE-8 | T-LIFE-3 | A-063, A-194 |
@@ -357,20 +348,27 @@ and a case that shows it:
   unchanged export still reads, a consumer bound to an incompatibly changed
   export caused the upgrade to be refused, a pending event for a changed
   verb is refused with the stated outcome, and a replay of the log runs old
-  events under the old plan.
-- **T-LIFE-5. Import of a real space.** A copy of a real space of each
-  workload pattern is imported. Identifiers are byte for byte those of the
-  source. The equivalence check passes for three viewers with different
-  access. The original database is unchanged.
-- **T-LIFE-6. Import refusals.** A source value with the shape of a
-  reference in a data field stays data. A source document with no label
-  stops the import. A row whose new label would be looser stops it. A
-  space that holds a 64-bit integer value, and one that holds the text of
-  that integer, import to different rows with different fingerprints.
-- **T-LIFE-7. Import equals replay.** The same source events are replayed
-  through the handlers and imported by the seeding importer, and the two
-  spaces hold the same identifiers, authors, and field values. The next
-  number a pattern-level sequence gives is one past the highest imported.
+  events under the old plan. With three instances of the pattern in the
+  space, all three run the new plan after the one upgrade event, and no
+  command upgrades one of them alone (LIFE-15).
+- **T-LIFE-5. The transition on copies.** For each kind on the carry list,
+  copies of real spaces are carried. Every entity the report lists as
+  carried exists here under a new identifier, a reference between two
+  carried entities points at the new identifier, and the report lists each
+  thing left behind. The check of LIFE-35 runs for three viewers with
+  different access. The tool holds a session of the transition principal
+  and nothing else, and the originals are unchanged.
+- **T-LIFE-6. What is not carried.** A source value with the shape of a
+  reference in a data field stays data. A source document with no label,
+  and one whose label class the carry map does not name, are not carried
+  and are reported. A source value the destination's type cannot hold is
+  left out, and the rest of the transition completes. A 64-bit integer and
+  the text of that integer have different fingerprints.
+- **T-LIFE-7. Carried rows are handler rows.** A carried entity's rows
+  equal the rows the same verb writes for any client that sends the same
+  arguments: their labels, and the transition principal as issuer. After
+  the transition, the next number of a pattern-level sequence does not
+  collide with a carried one.
 - **T-LIFE-8. Undo, branch, recovery.** An undo of a field someone else
   changed since leaves it. A restored value lacks the integrity bound to
   the earlier value. A policy tightened on a branch does not affect the
@@ -389,13 +387,12 @@ and a case that shows it:
   inspector's output for a space equals what the server reads for an
   operator. Every address a tool prints is accepted by the reference
   parser.
-- **T-LIFE-12. Engine mark.** A link from an imported space to a space not
-  yet imported reads as unavailable, and the import tool listed it
-  beforehand. A space is moved while a client sends events: every event
-  admitted before the stop is in the import, an event sent between the
-  stop and the switch runs once, on the new engine, and no event runs on
-  both. A move whose check fails leaves the space served by today's
-  runtime with no mark set. After a mark is set, no command clears it.
+- **T-LIFE-12. One switch.** The transition is run while clients send
+  events. Every event admitted before the stop is in the copies, and an
+  event sent after the stop is refused with an outcome. When the owner says
+  no, today's runtime serves again with its databases unchanged. Until the
+  owner says yes, this engine accepts no client. The core's build exports
+  no call that writes rows other than through an event.
 
 ## Interfaces to other modules
 
@@ -406,10 +403,10 @@ and a case that shows it:
   identifier means for state.
 - [Store and commit](06-store-and-commit.md) holds the batch log that undo,
   recovery, and replay read, and decides retention.
-- [Labels and policy](08-labels-and-policy.md) decides what a restored or
-  imported row's label and integrity are.
-- [Server host](11-server-host.md) holds the engine mark and runs migration
-  turns.
+- [Labels and policy](08-labels-and-policy.md) decides what a restored
+  row's label and integrity are.
+- [Server host](11-server-host.md) runs migration turns, and is the
+  protocol the transition tool writes through.
 - [Across spaces and servers](12-across-spaces-and-servers.md) checks
   contracts when either side of a binding is upgraded.
 
@@ -422,20 +419,18 @@ Every row is also in
 | --- | --- |
 | Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from §8.12 |
 | Declared-policy changes that are local to a branch | A rehearsal tests a tightened policy without changing the main line, while revocations stay global |
-| Integrity imported under a named trust assumption | LIFE-34 introduces integrity whose evidence the kernel did not verify. What it may satisfy has to be stated. |
-| The mapping from a source document's label to a row's label | LIFE-33 compares labels from two representations, and the mapping decides the verdict |
 
 ## Open questions
 
-- **One version per space.** LIFE-15 upgrades every instance of a pattern in
-  a space together, so a space holds one layout of that pattern's relations
-  and one set of handlers, and an upgrade is one event. The alternative is
-  a version per instance: each instance names its own plan, as each piece
-  names its own source today, and two instances of one pattern in a space
-  can differ. That lets one instance be upgraded or held back alone. It
-  costs a relation layout per version in use, queries over all instances
-  that read every layout, and a migration that can stop halfway. Whether
-  two versions of one pattern must ever run in one space is not decided.
+- **The carry list and the list of rewritten patterns** are the owner's to
+  choose, and neither is chosen. The transition tool and the rewrite are
+  sized by them.
+- **Authorship of carried data.** A carried entity is issued by the
+  transition principal (LIFE-34), so the person who wrote it under today's
+  runtime cannot later act on it as its issuer. If that is wanted for a
+  kind, the person issues it again from their own session after the
+  transition. Asserting another person's authorship would need a CFC
+  ruling and is not designed.
 - **Who writes the parity map,** and how an original test written against
   today's interfaces is shown to have a faithful counterpart.
 - **The retention of the batch log** sets how far undo and recovery reach,
@@ -446,7 +441,7 @@ Every row is also in
   parser accepts, and the parser's grammar is defined for today's cells.
 - **The file-system mount's layout** over relations and rows is not
   designed.
-- **The size of the rewrite.** How many patterns change, and how much of
-  each, is not known until the census runs. Every rewritten pattern needs
-  the tests of its original as its acceptance, and a pattern without tests
-  needs them written against the original first.
+- **The size of the rewrite.** How much of each chosen pattern changes is
+  not known until the census runs. Every rewritten pattern needs the tests
+  of its original as its acceptance, and a pattern without tests needs them
+  written against the original first.

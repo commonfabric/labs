@@ -17,7 +17,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
   browser. The plan is one file per milestone, each with work packages a
   coordinating agent delegates to subagents and a gate a person decides.
   Milestones 0 to 6 measure today's runtime, build the core, and hold every
-  latency target on hand-written plans before a compiler is written.
+  single-server latency target on hand-written plans before a compiler is
+  written.
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several

@@ -36,7 +36,13 @@ one of the four rules below requires it.
   is an ordinary expression over collections. Its value is what that
   expression gives when it is run as plain JavaScript over arrays of the
   rows the viewer may read. The engine may evaluate it another way, and
-  every such way is an optimization that gives the same value.
+  every such way is an optimization that gives the same value. Two things
+  differ from what an unmodified JavaScript engine gives, and the
+  plain-evaluation harness models both. A strict row-set read (LANG-29)
+  from which a contributor is withheld is a refusal, and not the value over
+  the rows that remain, so the harness is given the withheld contributors
+  as well. A comparison of two strings with `<` follows LANG-75 and not the
+  order of UTF-16 code units, so the harness supplies that comparison.
 - **LANG-3. The system mints identity** (D5). An author declares no key
   field and builds no key. A value that a person or a client can type is
   never an identity.
@@ -92,33 +98,39 @@ const rate = handler<{ flavor: Flavor; mark: Mark }, { ratings: Rating[] }>(
 );
 
 export default pattern<Input>(({ title, flavors, ratings }, { viewer }) => {
-  const board = flavors
-    .map((flavor) => {
-      const marks = ratings.filter((r) => r.flavor === flavor);
-      return {
-        flavor,
-        yes: marks.filter((r) => r.mark === "yes").length,
-        no: marks.filter((r) => r.mark === "no").length,
-        mine: marks.find((r) => r.issuer === viewer),
-      };
-    })
-    .toSorted((a, b) => b.yes - a.yes)
-    .slice(0, 50);
+  const tallies = flavors.map((flavor) => {
+    const marks = ratings.filter((r) => r.flavor === flavor);
+    return {
+      flavor,
+      yes: marks.filter((r) => r.mark === "yes").length,
+      no: marks.filter((r) => r.mark === "no").length,
+      mine: marks.find((r) => r.issuer === viewer),
+    };
+  });
+  const leaders = tallies.toSorted((a, b) => b.yes - a.yes).slice(0, 50);
 
   return {
     rate: rate({ ratings }),
     [UI]: (
       <section>
         <h2>{title.trim()}</h2>
-        {board.map((row) => <FlavorCard {...row} onRate={rate({ ratings })} />)}
+        <ol>
+          {leaders.map((row) => <li>{row.flavor.name}: {row.yes}</li>)}
+        </ol>
+        {tallies.map((row) => (
+          <FlavorCard {...row} onRate={rate({ ratings })} />
+        ))}
       </section>
     ),
   };
 });
 ```
 
-`FlavorCard` is a sub-pattern applied to each row of the window, and it may
-keep state of its own. Nothing in the example builds a key, and
+`FlavorCard` is a sub-pattern applied to each flavor, and it may keep state
+of its own. The cards are in the collection's order, so a card does not
+move under a person's pointer when a vote changes the ranking. The ranked
+list is separate and holds no control. Nothing in the example builds a key,
+and
 `r.flavor === flavor` compares two references. The names that are not
 JavaScript or TypeScript are `Statement`, `issuer`, `remove`, `PerSpace`,
 `handler`, `pattern`, and `UI`. The spellings are placeholders that
@@ -134,10 +146,17 @@ State is declared by TypeScript types, and by nothing else.
   `handler<Event, State>(fn)`, and the function's parameters are not
   described a second time.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
-  `string`, a decimal, bytes, a literal union, a record of fields, an array
+  `string`, a decimal, bytes, `Principal`, a literal union, a record of
+  fields, an array
   of values, a tagged union of records, another row type, an array of a row
   type, or one of these wrapped in a scope, a default, or a policy type. A
   row may hold nested records and arrays of values.
+- **LANG-81.** A `Principal` value names a person or an agent. It supports
+  `===`, `!==`, and use as the key of a lookup or a join, such as a join to
+  a profile for a name to show. No expression reads its text, builds one
+  from a string, or turns one into a string, so a record such as a
+  membership holds who the member is without holding an identifier as text
+  or a copy of a name.
 - **LANG-10.** A field typed as another row type is a reference to that row.
   A reference is obtained from an input, from a row the code read, or from a
   row the code created. No expression builds one from a string, a number, or
@@ -154,7 +173,11 @@ State is declared by TypeScript types, and by nothing else.
 - **LANG-13.** A value read from a user-scope or session-scope field carries
   that scope's label. Writing it to a field of a wider scope is a flow that
   the commit check decides, and where both scopes are known from the types
-  the compiler reports it as an error.
+  the compiler reports it as an error. The other direction is also a flow:
+  a value read from a confidential space-scope row and written to a user-scope
+  or session-scope field, as a bookmark, a draft, or a per-row flag does.
+  What label that stored value carries is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
 - **LANG-15.** A _statement_ is a row type that extends `Statement`. The
@@ -465,7 +488,7 @@ not in this table is a compile error that names the method.
 | Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function: `get`, `set`, `has`, `delete`, `size`, iteration in insertion order | A `Map` or `Set` as a field type, or one that leaves the function that created it |
-| `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value | `JSON.parse` whose result type is not declared, a reviver, a replacer |
+| `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
@@ -492,7 +515,7 @@ Each exclusion has a replacement in the language or outside it.
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
 | Unrestricted browser code | The language is closed | A guest frame |
-| Recursion or a loop with no end | Work is bounded | Fuel. An event that exhausts it is refused. |
+| Recursion with no end, or a loop with no end | Work is bounded | Fuel and a call depth. Recursion that ends is permitted (PLAN-44). An event that exhausts either is refused. |
 
 ### The language survey
 
@@ -555,6 +578,9 @@ implementation plan sets out.
 | The supported language equals what the example patterns happen to use | LANG-6, LANG-76, LANG-77 | T-LANG-1 | C-039 |
 | A rewritten pattern lets a person act who could not act in the original | LANG-78 | T-LANG-16 | B-131 |
 | Two sub-patterns cannot share one writable field | LANG-16, LANG-59 | T-LANG-12 | B-132 |
+| A member is stored as the text of an identifier or as a copy of a name, because a row has no type for a principal, and a serializer turns a principal or a reference into text | LANG-81, and the `JSON` row of the standard library table | T-LANG-17 | D-028 |
+| Controls sit in a list that is sorted by the value they change, so a card moves under the pointer when a vote is counted | The bakery example keeps the ranked list apart from the cards | T-LANG-17 | D-029 |
+| A derived value is specified as plain JavaScript over the rows a viewer may read, which drops withheld contributors everywhere and compares strings by code unit | LANG-2 | T-LANG-2 | D-026 |
 
 ## Tests
 
@@ -633,6 +659,12 @@ implementation plan sets out.
   the pattern it replaces, run headlessly and through the rendered controls.
   The first case is a poll in which a person who has not joined cannot vote.
 
+- **T-LANG-17. Principals and stable lists.** A row type with a `Principal`
+  field compiles. Reading the principal as text, building one from a
+  string, and `JSON.stringify` of a value that holds one or holds a
+  reference are each compile errors. In the bakery example, a vote that
+  changes the ranking moves an entry of the ranked list and moves no card.
+
 ## Interfaces to other modules
 
 - [Compiler and plan](03-compiler-and-plan.md) implements this language:
@@ -655,6 +687,12 @@ implementation plan sets out.
 
 ## Open questions
 
+- **A value that is passed and not read.** A pattern that routes or lays
+  out values it has no need to read still holds them as readable values or
+  as references it can compare. A wrapper type, `Opaque<T>`, would let it
+  store and pass a value or a reference with no read and no `===`, checked
+  by the compiler and the verifier. It is not designed, and what label such
+  a handle carries is a CFC question.
 - **The spellings of the added names.** `Statement`, `issuer`, `remove`,
   `Writable`, and the collection's insert and move methods are placeholders.
   The survey settles them.

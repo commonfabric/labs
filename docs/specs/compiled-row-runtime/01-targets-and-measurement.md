@@ -75,7 +75,7 @@ Reads on demand:
 | Read a board summary of about 200 rows from a maintained view | 1.5 ms | 4.0 ms |
 | Read a parked view that has not changed | 0.02 ms | 0.1 ms |
 | Bring a parked view up to date with 50 changes that concern it, among 10,000 commits that do not | 1.0 ms | 3.0 ms |
-| Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning | 1.5 ms | 4.0 ms |
+| Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning. A `skip` read that owes an audit record is a durable event and has that target (VIEW-10). | 1.5 ms | 4.0 ms |
 | Wake a space parked on disk, and return a read or fire a rule | 15 ms | 40 ms |
 
 Across spaces on one server:
@@ -235,9 +235,8 @@ benchmark, a pull request, or a document.
 - **TGT-13. A size is measured on the wire.** A byte count for a response or
   a delta is taken from the transport for the same selection and the same
   viewer in both arms.
-- **TGT-14. A seeded data set is produced by the workload's own handlers**,
-  or by an importer that is tested to give the same rows, identities,
-  issuers, and labels as the handlers given the same source events.
+- **TGT-14. A seeded data set is produced by the workload's own
+  handlers.** Nothing else writes the rows a benchmark measures.
 - **TGT-23. A report names what it ran.** It lists the patterns and plans
   that executed, the number of rows the measured state held as read back
   from the store after seeding, where the input data came from, the machine,
@@ -395,6 +394,7 @@ same way a latency is.
 | --- | --- |
 | Any event | Counted for its batch as a whole: rows written to relation tables equal the sum of the handlers' own writes, and beside them the batch writes one log record in all and one `events` row for each event. Index entries and change-index entries are counted apart and are proportional to the rows written. |
 | A batch | One database transaction and one sync |
+| A batch that changes a grant, a revocation, or a consumed claim, that reserves or records an effect attempt, or that reserves a block of identifiers | One more transaction and sync, in the directory ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)) |
 | A read of a window | Rows read are proportional to the rows returned |
 | A parked view that is current | No row read |
 | A parked view catching up | Rows read are proportional to the changes that concern it |
@@ -413,10 +413,14 @@ same way a latency is.
 ## Reference hardware
 
 The durable targets depend on storage whose sync completes in about a
-millisecond. The implementation plan names one server machine and its sync
-call, and confirms by test that the call reaches stable media. Durable
-targets are judged on that machine only. A developer's laptop may take
-several times as long, and a figure taken there is reported as not durable.
+millisecond and reaches stable media, which in practice is an NVMe drive
+with power-loss protection. The implementation plan names one server
+machine and its sync call, and confirms by test that the call reaches
+stable media. Durable targets are judged on that machine only. A run on
+other hardware whose sync reaches stable media, such as macOS with
+`fullfsync`, is durable and may take several times as long, and its figure
+is reported as durable on other hardware. A run whose sync does not reach
+stable media is reported as not durable.
 
 ## The gate
 
@@ -449,7 +453,17 @@ archived.
 
 If indexed rows alone account for most of the gain, that part is carried
 forward, and the compiler, the store, and the renderer are evaluated
-separately. The implementation plan's attribution step measures this.
+separately.
+
+- **TGT-41.** How much of the gain indexed rows explain is measured by a
+  matched comparison before the gate is decided. Each of the four workloads
+  is run from the same events to the same visible endpoint, with the same
+  authorization checks and the same durability, in two arrangements that
+  differ only in storage: the rows in indexed tables as
+  [Store and commit](06-store-and-commit.md) lays them out, and the same
+  rows as one encoded document per entity with no index beyond its
+  identifier. The gate's record states both figures for each target, and
+  the difference is what indexing explains.
 
 ## Failure modes this design rules out
 
@@ -485,6 +499,8 @@ separately. The implementation plan's attribution step measures this.
 | Seed data gives two encodings of one instant that disagree | TGT-39 | T-TGT-12 | B-127 |
 | A sync does not reach stable media, so "durable" figures are several times too low | TGT-10 | T-TGT-5 | C-108, A-014 |
 | A per-row call across the boundary of the core dominates a read | The count for "any request", TGT-35 | T-TGT-3 | C-046, A-012, A-020 |
+| The decision to go on depends on how much indexed storage explains, and no measurement isolates it | TGT-41 | T-TGT-13 | D-012 |
+| A figure from a laptop whose sync reaches stable media is reported as not durable | Reference hardware | T-TGT-13 | D-027 |
 
 ## Tests
 
@@ -500,8 +516,9 @@ separately. The implementation plan's attribution step measures this.
   round trip.
 - **T-TGT-5.** The sync is verified on the reference hardware by a
   power-loss or device-level check that the implementation plan specifies.
-- **T-TGT-6.** For each workload, an importer's output equals the output of
-  replaying the same source events through the handlers, under TGT-14.
+- **T-TGT-6.** For each workload, every row of the seeded state has an
+  event of the workload's own handlers in the batch log that wrote it,
+  under TGT-14.
 - **T-TGT-7.** The harness refuses to print a 95th percentile from fewer
   than 300 samples or a median from fewer than 30, and prints the sample
   count and the warm-up in every row.
@@ -522,6 +539,11 @@ separately. The implementation plan's attribution step measures this.
 - **T-TGT-12.** Each benchmark reads back the size of its seeded state and
   fails when it is smaller than the scale its row states. Seeded times given
   in two encodings are equal.
+- **T-TGT-13. The matched comparison.** The results script runs each
+  workload in the two arrangements of TGT-41 and fails when
+  the two runs differ in their events, their endpoint, their authorization
+  checks, or their sync calls. Each figure is printed with the hardware it
+  was taken on and whether its sync reached stable media.
 
 ## Open questions
 
