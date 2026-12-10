@@ -747,10 +747,6 @@ describe("join-social-space", () => {
         space,
       );
 
-      expect(visit).toEqual({
-        joined: { decision: "registered", listed: true },
-        decision: "sent",
-      });
       expect(await recorded(joinerHome, "registered")).toEqual([{
         space,
         host: HOST,
@@ -762,6 +758,10 @@ describe("join-social-space", () => {
       expect(await recorded(joinerHome, "joined")).toEqual([
         { space, container: space },
       ]);
+      expect(visit).toEqual({
+        joined: { decision: "registered", listed: true },
+        decision: "sent",
+      });
     });
 
     it("lists a room Home's catalog holds no entry for, having the chat manager accept it before telling it of the visit", async () => {
@@ -775,10 +775,6 @@ describe("join-social-space", () => {
         space,
       );
 
-      expect(visit).toEqual({
-        joined: { decision: "registered", listed: false, accept: "sent" },
-        decision: "sent",
-      });
       expect(await recorded(joinerHome, "registered")).toEqual([
         expect.objectContaining({ space, kind: "fabrichat-room" }),
       ]);
@@ -786,6 +782,10 @@ describe("join-social-space", () => {
         { space, keepArchived: false },
       ]);
       expect(await recorded(joinerHome, "joined")).toEqual([{ space }]);
+      expect(visit).toEqual({
+        joined: { decision: "registered", listed: false, accept: "sent" },
+        decision: "sent",
+      });
     });
 
     it("opens no space Home's catalog lists besides the one visited", async () => {
@@ -844,12 +844,7 @@ describe("join-social-space", () => {
       );
       const revisited = await headOf(space);
 
-      expect(first).toEqual({
-        joined: { decision: "registered", listed: true, accept: "sent" },
-        decision: "sent",
-      });
       expect(listed).toBeGreaterThan(unvisited);
-      expect(again).toEqual({ decision: "sent" });
       expect(revisited).toBe(listed);
       expect(await recorded(joinerHome, "registered")).toEqual([
         expect.objectContaining({ space }),
@@ -857,6 +852,11 @@ describe("join-social-space", () => {
       expect((await chatsOf(manager)).memberships).toEqual([
         { space, state: "saved" },
       ]);
+      expect(first).toEqual({
+        joined: { decision: "registered", listed: true, accept: "sent" },
+        decision: "sent",
+      });
+      expect(again).toEqual({ decision: "sent" });
     });
   });
 });
