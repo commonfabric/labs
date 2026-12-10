@@ -1,12 +1,15 @@
 #!/usr/bin/env node
-/** Runs Cargo’s browser-target Rust test executable in Node’s WebAssembly host. */
+/** Runs the full Rust test executable in Node's WebAssembly host. */
 
 // The Cargo runner executes in Node and imports its built-in filesystem module.
 // deno-lint-ignore no-external-import
 import { readFile } from "node:fs/promises";
 
 if (process.argv.length !== 3) {
-  throw new Error("The WebAssembly test runner expects only a test executable");
+  throw new Error(
+    "This WebAssembly runner accepts a test executable without arguments. " +
+      "Use the native cargo test command for test filters or libtest options.",
+  );
 }
 
 const { instance } = await WebAssembly.instantiate(

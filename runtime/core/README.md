@@ -18,7 +18,14 @@ bash check-wasm-size.sh
 The WebAssembly test command runs the Cargo test executable in Node's
 WebAssembly host. Its launcher invokes Rust's test entry point with zero
 arguments. A WebAssembly trap fails the command, and this launcher runs the full
-Rust test executable on every invocation.
+Rust test executable on every invocation. Run the native test command for test
+filters and libtest options such as `--nocapture`. The browser target's Rust
+standard library has no process argument source and the Node launcher invokes
+the exported entry point directly.
+
+The workspace keeps Rust's target panic strategies. A native release can unwind
+to the server boundary required by CORE-76. A browser trap ends its WebAssembly
+instance under CORE-77.
 
 ## Proposed browser size ceiling
 

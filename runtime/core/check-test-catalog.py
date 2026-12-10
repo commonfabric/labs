@@ -9,6 +9,10 @@ TEST_ID = r"T-[A-Z]+-[0-9]+"
 PACKAGE_ID = r"(?:M[0-9]+|L)\.[1-9][0-9]*"
 TEST_RANGE = re.compile(rf"\b({TEST_ID})\b(?:\s+to\s+((?:T-|[0-9])\S*))?")
 PACKAGE_HEADING = re.compile(rf"^### ({PACKAGE_ID}) .+$", re.MULTILINE)
+MARKDOWN_TEST_ID = rf"(?:{TEST_ID}|`{TEST_ID}`)"
+ASSIGNMENT_TEST = rf"{MARKDOWN_TEST_ID}(?: to {MARKDOWN_TEST_ID})?"
+ASSIGNMENT_TESTS = re.compile(rf"{ASSIGNMENT_TEST}(?:,\s+{ASSIGNMENT_TEST})*")
+ASSIGNMENT_OWNERS = re.compile(rf"{PACKAGE_ID}(?:,\s+{PACKAGE_ID})*")
 OWNERSHIP_FIELD = re.compile(
     r"^- (?:\[[ xX]\] )?\*\*(?:Goal|Tests(?: to write(?: first)?)?)\.\*\*"
 )
@@ -127,30 +131,35 @@ def assigned_tests(plan_dir, errors):
     execution = (plan_dir / "execution.md").read_text(encoding="utf-8")
     fallback = section(execution, "Tests a work package does not name")
     for line in fallback.splitlines():
-        row = re.fullmatch(r"\|\s+(`?T-[^|]+)\|([^|]+)\|", line)
+        if not line.startswith("|") or line in (
+            "| Test | Work packages | Notes |",
+            "| --- | --- | --- |",
+        ):
+            continue
+        row = re.fullmatch(r"\|([^|]+)\|([^|]+)\|([^|]*)\|", line)
         if not row:
-            if re.match(r"^\|\s+`?T-", line):
-                errors.append(f"Invalid assignment row: {line}")
+            errors.append(f"Invalid assignment row: {line}")
             continue
-        tests, owners = row.groups()
+        tests, owners, notes = (field.strip() for field in row.groups())
+        if not ASSIGNMENT_TESTS.fullmatch(tests):
+            errors.append(f"Invalid test IDs in assignment: {tests}")
+            continue
         ids = set(test_ids(tests))
-        if not ids:
-            errors.append(f"Invalid test IDs in assignment: {tests.strip()}")
+        if (
+            owners == "Deferred"
+            and ids == {"T-CORE-14"}
+            and notes.startswith("The package that first adds a compiled function.")
+        ):
+            assignments.update(ids)
             continue
-        named_packages = set(re.findall(rf"\b{PACKAGE_ID}\b", owners))
+        if not ASSIGNMENT_OWNERS.fullmatch(owners):
+            errors.append(f"Invalid work packages in assignment of {tests}: {owners}")
+            continue
+        named_packages = {owner.strip() for owner in owners.split(",")}
         invalid_packages = named_packages - packages
         if invalid_packages:
             unknown = ", ".join(sorted(invalid_packages))
-            errors.append(
-                f"Unknown work packages in assignment of {tests.strip()}: {unknown}"
-            )
-            continue
-        deferred = (
-            ids == {"T-CORE-14"}
-            and "package that first adds a compiled function" in owners
-        )
-        if not named_packages and not deferred:
-            errors.append(f"No work package in assignment of {tests.strip()}")
+            errors.append(f"Unknown work packages in assignment of {tests}: {unknown}")
             continue
         assignments.update(ids)
 
