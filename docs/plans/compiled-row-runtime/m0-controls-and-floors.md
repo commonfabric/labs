@@ -51,8 +51,9 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       drives worker clients with no browser and ends when the vote rows
       arrive. Set up ten voters and ten options with server execution on.
       For the one-vote workload, keep three viewers in distinct browsers.
-      Time a cast and a recast separately, from the author's gesture until
-      each specified endpoint, including the last viewer's rendered winner.
+      Time a cast and a recast separately, from the author's gesture to local
+      feedback, the second viewer's committed result, durable confirmation
+      at the author, and the last viewer's rendered winner.
       The 100-concurrent-event server burst has a separate settlement endpoint.
 - **Read first.** TGT-2, TGT-3, TGT-6, TGT-17, the "Workloads" table.
 - **Files owned.** The benchmark files under `patterns/integration/` for

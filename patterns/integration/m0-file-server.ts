@@ -179,7 +179,9 @@ export async function openDatabaseFiles(pid: number, databasePath: string) {
     );
     return files.filter((file) => open.has(file));
   }
-  return undefined;
+  throw new Error(
+    `SQLite descriptor inspection is unavailable on ${Deno.build.os}`,
+  );
 }
 
 if (import.meta.main) {
