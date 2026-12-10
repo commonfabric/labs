@@ -202,7 +202,8 @@ export interface SocialSpaceVisit {
  * sent, which is before the manager has handled it.
  *
  * @throws When reading what vetting needs fails other than by a refusal of
- *   access, or when the host cannot tell the space's kind.
+ *   access, or when the host cannot tell the space's kind. A failure of step
+ *   1 is thrown once step 2 has been taken.
  */
 export async function joinVisitedSpaceOf(
   runtime: Runtime,
@@ -210,8 +211,17 @@ export async function joinVisitedSpaceOf(
   identity: DID,
   space: DID,
 ): Promise<SocialSpaceVisit> {
-  const joined = await joinUnlistedSpaceOf(runtime, home, identity, space);
+  // The room a space declares is the chat manager's to hear of whatever came
+  // of joining the space, so a failure there waits until it has been told.
+  let joined: SocialSpaceJoin | undefined;
+  let failure: { error: unknown } | undefined;
+  try {
+    joined = await joinUnlistedSpaceOf(runtime, home, identity, space);
+  } catch (error) {
+    failure = { error };
+  }
   const decision = await joinVisitedRoomOf(runtime, home, identity, space);
+  if (failure !== undefined) throw failure.error;
   return joined === undefined ? { decision } : { joined, decision };
 }
 

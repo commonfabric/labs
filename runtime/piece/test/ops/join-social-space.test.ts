@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
+import { stub } from "@std/testing/mock";
 import { createSession, Identity } from "@commonfabric/identity";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
@@ -789,6 +790,34 @@ describe("join-social-space", () => {
         joined: { decision: "registered", listed: false, accept: "sent" },
         decision: "sent",
       });
+    });
+
+    it("tells the chat manager of the room a space declares when joining the space fails, and then rejects with the failure", async () => {
+      const space = await socialSpace("fabrichat-room");
+      const joinerHome = await home();
+      // The kind is unreadable the first time it is asked for, which is when
+      // the join reads it, and readable after, when the room's vetting does.
+      const spaceKind = runtime.spaceKind.bind(runtime);
+      let asked = 0;
+      using _kind = stub(
+        runtime,
+        "spaceKind",
+        (of) =>
+          asked++ === 0
+            ? Promise.reject(new Error("The kind is unreadable"))
+            : spaceKind(of),
+      );
+
+      const visit = joinVisitedSpaceOf(
+        runtime,
+        joinerHome,
+        joiner.did(),
+        space,
+      );
+
+      await expect(visit).rejects.toThrow("The kind is unreadable");
+      expect(await recorded(joinerHome, "joined")).toEqual([{ space }]);
+      expect(await recorded(joinerHome, "registered")).toEqual([]);
     });
 
     it("opens no space Home's catalog lists besides the one visited", async () => {
