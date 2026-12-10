@@ -236,12 +236,15 @@ export interface MemberChipOutput {
  */
 export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
   ({ member, myProfile, startDirect }) => {
-    // A badge resolves the profile it is bound to once, when it is bound, and
-    // a member is listed before the owner of a profile of theirs is known. So
-    // the badge that shows a profile is mapped from a list that holds the
-    // profile only once it is known, and is bound to it from the start; the
-    // one that shows the principal is mapped from a list that holds it only
-    // while there is no profile.
+    // `cf-profile-badge` resolves the cell bound to its `$profile` once, when
+    // it is bound, and follows no link that appears there later; and a member
+    // is listed before the owner of a profile of theirs is known. So the
+    // badge that shows a profile is mapped from a list that holds the profile
+    // only once it is known, and is bound to it from the start; the one that
+    // shows the principal is mapped from a list that holds it only while there
+    // is no profile.
+    // TODO(profile-badge): Bind `member.profiles[0]` directly once the badge
+    // resolves its profile again when the link at its bound cell changes.
     const faces = computed((): ParticipantProfile[] =>
       member.profiles.slice(0, 1)
     );

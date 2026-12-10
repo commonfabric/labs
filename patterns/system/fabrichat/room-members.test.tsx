@@ -43,6 +43,7 @@ import {
   findElements,
   findNodeById,
   findNodeByProp,
+  propsOf,
   propValue,
 } from "../../tools/test-support/vnode-helpers.ts";
 import { type MessagesValue } from "./room-records.tsx";
@@ -307,7 +308,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       },
       // The chip row shows one chip for each member. Alice's shows the
       // profile she joined under; Bob's and Carol's, with no profile, show
-      // their principals, shortened.
+      // their principals, shortened, by a badge bound to no profile.
       {
         assertion: assert(() => {
           const own = memberOf(room.members, setup.aliceDid.get())?.profiles ??
@@ -319,7 +320,9 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
                 "cf-profile-badge",
               ).length === 3 &&
             equals(badgeProfileOf(room[UI], setup.aliceDid.get()), own[0]) &&
-            badgeProfileOf(room[UI], bob) === undefined &&
+            // Bob's badge is bound to no profile at all, not to a place one
+            // could appear later, which a badge would not follow.
+            propsOf(badgeOf(room[UI], bob))?.$profile === undefined &&
             propValue(badgeOf(room[UI], bob), "fallbackName") ===
               shortDid(bob) &&
             propValue(badgeOf(room[UI], carol), "fallbackName") ===
