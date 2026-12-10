@@ -2477,8 +2477,9 @@ export class PiecesController<T = unknown> {
    *
    * Resolves with what came of it, once the join's calls have settled and any
    * event is sent, which is before the manager has handled it. Rejects when
-   * Home cannot be brought up, or when reading what vetting needs fails other
-   * than by a refusal of access.
+   * Home cannot be brought up, when reading what vetting needs fails other
+   * than by a refusal of access, or when the host cannot tell the space's
+   * kind.
    */
   async joinVisitedRoom(space: DID): Promise<SocialSpaceVisit> {
     this.#assertHomeSpace("join a visited room");

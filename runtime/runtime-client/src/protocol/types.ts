@@ -4287,10 +4287,9 @@ export type HomePatternResponse = {
  * has no `joinRoom`, or the reason vetting refused the space or its declared
  * chat.
  */
-export type JoinVisitedRoomResponse = {
-  joined?: SocialSpaceJoin;
-  decision?: JoinVisitDecision;
-};
+export type JoinVisitedRoomResponse =
+  | { joined?: undefined; decision?: undefined }
+  | { joined?: SocialSpaceJoin; decision: JoinVisitDecision };
 
 /**
  * A cell's display label. `undefined` means the cell carries none, which is

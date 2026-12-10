@@ -420,9 +420,13 @@ design, as below.
   [first contact](FabriChatManager.md#first-contact)), so the manager's
   rendering shows each queued notice with a link to its room, for the room's
   creator to send on, until it is reported delivered or the room's roster
-  lists its recipient. Whoever opens the room's link, and whoever forgot the
-  room, joins it by writing in it: the room sends the writer's manager
-  `joinRoom`, which lists the room, or lists a forgotten one again.
+  lists its recipient. Whoever opens the room's link in the labs shell joins
+  it by the visit, which has Home register and the manager accept a room Home
+  holds no entry for
+  ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
+  Whoever opens it in another host, or forgot the room, joins it by writing in
+  it: the room sends the writer's manager `joinRoom`, which lists the room, or
+  lists a forgotten one again.
 - **The index discovers rooms and keeps individual choices.** The manager
   lists saved standalone rooms from Home's shared-space catalog, and finds
   declared conversations through other saved spaces' root `chatRoom` links.
@@ -433,7 +437,8 @@ design, as below.
   room supplies its container's declaration, and restores an archived room
   unless an acceptance sets `keepArchived`. A successful message or reaction
   sends this declaration to `joinRoom`. The host can also join the declared
-  conversation when the user visits a container
+  conversation when the user visits a container, having Home register a Loom
+  it holds no entry for first
   ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 - **Request ids.** A rendered control sends no `requestId`, and the manager
   uses the event's own key (`eventKey()`), which is the same on every run of

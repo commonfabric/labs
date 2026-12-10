@@ -1299,13 +1299,14 @@ saved, archived or otherwise, and Home has `registerSharedSpace`, the visit
 joins the space as joining it by an invitation does (`joinSocialSpaceOf()`,
 above), once it finds that the user can write to the space: by the kind the
 space declares, or as a Loom's where it declares none, with the profile Home's
-`#profile` puts first. So Home registers a room or a Loom, has its chat
-manager accept a room, restoring an entry the person archived, and the profile
-goes onto the space's roster. A space of a kind the share intake does not
+`#profile` puts first. So Home registers a room or a Loom, and has its chat
+manager accept a room, restoring an entry the person archived; where Home
+lists a profile, that profile goes onto the space's roster. A space of a kind the share intake does not
 admit, or one vetting refuses as that kind, is registered nowhere. Of Home's
 catalog, the worker reads only the entry for the visited space, which loads no
 other space the catalog lists. A space the catalog holds an entry for skips
-this step, so it writes nothing for that space.
+this step, so Home registers nothing for it and no roster entry is written by
+this step; what the second step writes is said below.
 
 Second, the visit tells Home's chat manager of the room the space declares. If
 Home has no `chatManager.joinRoom` stream, this step returns `no-chat-manager`
@@ -1340,8 +1341,9 @@ date, writes nothing in the room's space, and records nothing for the join
 [`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md#joinroomrequestid-string-room-cellchatroomoutput)).
 Any other room it makes one of the user's chats, and, once the user's profile
 has resolved, adds them to its participants: a Loom's declared conversation,
-which Home lists through the Loom, a room the user forgot, which it lists
-again, and a direct room the user created, which accepting does not list. So a
+which Home lists through the Loom unless the Loom's catalog entry is archived,
+a room the user forgot, which it lists again, and a direct room the user
+created, which accepting does not list. So a
 person who opens a joinable group's link, a Loom they were admitted to, or a
 room they were admitted to and offered nothing, finds it in Home without a step
 of their own. Which visits count as joining is the shell's choice: another host

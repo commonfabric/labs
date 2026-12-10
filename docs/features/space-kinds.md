@@ -114,8 +114,9 @@ of a space declaring another kind, for good. A host that cannot tell the kind
 leaves the offer to be vetted again;
 [the private inbox](private-inbox.md#the-share-intake) describes the intake. The
 labs shell's join of a space the user visits uses the kind twice. It joins a
-space Home does not list yet as a space of the kind it declares, or as a
-`loom` where it declares none, with the vetting that kind's offer gets. And it
+space Home's catalog holds no entry for at all, under any kind, as a space of
+the kind it declares, or as a `loom` where it declares none, with the vetting
+that kind's offer gets. And it
 selects the locator of the room the space declares: `fabrichat-room` uses that
 strict root contract, while every other kind, including an undeclared kind,
 uses the root's explicit `chatRoom` link

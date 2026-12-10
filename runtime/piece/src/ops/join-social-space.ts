@@ -77,9 +77,10 @@ export type SocialSpaceJoin =
 export type RoomAcceptance = "sent" | "missing";
 
 /**
- * Joins `identity`, whose Home's result is `home`, to `space`, a space it was
- * admitted to by an invitation naming `kind`, the space's kind as the
- * invitation's preview says it:
+ * Joins `identity`, whose Home's result is `home`, to `space`, a space of
+ * `kind`: one it was admitted to by an invitation, whose preview names the
+ * kind, or one it visits, whose declared kind {@link joinVisitedSpaceOf}
+ * reads:
  *
  * 1. refuses a kind the share intake does not admit, and vets the space as a
  *    space of that kind for `identity`, as the intake vets an offered one;
@@ -88,8 +89,8 @@ export type RoomAcceptance = "sent" | "missing";
  *    and the profile joined with, as the intake does for an offer;
  * 3. for a `fabrichat-room` Home holds, newly or already, or registered with
  *    a result not readable here, has Home's chat manager accept the room, as
- *    the intake does for a new one (`acceptRoom()`). Joining by a link is
- *    the person's own choice to have the room listed, so the acceptance
+ *    the intake does for a new one (`acceptRoom()`). Joining by a link or a
+ *    visit is the person's own choice to have the room listed, so the acceptance
  *    restores an entry they archived, where the intake's leaves one archived.
  *    A room Home holds already is accepted too, so that a join made again
  *    after one whose acceptance failed accepts it;
