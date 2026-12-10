@@ -1,12 +1,20 @@
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
+import { UnencodableValueError } from "@commonfabric/data-model/codec-common";
 
-import { applyCommit, close, type Engine, open } from "../v2/engine.ts";
+import {
+  applyCommit,
+  close,
+  type Engine,
+  open,
+  serverSeq,
+} from "../v2/engine.ts";
 import {
   encodeStoredCommit,
   type StoredClientCommit,
   storedReadCounts,
   storesCommit,
+  UnencodableOperationError,
 } from "../v2/stored-commit.ts";
 import {
   type ClientCommit,
@@ -58,6 +66,49 @@ const readingCommit = commit(2, {
 const carrying = (digest: unknown): ClientCommit =>
   ({ ...readingCommit, digest }) as unknown as ClientCommit;
 
+/** A record key one code point past the boundary codec's limit. */
+const overlongKey = "k".repeat(1025);
+
+/** A record holding itself. */
+const cyclic = (): Record<string, unknown> => {
+  const value: Record<string, unknown> = {};
+  value.self = value;
+  return value;
+};
+
+/**
+ * Values the boundary codec refuses, by the `kind` it refuses each with. The
+ * symbol's key, like the record key, is one code point past the limit.
+ */
+const refusedValues = {
+  "record-key-too-long": () => ({ [overlongKey]: 1 }),
+  "no-codec": () => ({ s: Symbol.for("s".repeat(1025)) }),
+  "cycle": cyclic,
+} as const;
+
+/**
+ * A commit of three operations, whose last two hold `refused`, a value the
+ * codec refuses.
+ */
+const refusingCommit = (refused: () => unknown): ClientCommit =>
+  commit(1, {
+    operations: [
+      setOp("of:fine", { n: 1 }),
+      setOp("of:refused", refused()),
+      setOp("of:also-refused", refused()),
+    ],
+  });
+
+/** Returns what `fn` throws, failing the test if it throws nothing. */
+const thrownBy = (fn: () => unknown): unknown => {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("Expected a throw.");
+};
+
 /** SHA-256 as unpadded base64url, by WebCrypto rather than the code under
  * test. */
 const webCryptoSha256 = async (text: string): Promise<string> => {
@@ -102,6 +153,39 @@ describe("stored-commit", () => {
 
       expect(encodeStoredCommit(readless, false)).toBe(
         encodeMemoryBoundary(readless),
+      );
+    });
+
+    for (const [kind, refused] of Object.entries(refusedValues)) {
+      it(`throws an \`UnencodableOperationError\` naming the first operation holding a value refused as \`${kind}\``, () => {
+        const error = thrownBy(() =>
+          encodeStoredCommit(refusingCommit(refused), true)
+        );
+
+        expect(error).toBeInstanceOf(UnencodableOperationError);
+        expect(error).toBeInstanceOf(UnencodableValueError);
+        const refusal = error as UnencodableOperationError;
+        expect(refusal.name).toBe("UnencodableValueError");
+        expect(refusal.kind).toBe(kind);
+        expect(refusal.operationIndex).toBe(1);
+        expect(refusal.message).toMatch(
+          /^operation 1 of the commit holds a value that cannot be encoded: /,
+        );
+      });
+    }
+
+    it("throws the codec's own refusal when no operation holds the value it refuses", () => {
+      const refused = {
+        ...commit(1, { operations: [setOp("of:fine", { n: 1 })] }),
+        extra: { [overlongKey]: 1 },
+      } as unknown as ClientCommit;
+
+      const error = thrownBy(() => encodeStoredCommit(refused, true));
+
+      expect(error).toBeInstanceOf(UnencodableValueError);
+      expect(error).not.toBeInstanceOf(UnencodableOperationError);
+      expect((error as UnencodableValueError).kind).toBe(
+        "record-key-too-long",
       );
     });
   });
@@ -233,6 +317,35 @@ describe("stored-commit", () => {
       });
       return applyCommit(engine, { sessionId: "s:a", commit: next }).seq;
     }
+
+    describe("given a commit holding a value the codec refuses", () => {
+      beforeEach(async () => {
+        path = await Deno.makeTempFile({ suffix: ".sqlite" });
+        engine = await open({ url: toFileUrl(path) });
+      });
+
+      it("throws an `UnencodableOperationError` naming the operation, and admits nothing", () => {
+        const before = serverSeq(engine);
+
+        const error = thrownBy(() =>
+          applyCommit(engine, {
+            sessionId: "s:a",
+            commit: refusingCommit(refusedValues["record-key-too-long"]),
+          })
+        );
+
+        expect(error).toBeInstanceOf(UnencodableOperationError);
+        expect((error as UnencodableOperationError).operationIndex).toBe(1);
+        expect(serverSeq(engine)).toBe(before);
+        // The refusal took nothing with it: the session's next commit, at the
+        // same `localSeq`, is admitted.
+        const admitted = applyCommit(engine, {
+          sessionId: "s:a",
+          commit: commit(1, { operations: [setOp("of:fine", { n: 1 })] }),
+        });
+        expect(admitted.seq).toBe(before + 1);
+      });
+    });
 
     describe("on an engine opened without `storeReadsDigest`", () => {
       beforeEach(async () => {

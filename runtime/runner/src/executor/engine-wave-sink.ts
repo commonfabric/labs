@@ -62,6 +62,7 @@ import {
   selectWritePathsSince,
   serverSeq,
   SpaceDeletedError,
+  UnencodableOperationError,
   WaveCommitConflictError,
   WavePreconditionError,
   WaveStaleReadError,
@@ -138,6 +139,15 @@ export function waveCommitFailureResult(
     return {
       error: {
         name: "RowLabelCommitError",
+        message: error.message,
+        failedOperation: error.operationIndex,
+      },
+    };
+  }
+  if (error instanceof UnencodableOperationError) {
+    return {
+      error: {
+        name: "UnencodableValueError",
         message: error.message,
         failedOperation: error.operationIndex,
       },

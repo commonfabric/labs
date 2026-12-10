@@ -752,6 +752,7 @@ export interface WaveCommitRejection {
     | "WaveCommitRejected"
     | "RowLabelCommitError"
     | "AclDocumentWriteRefused"
+    | "UnencodableValueError"
     | "SpaceDeleted";
   message: string;
   conflictedDocs?: readonly string[];
@@ -765,11 +766,25 @@ export interface WaveCommitRejection {
   >;
 
   /**
-   * Operation index for a deterministic `RowLabelCommitError` or
-   * `AclDocumentWriteRefused`.
+   * Operation index for a deterministic `RowLabelCommitError`,
+   * `AclDocumentWriteRefused` or `UnencodableValueError`.
    */
   failedOperation?: number;
 }
+
+/**
+ * The recovery epoch of each deterministic refusal that, naming the
+ * operation it refused, ends the one event that wrote that operation: the
+ * same event replayed reaches the same refusal, so it is recorded as needing
+ * attention rather than requeued.
+ */
+const TERMINAL_REJECTION_EPOCHS: Readonly<
+  Partial<Record<WaveCommitRejection["name"], string>>
+> = {
+  RowLabelCommitError: "row-label-verdict",
+  AclDocumentWriteRefused: "acl-document-write",
+  UnencodableValueError: "unencodable-value",
+};
 
 /**
  * One confirmed read of a sealed event-handler run, as the wave hands it to
@@ -3655,9 +3670,9 @@ export class WaveAccumulator
         // A deterministic refusal naming its operation terminalizes the
         // one event that wrote it; replaying it would reach the identical
         // refusal.
+        const recoveryEpoch = TERMINAL_REJECTION_EPOCHS[rejection.name];
         if (
-          (rejection.name === "RowLabelCommitError" ||
-            rejection.name === "AclDocumentWriteRefused") &&
+          recoveryEpoch !== undefined &&
           Number.isInteger(rejection.failedOperation)
         ) {
           const owner = batch.operationOwners?.[rejection.failedOperation!];
@@ -3683,9 +3698,7 @@ export class WaveAccumulator
               eventId: context.eventId,
               streamEntry,
               failureClass: "protocol",
-              recoveryEpoch: rejection.name === "RowLabelCommitError"
-                ? "row-label-verdict"
-                : "acl-document-write",
+              recoveryEpoch,
               permanentEvidence: true,
             });
           }

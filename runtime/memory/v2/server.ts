@@ -9,6 +9,7 @@ import {
   valueEqualByWalk,
 } from "@commonfabric/data-model";
 import { isLinkRef, linkRefPayload } from "@commonfabric/data-model/cell-rep";
+import { UnencodableValueError } from "@commonfabric/data-model/codec-common";
 import { SlotLimitError } from "@commonfabric/data-model/codec-json";
 import { isRoutedIdentifier } from "./routed-parser.ts";
 import { getLogger } from "@commonfabric/logger";
@@ -1074,7 +1075,10 @@ const isNonNegativeInteger = (value: unknown): value is number =>
 const toError = (
   name: string,
   message: string,
-  details: Pick<V2Error, "permanentEvidence" | "aclRevision" | "deleted"> = {},
+  details: Pick<
+    V2Error,
+    "code" | "permanentEvidence" | "aclRevision" | "deleted"
+  > = {},
 ): V2Error => ({
   name,
   message,
@@ -9383,8 +9387,13 @@ export class Server {
               // retry budget and starve concurrent siblings.
               : error instanceof RowLabelCommitError
               ? "RowLabelCommitError"
+              // An encode refusal is terminal for the same reason: the same
+              // write is refused again. Its `kind` rides as `code`.
+              : error instanceof UnencodableValueError
+              ? "UnencodableValueError"
               : "TransactionError",
             messageText,
+            error instanceof UnencodableValueError ? { code: error.kind } : {},
           );
           if (retryAfterSeq !== undefined) {
             responseError.retryAfterSeq = retryAfterSeq;

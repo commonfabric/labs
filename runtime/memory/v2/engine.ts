@@ -83,6 +83,7 @@ import {
   type StoredClientCommit,
   storesCommit,
 } from "./stored-commit.ts";
+export { UnencodableOperationError } from "./stored-commit.ts";
 import {
   insertExecutionOutboxRows,
   type OutboxAppendRow,

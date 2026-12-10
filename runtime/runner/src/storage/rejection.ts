@@ -91,12 +91,21 @@ export function isPermanentAuthorizationRefusal(
  *   same name when it refuses it, unsent, for an encoding past the bounds its
  *   connection holds one request to (memory/v2/client.ts,
  *   `oversizedCommitRefusal`), and the same write is refused again there too.
+ * - `UnencodableValueError` (either side): the boundary codec refused a value
+ *   the commit holds, such as a record key past the format's length limit
+ *   (`@commonfabric/data-model`). The memory client refuses it, unsent, when
+ *   it encodes the request; a store that takes the commit in process refuses
+ *   it when it encodes the commit for its log, and the memory server
+ *   serializes the class name unchanged (memory/v2/server.ts transact
+ *   catch). The refusal is a property of the value and the format, so the
+ *   same write is refused again however often it is sent.
  */
 const TERMINAL_REJECTION_NAMES: ReadonlySet<string> = new Set([
   "RowLabelCommitError",
   "SpeculativeBasisError",
   "CfcCommitRefusalError",
   "MessageTooLargeError",
+  "UnencodableValueError",
 ]);
 
 /**
