@@ -39,7 +39,8 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   sample stays outside the cold-open control.
 - **Out of scope.** Changing what today's runtime does.
 - **Done when.** One existing integration scenario passes with all four
-  conditions on.
+  conditions on, including evidence of production parking after the space's
+  patterns have run. A process restart alone leaves this package open.
 
 ### M0.2 Each control ends where its target ends
 
