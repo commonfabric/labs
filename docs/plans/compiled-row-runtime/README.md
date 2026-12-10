@@ -1,6 +1,6 @@
 # Implementation plan: the compiled row runtime
 
-Status: not started.
+Status: M0 and the independent language survey and authoring types are in progress.
 
 This plan builds what
 [the compiled row runtime specification](../../specs/compiled-row-runtime/README.md)
