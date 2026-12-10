@@ -976,6 +976,34 @@ const rehearse = (
       expect(Object.keys(direct)).toEqual([counterpart]);
     });
 
+    it("lists another profile on a roster the deployed release stored", async () => {
+      // The deployed release's `addParticipant` listed the owner, so the
+      // roster names its module as its writer. The updated one writes it
+      // through the authority the release hands its module. The direct room
+      // takes the write, since the group room's members are held to the
+      // owner's one profile.
+      const roster = () =>
+        directRoom.key("roster").asSchema<Cell<unknown>[]>(asCells).pull();
+      expect(await roster()).toHaveLength(1);
+      await send(
+        home,
+        "createProfile",
+        trusted(
+          { target: { value: "Rehearsal owner, again" } },
+          "ProfileCreateSurface",
+          "CreateProfile",
+        ),
+      );
+      const profiles = await home.key("profiles").asSchema<Cell<unknown>[]>(
+        asCells,
+      ).pull();
+      expect(profiles).toHaveLength(2);
+      await send(directRoom, "addParticipant", { profile: profiles[1] });
+      const listed = await roster();
+      expect(listed).toHaveLength(2);
+      expect(listed[1].equalLinks(profiles[1].resolveAsCell())).toBe(true);
+    });
+
     it("writes as many documents in a later session's scope of the updated group room however many messages it holds", async () => {
       // A page load is a new session. What the updated room keeps per reader
       // is stored per user, so a later session of a reader the room has been
