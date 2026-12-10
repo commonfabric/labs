@@ -14,7 +14,9 @@ is while running it: it walks schemas at each read, records reads to find
 dependencies, derives labels from that record at each commit, and stores
 derived values and view trees as documents. This plan removes that work by
 compiling a pattern to a static plan, storing state as typed rows, logging only
-inputs, and rendering from templates.
+inputs, and rendering from templates. One engine, written in Rust, runs those
+plans on the server and in the browser, and existing patterns are rewritten
+for it where they use something its language leaves out.
 
 The Contextual Flow Control (CFC) specification stays the authority on what is
 allowed. This plan changes where label work happens and how much of it there
@@ -189,8 +191,22 @@ Eight constraints follow:
 
 ### Source and plan
 
-Authors keep writing TypeScript and JSX with the pattern API as it is. The
-compiler evaluates the pattern body once and emits a content-addressed _plan_:
+Authors write TypeScript and JSX. What a pattern may use is a defined
+language: records, arrays, optional values, strings and numbers through a
+pinned library, closures passed to operators, loops, and sub-patterns applied
+per row with their own state and handlers. A construct outside the language is
+a compile error that names the construct. The compiler never replaces one or
+leaves one out, and there is no second way to run a function it cannot lower.
+An existing pattern that uses something outside the language is rewritten.
+
+The language is settled by writing the hardest existing patterns in it first,
+and it grows when a pattern needs something that cannot be said. A pattern
+that has to encode a list as a string is a sign that the language is too
+small.
+
+The compiler is built on the existing transformer, because it needs the
+TypeScript type checker. It runs at build time and is not trusted. It
+evaluates the pattern body once and emits a content-addressed _plan_:
 
 - **Relations**: the record types and collections the pattern owns, each with a
   schema, a scope, declared labels, keys, and permanent field identifiers.
@@ -221,13 +237,9 @@ create entities, instantiate a pattern, send an event to a verb, enqueue an
 effect request, read the coarse time of its event, and draw random numbers
 from a seed the runtime reserves once for that event. It may not wait.
 
-Three exits keep everything else expressible:
+Two exits keep everything else expressible:
 
 - **A guest frame.** A `cf-iframe` guest stays unrestricted browser code.
-- **A legacy node.** A function the compiler cannot lower runs as it does
-  today, in a compartment. Its output label is the join of all its inputs, and
-  it is recomputed whole. Every existing pattern therefore runs on the new
-  engine from the start, and gets faster as its functions leave this form.
 - **A connector.** Code that holds a credential or waits on a network stays
   outside patterns and is reached through a sink.
 
@@ -260,21 +272,19 @@ produces the same observations and decisions as the reference, and is tested
 differentially against it. Where no such argument applies, the reference plan
 runs.
 
-Two back ends execute the IR to begin with. One turns each function into a
-plain JavaScript function, for browsers and for the server; because the
-verifier has shown the function closed, it needs no compartment. The other is
-the reference interpreter, for replay and for differential testing. The two
-are written separately, so that neither repeats the other's mistakes. A native
-executor is a third back end, and
-[The data plane and native code](#the-data-plane-and-native-code) says where
-it goes and when.
+The IR is executed in two ways, both inside the core that
+[The core and its hosts](#the-core-and-its-hosts) describes. One is the
+reference interpreter, for replay and for differential testing. The other is
+the executor that serves requests, which evaluates an operator over columns
+for a batch of rows. The two are written separately, so that neither repeats
+the other's mistakes. The same core runs on the server and in the browser, so
+a function has one implementation on both sides.
 
-Whatever executes functions is entered once per operator for a batch of rows,
-over columns. It is never entered once per row across a boundary that copies
-the row in and the result out, because that copy then costs more than the
-function.
+The executor is part of the engine that holds the rows, so evaluating an
+operator crosses no boundary. A host enters the core once per message,
+gesture, commit, or frame, and never once per row.
 
-Two tests hold every back end and every optimization to the reference:
+Three tests hold the executor and every optimization to the reference:
 
 - **Paired worlds.** Run a program on two states that differ only in data a
   viewer may not read. Every observation that viewer can make must be the
@@ -282,6 +292,8 @@ Two tests hold every back end and every optimization to the reference:
 - **Recomputation.** An evaluator that computes every view from the current
   rows, with no kept state, must agree with the incremental one after every
   event.
+- **Two builds.** The server's build and the browser's build of the core must
+  make the same observations on one recorded sequence of events.
 
 ### Data
 
@@ -400,47 +412,60 @@ and a storage engine other than SQLite. The disk layout is judged by four
 targets only: the durable commit, the wake from disk, the read of 100 parked
 spaces, and recovery. Every other target is decided in memory.
 
-### The data plane and native code
+### The core and its hosts
 
-The server is divided by what a part does, and the division is the same
-whatever language a part is written in.
+The engine is one Rust library, the _core_, built twice: as native code for
+the server and as WebAssembly for the browser. It holds:
 
-- The **data plane** holds rows, the memory image, and indexes. It commits
-  batches, evaluates operators over columns, runs lowered functions, and
-  compares label identifiers.
-- The **control plane** decides policy, compiles and verifies plans, runs
-  legacy nodes, and handles transport and effects.
+- the plan verifier, the reference interpreter, and the executor;
+- the CFC kernel: joins, flow checks, clearance, and exchange rules;
+- rows, the memory image, indexes, the sequencer, and the commit;
+- operators, views, demand, and rules;
+- in the browser, the session's rows, its pending events and their rebase,
+  and the view state that produces deltas for the screen.
 
-The control plane enters the data plane once per batch, per commit, or per
-read, and never once per row. Policy reaches the data plane as a table: for
-each pair of label identifiers in use, whether the first may flow to the
-second, and what their join is. A pair the table does not hold stops the
-operation and is put to the control plane. It has no default.
+A _host_ supplies what the core does not do, and passes bytes in and out:
 
-Both planes start in TypeScript. The data plane is the part that may move to
-Rust, as a native library loaded into the server process. It is not
-WebAssembly on the server, because a native library can share memory between
-threads, call SQLite directly, and keep its rows outside the garbage-collected
-heap. Three costs make it likely to move:
+- The **server host** supplies transport, identity, the assignment of spaces
+  to threads, and delivery of effects to connectors. The first server host is
+  the existing server process with the native build loaded into it, which
+  keeps the existing transport, identity, connectors, and test harness. A
+  standalone Rust server replaces it if measurement shows the host's own cost
+  in the way.
+- The **browser host** is JavaScript. It carries messages between the network
+  and the core, applies the core's view deltas to elements, binds existing
+  components, forwards gestures, and hosts guest frames. The core runs in a
+  worker.
 
-- A handler that authors write allocates, and a garbage collection pause is
-  longer than several of the server budgets at the 95th percentile.
-- Two spaces on different threads cannot read each other's column arrays in
-  JavaScript without shared buffers.
-- Reading rows through the SQLite binding costs about a microsecond per row.
+The compiler is outside the core. Connectors are outside the core.
 
-The control plane stays in TypeScript. Policy decisions are code held to the
-specification by
-[the correspondence procedure](../development/cfc-spec-correspondence.md), and
-a second implementation of them would be new trusted code. A legacy node needs
-a JavaScript engine. The browser keeps the JavaScript back end in either case.
+The reasons for one core in Rust:
 
-A part of the data plane moves when two things are true: its counts of work
-are as designed, and the same operation written by hand in JavaScript still
-misses its target at the median or at the 95th percentile. Until then a faster
-language would only hide a mistake in structure. A native part is one more
-back end under [Meaning and execution](#meaning-and-execution): the reference
-interpreter defines what it must do, and the two tests there apply to it.
+- A function, a label check, and a view have one implementation, on the
+  server and in the browser.
+- Rows live outside a garbage-collected heap. A collection pause is longer
+  than several of the server budgets at the 95th percentile.
+- The server's build shares memory between threads, so a read of another
+  space is a memory read, and it calls SQLite without a binding in between.
+- Label decisions are written with closed sets of cases that the compiler
+  checks for completeness, and with no implicit conversion between kinds of
+  identifier.
+
+The CFC kernel in the core is written from the specification's pseudocode,
+function by function, and not ported from another implementation.
+[The correspondence procedure](../development/cfc-spec-correspondence.md) and
+`check-cfc-correspondence` are extended to the core's sources before its first
+kernel function is merged. While the existing runtime is also in use, both
+implementations run one shared set of test vectors, and a difference between
+them is a finding against one of them, decided by the specification.
+
+The core forbids unsafe code outside its storage binding. Its two builds must
+agree, so it uses fixed-width integers, a pinned hash function, ordered maps
+wherever an order can be observed, and the pinned operation library for
+strings, numbers, and regular expressions. It is built with a pinned toolchain.
+The WebAssembly build is produced in continuous integration and compared with
+the committed one, and the core's tests, lint, and coverage run under the
+repository's gates.
 
 ### Labels
 
@@ -640,6 +665,12 @@ each delta to the element that holds the hole. A list subscribes to a window,
 and scrolling moves the window. Existing `cf-*` components bind to holes
 through handles that keep their debounce and input-method behavior.
 
+In the browser the core holds the session's rows, the events not yet
+acknowledged, and the state of each mounted view. It hands the browser host a
+list of changes per frame, each naming a hole and its new value, and the host
+applies them. A gesture enters the core as one event. The size of the
+WebAssembly build counts against the cold-open budget.
+
 With an open connection the cold-open budget leaves about 200 ms for the
 server and the client together, so the server can do substantial work at open.
 Which side does what is a measured choice, and Phase 0 compares these:
@@ -783,11 +814,12 @@ installation.
 
 ### Coexistence
 
-A space is on one engine, recorded by a one-way mark. One pattern source
-compiles for both engines. Links cross engines through a gateway in which a
-row appears to a legacy reader as a document with a label envelope, and a
-legacy document appears to the new engine as a row of an opaque relation. A
-space migrates offline on a copy, following
+A space is on one engine, recorded by a one-way mark. A pattern is rewritten
+for the new engine, and the rewritten pattern must pass the tests of the
+original before a space moves to it. Links cross engines through a gateway in
+the server host, in which a row appears to a legacy reader as a document with
+a label envelope, and a legacy document appears to the new engine as a row of
+an opaque relation. A space migrates offline on a copy, following
 [the rehearsal procedure](../development/space-clone-rehearsal.md).
 
 Three cases need care. A pattern-owned SQLite table commits atomically with
@@ -817,19 +849,19 @@ items are, or may be, semantic gaps. None is assumed in Phase 0.
 | Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | The timing requirements cap a pattern's sustained input deliveries at about one per second after an allowance of about ten. The decision in [Timing](#timing) replaces that cap, for gestures, with a bound per principal, and the requirements are changed to say so when the engine implements it. |
 | A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, and what a commit must verify again, has to be stated. |
 | A cross-space subscription as a flow to the source | The source learns that the reader is interested, and when |
-| Guest frames and legacy nodes as opaque functions | An output label equal to the join of everything delivered so far |
+| Guest frames as opaque functions | An output label equal to the join of everything delivered so far |
 
 ## Phase 0: the experiment that decides
 
-Phase 0 builds no compiler, no storage engine, and no native executor. It
-runs hand-written plans over SQLite tables, a memory image, an evaluator, and
-a template renderer, in TypeScript and outside the product's code paths,
-against current `main`. Rust is written only for the floors and for the check
-on constant factors that the gate describes.
+Phase 0 builds no compiler and no storage engine. It runs hand-written plans
+in the first version of the core: SQLite tables, a memory image, an
+evaluator, and view deltas, in Rust. The native build is loaded into a test
+server host and the WebAssembly build into a browser, both outside the
+product's code paths, against current `main`.
 
-The items below are done in the order listed, apart from the census, which
-runs alongside. A workload is started when the one before it holds its
-targets in the real harness, and the two tests in
+The items below are done in the order listed, apart from the language survey,
+which runs alongside. A workload is started when the one before it holds its
+targets in the real harness, and the three tests in
 [Meaning and execution](#meaning-and-execution) pass for a workload before any
 latency is reported for it. Within a workload, the evaluator that recomputes
 comes first, and an operator is given an incremental form only when a count of
@@ -849,21 +881,21 @@ work or a target requires it.
       the reference server hardware and the sync call, and confirm that the
       call reaches stable media.
 - [ ] **Floors.** For each read and write in [Targets](#targets), the same
-      operation written by hand with no engine: an indexed query in SQLite, a
-      pass over column arrays in memory, and one transaction with one sync.
-      Each is written twice, in JavaScript and in Rust, and run to a median
-      and a 95th percentile, once without allocating and once allocating as a
-      handler would. Every figure the engine reports is shown beside its
-      floor, and an engine figure more than a few times its floor is
-      investigated before anything is built on it. The difference between the
-      two languages' floors, per target, is the evidence for which parts of
-      the data plane move to Rust.
-- [ ] **Census.** A checker built on the existing transformer reports, for
-      every reactive callback and handler that `deno task cfcheck` compiles,
-      whether it lowers to the IR, and the reason when it does not. It runs
-      the lowering and reports what the lowering produced; a callback counts
-      as lowered only if no part of it was replaced or left out. It needs no
-      engine and starts at once.
+      operation written by hand in Rust with no engine: an indexed query in
+      SQLite, a pass over column arrays in memory, and one transaction with
+      one sync. Each is run to a median and a 95th percentile, in the native
+      build and, for what a browser does, in the WebAssembly build. Every
+      figure the engine reports is shown beside its floor, and an engine
+      figure more than a few times its floor is investigated before anything
+      is built on it.
+- [ ] **Language survey.** Write Lunch Poll, a FabriChat room with its
+      message rows, Home, and Topics in the proposed language, on paper, and
+      list what they need from it. Then a checker built on the existing
+      transformer reports, for every reactive callback and handler that
+      `deno task cfcheck` compiles, each construct that falls outside the
+      language. The result is the language's definition and the size of the
+      rewrite: how many patterns change, and by how much. It needs no engine
+      and starts at once.
 - [ ] **One vote.** A cast and a recast in Lunch Poll, with the keyed vote,
       the tally and its labels, and three viewers in browsers. This covers the
       four shared-edit targets. The paired-worlds test starts here, with a
@@ -938,8 +970,8 @@ figure:
 
 **The gate.** Later phases start only if all of these hold:
 
-- both oracles agree on every workload, and the paired-worlds test finds no
-  observation that differs;
+- both oracles agree on every workload, the paired-worlds test finds no
+  observation that differs, and the two builds of the core agree;
 - for every read target, the read after a write and another viewer's first
   read hold it as well as the repeated read does;
 - every target in [Targets](#targets), end to end and on the server, holds at
@@ -950,14 +982,14 @@ figure:
   rows of unrelated history;
 - rows written per event equal the handler's own writes plus one log record;
 - a relation with no consumer and no rule costs nothing per write;
-- the census finds that at most a tenth of reactive callbacks and handlers
-  need a legacy node.
+- the four workload patterns are written in the language with nothing
+  encoded around it, and the survey finds no existing pattern that needs
+  something the language, a guest frame, or a connector cannot express.
 
-A server target can be missed on the TypeScript prototype while its counts of
-work are as designed. That miss is a constant factor, and the floors say
-whether Rust removes it. The part of the data plane concerned is then built
-in Rust and measured before the gate is judged, and a target that holds only
-in that build moves that part into Phase 2.
+A target missed while its counts of work are as designed is a constant
+factor. It is compared with its floor: a figure near the floor means the
+target needs a different design, and a figure far from it means the engine
+has overhead to remove.
 
 If indexed rows alone account for most of the gain, that part is carried
 forward and the compiler, the store, and the renderer are evaluated
@@ -969,16 +1001,17 @@ archived.
 
 Each phase ends in something that runs and is measured against the targets.
 
-- [ ] **Phase 1: the language.** Specify the IR and its pinned operation
-      library. Write the reference interpreter and the plan verifier. Add a
-      back end to the existing transformer that emits plans, with a legacy
-      node for whatever it cannot lower. A construct the back end does not
-      lower becomes a legacy node that runs, or a compile error; it is never
-      replaced with a placeholder, and a test over every pattern in the tree
-      asserts that. A plan's hash covers what executes and excludes its file
-      name and diagnostics, and the runtime recomputes it on load. File the
-      rulings above. Criterion: every pattern test passes with functions and
-      handlers executed from plans, on the current store.
+- [ ] **Phase 1: the language.** Specify the pattern language, the IR, and
+      its pinned operation library. Write the reference interpreter, the plan
+      verifier, and the CFC kernel in the core, the kernel under the
+      correspondence gate and the shared test vectors. Add a back end to the
+      existing transformer that emits plans. A construct outside the language
+      is a compile error; it is never replaced with a placeholder, and a test
+      over every pattern in the tree asserts that. A plan's hash covers what
+      executes and excludes its file name and diagnostics, and the core
+      recomputes it on load. Rewrite the patterns the survey listed. File the
+      rulings above. Criterion: every rewritten pattern passes the tests of
+      its original with its functions and handlers executed by the core.
 - [ ] **Phase 2: the store and the executor**, with labels enforced from the
       first commit. Rows, the memory image, the sequencer and its batches,
       incremental operators, demand, rules, and reads across spaces on one
@@ -986,10 +1019,11 @@ Each phase ends in something that runs and is measured against the targets.
       workloads run from compiled plans and hold the gate, including the
       server targets within one space, on demand, and across spaces on one
       server.
-- [ ] **Phase 3: views.** Templates, the delta protocol, the first-load
-      option Phase 0 selected, bindings for existing components, and trusted
-      actions. Criterion: the end-to-end targets hold in a browser, and a
-      modified client's arguments to a reviewed surface are refused.
+- [ ] **Phase 3: views.** Templates, the delta protocol, the WebAssembly
+      build and the browser host, the first-load option Phase 0 selected,
+      bindings for existing components, and trusted actions. Criterion: the
+      end-to-end targets hold in a browser, and a modified client's arguments
+      to a reviewed surface are refused.
 - [ ] **Phase 4: across servers.** Mirrors and leases, pushed deltas, remote
       stages, and the freshness fence. Criterion: the targets across servers
       hold between two deployed servers, and a revocation racing a mirrored
@@ -1007,11 +1041,8 @@ Each phase ends in something that runs and is measured against the targets.
       and witnesses for freshness, as
       [verifiable execution](../specs/verifiable-execution/README.md)
       describes.
-- [ ] **A native data plane**, part by part, as
-      [The data plane and native code](#the-data-plane-and-native-code)
-      describes: in Phase 2 for the parts the Phase 0 gate required, and
-      otherwise when measurement after Phase 3 shows the data plane's own
-      overhead dominating. The control plane does not move.
+- [ ] **A standalone server host**, if measurement after Phase 3 shows the
+      first host's transport or scheduling in the way of a target.
 
 ## Risks and open questions
 
@@ -1023,32 +1054,40 @@ Each phase ends in something that runs and is measured against the targets.
   bounds a handler, and reads do not queue behind writes. How spaces are
   assigned to threads, and how one space's load is kept from another's
   latency, is not designed here.
-- **Sub-millisecond targets on a JavaScript executor.** A garbage collection
-  pause is longer than several of the server budgets, so the paths they cover
-  have to allocate almost nothing. An operator over columns can be written
-  that way. A handler that an author wrote cannot be relied on to, so handler
-  execution is the most likely part to need native code, followed by the
-  two-hop join and the wide commit check, which allow about 100 ns per item.
-- **Two languages in one process.** A native data plane adds a build, a
-  toolchain to pin, and a boundary to keep narrow. A crash in it takes the
-  server process down, and a function implemented on both sides can drift,
-  which the recomputation test has to catch.
-- **Reading another space's memory image from another thread.** A JavaScript
-  worker cannot read another worker's arrays unless they are in shared
-  memory. The choices are shared column arrays, placing spaces that read each
-  other on one thread, reading through a second SQLite connection, or a
-  native data plane that holds every space's image, and the 0.3 ms join across
-  two spaces decides among them.
+- **Sub-millisecond targets.** The two-hop join and the wide commit check
+  allow about 100 ns per item, and the floors say whether the design holds
+  them. In the first server host a message passes through JavaScript on its
+  way to the core, and a collection pause there is longer than several of the
+  budgets.
+- **The size of the rewrite.** How many patterns change, and how much of each,
+  is not known until the survey runs. Every rewritten pattern needs the tests
+  of its original as its acceptance, and patterns without tests need them
+  first.
+- **A language that is too small.** Authors work around a missing construct,
+  and the workaround costs more than the construct would have. The four
+  workload patterns are the first check, and each later rewrite is another.
+- **Two implementations of the kernel.** While both engines are in use, the
+  CFC kernel exists in TypeScript and in Rust. The shared test vectors find a
+  difference only where a vector exists.
+- **A native library in the server process.** A fault in the core takes the
+  process down, and the boundary has to stay at bytes in and bytes out.
+- **The WebAssembly build's size and start.** It is downloaded and compiled
+  inside the cold-open budget on a first visit, so it has a byte budget that
+  continuous integration enforces.
+- **Reading another space's memory image from another thread.** The core can
+  share memory between threads. How a snapshot of one space's image is read
+  from another thread without blocking that space's sequencer is not
+  designed, and the 0.3 ms join across two spaces depends on it.
 - **Sync time.** The durable targets depend on storage that syncs in about a
   millisecond. A developer's laptop may take several times that, so those
   targets are judged on the reference hardware only. On macOS a sync does not
   reach stable media unless SQLite's `fullfsync` is on, so a figure taken
   there without it is not a durable figure.
-- **Loading a relation.** Reading rows through the SQLite binding costs about
-  a microsecond per row, so loading 10,000 rows takes most of the budget for a
-  wake from disk. A handler or a join that needs a large relation in a parked
-  space may need the relation stored in chunks, or the wake to load only the
-  rows its keys reach.
+- **Loading a relation.** Reading rows from SQLite has a cost per row, which
+  the floors measure. If loading 10,000 rows takes much of the budget for a
+  wake from disk, a handler or a join that needs a large relation in a parked
+  space needs the relation stored in chunks, or the wake to load only the rows
+  its keys reach.
 - **Indexes per label class.** Leading each index with the label class makes a
   viewer's window cost the window size times the number of classes it may
   read. A relation in which every row has its own class loses that bound.
@@ -1076,9 +1115,9 @@ Each phase ends in something that runs and is measured against the targets.
 - **The cost of a frame tick.** Releasing to cleared viewers each frame gives
   a weaker timing bound than shaping per second, and the ruling may attach
   conditions.
-- **Determinism of the JavaScript back end.** Number formatting, sorting,
-  string comparison, and regular expressions go through the pinned library,
-  and differential testing against the reference interpreter is the control.
+- **Agreement between the two builds.** Number formatting, sorting, string
+  comparison, and regular expressions go through the pinned library, and the
+  two-builds test is the control.
 - **Template styling.** Confining a template to its box restricts style. How
   much of today's free-form `style` use that removes is not measured.
 - **Retention.** How long batch records are kept bounds undo, recovery, and
