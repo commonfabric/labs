@@ -3242,9 +3242,6 @@ describe("local-jobs/lane", () => {
     // root removes a folder its mode says it may not
     it(
       "reports an outbox it cannot remove, and ends the job as it would have",
-      {
-        ignore: Deno.uid() === 0,
-      },
       async () => {
         const outboxes = await Deno.realPath(
           await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
