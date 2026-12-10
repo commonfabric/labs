@@ -1,0 +1,198 @@
+//! Subscriptions retain only the last authorized output sent to one viewer.
+
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::{Query, State},
+    http::HeaderMap,
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event as Frame, KeepAlive},
+    },
+};
+use serde_json::{Value, json};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+
+use crate::{
+    App, Failure, Result, ViewQuery, authenticated, cookie, store::Change, view_delta,
+    with_store_lock,
+};
+
+/// A watch coalesces dirty notifications until this subscriber can read again.
+#[derive(Default)]
+pub(crate) struct Watches(Mutex<BTreeMap<Change, watch::Sender<()>>>);
+
+impl Watches {
+    fn register(self: &Arc<Self>, scope: Change) -> Result<Watch> {
+        let mut scopes = self.0.lock().map_err(Failure::internal)?;
+        let receiver = scopes
+            .entry(scope.clone())
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe();
+        Ok(Watch {
+            scope,
+            watches: self.clone(),
+            receiver: Some(receiver),
+        })
+    }
+
+    pub(crate) fn publish(&self, scope: &Change) {
+        let scopes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sender) = scopes.get(scope) {
+            sender.send_replace(());
+        }
+    }
+}
+
+struct Watch {
+    scope: Change,
+    watches: Arc<Watches>,
+    receiver: Option<watch::Receiver<()>>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.receiver.take();
+        let mut scopes = self.watches.0.lock().unwrap_or_else(|e| e.into_inner());
+        if scopes
+            .get(&self.scope)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            scopes.remove(&self.scope);
+        }
+    }
+}
+
+fn revision(reply: &Value) -> Result<u64> {
+    reply["revision"]
+        .as_u64()
+        .ok_or_else(|| Failure::new(500, "Invalid view revision"))
+}
+
+pub(crate) async fn subscribe(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<ViewQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let watches = app.changes.watches.clone();
+    let (reply, watch, query, token) = app
+        .with_store(move |db| {
+            let actor = authenticated(db, token.as_deref())?;
+            let (scope, turn) = db.read_scoped(&query.workload, &actor, query.instance)?;
+            // The writer cannot change state between this read and registration.
+            let watch = watches.register(scope)?;
+            Ok((turn.reply, watch, query, token))
+        })
+        .await?;
+    let base = revision(&reply)?;
+    let state = view_delta::visible_state(&reply);
+    let mut snapshot = state.clone();
+    snapshot["kind"] = json!("snapshot");
+    snapshot["revision"] = json!(base);
+    let (sender, receiver) = mpsc::channel(1);
+    sender.try_send(snapshot).map_err(Failure::internal)?;
+    tokio::spawn(deliver(app, watch, query, token, base, state, sender));
+    let stream = ReceiverStream::new(receiver)
+        .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+async fn deliver(
+    app: App,
+    mut watch: Watch,
+    query: ViewQuery,
+    token: Option<String>,
+    mut base: u64,
+    mut previous: Value,
+    sender: mpsc::Sender<Value>,
+) {
+    let receiver = watch.receiver.as_mut().expect("registered scoped receiver");
+    loop {
+        tokio::select! {
+            _ = sender.closed() => return,
+            changed = receiver.changed() => if changed.is_err() { return },
+        }
+        let Ok(permit) = sender.reserve().await else {
+            return;
+        };
+        receiver.borrow_and_update();
+        let session = token.clone();
+        let target = query.clone();
+        let db = app.db.clone();
+        let evaluated = tokio::task::spawn_blocking(move || -> Result<_> {
+            let reply = with_store_lock(&db, |store| {
+                let actor = authenticated(store, session.as_deref())?;
+                Ok(store.read(&target.workload, &actor, target.instance)?.reply)
+            })?;
+            let current = revision(&reply)?;
+            if current == base {
+                return Ok((current, previous, Vec::new()));
+            }
+            let next = view_delta::visible_state(&reply);
+            let changes = view_delta::changes(&previous, &next);
+            Ok((current, next, changes))
+        })
+        .await;
+        let Ok(Ok((current, next, changes))) = evaluated else {
+            return;
+        };
+        previous = next;
+        if changes.is_empty() {
+            continue;
+        }
+        let frame = json!({"kind":"delta","base":base,"revision":current,"changes":changes});
+        // A completed update is eligible on the next shared frame boundary.
+        // Idle subscriptions have no timer and further writes coalesce on the watch.
+        let now = Instant::now();
+        let period = Duration::from_millis(16).as_nanos();
+        let remaining = period - (now - app.frame_epoch).as_nanos() % period;
+        tokio::time::sleep_until(now + Duration::from_nanos(remaining as u64)).await;
+        permit.send(frame);
+        base = current;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_watch_lifetime_and_notifications_are_scoped_to_the_exact_room() {
+        let watches = Arc::new(Watches::default());
+        let private = Change {
+            workload: "fabrichat".into(),
+            scope: "actor/room".into(),
+        };
+        let public = Change {
+            workload: "fabrichat".into(),
+            scope: String::new(),
+        };
+        let owner = watches.register(private.clone()).unwrap();
+        let other_tab = watches.register(private.clone()).unwrap();
+        let general = watches.register(public).unwrap();
+
+        watches.publish(&private);
+        assert!(owner.receiver.as_ref().unwrap().has_changed().unwrap());
+        assert!(other_tab.receiver.as_ref().unwrap().has_changed().unwrap());
+        assert!(!general.receiver.as_ref().unwrap().has_changed().unwrap());
+
+        drop(owner);
+        assert!(watches.0.lock().unwrap().contains_key(&private));
+        drop(other_tab);
+        assert!(!watches.0.lock().unwrap().contains_key(&private));
+        drop(general);
+        assert!(watches.0.lock().unwrap().is_empty());
+    }
+}

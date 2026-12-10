@@ -57,7 +57,7 @@ pub(crate) struct Store {
     pub(crate) programs: BTreeMap<String, Program>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct Change {
     pub(crate) workload: String,
     /// Empty for the shared local workspace; the Home partition is per principal.
@@ -146,13 +146,36 @@ impl Store {
     }
 
     pub(crate) fn read(&mut self, name: &str, actor: &str, instance: Option<Uuid>) -> Result<Turn> {
+        self.read_scoped(name, actor, instance)
+            .map(|(_, turn)| turn)
+    }
+
+    pub(crate) fn read_scoped(
+        &mut self,
+        name: &str,
+        actor: &str,
+        instance: Option<Uuid>,
+    ) -> Result<(Change, Turn)> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let scope = instance_scope(&tx, &self.programs, name, actor, instance)?;
         let turn = read_view(&tx, &self.programs, name, actor, scope.as_deref())?;
+        let scope = scope.unwrap_or_else(|| {
+            if self.programs[name].private_space {
+                actor.into()
+            } else {
+                String::new()
+            }
+        });
         tx.commit()?;
-        Ok(turn)
+        Ok((
+            Change {
+                workload: name.to_owned(),
+                scope,
+            },
+            turn,
+        ))
     }
 
     /// Process one space's arrivals in order. A store failure rolls back

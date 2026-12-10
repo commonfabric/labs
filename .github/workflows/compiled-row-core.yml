@@ -22,7 +22,8 @@ permissions:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    # Playwright 1.60 ships Chromium dependencies for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
@@ -74,6 +75,7 @@ jobs:
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
+          python3 -B server/tests/view_subscription.py target/debug/commonfabric-row-server
 
       - name: 🧪 Verify interactive workloads in Chromium
         run: |

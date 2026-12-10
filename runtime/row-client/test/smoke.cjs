@@ -22,6 +22,9 @@ const matchesTally = (page, option, text) =>
         .includes(text),
     [option, text],
   );
+const scoped = (page) =>
+  page.locator('#connection[data-transport="scoped"]').waitFor();
+const frames = (page) => page.evaluate(() => globalThis.scopedFrames);
 const first = (page, title) =>
   page.waitForFunction(
     (title) => document.querySelector(".option h3")?.textContent === title,
@@ -40,7 +43,28 @@ const first = (page, title) =>
       ),
     );
     const [a, b, c] = pages;
+    const viewRequests = new Map(pages.map((page) => [page, []]));
     for (const page of pages) {
+      await page.addInitScript(() => {
+        globalThis.scopedFrames = [];
+        const BrowserEventSource = globalThis.EventSource;
+        globalThis.EventSource = class extends BrowserEventSource {
+          constructor(url, options) {
+            super(url, options);
+            if (new URL(url, location.href).pathname === "/api/subscribe") {
+              globalThis.lastScopedSource = this;
+              this.addEventListener("message", ({ data }) => {
+                globalThis.scopedFrames.push(JSON.parse(data));
+              });
+            }
+          }
+        };
+      });
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/api/view") {
+          viewRequests.get(page).push(request.url());
+        }
+      });
       page.setDefaultTimeout(8000);
       page.on("pageerror", (error) => failures.push(error.toString()));
     }
@@ -53,6 +77,8 @@ const first = (page, title) =>
       ),
     );
     assert.equal(new Set(ids).size, 3);
+    await Promise.all(pages.map(scoped));
+    const observerReads = pages.map((page) => viewRequests.get(page).length);
     console.log("Three distinct browser actors");
     await a.getByLabel("Your name").fill("Rina");
     await btn(a, "Join").click();
@@ -87,6 +113,19 @@ const first = (page, title) =>
       await first(p, "Salad");
       await matchesTally(p, "salad", "1 liked");
     }));
+    for (const [index, observer] of [[1, b], [2, c]]) {
+      const feed = await frames(observer);
+      assert.equal(feed[0].kind, "snapshot");
+      assert.ok(
+        feed.some(({ kind, changes }) =>
+          kind === "delta" && changes.some(({ path }) => path[0] === "view")
+        ),
+      );
+      assert.equal(viewRequests.get(observer).length, observerReads[index]);
+    }
+    console.log(
+      "Remote browser votes converged from scoped deltas without a view GET",
+    );
     await a.unroute("**/api/event");
     const settledRevision = await a.locator("#content").getAttribute(
       "data-revision",
@@ -139,28 +178,91 @@ const first = (page, title) =>
       await first(p, "Noodles");
       await matchesTally(p, "salad", "1 ruled out");
     }));
+    await c.goto("about:blank");
     const attempts = [];
+    let originalReceiptRevision;
     await a.route("**/api/event", async (route) => {
       attempts.push(route.request().postDataJSON());
       if (attempts.length > 1) return route.continue();
       const response = await route.fetch();
       assert.equal(response.status(), 200);
+      originalReceiptRevision = (await response.json()).revision;
       await route.abort("connectionreset");
     });
     await btn(a, "Neutral Salad").click();
+    await btn(a, "Retry").waitFor();
+    await b.getByLabel("Your name").fill("Ben");
+    await btn(b, "Join").click();
+    await btn(b, "Like Noodles").click();
+    await matchesTally(a, "noodles", "1 liked");
     await btn(a, "Retry").click();
     await a.getByText("Saved", { exact: true }).waitFor();
     await a.unroute("**/api/event");
     assert.equal(attempts.length, 2);
     assert.deepEqual(attempts[0], attempts[1]);
+    assert.ok(
+      Number(await a.locator("#content").getAttribute("data-revision")) >
+        originalReceiptRevision,
+    );
+    await matchesTally(a, "noodles", "1 liked");
+    const beforeReconnect = viewRequests.get(c).length;
+    await c.goto(url);
+    await scoped(c);
+    await matchesTally(c, "noodles", "1 liked");
+    await matchesTally(c, "salad", "1 neutral · 0 ruled out");
+    assert.equal(
+      await c.evaluate(async () =>
+        (await (await fetch("/api/session")).json()).actor.id
+      ),
+      ids[2],
+    );
+    assert.equal((await frames(c))[0].kind, "snapshot");
+    assert.equal(viewRequests.get(c).length, beforeReconnect);
+    console.log(
+      "Third browser reconnected as the same observer and caught up from a snapshot",
+    );
     await Promise.all(
       pages.map((p) => matchesTally(p, "salad", "1 neutral · 0 ruled out")),
+    );
+    const beforeDivergence = viewRequests.get(c).length;
+    const badFrameRendered = await c.evaluate(() => {
+      const revision = Number(
+        document.querySelector("#content").dataset.revision,
+      );
+      const original =
+        document.querySelector("[data-option=noodles] .meta").textContent;
+      globalThis.lastScopedSource.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            kind: "delta",
+            base: revision,
+            revision: revision + 1,
+            changes: [
+              { path: ["view", "ranking", 0, "green"], value: 999 },
+              { path: ["view", "missing", "field"], value: true },
+            ],
+          }),
+        }),
+      );
+      return document.querySelector("[data-option=noodles] .meta")
+        .textContent !== original;
+    });
+    assert.equal(badFrameRendered, false);
+    await scoped(c);
+    await matchesTally(c, "noodles", "1 liked");
+    assert.equal((await frames(c)).at(-1).kind, "snapshot");
+    assert.equal(viewRequests.get(c).length, beforeDivergence);
+    console.log(
+      "Malformed delta stayed off-screen and recovery reopened the scoped feed",
     );
     await shot(a, "lunch-poll");
     console.log(
       "Three browsers agree after recast and an exact-ID retry of a committed neutral vote",
     );
     await Promise.all(pages.map((p) => open(p, "fabrichat")));
+    await Promise.all(pages.map(scoped));
+    const chatReads = viewRequests.get(c).length;
+    const chatFrameOffset = (await frames(c)).length;
     await a.getByLabel("Message General").fill("Lunch at twelve?");
     await btn(a, "Send message").click();
     await Promise.all(
@@ -173,6 +275,18 @@ const first = (page, title) =>
     await btn(b, "Send reply").click();
     await btn(c, "1 reply").click();
     await c.getByText("Yes, see you there.", { exact: true }).waitFor();
+    assert.equal(viewRequests.get(c).length, chatReads);
+    const messageDeltas = (await frames(c)).slice(chatFrameOffset).filter((
+      { kind },
+    ) => kind === "delta");
+    assert.equal(messageDeltas.length, 2);
+    assert.ok(
+      messageDeltas.every(({ changes }) =>
+        changes.some(({ path, splice }) =>
+          path.join("/") === "view/messages" && splice?.items.length === 1
+        )
+      ),
+    );
     await shot(c, "fabrichat");
     console.log("Send and reply observed across browsers");
     await Promise.all([open(a, "home"), open(b, "home")]);
@@ -235,6 +349,18 @@ const first = (page, title) =>
       .waitFor();
     await shot(c, "topics");
     console.log("Two topics and reference converge on third browser");
+    await c.route(
+      (requestUrl) => requestUrl.pathname === "/api/subscribe",
+      (route) => route.fulfill({ status: 404, body: "Not found" }),
+    );
+    const beforeLegacy = viewRequests.get(c).length;
+    await c.reload();
+    await c.locator('#connection[data-transport="legacy"]').waitFor();
+    await c.getByRole("button", { name: /Friday team schedule/ }).waitFor();
+    assert.ok(viewRequests.get(c).length > beforeLegacy);
+    console.log(
+      "Hosts without scoped subscriptions still load via the legacy feed",
+    );
     assert.deepEqual(failures, []);
   } finally {
     await browser.close();

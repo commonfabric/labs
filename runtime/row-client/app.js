@@ -28,6 +28,7 @@ let replyRoot;
 let selectedTopic;
 let worker;
 let rendered;
+let subscription;
 
 function element(tag, text, attrs = {}) {
   const node = document.createElement(tag);
@@ -125,37 +126,222 @@ async function request(path, init) {
   return result;
 }
 
-async function refresh(name, room) {
-  const state = record(name, room);
+function scope(name, room) {
   const params = new URLSearchParams({ workload: name });
   if (room) params.set("instance", room);
-  const result = await request(`/api/view?${params}`);
-  if (result.revision >= state.revision) {
-    state.revision = result.revision;
-    state.view = result.view;
-    state.prediction = result.prediction;
-  }
-  if (isCurrent(name, room) || (name === "home" && instance)) render();
+  return params;
 }
 
-function readCurrent() {
-  const name = workload;
-  const room = instance;
-  if (room) readRoomLabel();
-  refresh(name, room).catch((error) => {
-    if (isCurrent(name, room)) {
-      content.removeAttribute("aria-busy");
-      const state = record(name, room);
-      if (!state.view) content.replaceChildren();
-      if (state.retry) showRetry(state);
-      else showNotice(error.message, true);
-    }
-  });
+function acceptView(name, room, revision, { view, prediction }) {
+  const state = record(name, room);
+  if (revision >= state.revision) {
+    state.revision = revision;
+    state.view = view;
+    state.prediction = prediction;
+    if (isCurrent(name, room) || (name === "home" && instance)) render();
+  }
+}
+
+async function refresh(name, room, expectedSubscription) {
+  const result = await request(`/api/view?${scope(name, room)}`);
+  if (!expectedSubscription || subscription === expectedSubscription) {
+    acceptView(name, room, result.revision, result);
+  }
 }
 
 function readRoomLabel() {
   // The room read has its own authorization and remains usable without a label.
   refresh("home").catch(() => {});
+}
+
+function scopedError(name, room, error) {
+  if (!isCurrent(name, room)) return;
+  content.removeAttribute("aria-busy");
+  const state = record(name, room);
+  if (error.refused) {
+    state.view = undefined;
+    state.prediction = undefined;
+    state.revision = -1;
+    rendered = undefined;
+    delete content.dataset.viewSource;
+    delete content.dataset.revision;
+  }
+  if (!state.view) content.replaceChildren();
+  if (state.retry) showRetry(state);
+  else showNotice(error.message, true);
+}
+
+function status(message, transport) {
+  connection.textContent = message;
+  if (transport) {
+    connection.dataset.live = "true";
+    connection.dataset.transport = transport;
+  } else {
+    delete connection.dataset.live;
+    delete connection.dataset.transport;
+  }
+}
+
+function applyDelta(previous, changes) {
+  if (!Array.isArray(changes) || !changes.length) {
+    throw new Error("Invalid changes");
+  }
+  const state = structuredClone(previous);
+  for (const { path, value, remove, splice } of changes) {
+    if (!Array.isArray(path) || !["view", "prediction"].includes(path[0])) {
+      throw new Error("Invalid view path");
+    }
+    let node = state;
+    for (let index = 0; index < path.length; index++) {
+      const key = path[index];
+      const leaf = index === path.length - 1;
+      if (
+        !node || typeof node !== "object" ||
+        (Array.isArray(node)
+          ? !Number.isSafeInteger(key) || key < 0 || key >= node.length
+          : typeof key !== "string")
+      ) throw new Error("Invalid view path");
+      const exists = Object.hasOwn(node, key);
+      if (!leaf) {
+        if (!exists) throw new Error("Missing view path");
+        node = node[key];
+        continue;
+      }
+      if (remove === true) {
+        if (
+          !exists || Array.isArray(node) || value !== undefined ||
+          splice !== undefined
+        ) {
+          throw new Error("Invalid view removal");
+        }
+        delete node[key];
+        continue;
+      }
+      if (remove !== undefined) throw new Error("Invalid view change");
+      let replacement = value;
+      if (splice !== undefined) {
+        const previous = exists ? node[key] : undefined;
+        const { index, deleteCount, items } = splice;
+        if (
+          value !== undefined || !Array.isArray(previous) ||
+          !Array.isArray(items) ||
+          !Number.isSafeInteger(index) || index < 0 ||
+          index > previous.length ||
+          !Number.isSafeInteger(deleteCount) || deleteCount < 0 ||
+          deleteCount > previous.length - index
+        ) throw new Error("Invalid view splice");
+        replacement = previous.slice(0, index).concat(
+          items,
+          previous.slice(index + deleteCount),
+        );
+      }
+      if (replacement === undefined) throw new Error("Missing view value");
+      Object.defineProperty(node, key, {
+        value: replacement,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  if (!state.view || typeof state.view !== "object") {
+    throw new Error("Missing view");
+  }
+  return state;
+}
+
+function openLegacy(current) {
+  const { name, room } = current;
+  const read = () =>
+    refresh(name, room, current).catch((error) => {
+      if (subscription === current) scopedError(name, room, error);
+    });
+  // Older hosts provide invalidation hints; the scoped endpoint normally owns refreshes.
+  const events = new EventSource("/api/changes");
+  current.events = events;
+  events.onopen = () => {
+    if (subscription !== current) return;
+    status("Live", "legacy");
+    void read();
+  };
+  events.onmessage = ({ data }) => {
+    if (subscription !== current) return;
+    if (data === "*" || data === name) {
+      void read();
+    } else if (data === "home" && room) readRoomLabel();
+  };
+  events.onerror = () => {
+    if (subscription === current) status("Reconnecting…");
+  };
+}
+
+function subscribe(name, room, recovered = false) {
+  subscription?.events?.close();
+  status("Connecting…");
+  const events = new EventSource(`/api/subscribe?${scope(name, room)}`);
+  const current = { events, name, room };
+  subscription = current;
+  let base;
+  let baseRevision;
+  const active = () => subscription === current && current.events === events;
+
+  async function fallback() {
+    if (!active()) return;
+    current.events = null;
+    events.close();
+    try {
+      await refresh(name, room, current);
+      if (subscription === current) openLegacy(current);
+    } catch (error) {
+      if (subscription !== current) return;
+      status("Offline");
+      scopedError(name, room, error);
+    }
+  }
+
+  events.onopen = () => {
+    base = undefined;
+    baseRevision = undefined;
+  };
+  events.onmessage = ({ data }) => {
+    if (!active()) return;
+    let frame;
+    try {
+      frame = JSON.parse(data);
+      if (!Number.isSafeInteger(frame.revision) || frame.revision < 0) {
+        throw new Error("Invalid view revision");
+      }
+      if (
+        frame.kind === "snapshot" && frame.view &&
+        typeof frame.view === "object"
+      ) {
+        base = { view: frame.view };
+        if (Object.hasOwn(frame, "prediction")) {
+          base.prediction = frame.prediction;
+        }
+      } else if (
+        frame.kind === "delta" && base && frame.base === baseRevision &&
+        frame.revision > baseRevision
+      ) {
+        base = applyDelta(base, frame.changes);
+      } else {
+        throw new Error("Out-of-order view frame");
+      }
+      baseRevision = frame.revision;
+    } catch {
+      if (!recovered) subscribe(name, room, true);
+      else void fallback();
+      return;
+    }
+    acceptView(name, room, baseRevision, base);
+    status("Live", "scoped");
+    recovered = false;
+  };
+  events.onerror = () => {
+    if (!active()) return;
+    if (events.readyState === EventSource.CLOSED) void fallback();
+    else status("Reconnecting…");
+  };
 }
 
 function predict(id, action, args, state) {
@@ -211,8 +397,9 @@ function mutate(action, args, key, afterSave) {
     } catch {
       // The authoritative path remains available without a worker.
     }
+    let receipt;
     try {
-      await request("/api/event", {
+      receipt = await request("/api/event", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(event),
@@ -232,7 +419,7 @@ function mutate(action, args, key, afterSave) {
     }
     afterSave?.();
     try {
-      await refresh(name, room);
+      if (state.revision < receipt.revision) await refresh(name, room);
       if (isCurrent(name, room)) showNotice("Saved");
     } catch {
       if (isCurrent(name, room)) {
@@ -617,30 +804,20 @@ function route() {
   content.replaceChildren(empty("Loading…"));
   rendered = undefined;
   render();
-  if (actor) readCurrent();
+  if (actor) {
+    subscribe(workload, instance);
+    if (instance) readRoomLabel();
+  }
 }
 
 addEventListener("hashchange", route);
 route();
 try {
   ({ actor } = await request("/api/session"));
-  const events = new EventSource("/api/changes");
-  events.onopen = () => {
-    connection.textContent = "Live";
-    connection.dataset.live = "true";
-    readCurrent();
-  };
-  events.onerror = () => {
-    connection.textContent = "Reconnecting…";
-    delete connection.dataset.live;
-  };
-  events.onmessage = ({ data }) => {
-    if (data === "*" || data === workload) readCurrent();
-    else if (data === "home" && instance) readRoomLabel();
-  };
-  readCurrent();
+  subscribe(workload, instance);
+  if (instance) readRoomLabel();
 } catch (error) {
-  connection.textContent = "Offline";
+  status("Offline");
   content.removeAttribute("aria-busy");
   showNotice(error.message, true);
 }

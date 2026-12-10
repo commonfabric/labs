@@ -8,9 +8,11 @@ another identity.
 The browser evaluates Lunch Poll events in the Rust Wasm worker when the server
 supplies prediction input. The current view marks its source with
 `#content[data-view-source]` and counts successful Wasm evaluations in
-`data-wasm-evaluations`. Server reads reconcile local predictions and refresh
-other browsers. After an interrupted write, Retry sends the original event ID
-and payload.
+`data-wasm-evaluations`. Scoped server subscriptions send the current view on
+connect and ordered deltas afterward. The browser applies each delta to an
+authoritative subscription state and reconciles local predictions with server
+updates. After an interrupted write, Retry sends the original event ID and
+payload.
 
 ## Browser smoke
 
@@ -28,6 +30,7 @@ The smoke opens three isolated browser contexts and writes fixture data. It
 verifies a predicted vote rolls back on a real receipt conflict and that an
 interrupted request can retry a committed vote. It also checks General
 conversation and replies, confirms a private room keeps its title and messages
-after reload, verifies outsider denial, and files linked topics. Set
-`ROW_SMOKE_ARTIFACTS` to save screenshots in an external directory. Set
-`CHROME_PATH` to use an existing Chrome binary.
+after reload, verifies outsider denial, and files linked topics. It also checks
+that remote edits converge via deltas without full view requests and a reconnect
+catches up from a fresh snapshot. Set `ROW_SMOKE_ARTIFACTS` to save screenshots
+in an external directory. Set `CHROME_PATH` to use an existing Chrome binary.

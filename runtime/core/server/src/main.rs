@@ -4,6 +4,8 @@
 
 mod sequencer;
 mod store;
+mod subscription;
+mod view_delta;
 
 use axum::{
     Json, Router,
@@ -75,11 +77,14 @@ impl IntoResponse for Failure {
 /// Filter at publication so another actor's private changes cannot evict a
 /// subscriber's unread notifications. A lagged subscriber rereads its view.
 #[derive(Default)]
-struct Subscribers(Mutex<BTreeMap<String, broadcast::Sender<String>>>);
+struct Subscribers {
+    legacy: Mutex<BTreeMap<String, broadcast::Sender<String>>>,
+    watches: Arc<subscription::Watches>,
+}
 
 impl Subscribers {
     fn subscribe(&self, actor: String) -> Result<broadcast::Receiver<String>> {
-        let mut actors = self.0.lock().map_err(Failure::internal)?;
+        let mut actors = self.legacy.lock().map_err(Failure::internal)?;
         actors.retain(|_, pipe| pipe.receiver_count() > 0);
         Ok(actors
             .entry(actor)
@@ -88,7 +93,8 @@ impl Subscribers {
     }
 
     fn publish(&self, change: Change) {
-        let mut actors = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.watches.publish(&change);
+        let mut actors = self.legacy.lock().unwrap_or_else(|e| e.into_inner());
         let owner = change.scope.split('/').next().unwrap_or("");
         actors.retain(|actor, pipe| {
             if pipe.receiver_count() == 0 {
@@ -110,6 +116,7 @@ struct App {
     assets: Arc<BTreeMap<String, (&'static str, Bytes)>>,
     host: String,
     cookie_name: String,
+    frame_epoch: tokio::time::Instant,
 }
 
 impl App {
@@ -181,7 +188,7 @@ async fn session(State(app): State<App>, headers: HeaderMap) -> Result<Response>
     Ok(response)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ViewQuery {
     workload: String,
@@ -361,6 +368,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         sequencer,
         assets: Arc::new(assets),
         host: host.clone(),
+        frame_epoch: tokio::time::Instant::now(),
         cookie_name: format!("cf_row_session_{}", listener.local_addr()?.port()),
     };
     let routes = Router::new()
@@ -368,6 +376,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/api/view", get(view))
         .route("/api/event", post(commit))
         .route("/api/changes", get(changes))
+        .route("/api/subscribe", get(subscription::subscribe))
         .route("/plans/{file}", get(plan))
         .fallback(get(asset))
         .layer(DefaultBodyLimit::max(32 * 1024))

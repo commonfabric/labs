@@ -35,12 +35,12 @@ The transaction stores changed rows, new replay receipts, and one batch record
 containing the ordered actor and event IDs and the prior value of each touched
 row. A replay alone adds no record. Fixture rows form the baseline when a space
 first opens. The batch log starts when the table is installed in a database.
-Readers receive a change notice once a changed batch commits. Opening an
-existing database preserves its sessions, spaces, and receipts.
+Subscriptions observe changes after the batch commits. Opening an existing
+database preserves its sessions, spaces, and receipts.
 
 Lunch Poll installs the same plan in a browser worker. The worker predicts a
-vote from the local public rows and the server reconciles it. Other views
-refresh from the server following a change notice. The
+vote from the local public rows and the server reconciles it. All four workloads
+receive a snapshot on subscription and then changes scoped to that view. The
 [fixture notes](../workloads/README.md) describe the local session model and
 per-workload scope.
 
@@ -50,7 +50,26 @@ root. The test starts and stops its own listeners.
 ```sh
 python3 -B runtime/core/server/tests/http_acceptance.py
 python3 -B runtime/core/server/tests/lunch_poll_generated.py
+python3 -B runtime/core/server/tests/view_subscription.py
 ```
 
 The [browser test](../../row-client/README.md) drives all four workloads from
 three independent browser sessions.
+
+## View subscriptions
+
+A browser opens `GET /api/subscribe?workload=lunch_poll` with its local session
+and includes the instance identifier for a personal room. The first SSE message
+has kind `snapshot` with a revision, a view, and optional prediction input.
+Later messages have kind `delta` with a base revision, resulting revision, and
+changes. String path elements name object keys. Numbers address array elements.
+A change sets a value, removes an object key, or splices an array. Appending a
+message sends the new row. The browser applies changes to its confirmed state at
+the stated base. Reconnecting obtains a new authorized snapshot.
+
+The writer signals subscribers to the changed space after commit. A subscriber
+reads its authorized view, compares it with its previous output, and releases a
+change on a 16 ms frame clock. Slow subscribers can skip intermediate revisions
+and receive the change from their last delivered state. An unchanged projection
+emits no message. The server recomputes the projection per subscription. The
+older `/api/changes` endpoint serves clients that refresh on a change notice.
