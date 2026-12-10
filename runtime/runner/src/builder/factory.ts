@@ -115,6 +115,7 @@ import type {
   ToSchemaFunction,
 } from "./types.ts";
 import {
+  ACTIVITY,
   AsCell,
   AsComparableCell,
   AsOpaqueCell,
@@ -397,6 +398,7 @@ export const createBuilder = (options: CreateBuilderOptions = {}): {
     TESTS,
     VIEWS,
     SUGGESTIONS,
+    ACTIVITY,
 
     // Schema utilities
     schema: runtimeSchema,

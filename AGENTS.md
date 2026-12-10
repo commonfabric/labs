@@ -306,6 +306,9 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic
 - `check-pattern-tiers` — a legacy or fixture pattern without its marker
+- `check-iframe-bundles` — an iframe pattern's committed `guest.js` that differs
+  from what its guest source builds; `deno task bundle-iframe-guests` rebuilds
+  them
 
 The detail behind each gate also lives in `.claude/rules/`, one file per kind of
 file it governs. Claude Code loads the matching rule on its own when it reads a
