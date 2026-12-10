@@ -130,12 +130,13 @@ The event-handler commit path classifies each commit result and acts on it
 - **`retries: false` opt-out** — dropped without retry as well; see below.
 
 With server execution off, a client event's write dropped by a permanent
-rejection, by a non-stale-basis one, or by a deterministic refusal of the
-committed data (the terminal arm: a value the boundary codec cannot encode, a
-row-label or CFC verdict) is also surfaced through the scheduler error channel,
-as an `EventCommitRefusedError` carrying the rejection as its `cause` and its
-class as `rejection`: a send made from inside a handler has no commit callback,
-so the log would otherwise be its only trace. Three such drops are not
+rejection, by a non-stale-basis one, or by a terminal one (the terminal arm,
+for every `isTerminalRejection()` class: a row-label or CFC verdict, a value
+the boundary codec cannot encode, a commit too large to send, or a read basis
+on a speculative overlay layer) is also surfaced through the scheduler error
+channel, as an `EventCommitRefusedError` carrying the rejection as its `cause`
+and its class as `rejection`: a send made from inside a handler has no commit
+callback, so the log would otherwise be its only trace. Three such drops are not
 reported, because none loses a write: a handler's own `tx.abort()`, a
 `receipt-exists` precondition (the same invocation already committed), and an
 `origin-committed` refusal of a follow-up whose origin runs again and sends its
