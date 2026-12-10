@@ -1288,6 +1288,22 @@ describe("Phase 5 cross-space serving", () => {
         ]),
       ).toEqual([{ action: "action-behind", actionScopeKey: "space" }]);
 
+      // A foreign space another server holds (serving-loop.md §2, "A space
+      // at a host the launch names") is judged without opening an engine of
+      // it here: every instance that read it, and is not already stale, is.
+      expect(
+        await selectForeignStaleInstances(
+          homeEngine,
+          scope,
+          (s) => Promise.reject(new Error(`opened an engine of ${s}`)),
+          [{ action: "action-covered", actionScopeKey: "space" }],
+          (s) => s === foreignSpace,
+        ),
+      ).toEqual([
+        { action: "action-behind", actionScopeKey: "space" },
+        { action: "action-current", actionScopeKey: "space" },
+      ]);
+
       // The foreign head MOVES (bob writes again): the at-head row is
       // now behind and re-marks — the park → foreign-move → reactivate
       // schedule's decision, judged against the foreign engine.

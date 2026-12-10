@@ -82,6 +82,10 @@ import {
   refusingOwnerHostedSpaces,
   type SpaceHostOrigins,
 } from "./owner-space-hosts.ts";
+import {
+  refusingSeededSpaces,
+  seededSpaceWriteRefusal,
+} from "./seeded-space-hosts.ts";
 import { routedWaveCommitSink } from "./routed-wave-sink.ts";
 import type {
   ParkedRuntimeHandle,
@@ -785,6 +789,10 @@ export async function selectForeignStaleInstances(
   scope: { branch: string; space: string },
   engineForSpace: (space: MemorySpace) => Promise<Engine.Engine>,
   alreadyStale: ReadonlyArray<{ action: string; actionScopeKey: string }>,
+  /** Whether another server holds `space` (a space at a host the launch
+   * names): its head is not in this process's store, and opening an engine
+   * there would make one, so an instance that read it counts as stale. */
+  heldElsewhere: (space: MemorySpace) => boolean = () => false,
 ): Promise<Array<{ action: string; actionScopeKey: string }>> {
   const foreignRows = selectForeignBasisRows(engine, scope);
   const staleKeys = new Set(
@@ -794,6 +802,11 @@ export async function selectForeignStaleInstances(
   for (const row of foreignRows) {
     const key = `${row.action}\0${row.actionScopeKey}`;
     if (staleKeys.has(key)) continue;
+    if (heldElsewhere(row.entitySpace as MemorySpace)) {
+      staleKeys.add(key);
+      added.push({ action: row.action, actionScopeKey: row.actionScopeKey });
+      continue;
+    }
     const foreignEngine = await engineForSpace(row.entitySpace as MemorySpace);
     const head = Engine.selectDocHead(foreignEngine, {
       id: row.entity,
@@ -2148,7 +2161,19 @@ export class SpaceServer implements TransactionSealDestination {
     const foreignScopedReadGrant: ForeignScopedReadGrant = (
       foreignSpace,
       principal,
-    ) => this.#options.server.foreignReadAuthorityFor(foreignSpace, principal);
+    ) => {
+      // This process's server keeps no access list of a space at a host the
+      // launch names, or only a stale copy of one, so it grants no scoped
+      // read there.
+      const host = this.#seeds.get(foreignSpace);
+      return host !== undefined
+        ? Promise.resolve({
+          granted: false as const,
+          reason: `space ${foreignSpace} is read at ${host}, whose access ` +
+            "list this process does not hold",
+        })
+        : this.#options.server.foreignReadAuthorityFor(foreignSpace, principal);
+    };
     const { runtime, dispose } = await this.#options.createRuntime({
       foreignScopedReadGrant,
       ...(storeReadThrough === undefined ? {} : { storeReadThrough }),
@@ -2182,6 +2207,7 @@ export class SpaceServer implements TransactionSealDestination {
     if (this.#ownerHosts !== undefined) {
       runtime.storageManager.installOwnerSpaceHosts?.(this.#ownerHosts);
     }
+    const seeds = await this.#seededSpaces(runtime);
     // MINOR-2: fold from where this runtime's demand-root counters stand —
     // 0 on a fresh runtime, and wherever the last tenure folded them to on
     // one retained across an idle park.
@@ -2234,10 +2260,13 @@ export class SpaceServer implements TransactionSealDestination {
     // fails foreign, since a disposed scope refuses every call, and the
     // event replays on the next tenure.
     const plainScope = this.#options.route?.scope();
-    const routeScope =
+    const ownerScope =
       plainScope === undefined || this.#ownerHosts === undefined
         ? plainScope
         : refusingOwnerHostedSpaces(plainScope, this.#ownerHosts);
+    const routeScope = ownerScope === undefined || seeds.size === 0
+      ? ownerScope
+      : refusingSeededSpaces(ownerScope, seeds);
     const routed = routeScope === undefined
       ? sink
       : routedWaveCommitSink(sink, routeScope, space, this.#options.stats);
@@ -2377,6 +2406,7 @@ export class SpaceServer implements TransactionSealDestination {
           { branch: "", space },
           (foreignSpace) => this.#options.server.engineForSpace(foreignSpace),
           stale,
+          (foreignSpace) => this.#seeds.has(foreignSpace),
         );
         for (const entry of foreignStale) stale.push(entry);
       } catch (error) {
@@ -2509,6 +2539,10 @@ export class SpaceServer implements TransactionSealDestination {
   /** The spaces the tenure's owner's own toolshed hosts. */
   #ownerHosts: OwnerSpaceHosts | undefined;
 
+  /** The spaces at a host the launch names, each with that host, once the
+   * tenure's runtime is built (`#seededSpaces`). */
+  #seeds: ReadonlyMap<MemorySpace, string> = new Map();
+
   #foreignEngineFor(space: MemorySpace): Engine.Engine {
     const engine = this.#foreignEngines.get(space);
     if (engine === undefined) {
@@ -2545,6 +2579,55 @@ export class SpaceServer implements TransactionSealDestination {
       owner as MemorySpace,
       spaceHostOrigins,
     );
+  }
+
+  /**
+   * The spaces at a host the launch names (`spaceHostSeeds()`), once the
+   * tenure may read them. Fails the tenure of such a space itself, which
+   * this process does not serve from a copy of its own, and a tenure without
+   * a route, through which alone such a space's writes are refused. A host
+   * that refuses this runtime's key, or cannot be reached, fails no tenure:
+   * each load of a document there fails with that reason
+   * (`documentLoad()`), which a wish reports as its error. A runtime kept
+   * from an earlier tenure asks a host that failed it again.
+   */
+  async #seededSpaces(
+    runtime: Runtime,
+  ): Promise<ReadonlyMap<MemorySpace, string>> {
+    const seeds = runtime.storageManager.spaceHostSeeds?.() ??
+      new Map<MemorySpace, string>();
+    this.#seeds = seeds;
+    const servedHost = seeds.get(this.#options.space);
+    if (servedHost !== undefined) {
+      throw new Error(
+        `space ${this.#options.space} is held at ${servedHost}, as the ` +
+          "launch names; this process does not serve it from a copy of its own",
+      );
+    }
+    if (seeds.size > 0 && this.#options.route === undefined) {
+      throw new Error(
+        "a serving runtime that reads spaces at a host the launch names " +
+          "needs a route, which refuses their writes (serving-loop.md §2, " +
+          '"A space at a host the launch names")',
+      );
+    }
+    for (const space of seeds.keys()) {
+      if (
+        runtime.storageManager.spaceAccessError?.(space) !== undefined ||
+        runtime.storageManager.spaceSessionError?.(space) !== undefined
+      ) {
+        try {
+          await runtime.storageManager.retrySpaceAccess?.(space);
+        } catch (error) {
+          logger.warn("seeded-space-access-retry-failed", () => [
+            `space ${space} at its host: asking again failed; each load ` +
+            "from it reports that reason:",
+            error,
+          ]);
+        }
+      }
+    }
+    return seeds;
   }
 
   /** Resolve the co-hosted engines for a closing wave's foreign spaces
@@ -3258,6 +3341,23 @@ export class SpaceServer implements TransactionSealDestination {
         // reason is logged here; the wave's refusal message stays
         // generic.
         foreignWriteGrant: async (foreignSpace, acting) => {
+          // A space at a host the launch names takes no served write
+          // (serving-loop.md §2, "A space at a host the launch names"), and
+          // a copy of it on this process's store grants nothing. Refused
+          // here, the write is the run's own deterministic refusal; refused
+          // only at the route, the wave's commit would fail as a foreign
+          // one and its event would replay into the same refusal.
+          const seededRefusal = seededSpaceWriteRefusal(
+            this.#seeds,
+            foreignSpace,
+          );
+          if (seededRefusal !== undefined) {
+            logger.warn("foreign-write-ungranted", () => [
+              `foreign write to ${foreignSpace} by acting identity ` +
+              `${acting.user} refused: ${seededRefusal}`,
+            ]);
+            return false;
+          }
           const verdict = await this.#options.server
             .foreignWriteAuthorityFor(foreignSpace, acting.user);
           if (!verdict.granted) {

@@ -1211,6 +1211,57 @@ such a space at that toolshed, and writes nothing into it.
   registry of space hosts is the end state, and replaces only how the origin
   is found.
 
+### A space at a host the launch names
+
+A process's own key may own spaces another server holds: a person's own
+toolshed runs under that person's key, and the deployment the person also uses
+holds their home. The toolshed's route is its own memory, which does not hold
+the home, so a served piece reading the home through it would read an empty
+one, and a write would make a copy of the home on the toolshed.
+
+- **Where the space lives.** `SERVER_EXECUTION_SPACE_HOSTS` names such spaces,
+  each a well-formed space DID, `=`, and an HTTPS origin, or an HTTP one on
+  this machine, since the process signs its sessions there with its own key;
+  unset, it names none.
+  The operator sets it when the process starts, as it sets the route, since
+  the process's own key already speaks for these spaces. Every serving
+  runtime's storage manager seeds its `spaceHostMap` with them, and these
+  are its seeded spaces ([pattern-imports](../pattern-imports/README.md), "Cross-host references").
+  The setting requires owner routing.
+- **Reads.** Every session the serving runtime opens in such a space dials
+  that host, and is an ordinary
+  authenticated session signed by the process's own key, with no `actingAs`.
+  That binding is admitted only for the host's delegating class (OW31,
+  [protocol.md](protocol.md)), and a person's toolshed is in no other
+  server's class (memory-v2 [04-protocol.md §4.3.13](../memory-v2/04-protocol.md)).
+  The host's own access list decides what the key reads. A host that cannot
+  be reached is not dialed again by that session. A scoped read
+  there is refused, since this process holds no access list of the space to
+  resolve its grant on, and an instance that read such a space is stale when
+  its space activates again, since its head is not in this process's store.
+- **A failed host fails the load, not the tenure.** A host that refuses the
+  process's key, or cannot be reached, fails each load of a document there
+  with that reason (`documentLoad()`), which a wish into the space reports as
+  its error, so a pattern that finds the person's data through a wish can say
+  that it cannot be reached. A document the reached host does not hold loads
+  as absent. The tenure runs either way, and pieces that read no such space
+  are unaffected. A cell read that waits on no load stays absent, as in a
+  space at the owner's own toolshed. A runtime kept from an earlier tenure
+  asks a host that failed it again. A process does not serve such a space
+  itself: its activation fails rather than serve a copy of its own.
+- **No writes, no store.** The tenure's routed scope refuses every foreign
+  wave batch, event append, access-list change and watch in such a space, as
+  an owner's `refused` answer, before it leaves the process. A served write
+  crosses only from the host's delegating class
+  ([04-protocol.md §4.3.12](../memory-v2/04-protocol.md)), and no session in
+  such a space reaches the route, so the process makes no copy of it, and a
+  stale copy it kept from before is written no more.
+- **What this does not do.** It is right only where the process's key owns
+  the spaces it names, as a person's own toolshed's does; on a deployment
+  serving many people the sessions would read as the service identity. It
+  writes nothing into such a space. A registry of space hosts, once the route has one, replaces
+  this setting.
+
 ## 3. The loop, normatively
 
 State per SpaceServer: `W` = watermark, the highest space seq whose

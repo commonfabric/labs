@@ -145,6 +145,17 @@ export class FakeServingWorker implements PortLike {
     return this.#init.processInstanceId;
   }
 
+  /**
+   * The spaces at a host the launch names that the pool started this
+   * worker's host with. Throws before the host has taken its `worker.init`.
+   */
+  get spaceHostMap(): Readonly<Record<string, string>> | undefined {
+    if (this.#init === undefined) {
+      throw new Error("the stand-in worker's host has not been started");
+    }
+    return this.#init.spaceHostMap;
+  }
+
   /** The notices the pool has sent, in order. */
   get received(): readonly ReceivedNotice[] {
     return this.#received;
