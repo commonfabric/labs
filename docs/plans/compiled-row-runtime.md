@@ -202,77 +202,89 @@ Most of how a pattern reads stays as it is:
 - a sub-pattern is applied per row by mapping over rows;
 - state has one of the three scopes: space, user, or session.
 
-What changes is how state is declared. A pattern's state is not cells that
-hold documents, and a collection is not an array inside a cell with an element
-addressed by a derived key. A pattern declares _relations_:
+Three rules decide what the surface looks like.
 
-- A relation has a row type, a key, a scope, and labels. A handler reads a row
-  by its key, and puts or deletes a row. It does not edit a list.
-- A relation of statements is keyed by its issuer and by what the statement is
-  about, as [Data](#data) describes.
-- A derived value is a query on relations, written as a chain of methods. A
-  method that means what the array method of that name means keeps the name,
-  such as `filter` and `map`. One that does not has its own name: a window, a
-  group, a join.
-- A handle a pattern receives or returns is a reference to a row or to a
-  relation, with stated rights, where a cell handle is passed now.
+**Use what JavaScript and TypeScript already have.** Types declare things: a
+row type is an interface, a field typed as another row type is a reference to
+that row, a collection is an array type, and a scope, a default, or a label is
+a type wrapped around a field's type. Code uses the standard library:
+`title.trim()`, `Math.max`, `rows.filter(...)`, `rows.find(...)`,
+`rows.toSorted(...).slice(0, 50)`, `rows.push(...)`. The compiler maps each
+standard method it supports to the pinned operation library, and a method it
+does not support is a compile error. A name is added to the language only
+where JavaScript has nothing for the job: a statement and its issuer, removing
+a row from a collection by identity, a reference into another space, and
+labels.
 
-The declaration is explicit because the engine stores rows with keys, owners,
-and labels. If the source kept arrays in cells, the compiler would have to
-infer what a row is and what identifies it, and a wrong inference would change
-cost or meaning with no error.
+**The source means what it means as JavaScript.** A derived value is an
+ordinary expression over collections, and its value is what that expression
+gives when run over arrays of the rows the viewer may read. The engine may
+evaluate it another way: a `filter` on a field becomes an index lookup, a
+count of a filtered collection inside a `map` becomes a maintained aggregate,
+and a sort followed by a slice becomes a window. Those are optimizations, and
+a derived value the compiler cannot give such a form is recomputed. The
+compiler reports where that happens over a collection without a bound, so the
+cost is visible to the author.
+
+**The system mints identity.** Every row has an opaque identifier that the
+system mints and that cannot be forged or guessed, as [Data](#data) describes.
+An author declares no key field and builds no key, and a value that a person
+or a client can type is never an identity. A handler reaches a row through a
+reference it was given, or by finding it among rows it may read. "At most one
+rating per taster per flavor" is kept by the handler that looks before it
+writes, which is safe because a space's handlers run one at a time. The
+compiler turns that lookup into an index.
 
 An invented example shows the shape. A bakery asks its tasters which flavors
 to make. Each taster rates each flavor at most once, and rating a flavor the
-same way twice withdraws the rating. The names of the declaring functions are
-placeholders that the language survey settles.
+same way twice withdraws the rating. The added names (`Statement`, `remove`)
+are placeholders that the language survey settles.
 
 ```tsx
 // Shown for illustration only.
-interface Flavor { id: string; name: string }
+interface Flavor { name: string }
 type Mark = "yes" | "maybe" | "no";
 
-// Rows the bakery owns, one per flavor.
-const Flavors = relation<Flavor>({ key: "id", scope: "space" });
+// A statement: the system records who issued each rating.
+interface Rating extends Statement { flavor: Flavor; mark: Mark }
 
-// Statements: each taster owns their own ratings, one per flavor.
-const Ratings = statements<{ flavor: Ref<Flavor>; mark: Mark }>({
-  about: "flavor",
-  scope: "space",
-});
+interface Input {
+  title: string;
+  flavors: PerSpace<Flavor[]>;
+  ratings: PerSpace<Rating[]>;
+}
 
-// A transaction. `issuer` is whoever sent the event.
-const rate = handler<{ flavor: Ref<Flavor>; mark: Mark }>(
-  ({ flavor, mark }, { issuer }) => {
-    const mine = Ratings.get({ issuer, flavor });
-    if (mine?.mark === mark) Ratings.delete(mine);
-    else Ratings.put({ flavor, mark });
+const rate = handler<{ flavor: Flavor; mark: Mark }, { ratings: Rating[] }>(
+  ({ flavor, mark }, { ratings }, { issuer }) => {
+    const mine = ratings.find((r) =>
+      r.issuer === issuer && r.flavor === flavor
+    );
+    if (mine === undefined) ratings.push({ flavor, mark });
+    else if (mine.mark === mark) ratings.remove(mine);
+    else mine.mark = mark;
   },
 );
 
-export default pattern<{ title: string }>(({ title }, { viewer }) => {
-  // A query. The engine keeps it current; no code here runs per rating.
-  const tally = Ratings.groupBy((r) => r.flavor).aggregate((rs) => ({
-    yes: rs.count((r) => r.mark === "yes"),
-    no: rs.count((r) => r.mark === "no"),
-  }));
-  const board = Flavors
-    .leftJoin(tally)
-    .orderBy((f) => f.yes, "desc")
-    .window(50);
+export default pattern<Input>(({ title, flavors, ratings }, { viewer }) => {
+  const board = flavors
+    .map((flavor) => {
+      const marks = ratings.filter((r) => r.flavor === flavor);
+      return {
+        flavor,
+        yes: marks.filter((r) => r.mark === "yes").length,
+        no: marks.filter((r) => r.mark === "no").length,
+        mine: marks.find((r) => r.issuer === viewer),
+      };
+    })
+    .toSorted((a, b) => b.yes - a.yes)
+    .slice(0, 50);
 
   return {
-    rate,
+    rate: rate({ ratings }),
     [UI]: (
       <section>
-        <h2>{title}</h2>
-        {board.map((flavor) => (
-          <FlavorCard
-            flavor={flavor}
-            mine={Ratings.get({ issuer: viewer, flavor })}
-            onRate={rate}
-          />
-        ))}
+        <h2>{title.trim()}</h2>
+        {board.map((row) => <FlavorCard {...row} onRate={rate({ ratings })} />)}
       </section>
     ),
   };
@@ -280,9 +292,11 @@ export default pattern<{ title: string }>(({ title }, { viewer }) => {
 ```
 
 `FlavorCard` is a sub-pattern applied to each row of the window, and it may
-keep session state of its own. The key of `Ratings` is in its declaration, so
-the handler states no key and maintains no list, and the tally has no code
-that runs when a rating changes.
+keep session state of its own. Nothing in the example builds a key, and
+`r.flavor === flavor` compares two references. The only names that are not
+JavaScript or TypeScript are `Statement`, `issuer`, and `remove`. Whether a
+handler writes by assignment, as here, or through a handle's methods is for
+the survey to settle.
 
 What a pattern may use inside these functions is a defined language: records,
 arrays, optional values, strings and numbers through a pinned library,
@@ -290,7 +304,7 @@ closures passed to operators, loops, and sub-patterns applied per row with
 their own state and handlers. A construct outside the language is a compile
 error that names the construct. The compiler never replaces one or leaves one
 out, and there is no second way to run a function it cannot lower. An existing
-pattern is rewritten to declare relations, and to avoid anything else outside
+pattern is rewritten where it builds its own keys or uses something outside
 the language.
 
 The language is settled by writing the hardest existing patterns in it first,
@@ -305,7 +319,7 @@ TypeScript type checker. It runs at build time and is not trusted. It
 evaluates the pattern body once and emits a content-addressed _plan_:
 
 - **Relations**: the record types and collections the pattern owns, each with a
-  schema, a scope, declared labels, keys, and permanent field identifiers.
+  schema, a scope, declared labels, indexes, and permanent field identifiers.
 - **Inputs**: typed parameters, each a value or a reference with stated rights.
 - **Operators**: scan, lookup by reference, map, filter, join, group and
   aggregate, sort and window, union, and per-row application of a sub-plan.
@@ -380,7 +394,8 @@ The executor is part of the engine that holds the rows, so evaluating an
 operator crosses no boundary. A host enters the core once per message,
 gesture, commit, or frame, and never once per row.
 
-Three tests hold the executor and every optimization to the reference:
+Four tests hold the compiler, the executor, and every optimization to the
+reference:
 
 - **Paired worlds.** Run a program on two states that differ only in data a
   viewer may not read. Every observation that viewer can make must be the
@@ -390,6 +405,10 @@ Three tests hold the executor and every optimization to the reference:
   event.
 - **Two builds.** The server's build and the browser's build of the core must
   make the same observations on one recorded sequence of events.
+- **Plain evaluation.** A derived value's source, run as ordinary JavaScript
+  over arrays of the rows a viewer may read, must give the value the engine
+  gives that viewer. This tests the compiler, which the verifier does not
+  check for meaning.
 
 ### Data
 
@@ -957,7 +976,7 @@ product's code paths, against current `main`.
 
 The items below are done in the order listed, apart from the language survey,
 which runs alongside. A workload is started when the one before it holds its
-targets in the real harness, and the three tests in
+targets in the real harness, and the tests in
 [Meaning and execution](#meaning-and-execution) pass for a workload before any
 latency is reported for it. Within a workload, the evaluator that recomputes
 comes first, and an operator is given an incremental form only when a count of
