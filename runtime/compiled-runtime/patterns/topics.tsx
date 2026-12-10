@@ -23,6 +23,7 @@ import {
   mintCap,
   NAME,
   pattern,
+  regexExtract,
   regexExtractAll,
   scan,
   setUiState,
@@ -41,6 +42,12 @@ export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
 
 /** Personal isolated `.uhot` note confidentiality class (`owner-private`). */
 export const PRIVATE_NOTE_CONF = defineConfClass(2, ["owner-private"]);
+
+/** Combined team and personal `.uhot` note confidentiality class. */
+export const TEAM_PRIVATE_NOTE_CONF = defineConfClass(3, [
+  "team-eng",
+  "owner-private",
+]);
 
 const TOPIC_SEQ_KEY = "topic_seq";
 const LINK_SEQ_KEY = "link_seq";
@@ -136,6 +143,20 @@ export const Counters = defineRelation("counters", {
   relationId: 15,
   primaryKey: "counterKey",
   skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    counterKey: "utf8",
+    nextValue: "i64",
+  },
+});
+
+/** Team-confidential monotonic sequence counters (`team-eng`). */
+export const TeamCounters = defineRelation("teamCounters", {
+  relationId: 17,
+  primaryKey: "counterKey",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
+  declaredConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   columns: {
     counterKey: "utf8",
@@ -249,7 +270,7 @@ function ensureConfGates(): void {
 
 /**
  * Helper for `submitTopic()`, `addTopic()`, `addLink()`, and `addComment()`,
- * which increments and returns the monotonic counter at `counterKey`.
+ * which increments and returns the public monotonic counter at `counterKey`.
  */
 function allocCounter(counterKey: string): number {
   let nextValue = 1;
@@ -262,6 +283,20 @@ function allocCounter(counterKey: string): number {
     nextValue = Counters.get(SNAPSHOT_NAMES_COUNTER_KEY).nextValue + 1;
   }
   Counters.set(counterKey, { counterKey, nextValue }, 0);
+  return nextValue;
+}
+
+/**
+ * Helper for `addLink()` and `addComment()` on `team-eng` topics, which
+ * increments `TeamCounters` without mutating public `Counters`.
+ */
+function allocTeamCounter(counterKey: string): number {
+  let nextValue = 1;
+  if (TeamCounters.has(counterKey)) {
+    nextValue = TeamCounters.get(counterKey).nextValue + 1;
+  }
+  const tm = TeamGate.has("init") ? TeamGate.get("init").mark : "";
+  TeamCounters.set(counterKey + tm, { counterKey, nextValue }, TEAM_CONF);
   return nextValue;
 }
 
@@ -308,8 +343,9 @@ function resolveTopicEntityId(ref: string): string {
 
 /**
  * Helper for `submitTopic()`, `addTopic()`, `setBody()`, `addComment()`, and
- * `editComment()`, which extracts `top/N` mentions in `.wasm` and records
- * stand-off `TopicCrossrefs` statements.
+ * `editComment()`, which retracts stale stand-off mentions for
+ * `(sourceEntityId, tagPrefix)`, extracts boundary-delimited `@top/N` mentions
+ * in `.wasm`, and records updated `TopicCrossrefs` statements.
  */
 function syncProseMentions(
   sourceEntityId: string,
@@ -321,7 +357,41 @@ function syncProseMentions(
   proseText: string,
   tagPrefix: string,
 ): void {
-  const matches = regexExtractAll(proseText, "top/[1-9][0-9]*");
+  const retractPrefix = "prose:" + tagPrefix + ":" + sourceEntityId + "->";
+  for (let pass = 0; pass < 4; pass++) {
+    let oldKeys = "";
+    if (pass === 0) {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 250);
+    } else if (pass === 1) {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 500);
+    } else if (pass === 2) {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 750);
+    } else {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 1000);
+    }
+    const oldCount = strSplitCount(oldKeys, "\n");
+    if (oldCount === 0) {
+      break;
+    }
+    for (let k = 0; k < oldCount; k++) {
+      const oldKey = strSplitAt(oldKeys, "\n", k);
+      if (oldKey.length > 0) {
+        if (isTeam) {
+          TopicCrossrefs.delete(oldKey, TEAM_CONF);
+        } else {
+          TopicCrossrefs.delete(oldKey, 0);
+        }
+      }
+    }
+    if (oldCount < 250) {
+      break;
+    }
+  }
+
+  const matches = regexExtractAll(
+    proseText,
+    "(^|[^A-Za-z0-9_/])@?top/[1-9][0-9]*",
+  );
   const count = strSplitCount(matches, "\n");
   const excerpt = strCodepointSlice(proseText, 0, 120);
   const sourceTopicId = sourceShortId.length > 0
@@ -330,7 +400,7 @@ function syncProseMentions(
 
   for (let i = 0; i < count; i++) {
     const token = strSplitAt(matches, "\n", i);
-    const numStr = token.startsWith("top/") ? token.slice(4) : token;
+    const numStr = regexExtract(token, "[1-9][0-9]*");
     if (
       numStr.length > 0 &&
       numStr !== sourceShortId &&
@@ -872,7 +942,9 @@ export const addLink = defineHandler(
       );
     }
 
-    const seq = allocCounter(LINK_SEQ_KEY);
+    const seq = row.isTeamOnly
+      ? allocTeamCounter(LINK_SEQ_KEY)
+      : allocCounter(LINK_SEQ_KEY);
     const linkId = capHandleId(mintCap(spaceDid, "topic-link", "read")) +
       "-" +
       i64ToUtf8(seq);
@@ -1078,7 +1150,9 @@ export const addComment = defineHandler(
       }
     }
 
-    const seq = allocCounter(COMMENT_SEQ_KEY);
+    const seq = row.isTeamOnly
+      ? allocTeamCounter(COMMENT_SEQ_KEY)
+      : allocCounter(COMMENT_SEQ_KEY);
     const mintedId = capHandleId(mintCap(spaceDid, "topic-comment", "read"));
     const resolvedId = !isNull(commentId) && strTrim(commentId).length > 0
       ? strTrim(commentId)
@@ -1342,14 +1416,24 @@ export const mentionTopic = defineHandler(
 
     const srcRow = Topics.get(sourceEntityId);
     const dstRow = Topics.get(targetEntityId);
+    const involvesTeam = srcRow.isTeamOnly || dstRow.isTeamOnly;
+    if (involvesTeam) {
+      assert(
+        callerHasClearance(TEAM_CONF),
+        "CFC_CLEARANCE_DENIED",
+        "Team clearance required",
+      );
+    }
     const targetCap = TopicTargets.has(targetEntityId)
       ? TopicTargets.get(targetEntityId).topicCap
       : dstRow.topicCap;
-    TopicTargets.set(
-      targetEntityId,
-      { entityId: targetEntityId, topicCap: targetCap },
-      0,
-    );
+    if (!TopicTargets.has(targetEntityId) && !involvesTeam) {
+      TopicTargets.set(
+        targetEntityId,
+        { entityId: targetEntityId, topicCap: targetCap },
+        0,
+      );
+    }
 
     const srcDisplay = srcRow.shortName.length > 0
       ? "top/" + srcRow.shortName
@@ -1374,31 +1458,49 @@ export const mentionTopic = defineHandler(
         "->" +
         targetEntityId;
       const pm = PrivateGate.has("init") ? PrivateGate.get("init").mark : "";
-      TopicCrossrefs.set(
-        outStmtId + pm,
-        {
-          stmtId: outStmtId,
-          subjectCap: srcRow.topicCap,
-          targetCap,
-          sourceTopicId: srcDisplay,
-          sourceEntityId,
-          sourceTitle: srcRow.title + pm,
-          targetTopicId: dstDisplay,
-          targetEntityId,
-          issuerDid: callerDid,
-          stmtKind: "private-note",
-          confidentialityTag: "owner-private",
-          excerpt: noteText + pm,
-          payload: noteText + pm,
-        },
-        PRIVATE_NOTE_CONF,
-      );
-    } else if (srcRow.isTeamOnly) {
-      assert(
-        callerHasClearance(TEAM_CONF),
-        "CFC_CLEARANCE_DENIED",
-        "Team clearance required",
-      );
+      if (involvesTeam) {
+        const tm = TeamGate.has("init") ? TeamGate.get("init").mark : "";
+        TopicCrossrefs.set(
+          outStmtId + pm + tm,
+          {
+            stmtId: outStmtId,
+            subjectCap: srcRow.topicCap,
+            targetCap,
+            sourceTopicId: srcDisplay,
+            sourceEntityId,
+            sourceTitle: srcRow.title + pm + tm,
+            targetTopicId: dstDisplay,
+            targetEntityId,
+            issuerDid: callerDid,
+            stmtKind: "private-note",
+            confidentialityTag: "owner-private",
+            excerpt: noteText + pm + tm,
+            payload: noteText + pm + tm,
+          },
+          TEAM_PRIVATE_NOTE_CONF,
+        );
+      } else {
+        TopicCrossrefs.set(
+          outStmtId + pm,
+          {
+            stmtId: outStmtId,
+            subjectCap: srcRow.topicCap,
+            targetCap,
+            sourceTopicId: srcDisplay,
+            sourceEntityId,
+            sourceTitle: srcRow.title + pm,
+            targetTopicId: dstDisplay,
+            targetEntityId,
+            issuerDid: callerDid,
+            stmtKind: "private-note",
+            confidentialityTag: "owner-private",
+            excerpt: noteText + pm,
+            payload: noteText + pm,
+          },
+          PRIVATE_NOTE_CONF,
+        );
+      }
+    } else if (involvesTeam) {
       const tm = TeamGate.has("init") ? TeamGate.get("init").mark : "";
       TopicCrossrefs.set(
         outStmtId + tm,
@@ -1483,7 +1585,7 @@ export const unmentionTopic = defineHandler(
         "ISSUER_MISMATCH",
         "Only the statement issuer may retract a private note",
       );
-      TopicCrossrefs.delete(privateId, PRIVATE_NOTE_CONF);
+      TopicCrossrefs.delete(privateId, TEAM_PRIVATE_NOTE_CONF);
       deleted = true;
     }
     return deleted;

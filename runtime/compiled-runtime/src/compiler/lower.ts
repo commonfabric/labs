@@ -107,6 +107,9 @@ const CF_TRANSPARENT_WRAPPERS = new Set([
   "ReadonlyCell",
   "Cell",
   "Default",
+]);
+
+const CF_UNSUPPORTED_POLICY_WRAPPERS = new Set([
   "Cfc",
   "RequiresIntegrity",
   "Confidential",
@@ -115,7 +118,6 @@ const CF_TRANSPARENT_WRAPPERS = new Set([
 ]);
 
 const CF_OWNER_PROTECTED_WRAPPERS = new Set([
-  "OwnerProtectedProfileWrite",
   "WriteAuthorizedBy",
   "RepresentsCurrentUser",
   "AuthoredByCurrentUser",
@@ -165,6 +167,7 @@ interface UnwrappedCfType {
   readonly skipPolicy: SkipPolicy;
   readonly isSessionScoped: boolean;
   readonly isStream: boolean;
+  readonly unsupportedPolicyWrapper?: string;
 }
 
 type ConstScalarValue = string | bigint | number | boolean | null;
@@ -499,6 +502,40 @@ function readStringOrConst(
 }
 
 /**
+ * Helper checking whether `expr` is absent or explicitly `undefined`.
+ */
+function isOmittedPolicyExpr(expr: ts.Expression | undefined): boolean {
+  if (expr === undefined) return true;
+  const unwrapped = unwrapExpression(expr);
+  return ts.isIdentifier(unwrapped) && unwrapped.text === "undefined";
+}
+
+/**
+ * Helper reading a string or array of strings where every element must
+ * statically resolve at compile time; returns `undefined` on any unresolved
+ * element or non-literal expression.
+ */
+function readStrictStringArray(
+  expr: ts.Expression | undefined,
+  constStrings?: ReadonlyMap<string, string>,
+): string[] | undefined {
+  if (!expr) return undefined;
+  const unwrapped = unwrapExpression(expr);
+  const single = readStringOrConst(unwrapped, constStrings);
+  if (single !== undefined) return [single];
+  if (ts.isArrayLiteralExpression(unwrapped)) {
+    const out: string[] = [];
+    for (const el of unwrapped.elements) {
+      const s = readStringOrConst(el, constStrings);
+      if (s === undefined) return undefined;
+      out.push(s);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/**
  * Helper for `compilePatternSource()`, which reads an array of strings from an
  * array literal or single string literal, resolving constant identifiers when
  * `constStrings` is provided.
@@ -753,7 +790,12 @@ class SsaEmitter {
   #constStrings: ReadonlyMap<string, string>;
   #localFunctions: ReadonlyMap<string, FunctionLike>;
   #capColumnSsaTypes: Map<string, SsaValueType>;
-  #onDiagnostic?: (code: CompileDiagnostic["code"], message: string) => void;
+  #onDiagnostic?: (
+    code: CompileDiagnostic["code"],
+    message: string,
+    severity?: CompileDiagnostic["severity"],
+  ) => void;
+  #unsupportedReasons: string[] = [];
   #envNamespaceNames = new Set<string>();
   #synthesizeObjectReturn?: SynthesizeObjectTupleOptions;
   #tupleArgReg?: number;
@@ -761,6 +803,13 @@ class SsaEmitter {
   #loopStack: LoopControlFrame[] = [];
   #loopCount = 0;
   #pcDepth = 0;
+  #pcCondStack: number[] = [];
+  #exitTaintReg: number | undefined;
+  #earlyReturnCount = 0;
+  #mutatedVarFrames: {
+    readonly scopeDepth: number;
+    readonly regs: Set<number>;
+  }[] = [];
   #usedDateNow = false;
   #targetReturnType: SsaValueType | undefined;
   #coerceReturnToBool = false;
@@ -773,7 +822,11 @@ class SsaEmitter {
     constStrings: ReadonlyMap<string, string> = new Map(),
     localFunctions: ReadonlyMap<string, FunctionLike> = new Map(),
     capColumnSsaTypes: Map<string, SsaValueType> = new Map(),
-    onDiagnostic?: (code: CompileDiagnostic["code"], message: string) => void,
+    onDiagnostic?: (
+      code: CompileDiagnostic["code"],
+      message: string,
+      severity?: CompileDiagnostic["severity"],
+    ) => void,
   ) {
     this.#relationsByName = relationsByName;
     this.#constScalars = constScalars;
@@ -795,6 +848,11 @@ class SsaEmitter {
   /** Output tuple schema inferred when the function returns `makeTuple(...)`. */
   get outputRelationSchema(): RelationSchema | undefined {
     return this.#outputRelationSchema;
+  }
+
+  /** Reasons recorded when encountering constructs outside `TypedSSA`. */
+  get unsupportedReasons(): readonly string[] {
+    return this.#unsupportedReasons;
   }
 
   /** Emits a `TypedSsaFunction` from `fn` with the given `name` and `role`. */
@@ -898,6 +956,14 @@ class SsaEmitter {
     }
 
     let retBinding: SsaBinding | undefined;
+    if (fn.body && this.#bodyNeedsExitTaint(fn.body)) {
+      this.#exitTaintReg = this.#allocReg();
+      this.#instructions.push({
+        op: "const_bool",
+        dst: this.#exitTaintReg,
+        value: true,
+      });
+    }
     if (fn.body) {
       if (ts.isBlock(fn.body)) {
         retBinding = this.#emitBlock(fn.body);
@@ -937,6 +1003,10 @@ class SsaEmitter {
       } else if (epilogueRet.type !== retType) {
         epilogueRet = this.#coerceReturnBinding(epilogueRet, retType);
       }
+      epilogueRet = this.#taintBindingWithCondRegs(epilogueRet, [
+        ...this.#pcCondStack,
+        ...(this.#exitTaintReg !== undefined ? [this.#exitTaintReg] : []),
+      ]);
       this.#emitPcPopsForReturn();
       this.#instructions.push({ op: "ret", src: epilogueRet.reg });
     }
@@ -982,14 +1052,130 @@ class SsaEmitter {
   #lookupScope(
     name: string,
   ):
-    | { readonly scope: Map<string, SsaBinding>; readonly binding: SsaBinding }
+    | {
+      readonly scope: Map<string, SsaBinding>;
+      readonly scopeIndex: number;
+      readonly binding: SsaBinding;
+    }
     | undefined {
     for (let i = this.#scopes.length - 1; i >= 0; i--) {
       const scope = this.#scopes[i];
       const binding = scope.get(name);
-      if (binding) return { scope, binding };
+      if (binding) return { scope, scopeIndex: i, binding };
     }
     return undefined;
+  }
+
+  #pushPc(condReg: number): void {
+    this.#instructions.push({ op: "pc_push", condReg });
+    this.#pcDepth += 1;
+    this.#pcCondStack.push(condReg);
+  }
+
+  #popPc(emitInstruction = true): void {
+    this.#pcDepth -= 1;
+    this.#pcCondStack.pop();
+    if (emitInstruction) {
+      this.#instructions.push({ op: "pc_pop" });
+    }
+  }
+
+  #recordMutatedVar(scopeIndex: number, reg: number): void {
+    if (reg < 0) return;
+    for (const frame of this.#mutatedVarFrames) {
+      if (scopeIndex < frame.scopeDepth) {
+        frame.regs.add(reg);
+      }
+    }
+  }
+
+  #taintExitWithCond(condReg: number): void {
+    if (this.#exitTaintReg === undefined) return;
+    this.#instructions.push({
+      op: "select",
+      dst: this.#exitTaintReg,
+      condReg,
+      whenTrueReg: this.#exitTaintReg,
+      whenFalseReg: this.#exitTaintReg,
+    });
+  }
+
+  #bodyNeedsExitTaint(body: ts.Node): boolean {
+    let needed = false;
+    const topBlockStmts = ts.isBlock(body) ? body.statements : undefined;
+    const scan = (node: ts.Node): void => {
+      if (needed) return;
+      if (
+        node !== body &&
+        (ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isFunctionDeclaration(node))
+      ) {
+        return;
+      }
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        if (node.expression.text === "assert") {
+          needed = true;
+          return;
+        }
+        const localFn = this.#localFunctions.get(node.expression.text);
+        if (localFn?.body && this.#bodyNeedsExitTaint(localFn.body)) {
+          needed = true;
+          return;
+        }
+      }
+      if (ts.isReturnStatement(node)) {
+        const isFinalTopReturn = topBlockStmts !== undefined &&
+          topBlockStmts[topBlockStmts.length - 1] === node;
+        if (!isFinalTopReturn) {
+          needed = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, scan);
+    };
+    scan(body);
+    return needed;
+  }
+
+  #taintMutatedVars(condReg: number, regs: ReadonlySet<number>): void {
+    for (const mutReg of regs) {
+      this.#instructions.push({
+        op: "select",
+        dst: mutReg,
+        condReg,
+        whenTrueReg: mutReg,
+        whenFalseReg: mutReg,
+      });
+    }
+  }
+
+  #taintBindingWithCondRegs(
+    val: SsaBinding,
+    condRegs: readonly number[],
+  ): SsaBinding {
+    if (condRegs.length === 0) return val;
+    const seen = new Set<number>();
+    let curReg = val.reg;
+    for (const cReg of condRegs) {
+      if (seen.has(cReg)) continue;
+      seen.add(cReg);
+      const dst = this.#allocReg();
+      this.#instructions.push({
+        op: "select",
+        dst,
+        condReg: cReg,
+        whenTrueReg: curReg,
+        whenFalseReg: curReg,
+      });
+      curReg = dst;
+    }
+    return { ...val, reg: curReg };
+  }
+
+  #reportUnsupported(reason: string, message: string): void {
+    this.#unsupportedReasons.push(reason);
+    this.#onDiagnostic?.("UNSUPPORTED_SYNTAX", message, "error");
   }
 
   #defineVar(name: string, binding: SsaBinding): void {
@@ -1171,7 +1357,12 @@ class SsaEmitter {
           ? el.name.text
           : `slot_${i}`;
         const nestedRel = this.#relationsByName.get(propName);
-        const slot = this.#resolveSlot(schema, propName, i);
+        const slot = this.#resolveSlot(
+          schema,
+          propName,
+          i,
+          argIndex !== undefined && nestedRel !== undefined,
+        );
         const dst = this.#allocReg();
         this.#instructions.push({
           op: "tuple_get",
@@ -1197,6 +1388,7 @@ class SsaEmitter {
     schema: RelationSchema | undefined,
     propName: string,
     fallbackIdx = 0,
+    suppressUntypedDiag = false,
   ): {
     readonly slotId: SlotId;
     readonly ssaType: SsaValueType;
@@ -1214,13 +1406,29 @@ class SsaEmitter {
           isSecret: col.declaredConfId !== undefined && col.declaredConfId > 0,
         };
       }
+      this.#reportUnsupported(
+        `unknown-column:${schema.name}.${propName}`,
+        `Unknown column \`${propName}\` on relation \`${schema.name}\`.`,
+      );
+      return {
+        slotId: fallbackIdx,
+        ssaType: "utf8",
+        isSecret: false,
+      };
+    }
+    if (!suppressUntypedDiag) {
+      this.#onDiagnostic?.(
+        "UNSUPPORTED_SYNTAX",
+        `Untyped tuple property \`.${propName}\` lacks a declared schema.`,
+        "cost-opt-in",
+      );
     }
     let hash = 0;
     for (let i = 0; i < propName.length; i++) {
       hash = (hash * 31 + propName.charCodeAt(i)) & 0x7fff;
     }
     return {
-      slotId: schema ? fallbackIdx : hash % 64,
+      slotId: hash % 64,
       ssaType: "utf8",
       isSecret: false,
     };
@@ -1577,6 +1785,13 @@ class SsaEmitter {
       if (val.type !== this.#targetReturnType) {
         val = this.#coerceReturnBinding(val, this.#targetReturnType);
       }
+      val = this.#taintBindingWithCondRegs(val, [
+        ...this.#pcCondStack,
+        ...(this.#exitTaintReg !== undefined ? [this.#exitTaintReg] : []),
+      ]);
+      if (this.#pcCondStack.length > 0) {
+        this.#earlyReturnCount += 1;
+      }
       this.#emitPcPopsForReturn();
       this.#instructions.push({ op: "ret", src: val.reg });
       return val;
@@ -1643,6 +1858,18 @@ class SsaEmitter {
       return this.#emitBlock(stmt);
     }
 
+    if (
+      ts.isEmptyStatement(stmt) ||
+      ts.isTypeAliasDeclaration(stmt) ||
+      ts.isInterfaceDeclaration(stmt)
+    ) {
+      return undefined;
+    }
+
+    this.#reportUnsupported(
+      `unsupported-statement:${ts.SyntaxKind[stmt.kind]}`,
+      `Unsupported statement syntax (${ts.SyntaxKind[stmt.kind]}).`,
+    );
     return undefined;
   }
 
@@ -1697,10 +1924,10 @@ class SsaEmitter {
 
   #emitWhileStatement(stmt: ts.WhileStatement): void {
     this.#loopCount += 1;
+    const outerScopeDepth = this.#scopes.length;
     const headerPc = this.#instructions.length;
     const cond = this.#coerceToBool(this.#emitExpr(stmt.expression));
-    this.#instructions.push({ op: "pc_push", condReg: cond.reg });
-    this.#pcDepth += 1;
+    this.#pushPc(cond.reg);
     const exitJumpIdx = this.#instructions.length;
     this.#instructions.push({
       op: "branch_if_not",
@@ -1713,11 +1940,15 @@ class SsaEmitter {
       breakPatches: [],
       pcDepthAtLoop: this.#pcDepth,
     };
+    const prevEarlyReturns = this.#earlyReturnCount;
+    const mutFrame = { scopeDepth: outerScopeDepth, regs: new Set<number>() };
+    this.#mutatedVarFrames.push(mutFrame);
     this.#loopStack.push(frame);
     this.#scopes.push(new Map());
     this.#emitStatement(stmt.statement);
     this.#scopes.pop();
     this.#loopStack.pop();
+    this.#mutatedVarFrames.pop();
 
     const continueTargetPc = this.#instructions.length;
     for (const cIdx of frame.continuePatches) {
@@ -1730,8 +1961,11 @@ class SsaEmitter {
     for (const bIdx of frame.breakPatches) {
       this.#patchJump(bIdx, exitPopPc);
     }
-    this.#instructions.push({ op: "pc_pop" });
-    this.#pcDepth -= 1;
+    this.#popPc();
+    this.#taintMutatedVars(cond.reg, mutFrame.regs);
+    if (this.#earlyReturnCount > prevEarlyReturns) {
+      this.#taintExitWithCond(cond.reg);
+    }
   }
 
   #emitForStatement(stmt: ts.ForStatement): void {
@@ -1745,13 +1979,15 @@ class SsaEmitter {
       }
     }
 
+    const outerScopeDepth = this.#scopes.length;
     const headerPc = this.#instructions.length;
     let exitJumpIdx: number | undefined;
+    let condReg: number | undefined;
     const hasCond = stmt.condition !== undefined;
     if (stmt.condition) {
       const cond = this.#coerceToBool(this.#emitExpr(stmt.condition));
-      this.#instructions.push({ op: "pc_push", condReg: cond.reg });
-      this.#pcDepth += 1;
+      condReg = cond.reg;
+      this.#pushPc(cond.reg);
       exitJumpIdx = this.#instructions.length;
       this.#instructions.push({
         op: "branch_if_not",
@@ -1765,6 +2001,11 @@ class SsaEmitter {
       breakPatches: [],
       pcDepthAtLoop: this.#pcDepth,
     };
+    const prevEarlyReturns = this.#earlyReturnCount;
+    const mutFrame = { scopeDepth: outerScopeDepth, regs: new Set<number>() };
+    if (hasCond) {
+      this.#mutatedVarFrames.push(mutFrame);
+    }
     this.#loopStack.push(frame);
     this.#scopes.push(new Map());
     this.#emitStatement(stmt.statement);
@@ -1779,6 +2020,7 @@ class SsaEmitter {
       this.#emitExpr(stmt.incrementor);
     }
     if (hasCond) {
+      this.#mutatedVarFrames.pop();
       this.#emitDepthBalancedJump(headerPc, 1);
       const exitPopPc = this.#instructions.length;
       if (exitJumpIdx !== undefined) {
@@ -1787,8 +2029,13 @@ class SsaEmitter {
       for (const bIdx of frame.breakPatches) {
         this.#patchJump(bIdx, exitPopPc);
       }
-      this.#instructions.push({ op: "pc_pop" });
-      this.#pcDepth -= 1;
+      this.#popPc();
+      if (condReg !== undefined) {
+        this.#taintMutatedVars(condReg, mutFrame.regs);
+        if (this.#earlyReturnCount > prevEarlyReturns) {
+          this.#taintExitWithCond(condReg);
+        }
+      }
     } else {
       this.#emitUnconditionalJump(headerPc);
       const exitPc = this.#instructions.length;
@@ -1830,6 +2077,7 @@ class SsaEmitter {
     const idxReg = this.#allocReg();
     this.#emitCopyToReg(idxReg, zeroReg, "i64");
 
+    const outerScopeDepth = this.#scopes.length;
     const headerPc = this.#instructions.length;
     const condReg = this.#allocReg();
     this.#instructions.push({
@@ -1838,8 +2086,7 @@ class SsaEmitter {
       lhs: idxReg,
       rhs: countReg,
     });
-    this.#instructions.push({ op: "pc_push", condReg });
-    this.#pcDepth += 1;
+    this.#pushPc(condReg);
     const exitJumpIdx = this.#instructions.length;
     this.#instructions.push({
       op: "branch_if_not",
@@ -1873,9 +2120,13 @@ class SsaEmitter {
       breakPatches: [],
       pcDepthAtLoop: this.#pcDepth,
     };
+    const prevEarlyReturns = this.#earlyReturnCount;
+    const mutFrame = { scopeDepth: outerScopeDepth, regs: new Set<number>() };
+    this.#mutatedVarFrames.push(mutFrame);
     this.#loopStack.push(frame);
     this.#emitStatement(stmt.statement);
     this.#loopStack.pop();
+    this.#mutatedVarFrames.pop();
     this.#scopes.pop();
 
     const updatePc = this.#instructions.length;
@@ -1899,13 +2150,25 @@ class SsaEmitter {
     for (const bIdx of frame.breakPatches) {
       this.#patchJump(bIdx, exitPopPc);
     }
-    this.#instructions.push({ op: "pc_pop" });
-    this.#pcDepth -= 1;
+    this.#popPc();
+    this.#taintMutatedVars(condReg, mutFrame.regs);
+    if (this.#earlyReturnCount > prevEarlyReturns) {
+      this.#taintExitWithCond(condReg);
+    }
   }
 
   #emitDoStatement(stmt: ts.DoStatement): void {
     this.#loopCount += 1;
+    const loopCarryReg = this.#allocReg();
+    this.#instructions.push({
+      op: "const_bool",
+      dst: loopCarryReg,
+      value: true,
+    });
+
     const bodyStartPc = this.#instructions.length;
+    this.#pushPc(loopCarryReg);
+
     const frame: LoopControlFrame = {
       continuePatches: [],
       breakPatches: [],
@@ -1922,6 +2185,7 @@ class SsaEmitter {
       this.#patchJump(cIdx, condPc);
     }
     const cond = this.#coerceToBool(this.#emitExpr(stmt.expression));
+    this.#emitCopyToReg(loopCarryReg, cond.reg, "bool");
     this.#instructions.push({ op: "pc_push", condReg: cond.reg });
     const exitJumpIdx = this.#instructions.length;
     this.#instructions.push({
@@ -1929,23 +2193,24 @@ class SsaEmitter {
       condReg: cond.reg,
       targetPc: 0,
     });
-    this.#emitDepthBalancedJump(bodyStartPc, 1);
+    this.#emitDepthBalancedJump(bodyStartPc, 2);
 
-    const exitPopPc = this.#instructions.length;
-    this.#patchJump(exitJumpIdx, exitPopPc);
+    const exitFromCondPc = this.#instructions.length;
+    this.#patchJump(exitJumpIdx, exitFromCondPc);
     this.#instructions.push({ op: "pc_pop" });
 
-    const afterLoopPc = this.#instructions.length;
+    const breakPopPc = this.#instructions.length;
     for (const bIdx of frame.breakPatches) {
-      this.#patchJump(bIdx, afterLoopPc);
+      this.#patchJump(bIdx, breakPopPc);
     }
+    this.#popPc();
   }
 
   #emitIfStatement(stmt: ts.IfStatement): SsaBinding | undefined {
+    const outerScopeDepth = this.#scopes.length;
     const rawCond = this.#emitExpr(stmt.expression);
     const cond = this.#coerceToBool(rawCond);
-    this.#instructions.push({ op: "pc_push", condReg: cond.reg });
-    this.#pcDepth += 1;
+    this.#pushPc(cond.reg);
 
     const branchIdx = this.#instructions.length;
     this.#instructions.push({
@@ -1953,6 +2218,10 @@ class SsaEmitter {
       condReg: cond.reg,
       targetPc: 0,
     });
+
+    const prevEarlyReturns = this.#earlyReturnCount;
+    const mutFrame = { scopeDepth: outerScopeDepth, regs: new Set<number>() };
+    this.#mutatedVarFrames.push(mutFrame);
 
     this.#scopes.push(new Map());
     this.#emitStatement(stmt.thenStatement);
@@ -1981,9 +2250,16 @@ class SsaEmitter {
       this.#patchJump(branchIdx, this.#instructions.length);
     }
 
-    this.#pcDepth -= 1;
-    if (!stmt.elseStatement || !thenUnreachable || !elseUnreachable) {
-      this.#instructions.push({ op: "pc_pop" });
+    this.#mutatedVarFrames.pop();
+    const joinReachable = !stmt.elseStatement ||
+      !thenUnreachable ||
+      !elseUnreachable;
+    this.#popPc(joinReachable);
+    if (joinReachable) {
+      this.#taintMutatedVars(cond.reg, mutFrame.regs);
+      if (this.#earlyReturnCount > prevEarlyReturns) {
+        this.#taintExitWithCond(cond.reg);
+      }
     }
 
     return undefined;
@@ -2081,8 +2357,7 @@ class SsaEmitter {
     const nullReg = this.#allocReg();
     this.#instructions.push({ op: "arg_is_null", dst: nullReg, argIndex });
     const resReg = this.#allocReg();
-    this.#instructions.push({ op: "pc_push", condReg: nullReg });
-    this.#pcDepth += 1;
+    this.#pushPc(nullReg);
     const branchToLoadIdx = this.#instructions.length;
     this.#instructions.push({
       op: "branch_if_not",
@@ -2118,8 +2393,7 @@ class SsaEmitter {
     });
 
     this.#patchJump(skipLoadIdx, this.#instructions.length);
-    this.#instructions.push({ op: "pc_pop" });
-    this.#pcDepth -= 1;
+    this.#popPc();
     const dst = this.#allocReg();
     this.#instructions.push({
       op: "select",
@@ -2149,8 +2423,7 @@ class SsaEmitter {
       slotId: slot.slotId,
     });
     const resReg = this.#allocReg();
-    this.#instructions.push({ op: "pc_push", condReg: nullReg });
-    this.#pcDepth += 1;
+    this.#pushPc(nullReg);
     const branchToLoadIdx = this.#instructions.length;
     this.#instructions.push({
       op: "branch_if_not",
@@ -2190,8 +2463,7 @@ class SsaEmitter {
     });
 
     this.#patchJump(skipLoadIdx, this.#instructions.length);
-    this.#instructions.push({ op: "pc_pop" });
-    this.#pcDepth -= 1;
+    this.#popPc();
     const dst = this.#allocReg();
     this.#instructions.push({
       op: "select",
@@ -2289,6 +2561,10 @@ class SsaEmitter {
       if (this.#constScalars.has(expr.text)) {
         return this.#emitScalarConstant(this.#constScalars.get(expr.text)!);
       }
+      this.#reportUnsupported(
+        `unresolved-identifier:${expr.text}`,
+        `Unresolved identifier \`${expr.text}\`.`,
+      );
       return this.#emitConstNull();
     }
     if (ts.isPropertyAccessExpression(expr)) {
@@ -2321,6 +2597,10 @@ class SsaEmitter {
       return last ?? this.#emitConstNull();
     }
 
+    this.#reportUnsupported(
+      `unsupported-expr:${ts.SyntaxKind[expr.kind]}`,
+      `Unsupported expression syntax (${ts.SyntaxKind[expr.kind]}).`,
+    );
     return this.#emitConstNull();
   }
 
@@ -2579,8 +2859,7 @@ class SsaEmitter {
   #emitConditionalExpr(expr: ts.ConditionalExpression): SsaBinding {
     const cond = this.#coerceToBool(this.#emitExpr(expr.condition));
     const resReg = this.#allocReg();
-    this.#instructions.push({ op: "pc_push", condReg: cond.reg });
-    this.#pcDepth += 1;
+    this.#pushPc(cond.reg);
     const branchToElseIdx = this.#instructions.length;
     this.#instructions.push({
       op: "branch_if_not",
@@ -2605,8 +2884,7 @@ class SsaEmitter {
     this.#emitCopyToReg(resReg, whenFalse.reg, whenTrue.type);
 
     this.#patchJump(skipElseIdx, this.#instructions.length);
-    this.#instructions.push({ op: "pc_pop" });
-    this.#pcDepth -= 1;
+    this.#popPc();
 
     const dst = this.#allocReg();
     this.#instructions.push({
@@ -2713,9 +2991,18 @@ class SsaEmitter {
           slotName: propName,
         };
       }
+      this.#reportUnsupported(
+        `unsupported-property-access:${propName}`,
+        `Unsupported property access \`.${propName}\` on \`${obj.type}\`.`,
+      );
       return this.#emitDefaultOfType("utf8");
     }
-    const slot = this.#resolveSlot(obj.relationSchema, propName);
+    const slot = this.#resolveSlot(
+      obj.relationSchema,
+      propName,
+      0,
+      obj.argIndex !== undefined && directRel !== undefined,
+    );
     const dst = this.#allocReg();
     this.#instructions.push({
       op: "tuple_get",
@@ -2741,7 +3028,8 @@ class SsaEmitter {
   ): SsaBinding {
     const entry = this.#lookupScope(varName);
     if (!entry || entry.binding.reg < 0) return this.#emitConstZeroI64();
-    const { scope, binding } = entry;
+    const { scope, scopeIndex, binding } = entry;
+    this.#recordMutatedVar(scopeIndex, binding.reg);
     let prevReg = binding.reg;
     if (returnPrevious) {
       prevReg = this.#allocReg();
@@ -2866,9 +3154,7 @@ class SsaEmitter {
           isSecretOrTuple: operand.isSecretOrTuple,
         };
       }
-      const fOperand = operand.type === "f64"
-        ? operand
-        : this.#emitDefaultOfType("f64");
+      const fOperand = this.#coerceToType(operand, "f64");
       this.#instructions.push({ op: "const_f64", dst: zeroReg, value: 0 });
       this.#instructions.push({
         op: "sub_f64",
@@ -2891,9 +3177,10 @@ class SsaEmitter {
       this.#defineVar(varName, newVal);
       return newVal;
     }
-    const { scope, binding } = existing;
+    const { scope, scopeIndex, binding } = existing;
     const coerced = this.#coerceToType(newVal, binding.type);
     this.#emitCopyToReg(binding.reg, coerced.reg, binding.type);
+    this.#recordMutatedVar(scopeIndex, binding.reg);
     const updated: SsaBinding = {
       ...binding,
       relationSchema: coerced.relationSchema ?? binding.relationSchema,
@@ -2940,6 +3227,39 @@ class SsaEmitter {
     if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(leftUnwrapped)) {
       const rhs = this.#emitExpr(expr.right);
       return this.#assignToExistingVar(leftUnwrapped.text, rhs);
+    }
+
+    if (
+      (op === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+        op === ts.SyntaxKind.BarBarEqualsToken) &&
+      ts.isIdentifier(leftUnwrapped)
+    ) {
+      const cur = this.#emitExpr(leftUnwrapped);
+      const cond = this.#coerceToBool(cur);
+      const branchCondReg = op === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+        ? cond.reg
+        : (() => {
+          const inv = this.#allocReg();
+          this.#instructions.push({ op: "not_bool", dst: inv, src: cond.reg });
+          return inv;
+        })();
+      this.#pushPc(branchCondReg);
+      const skipRhsIdx = this.#instructions.length;
+      this.#instructions.push({
+        op: "branch_if_not",
+        condReg: branchCondReg,
+        targetPc: 0,
+      });
+      const rhs = this.#emitExpr(expr.right);
+      const assigned = this.#assignToExistingVar(leftUnwrapped.text, rhs);
+      this.#patchJump(skipRhsIdx, this.#instructions.length);
+      this.#popPc();
+      return {
+        ...assigned,
+        isSecretOrTuple: Boolean(
+          cur.isSecretOrTuple || assigned.isSecretOrTuple,
+        ),
+      };
     }
 
     if (
@@ -3069,8 +3389,7 @@ class SsaEmitter {
       const lBool = this.#coerceToBool(this.#emitExpr(expr.left));
       const resReg = this.#allocReg();
       this.#emitCopyToReg(resReg, lBool.reg, "bool");
-      this.#instructions.push({ op: "pc_push", condReg: lBool.reg });
-      this.#pcDepth += 1;
+      this.#pushPc(lBool.reg);
       const skipRhsIdx = this.#instructions.length;
       this.#instructions.push({
         op: "branch_if_not",
@@ -3081,8 +3400,7 @@ class SsaEmitter {
       const rBool = this.#coerceToBool(this.#emitExpr(expr.right));
       this.#emitCopyToReg(resReg, rBool.reg, "bool");
       this.#patchJump(skipRhsIdx, this.#instructions.length);
-      this.#instructions.push({ op: "pc_pop" });
-      this.#pcDepth -= 1;
+      this.#popPc();
 
       const dst = this.#allocReg();
       this.#instructions.push({
@@ -3108,8 +3426,7 @@ class SsaEmitter {
         this.#emitCopyToReg(resReg, lhs.reg, "bool");
         const notLReg = this.#allocReg();
         this.#instructions.push({ op: "not_bool", dst: notLReg, src: lhs.reg });
-        this.#instructions.push({ op: "pc_push", condReg: notLReg });
-        this.#pcDepth += 1;
+        this.#pushPc(notLReg);
         const skipRhsIdx = this.#instructions.length;
         this.#instructions.push({
           op: "branch_if_not",
@@ -3120,8 +3437,7 @@ class SsaEmitter {
         const rBool = this.#coerceToBool(this.#emitExpr(expr.right));
         this.#emitCopyToReg(resReg, rBool.reg, "bool");
         this.#patchJump(skipRhsIdx, this.#instructions.length);
-        this.#instructions.push({ op: "pc_pop" });
-        this.#pcDepth -= 1;
+        this.#popPc();
 
         const dst = this.#allocReg();
         this.#instructions.push({
@@ -3151,8 +3467,7 @@ class SsaEmitter {
         dst: notCondReg,
         src: cond.reg,
       });
-      this.#instructions.push({ op: "pc_push", condReg: notCondReg });
-      this.#pcDepth += 1;
+      this.#pushPc(notCondReg);
       const skipRhsIdx = this.#instructions.length;
       this.#instructions.push({
         op: "branch_if_not",
@@ -3163,8 +3478,7 @@ class SsaEmitter {
       const rhs = this.#coerceToType(this.#emitExpr(expr.right), lhs.type);
       this.#emitCopyToReg(resReg, rhs.reg, lhs.type);
       this.#patchJump(skipRhsIdx, this.#instructions.length);
-      this.#instructions.push({ op: "pc_pop" });
-      this.#pcDepth -= 1;
+      this.#popPc();
 
       const dst = this.#allocReg();
       this.#instructions.push({
@@ -3332,86 +3646,11 @@ class SsaEmitter {
       return { reg: dst, type: "bool", isSecretOrTuple: secret };
     }
 
-    return lhs;
-  }
-
-  #emitTransactionalCounterAlloc(
-    counterKey: string,
-    fallbackRel?: RelationSchema,
-  ): SsaBinding {
-    let counterRel = this.#relationsByName.get("counters") ??
-      this.#relationsByName.get("seq_counters") ??
-      fallbackRel;
-    if (counterRel === undefined) {
-      for (const candidate of this.#relationsByName.values()) {
-        if (candidate.tableKind === "relation") {
-          counterRel = candidate;
-          break;
-        }
-      }
-    }
-    const relationId = counterRel?.relationId ?? 1;
-    const targetMaxConfId = counterRel?.sharedPartitionMaxExistenceConfId ?? 0;
-    const i64Col = counterRel?.columns.find((c) => c.kind === "i64");
-    const pkCol = counterRel?.columns.find((c) =>
-      counterRel.primaryKeyFieldUids.includes(c.fieldUid) && c.kind === "utf8"
+    this.#reportUnsupported(
+      `unsupported-binary-op:${ts.SyntaxKind[op]}`,
+      `Unsupported binary operator (${ts.SyntaxKind[op]}).`,
     );
-    const counterSlotId = i64Col ? i64Col.slotId : 1;
-    const keySlotId = pkCol && pkCol.slotId !== counterSlotId
-      ? pkCol.slotId
-      : undefined;
-
-    this.#readRelations.add(relationId);
-    this.#writeRelations.add(relationId);
-
-    const keyReg = this.#allocReg();
-    const tupleReg = this.#allocReg();
-    const curValReg = this.#allocReg();
-    const oneReg = this.#allocReg();
-    const nextValReg = this.#allocReg();
-
-    this.#instructions.push({
-      op: "const_utf8",
-      dst: keyReg,
-      value: counterKey,
-    });
-    this.#instructions.push({
-      op: "read_tuple",
-      dst: tupleReg,
-      relationId,
-      keyReg,
-    });
-    this.#instructions.push({
-      op: "tuple_get",
-      dst: curValReg,
-      tupleReg,
-      slotId: counterSlotId,
-      expectedType: "i64",
-    });
-    this.#instructions.push({
-      op: "const_i64",
-      dst: oneReg,
-      value: 1n,
-    });
-    this.#instructions.push({
-      op: "add_i64",
-      dst: nextValReg,
-      lhs: curValReg,
-      rhs: oneReg,
-    });
-    this.#instructions.push({
-      op: "write_tuple",
-      relationId,
-      keyReg,
-      slotValues: keySlotId !== undefined
-        ? [
-          { slotId: keySlotId, reg: keyReg },
-          { slotId: counterSlotId, reg: nextValReg },
-        ]
-        : [{ slotId: counterSlotId, reg: nextValReg }],
-      targetMaxConfId,
-    });
-    return { reg: nextValReg, type: "i64" };
+    return lhs;
   }
 
   #readRegexPatternArg(
@@ -3537,12 +3776,8 @@ class SsaEmitter {
           errorCode,
           message,
         });
+        this.#taintExitWithCond(cond.reg);
         return this.#emitConstNull();
-      }
-      if (fnName === "allocateSeq" || fnName === "nextSeq") {
-        const key = readStringOrConst(expr.arguments[0], this.#constStrings) ??
-          "default";
-        return this.#emitTransactionalCounterAlloc(key);
       }
       if (fnName === "seededRand") {
         const tag = readStringOrConst(expr.arguments[0], this.#constStrings) ??
@@ -3914,6 +4149,11 @@ class SsaEmitter {
       }
       const inlined = this.#tryInlineLocalFunction(fnName, expr.arguments);
       if (inlined) return inlined;
+      this.#reportUnsupported(
+        `unsupported-call:${fnName}`,
+        `Unsupported or non-inlinable call \`${fnName}()\`.`,
+      );
+      return this.#emitConstNull();
     }
 
     if (ts.isPropertyAccessExpression(expr.expression)) {
@@ -4212,8 +4452,18 @@ class SsaEmitter {
           );
         }
       }
+
+      this.#reportUnsupported(
+        `unsupported-member-call:${method}`,
+        `Unsupported member call \`.${method}()\`.`,
+      );
+      return this.#emitConstNull();
     }
 
+    this.#reportUnsupported(
+      "unsupported-call-expr",
+      "Unsupported dynamic call expression.",
+    );
     return this.#emitConstNull();
   }
 
@@ -4603,10 +4853,13 @@ class SsaEmitter {
               )?.name ?? "id",
             ) !== undefined;
         if (!hasObjectKey && boundKey === undefined) {
-          seqKeyReg = this.#emitTransactionalCounterAlloc(
-            `__seq__:${rel.name}`,
-            rel,
-          ).reg;
+          const randReg = this.#allocReg();
+          this.#instructions.push({
+            op: "seeded_rand_u64",
+            dst: randReg,
+            domainTag: `push:${rel.name}`,
+          });
+          seqKeyReg = randReg;
         }
       }
       const rawKey = hasExplicitKey
@@ -4660,6 +4913,10 @@ class SsaEmitter {
       return this.#emitConstNull();
     }
 
+    this.#reportUnsupported(
+      `unsupported-relation-method:${method}`,
+      `Unsupported relation method \`${rel.name}.${method}()\`.`,
+    );
     return this.#emitConstNull();
   }
 
@@ -6457,6 +6714,22 @@ export function compilePatternSource(
     diagnostics.push(diag);
   };
 
+  const emitUnresolvedSecurityPolicy = (
+    propName: string,
+    targetNode: ts.Node,
+    ownerName: string,
+  ): void => {
+    addDiagnostic({
+      code: "UNRESOLVED_SECURITY_POLICY",
+      severity: "error",
+      file: options.file,
+      line: lineOf(targetNode),
+      message:
+        `Security policy \`${propName}\` on \`${ownerName}\` could not be ` +
+        "statically resolved at compile time.",
+    });
+  };
+
   const parseManifestParams = (
     paramsExpr: ts.Expression | undefined,
   ): HandlerParamDescriptor[] => {
@@ -6526,9 +6799,17 @@ export function compilePatternSource(
       symbolName ??
       `rel_${relationId}`;
 
-    const skipPolicyRaw = configObj
-      ? readStringOrConst(findObjectProp(configObj, "skipPolicy"), constStrings)
+    const skipProp = configObj
+      ? findObjectProp(configObj, "skipPolicy")
       : undefined;
+    const skipPolicyRaw = readStringOrConst(skipProp, constStrings);
+    if (
+      !isOmittedPolicyExpr(skipProp) &&
+      skipPolicyRaw !== "audited" &&
+      skipPolicyRaw !== "forbidden"
+    ) {
+      emitUnresolvedSecurityPolicy("skipPolicy", skipProp!, name);
+    }
     const skipPolicy: SkipPolicy = skipPolicyRaw === "audited"
       ? "audited"
       : skipPolicyRaw === "forbidden"
@@ -6537,18 +6818,28 @@ export function compilePatternSource(
       ? "audited"
       : "forbidden";
 
-    const explicitMaxExistenceConf = configObj
-      ? readNumberValue(
-        findObjectProp(configObj, "sharedPartitionMaxExistenceConfId"),
-        constScalars,
-      )
+    const maxExProp = configObj
+      ? findObjectProp(configObj, "sharedPartitionMaxExistenceConfId")
       : undefined;
-    const explicitDeclaredConf = configObj
-      ? readNumberValue(
-        findObjectProp(configObj, "declaredConfId"),
-        constScalars,
-      )
+    const explicitMaxExistenceConf = readNumberValue(maxExProp, constScalars);
+    if (
+      !isOmittedPolicyExpr(maxExProp) && explicitMaxExistenceConf === undefined
+    ) {
+      emitUnresolvedSecurityPolicy(
+        "sharedPartitionMaxExistenceConfId",
+        maxExProp!,
+        name,
+      );
+    }
+    const declConfProp = configObj
+      ? findObjectProp(configObj, "declaredConfId")
       : undefined;
+    const explicitDeclaredConf = readNumberValue(declConfProp, constScalars);
+    if (
+      !isOmittedPolicyExpr(declConfProp) && explicitDeclaredConf === undefined
+    ) {
+      emitUnresolvedSecurityPolicy("declaredConfId", declConfProp!, name);
+    }
     const maxExistenceConf: ConfClassId = explicitMaxExistenceConf ??
       explicitDeclaredConf ??
       0;
@@ -6558,14 +6849,16 @@ export function compilePatternSource(
         ? readBooleanValue(findObjectProp(configObj, "announcedAcrossSpaces"))
         : undefined) ?? false;
 
+    const wapProp = configObj
+      ? findObjectProp(configObj, "writeAuthorizedPrincipals")
+      : undefined;
+    const strictWap = readStrictStringArray(wapProp, constStrings);
+    if (!isOmittedPolicyExpr(wapProp) && strictWap === undefined) {
+      emitUnresolvedSecurityPolicy("writeAuthorizedPrincipals", wapProp!, name);
+    }
     const writeAuthorizedPrincipals = foreignSource !== undefined
       ? []
-      : configObj
-      ? readStringArray(
-        findObjectProp(configObj, "writeAuthorizedPrincipals"),
-        constStrings,
-      )
-      : [];
+      : strictWap ?? [];
 
     const columns: ColumnDescriptor[] = [];
     const seenColNames = new Set<string>();
@@ -6623,15 +6916,36 @@ export function compilePatternSource(
               findObjectProp(init, "fieldUid"),
               constScalars,
             );
-            declaredConfId = readNumberValue(
-              findObjectProp(init, "declaredConfId"),
-              constScalars,
-            );
-            const floor = readStringArray(
-              findObjectProp(init, "requiredIntegFloor"),
+            const colConfProp = findObjectProp(init, "declaredConfId");
+            declaredConfId = readNumberValue(colConfProp, constScalars);
+            if (
+              !isOmittedPolicyExpr(colConfProp) &&
+              declaredConfId === undefined
+            ) {
+              emitUnresolvedSecurityPolicy(
+                "declaredConfId",
+                colConfProp!,
+                `${name}.${colName}`,
+              );
+            }
+            const colFloorProp = findObjectProp(init, "requiredIntegFloor");
+            const strictColFloor = readStrictStringArray(
+              colFloorProp,
               constStrings,
             );
-            if (floor.length > 0) requiredIntegFloor = floor;
+            if (
+              !isOmittedPolicyExpr(colFloorProp) &&
+              strictColFloor === undefined
+            ) {
+              emitUnresolvedSecurityPolicy(
+                "requiredIntegFloor",
+                colFloorProp!,
+                `${name}.${colName}`,
+              );
+            }
+            if (strictColFloor && strictColFloor.length > 0) {
+              requiredIntegFloor = strictColFloor;
+            }
             const defExpr = findObjectProp(init, "defaultValue");
             if (defExpr !== undefined) {
               const lit = readScalarLiteral(defExpr, constScalars);
@@ -6697,15 +7011,32 @@ export function compilePatternSource(
     ): SlotId | undefined => {
       if (!configObj) return undefined;
       const slotExpr = findObjectProp(configObj, slotPropName);
+      const colExpr = findObjectProp(configObj, colPropName);
+      const presentExpr = !isOmittedPolicyExpr(slotExpr)
+        ? slotExpr
+        : !isOmittedPolicyExpr(colExpr)
+        ? colExpr
+        : undefined;
+      if (presentExpr === undefined) return undefined;
+      const presentProp = presentExpr === slotExpr ? slotPropName : colPropName;
       const slotNum = readNumberValue(slotExpr, constScalars);
-      if (slotNum !== undefined) return slotNum;
+      if (
+        slotNum !== undefined &&
+        Number.isInteger(slotNum) &&
+        slotNum >= 0 &&
+        slotNum < columns.length
+      ) {
+        return slotNum;
+      }
       const colName = readStringOrConst(
-        slotExpr ?? findObjectProp(configObj, colPropName),
+        slotExpr ?? colExpr,
         constStrings,
       );
       if (colName !== undefined) {
-        return columns.find((c) => c.name === colName)?.slotId;
+        const matched = columns.find((c) => c.name === colName);
+        if (matched !== undefined) return matched.slotId;
       }
+      emitUnresolvedSecurityPolicy(presentProp, presentExpr, name);
       return undefined;
     };
 
@@ -6915,6 +7246,17 @@ export function compilePatternSource(
   ): void => {
     if (relationsByName.has(field.name)) return;
     const unwrapped = unwrapCfType(field.typeNode, typeAliases);
+    if (unwrapped.unsupportedPolicyWrapper !== undefined) {
+      addDiagnostic({
+        code: "UNSUPPORTED_TYPE_POLICY_WRAPPER",
+        severity: "error",
+        file: options.file,
+        line: lineOf(field.typeNode ?? sourceFile),
+        message: `Field \`${field.name}\` uses type-level CFC wrapper ` +
+          `\`${unwrapped.unsupportedPolicyWrapper}\` without an explicit ` +
+          "`defineRelation` or `defineHandler` policy.",
+      });
+    }
     if (unwrapped.isStream || unwrapped.isSessionScoped) return;
     if (
       requireExplicitWrapper &&
@@ -7239,16 +7581,20 @@ export function compilePatternSource(
       constStrings,
       localFunctions,
       capColumnSsaTypes,
-      (code, message) =>
+      (code, message, severity = "error") =>
         addDiagnostic({
           code,
-          severity: "error",
+          severity,
           file: options.file,
           line: lineOf(callNode),
           message,
         }),
     );
     const ssaFn = emitter.lowerFunction(fn, name, role, lowerOpts);
+    if (emitter.unsupportedReasons.length > 0) {
+      emitLegacy(fn, emitter.unsupportedReasons[0], callNode, kind);
+      return undefined;
+    }
     if (emitter.usedDateNow) {
       addDiagnostic({
         code: "NON_INCREMENTAL_FALLBACK",
@@ -7351,11 +7697,22 @@ export function compilePatternSource(
   ): { readonly orderBySlot: SlotId; readonly direction: "asc" | "desc" } => {
     const firstArg = expr.arguments[0];
     if (firstArg) {
-      const colName = readStringValue(firstArg);
+      const optsObj = asObjectLiteral(firstArg);
+      const colName = optsObj
+        ? readStringOrConst(
+          findObjectProp(optsObj, "orderBy") ??
+            findObjectProp(optsObj, "column"),
+          constStrings,
+        )
+        : readStringOrConst(firstArg, constStrings);
       if (colName) {
-        const dir = readStringValue(expr.arguments[1]) === "desc"
-          ? "desc"
-          : "asc";
+        const dirRaw = optsObj
+          ? readStringOrConst(
+            findObjectProp(optsObj, "direction"),
+            constStrings,
+          )
+          : readStringOrConst(expr.arguments[1], constStrings);
+        const dir = dirRaw === "desc" ? "desc" : "asc";
         return {
           orderBySlot: resolveSlotId(schema, colName),
           direction: dir,
@@ -8285,73 +8642,124 @@ export function compilePatternSource(
     }
 
     let trustedSurface: HandlerManifest["trustedSurface"];
-    const tsObj = manifestObj
-      ? asObjectLiteral(findObjectProp(manifestObj, "trustedSurface"))
+    const tsProp = manifestObj
+      ? findObjectProp(manifestObj, "trustedSurface")
       : undefined;
-    if (tsObj) {
-      const surfaceId = readStringOrConst(
-        findObjectProp(tsObj, "surfaceId"),
-        constStrings,
-      );
-      const actionId = readStringOrConst(
-        findObjectProp(tsObj, "actionId"),
-        constStrings,
-      );
+    if (!isOmittedPolicyExpr(tsProp)) {
+      const tsObj = asObjectLiteral(tsProp);
+      const surfaceId = tsObj
+        ? readStringOrConst(findObjectProp(tsObj, "surfaceId"), constStrings)
+        : undefined;
+      const actionId = tsObj
+        ? readStringOrConst(findObjectProp(tsObj, "actionId"), constStrings)
+        : undefined;
       if (surfaceId && actionId) {
         trustedSurface = { surfaceId, actionId };
+      } else {
+        emitUnresolvedSecurityPolicy("trustedSurface", tsProp!, handlerName);
       }
     }
 
-    const floorArr = manifestObj
-      ? readStringArray(
-        findObjectProp(manifestObj, "requiredIntegFloor"),
-        constStrings,
-      )
-      : [];
-    const requiredIntegFloor = floorArr.length > 0 ? floorArr : undefined;
-
-    const requiredClearanceConfId = manifestObj
-      ? readNumberValue(
-        findObjectProp(manifestObj, "requiredClearanceConfId"),
-        constScalars,
-      )
+    const floorProp = manifestObj
+      ? findObjectProp(manifestObj, "requiredIntegFloor")
       : undefined;
+    const strictFloor = readStrictStringArray(floorProp, constStrings);
+    if (!isOmittedPolicyExpr(floorProp) && strictFloor === undefined) {
+      emitUnresolvedSecurityPolicy(
+        "requiredIntegFloor",
+        floorProp!,
+        handlerName,
+      );
+    }
+    const requiredIntegFloor = strictFloor && strictFloor.length > 0
+      ? strictFloor
+      : undefined;
+
+    const reqConfProp = manifestObj
+      ? (findObjectProp(manifestObj, "requiredClearanceConfId") ??
+        findObjectProp(manifestObj, "declaredConfId"))
+      : undefined;
+    const requiredClearanceConfId = readNumberValue(reqConfProp, constScalars);
+    if (
+      !isOmittedPolicyExpr(reqConfProp) &&
+      requiredClearanceConfId === undefined
+    ) {
+      emitUnresolvedSecurityPolicy(
+        manifestObj &&
+          findObjectProp(manifestObj, "requiredClearanceConfId") !== undefined
+          ? "requiredClearanceConfId"
+          : "declaredConfId",
+        reqConfProp!,
+        handlerName,
+      );
+    }
 
     let authoredByTupleChecks: HandlerManifest["authoredByTupleChecks"];
     const authoredExpr = manifestObj
       ? findObjectProp(manifestObj, "authoredByTupleChecks")
       : undefined;
-    if (authoredExpr) {
-      const unwrappedAuth = unwrapExpression(authoredExpr);
+    if (!isOmittedPolicyExpr(authoredExpr)) {
+      const unwrappedAuth = unwrapExpression(authoredExpr!);
+      let authValid = false;
       if (ts.isArrayLiteralExpression(unwrappedAuth)) {
+        authValid = true;
         const checks: {
           readonly relationId: RelationId;
           readonly keyParam: string;
         }[] = [];
         for (const el of unwrappedAuth.elements) {
           const chkObj = asObjectLiteral(el);
-          if (!chkObj) continue;
+          if (!chkObj) {
+            authValid = false;
+            break;
+          }
           const relExpr = findObjectProp(chkObj, "relation") ??
             findObjectProp(chkObj, "relationId");
           const relSchema = resolveRelationArg(relExpr);
           const relationId = relSchema?.relationId ??
-            readNumberValue(relExpr, constScalars) ?? 1;
+            readNumberValue(relExpr, constScalars);
           const keyParam = readStringOrConst(
             findObjectProp(chkObj, "keyParam"),
             constStrings,
-          ) ?? "id";
+          );
+          if (
+            relationId === undefined ||
+            keyParam === undefined ||
+            keyParam.length === 0
+          ) {
+            authValid = false;
+            break;
+          }
           checks.push({ relationId, keyParam });
         }
-        if (checks.length > 0) authoredByTupleChecks = checks;
+        if (authValid && checks.length > 0) {
+          authoredByTupleChecks = checks;
+        }
+      }
+      if (!authValid) {
+        emitUnresolvedSecurityPolicy(
+          "authoredByTupleChecks",
+          authoredExpr!,
+          handlerName,
+        );
       }
     }
 
-    const ownerKeyParam = manifestObj
-      ? readStringOrConst(
-        findObjectProp(manifestObj, "ownerKeyParam"),
-        constStrings,
-      )
+    const ownerKeyProp = manifestObj
+      ? (findObjectProp(manifestObj, "ownerKeyParam") ??
+        findObjectProp(manifestObj, "ownerColumn"))
       : undefined;
+    const ownerKeyParam = readStringOrConst(ownerKeyProp, constStrings);
+    if (!isOmittedPolicyExpr(ownerKeyProp) && ownerKeyParam === undefined) {
+      emitUnresolvedSecurityPolicy(
+        manifestObj &&
+          findObjectProp(manifestObj, "ownerKeyParam") !== undefined
+          ? "ownerKeyParam"
+          : "ownerColumn",
+        ownerKeyProp!,
+        handlerName,
+      );
+    }
 
     const manifest: HandlerManifest = {
       name: handlerName,
@@ -8496,6 +8904,33 @@ export function compilePatternSource(
       insideDefineViewDepth -= 1;
     }
     if (!queryMeta) return undefined;
+    if (queryMeta.pendingSort !== undefined) {
+      addDiagnostic({
+        code: "UNBOUNDED_RESULT",
+        severity: "cost-opt-in",
+        file: options.file,
+        line: queryMeta.pendingSort.line,
+        message: `Full-table sort in \`${viewName}\` has no \`.limit()\` ` +
+          "or `.topK()` bound.",
+      });
+      const sortOpId = `op_${nextOpId++}`;
+      operators.push({
+        kind: "top_k",
+        operatorId: sortOpId,
+        inputId: queryMeta.operatorId,
+        orderBySlot: queryMeta.pendingSort.orderBySlot,
+        direction: queryMeta.pendingSort.direction,
+        limit: 0x7fff_ffff,
+      });
+      queryMeta = {
+        operatorId: sortOpId,
+        baseRelationId: queryMeta.baseRelationId,
+        relationSchema: queryMeta.relationSchema,
+        attachedAspectIds: queryMeta.attachedAspectIds,
+        isBounded: false,
+      };
+      operatorsById.set(sortOpId, queryMeta);
+    }
 
     const baseRelationId = queryMeta.baseRelationId ??
       queryMeta.relationSchema?.relationId ??
@@ -8614,7 +9049,9 @@ export function compilePatternSource(
           method === "set" ||
           method === "push" ||
           method === "update" ||
-          method === "send"
+          method === "send" ||
+          method === "remove" ||
+          method === "delete"
         ) {
           found = true;
           return;
@@ -9214,7 +9651,7 @@ function collectConstScalars(
 
 /**
  * Helper for `compilePatternSource()`, which unwraps Common Fabric type
- * wrappers (`Writable`, `PerSpace`, `Default`, `OwnerProtectedProfileWrite`,
+ * wrappers (`Writable`, `PerSpace`, `Default`, `WriteAuthorizedBy`,
  * `Statement`, etc.) while recording ownership and statement policy markers.
  */
 function unwrapCfType(
@@ -9262,6 +9699,7 @@ function unwrapCfType(
       let skipPolicy: SkipPolicy = "forbidden";
       let isSessionScoped = false;
       let isStream = false;
+      let unsupportedPolicyWrapper: string | undefined;
       let primaryInner: ts.TypeNode | undefined = candidates[0];
       for (const candidate of candidates) {
         const sub = unwrapCfType(candidate, aliases, visited);
@@ -9270,6 +9708,12 @@ function unwrapCfType(
         if (sub.skipPolicy === "audited") skipPolicy = "audited";
         isSessionScoped = isSessionScoped || sub.isSessionScoped;
         isStream = isStream || sub.isStream;
+        if (
+          unsupportedPolicyWrapper === undefined &&
+          sub.unsupportedPolicyWrapper !== undefined
+        ) {
+          unsupportedPolicyWrapper = sub.unsupportedPolicyWrapper;
+        }
         if (candidate === candidates[0]) primaryInner = sub.innerNode;
       }
       return {
@@ -9279,6 +9723,9 @@ function unwrapCfType(
         skipPolicy,
         isSessionScoped,
         isStream,
+        ...(unsupportedPolicyWrapper !== undefined
+          ? { unsupportedPolicyWrapper }
+          : {}),
       };
     }
     return {
@@ -9324,6 +9771,9 @@ function unwrapCfType(
         skipPolicy: "audited",
         isSessionScoped: inner?.isSessionScoped ?? false,
         isStream: inner?.isStream ?? false,
+        ...(inner?.unsupportedPolicyWrapper !== undefined
+          ? { unsupportedPolicyWrapper: inner.unsupportedPolicyWrapper }
+          : {}),
       };
     }
     if (CF_OWNER_PROTECTED_WRAPPERS.has(refName)) {
@@ -9337,6 +9787,23 @@ function unwrapCfType(
         skipPolicy: inner?.skipPolicy ?? "forbidden",
         isSessionScoped: inner?.isSessionScoped ?? false,
         isStream: inner?.isStream ?? false,
+        ...(inner?.unsupportedPolicyWrapper !== undefined
+          ? { unsupportedPolicyWrapper: inner.unsupportedPolicyWrapper }
+          : {}),
+      };
+    }
+    if (CF_UNSUPPORTED_POLICY_WRAPPERS.has(refName)) {
+      const inner = typeNode.typeArguments?.[0]
+        ? unwrapCfType(typeNode.typeArguments[0], aliases, visited)
+        : undefined;
+      return {
+        innerNode: inner?.innerNode ?? typeNode.typeArguments?.[0],
+        ownerProtected: inner?.ownerProtected ?? false,
+        isStatement: inner?.isStatement ?? false,
+        skipPolicy: inner?.skipPolicy ?? "forbidden",
+        isSessionScoped: inner?.isSessionScoped ?? false,
+        isStream: inner?.isStream ?? false,
+        unsupportedPolicyWrapper: refName,
       };
     }
     if (CF_TRANSPARENT_WRAPPERS.has(refName) && typeNode.typeArguments?.[0]) {

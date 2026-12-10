@@ -190,15 +190,21 @@ export async function loadTopicsBoardSnapshot(
   return { source: "synthetic", snapshot, rawBytes };
 }
 
-/** Millisecond latency summary (`median`, `p95`, `min`, `max`). */
+/**
+ * Millisecond latency summary (`median`, `p95`, `min`, `max`).
+ *
+ * Nearest-rank `p95Ms` (`ceil(0.95 * sampleCount) - 1`) equals `maxMs` when
+ * `sampleCount < 20`; pass `sampleIterations >= 100` for separated tail
+ * percentiles.
+ */
 export interface FaithfulLatencyMs {
-  /** Number of warm samples collected. */
+  /** Number of samples collected. */
   readonly sampleCount: number;
 
   /** Sample median in milliseconds. */
   readonly medianMs: number;
 
-  /** Nearest-rank 95th-percentile latency in milliseconds. */
+  /** Nearest-rank 95th-percentile latency in milliseconds (`maxMs` when `sampleCount < 20`). */
   readonly p95Ms: number;
 
   /** Minimum sample latency in milliseconds. */
@@ -208,15 +214,21 @@ export interface FaithfulLatencyMs {
   readonly maxMs: number;
 }
 
-/** Microsecond latency summary (`median`, `p95`, `min`, `max`). */
+/**
+ * Microsecond latency summary (`median`, `p95`, `min`, `max`).
+ *
+ * Nearest-rank `p95Us` (`ceil(0.95 * sampleCount) - 1`) equals `maxUs` when
+ * `sampleCount < 20`; pass `sampleIterations >= 100` for separated tail
+ * percentiles.
+ */
 export interface FaithfulLatencyUs {
-  /** Number of warm samples collected. */
+  /** Number of samples collected. */
   readonly sampleCount: number;
 
   /** Sample median in microseconds. */
   readonly medianUs: number;
 
-  /** Nearest-rank 95th-percentile latency in microseconds. */
+  /** Nearest-rank 95th-percentile latency in microseconds (`maxUs` when `sampleCount < 20`). */
   readonly p95Us: number;
 
   /** Minimum sample latency in microseconds. */
@@ -272,7 +284,7 @@ export interface FaithfulCompilerBenchmarkSection {
 export interface FaithfulTopicsBenchmarkSection {
   /** Imported board dataset summary. */
   readonly dataset: {
-    readonly source: "local-snapshot" | "synthetic";
+    readonly source: "local-snapshot" | "synthetic" | "provided";
     readonly topicCount: number;
     readonly maxNumericId: number;
     readonly importedLinks: number;
@@ -282,17 +294,38 @@ export interface FaithfulTopicsBenchmarkSection {
     readonly sqliteWalDiskBytesAfterImport: number;
   };
 
-  /** Top `K = 50` active board window pull (`activeTopicsWindow`). */
+  /**
+   * Top `K = 50` active board window pull (`activeTopicsWindow`) separated
+   * into first cold read, post-write read, second-viewer first read, and
+   * repeated cached hit.
+   */
   readonly activeBoardOpenK50: {
     readonly windowSize: number;
+    readonly firstColdReadMs: number;
+    readonly firstColdRowsVisited: number;
+    readonly readAfterWriteMs: FaithfulLatencyMs;
+    readonly readAfterWriteRowsVisited: number;
+    readonly secondViewerFirstReadMs: number;
+    readonly secondViewerRowsVisited: number;
+    readonly repeatedCachedReadMs: FaithfulLatencyMs;
+    readonly repeatedCachedRowsVisited: number;
+    /** Post-write (`frontierHit === false`) board evaluation summary. */
     readonly latencyMs: FaithfulLatencyMs;
   };
 
-  /** Heaviest topic (`top/45`) detail + comments + links open latency. */
+  /**
+   * Heaviest topic (`top/45`) 3-view detail bundle (`selectedTopicView` +
+   * `topicCommentsView` + `topicLinksView`) open latency.
+   */
   readonly heaviestTopicOpen: {
     readonly topicId: string;
     readonly commentCount: number;
     readonly linkCount: number;
+    readonly firstColdOpenUs: number;
+    readonly readAfterWriteOpenUs: FaithfulLatencyUs;
+    readonly repeatedCachedOpenUs: FaithfulLatencyUs;
+    /** Post-write 3-view detail bundle evaluation summary (`µs`). */
+    readonly detailOpenUs: FaithfulLatencyUs;
     readonly latencyUs: FaithfulLatencyUs;
   };
 
@@ -302,6 +335,9 @@ export interface FaithfulTopicsBenchmarkSection {
     readonly publicInboundBacklinkCount: number;
     readonly charlieTeamEngFailStatus: "ok" | "refused";
     readonly charlieSkipAuditEmitted: boolean;
+    readonly firstColdReadUs: number;
+    readonly readAfterWriteUs: FaithfulLatencyUs;
+    readonly repeatedCachedReadUs: FaithfulLatencyUs;
     readonly latencyUs: FaithfulLatencyUs;
   };
 
@@ -316,7 +352,15 @@ export interface FaithfulTopicsBenchmarkSection {
   readonly historyInvariance: {
     readonly expandedTopicCount: number;
     readonly topActiveIdUnchanged: boolean;
+    readonly firstColdBoardAfterMs: number;
+    readonly firstColdBoardAfterRowsVisited: number;
+    readonly secondViewerFirstBoardAfterMs: number;
+    readonly repeatedCachedBoardAfterMs: FaithfulLatencyMs;
+    /** Post-write (`frontierHit === false`) board open after archive expansion. */
     readonly boardOpenAfterMs: FaithfulLatencyMs;
+    readonly firstColdDetailAfterUs: number;
+    readonly repeatedCachedDetailAfterUs: FaithfulLatencyUs;
+    /** Post-write 3-view detail bundle (`selectedTopicView` + comments + links) after archive expansion. */
     readonly detailOpenAfterUs: FaithfulLatencyUs;
   };
 }
@@ -330,18 +374,31 @@ export interface FaithfulLunchPollBenchmarkSection {
     readonly clearRowsVisited: number;
   };
 
-  /** `10` voters x `10` options (`100` durable `.wasm` vote waves). */
+  /**
+   * `10` voters x `10` options (`100` durable `.wasm` vote waves) plus
+   * converged `pollWinnerView` and `optionsListView` evaluation across 3
+   * viewers inside the timed burst window.
+   */
   readonly burst10x10: {
     readonly waveCount: number;
     readonly totalMs: number;
     readonly perWaveMedianMs: number;
+    readonly convergedWinnerId: string;
+    readonly allThreeViewersConverged: boolean;
   };
 
-  /** Zero-WAL civil-day rollover invariance across `100` vs `10,000` votes. */
+  /**
+   * Read-only `#now` civil-day rollover invariance across `100` vs `10,000`
+   * votes, measuring `TupleStore.headSeq()` durable WAL commit deltas (`0`
+   * commit waves) during `rankedOptionsView` evaluation across distinct days.
+   */
   readonly timezoneRolloverInvariance: {
     readonly votesAtLargeScale: number;
+    /** Durable `TupleStore.headSeq()` commit delta across rollover at 100 votes. */
     readonly walWritesAt100: number;
+    /** Durable `TupleStore.headSeq()` commit delta across rollover at 10,000 votes. */
     readonly walWritesAt10k: number;
+    readonly firstRolloverAt10kRowsVisited: number;
     readonly rankedEvalAt10kMs: FaithfulLatencyMs;
   };
 
@@ -373,7 +430,21 @@ export interface FaithfulFabriChatAndProfileSection {
     readonly extractedTopicMentionVerified: boolean;
     readonly visibleCountAt100: number;
     readonly visibleCountAt10k: number;
+    readonly firstReadAt100Ms: number;
+    readonly firstReadAt100RowsVisited: number;
+    readonly readAfterSendAt100Ms: FaithfulLatencyMs;
+    readonly readAfterSendAt100RowsVisited: number;
+    readonly firstReadAt10kMs: number;
+    readonly firstReadAt10kRowsVisited: number;
+    readonly readAfterSendAt10kMs: FaithfulLatencyMs;
+    readonly readAfterSendAt10kRowsVisited: number;
+    readonly secondViewerFirstReadAt10kMs: number;
+    readonly secondViewerAt10kRowsVisited: number;
+    readonly cachedReadAt10kMs: FaithfulLatencyMs;
+    readonly cachedReadAt10kRowsVisited: number;
+    /** Post-send (`frontierHit === false`) room open latency at ~100 messages. */
     readonly roomOpenAt100Ms: FaithfulLatencyMs;
+    /** Post-send (`frontierHit === false`) room open latency at ~10,000 messages. */
     readonly roomOpenAt10kMs: FaithfulLatencyMs;
   };
 }
@@ -389,7 +460,22 @@ export interface FaithfulMemoryAndDiskSection {
   /** Current `.wasm` linear memory size in bytes. */
   readonly wasmLinearMemoryBytes: number;
 
-  /** Growth in `.wasm` linear memory across the benchmark run (`0` expected). */
+  /**
+   * Growth in `.wasm` linear memory in bytes from cold `SpaceHost.create()`
+   * through mounting and warming all 6 compiled bundles.
+   */
+  readonly wasmColdToWarmGrowthBytes: number;
+
+  /**
+   * Steady-state growth in `.wasm` linear memory in bytes across the `10,000`-vote
+   * and `10,000`-message scaling phases after warmup (`0` expected).
+   */
+  readonly wasmSteadyStateGrowthBytes: number;
+
+  /**
+   * Total growth in `.wasm` linear memory in bytes from cold `SpaceHost`
+   * creation before pattern compilation/mounting through benchmark completion.
+   */
   readonly wasmLinearMemoryGrowthBytes: number;
 
   /** Total on-disk SQLite database + WAL bytes across mounted spaces. */
@@ -427,6 +513,23 @@ export interface FaithfulPatternsBenchmarkReport {
 
   /** V8 heap, `.wasm` linear memory, and SQLite WAL disk metrics. */
   readonly memoryAndDisk: FaithfulMemoryAndDiskSection;
+}
+
+/**
+ * Helper for negative CFC security checks, which confirms `err` contains at
+ * least one expected error code or class name and rethrows unexpected failures.
+ */
+function assertExpectedRefusal(
+  err: unknown,
+  ...expectedCodes: readonly string[]
+): boolean {
+  const detail = err instanceof Error
+    ? `${err.name}: ${err.message}`
+    : String(err);
+  if (expectedCodes.some((code) => detail.includes(code))) {
+    return true;
+  }
+  throw err;
 }
 
 function summarizeMs(samples: readonly number[]): FaithfulLatencyMs {
@@ -509,6 +612,7 @@ export async function runFaithfulPatternsBenchmark(
 
   const host = await SpaceHost.create();
   const wasmEngine = host.wasmEngine;
+  const initialWasmMemBytes = wasmEngine.memoryMetrics().linearMemoryByteLength;
 
   try {
     // 1. Compile and .wasm-verify all 6 pure .tsx pattern modules.
@@ -556,8 +660,10 @@ export async function runFaithfulPatternsBenchmark(
     const dbPaths = {
       profiles: join(tempDir, "profiles.sqlite"),
       topics: join(tempDir, "topics.sqlite"),
+      topicDetail: join(tempDir, "topic-detail.sqlite"),
       lunch: join(tempDir, "lunch.sqlite"),
       chat: join(tempDir, "chat.sqlite"),
+      chatManager: join(tempDir, "chat-manager.sqlite"),
     };
 
     try {
@@ -580,6 +686,13 @@ export async function runFaithfulPatternsBenchmark(
         wishMap: { "#profile": "profiles" },
       });
       await host.mountSpace({
+        spaceId: "topic-detail",
+        spaceDid: "did:key:space:bench-topic-detail",
+        bundle: compiledBundles.get("patterns/topic-detail.tsx")!,
+        dbPath: dbPaths.topicDetail,
+        wishMap: { "#profile": "profiles" },
+      });
+      await host.mountSpace({
         spaceId: "lunch-poll",
         spaceDid: "did:key:space:bench-lunch",
         bundle: compiledBundles.get("patterns/lunch-poll.tsx")!,
@@ -591,6 +704,13 @@ export async function runFaithfulPatternsBenchmark(
         spaceDid: "did:key:space:bench-chat",
         bundle: compiledBundles.get("patterns/fabrichat-room.tsx")!,
         dbPath: dbPaths.chat,
+        wishMap: { "#profile": "profiles" },
+      });
+      await host.mountSpace({
+        spaceId: "fabrichat-manager",
+        spaceDid: "did:key:space:bench-chat-manager",
+        bundle: compiledBundles.get("patterns/fabrichat-manager.tsx")!,
+        dbPath: dbPaths.chatManager,
         wishMap: { "#profile": "profiles" },
       });
 
@@ -608,10 +728,36 @@ export async function runFaithfulPatternsBenchmark(
         });
       }
 
+      const topicDetailSmoke = host.queryView(
+        "topic-detail",
+        "activeTopicComments",
+        {
+          viewerDid: ALICE_DEMO_DID,
+          params: { topicId: "top/1" },
+        },
+      );
+      if (topicDetailSmoke.status !== "ok") {
+        throw new Error(
+          `Expected topic-detail smoke query ok, received ${topicDetailSmoke.status}`,
+        );
+      }
+      const chatManagerSmoke = host.queryView(
+        "fabrichat-manager",
+        "visibleRoomsView",
+        {
+          viewerDid: ALICE_DEMO_DID,
+        },
+      );
+      if (chatManagerSmoke.status !== "ok") {
+        throw new Error(
+          `Expected fabrichat-manager smoke query ok, received ${chatManagerSmoke.status}`,
+        );
+      }
+
       // 2. Topics Snapshot Import, Queries, CFC §8.17, and O(K) Invariance.
       const loadedSnap = options.snapshot !== undefined
         ? {
-          source: "synthetic" as const,
+          source: "provided" as const,
           snapshot: options.snapshot,
         }
         : await loadTopicsBoardSnapshot(250);
@@ -627,23 +773,54 @@ export async function runFaithfulPatternsBenchmark(
       const sqliteWalDiskBytesAfterImport = statSqliteDiskBytes(dbPaths.topics);
       markPhase("2a.mount-and-import-topics");
 
-      const boardSamplesMs: number[] = [];
-      let windowSize = 0;
+      // 2a. First cold board read, second-viewer first read, and cached hits.
+      const tColdBoard0 = performance.now();
+      const coldBoardRes = host.queryView("topics", "activeTopicsWindow", {
+        viewerDid: ALICE_DEMO_DID,
+        rowMode: "cleared",
+      });
+      const firstColdReadMs = performance.now() - tColdBoard0;
+      if (coldBoardRes.frontierHit) {
+        throw new Error(
+          "Expected firstColdRead of activeTopicsWindow to have frontierHit === false",
+        );
+      }
+      const firstColdRowsVisited = coldBoardRes.counters.rowsVisited;
+      const windowSize = coldBoardRes.records.length;
+
+      const tSecondViewer0 = performance.now();
+      const secondViewerBoardRes = host.queryView(
+        "topics",
+        "activeTopicsWindow",
+        {
+          viewerDid: CHARLIE_DEMO_DID,
+          rowMode: "cleared",
+        },
+      );
+      const secondViewerFirstReadMs = performance.now() - tSecondViewer0;
+      const secondViewerRowsVisited = secondViewerBoardRes.counters.rowsVisited;
+
+      const repeatedCachedBoardSamplesMs: number[] = [];
+      let repeatedCachedRowsVisited = 0;
       for (let i = 0; i < sampleCount; i++) {
         const t0 = performance.now();
         const res = host.queryView("topics", "activeTopicsWindow", {
           viewerDid: ALICE_DEMO_DID,
           rowMode: "cleared",
         });
-        boardSamplesMs.push(performance.now() - t0);
-        windowSize = res.records.length;
+        repeatedCachedBoardSamplesMs.push(performance.now() - t0);
+        repeatedCachedRowsVisited = res.counters.rowsVisited;
       }
 
+      // Symmetric 3-view topic detail bundle helper (`selectedTopicView` +
+      // `topicCommentsView` + `topicLinksView`).
       const heavyId = "top/45";
-      const heavySamplesUs: number[] = [];
-      let heavyCommentCount = 0;
-      let heavyLinkCount = 0;
-      for (let i = 0; i < sampleCount; i++) {
+      const queryHeavyTopicThreeViewBundle = (): {
+        readonly elapsedUs: number;
+        readonly commentCount: number;
+        readonly linkCount: number;
+        readonly anyFreshEval: boolean;
+      } => {
         const t0 = performance.now();
         const detail = host.queryView("topics", "selectedTopicView", {
           viewerDid: ALICE_DEMO_DID,
@@ -660,11 +837,30 @@ export async function runFaithfulPatternsBenchmark(
           rowMode: "cleared",
           params: { topicId: heavyId },
         });
-        heavySamplesUs.push((performance.now() - t0) * 1000);
-        if (detail.records.length > 0) {
-          heavyCommentCount = cmts.records.length;
-          heavyLinkCount = lnks.records.length;
-        }
+        return {
+          elapsedUs: (performance.now() - t0) * 1000,
+          commentCount: detail.records.length > 0 ? cmts.records.length : 0,
+          linkCount: detail.records.length > 0 ? lnks.records.length : 0,
+          anyFreshEval: !detail.frontierHit || !cmts.frontierHit ||
+            !lnks.frontierHit,
+        };
+      };
+
+      const coldHeavy = queryHeavyTopicThreeViewBundle();
+      if (!coldHeavy.anyFreshEval) {
+        throw new Error(
+          "Expected first cold 3-view detail open to evaluate fresh views",
+        );
+      }
+      const firstColdDetailOpenUs = coldHeavy.elapsedUs;
+      const heavyCommentCount = coldHeavy.commentCount;
+      const heavyLinkCount = coldHeavy.linkCount;
+
+      const repeatedCachedDetailSamplesUs: number[] = [];
+      for (let i = 0; i < sampleCount; i++) {
+        repeatedCachedDetailSamplesUs.push(
+          queryHeavyTopicThreeViewBundle().elapsedUs,
+        );
       }
 
       // Hub backlinks on top/42 + confidential team-eng backlink test.
@@ -679,7 +875,20 @@ export async function runFaithfulPatternsBenchmark(
         },
       ).records.length;
 
+      const tColdHub0 = performance.now();
+      const coldHubRes = host.queryView("topics", "topicInboundRefsView", {
+        viewerDid: ALICE_DEMO_DID,
+        rowMode: "cleared",
+        params: { topicId: hubTopicId },
+      });
+      const firstColdHubUs = (performance.now() - tColdHub0) * 1000;
+      void coldHubRes;
+
       const submitSamplesMs: number[] = [];
+      const readAfterWriteBoardSamplesMs: number[] = [];
+      let readAfterWriteRowsVisited = 0;
+      const readAfterWriteDetailSamplesUs: number[] = [];
+      const readAfterWriteHubSamplesUs: number[] = [];
       let firstAllocatedEntityId = "";
       const expectedFirstNum = impSummary.maxNumericId + 1;
       for (let i = 0; i < sampleCount; i++) {
@@ -700,10 +909,40 @@ export async function runFaithfulPatternsBenchmark(
         if (i === 0) {
           firstAllocatedEntityId = String(res.returnValue);
         }
+
+        // Immediately measure read-after-write while frontierHit === false.
+        const tBoardRaw0 = performance.now();
+        const rawBoard = host.queryView("topics", "activeTopicsWindow", {
+          viewerDid: ALICE_DEMO_DID,
+          rowMode: "cleared",
+        });
+        readAfterWriteBoardSamplesMs.push(performance.now() - tBoardRaw0);
+        if (rawBoard.frontierHit) {
+          throw new Error(
+            "Expected activeTopicsWindow read-after-write to have frontierHit === false",
+          );
+        }
+        readAfterWriteRowsVisited = rawBoard.counters.rowsVisited;
+
+        const rawDetail = queryHeavyTopicThreeViewBundle();
+        readAfterWriteDetailSamplesUs.push(rawDetail.elapsedUs);
+
+        const tHubRaw0 = performance.now();
+        const rawHub = host.queryView("topics", "topicInboundRefsView", {
+          viewerDid: ALICE_DEMO_DID,
+          rowMode: "cleared",
+          params: { topicId: hubTopicId },
+        });
+        readAfterWriteHubSamplesUs.push((performance.now() - tHubRaw0) * 1000);
+        if (rawHub.frontierHit) {
+          throw new Error(
+            "Expected topicInboundRefsView read-after-write to have frontierHit === false",
+          );
+        }
       }
 
       const firstAllocatedDisplayId = `top/${expectedFirstNum}`;
-      const hubSamplesUs: number[] = [];
+      const repeatedCachedHubSamplesUs: number[] = [];
       for (let i = 0; i < sampleCount; i++) {
         const t0 = performance.now();
         host.queryView("topics", "topicInboundRefsView", {
@@ -711,7 +950,7 @@ export async function runFaithfulPatternsBenchmark(
           rowMode: "cleared",
           params: { topicId: hubTopicId },
         });
-        hubSamplesUs.push((performance.now() - t0) * 1000);
+        repeatedCachedHubSamplesUs.push((performance.now() - t0) * 1000);
       }
 
       const charlieFail = host.queryView("topics", "topicInboundRefsView", {
@@ -732,12 +971,14 @@ export async function runFaithfulPatternsBenchmark(
         }).records[0]?.entityId ?? "",
       );
 
-      // Seed +archivedSeedCount older historical topics and re-measure O(K).
+      // Seed +archivedSeedCount older historical topics and re-measure O(K)
+      // using the exact same read regimes and 3-view detail bundle.
       const topicsSchema = topicsRuntime.bundle.relations.find(
         (r) => r.name === "topics",
       )!;
       const archivedEntries: SeedTupleEntry[] = [];
       const baseNum = impSummary.maxNumericId + sampleCount + 100;
+      let firstArchivedEntityId = "";
       for (let a = 0; a < archivedSeedCount; a++) {
         const num = baseNum + a;
         const eid = mintEntityId(
@@ -746,6 +987,9 @@ export async function runFaithfulPatternsBenchmark(
           `arch:${num}`,
           num,
         );
+        if (a === 0) {
+          firstArchivedEntityId = eid;
+        }
         archivedEntries.push({
           relation: topicsSchema.relationId,
           primaryKey: eid,
@@ -782,27 +1026,77 @@ export async function runFaithfulPatternsBenchmark(
       topicsRuntime.seedTuples(archivedEntries);
       markPhase("2b.topics-queries-and-archive-seed");
 
-      const boardAfterSamplesMs: number[] = [];
-      let topAfterArchive = "";
+      const tColdBoardAfter0 = performance.now();
+      const coldBoardAfterRes = host.queryView("topics", "activeTopicsWindow", {
+        viewerDid: ALICE_DEMO_DID,
+        rowMode: "cleared",
+      });
+      const firstColdBoardAfterMs = performance.now() - tColdBoardAfter0;
+      if (coldBoardAfterRes.frontierHit) {
+        throw new Error(
+          "Expected first post-archive activeTopicsWindow read to have frontierHit === false",
+        );
+      }
+      const firstColdBoardAfterRowsVisited =
+        coldBoardAfterRes.counters.rowsVisited;
+      const topAfterArchive = String(
+        coldBoardAfterRes.records[0]?.entityId ?? "",
+      );
+
+      const tSecondBoardAfter0 = performance.now();
+      host.queryView("topics", "activeTopicsWindow", {
+        viewerDid: CHARLIE_DEMO_DID,
+        rowMode: "cleared",
+      });
+      const secondViewerFirstBoardAfterMs = performance.now() -
+        tSecondBoardAfter0;
+
+      const coldDetailAfter = queryHeavyTopicThreeViewBundle();
+      const firstColdDetailAfterUs = coldDetailAfter.elapsedUs;
+
+      const repeatedCachedBoardAfterSamplesMs: number[] = [];
+      const repeatedCachedDetailAfterSamplesUs: number[] = [];
       for (let i = 0; i < sampleCount; i++) {
-        const t0 = performance.now();
-        const res = host.queryView("topics", "activeTopicsWindow", {
+        const tb0 = performance.now();
+        host.queryView("topics", "activeTopicsWindow", {
           viewerDid: ALICE_DEMO_DID,
           rowMode: "cleared",
         });
-        boardAfterSamplesMs.push(performance.now() - t0);
-        topAfterArchive = String(res.records[0]?.entityId ?? "");
+        repeatedCachedBoardAfterSamplesMs.push(performance.now() - tb0);
+        repeatedCachedDetailAfterSamplesUs.push(
+          queryHeavyTopicThreeViewBundle().elapsedUs,
+        );
       }
 
+      // Advance the Topics frontier via setBody on an archived row so every
+      // post-archive sample evaluates fresh (`frontierHit === false`) without
+      // altering expandedTopicCount or topAfterArchive.
+      const boardAfterSamplesMs: number[] = [];
       const detailAfterUs: number[] = [];
       for (let i = 0; i < sampleCount; i++) {
-        const t0 = performance.now();
-        host.queryView("topics", "selectedTopicView", {
+        host.dispatchHandler("topics", "setBody", {
+          callerDid: ALICE_DEMO_DID,
+          nowMs: 1_704_067_200_000 + i,
+          args: {
+            topicId: firstArchivedEntityId,
+            body: `Archived revision #${i + 1} below active frontier.`,
+          },
+        });
+
+        const tb0 = performance.now();
+        const postWriteBoard = host.queryView("topics", "activeTopicsWindow", {
           viewerDid: ALICE_DEMO_DID,
           rowMode: "cleared",
-          params: { topicId: heavyId },
         });
-        detailAfterUs.push((performance.now() - t0) * 1000);
+        boardAfterSamplesMs.push(performance.now() - tb0);
+        if (postWriteBoard.frontierHit) {
+          throw new Error(
+            "Expected post-archive read-after-write activeTopicsWindow to have frontierHit === false",
+          );
+        }
+
+        const postWriteDetail = queryHeavyTopicThreeViewBundle();
+        detailAfterUs.push(postWriteDetail.elapsedUs);
       }
 
       // 3. Cozy Lunch Poll Benchmark & 10,000-Vote Zero-WAL Civil-Day Rollover.
@@ -811,8 +1105,11 @@ export async function runFaithfulPatternsBenchmark(
         host.dispatchHandler("lunch-poll", "joinPoll", {
           callerDid: VISITOR_DEMO_DID,
         });
-      } catch {
-        unprofiledJoinRejected = true;
+      } catch (err) {
+        unprofiledJoinRejected = assertExpectedRefusal(
+          err,
+          "CFC_REPRESENTATION_REQUIRED",
+        );
       }
 
       const day1Ms = Date.UTC(2026, 11, 9, 12, 0, 0);
@@ -837,8 +1134,11 @@ export async function runFaithfulPatternsBenchmark(
           nowMs: day1Ms,
           args: { title: "Unauthorized Option" },
         });
-      } catch {
-        nonHostAdminRejected = true;
+      } catch (err) {
+        nonHostAdminRejected = assertExpectedRefusal(
+          err,
+          "CFC_INTEGRITY_FLOOR_UNMET",
+        );
       }
 
       for (let o = 1; o <= 10; o++) {
@@ -860,8 +1160,11 @@ export async function runFaithfulPatternsBenchmark(
             claimedVoterDid: ALICE_DEMO_DID,
           },
         });
-      } catch {
-        voteForgeryRejected = true;
+      } catch (err) {
+        voteForgeryRejected = assertExpectedRefusal(
+          err,
+          "CFC_VOTER_SPOOF_DENIED",
+        );
       }
 
       const castSamplesMs: number[] = [];
@@ -871,7 +1174,7 @@ export async function runFaithfulPatternsBenchmark(
           callerDid: ALICE_DEMO_DID,
           nowMs: day1Ms + i,
           args: {
-            optionId: `opt-${(i % 10) + 1}`,
+            optionId: "opt-1",
             voteType: i % 2 === 0 ? "green" : "yellow",
           },
         });
@@ -900,7 +1203,9 @@ export async function runFaithfulPatternsBenchmark(
       });
       void recastWork;
 
-      // Register 10 profiled voters and execute 10x10 = 100 durable vote waves.
+      // Register 10 profiled voters and execute 10x10 = 100 durable vote waves
+      // plus 3-viewer convergence on pollWinnerView and optionsListView inside
+      // the timed burst window.
       const voterDids: string[] = [];
       for (let v = 1; v <= 10; v++) {
         const vDid = `did:key:z6MkBenchVoter_${v}`;
@@ -931,7 +1236,35 @@ export async function runFaithfulPatternsBenchmark(
           burstWaveSamples.push(performance.now() - w0);
         }
       }
+      let convergedWinnerId = "";
+      let allThreeViewersConverged = true;
+      for (
+        const viewerDid of [ALICE_DEMO_DID, BOB_DEMO_DID, CHARLIE_DEMO_DID]
+      ) {
+        const winnerRes = host.queryView("lunch-poll", "pollWinnerView", {
+          viewerDid,
+          nowMs: day1Ms + 500,
+          timeZone: "UTC",
+        });
+        const listRes = host.queryView("lunch-poll", "optionsListView", {
+          viewerDid,
+          nowMs: day1Ms + 500,
+          timeZone: "UTC",
+        });
+        const winId = String(winnerRes.records[0]?.id ?? "");
+        if (convergedWinnerId.length === 0) {
+          convergedWinnerId = winId;
+        }
+        if (winId !== "opt-1" || listRes.records.length !== 10) {
+          allThreeViewersConverged = false;
+        }
+      }
       const burstTotalMs = performance.now() - burstT0;
+      if (!allThreeViewersConverged || convergedWinnerId !== "opt-1") {
+        throw new Error(
+          `Expected all 3 LunchPoll viewers to converge on winner opt-1 with 10 options, got winner=${convergedWinnerId}`,
+        );
+      }
       markPhase("3a.topics-invariance-and-lunch-10x10-burst");
 
       const lunchRuntime = host.getSpace("lunch-poll");
@@ -944,59 +1277,21 @@ export async function runFaithfulPatternsBenchmark(
       const walWritesAt100 = lunchRuntime.tupleStore.headSeq() -
         seqBeforeRoll100;
 
-      // Seed historical votes up to 10,000 rows and measure civil-day rollover.
-      const votesSchema = lunchRuntime.bundle.relations.find(
-        (r) => r.name === "votes",
-      )!;
-      const existingVoteCount = 100 + sampleCount;
-      const extraVotesNeeded = Math.max(0, 10_000 - existingVoteCount);
-      const histVoteEntries: SeedTupleEntry[] = [];
-      const pastDayMs = Date.UTC(2026, 5, 1, 12, 0, 0);
-      for (let h = 0; h < extraVotesNeeded; h++) {
-        const vKey = `opt-${(h % 10) + 1}:did:key:histVoter_${h}`;
-        histVoteEntries.push({
-          relation: votesSchema.relationId,
-          primaryKey: vKey,
-          actorDid: ALICE_DEMO_DID,
-          confId: PUBLIC_CONF_ID,
-          values: {
-            voteKey: vKey,
-            profileDid: `did:key:histVoter_${h}`,
-            optionId: `opt-${(h % 10) + 1}`,
-            voteType: "green",
-            castAt: BigInt(pastDayMs - (h % 86_400) * 1000),
-          },
-        });
-      }
-      if (histVoteEntries.length > 0) {
-        lunchRuntime.seedTuples(histVoteEntries);
-      }
-      markPhase("3b.lunch-seed-10k-votes");
-
-      const seqBeforeRoll10k = lunchRuntime.tupleStore.headSeq();
-      const rollSamples10kMs: number[] = [];
-      for (let i = 0; i < sampleCount; i++) {
-        const t0 = performance.now();
-        host.queryView("lunch-poll", "rankedOptionsView", {
-          viewerDid: ALICE_DEMO_DID,
-          nowMs: day2Ms,
-          timeZone: "UTC",
-        });
-        rollSamples10kMs.push(performance.now() - t0);
-      }
-      const walWritesAt10k = lunchRuntime.tupleStore.headSeq() -
-        seqBeforeRoll10k;
-      markPhase("3c.lunch-query-10k-rollover");
-
-      // 4. ProfileHome & FabriChat CFC Parity + 100 vs 10,000 Room Open.
+      // 4a. ProfileHome & FabriChat CFC Parity + 100-Message Warmup (before
+      // capturing warmWasmMemBytes so steady-state growth covers BOTH the
+      // 10,000-vote and 10,000-message scaling phases).
       let foreignSpoofRejected = false;
       try {
         host.dispatchHandler("profiles", "editProfile", {
           callerDid: BOB_DEMO_DID,
           args: { ownerDid: ALICE_DEMO_DID, name: "Spoof" },
         });
-      } catch {
-        foreignSpoofRejected = true;
+      } catch (err) {
+        foreignSpoofRejected = assertExpectedRefusal(
+          err,
+          "CFC_OWNER_PROTECTED_WRITE",
+          "OwnerProtectedProfileWrite",
+        );
       }
 
       let selfAssertedIdentityRejected = false;
@@ -1009,8 +1304,11 @@ export async function runFaithfulPatternsBenchmark(
             claimValue: "@alice",
           },
         });
-      } catch {
-        selfAssertedIdentityRejected = true;
+      } catch (err) {
+        selfAssertedIdentityRejected = assertExpectedRefusal(
+          err,
+          "CFC_INTEGRITY_FLOOR_UNMET",
+        );
       }
 
       host.dispatchHandler("profiles", "sendInboxOffer", {
@@ -1065,8 +1363,11 @@ export async function runFaithfulPatternsBenchmark(
             accessLevel: "WRITE",
           },
         });
-      } catch {
-        nonOwnerAddMemberRejected = true;
+      } catch (err) {
+        nonOwnerAddMemberRejected = assertExpectedRefusal(
+          err,
+          "OWNER_REQUIRED",
+        );
       }
 
       let unreviewedGestureRejected = false;
@@ -1076,8 +1377,11 @@ export async function runFaithfulPatternsBenchmark(
           gestureOverride: { bypassTrustedSurface: true },
           args: { roomId: "bench-room", body: "Unattested" },
         });
-      } catch {
-        unreviewedGestureRejected = true;
+      } catch (err) {
+        unreviewedGestureRejected = assertExpectedRefusal(
+          err,
+          "TrustedSurfacePolicyError",
+        );
       }
 
       const firstMsgId = String(
@@ -1100,8 +1404,11 @@ export async function runFaithfulPatternsBenchmark(
             emoji: "not-an-emoji",
           },
         });
-      } catch {
-        invalidEmojiRejected = true;
+      } catch (err) {
+        invalidEmojiRejected = assertExpectedRefusal(
+          err,
+          "INVALID_REACTION_EMOJI",
+        );
       }
 
       const dmId = String(
@@ -1122,8 +1429,11 @@ export async function runFaithfulPatternsBenchmark(
           callerDid: ALICE_DEMO_DID,
           args: { roomId: dmId, messageId: bobDmMsg },
         });
-      } catch {
-        directCrossObliterateRejected = true;
+      } catch (err) {
+        directCrossObliterateRejected = assertExpectedRefusal(
+          err,
+          "DIRECT_OBLITERATE_AUTHOR_ONLY",
+        );
       }
 
       const chatRuntime = host.getSpace("fabrichat");
@@ -1139,6 +1449,7 @@ export async function runFaithfulPatternsBenchmark(
       const seedBatchMessages = (startIdx: number, endIdx: number): void => {
         const batch: SeedTupleEntry[] = [];
         for (let m = startIdx; m < endIdx; m++) {
+          const sentMs = 1_764_547_200_000 + m;
           const mid = mintEntityId(
             wasmEngine,
             chatRuntime.spaceDid,
@@ -1164,8 +1475,8 @@ export async function runFaithfulPatternsBenchmark(
               body: `Historical chat message #${m}`,
               isDeleted: false,
               isObliterated: false,
-              sentAtIso: "2026-12-01T00:00:00Z",
-              sentAtNsec: BigInt(1_764_547_200_000_000_000 + m * 1000),
+              sentAtIso: new Date(sentMs).toISOString(),
+              sentAtNsec: BigInt(sentMs) * 1_000_000n,
               editedAtNsec: 0n,
               quotesMsgId: "",
               threadRootId: "",
@@ -1178,46 +1489,190 @@ export async function runFaithfulPatternsBenchmark(
       };
 
       seedBatchMessages(1, 100);
-      const roomOpen100Samples: number[] = [];
-      let visibleCountAt100 = 0;
-      let extractedTopicMentionVerified = false;
-      for (let i = 0; i < sampleCount; i++) {
-        const t0 = performance.now();
-        const feed = host.queryView("fabrichat", "roomMainMessagesView", {
-          viewerDid: ALICE_DEMO_DID,
-          params: { roomId: "bench-room" },
-        });
-        roomOpen100Samples.push(performance.now() - t0);
-        visibleCountAt100 = feed.records.length;
-        extractedTopicMentionVerified = feed.records.some((r) =>
-          String(r.topicMentions).includes("top/42")
+      const tFirst100 = performance.now();
+      const firstFeed100 = host.queryView("fabrichat", "roomMainMessagesView", {
+        viewerDid: ALICE_DEMO_DID,
+        params: { roomId: "bench-room" },
+      });
+      const firstReadAt100Ms = performance.now() - tFirst100;
+      if (firstFeed100.frontierHit) {
+        throw new Error(
+          "Expected firstReadAt100 of roomMainMessagesView to have frontierHit === false",
         );
       }
+      const firstReadAt100RowsVisited = firstFeed100.counters.rowsVisited;
+      let visibleCountAt100 = firstFeed100.records.length;
+      let extractedTopicMentionVerified = firstFeed100.records.some((r) =>
+        String(r.topicMentions).includes("top/42")
+      );
 
-      const wasmSteadyInitBytes = wasmEngine.memoryMetrics()
-        .linearMemoryByteLength;
-      seedBatchMessages(100, 10_000);
-      markPhase("4a.profile-cfc-and-chat-seed-10k");
-      const roomOpen10kSamples: number[] = [];
-      let visibleCountAt10k = 0;
+      const readAfterSend100Samples: number[] = [];
+      let readAfterSendAt100RowsVisited = 0;
       for (let i = 0; i < sampleCount; i++) {
+        host.dispatchHandler("fabrichat", "sendMessage", {
+          callerDid: ALICE_DEMO_DID,
+          args: {
+            roomId: "bench-room",
+            body: `Live 100-scale message #${i + 1} referencing @top/42.`,
+          },
+        });
         const t0 = performance.now();
         const feed = host.queryView("fabrichat", "roomMainMessagesView", {
           viewerDid: ALICE_DEMO_DID,
           params: { roomId: "bench-room" },
         });
-        roomOpen10kSamples.push(performance.now() - t0);
+        readAfterSend100Samples.push(performance.now() - t0);
+        if (feed.frontierHit) {
+          throw new Error(
+            "Expected readAfterSendAt100 of roomMainMessagesView to have frontierHit === false",
+          );
+        }
+        readAfterSendAt100RowsVisited = feed.counters.rowsVisited;
+        visibleCountAt100 = feed.records.length;
+        extractedTopicMentionVerified = extractedTopicMentionVerified ||
+          feed.records.some((r) => String(r.topicMentions).includes("top/42"));
+      }
+      markPhase("4a.profile-cfc-and-chat-100-warmup");
+
+      // Capture warmed .wasm linear memory baseline before BOTH 10,000-row
+      // scaling phases (10,000 votes and 10,000 chat messages).
+      const warmWasmMemBytes = wasmEngine.memoryMetrics()
+        .linearMemoryByteLength;
+
+      // 3b & 3c. Seed historical votes up to exact 10,000 rows and measure
+      // read-only civil-day rollover across distinct civil days.
+      const votesSchema = lunchRuntime.bundle.relations.find(
+        (r) => r.name === "votes",
+      )!;
+      const existingVoteCount = lunchRuntime.tupleStore.scanRelation(
+        votesSchema.relationId,
+      ).length;
+      const extraVotesNeeded = Math.max(0, 10_000 - existingVoteCount);
+      const histVoteEntries: SeedTupleEntry[] = [];
+      const pastDayMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+      for (let h = 0; h < extraVotesNeeded; h++) {
+        const histVoterDid = `did:key:histVoter_${h}`;
+        const histOptId = `opt-${(h % 10) + 1}`;
+        const vKey = `${histVoterDid.length}:${histVoterDid}:${histOptId}`;
+        histVoteEntries.push({
+          relation: votesSchema.relationId,
+          primaryKey: vKey,
+          actorDid: ALICE_DEMO_DID,
+          confId: PUBLIC_CONF_ID,
+          values: {
+            voteKey: vKey,
+            profileDid: histVoterDid,
+            optionId: histOptId,
+            voteType: "green",
+            castAt: BigInt(pastDayMs - (h % 86_400) * 1000),
+          },
+        });
+      }
+      if (histVoteEntries.length > 0) {
+        lunchRuntime.seedTuples(histVoteEntries);
+      }
+      const votesAtLargeScale = lunchRuntime.tupleStore.scanRelation(
+        votesSchema.relationId,
+      ).length;
+      markPhase("3b.lunch-seed-10k-votes");
+
+      const seqBeforeRoll10k = lunchRuntime.tupleStore.headSeq();
+      const rollSamples10kMs: number[] = [];
+      let firstRolloverAt10kRowsVisited = 0;
+      for (let i = 0; i < sampleCount; i++) {
+        const t0 = performance.now();
+        const rollRes = host.queryView("lunch-poll", "rankedOptionsView", {
+          viewerDid: ALICE_DEMO_DID,
+          nowMs: day2Ms + i * 86_400_000,
+          timeZone: "UTC",
+        });
+        rollSamples10kMs.push(performance.now() - t0);
+        if (i === 0) {
+          firstRolloverAt10kRowsVisited = rollRes.counters.rowsVisited;
+        }
+      }
+      const walWritesAt10k = lunchRuntime.tupleStore.headSeq() -
+        seqBeforeRoll10k;
+      markPhase("3c.lunch-query-10k-rollover");
+
+      // 4b. Seed chat room up to 10,000 messages and separate first read,
+      // second-viewer first read, cached hit, and read-after-send.
+      seedBatchMessages(100 + sampleCount, 10_000);
+      markPhase("4b.chat-seed-10k");
+
+      const tFirst10k = performance.now();
+      const firstFeed10k = host.queryView("fabrichat", "roomMainMessagesView", {
+        viewerDid: ALICE_DEMO_DID,
+        params: { roomId: "bench-room" },
+      });
+      const firstReadAt10kMs = performance.now() - tFirst10k;
+      if (firstFeed10k.frontierHit) {
+        throw new Error(
+          "Expected firstReadAt10k of roomMainMessagesView to have frontierHit === false",
+        );
+      }
+      const firstReadAt10kRowsVisited = firstFeed10k.counters.rowsVisited;
+
+      const tSecond10k = performance.now();
+      const secondFeed10k = host.queryView(
+        "fabrichat",
+        "roomMainMessagesView",
+        {
+          viewerDid: BOB_DEMO_DID,
+          params: { roomId: "bench-room" },
+        },
+      );
+      const secondViewerFirstReadAt10kMs = performance.now() - tSecond10k;
+      const secondViewerAt10kRowsVisited = secondFeed10k.counters.rowsVisited;
+
+      const cached10kSamples: number[] = [];
+      let cachedReadAt10kRowsVisited = 0;
+      for (let i = 0; i < sampleCount; i++) {
+        const t0 = performance.now();
+        const cachedFeed = host.queryView("fabrichat", "roomMainMessagesView", {
+          viewerDid: ALICE_DEMO_DID,
+          params: { roomId: "bench-room" },
+        });
+        cached10kSamples.push(performance.now() - t0);
+        cachedReadAt10kRowsVisited = cachedFeed.counters.rowsVisited;
+      }
+
+      const readAfterSend10kSamples: number[] = [];
+      let readAfterSendAt10kRowsVisited = 0;
+      let visibleCountAt10k = firstFeed10k.records.length;
+      for (let i = 0; i < sampleCount; i++) {
+        host.dispatchHandler("fabrichat", "sendMessage", {
+          callerDid: ALICE_DEMO_DID,
+          args: {
+            roomId: "bench-room",
+            body: `Live 10k-scale message #${i + 1}.`,
+          },
+        });
+        const t0 = performance.now();
+        const feed = host.queryView("fabrichat", "roomMainMessagesView", {
+          viewerDid: ALICE_DEMO_DID,
+          params: { roomId: "bench-room" },
+        });
+        readAfterSend10kSamples.push(performance.now() - t0);
+        if (feed.frontierHit) {
+          throw new Error(
+            "Expected readAfterSendAt10k of roomMainMessagesView to have frontierHit === false",
+          );
+        }
+        readAfterSendAt10kRowsVisited = feed.counters.rowsVisited;
         visibleCountAt10k = feed.records.length;
       }
 
       const wasmEndMetrics = wasmEngine.memoryMetrics();
-      markPhase("4b.chat-query-10k");
+      markPhase("4c.chat-query-10k");
       const wasmBinaryBytes = wasmEndMetrics.moduleByteLength ??
         Deno.statSync(getCompiledRuntimeWasmPath()).size;
       const totalSqliteDiskBytes = statSqliteDiskBytes(dbPaths.profiles) +
         statSqliteDiskBytes(dbPaths.topics) +
+        statSqliteDiskBytes(dbPaths.topicDetail) +
         statSqliteDiskBytes(dbPaths.lunch) +
-        statSqliteDiskBytes(dbPaths.chat);
+        statSqliteDiskBytes(dbPaths.chat) +
+        statSqliteDiskBytes(dbPaths.chatManager);
 
       return {
         compiler: {
@@ -1239,13 +1694,25 @@ export async function runFaithfulPatternsBenchmark(
           },
           activeBoardOpenK50: {
             windowSize,
-            latencyMs: summarizeMs(boardSamplesMs),
+            firstColdReadMs,
+            firstColdRowsVisited,
+            readAfterWriteMs: summarizeMs(readAfterWriteBoardSamplesMs),
+            readAfterWriteRowsVisited,
+            secondViewerFirstReadMs,
+            secondViewerRowsVisited,
+            repeatedCachedReadMs: summarizeMs(repeatedCachedBoardSamplesMs),
+            repeatedCachedRowsVisited,
+            latencyMs: summarizeMs(readAfterWriteBoardSamplesMs),
           },
           heaviestTopicOpen: {
             topicId: heavyId,
             commentCount: heavyCommentCount,
             linkCount: heavyLinkCount,
-            latencyUs: summarizeUs(heavySamplesUs),
+            firstColdOpenUs: firstColdDetailOpenUs,
+            readAfterWriteOpenUs: summarizeUs(readAfterWriteDetailSamplesUs),
+            repeatedCachedOpenUs: summarizeUs(repeatedCachedDetailSamplesUs),
+            detailOpenUs: summarizeUs(readAfterWriteDetailSamplesUs),
+            latencyUs: summarizeUs(readAfterWriteDetailSamplesUs),
           },
           hubBacklinks: {
             hubTopicId,
@@ -1256,7 +1723,10 @@ export async function runFaithfulPatternsBenchmark(
             charlieTeamEngFailStatus: charlieFail.status,
             charlieSkipAuditEmitted:
               (charlieCleared.skipAuditRecord?.skippedStrataCount ?? 0) >= 1,
-            latencyUs: summarizeUs(hubSamplesUs),
+            firstColdReadUs: firstColdHubUs,
+            readAfterWriteUs: summarizeUs(readAfterWriteHubSamplesUs),
+            repeatedCachedReadUs: summarizeUs(repeatedCachedHubSamplesUs),
+            latencyUs: summarizeUs(readAfterWriteHubSamplesUs),
           },
           liveMutations: {
             firstAllocatedEntityId,
@@ -1268,7 +1738,17 @@ export async function runFaithfulPatternsBenchmark(
               archivedSeedCount,
             topActiveIdUnchanged: topBeforeArchive.length > 0 &&
               topBeforeArchive === topAfterArchive,
+            firstColdBoardAfterMs,
+            firstColdBoardAfterRowsVisited,
+            secondViewerFirstBoardAfterMs,
+            repeatedCachedBoardAfterMs: summarizeMs(
+              repeatedCachedBoardAfterSamplesMs,
+            ),
             boardOpenAfterMs: summarizeMs(boardAfterSamplesMs),
+            firstColdDetailAfterUs,
+            repeatedCachedDetailAfterUs: summarizeUs(
+              repeatedCachedDetailAfterSamplesUs,
+            ),
             detailOpenAfterUs: summarizeUs(detailAfterUs),
           },
         },
@@ -1282,11 +1762,14 @@ export async function runFaithfulPatternsBenchmark(
             waveCount: burstWaveSamples.length,
             totalMs: burstTotalMs,
             perWaveMedianMs: summarizeMs(burstWaveSamples).medianMs,
+            convergedWinnerId,
+            allThreeViewersConverged,
           },
           timezoneRolloverInvariance: {
-            votesAtLargeScale: 10_000,
+            votesAtLargeScale,
             walWritesAt100,
             walWritesAt10k,
+            firstRolloverAt10kRowsVisited,
             rankedEvalAt10kMs: summarizeMs(rollSamples10kMs),
           },
           cfcIntegrity: {
@@ -1311,17 +1794,37 @@ export async function runFaithfulPatternsBenchmark(
             extractedTopicMentionVerified,
             visibleCountAt100,
             visibleCountAt10k,
-            roomOpenAt100Ms: summarizeMs(roomOpen100Samples),
-            roomOpenAt10kMs: summarizeMs(roomOpen10kSamples),
+            firstReadAt100Ms,
+            firstReadAt100RowsVisited,
+            readAfterSendAt100Ms: summarizeMs(readAfterSend100Samples),
+            readAfterSendAt100RowsVisited,
+            firstReadAt10kMs,
+            firstReadAt10kRowsVisited,
+            readAfterSendAt10kMs: summarizeMs(readAfterSend10kSamples),
+            readAfterSendAt10kRowsVisited,
+            secondViewerFirstReadAt10kMs,
+            secondViewerAt10kRowsVisited,
+            cachedReadAt10kMs: summarizeMs(cached10kSamples),
+            cachedReadAt10kRowsVisited,
+            roomOpenAt100Ms: summarizeMs(readAfterSend100Samples),
+            roomOpenAt10kMs: summarizeMs(readAfterSend10kSamples),
           },
         },
         memoryAndDisk: {
           processMemory: captureProcessMemory(),
           wasmBinaryBytes,
           wasmLinearMemoryBytes: wasmEndMetrics.linearMemoryByteLength,
+          wasmColdToWarmGrowthBytes: Math.max(
+            0,
+            warmWasmMemBytes - initialWasmMemBytes,
+          ),
+          wasmSteadyStateGrowthBytes: Math.max(
+            0,
+            wasmEndMetrics.linearMemoryByteLength - warmWasmMemBytes,
+          ),
           wasmLinearMemoryGrowthBytes: Math.max(
             0,
-            wasmEndMetrics.linearMemoryByteLength - wasmSteadyInitBytes,
+            wasmEndMetrics.linearMemoryByteLength - initialWasmMemBytes,
           ),
           totalSqliteDiskBytes,
         },

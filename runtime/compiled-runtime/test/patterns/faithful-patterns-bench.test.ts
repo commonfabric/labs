@@ -272,11 +272,21 @@ describe("faithful-patterns-bench", () => {
         expect(mod.loweredFunctions).toBeGreaterThan(0);
       }
 
+      expect(report.topics.dataset.source).toBe("provided");
       expect(report.topics.dataset.topicCount).toBe(100);
       expect(report.topics.activeBoardOpenK50.windowSize).toBe(50);
+      expect(report.topics.activeBoardOpenK50.firstColdRowsVisited)
+        .toBeGreaterThan(0);
+      expect(report.topics.activeBoardOpenK50.readAfterWriteRowsVisited)
+        .toBeGreaterThan(0);
+      expect(report.topics.activeBoardOpenK50.secondViewerFirstReadMs)
+        .toBeGreaterThan(0);
+      expect(report.topics.activeBoardOpenK50.repeatedCachedRowsVisited)
+        .toBeLessThan(report.topics.activeBoardOpenK50.firstColdRowsVisited);
       expect(report.topics.heaviestTopicOpen.topicId).toBe("top/45");
       expect(report.topics.heaviestTopicOpen.commentCount).toBe(59);
       expect(report.topics.heaviestTopicOpen.linkCount).toBe(11);
+      expect(report.topics.heaviestTopicOpen.detailOpenUs.sampleCount).toBe(3);
       expect(report.topics.hubBacklinks.charlieTeamEngFailStatus).toBe(
         "refused",
       );
@@ -288,8 +298,16 @@ describe("faithful-patterns-bench", () => {
         /^of:fid1:/,
       );
       expect(report.topics.historyInvariance.topActiveIdUnchanged).toBe(true);
+      expect(report.topics.historyInvariance.firstColdBoardAfterRowsVisited)
+        .toBeGreaterThan(0);
+      expect(report.topics.historyInvariance.detailOpenAfterUs.sampleCount)
+        .toBe(3);
 
       expect(report.lunchPoll.burst10x10.waveCount).toBe(100);
+      expect(report.lunchPoll.burst10x10.convergedWinnerId).toBe("opt-1");
+      expect(report.lunchPoll.burst10x10.allThreeViewersConverged).toBe(true);
+      expect(report.lunchPoll.timezoneRolloverInvariance.votesAtLargeScale)
+        .toBe(10_000);
       expect(report.lunchPoll.timezoneRolloverInvariance.walWritesAt100).toBe(
         0,
       );
@@ -329,9 +347,37 @@ describe("faithful-patterns-bench", () => {
       ).toBe(true);
       expect(report.fabriChatAndProfile.fabriChat.visibleCountAt100).toBe(50);
       expect(report.fabriChatAndProfile.fabriChat.visibleCountAt10k).toBe(50);
+      expect(
+        report.fabriChatAndProfile.fabriChat.firstReadAt100RowsVisited,
+      ).toBeGreaterThan(0);
+      expect(
+        report.fabriChatAndProfile.fabriChat.readAfterSendAt100RowsVisited,
+      ).toBeGreaterThan(0);
+      expect(
+        report.fabriChatAndProfile.fabriChat.firstReadAt10kRowsVisited,
+      ).toBeGreaterThan(0);
+      expect(
+        report.fabriChatAndProfile.fabriChat.readAfterSendAt10kRowsVisited,
+      ).toBeGreaterThan(0);
+      expect(
+        report.fabriChatAndProfile.fabriChat.secondViewerFirstReadAt10kMs,
+      ).toBeGreaterThan(0);
+      expect(
+        report.fabriChatAndProfile.fabriChat.cachedReadAt10kRowsVisited,
+      ).toBeLessThan(
+        report.fabriChatAndProfile.fabriChat.firstReadAt10kRowsVisited,
+      );
 
       expect(report.memoryAndDisk.wasmBinaryBytes).toBeLessThan(131_072);
-      expect(report.memoryAndDisk.wasmLinearMemoryGrowthBytes).toBe(0);
+      expect(report.memoryAndDisk.wasmColdToWarmGrowthBytes)
+        .toBeLessThanOrEqual(
+          1_048_576,
+        );
+      expect(report.memoryAndDisk.wasmSteadyStateGrowthBytes).toBe(0);
+      expect(report.memoryAndDisk.wasmLinearMemoryGrowthBytes).toBe(
+        report.memoryAndDisk.wasmColdToWarmGrowthBytes +
+          report.memoryAndDisk.wasmSteadyStateGrowthBytes,
+      );
       expect(report.memoryAndDisk.totalSqliteDiskBytes).toBeGreaterThan(0);
     });
   });

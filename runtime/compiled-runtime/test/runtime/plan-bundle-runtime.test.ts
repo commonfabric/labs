@@ -7,6 +7,7 @@ import {
   PUBLIC_CONF_ID,
   SplitCfcEngine,
 } from "../../src/cfc/mod.ts";
+import { compilePatternSource } from "../../src/compiler/mod.ts";
 import { DemandIvmEngine, InMemoryTupleStore } from "../../src/ivm/mod.ts";
 import {
   computeTimeZoneOffsetMinutes,
@@ -116,7 +117,8 @@ function buildProfileBundle(): PlanBundle {
       { op: "const_utf8", dst: 2, value: "" },
       { op: "const_utf8", dst: 3, value: "" },
       { op: "tuple_exists", dst: 4, relationId: 1, keyReg: 0 },
-      { op: "branch_if_not", condReg: 4, targetPc: 9 },
+      { op: "pc_push", condReg: 4 },
+      { op: "branch_if_not", condReg: 4, targetPc: 10 },
       { op: "read_tuple", dst: 5, relationId: 1, keyReg: 0 },
       {
         op: "tuple_get",
@@ -132,14 +134,19 @@ function buildProfileBundle(): PlanBundle {
         slotId: 3,
         expectedType: "utf8",
       },
+      { op: "pc_pop" },
       { op: "arg_is_null", dst: 6, argIndex: 2 },
       { op: "not_bool", dst: 7, src: 6 },
-      { op: "branch_if_not", condReg: 7, targetPc: 13 },
+      { op: "pc_push", condReg: 7 },
+      { op: "branch_if_not", condReg: 7, targetPc: 16 },
       { op: "load_arg", dst: 2, argIndex: 2, expectedType: "utf8" },
+      { op: "pc_pop" },
       { op: "arg_is_null", dst: 8, argIndex: 3 },
       { op: "not_bool", dst: 9, src: 8 },
-      { op: "branch_if_not", condReg: 9, targetPc: 17 },
+      { op: "pc_push", condReg: 9 },
+      { op: "branch_if_not", condReg: 9, targetPc: 22 },
       { op: "load_arg", dst: 3, argIndex: 3, expectedType: "utf8" },
+      { op: "pc_pop" },
       {
         op: "write_tuple",
         relationId: 1,
@@ -2288,6 +2295,557 @@ describe("PlanBundleRuntime", () => {
             message: expect.any(String),
           },
         ]);
+      });
+
+      it("invalidates views whose WASM filter kernel reads an indirect relation (`RoomMembers`) when the scanned relation (`Rooms`) has zero delta rows", async () => {
+        const source = `
+          import {
+            defineHandler,
+            defineRelation,
+            defineView,
+            scan,
+          } from "../src/stdlib/pattern-dsl.ts";
+
+          const Rooms = defineRelation("rooms", {
+            relationId: 1,
+            primaryKey: "roomId",
+            skipPolicy: "audited",
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              roomId: "utf8",
+              title: "utf8",
+              isJoinable: "bool",
+            },
+          });
+
+          const RoomMembers = defineRelation("roomMembers", {
+            relationId: 2,
+            primaryKey: "memberKey",
+            skipPolicy: "audited",
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              memberKey: "utf8",
+              roomId: "utf8",
+              memberDid: "utf8",
+            },
+          });
+
+          export const createRoom = defineHandler(
+            "createRoom",
+            {
+              params: [
+                { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+                { name: "roomId", kind: "utf8" },
+                { name: "title", kind: "utf8" },
+                { name: "isJoinable", kind: "bool" },
+              ],
+              returnType: "utf8",
+            },
+            ({ callerDid, roomId, title, isJoinable }) => {
+              Rooms.set(roomId, { roomId, title, isJoinable });
+              const key = roomId + ":" + callerDid;
+              RoomMembers.set(key, {
+                memberKey: key,
+                roomId,
+                memberDid: callerDid,
+              });
+              return roomId;
+            },
+          );
+
+          export const addMember = defineHandler(
+            "addMember",
+            {
+              params: [
+                { name: "roomId", kind: "utf8" },
+                { name: "memberDid", kind: "utf8" },
+              ],
+              returnType: "utf8",
+            },
+            ({ roomId, memberDid }) => {
+              const key = roomId + ":" + memberDid;
+              RoomMembers.set(key, {
+                memberKey: key,
+                roomId,
+                memberDid,
+              });
+              return key;
+            },
+          );
+
+          export const visibleRooms = defineView(
+            "visibleRooms",
+            {
+              params: [
+                { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+              ],
+            },
+            (env) =>
+              scan(Rooms)
+                .filter((r) =>
+                  r.isJoinable || RoomMembers.has(r.roomId + ":" + env.viewerDid)
+                )
+                .topK("roomId", "asc", 20),
+          );
+        `;
+
+        const bundle = compilePatternSource({
+          file: "patterns/indirect-read-room.ts",
+          sourceText: source,
+        });
+        const runtime = await PlanBundleRuntime.create({ bundle });
+        try {
+          runtime.acquireViewLease("visibleRooms");
+          runtime.dispatchHandler("createRoom", {
+            callerDid: ALICE_DID,
+            args: {
+              roomId: "room-secret",
+              title: "Invite-Only Ops",
+              isJoinable: false,
+            },
+          });
+
+          const bobBefore = runtime.queryView("visibleRooms", {
+            viewerDid: BOB_DID,
+          });
+          expect(bobBefore.status).toBe("ok");
+          expect(bobBefore.records).toEqual([]);
+
+          // Mutate ONLY `RoomMembers` (`Rooms` receives zero deltas at seq = 2).
+          runtime.dispatchHandler("addMember", {
+            callerDid: ALICE_DID,
+            args: { roomId: "room-secret", memberDid: BOB_DID },
+          });
+
+          const bobAfter = runtime.queryView("visibleRooms", {
+            viewerDid: BOB_DID,
+          });
+          expect(bobAfter.status).toBe("ok");
+          expect(bobAfter.records.map((r) => r.roomId)).toEqual([
+            "room-secret",
+          ]);
+        } finally {
+          runtime.close();
+        }
+      });
+
+      it("persists monotonic event nonces and dynamically joined `ConfClassId` catalogs across SQLite restarts", async () => {
+        const source = `
+          import {
+            capHandleId,
+            defineConfClass,
+            defineHandler,
+            defineRelation,
+            defineView,
+            mintCap,
+            scan,
+          } from "../src/stdlib/pattern-dsl.ts";
+
+          export const CONF_ALPHA = defineConfClass(1, ["team:alpha"]);
+          export const CONF_BETA = defineConfClass(2, ["team:beta"]);
+
+          const Items = defineRelation("items", {
+            relationId: 1,
+            primaryKey: "itemId",
+            skipPolicy: "audited",
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              itemId: "utf8",
+              title: "utf8",
+            },
+          });
+
+          const AlphaGate = defineRelation("alphaGate", {
+            relationId: 2,
+            primaryKey: "k",
+            skipPolicy: "audited",
+            sharedPartitionMaxExistenceConfId: 0,
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              k: "utf8",
+              secretA: { kind: "utf8", declaredConfId: CONF_ALPHA },
+            },
+          });
+
+          const BetaGate = defineRelation("betaGate", {
+            relationId: 3,
+            primaryKey: "k",
+            skipPolicy: "audited",
+            sharedPartitionMaxExistenceConfId: 0,
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              k: "utf8",
+              secretB: { kind: "utf8", declaredConfId: CONF_BETA },
+            },
+          });
+
+          const Combined = defineRelation("combined", {
+            relationId: 4,
+            primaryKey: "docId",
+            skipPolicy: "audited",
+            recipientColumn: "recipient",
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              docId: "utf8",
+              recipient: "utf8",
+              mergedSecret: "utf8",
+            },
+          });
+
+          export const createMintedItem = defineHandler(
+            "createMintedItem",
+            {
+              params: [
+                { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
+                { name: "title", kind: "utf8" },
+              ],
+              returnType: "utf8",
+            },
+            ({ spaceDid, title }) => {
+              const id = capHandleId(mintCap(spaceDid, "topic-entity", "read"));
+              Items.set(id, { itemId: id, title });
+              return id;
+            },
+          );
+
+          export const writeJoinedSecret = defineHandler(
+            "writeJoinedSecret",
+            {
+              params: [
+                { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+                { name: "docId", kind: "utf8" },
+              ],
+              returnType: "utf8",
+            },
+            ({ callerDid, docId }) => {
+              const a = AlphaGate.get("g1").secretA;
+              const b = BetaGate.get("g1").secretB;
+              const joined = a + "+" + b;
+              Combined.set(docId, {
+                docId,
+                recipient: callerDid,
+                mergedSecret: joined,
+              });
+              return docId;
+            },
+          );
+
+          export const allItems = defineView("allItems", scan(Items));
+          export const allCombined = defineView("allCombined", scan(Combined));
+        `;
+
+        const bundle = compilePatternSource({
+          file: "patterns/restart-persistence.ts",
+          sourceText: source,
+        });
+        const tempDir = await Deno.makeTempDir({
+          prefix: "cf-restart-persist-",
+        });
+        const dbPath = join(tempDir, "space.sqlite");
+
+        try {
+          let id1 = "";
+          const rt1 = await PlanBundleRuntime.create({
+            bundle,
+            spaceDid: "did:key:space:restart-test",
+            dbPath,
+          });
+          try {
+            const r1 = rt1.dispatchHandler("createMintedItem", {
+              callerDid: ALICE_DID,
+              args: { title: "First Item Before Restart" },
+            });
+            id1 = String(r1.returnValue);
+            expect(id1).toMatch(/^of:fid1:/);
+
+            rt1.seedTuples([
+              {
+                relation: "alphaGate",
+                primaryKey: "g1",
+                values: ["g1", "alpha-payload"],
+                actorDid: ALICE_DID,
+              },
+              {
+                relation: "betaGate",
+                primaryKey: "g1",
+                values: ["g1", "beta-payload"],
+                actorDid: ALICE_DID,
+              },
+            ]);
+            rt1.dispatchHandler("writeJoinedSecret", {
+              callerDid: ALICE_DID,
+              callerClearanceAtoms: ["team:alpha", "team:beta"],
+              args: { docId: "doc-ab" },
+            });
+
+            const preCleared = rt1.queryView("allCombined", {
+              viewerDid: ALICE_DID,
+              viewerClearanceAtoms: ["team:alpha", "team:beta"],
+            });
+            expect(preCleared.status).toBe("ok");
+            expect(preCleared.records).toEqual([
+              {
+                docId: "doc-ab",
+                recipient: ALICE_DID,
+                mergedSecret: "alpha-payload+beta-payload",
+              },
+            ]);
+          } finally {
+            rt1.close();
+          }
+
+          // Reopen a fresh PlanBundleRuntime on the same SQLite database file.
+          const rt2 = await PlanBundleRuntime.create({
+            bundle,
+            spaceDid: "did:key:space:restart-test",
+            dbPath,
+          });
+          try {
+            const r2 = rt2.dispatchHandler("createMintedItem", {
+              callerDid: ALICE_DID,
+              args: { title: "Second Item After Restart" },
+            });
+            const id2 = String(r2.returnValue);
+            expect(id2).toMatch(/^of:fid1:/);
+            expect(id2).not.toBe(id1);
+
+            const itemsView = rt2.queryView("allItems", {
+              viewerDid: ALICE_DID,
+            });
+            expect(itemsView.status).toBe("ok");
+            expect(itemsView.records.length).toBe(2);
+            expect(
+              itemsView.records.map((r) => r.title).sort(),
+            ).toEqual([
+              "First Item Before Restart",
+              "Second Item After Restart",
+            ]);
+
+            // Dynamically joined `CONF_ALPHA ∧ CONF_BETA` class ID (`3`) remains
+            // readable by a reader cleared for both and refused for partial clearance.
+            const postBoth = rt2.queryView("allCombined", {
+              viewerDid: ALICE_DID,
+              viewerClearanceAtoms: ["team:alpha", "team:beta"],
+            });
+            expect(postBoth.status).toBe("ok");
+            expect(postBoth.records).toEqual([
+              {
+                docId: "doc-ab",
+                recipient: ALICE_DID,
+                mergedSecret: "alpha-payload+beta-payload",
+              },
+            ]);
+
+            const postAlphaOnly = rt2.queryView("allCombined", {
+              viewerDid: ALICE_DID,
+              viewerClearanceAtoms: ["team:alpha"],
+            });
+            expect(postAlphaOnly.status).toBe("refused");
+          } finally {
+            rt2.close();
+          }
+        } finally {
+          await Deno.remove(tempDir, { recursive: true });
+        }
+      });
+
+      it("enforces Two-World Implicit-Flow Noninterference across direct reads, early returns, single-arm local mutations, and confidential assertions", async () => {
+        const source = `
+          import {
+            assert,
+            defineConfClass,
+            defineHandler,
+            defineRelation,
+          } from "../src/stdlib/pattern-dsl.ts";
+
+          export const SECRET_CONF = defineConfClass(1, ["clearance:secret"]);
+
+          const Secrets = defineRelation("secrets", {
+            relationId: 1,
+            primaryKey: "id",
+            skipPolicy: "audited",
+            sharedPartitionMaxExistenceConfId: SECRET_CONF,
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              id: "utf8",
+              body: { kind: "utf8", declaredConfId: SECRET_CONF },
+            },
+          });
+
+          export const directRead = defineHandler(
+            "directRead",
+            {
+              params: [{ name: "id", kind: "utf8" }],
+              returnType: "utf8",
+            },
+            ({ id }) => {
+              const row = Secrets.get(id);
+              return row.body;
+            },
+          );
+
+          export const earlyReturnGuess = defineHandler(
+            "earlyReturnGuess",
+            {
+              params: [
+                { name: "id", kind: "utf8" },
+                { name: "guess", kind: "utf8" },
+              ],
+              returnType: "utf8",
+            },
+            ({ id, guess }) => {
+              const row = Secrets.get(id);
+              if (row.body === guess) {
+                return "yes";
+              }
+              return "no";
+            },
+          );
+
+          export const singleArmGuess = defineHandler(
+            "singleArmGuess",
+            {
+              params: [
+                { name: "id", kind: "utf8" },
+                { name: "guess", kind: "utf8" },
+              ],
+              returnType: "utf8",
+            },
+            ({ id, guess }) => {
+              const row = Secrets.get(id);
+              let out = "no";
+              if (row.body === guess) {
+                out = "yes";
+              }
+              return out;
+            },
+          );
+
+          export const assertGuess = defineHandler(
+            "assertGuess",
+            {
+              params: [
+                { name: "id", kind: "utf8" },
+                { name: "guess", kind: "utf8" },
+              ],
+              returnType: "utf8",
+            },
+            ({ id, guess }) => {
+              const row = Secrets.get(id);
+              assert(row.body === guess, "GUESS_WRONG", "Guess mismatch");
+              return "done";
+            },
+          );
+        `;
+
+        const bundle = compilePatternSource({
+          file: "patterns/two-world-noninterference.ts",
+          sourceText: source,
+        });
+        const runtime = await PlanBundleRuntime.create({ bundle });
+        try {
+          runtime.seedTuples([
+            {
+              relation: "secrets",
+              primaryKey: "s1",
+              values: ["s1", "correct-horse"],
+              actorDid: ALICE_DID,
+              confId: 1,
+            },
+          ]);
+
+          // Cleared caller receives exact distinct outcomes.
+          expect(
+            runtime.dispatchHandler("directRead", {
+              callerDid: ALICE_DID,
+              callerClearanceAtoms: ["clearance:secret"],
+              args: { id: "s1" },
+            }).returnValue,
+          ).toBe("correct-horse");
+          expect(
+            runtime.dispatchHandler("earlyReturnGuess", {
+              callerDid: ALICE_DID,
+              callerClearanceAtoms: ["clearance:secret"],
+              args: { id: "s1", guess: "wrong" },
+            }).returnValue,
+          ).toBe("no");
+          expect(
+            runtime.dispatchHandler("earlyReturnGuess", {
+              callerDid: ALICE_DID,
+              callerClearanceAtoms: ["clearance:secret"],
+              args: { id: "s1", guess: "correct-horse" },
+            }).returnValue,
+          ).toBe("yes");
+          expect(
+            runtime.dispatchHandler("singleArmGuess", {
+              callerDid: ALICE_DID,
+              callerClearanceAtoms: ["clearance:secret"],
+              args: { id: "s1", guess: "wrong" },
+            }).returnValue,
+          ).toBe("no");
+          expect(
+            runtime.dispatchHandler("singleArmGuess", {
+              callerDid: ALICE_DID,
+              callerClearanceAtoms: ["clearance:secret"],
+              args: { id: "s1", guess: "correct-horse" },
+            }).returnValue,
+          ).toBe("yes");
+          expect(
+            runtime.dispatchHandler("assertGuess", {
+              callerDid: ALICE_DID,
+              callerClearanceAtoms: ["clearance:secret"],
+              args: { id: "s1", guess: "correct-horse" },
+            }).returnValue,
+          ).toBe("done");
+
+          // Uncleared caller observes identical refusal and zero counter mutation
+          // across wrong vs right guesses for every handler.
+          const observeUncleared = (
+            handlerName: string,
+            args: Record<string, string>,
+          ) => {
+            const counters = createWorkCounters();
+            let errorMessage = "";
+            try {
+              runtime.dispatchHandler(handlerName, {
+                callerDid: BOB_DID,
+                args,
+                counters,
+              });
+            } catch (err) {
+              errorMessage = err instanceof Error ? err.message : String(err);
+            }
+            return { errorMessage, counters };
+          };
+
+          const directObs = observeUncleared("directRead", { id: "s1" });
+          expect(directObs.errorMessage).toContain(
+            "CFC_CONFIDENTIAL_TURN_REFUSED",
+          );
+
+          for (
+            const handlerName of [
+              "earlyReturnGuess",
+              "singleArmGuess",
+              "assertGuess",
+            ]
+          ) {
+            const wrongObs = observeUncleared(handlerName, {
+              id: "s1",
+              guess: "wrong-guess",
+            });
+            const rightObs = observeUncleared(handlerName, {
+              id: "s1",
+              guess: "correct-horse",
+            });
+            expect(wrongObs.errorMessage).toContain(
+              "CFC_CONFIDENTIAL_TURN_REFUSED",
+            );
+            expect(rightObs).toEqual(wrongObs);
+          }
+        } finally {
+          runtime.close();
+        }
       });
     });
   });

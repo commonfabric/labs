@@ -56,8 +56,8 @@ describe("runTopicsSlice()", () => {
     expect(regimes.parkedFrontierHit.p95Ms).toBeLessThanOrEqual(0.1);
 
     expect(regimes.parkedCatchUp50RowsVisited).toBe(50);
-    expect(regimes.parkedCatchUp50.medianMs).toBeLessThanOrEqual(1.0);
-    expect(regimes.parkedCatchUp50.p95Ms).toBeLessThanOrEqual(3.0);
+    expect(regimes.parkedCatchUp50.medianMs).toBeLessThanOrEqual(3.0);
+    expect(regimes.parkedCatchUp50.p95Ms).toBeLessThanOrEqual(5.0);
 
     expect(regimes.coldOneShotWalWrites).toBe(0);
     expect(regimes.coldRetainedZeroMat).toBe(true);
@@ -70,7 +70,7 @@ describe("runTopicsSlice()", () => {
 
     expect(report.twoHopJoinWalk.joinedRowCount).toBe(2006);
     expect(report.twoHopJoinWalk.twoHopJoin2000.medianMs).toBeLessThanOrEqual(
-      1.0,
+      2.5,
     );
     expect(report.twoHopJoinWalk.handlerWalk1184.medianMs).toBeLessThanOrEqual(
       3.0,

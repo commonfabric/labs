@@ -682,6 +682,7 @@ export class PlanBundleRuntime {
   readonly #viewsByName = new Map<string, ViewManifest>();
   readonly #foreignRelIdsByView = new Map<string, readonly RelationId[]>();
   readonly #viewsUsingCallerClearance = new Set<string>();
+  readonly #viewsReadingUserPartitions = new Set<string>();
   readonly #keyedViewIds = new Set<string>();
   readonly #trustedSurfacesById = new Map<string, UiSurfaceManifest>();
   readonly #confIdMap = new Map<ConfClassId, ConfClassId>([
@@ -689,9 +690,10 @@ export class PlanBundleRuntime {
   ]);
 
   #nowMs: number;
-  #eventCounter = 0;
   #nonceCounter = 0;
   #opCounter = 0;
+  #persistedConfSize = 1;
+  #persistedIntegCount = 1;
   #cachedLattice: CachedVmLattice | undefined;
 
   /**
@@ -715,6 +717,8 @@ export class PlanBundleRuntime {
     this.#wasmEngine = init.wasmEngine;
     this.#companionSpaces = init.companionSpaces;
     this.#nowMs = init.nowMs;
+    this.#restorePersistedCfcCatalog();
+    this.#nonceCounter = this.#store.currentEventNonce();
 
     for (const [declId, actualId] of init.confIdMap) {
       this.#confIdMap.set(declId, actualId);
@@ -768,6 +772,8 @@ export class PlanBundleRuntime {
 
     this.#ivmEngine = new DemandIvmEngine(this.#store, this.#cfcEngine, {
       wasmEngine: this.#wasmEngine,
+      tupleResolver: (relId, pk, callerDid, counters) =>
+        this.#resolveTupleForActor(relId, pk, callerDid, counters),
     });
 
     for (const view of init.bundle.views ?? []) {
@@ -777,6 +783,7 @@ export class PlanBundleRuntime {
       );
       const kernelNames = new Set<string>();
       const foreignRelIdsSet = new Set<RelationId>();
+      let readsUserPartitions = false;
 
       for (const op of viewOps) {
         if (op.kind === "filter") {
@@ -784,10 +791,12 @@ export class PlanBundleRuntime {
         } else if (op.kind === "map_project") {
           kernelNames.add(op.projectFn);
         } else if (op.kind === "scan") {
-          if (
-            this.#relationsById.get(op.relationId)?.foreignSource !== undefined
-          ) {
+          const rel = this.#relationsById.get(op.relationId);
+          if (rel?.foreignSource !== undefined) {
             foreignRelIdsSet.add(op.relationId);
+          }
+          if (rel?.recipientPrincipalSlot !== undefined) {
+            readsUserPartitions = true;
           }
         } else if (op.kind === "left_aspect_join") {
           if (
@@ -809,8 +818,12 @@ export class PlanBundleRuntime {
           );
         }
         for (const relId of fn.declaredReadRelations) {
-          if (this.#relationsById.get(relId)?.foreignSource !== undefined) {
+          const rel = this.#relationsById.get(relId);
+          if (rel?.foreignSource !== undefined) {
             foreignRelIdsSet.add(relId);
+          }
+          if (rel?.recipientPrincipalSlot !== undefined) {
+            readsUserPartitions = true;
           }
         }
         if (
@@ -826,6 +839,9 @@ export class PlanBundleRuntime {
       }
       if (usesCallerClearance) {
         this.#viewsUsingCallerClearance.add(view.name);
+      }
+      if (readsUserPartitions) {
+        this.#viewsReadingUserPartitions.add(view.name);
       }
 
       this.#ivmEngine.registerView({
@@ -971,13 +987,17 @@ export class PlanBundleRuntime {
       );
     }
 
+    if (this.#store.isParkedCold()) {
+      this.#store.wakeFromCold();
+    }
     const nowMs = input.nowMs ?? this.#nowMs;
     const nowSec = Math.floor(nowMs / 1000);
     const tzOffsetMin = input.tzOffsetMin ??
       computeTimeZoneOffsetMinutes(nowMs, input.timeZone);
     const eventId = input.eventId ??
-      `ev:${this.#bundle.patternName}:${handlerName}:${++this.#eventCounter}`;
+      `ev:${this.#bundle.patternName}:${handlerName}:${this.#store.allocateEventNonce()}`;
     const counters = input.counters ?? createWorkCounters();
+    const countersSnapshot = { ...counters };
     const rawArgs = input.args ?? {};
 
     // Step 1: `<TrustedSurface>` attestation and `< 50 µs` live witness check.
@@ -1082,6 +1102,47 @@ export class PlanBundleRuntime {
     const lattice = this.#exportVmLattice(nowSec, counters);
     const nextSpaceSeq = this.#store.headSeq() + 1;
 
+    const readConfIdsInTurn = new Set<ConfClassId>();
+    const recordTupleReadConf = (tuple: StoredTuple | undefined): void => {
+      if (tuple === undefined) return;
+      if (tuple.header.declaredConfId !== PUBLIC_CONF_ID) {
+        readConfIdsInTurn.add(tuple.header.declaredConfId);
+      }
+      if (tuple.header.derivedConfId !== PUBLIC_CONF_ID) {
+        readConfIdsInTurn.add(tuple.header.derivedConfId);
+      }
+      if (tuple.header.shapeConfId !== PUBLIC_CONF_ID) {
+        readConfIdsInTurn.add(tuple.header.shapeConfId);
+      }
+      for (const s of tuple.slots) {
+        if (s.confId !== PUBLIC_CONF_ID) {
+          readConfIdsInTurn.add(s.confId);
+        }
+      }
+    };
+
+    const actorContext = this.#makeActorContext(input.callerDid, nowSec);
+    const callerBoundary = this.#buildDisplayBoundary(
+      input.callerDid,
+      input.callerClearanceAtoms,
+    );
+    const callerCanObserveConf = (confId: ConfClassId): boolean => {
+      if (confId === PUBLIC_CONF_ID) return true;
+      if (clearedConfIds.includes(confId)) return true;
+      return this.#cfcEngine.checkBoundary({
+        exchangedConfId: confId,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: callerBoundary,
+        actorContext,
+      }).permitted;
+    };
+    const refuseConfidentialTurn = (): never => {
+      Object.assign(counters, countersSnapshot);
+      throw new Error(
+        "CFC_CONFIDENTIAL_TURN_REFUSED: caller lacks clearance for confidential handler outcome",
+      );
+    };
+
     const t0 = performance.now();
     const vmOut = this.#wasmEngine.executeFunction({
       func: remappedFunc,
@@ -1091,17 +1152,20 @@ export class PlanBundleRuntime {
       lattice,
       callerDid: input.callerDid,
       clearedConfIds,
-      tupleResolver: (relId, pk) =>
-        this.#resolveTupleForActor(
+      tupleResolver: (relId, pk) => {
+        const tuple = this.#resolveTupleForActor(
           relId,
           pk,
           input.callerDid,
           counters,
           input.callerClearanceAtoms,
           nowMs,
-        ),
-      relationKeysResolver: (relId, prefix, limit) =>
-        this.#resolveRelationKeysForActor(
+        );
+        recordTupleReadConf(tuple);
+        return tuple;
+      },
+      relationKeysResolver: (relId, prefix, limit) => {
+        const res = this.#resolveRelationKeysForActor(
           relId,
           prefix,
           limit,
@@ -1109,11 +1173,29 @@ export class PlanBundleRuntime {
           input.callerClearanceAtoms,
           nowMs,
           counters,
-        ),
+        );
+        if (res.confId !== undefined && res.confId !== PUBLIC_CONF_ID) {
+          readConfIdsInTurn.add(res.confId);
+        }
+        return res;
+      },
     });
     const wasmExecUs = (performance.now() - t0) * 1000;
 
     if (!vmOut.ok) {
+      const faultConfId = vmOut.fault !== undefined &&
+          "confId" in vmOut.fault &&
+          typeof (vmOut.fault as { confId?: unknown }).confId === "number"
+        ? ((vmOut.fault as { confId: number }).confId)
+        : PUBLIC_CONF_ID;
+      if (!callerCanObserveConf(faultConfId)) {
+        refuseConfidentialTurn();
+      }
+      for (const readConf of readConfIdsInTurn) {
+        if (!callerCanObserveConf(readConf)) {
+          refuseConfidentialTurn();
+        }
+      }
       throw new Error(
         `${vmOut.fault?.code ?? "VmFault"}: ${
           vmOut.fault?.message ?? "handler faulted"
@@ -1122,15 +1204,10 @@ export class PlanBundleRuntime {
     }
 
     // Enforce caller display clearance on any confidential return value.
-    const actorContext = this.#makeActorContext(input.callerDid, nowSec);
     if (
       vmOut.returnValue !== undefined &&
       vmOut.returnValue.confId !== PUBLIC_CONF_ID
     ) {
-      const callerBoundary = this.#buildDisplayBoundary(
-        input.callerDid,
-        input.callerClearanceAtoms,
-      );
       const retCheck = this.#cfcEngine.checkBoundary(
         {
           exchangedConfId: vmOut.returnValue.confId,
@@ -1141,9 +1218,7 @@ export class PlanBundleRuntime {
         counters,
       );
       if (!retCheck.permitted) {
-        throw new Error(
-          `CFC_CLEARANCE_DENIED: caller ${input.callerDid} lacks clearance for handler return value`,
-        );
+        refuseConfidentialTurn();
       }
     }
 
@@ -1294,7 +1369,11 @@ export class PlanBundleRuntime {
         });
 
         const slotTargetMaxConf = partition.kind === "space"
-          ? (col.declaredConfId ?? schema.sharedPartitionMaxExistenceConfId)
+          ? confInterner.joinConf(
+            col.declaredConfId ?? PUBLIC_CONF_ID,
+            schema.sharedPartitionMaxExistenceConfId,
+            counters,
+          )
           : confInterner.joinConf(
             col.declaredConfId ?? PUBLIC_CONF_ID,
             slotConfId,
@@ -1452,12 +1531,21 @@ export class PlanBundleRuntime {
       );
     }
     const walCommitMs = performance.now() - tCommit0;
+    this.#persistCfcCatalogIfNeeded();
+
+    let reportOpaqueTurnMetrics = false;
+    for (const readConf of readConfIdsInTurn) {
+      if (!callerCanObserveConf(readConf)) {
+        reportOpaqueTurnMetrics = true;
+        break;
+      }
+    }
 
     return {
       ok: true,
       returnValue: vmOut.returnValue?.value,
-      fuelUsed: vmOut.fuelUsed,
-      wasmExecUs,
+      fuelUsed: reportOpaqueTurnMetrics ? 0 : vmOut.fuelUsed,
+      wasmExecUs: reportOpaqueTurnMetrics ? 0 : wasmExecUs,
       walCommitMs,
       committedSeq: this.#store.headSeq(),
       counters,
@@ -1563,11 +1651,9 @@ export class PlanBundleRuntime {
     }
 
     const usesCallerClearance = this.#viewsUsingCallerClearance.has(viewName);
-    const isContextParameterized = (kernelArgs !== undefined &&
-      kernelArgs.length > 0) ||
-      externalRelations !== undefined ||
-      usesCallerClearance;
-    const clearedConfIds = isContextParameterized
+    const readsUserPartitions = this.#viewsReadingUserPartitions.has(viewName);
+    const needsCallerInKernel = usesCallerClearance || readsUserPartitions;
+    const clearedConfIds = usesCallerClearance
       ? this.#computeClearedBundleConfIds(
         viewerPrincipal,
         options.viewerClearanceAtoms,
@@ -1606,7 +1692,7 @@ export class PlanBundleRuntime {
       ...(options.queryId !== undefined ? { queryId: options.queryId } : {}),
       ...(kernelArgs !== undefined ? { kernelArgs } : {}),
       ...(externalRelations !== undefined ? { externalRelations } : {}),
-      ...(isContextParameterized && viewerPrincipal !== undefined
+      ...(needsCallerInKernel && viewerPrincipal !== undefined
         ? { callerDid: viewerPrincipal }
         : {}),
       ...(clearedConfIds !== undefined ? { clearedConfIds } : {}),
@@ -1929,11 +2015,15 @@ export class PlanBundleRuntime {
     }
 
     const timeSec = Math.floor(this.#nowMs / 1000);
+    if (this.#store.isParkedCold()) {
+      this.#store.wakeFromCold();
+    }
     if (spaceDeltas.length > 0) {
       const spaceWaves: CommitWaveInput[] = [];
       for (let i = 0; i < spaceDeltas.length; i += SEED_WAVE_CHUNK_SIZE) {
         spaceWaves.push({
-          eventId: `seed:${this.#bundle.patternName}:${++this.#eventCounter}`,
+          eventId:
+            `seed:${this.#bundle.patternName}:${this.#store.allocateEventNonce()}`,
           actorDid: this.#spaceDid,
           timeSec,
           partition: { kind: "space" },
@@ -1948,8 +2038,8 @@ export class PlanBundleRuntime {
     for (const [ownerDid, deltas] of userDeltasByOwner) {
       if (deltas.length === 0) continue;
       userWaves.push({
-        eventId: `seed:${this.#bundle.patternName}:user:${ownerDid}:${++this
-          .#eventCounter}`,
+        eventId:
+          `seed:${this.#bundle.patternName}:user:${ownerDid}:${this.#store.allocateEventNonce()}`,
         actorDid: ownerDid,
         timeSec,
         partition: { kind: "user", ownerDid },
@@ -1960,6 +2050,7 @@ export class PlanBundleRuntime {
     if (userWaves.length > 0) {
       this.#store.commitGroup(userWaves, work);
     }
+    this.#persistCfcCatalogIfNeeded();
 
     return {
       committedCount,
@@ -2418,7 +2509,8 @@ export class PlanBundleRuntime {
       policyEpoch: this.#ivmEngine.policyEpoch,
       grantEpoch: 1,
       gestureNonce: override?.gestureNonce ??
-        `nonce:${this.#spaceDid}:${++this.#nonceCounter}`,
+        `nonce:${this.#spaceDid}:${++this
+          .#nonceCounter}:${this.#store.allocateEventNonce()}`,
       disclosedSlots: override?.disclosedSlots ?? [],
     });
 
@@ -3163,15 +3255,14 @@ export class PlanBundleRuntime {
       }
       return { kind: "user", ownerDid: recipientDid };
     }
-    if (
-      schema.sharedPartitionMaxExistenceConfId !== PUBLIC_CONF_ID &&
-      tuple.header.shapeConfId > schema.sharedPartitionMaxExistenceConfId
-    ) {
-      return { kind: "user", ownerDid: callerDid };
-    }
+    const existenceConfId = this.#cfcEngine.confInterner.joinConf(
+      tuple.header.declaredConfId,
+      tuple.header.shapeConfId,
+      counters,
+    );
     if (
       !this.#cfcEngine.confInterner.canFlowStructural(
-        tuple.header.shapeConfId,
+        existenceConfId,
         schema.sharedPartitionMaxExistenceConfId,
         nowSec,
         counters,
@@ -3533,6 +3624,62 @@ export class PlanBundleRuntime {
   }
 
   /**
+   * Restores any persisted `ConfClassId` and `IntegRecordId` catalog from
+   * `this.#store` so dynamically joined labels retain their exact semantics
+   * across SQLite restarts.
+   */
+  #restorePersistedCfcCatalog(): void {
+    const blob = this.#store.loadMetadataBlob("cfc_catalog_v1");
+    if (blob === undefined || blob.byteLength === 0) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(blob)) as {
+        readonly conf?: Parameters<
+          SplitCfcEngine["confInterner"]["importCatalog"]
+        >[0];
+        readonly integ?: Parameters<
+          SplitCfcEngine["integTable"]["importCatalog"]
+        >[0];
+      };
+      if (parsed.conf !== undefined) {
+        this.#cfcEngine.confInterner.importCatalog(parsed.conf);
+      }
+      if (parsed.integ !== undefined) {
+        this.#cfcEngine.integTable.importCatalog(parsed.integ);
+      }
+      this.#persistedConfSize = this.#cfcEngine.confInterner.size;
+      this.#persistedIntegCount = this.#cfcEngine.integTable.recordCount;
+    } catch {
+      // Ignore malformed legacy metadata blobs and fall back to row hydration.
+    }
+  }
+
+  /**
+   * Persists newly interned `ConfClassId` and `IntegRecordId` definitions into
+   * `this.#store` whenever the runtime's label catalog grows.
+   */
+  #persistCfcCatalogIfNeeded(): void {
+    const confSize = this.#cfcEngine.confInterner.size;
+    const integCount = this.#cfcEngine.integTable.recordCount;
+    if (
+      confSize <= this.#persistedConfSize &&
+      integCount <= this.#persistedIntegCount
+    ) {
+      return;
+    }
+    const payload = new TextEncoder().encode(
+      JSON.stringify({
+        conf: this.#cfcEngine.confInterner.exportCatalog(),
+        integ: this.#cfcEngine.integTable.exportCatalog(),
+      }),
+    );
+    this.#store.saveMetadataBlob("cfc_catalog_v1", payload);
+    this.#persistedConfSize = confSize;
+    this.#persistedIntegCount = integCount;
+  }
+
+  /**
    * Helper re-hydrating persisted `ConfClassId`s and `authored-by` /
    * `represents-principal` `IntegRecordId`s when reopening an existing on-disk
    * SQLite database (`headSeq() > 0`).
@@ -3662,97 +3809,125 @@ export class PlanBundleRuntime {
       `did:key:space:${bundle.patternName.toLowerCase()}`;
     const dbPath = options.dbPath ?? ":memory:";
     const cfcEngine = options.cfcEngine ?? new SplitCfcEngine();
-
-    // Merge declarative `bundle.confClasses` with `options.confidentialityAtomsById`
-    // overrides and intern in ascending ID order.
-    const confIdMap = new Map<ConfClassId, ConfClassId>([
-      [PUBLIC_CONF_ID, PUBLIC_CONF_ID],
-    ]);
-    const mergedConfAtoms = new Map<number, readonly string[]>();
-    for (const spec of bundle.confClasses ?? []) {
-      if (spec.id > PUBLIC_CONF_ID) {
-        mergedConfAtoms.set(spec.id, spec.atoms);
-      }
-    }
-    if (options.confidentialityAtomsById !== undefined) {
-      for (
-        const [k, atoms] of Object.entries(options.confidentialityAtomsById)
-      ) {
-        const declId = Number(k);
-        if (declId > PUBLIC_CONF_ID) {
-          mergedConfAtoms.set(declId, atoms);
-        }
-      }
-    }
-
-    if (mergedConfAtoms.size > 0) {
-      const sortedEntries = [...mergedConfAtoms.entries()].sort(
-        ([a], [b]) => a - b,
-      );
-      for (const [declId, atoms] of sortedEntries) {
-        while (cfcEngine.confInterner.size < declId) {
-          const padSlot = cfcEngine.confInterner.size;
-          const padded = cfcEngine.confInterner.intern([
-            `cfc-bundle-conf:${padSlot}`,
-          ]);
-          confIdMap.set(padSlot, padded);
-        }
-        const internedId = cfcEngine.confInterner.intern(atoms);
-        confIdMap.set(declId, internedId);
-      }
-    }
-
-    let maxDeclaredConfId = PUBLIC_CONF_ID;
-    for (const rel of bundle.relations) {
-      if (rel.sharedPartitionMaxExistenceConfId > maxDeclaredConfId) {
-        maxDeclaredConfId = rel.sharedPartitionMaxExistenceConfId;
-      }
-      for (const col of rel.columns) {
-        if (
-          col.declaredConfId !== undefined &&
-          col.declaredConfId > maxDeclaredConfId
-        ) {
-          maxDeclaredConfId = col.declaredConfId;
-        }
-      }
-    }
-    for (const handler of bundle.handlers ?? []) {
-      if (
-        handler.requiredClearanceConfId !== undefined &&
-        handler.requiredClearanceConfId > maxDeclaredConfId
-      ) {
-        maxDeclaredConfId = handler.requiredClearanceConfId;
-      }
-    }
-    for (const fn of bundle.functions) {
-      for (const inst of fn.instructions) {
-        if (
-          (inst.op === "write_tuple" ||
-            inst.op === "delete_tuple" ||
-            inst.op === "stage_outbox") &&
-          inst.targetMaxConfId > maxDeclaredConfId
-        ) {
-          maxDeclaredConfId = inst.targetMaxConfId;
-        } else if (
-          inst.op === "caller_has_clearance" &&
-          inst.confId > maxDeclaredConfId
-        ) {
-          maxDeclaredConfId = inst.confId;
-        }
-      }
-    }
-    while (cfcEngine.confInterner.size <= maxDeclaredConfId) {
-      const nextSlot = cfcEngine.confInterner.size;
-      const minted = cfcEngine.confInterner.intern([
-        `cfc-bundle-conf:${nextSlot}`,
-      ]);
-      if (!confIdMap.has(nextSlot)) {
-        confIdMap.set(nextSlot, minted);
-      }
-    }
-
     const store = new SqliteTupleStore({ spaceDid, dbPath });
+
     try {
+      // Restore any persisted dynamic CFC catalog BEFORE interning static bundle
+      // classes so every stored ConfClassId / IntegRecordId retains its exact slot.
+      const existingCatalogBlob = store.loadMetadataBlob("cfc_catalog_v1");
+      if (
+        existingCatalogBlob !== undefined && existingCatalogBlob.byteLength > 0
+      ) {
+        try {
+          const parsed = JSON.parse(
+            new TextDecoder().decode(existingCatalogBlob),
+          ) as {
+            readonly conf?: Parameters<
+              SplitCfcEngine["confInterner"]["importCatalog"]
+            >[0];
+            readonly integ?: Parameters<
+              SplitCfcEngine["integTable"]["importCatalog"]
+            >[0];
+          };
+          if (parsed.conf !== undefined) {
+            cfcEngine.confInterner.importCatalog(parsed.conf);
+          }
+          if (parsed.integ !== undefined) {
+            cfcEngine.integTable.importCatalog(parsed.integ);
+          }
+        } catch {
+          // Ignore malformed legacy catalog blobs.
+        }
+      }
+
+      // Merge declarative `bundle.confClasses` with `options.confidentialityAtomsById`
+      // overrides and intern in ascending ID order.
+      const confIdMap = new Map<ConfClassId, ConfClassId>([
+        [PUBLIC_CONF_ID, PUBLIC_CONF_ID],
+      ]);
+      const mergedConfAtoms = new Map<number, readonly string[]>();
+      for (const spec of bundle.confClasses ?? []) {
+        if (spec.id > PUBLIC_CONF_ID) {
+          mergedConfAtoms.set(spec.id, spec.atoms);
+        }
+      }
+      if (options.confidentialityAtomsById !== undefined) {
+        for (
+          const [k, atoms] of Object.entries(options.confidentialityAtomsById)
+        ) {
+          const declId = Number(k);
+          if (declId > PUBLIC_CONF_ID) {
+            mergedConfAtoms.set(declId, atoms);
+          }
+        }
+      }
+
+      if (mergedConfAtoms.size > 0) {
+        const sortedEntries = [...mergedConfAtoms.entries()].sort(
+          ([a], [b]) => a - b,
+        );
+        for (const [declId, atoms] of sortedEntries) {
+          while (cfcEngine.confInterner.size < declId) {
+            const padSlot = cfcEngine.confInterner.size;
+            const padded = cfcEngine.confInterner.intern([
+              `cfc-bundle-conf:${padSlot}`,
+            ]);
+            confIdMap.set(padSlot, padded);
+          }
+          const internedId = cfcEngine.confInterner.intern(atoms);
+          confIdMap.set(declId, internedId);
+        }
+      }
+
+      let maxDeclaredConfId = PUBLIC_CONF_ID;
+      for (const rel of bundle.relations) {
+        if (rel.sharedPartitionMaxExistenceConfId > maxDeclaredConfId) {
+          maxDeclaredConfId = rel.sharedPartitionMaxExistenceConfId;
+        }
+        for (const col of rel.columns) {
+          if (
+            col.declaredConfId !== undefined &&
+            col.declaredConfId > maxDeclaredConfId
+          ) {
+            maxDeclaredConfId = col.declaredConfId;
+          }
+        }
+      }
+      for (const handler of bundle.handlers ?? []) {
+        if (
+          handler.requiredClearanceConfId !== undefined &&
+          handler.requiredClearanceConfId > maxDeclaredConfId
+        ) {
+          maxDeclaredConfId = handler.requiredClearanceConfId;
+        }
+      }
+      for (const fn of bundle.functions) {
+        for (const inst of fn.instructions) {
+          if (
+            (inst.op === "write_tuple" ||
+              inst.op === "delete_tuple" ||
+              inst.op === "stage_outbox") &&
+            inst.targetMaxConfId > maxDeclaredConfId
+          ) {
+            maxDeclaredConfId = inst.targetMaxConfId;
+          } else if (
+            inst.op === "caller_has_clearance" &&
+            inst.confId > maxDeclaredConfId
+          ) {
+            maxDeclaredConfId = inst.confId;
+          }
+        }
+      }
+      while (cfcEngine.confInterner.size <= maxDeclaredConfId) {
+        const nextSlot = cfcEngine.confInterner.size;
+        const minted = cfcEngine.confInterner.intern([
+          `cfc-bundle-conf:${nextSlot}`,
+        ]);
+        if (!confIdMap.has(nextSlot)) {
+          confIdMap.set(nextSlot, minted);
+        }
+      }
+
       return new PlanBundleRuntime({
         bundle,
         spaceDid,

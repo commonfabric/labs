@@ -3,17 +3,19 @@ import { join } from "@std/path";
 import { describe, it } from "@std/testing/bdd";
 
 import { PUBLIC_CONF_ID } from "../../src/cfc/mod.ts";
+import { compilePatternSource } from "../../src/compiler/mod.ts";
 import {
   evaluateUiCondExpr,
   evaluateUiValueExpr,
   SpaceHost,
 } from "../../src/runtime/mod.ts";
-import type {
-  ColumnDescriptor,
-  PlanBundle,
-  RelationSchema,
-  TypedSsaFunction,
-  UiNode,
+import {
+  type ColumnDescriptor,
+  createWorkCounters,
+  type PlanBundle,
+  type RelationSchema,
+  type TypedSsaFunction,
+  type UiNode,
 } from "../../src/types.ts";
 
 const ALICE_DID = "did:key:z6MkAliceSpaceHostTest";
@@ -881,6 +883,135 @@ describe("SpaceHost", () => {
         } finally {
           host.close();
           await Deno.remove(tempDir, { recursive: true });
+        }
+      });
+
+      it("holds standing `Maintained` view leases for `O(1)` 1-row commits and `O(K + skipped)` multi-viewer `topK` reads over 5,000+ rows", async () => {
+        const source = `
+          import {
+            defineConfClass,
+            defineHandler,
+            defineRelation,
+            defineView,
+            scan,
+          } from "../src/stdlib/pattern-dsl.ts";
+
+          export const TEAM_CONF = defineConfClass(1, ["team:eng"]);
+
+          const Topics = defineRelation("topics", {
+            relationId: 10,
+            primaryKey: "entityId",
+            skipPolicy: "audited",
+            sharedPartitionMaxExistenceConfId: TEAM_CONF,
+            writeAuthorizedPrincipals: ["*"],
+            columns: {
+              entityId: "utf8",
+              title: "utf8",
+              archived: "bool",
+              lastActivitySeq: "i64",
+            },
+          });
+
+          export const submitTopic = defineHandler(
+            "submitTopic",
+            {
+              params: [
+                { name: "entityId", kind: "utf8" },
+                { name: "title", kind: "utf8" },
+                { name: "lastActivitySeq", kind: "i64" },
+              ],
+              returnType: "utf8",
+            },
+            ({ entityId, title, lastActivitySeq }) => {
+              Topics.set(entityId, {
+                entityId,
+                title,
+                archived: false,
+                lastActivitySeq,
+              });
+              return entityId;
+            },
+          );
+
+          export const boardWindow = defineView(
+            "boardWindow",
+            scan(Topics)
+              .filter((r) => !r.archived)
+              .topK("lastActivitySeq", "desc", 50),
+          );
+        `;
+
+        const bundle = compilePatternSource({
+          file: "patterns/standing-lease-topics.ts",
+          sourceText: source,
+        });
+        const host = await SpaceHost.create();
+        try {
+          const space = await host.mountSpace({
+            spaceId: "topics",
+            bundle,
+          });
+          host.setPrincipalClearance(ALICE_DID, ["team:eng"]);
+
+          const seedEntries = [];
+          for (let i = 1; i <= 5_000; i++) {
+            const isTeam = i > 4_995;
+            seedEntries.push({
+              relation: "topics",
+              primaryKey: `t-${i}`,
+              values: [`t-${i}`, `Topic ${i}`, false, BigInt(i)],
+              actorDid: ALICE_DID,
+              confId: isTeam ? 1 : PUBLIC_CONF_ID,
+            });
+          }
+          space.seedTuples(seedEntries);
+
+          const initialAlice = host.queryView("topics", "boardWindow", {
+            viewerDid: ALICE_DID,
+            rowMode: "cleared",
+          });
+          expect(initialAlice.status).toBe("ok");
+          expect(initialAlice.demandState).toBe("Maintained");
+          expect(initialAlice.records.length).toBe(50);
+          expect(initialAlice.records[0].entityId).toBe("t-5000");
+
+          // Single `submitTopic` commit updates Tier-1 FilterState + TopKState incrementally.
+          host.dispatchHandler("topics", "submitTopic", {
+            callerDid: ALICE_DID,
+            args: {
+              entityId: "t-5001",
+              title: "Topic 5001",
+              lastActivitySeq: 5001n,
+            },
+          });
+
+          const postWriteCounters = createWorkCounters();
+          const aliceAfterWrite = host.queryView("topics", "boardWindow", {
+            viewerDid: ALICE_DID,
+            rowMode: "cleared",
+            counters: postWriteCounters,
+          });
+          expect(aliceAfterWrite.status).toBe("ok");
+          expect(aliceAfterWrite.demandState).toBe("Maintained");
+          expect(aliceAfterWrite.records[0].entityId).toBe("t-5001");
+          expect(postWriteCounters.rowsVisited).toBe(50);
+
+          // Second viewer's first read walks maintained TopKState in O(K + skipped) (50 + 5 = 55),
+          // never scanning all 5,001 SQLite rows!
+          const bobCounters = createWorkCounters();
+          const bobFirstRead = host.queryView("topics", "boardWindow", {
+            viewerDid: BOB_DID,
+            rowMode: "cleared",
+            counters: bobCounters,
+          });
+          expect(bobFirstRead.status).toBe("ok");
+          expect(bobFirstRead.demandState).toBe("Maintained");
+          expect(bobFirstRead.records.length).toBe(50);
+          expect(bobFirstRead.records[0].entityId).toBe("t-5001");
+          expect(bobFirstRead.records[1].entityId).toBe("t-4995");
+          expect(bobCounters.rowsVisited).toBe(55);
+        } finally {
+          host.close();
         }
       });
     });

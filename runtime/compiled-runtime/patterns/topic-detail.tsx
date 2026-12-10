@@ -22,6 +22,7 @@ import {
   mintCap,
   NAME,
   pattern,
+  regexExtract,
   regexExtractAll,
   scan,
   setUiState,
@@ -120,6 +121,20 @@ export const Counters = defineRelation("counters", {
   relationId: 15,
   primaryKey: "counterKey",
   skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    counterKey: "utf8",
+    nextValue: "i64",
+  },
+});
+
+/** Team-confidential monotonic sequence counters (`team-eng`). */
+export const TeamCounters = defineRelation("teamCounters", {
+  relationId: 17,
+  primaryKey: "counterKey",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
+  declaredConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   columns: {
     counterKey: "utf8",
@@ -256,8 +271,9 @@ function resolveTopicEntityId(ref: string): string {
 }
 
 /**
- * Helper for `detailAddComment()`, which extracts `top/N` mentions in `.wasm`
- * and writes stand-off `TopicCrossrefs` statements.
+ * Helper for `detailAddComment()`, which retracts prior stand-off mentions for
+ * `(sourceEntityId, tagPrefix)`, extracts boundary-delimited `@top/N` mentions
+ * in `.wasm`, and writes updated `TopicCrossrefs` statements.
  */
 function syncProseMentions(
   sourceEntityId: string,
@@ -269,7 +285,41 @@ function syncProseMentions(
   proseText: string,
   tagPrefix: string,
 ): void {
-  const matches = regexExtractAll(proseText, "top/[1-9][0-9]*");
+  const retractPrefix = "prose:" + tagPrefix + ":" + sourceEntityId + "->";
+  for (let pass = 0; pass < 4; pass++) {
+    let oldKeys = "";
+    if (pass === 0) {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 250);
+    } else if (pass === 1) {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 500);
+    } else if (pass === 2) {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 750);
+    } else {
+      oldKeys = TopicCrossrefs.keys(retractPrefix, 1000);
+    }
+    const oldCount = strSplitCount(oldKeys, "\n");
+    if (oldCount === 0) {
+      break;
+    }
+    for (let k = 0; k < oldCount; k++) {
+      const oldKey = strSplitAt(oldKeys, "\n", k);
+      if (oldKey.length > 0) {
+        if (isTeam) {
+          TopicCrossrefs.delete(oldKey, TEAM_CONF);
+        } else {
+          TopicCrossrefs.delete(oldKey, 0);
+        }
+      }
+    }
+    if (oldCount < 250) {
+      break;
+    }
+  }
+
+  const matches = regexExtractAll(
+    proseText,
+    "(^|[^A-Za-z0-9_/])@?top/[1-9][0-9]*",
+  );
   const count = strSplitCount(matches, "\n");
   const excerpt = strCodepointSlice(proseText, 0, 120);
   const sourceTopicId = sourceShortId.length > 0
@@ -278,7 +328,7 @@ function syncProseMentions(
 
   for (let i = 0; i < count; i++) {
     const token = strSplitAt(matches, "\n", i);
-    const numStr = token.startsWith("top/") ? token.slice(4) : token;
+    const numStr = regexExtract(token, "[1-9][0-9]*");
     if (
       numStr.length > 0 &&
       numStr !== sourceShortId &&
@@ -394,15 +444,6 @@ export const detailAddComment = defineHandler(
       );
     }
 
-    let seq = 1;
-    if (Counters.has(COMMENT_SEQ_KEY)) {
-      seq = Counters.get(COMMENT_SEQ_KEY).nextValue + 1;
-    }
-    Counters.set(COMMENT_SEQ_KEY, {
-      counterKey: COMMENT_SEQ_KEY,
-      nextValue: seq,
-    }, 0);
-
     const mintedId = capHandleId(mintCap(spaceDid, "topic-comment", "read"));
     const resolvedId = !isNull(commentId) && strTrim(commentId).length > 0
       ? strTrim(commentId)
@@ -413,11 +454,23 @@ export const detailAddComment = defineHandler(
       "Comment ID already exists",
     );
 
-    const createdMs = nowMs * 1000 + seq;
     const lastActivitySeq = nowMs * 1000 + row.numericId;
 
     if (row.isTeamOnly) {
       const tm = TeamGate.has("init") ? TeamGate.get("init").mark : "";
+      let teamSeq = 1;
+      if (TeamCounters.has(COMMENT_SEQ_KEY)) {
+        teamSeq = TeamCounters.get(COMMENT_SEQ_KEY).nextValue + 1;
+      }
+      TeamCounters.set(
+        COMMENT_SEQ_KEY + tm,
+        {
+          counterKey: COMMENT_SEQ_KEY,
+          nextValue: teamSeq,
+        },
+        TEAM_CONF,
+      );
+      const createdMs = nowMs * 1000 + teamSeq;
       TopicComments.set(
         resolvedId + tm,
         {
@@ -445,6 +498,19 @@ export const detailAddComment = defineHandler(
         TEAM_CONF,
       );
     } else {
+      let pubSeq = 1;
+      if (Counters.has(COMMENT_SEQ_KEY)) {
+        pubSeq = Counters.get(COMMENT_SEQ_KEY).nextValue + 1;
+      }
+      Counters.set(
+        COMMENT_SEQ_KEY,
+        {
+          counterKey: COMMENT_SEQ_KEY,
+          nextValue: pubSeq,
+        },
+        0,
+      );
+      const createdMs = nowMs * 1000 + pubSeq;
       TopicComments.set(
         resolvedId,
         {
@@ -481,34 +547,46 @@ export const detailAddComment = defineHandler(
       row.isTeamOnly,
       callerDid,
       cleanBody,
-      "cmt:" + resolvedId,
+      "cmt:" + callerDid + ":" + resolvedId,
     );
     return resolvedId;
   },
 );
 
-/** Bounded active comments view (`K = 100`) joined with live `#profile` faces. */
+/**
+ * Parameterized active comments view (`K = 100`) for `topicId` joined with live
+ * `#profile` faces.
+ */
 export const activeTopicComments = defineView(
   "activeTopicComments",
-  scan(TopicComments)
-    .filter((row) => !row.removed)
-    .leftJoin(WishedProfiles, "authorDid", "principalDid", {
-      rightPrefix: "live",
-    })
-    .map((r) => ({
-      commentId: r.commentId,
-      topicEntityId: r.topicEntityId,
-      body: r.body,
-      authorDid: r.authorDid,
-      authorName: r.authorKind === "person" && r.liveName.length > 0
-        ? r.liveName
-        : r.authorName,
-      authorAvatar: r.liveAvatar,
-      createdAt: r.createdAt,
-      createdMs: r.createdMs,
-      editedAt: r.editedAt,
-    }))
-    .topK("createdMs", "asc", 100),
+  {
+    params: [{ name: "topicId", kind: "utf8" }],
+  },
+  (env) =>
+    scan(TopicComments)
+      .filter((row) => {
+        const resolvedEntityId = tryResolveTopicEntityId(env.topicId);
+        return resolvedEntityId.length > 0 &&
+          !row.removed &&
+          row.topicEntityId === resolvedEntityId;
+      })
+      .leftJoin(WishedProfiles, "authorDid", "principalDid", {
+        rightPrefix: "live",
+      })
+      .map((r) => ({
+        commentId: r.commentId,
+        topicEntityId: r.topicEntityId,
+        body: r.body,
+        authorDid: r.authorDid,
+        authorName: r.authorKind === "person" && r.liveName.length > 0
+          ? r.liveName
+          : r.authorName,
+        authorAvatar: r.liveAvatar,
+        createdAt: r.createdAt,
+        createdMs: r.createdMs,
+        editedAt: r.editedAt,
+      }))
+      .topK("createdMs", "asc", 100),
 );
 
 /** Parameterized inbound `"Referenced by"` backlink cards view. */
@@ -566,6 +644,7 @@ export default pattern(() => {
           <cf-vstack>
             <cf-each
               view={activeTopicComments}
+              params={{ topicId: uiState("topicId", "top/1") }}
               key="commentId"
               empty={<p>No comments yet.</p>}
             >

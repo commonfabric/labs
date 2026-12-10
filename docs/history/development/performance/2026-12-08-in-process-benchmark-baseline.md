@@ -33,8 +33,11 @@ The files were `cell`, `cell-read-path`, `cell-set`, `scheduler`, `storage`,
 `ses-boundary`, `cfc-prepare-ladder`, `default-app-note-create`, `demand-pass`,
 `link-resolution`, and `storage-transaction-path` under `runtime/runner/test/`;
 `v2-engine-read` and `v2-operation` under `runtime/memory/test/`;
-`piece-cold-runtime` and `piece-ops` under `runtime/piece/test/`; and
-`fabrichat-setup` and `lunch-poll-vote-burst` under `patterns/integration/`.
+`piece-cold-runtime` and `piece-ops` under `runtime/piece/test/`; and the
+FabriChat room setup sequence (succeeded in the tree by
+`patterns/integration/fabrichat-room.bench.ts` and
+`patterns/integration/fabrichat-room-bench-support.ts`) and
+`lunch-poll-vote-burst` under `patterns/integration/`.
 
 One run is one sample. The figures are good to the order of magnitude and to
 the shape of a series; a difference of 10 or 20% between two of them is not a
@@ -132,10 +135,16 @@ to 7.7 ms at 50, and 15.9 to 23.0 ms at 200.
 
 ## FabriChat setup
 
-`patterns/integration/fabrichat-setup.bench.ts` describes what each step
-covers. The first column ran with the environment as it was, in which server
-execution is on and the serving loop runs in the benchmark's own process. The
-second ran with `EXPERIMENTAL_SERVER_EXECUTION=false`.
+Each step measures one phase of bringing up a seeded FabriChat space and group
+room (`home cold`: cold bring-up of a fresh Home space; `home warm`: re-opening
+an initialized Home space; `profile`: creating the member's `#profile`;
+`room`: creating and opening a 12-member, 30-message group room; `reopen`:
+re-opening that room — the end-to-end journey now split into segments in
+`patterns/integration/fabrichat-room.bench.ts` and
+`patterns/integration/fabrichat-room-bench-support.ts`). The first column ran
+with the environment as it was, in which server execution is on and the serving
+loop runs in the benchmark's own process. The second ran with
+`EXPERIMENTAL_SERVER_EXECUTION=false`.
 
 | Step | Server execution on | Server execution off |
 | --- | --- | --- |

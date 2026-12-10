@@ -385,6 +385,193 @@ describe("actor-pool", () => {
         expect(floorForcedRes.status).toBe("ok");
         expect(floorForcedRes.matches).toEqual([]);
       });
+
+      it("translates foreign `IntegRecordId`s into the local table, invalidates cached source translations on actor replacement/removal, and treats `expectedHeadSeq` as a minimum watermark", () => {
+        const pool = new CoHostedActorPool();
+        const storeA = new InMemoryTupleStore(SPACE_A);
+        const storeB = new InMemoryTupleStore(SPACE_B);
+
+        const cfcA = new SplitCfcEngine();
+        const cfcB = new SplitCfcEngine();
+
+        // Populate `cfcA.integTable` and `cfcB.integTable` in different orders
+        // so the same integer `IntegRecordId` means different atoms in each space.
+        cfcA.integTable.internRecord({ hereditary: ["local-unrelated-1"] });
+        cfcA.integTable.internRecord({ hereditary: ["local-unrelated-2"] });
+        const foreignVerifiedIntegB = cfcB.integTable.internRecord({
+          hereditary: ["foreign-verified-profile"],
+        });
+        const aliceConfB = cfcB.confInterner.intern([cfcAtom.user(ALICE)]);
+
+        const actorA = new SpaceActor({
+          spaceDid: SPACE_A,
+          store: storeA,
+          cfcEngine: cfcA,
+        });
+        const actorB = new SpaceActor({
+          spaceDid: SPACE_B,
+          store: storeB,
+          cfcEngine: cfcB,
+        });
+        pool.registerActor(actorA);
+        pool.registerActor(actorB);
+
+        storeA.registerSchema(makeCapSchema(1, "links"));
+        storeB.registerSchema(makeTwoColSchema(2, "profiles", aliceConfB));
+
+        const capRef: CapabilityRef = {
+          kind: "cap",
+          right: "read",
+          handleId: "prof-1",
+          targetSpaceDid: SPACE_B,
+          linkConfId: PUBLIC_CONF_ID,
+          linkIntegId: EMPTY_INTEG_ID,
+        };
+        storeA.commitWave({
+          eventId: "a-1",
+          actorDid: ALICE,
+          timeSec: 1000,
+          partition: { kind: "space" },
+          deltas: [{
+            relationId: 1,
+            tuple: makeTuple(1, "l-1", ["l-1", capRef]),
+            weight: 1,
+          }],
+          stagedOutboxIntents: [],
+        });
+
+        const baseTupleB = makeTuple(
+          2,
+          "prof-1",
+          ["prof-1", "Verified Foreign Bio"],
+          aliceConfB,
+        );
+        const verifiedTupleB = {
+          ...baseTupleB,
+          header: {
+            ...baseTupleB.header,
+            derivedIntegId: foreignVerifiedIntegB,
+          },
+        };
+        const firstCommitB = storeB.commitWave({
+          eventId: "b-1",
+          actorDid: ALICE,
+          timeSec: 1000,
+          partition: { kind: "space" },
+          deltas: [{ relationId: 2, tuple: verifiedTupleB, weight: 1 }],
+          stagedOutboxIntents: [],
+        });
+
+        // Unrelated second commit in Space B advances `headSeq` past `firstCommitB.committedSeq`.
+        storeB.commitWave({
+          eventId: "b-2",
+          actorDid: ALICE,
+          timeSec: 1001,
+          partition: { kind: "space" },
+          deltas: [{
+            relationId: 2,
+            tuple: makeTuple(2, "prof-2", ["prof-2", "Other"], PUBLIC_CONF_ID),
+            weight: 1,
+          }],
+          stagedOutboxIntents: [],
+        });
+
+        const aliceCtx = {
+          viewerPrincipal: ALICE,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 1002,
+        };
+
+        const joinOk = pool.readCoHostedForeignJoin({
+          localSpaceDid: SPACE_A,
+          localRelationId: 1,
+          foreignSpaceDid: SPACE_B,
+          foreignRelationId: 2,
+          localJoinSlotId: 1,
+          viewerContext: aliceCtx,
+          receiptGuards: [{
+            relationId: 2,
+            primaryKey: "prof-1",
+            expectedUpdatedSeq: firstCommitB.committedSeq,
+            expectedHeadSeq: firstCommitB.committedSeq,
+          }],
+          boundary: {
+            boundaryProfileId: "display:foreign-verified",
+            sinkClass: "display",
+            ceilingConfId: cfcA.confInterner.intern([cfcAtom.user(ALICE)]),
+            requiredIntegAtoms: ["foreign-verified-profile"],
+          },
+        });
+        expect(joinOk.status).toBe("ok");
+        expect(joinOk.matches).toHaveLength(1);
+        expect(
+          cfcA.integTable.hereditaryAtomsOf(joinOk.matches[0].effectiveIntegId),
+        ).toEqual(["foreign-verified-profile"]);
+
+        // Watermark above live `headSeq` fails closed.
+        const behindWatermark = actorB.verifyReceiptFresh(
+          {
+            relationId: 2,
+            primaryKey: "prof-1",
+            expectedHeadSeq: storeB.headSeq() + 1,
+          },
+          1002,
+        );
+        expect(behindWatermark.fresh).toBe(false);
+
+        // Replacing `actorB` with a fresh interner where `ConfClassId 1` is
+        // `User(BOB)` instead of `User(ALICE)` must invalidate `actorA`'s
+        // cached source translation for `SPACE_B`.
+        const storeBReplaced = new InMemoryTupleStore(SPACE_B);
+        const cfcBReplaced = new SplitCfcEngine();
+        const bobConfId1 = cfcBReplaced.confInterner.intern([
+          cfcAtom.user(BOB),
+        ]);
+        expect(bobConfId1).toBe(aliceConfB);
+        storeBReplaced.registerSchema(
+          makeTwoColSchema(2, "profiles", bobConfId1),
+        );
+        storeBReplaced.commitWave({
+          eventId: "b-replaced-1",
+          actorDid: BOB,
+          timeSec: 1003,
+          partition: { kind: "space" },
+          deltas: [{
+            relationId: 2,
+            tuple: makeTuple(
+              2,
+              "prof-1",
+              ["prof-1", "Bob Replacement Secret"],
+              bobConfId1,
+            ),
+            weight: 1,
+          }],
+          stagedOutboxIntents: [],
+        });
+
+        pool.unregisterActor(SPACE_B);
+        pool.registerActor(
+          new SpaceActor({
+            spaceDid: SPACE_B,
+            store: storeBReplaced,
+            cfcEngine: cfcBReplaced,
+          }),
+        );
+
+        const afterReplace = pool.readCoHostedForeignJoin({
+          localSpaceDid: SPACE_A,
+          localRelationId: 1,
+          foreignSpaceDid: SPACE_B,
+          foreignRelationId: 2,
+          localJoinSlotId: 1,
+          viewerContext: aliceCtx,
+        });
+        expect(afterReplace.status).toBe("ok");
+        expect(afterReplace.matches).toEqual([]);
+      });
     });
 
     describe("deliverCrossSpaceCascade()", () => {
@@ -694,6 +881,42 @@ describe("actor-pool", () => {
             JSON.stringify(confB.clausesOf(storedStmt.values[1].linkConfId)),
           ).not.toContain(ALICE);
         }
+
+        // 6. Statement relation with empty `writeAuthorizedPrincipals: []`
+        // admits any authenticated principal (matching `verifyCommitAttempt`),
+        // while refusing an empty principal DID.
+        storeB.registerSchema({
+          ...makeCapSchema(34, "open_announced_stmt"),
+          tableKind: "statement",
+          announcedAcrossSpaces: true,
+          sharedPartitionMaxExistenceConfId: expectedRedactedB,
+          writeAuthorizedPrincipals: [],
+        });
+        const emptyActorRefused = pool.deliverCrossSpaceCascade({
+          sourceSpaceDid: SPACE_A,
+          targetSpaceDid: SPACE_B,
+          sourceTuple,
+          targetRelationId: 34,
+          kind: "statement-notice",
+          hopCount: 1,
+          visitedSpaceDids: [SPACE_A],
+          actorDid: "",
+          nowSec: 1000,
+        });
+        expect(emptyActorRefused.status).toBe("refused");
+
+        const openDelivered = pool.deliverCrossSpaceCascade({
+          sourceSpaceDid: SPACE_A,
+          targetSpaceDid: SPACE_B,
+          sourceTuple,
+          targetRelationId: 34,
+          kind: "statement-notice",
+          hopCount: 1,
+          visitedSpaceDids: [SPACE_A],
+          actorDid: BOB,
+          nowSec: 1000,
+        });
+        expect(openDelivered.status).toBe("delivered");
       });
     });
 

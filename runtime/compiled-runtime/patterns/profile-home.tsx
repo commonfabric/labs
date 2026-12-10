@@ -242,7 +242,7 @@ export const createProfile = defineHandler(
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
       { name: "nowIso", kind: "utf8", systemBinding: "nowIso" },
       { name: "name", kind: "utf8" },
-      { name: "avatar", kind: "utf8" },
+      { name: "avatar", kind: "utf8", optional: true },
       { name: "bio", kind: "utf8", optional: true },
       { name: "picture", kind: "bytes", optional: true },
     ],
@@ -256,8 +256,10 @@ export const createProfile = defineHandler(
       "Profile name cannot be empty",
     );
 
-    const trimmedAvatar = strTrim(avatar);
-    const cleanAvatar = trimmedAvatar.length > 0 ? trimmedAvatar : "🙂";
+    let cleanAvatar = "";
+    if (!isNull(avatar)) {
+      cleanAvatar = strTrim(avatar);
+    }
 
     let cleanBio = "";
     if (!isNull(bio)) {
@@ -311,10 +313,22 @@ export const editProfile = defineHandler(
       { name: "avatar", kind: "utf8", optional: true },
       { name: "bio", kind: "utf8", optional: true },
       { name: "picture", kind: "bytes", optional: true },
+      { name: "clearAvatar", kind: "bool", optional: true },
+      { name: "clearPicture", kind: "bool", optional: true },
     ],
     returnType: "utf8",
   },
-  ({ callerDid, nowIso, ownerDid, name, avatar, bio, picture }) => {
+  ({
+    callerDid,
+    nowIso,
+    ownerDid,
+    name,
+    avatar,
+    bio,
+    picture,
+    clearAvatar,
+    clearPicture,
+  }) => {
     let targetDid = callerDid;
     if (!isNull(ownerDid)) {
       const trimmedOwner = strTrim(ownerDid);
@@ -352,9 +366,10 @@ export const editProfile = defineHandler(
     }
 
     let nextAvatar = existing.avatar;
-    if (!isNull(avatar)) {
-      const trimmedAvatar = strTrim(avatar);
-      nextAvatar = trimmedAvatar.length > 0 ? trimmedAvatar : existing.avatar;
+    if (!isNull(clearAvatar) && clearAvatar) {
+      nextAvatar = "";
+    } else if (!isNull(avatar)) {
+      nextAvatar = strTrim(avatar);
     }
 
     let nextBio = existing.bio;
@@ -362,7 +377,8 @@ export const editProfile = defineHandler(
       nextBio = strTrim(bio);
     }
 
-    if (!isNull(picture)) {
+    const shouldClearPicture = !isNull(clearPicture) && clearPicture;
+    if (!shouldClearPicture && !isNull(picture)) {
       Profiles.set(targetDid, {
         profileId: existing.profileId,
         principalDid: existing.principalDid,
@@ -373,7 +389,7 @@ export const editProfile = defineHandler(
         writerPrincipalDid: callerDid,
         updatedAt: nowIso,
       });
-    } else if (!isNull(existing.picture)) {
+    } else if (!shouldClearPicture && !isNull(existing.picture)) {
       Profiles.set(targetDid, {
         profileId: existing.profileId,
         principalDid: existing.principalDid,
@@ -648,6 +664,13 @@ export const sendInboxOffer = defineHandler(
     if (id.length === 0) {
       id = capHandleId(mintCap(spaceDid, "inbox-offer", "read"));
     }
+    if (Inbox.has(id)) {
+      assert(
+        Inbox.authorOf(id) === callerDid,
+        "CFC_AUTHORSHIP_VIOLATION",
+        "Cannot overwrite an inbox offer authored by another principal",
+      );
+    }
 
     if (!isNull(roomId)) {
       const cleanRoom = strTrim(roomId);
@@ -703,6 +726,62 @@ export const sendInboxOffer = defineHandler(
   },
 );
 
+/**
+ * Helper for `acceptInboxOffer()` and `dismissInboxOffer()`, which verifies
+ * recipient ownership and transitions `offerId` to `nextStatus`.
+ */
+function updateInboxOfferStatus(
+  callerDid: string,
+  offerId: string,
+  nextStatus: string,
+): string {
+  const cleanId = strTrim(offerId);
+  assert(
+    Inbox.has(cleanId),
+    "OFFER_NOT_FOUND",
+    "Inbox offer not found for viewer",
+  );
+  const cur = Inbox.get(cleanId);
+  assert(
+    cur.toPrincipalDid === callerDid,
+    "CFC_BOUNDARY_REFUSED",
+    "PrivateInbox offer belongs to another recipient",
+  );
+  if (!isNull(cur.roomId)) {
+    Inbox.set(
+      cleanId,
+      {
+        id: cur.id,
+        kind: cur.kind,
+        title: cur.title,
+        resourceId: cur.resourceId,
+        fromPrincipalDid: cur.fromPrincipalDid,
+        toPrincipalDid: cur.toPrincipalDid,
+        status: nextStatus,
+        deliveredAt: cur.deliveredAt,
+        roomId: cur.roomId,
+      },
+      OWNER_PRIVATE_CONF,
+    );
+  } else {
+    Inbox.set(
+      cleanId,
+      {
+        id: cur.id,
+        kind: cur.kind,
+        title: cur.title,
+        resourceId: cur.resourceId,
+        fromPrincipalDid: cur.fromPrincipalDid,
+        toPrincipalDid: cur.toPrincipalDid,
+        status: nextStatus,
+        deliveredAt: cur.deliveredAt,
+      },
+      OWNER_PRIVATE_CONF,
+    );
+  }
+  return cleanId;
+}
+
 /** Marks a pending offer in the caller's `OwnerPrivate` inbox as accepted. */
 export const acceptInboxOffer = defineHandler(
   "acceptInboxOffer",
@@ -714,51 +793,7 @@ export const acceptInboxOffer = defineHandler(
     returnType: "utf8",
   },
   ({ callerDid, offerId }) => {
-    const cleanId = strTrim(offerId);
-    assert(
-      Inbox.has(cleanId),
-      "OFFER_NOT_FOUND",
-      "Inbox offer not found for viewer",
-    );
-    const cur = Inbox.get(cleanId);
-    assert(
-      cur.toPrincipalDid === callerDid,
-      "CFC_BOUNDARY_REFUSED",
-      "PrivateInbox offer belongs to another recipient",
-    );
-    if (!isNull(cur.roomId)) {
-      Inbox.set(
-        cleanId,
-        {
-          id: cur.id,
-          kind: cur.kind,
-          title: cur.title,
-          resourceId: cur.resourceId,
-          fromPrincipalDid: cur.fromPrincipalDid,
-          toPrincipalDid: cur.toPrincipalDid,
-          status: "accepted",
-          deliveredAt: cur.deliveredAt,
-          roomId: cur.roomId,
-        },
-        OWNER_PRIVATE_CONF,
-      );
-    } else {
-      Inbox.set(
-        cleanId,
-        {
-          id: cur.id,
-          kind: cur.kind,
-          title: cur.title,
-          resourceId: cur.resourceId,
-          fromPrincipalDid: cur.fromPrincipalDid,
-          toPrincipalDid: cur.toPrincipalDid,
-          status: "accepted",
-          deliveredAt: cur.deliveredAt,
-        },
-        OWNER_PRIVATE_CONF,
-      );
-    }
-    return cleanId;
+    return updateInboxOfferStatus(callerDid, offerId, "accepted");
   },
 );
 
@@ -773,57 +808,13 @@ export const dismissInboxOffer = defineHandler(
     returnType: "utf8",
   },
   ({ callerDid, offerId }) => {
-    const cleanId = strTrim(offerId);
-    assert(
-      Inbox.has(cleanId),
-      "OFFER_NOT_FOUND",
-      "Inbox offer not found for viewer",
-    );
-    const cur = Inbox.get(cleanId);
-    assert(
-      cur.toPrincipalDid === callerDid,
-      "CFC_BOUNDARY_REFUSED",
-      "PrivateInbox offer belongs to another recipient",
-    );
-    if (!isNull(cur.roomId)) {
-      Inbox.set(
-        cleanId,
-        {
-          id: cur.id,
-          kind: cur.kind,
-          title: cur.title,
-          resourceId: cur.resourceId,
-          fromPrincipalDid: cur.fromPrincipalDid,
-          toPrincipalDid: cur.toPrincipalDid,
-          status: "dismissed",
-          deliveredAt: cur.deliveredAt,
-          roomId: cur.roomId,
-        },
-        OWNER_PRIVATE_CONF,
-      );
-    } else {
-      Inbox.set(
-        cleanId,
-        {
-          id: cur.id,
-          kind: cur.kind,
-          title: cur.title,
-          resourceId: cur.resourceId,
-          fromPrincipalDid: cur.fromPrincipalDid,
-          toPrincipalDid: cur.toPrincipalDid,
-          status: "dismissed",
-          deliveredAt: cur.deliveredAt,
-        },
-        OWNER_PRIVATE_CONF,
-      );
-    }
-    return cleanId;
+    return updateInboxOfferStatus(callerDid, offerId, "dismissed");
   },
 );
 
 /**
- * Scans and clears all `OwnerPrivate` inbox rows for `callerDid` directly
- * inside `.wasm` when attested by `PrivateInboxRefusalSurface`.
+ * Scans and clears all `OwnerPrivate` inbox rows for `callerDid` across bounded
+ * 250-key passes inside `.wasm` when attested by `PrivateInboxRefusalSurface`.
  */
 export const replaceRefusedPrivateInbox = defineHandler(
   "replaceRefusedPrivateInbox",
@@ -839,14 +830,60 @@ export const replaceRefusedPrivateInbox = defineHandler(
     returnType: "i64",
   },
   () => {
-    const keysNl = Inbox.keys("", 1000);
-    const count = strSplitCount(keysNl, "\n");
     let removed = 0;
-    for (let i = 0; i < count; i++) {
-      const id = strSplitAt(keysNl, "\n", i);
-      if (id.length > 0) {
-        Inbox.delete(id, OWNER_PRIVATE_CONF);
-        removed = removed + 1;
+    for (let pass = 0; pass < 16; pass++) {
+      let keysNl = "";
+      if (pass === 0) {
+        keysNl = Inbox.keys("", 250);
+      } else if (pass === 1) {
+        keysNl = Inbox.keys("", 500);
+      } else if (pass === 2) {
+        keysNl = Inbox.keys("", 750);
+      } else if (pass === 3) {
+        keysNl = Inbox.keys("", 1000);
+      } else if (pass === 4) {
+        keysNl = Inbox.keys("", 1250);
+      } else if (pass === 5) {
+        keysNl = Inbox.keys("", 1500);
+      } else if (pass === 6) {
+        keysNl = Inbox.keys("", 1750);
+      } else if (pass === 7) {
+        keysNl = Inbox.keys("", 2000);
+      } else if (pass === 8) {
+        keysNl = Inbox.keys("", 2250);
+      } else if (pass === 9) {
+        keysNl = Inbox.keys("", 2500);
+      } else if (pass === 10) {
+        keysNl = Inbox.keys("", 2750);
+      } else if (pass === 11) {
+        keysNl = Inbox.keys("", 3000);
+      } else if (pass === 12) {
+        keysNl = Inbox.keys("", 3250);
+      } else if (pass === 13) {
+        keysNl = Inbox.keys("", 3500);
+      } else if (pass === 14) {
+        keysNl = Inbox.keys("", 3750);
+      } else {
+        keysNl = Inbox.keys("", 4000);
+      }
+      if (keysNl.length === 0) {
+        break;
+      }
+      const count = strSplitCount(keysNl, "\n");
+      const endIdx = count < 250 ? count : 250;
+      const fullEnd = endIdx - (endIdx % 4);
+      for (let i = 0; i < fullEnd; i = i + 4) {
+        Inbox.delete(strSplitAt(keysNl, "\n", i), OWNER_PRIVATE_CONF);
+        Inbox.delete(strSplitAt(keysNl, "\n", i + 1), OWNER_PRIVATE_CONF);
+        Inbox.delete(strSplitAt(keysNl, "\n", i + 2), OWNER_PRIVATE_CONF);
+        Inbox.delete(strSplitAt(keysNl, "\n", i + 3), OWNER_PRIVATE_CONF);
+      }
+      for (let r = fullEnd; r < endIdx; r++) {
+        Inbox.delete(strSplitAt(keysNl, "\n", r), OWNER_PRIVATE_CONF);
+      }
+      removed = removed + endIdx;
+      if (count < 250) {
+        break;
       }
     }
     return removed;
@@ -891,332 +928,310 @@ export default pattern(() => {
   return {
     [NAME]: "ProfileHome",
     [UI]: (
-      <div
-        className="cf-screen"
-        data-ui-pattern={PROFILE_HOME_OWNER_SURFACE}
-      >
-        <div className="cf-stack">
-          {viewCount(currentViewerProfile) === 0
-            ? (
-              <div className="cf-card">
-                <div className="cf-stack">
-                  <h2>Create your #profile</h2>
-                  <p className="cf-muted">
-                    Set up your verified identity face to join Lunch Poll,
-                    FabriChat rooms, and Topics discussions.
-                  </p>
-                  <div className="cf-row">
-                    <input
-                      className="cf-input"
-                      placeholder="Avatar (e.g. 🙂)"
-                      value={uiState("profileDraftAvatar", "🙂")}
-                      onChange={bindUiState("profileDraftAvatar")}
+      <cf-theme>
+        <cf-screen data-ui-pattern={PROFILE_HOME_OWNER_SURFACE}>
+          <cf-vstack>
+            {viewCount(currentViewerProfile) === 0
+              ? (
+                <cf-card>
+                  <cf-vstack>
+                    <h2>Create your #profile</h2>
+                    <p className="cf-muted">
+                      Set up your verified identity face to join Lunch Poll,
+                      FabriChat rooms, and Topics discussions.
+                    </p>
+                    <cf-hstack>
+                      <cf-input
+                        placeholder="Avatar (e.g. 🙂)"
+                        value={uiState("profileDraftAvatar", "🙂")}
+                        oncf-input={bindUiState("profileDraftAvatar")}
+                      />
+                      <cf-input
+                        placeholder="Display name"
+                        value={uiState("profileDraftName")}
+                        oncf-input={bindUiState("profileDraftName")}
+                      />
+                    </cf-hstack>
+                    <cf-textarea
+                      placeholder="Short bio"
+                      value={uiState("profileDraftBio")}
+                      oncf-input={bindUiState("profileDraftBio")}
                     />
-                    <input
-                      className="cf-input"
-                      placeholder="Display name"
-                      value={uiState("profileDraftName")}
-                      onChange={bindUiState("profileDraftName")}
+                    <cf-hstack>
+                      <cf-button
+                        className="cf-btn-primary"
+                        onClick={createProfile(
+                          {
+                            name: uiState("profileDraftName"),
+                            avatar: uiState("profileDraftAvatar", "🙂"),
+                            bio: uiState("profileDraftBio"),
+                          },
+                          {
+                            clearUiState: [
+                              "profileDraftName",
+                              "profileDraftBio",
+                            ],
+                          },
+                        )}
+                      >
+                        Create #profile
+                      </cf-button>
+                    </cf-hstack>
+                  </cf-vstack>
+                </cf-card>
+              )
+              : (
+                <cf-each view={currentViewerProfile} key="principalDid">
+                  {(profile: ViewRow<typeof currentViewerProfile>) => (
+                    <cf-card>
+                      <cf-vstack>
+                        <cf-hstack className="cf-row-between">
+                          <cf-hstack>
+                            <cf-avatar>{profile.avatar}</cf-avatar>
+                            <cf-vstack>
+                              <h2>{profile.name}</h2>
+                              <span className="cf-pill">
+                                {profile.principalDid}
+                              </span>
+                            </cf-vstack>
+                          </cf-hstack>
+                          {uiState("editingProfile") === "1"
+                            ? (
+                              <cf-button
+                                onClick={setUiState({ editingProfile: "0" })}
+                              >
+                                Cancel
+                              </cf-button>
+                            )
+                            : (
+                              <cf-button
+                                onClick={setUiState({
+                                  editingProfile: "1",
+                                  editProfileName: profile.name,
+                                  editProfileAvatar: profile.avatar,
+                                  editProfileBio: profile.bio,
+                                })}
+                              >
+                                Edit Profile
+                              </cf-button>
+                            )}
+                        </cf-hstack>
+                        {profile.bio
+                          ? <p>{profile.bio}</p>
+                          : <p className="cf-muted">No bio added yet.</p>}
+                        {uiState("editingProfile") === "1" && (
+                          <cf-vstack>
+                            <cf-hstack>
+                              <cf-input
+                                placeholder="Avatar emoji"
+                                value={uiState("editProfileAvatar")}
+                                oncf-input={bindUiState("editProfileAvatar")}
+                              />
+                              <cf-input
+                                placeholder="Display name"
+                                value={uiState("editProfileName")}
+                                oncf-input={bindUiState("editProfileName")}
+                              />
+                            </cf-hstack>
+                            <cf-textarea
+                              placeholder="Bio"
+                              value={uiState("editProfileBio")}
+                              oncf-input={bindUiState("editProfileBio")}
+                            />
+                            <cf-hstack>
+                              <cf-button
+                                className="cf-btn-primary"
+                                onClick={editProfile(
+                                  {
+                                    name: uiState("editProfileName"),
+                                    avatar: uiState("editProfileAvatar"),
+                                    bio: uiState("editProfileBio"),
+                                  },
+                                  {
+                                    setUiStateAfter: { editingProfile: "0" },
+                                  },
+                                )}
+                              >
+                                Save Profile
+                              </cf-button>
+                            </cf-hstack>
+                          </cf-vstack>
+                        )}
+                      </cf-vstack>
+                    </cf-card>
+                  )}
+                </cf-each>
+              )}
+
+            {viewCount(currentViewerProfile) > 0 && (
+              <cf-card>
+                <cf-vstack>
+                  <h3>External Links</h3>
+                  <cf-each
+                    view={viewerExternalLinks}
+                    key="id"
+                    empty={
+                      <p className="cf-muted">
+                        No external links attached yet.
+                      </p>
+                    }
+                  >
+                    {(link: ViewRow<typeof viewerExternalLinks>) => (
+                      <cf-hstack className="cf-row-between">
+                        <a href={link.url} target="_blank" rel="noreferrer">
+                          {link.label}
+                        </a>
+                        <cf-button
+                          className="cf-btn-sm"
+                          onClick={removeExternalLink({ linkId: link.id })}
+                        >
+                          Remove
+                        </cf-button>
+                      </cf-hstack>
+                    )}
+                  </cf-each>
+                  <cf-hstack>
+                    <cf-input
+                      placeholder="Label (e.g. GitHub)"
+                      value={uiState("newLinkLabel")}
+                      oncf-input={bindUiState("newLinkLabel")}
                     />
-                  </div>
-                  <textarea
-                    className="cf-input"
-                    placeholder="Short bio"
-                    value={uiState("profileDraftBio")}
-                    onChange={bindUiState("profileDraftBio")}
-                  />
-                  <div className="cf-row">
-                    <button
-                      type="button"
-                      className="cf-btn cf-btn-primary"
-                      onClick={createProfile(
+                    <cf-input
+                      placeholder="https://..."
+                      value={uiState("newLinkUrl")}
+                      oncf-input={bindUiState("newLinkUrl")}
+                    />
+                    <cf-button
+                      onClick={addExternalLink(
                         {
-                          name: uiState("profileDraftName"),
-                          avatar: uiState("profileDraftAvatar", "🙂"),
-                          bio: uiState("profileDraftBio"),
+                          label: uiState("newLinkLabel"),
+                          url: uiState("newLinkUrl"),
                         },
                         {
-                          clearUiState: [
-                            "profileDraftName",
-                            "profileDraftBio",
-                          ],
+                          clearUiState: ["newLinkLabel", "newLinkUrl"],
                         },
                       )}
                     >
-                      Create #profile
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )
-            : (
-              <cf-each view={currentViewerProfile} key="principalDid">
-                {(profile: ViewRow<typeof currentViewerProfile>) => (
-                  <div className="cf-card">
-                    <div className="cf-stack">
-                      <div className="cf-row cf-row-between">
-                        <div className="cf-row">
-                          <span className="cf-avatar">{profile.avatar}</span>
-                          <div className="cf-stack">
-                            <h2>{profile.name}</h2>
-                            <span className="cf-pill">
-                              {profile.principalDid}
-                            </span>
-                          </div>
-                        </div>
-                        {uiState("editingProfile") === "1"
-                          ? (
-                            <button
-                              type="button"
-                              className="cf-btn"
-                              onClick={setUiState({ editingProfile: "0" })}
-                            >
-                              Cancel
-                            </button>
-                          )
-                          : (
-                            <button
-                              type="button"
-                              className="cf-btn"
-                              onClick={setUiState({
-                                editingProfile: "1",
-                                editProfileName: profile.name,
-                                editProfileAvatar: profile.avatar,
-                                editProfileBio: profile.bio,
-                              })}
-                            >
-                              Edit Profile
-                            </button>
-                          )}
-                      </div>
-                      {profile.bio
-                        ? <p>{profile.bio}</p>
-                        : <p className="cf-muted">No bio added yet.</p>}
-                      {uiState("editingProfile") === "1" && (
-                        <div className="cf-stack">
-                          <div className="cf-row">
-                            <input
-                              className="cf-input"
-                              placeholder="Avatar emoji"
-                              value={uiState("editProfileAvatar")}
-                              onChange={bindUiState("editProfileAvatar")}
-                            />
-                            <input
-                              className="cf-input"
-                              placeholder="Display name"
-                              value={uiState("editProfileName")}
-                              onChange={bindUiState("editProfileName")}
-                            />
-                          </div>
-                          <textarea
-                            className="cf-input"
-                            placeholder="Bio"
-                            value={uiState("editProfileBio")}
-                            onChange={bindUiState("editProfileBio")}
-                          />
-                          <div className="cf-row">
-                            <button
-                              type="button"
-                              className="cf-btn cf-btn-primary"
-                              onClick={editProfile(
-                                {
-                                  name: uiState("editProfileName"),
-                                  avatar: uiState("editProfileAvatar"),
-                                  bio: uiState("editProfileBio"),
-                                },
-                                {
-                                  setUiStateAfter: { editingProfile: "0" },
-                                },
-                              )}
-                            >
-                              Save Profile
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </cf-each>
+                      Add Link
+                    </cf-button>
+                  </cf-hstack>
+                </cf-vstack>
+              </cf-card>
             )}
 
-          {viewCount(currentViewerProfile) > 0 && (
-            <div className="cf-card">
-              <div className="cf-stack">
-                <h3>External Links</h3>
+            <cf-card>
+              <cf-vstack>
+                <h3>Verified External Identities</h3>
                 <cf-each
-                  view={viewerExternalLinks}
+                  view={viewerVerifiedIdentities}
                   key="id"
                   empty={
-                    <p className="cf-muted">No external links attached yet.</p>
+                    <p className="cf-muted">
+                      No Loom-verified external identity claims yet.
+                    </p>
                   }
                 >
-                  {(link: ViewRow<typeof viewerExternalLinks>) => (
-                    <div className="cf-row cf-row-between">
-                      <a href={link.url} target="_blank" rel="noreferrer">
-                        {link.label}
-                      </a>
-                      <button
-                        type="button"
-                        className="cf-btn cf-btn-sm"
-                        onClick={removeExternalLink({ linkId: link.id })}
-                      >
-                        Remove
-                      </button>
-                    </div>
+                  {(claim: ViewRow<typeof viewerVerifiedIdentities>) => (
+                    <cf-hstack className="cf-row-between">
+                      <cf-hstack>
+                        <span className="cf-pill">{claim.claimType}</span>
+                        <strong>{claim.claimValue}</strong>
+                      </cf-hstack>
+                      <span className="cf-muted">{claim.issuerDid}</span>
+                    </cf-hstack>
                   )}
                 </cf-each>
-                <div className="cf-row">
-                  <input
-                    className="cf-input"
-                    placeholder="Label (e.g. GitHub)"
-                    value={uiState("newLinkLabel")}
-                    onChange={bindUiState("newLinkLabel")}
-                  />
-                  <input
-                    className="cf-input"
-                    placeholder="https://..."
-                    value={uiState("newLinkUrl")}
-                    onChange={bindUiState("newLinkUrl")}
-                  />
-                  <button
-                    type="button"
-                    className="cf-btn"
-                    onClick={addExternalLink(
-                      {
-                        label: uiState("newLinkLabel"),
-                        url: uiState("newLinkUrl"),
-                      },
-                      {
-                        clearUiState: ["newLinkLabel", "newLinkUrl"],
-                      },
-                    )}
-                  >
-                    Add Link
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+              </cf-vstack>
+            </cf-card>
 
-          <div className="cf-card">
-            <div className="cf-stack">
-              <h3>Verified External Identities</h3>
-              <cf-each
-                view={viewerVerifiedIdentities}
-                key="id"
-                empty={
-                  <p className="cf-muted">
-                    No Loom-verified external identity claims yet.
-                  </p>
-                }
-              >
-                {(claim: ViewRow<typeof viewerVerifiedIdentities>) => (
-                  <div className="cf-row cf-row-between">
-                    <div className="cf-row">
-                      <span className="cf-pill">{claim.claimType}</span>
-                      <strong>{claim.claimValue}</strong>
-                    </div>
-                    <span className="cf-muted">{claim.issuerDid}</span>
-                  </div>
-                )}
-              </cf-each>
-            </div>
-          </div>
+            <cf-card data-ui-pattern={PRIVATE_INBOX_REFUSAL_SURFACE}>
+              <cf-vstack>
+                <cf-hstack className="cf-row-between">
+                  <h3>OwnerPrivate ShareInbox ({viewCount(inboxView)})</h3>
+                  {viewCount(inboxView) > 0 && (
+                    <cf-button
+                      className="cf-btn-sm"
+                      onClick={replaceRefusedPrivateInbox({})}
+                    >
+                      Clear Private Inbox
+                    </cf-button>
+                  )}
+                </cf-hstack>
+                <cf-each
+                  view={inboxView}
+                  key="id"
+                  empty={
+                    <p className="cf-muted">
+                      Your private ShareInbox is empty.
+                    </p>
+                  }
+                >
+                  {(offer: ViewRow<typeof inboxView>) => (
+                    <cf-hstack className="cf-row-between">
+                      <cf-vstack>
+                        <cf-hstack>
+                          <strong>{offer.title}</strong>
+                          <span className="cf-pill">{offer.kind}</span>
+                          <span className="cf-pill">{offer.status}</span>
+                        </cf-hstack>
+                        <span className="cf-muted">
+                          From {offer.fromPrincipalDid} · {offer.resourceId}
+                        </span>
+                      </cf-vstack>
+                      {offer.status === "pending" && (
+                        <cf-hstack>
+                          <cf-button
+                            className="cf-btn-primary cf-btn-sm"
+                            onClick={acceptInboxOffer({ offerId: offer.id })}
+                          >
+                            Accept
+                          </cf-button>
+                          <cf-button
+                            className="cf-btn-sm"
+                            onClick={dismissInboxOffer({ offerId: offer.id })}
+                          >
+                            Dismiss
+                          </cf-button>
+                        </cf-hstack>
+                      )}
+                    </cf-hstack>
+                  )}
+                </cf-each>
+              </cf-vstack>
+            </cf-card>
 
-          <div
-            className="cf-card"
-            data-ui-pattern={PRIVATE_INBOX_REFUSAL_SURFACE}
-          >
-            <div className="cf-stack">
-              <div className="cf-row cf-row-between">
-                <h3>OwnerPrivate ShareInbox ({viewCount(inboxView)})</h3>
-                {viewCount(inboxView) > 0 && (
-                  <button
-                    type="button"
-                    className="cf-btn cf-btn-sm"
-                    onClick={replaceRefusedPrivateInbox({})}
-                  >
-                    Clear Private Inbox
-                  </button>
-                )}
-              </div>
-              <cf-each
-                view={inboxView}
-                key="id"
-                empty={
-                  <p className="cf-muted">
-                    Your private ShareInbox is empty.
-                  </p>
-                }
-              >
-                {(offer: ViewRow<typeof inboxView>) => (
-                  <div className="cf-row cf-row-between">
-                    <div className="cf-stack">
-                      <div className="cf-row">
-                        <strong>{offer.title}</strong>
-                        <span className="cf-pill">{offer.kind}</span>
-                        <span className="cf-pill">{offer.status}</span>
-                      </div>
-                      <span className="cf-muted">
-                        From {offer.fromPrincipalDid} · {offer.resourceId}
-                      </span>
-                    </div>
-                    {offer.status === "pending" && (
-                      <div className="cf-row">
-                        <button
-                          type="button"
-                          className="cf-btn cf-btn-primary cf-btn-sm"
-                          onClick={acceptInboxOffer({ offerId: offer.id })}
-                        >
-                          Accept
-                        </button>
-                        <button
-                          type="button"
-                          className="cf-btn cf-btn-sm"
-                          onClick={dismissInboxOffer({ offerId: offer.id })}
-                        >
-                          Dismiss
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </cf-each>
-            </div>
-          </div>
-
-          <div className="cf-card">
-            <div className="cf-stack">
-              <h3>Space #profile Directory ({viewCount(allProfilesView)})</h3>
-              <cf-each
-                view={allProfilesView}
-                key="principalDid"
-                empty={
-                  <p className="cf-muted">
-                    No public #profile faces published in this space yet.
-                  </p>
-                }
-              >
-                {(member: ViewRow<typeof allProfilesView>) => (
-                  <div className="cf-row cf-row-between">
-                    <div className="cf-row">
-                      <span className="cf-avatar">{member.avatar}</span>
-                      <div className="cf-stack">
-                        <strong>{member.name}</strong>
-                        {member.bio && (
-                          <span className="cf-muted">{member.bio}</span>
-                        )}
-                      </div>
-                    </div>
-                    <span className="cf-pill">{member.principalDid}</span>
-                  </div>
-                )}
-              </cf-each>
-            </div>
-          </div>
-        </div>
-      </div>
+            <cf-card>
+              <cf-vstack>
+                <h3>Space #profile Directory ({viewCount(allProfilesView)})</h3>
+                <cf-each
+                  view={allProfilesView}
+                  key="principalDid"
+                  empty={
+                    <p className="cf-muted">
+                      No public #profile faces published in this space yet.
+                    </p>
+                  }
+                >
+                  {(member: ViewRow<typeof allProfilesView>) => (
+                    <cf-hstack className="cf-row-between">
+                      <cf-hstack>
+                        <cf-avatar>{member.avatar}</cf-avatar>
+                        <cf-vstack>
+                          <strong>{member.name}</strong>
+                          {member.bio && (
+                            <span className="cf-muted">{member.bio}</span>
+                          )}
+                        </cf-vstack>
+                      </cf-hstack>
+                      <span className="cf-pill">{member.principalDid}</span>
+                    </cf-hstack>
+                  )}
+                </cf-each>
+              </cf-vstack>
+            </cf-card>
+          </cf-vstack>
+        </cf-screen>
+      </cf-theme>
     ),
     profileFaces,
     allProfilesView,

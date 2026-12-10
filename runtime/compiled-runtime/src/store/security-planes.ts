@@ -1684,6 +1684,11 @@ export function applyOwnerSpaceRecovery(
         const floorOk = input.integTable.satisfiesRequiredFloor(
           slot.integId,
           requiredFloor,
+          {
+            entityKey: row.primaryKey,
+            slotId: slot.slotId,
+            currentSlotWriteSeq: slot.lastSlotWriteSeq,
+          },
         );
         if (!floorOk) {
           throw new RecoveryFloorViolationError(
@@ -2066,6 +2071,11 @@ export class SchemaEvolutionEngine {
           !integTable.satisfiesRequiredFloor(
             slotMeta.integId,
             col.requiredIntegFloor,
+            {
+              entityKey: tuple.primaryKey,
+              slotId: slotMeta.slotId,
+              currentSlotWriteSeq: slotMeta.lastSlotWriteSeq,
+            },
           )
         ) {
           failingFieldUids.push(col.fieldUid);

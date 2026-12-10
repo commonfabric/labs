@@ -149,3 +149,14 @@ and empty client caches over a `50 ms` RTT link (`clientRoundTripCount = 1`):
 | Federated `1.0`-WAN-RTT `20`-space / `4`-server `SubPlanProjection` (`COLD`) | `57.47 / 58.08 ms` | `<= 70 / 130 ms` | `interServerRoundTripCount = 1.0`; wakes `20` `COLD` remote SQLite stores |
 | Federated `1.0`-WAN-RTT `VerifyReceiptFresh` fenced commit | `50.24 / 50.33 ms` | `<= 55 / 100 ms` | `interServerRoundTripCount = 1.0`; mid-lease revocation push verified (`25.05 ms`) |
 | `v2 -> v3` offline clone migration (`migrateV2SnapshotOnClone`) | `86.96%` row reduction | `> 80%` reduction | Drops `computed:` / `[UI]` docs; `100%` exported entity equivalence |
+
+---
+
+## Measurement Scope Qualifications & Post-Review Audit (`#10472`)
+
+Independent probing and review of the December 2026 prototype (`@commonfabric/compiled-runtime` at `c42dbdfdc6`) identified important boundaries on what the figures above did and did not exercise, recorded here so future comparisons do not misread in-process prototype numbers as end-to-end browser-harness validation:
+
+1. **In-process vs. socket-injected transport & browser rendering:** Slices A, C, and D (`run-validation-slices.ts`) ran client and server actors inside one Deno process, computing `totalEndToEndMs` by adding `simulatedNetworkMs` (`50 ms`) to measured in-process compute/SQLite times rather than injecting latency across a real OS socket with headless Chrome rendering.
+2. **macOS `PRAGMA synchronous = FULL` vs. `PRAGMA fullfsync = ON`:** SQLite WAL benchmarks above ran with `PRAGMA synchronous = FULL` and `fullfsync` off (`~0.42 ms` per unbatched commit on macOS/APFS, vs. `~3.9–4.0 ms` when `PRAGMA fullfsync = ON` flushes stable media caches).
+3. **Cache-hit medians vs. first-read / post-write / second-viewer reads:** The initial 7-sample `runFaithfulPatternsBenchmark` loop timed 7 back-to-back reads without intervening writes (`1` cold scan + `6` `viewerCache` frontier hits, where `p95` at `N = 7` equals the sample maximum), and `SpaceHost` originally released view demand leases at mount (`0` views kept in `Maintained` state). Separating **first cold read**, **read immediately after a write**, **a second viewer's first read**, and **repeated cached reads**—with active `Maintained` view leases and `>= 200` samples for `p95`—is mandatory for all subsequent rounds.
+4. **Correctness & noninterference gates fixed/recorded during review:** Probing also surfaced (and added regression gates for) implicit-flow leaks through early `return`, single-arm variable mutation, `assert()` fault codes, and caller-visible `fuelUsed`/audit counters; indirect `.wasm` `declaredReadRelations` view invalidation (`RoomMembers` inside `Rooms` filter); durable `event_nonce` and dynamic `ConfClassId`/`IntegRecordId` catalog persistence across SQLite close/reopen; cutoff-backed refill on truncated `max(4K, 256)` `top_k` checkpoints; and zero-silent-drop compiler diagnostics on unsupported TypeScript constructs.

@@ -185,7 +185,11 @@ export interface VmExecutionOutput {
   readonly stagedOutbox: readonly StagedOutboxIntent[];
 
   /** Deterministic fault record when `ok === false`. */
-  readonly fault?: { readonly code: string; readonly message: string };
+  readonly fault?: {
+    readonly code: string;
+    readonly message: string;
+    readonly confId?: ConfClassId;
+  };
 }
 
 /** Result returned by static `PlanVerifier` checks. */
@@ -221,6 +225,7 @@ const DEFAULT_WASM_PATH = join(
 );
 
 let sharedModulePromise: Promise<WebAssembly.Module> | undefined;
+let sharedCompiledModule: WebAssembly.Module | undefined;
 let sharedModuleByteLength: number | undefined;
 
 /** Returns the filesystem path to `artifacts/compiled_runtime_core.wasm`. */
@@ -231,10 +236,14 @@ export function getCompiledRuntimeWasmPath(): string {
 /** Loads and compiles `compiled_runtime_core.wasm` once per process. */
 export function loadCompiledRuntimeWasmModule(): Promise<WebAssembly.Module> {
   if (sharedModulePromise === undefined) {
-    sharedModulePromise = Deno.readFile(DEFAULT_WASM_PATH).then((bytes) => {
-      sharedModuleByteLength = bytes.byteLength;
-      return WebAssembly.compile(new Uint8Array(bytes));
-    });
+    sharedModulePromise = Deno.readFile(DEFAULT_WASM_PATH).then(
+      async (bytes) => {
+        sharedModuleByteLength = bytes.byteLength;
+        const compiled = await WebAssembly.compile(new Uint8Array(bytes));
+        sharedCompiledModule = compiled;
+        return compiled;
+      },
+    );
   }
   return sharedModulePromise;
 }
@@ -307,10 +316,12 @@ export class WasmLtHashAccumulator {
  * single-slot `CFT1` tuple reader, and `BLAKE3-LtHash` accumulator.
  */
 export class WasmCoreEngine {
+  #module: WebAssembly.Module | undefined;
   #exports: WasmCoreExports;
 
   /** Constructs an instance wrapping a compiled WASM module instance. */
-  constructor(instance: WebAssembly.Instance) {
+  constructor(instance: WebAssembly.Instance, module?: WebAssembly.Module) {
+    this.#module = module ?? sharedCompiledModule;
     this.#exports = extractWasmExports(instance);
   }
 
@@ -318,7 +329,7 @@ export class WasmCoreEngine {
   static async create(): Promise<WasmCoreEngine> {
     const mod = await loadCompiledRuntimeWasmModule();
     const instance = await WebAssembly.instantiate(mod, {});
-    return new WasmCoreEngine(instance);
+    return new WasmCoreEngine(instance, mod);
   }
 
   /**
@@ -353,9 +364,24 @@ export class WasmCoreEngine {
   verifyFunction(func: TypedSsaFunction): VerifyResult {
     const w = new ByteWriter();
     encodeSsaFunction(w, func);
-    this.#writeInput(w.toUint8Array());
-    const status = this.#exports.wasmVerifyFunction();
-    const out = this.#readOutput();
+    const payload = w.toUint8Array();
+    let status: number;
+    let out: Uint8Array;
+    try {
+      this.#writeInput(payload);
+      status = this.#exports.wasmVerifyFunction();
+      out = this.#readOutput();
+    } catch (err) {
+      this.#recoverFromTrap();
+      if (err instanceof WebAssembly.RuntimeError) {
+        return {
+          ok: false,
+          code: "WasmTrap",
+          message: err.message || "WebAssembly runtime trap",
+        };
+      }
+      throw err;
+    }
     if (status === 1) {
       return { ok: true };
     }
@@ -393,9 +419,29 @@ export class WasmCoreEngine {
         },
         funcBytes,
       );
-      this.#writeInput(w.toUint8Array());
-      this.#exports.wasmExecuteFunction();
-      const outcome = decodeVmWireOutcome(this.#readOutput());
+      const payload = w.toUint8Array();
+      let outcome: DecodedVmWireOutcome;
+      try {
+        this.#writeInput(payload);
+        this.#exports.wasmExecuteFunction();
+        outcome = decodeVmWireOutcome(this.#readOutput());
+      } catch (err) {
+        this.#recoverFromTrap();
+        if (err instanceof WebAssembly.RuntimeError) {
+          return {
+            ok: false,
+            fuelUsed: 0,
+            writtenTuples: [],
+            deletedKeys: [],
+            stagedOutbox: [],
+            fault: {
+              code: "WasmTrap",
+              message: err.message || "WebAssembly runtime trap",
+            },
+          };
+        }
+        throw err;
+      }
       if (outcome.kind === "done") {
         return outcome.output;
       }
@@ -493,9 +539,16 @@ export class WasmCoreEngine {
 
   /** Reads one `slotId` from `encodedBytes` via the Rust `O(1)` tuple reader. */
   readTupleSlot(encodedBytes: Uint8Array, slotId: SlotId): DecodedTupleSlot {
-    this.#writeInput(encodedBytes);
-    const status = this.#exports.wasmReadTupleSlot(slotId);
-    const out = this.#readOutput();
+    let status: number;
+    let out: Uint8Array;
+    try {
+      this.#writeInput(encodedBytes);
+      status = this.#exports.wasmReadTupleSlot(slotId);
+      out = this.#readOutput();
+    } catch (err) {
+      this.#recoverFromTrap();
+      throw err;
+    }
     const r = new ByteReader(out);
     if (status === 0) {
       r.readU8();
@@ -529,7 +582,13 @@ export class WasmCoreEngine {
 
   /** Allocates a new 2,048-byte `WasmLtHashAccumulator`. */
   ltHashCreate(): WasmLtHashAccumulator {
-    const handle = this.#exports.wasmLtHashCreate();
+    let handle: number;
+    try {
+      handle = this.#exports.wasmLtHashCreate();
+    } catch (err) {
+      this.#recoverFromTrap();
+      throw err;
+    }
     if (handle === 0) {
       throw new Error("Failed to allocate WASM LtHash accumulator");
     }
@@ -538,9 +597,14 @@ export class WasmCoreEngine {
 
   /** Computes a 32-byte BLAKE3 digest via the Rust core. */
   blake3Hash(data: Uint8Array): Uint8Array {
-    this.#writeInput(data);
-    this.#exports.wasmBlake3Hash();
-    return this.#readOutput();
+    try {
+      this.#writeInput(data);
+      this.#exports.wasmBlake3Hash();
+      return this.#readOutput();
+    } catch (err) {
+      this.#recoverFromTrap();
+      throw err;
+    }
   }
 
   /** Computes a lowercase hexadecimal BLAKE3 digest via the Rust core. */
@@ -550,31 +614,66 @@ export class WasmCoreEngine {
 
   /** Internal bridge used by `WasmLtHashAccumulator.addElement()`. */
   accessForLtHashAdd(handle: number, canonicalBytes: Uint8Array): void {
-    this.#writeInput(canonicalBytes);
-    if (this.#exports.wasmLtHashAdd(handle) === 0) {
+    let status: number;
+    try {
+      this.#writeInput(canonicalBytes);
+      status = this.#exports.wasmLtHashAdd(handle);
+    } catch (err) {
+      this.#recoverFromTrap();
+      throw err;
+    }
+    if (status === 0) {
       throw new Error(`Invalid WASM LtHash handle ${handle}`);
     }
   }
 
   /** Internal bridge used by `WasmLtHashAccumulator.removeElement()`. */
   accessForLtHashRemove(handle: number, canonicalBytes: Uint8Array): void {
-    this.#writeInput(canonicalBytes);
-    if (this.#exports.wasmLtHashRemove(handle) === 0) {
+    let status: number;
+    try {
+      this.#writeInput(canonicalBytes);
+      status = this.#exports.wasmLtHashRemove(handle);
+    } catch (err) {
+      this.#recoverFromTrap();
+      throw err;
+    }
+    if (status === 0) {
       throw new Error(`Invalid WASM LtHash handle ${handle}`);
     }
   }
 
   /** Internal bridge used by `WasmLtHashAccumulator.digestBytes()`. */
   accessForLtHashDigest(handle: number): Uint8Array {
-    if (this.#exports.wasmLtHashDigest(handle) === 0) {
+    let status: number;
+    let out: Uint8Array;
+    try {
+      status = this.#exports.wasmLtHashDigest(handle);
+      out = status === 0 ? new Uint8Array(0) : this.#readOutput();
+    } catch (err) {
+      this.#recoverFromTrap();
+      throw err;
+    }
+    if (status === 0) {
       throw new Error(`Invalid WASM LtHash handle ${handle}`);
     }
-    return this.#readOutput();
+    return out;
   }
 
   /** Internal bridge used by `WasmLtHashAccumulator.free()`. */
   accessForLtHashFree(handle: number): void {
-    this.#exports.wasmLtHashFree(handle);
+    try {
+      this.#exports.wasmLtHashFree(handle);
+    } catch (err) {
+      this.#recoverFromTrap();
+      throw err;
+    }
+  }
+
+  #recoverFromTrap(): void {
+    if (this.#module !== undefined) {
+      const freshInstance = new WebAssembly.Instance(this.#module, {});
+      this.#exports = extractWasmExports(freshInstance);
+    }
   }
 
   #writeInput(bytes: Uint8Array): void {
@@ -1881,6 +1980,7 @@ function decodeVmWireOutcome(bytes: Uint8Array): DecodedVmWireOutcome {
   if (status !== 1) {
     const code = r.readStr();
     const message = r.readStr();
+    const confId = r.readU32();
     return {
       kind: "done",
       output: {
@@ -1889,7 +1989,7 @@ function decodeVmWireOutcome(bytes: Uint8Array): DecodedVmWireOutcome {
         writtenTuples: [],
         deletedKeys: [],
         stagedOutbox: [],
-        fault: { code, message },
+        fault: confId !== 0 ? { code, message, confId } : { code, message },
       },
     };
   }

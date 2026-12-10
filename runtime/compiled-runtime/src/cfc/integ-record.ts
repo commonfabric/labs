@@ -397,7 +397,8 @@ export class IntegRecordTable {
   }
 
   /**
-   * Interns `atom` into an unbounded `u32` atom ID (`>= 1`).
+   * Interns `atom` into an unbounded `u32` atom ID (`>= 1`). Throws if `atom`
+   * was already interned under a conflicting `propagationClass`.
    */
   internAtom(
     atom: CfcAtom,
@@ -406,6 +407,16 @@ export class IntegRecordTable {
     const key = canonicalAtomKey(atom);
     const existingId = this.#lookupAtomId(key, atom);
     if (existingId !== undefined) {
+      if (
+        propagationClass !== undefined &&
+        this.#atomClassesById[existingId] !== propagationClass
+      ) {
+        throw new Error(
+          `Integrity atom ${key} already interned with propagationClass "${
+            this.#atomClassesById[existingId]
+          }", cannot re-intern as "${propagationClass}"`,
+        );
+      }
       return existingId;
     }
     const id = this.#atomsById.length;
@@ -697,19 +708,23 @@ export class IntegRecordTable {
     if (requiredAtoms.length === 0) return true;
     const registry = liveContext?.witnessRegistry ?? this.#witnessRegistry;
     const liveValueIds: number[] = [];
-    for (let i = 0; i < rec.valueBound.length; i++) {
-      const atomId = rec.valueBound[i];
-      if (
-        liveContext === undefined ||
-        registry === undefined ||
-        registry.isValid(
-          liveContext.entityKey,
-          liveContext.slotId,
-          atomId,
-          liveContext.currentSlotWriteSeq,
-        )
-      ) {
-        liveValueIds.push(atomId);
+    if (
+      liveContext !== undefined &&
+      liveContext.entityKey.length > 0 &&
+      registry !== undefined
+    ) {
+      for (let i = 0; i < rec.valueBound.length; i++) {
+        const atomId = rec.valueBound[i];
+        if (
+          registry.isValid(
+            liveContext.entityKey,
+            liveContext.slotId,
+            atomId,
+            liveContext.currentSlotWriteSeq,
+          )
+        ) {
+          liveValueIds.push(atomId);
+        }
       }
     }
     if (rec.hereditary.length === 0 && liveValueIds.length === 0) {
@@ -772,6 +787,118 @@ export class IntegRecordTable {
       }
     }
     return true;
+  }
+
+  /**
+   * Exports all interned integrity atoms and `IntegRecord` slices so durable
+   * stores can persist and reload dynamic records across restarts.
+   */
+  exportCatalog(): {
+    readonly atoms: readonly {
+      readonly id: number;
+      readonly atom: CfcAtom;
+      readonly propagationClass: IntegrityPropagationClass;
+    }[];
+    readonly records: readonly {
+      readonly id: IntegRecordId;
+      readonly hereditary: readonly number[];
+      readonly valueBound: readonly number[];
+      readonly provenance: readonly number[];
+    }[];
+  } {
+    const atoms: {
+      readonly id: number;
+      readonly atom: CfcAtom;
+      readonly propagationClass: IntegrityPropagationClass;
+    }[] = [];
+    for (let id = 1; id < this.#atomsById.length; id++) {
+      atoms.push({
+        id,
+        atom: this.#atomsById[id]!,
+        propagationClass: this.#atomClassesById[id],
+      });
+    }
+    const records: {
+      readonly id: IntegRecordId;
+      readonly hereditary: readonly number[];
+      readonly valueBound: readonly number[];
+      readonly provenance: readonly number[];
+    }[] = [];
+    for (let id = 1; id < this.#recordsById.length; id++) {
+      const rec = this.#recordsById[id];
+      records.push({
+        id,
+        hereditary: [...rec.hereditary],
+        valueBound: [...rec.valueBound],
+        provenance: [...rec.provenance],
+      });
+    }
+    return { atoms, records };
+  }
+
+  /**
+   * Restores interned integrity atoms and `IntegRecord` slices exported by
+   * `exportCatalog()` at their original numeric IDs.
+   */
+  importCatalog(catalog: {
+    readonly atoms: readonly {
+      readonly id: number;
+      readonly atom: CfcAtom;
+      readonly propagationClass: IntegrityPropagationClass;
+    }[];
+    readonly records: readonly {
+      readonly id: IntegRecordId;
+      readonly hereditary: readonly number[];
+      readonly valueBound: readonly number[];
+      readonly provenance: readonly number[];
+    }[];
+  }): void {
+    const atomIdMap = new Map<number, number>();
+    const sortedAtoms = [...catalog.atoms].sort((a, b) => a.id - b.id);
+    for (const entry of sortedAtoms) {
+      if (entry.id < 1) continue;
+      while (this.#atomsById.length < entry.id) {
+        const padId = this.#atomsById.length;
+        this.internAtom(`cfc-catalog-atom-pad:${padId}`, "value-bound");
+      }
+      const actualId = this.internAtom(entry.atom, entry.propagationClass);
+      atomIdMap.set(entry.id, actualId);
+    }
+
+    const remapSlice = (raw: readonly number[]): Uint32Array =>
+      sortedUniqueU32(
+        raw
+          .map((oldId) => atomIdMap.get(oldId) ?? oldId)
+          .filter((id) => id >= 1 && id < this.#atomsById.length),
+      );
+
+    const sortedRecords = [...catalog.records].sort((a, b) => a.id - b.id);
+    for (const rec of sortedRecords) {
+      if (rec.id <= EMPTY_INTEG_ID) continue;
+      while (this.#recordsById.length < rec.id) {
+        const padId = this.#recordsById.length;
+        this.internRecord({ valueBound: [`cfc-catalog-rec-pad:${padId}`] });
+      }
+      if (rec.id < this.#recordsById.length) {
+        continue;
+      }
+      const internedId = this.#internSortedSlices(
+        remapSlice(rec.hereditary),
+        remapSlice(rec.valueBound),
+        remapSlice(rec.provenance),
+      );
+      if (internedId !== rec.id) {
+        const existing = this.#recordsById[internedId];
+        this.#recordsById.push(
+          Object.freeze({
+            id: rec.id,
+            hereditary: existing.hereditary,
+            valueBound: existing.valueBound,
+            provenance: existing.provenance,
+          }),
+        );
+      }
+    }
   }
 
   /** Helper for `meetBranchPc()`, intersecting all three sorted slices. */

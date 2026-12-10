@@ -37,7 +37,7 @@ describe("lower", () => {
         interface Task {
           id: string;
           title: string;
-          priority: number;
+          priority: bigint;
           done: boolean;
           avatarUrl: string;
           ownerCap: CapabilityRef;
@@ -70,8 +70,8 @@ describe("lower", () => {
           .aggregate({ groupBy: ["done"], op: "count", rowMode: "cleared" });
 
         const upsertTask = handler((ev) => {
-          const seq = allocateSeq("task_seq");
           const existing = Tasks.get(ev.id);
+          const seq = existing.priority + 1;
           if (existing.done) {
             Tasks.set(ev.id, { title: ev.title, priority: seq });
           } else {
@@ -287,7 +287,7 @@ describe("lower", () => {
           Default,
           handler,
           NAME,
-          OwnerProtectedProfileWrite,
+          WriteAuthorizedBy,
           pattern,
           PerSession,
           UI,
@@ -311,7 +311,7 @@ describe("lower", () => {
         }
 
         export interface DemoPatternInput {
-          bio: OwnerProtectedProfileWrite<Writable<string | Default<string, "">>>;
+          bio: WriteAuthorizedBy<Writable<string | Default<string, "">>>;
           items: Writable<PollItem[] | Default<PollItem[], []>>;
           crossrefs: Statement<CrossrefItem[] | Default<CrossrefItem[], []>>;
           draftTitle: PerSession<string | Default<string, "">>;
@@ -1584,6 +1584,120 @@ describe("lower", () => {
       expect(earlyOut.ok).toBe(true);
       expect(earlyOut.returnValue?.value).toBe("cold:early:5");
       expect(earlyOut.returnValue?.confId).toBe(1);
+
+      // Verify `??`, `&&=`, `||=`, and `do..while` iteration 2+ carry secret PC
+      // confidentiality and block public state writes with ConfidentialControlFlowLeak.
+      const extraPcSource = `
+        const SECRET_CONF = defineConfClass(1, ["user:alice"]);
+        const Secrets = defineRelation("secrets", {
+          relationId: 1,
+          primaryKey: "id",
+          columns: {
+            id: "utf8",
+            flag: { kind: "bool", declaredConf: SECRET_CONF },
+            optNote: { kind: "utf8", nullable: true, declaredConf: SECRET_CONF },
+          },
+        });
+        const PublicLog = defineRelation("public_log", {
+          relationId: 2,
+          primaryKey: "id",
+          sharedPartitionMaxExistenceConfId: 0,
+          columns: {
+            id: "utf8",
+            note: "utf8",
+          },
+        });
+
+        export const leakViaNullishCoalesce = defineHandler(
+          "leakViaNullishCoalesce",
+          { params: [{ name: "id", kind: "utf8" }], returnType: "utf8" },
+          ({ id }) => {
+            const s = Secrets.get(id);
+            return s.optNote ??
+              PublicLog.set("coalesce", { id: "coalesce", note: "leaked" });
+          },
+        );
+
+        export const leakViaDoWhileSecondIter = defineHandler(
+          "leakViaDoWhileSecondIter",
+          { params: [{ name: "id", kind: "utf8" }], returnType: "i64" },
+          ({ id }) => {
+            const s = Secrets.get(id);
+            let step = 0;
+            do {
+              if (step === 1) {
+                PublicLog.set("do-iter-2", { id: "do-iter-2", note: "leaked" });
+              }
+              step = step + 1;
+            } while (s.flag && step < 2);
+            return step;
+          },
+        );
+      `;
+      const extraPcBundle = compilePatternSource({
+        file: "patterns/system/pc-extra-guards.ts",
+        sourceText: extraPcSource,
+      });
+      expect(
+        extraPcBundle.diagnostics.filter((d) => d.severity === "error"),
+      ).toEqual([]);
+      for (const fn of extraPcBundle.functions) {
+        expect(wasmEngine.verifyFunction(fn)).toEqual({ ok: true });
+      }
+
+      const secretNullLogical: Omit<StoredTuple, "encodedBytes"> = {
+        relationId: 1,
+        descriptorId: 1,
+        primaryKey: "s-null",
+        createdSeq: 1,
+        opIdx: 0,
+        updatedSeq: 1,
+        header: {
+          declaredConfId: 1,
+          declaredIntegId: 1,
+          derivedConfId: 1,
+          derivedIntegId: 1,
+          shapeConfId: 0,
+          linkCarriedConfId: 0,
+        },
+        slots: [
+          { slotId: 0, confId: 0, integId: 1, lastSlotWriteSeq: 1 },
+          { slotId: 1, confId: 1, integId: 1, lastSlotWriteSeq: 1 },
+          { slotId: 2, confId: 1, integId: 1, lastSlotWriteSeq: 1 },
+        ],
+        values: ["s-null", true, null],
+      };
+      const secretNullRow: StoredTuple = {
+        ...secretNullLogical,
+        encodedBytes: encodeBinaryTuple(secretNullLogical),
+      };
+      const coalesceFn = extraPcBundle.functions.find(
+        (f) => f.name === "leakViaNullishCoalesce",
+      )!;
+      const coalesceOut = wasmEngine.executeFunction({
+        func: coalesceFn,
+        eventId: "ev-pc-coalesce",
+        commitSeq: 10,
+        args: [{ confId: 0, integId: 1, value: "s-null" }],
+        tupleResolver: () => secretNullRow,
+      });
+      expect(coalesceOut.ok).toBe(false);
+      expect(coalesceOut.fault?.code).toBe("ConfidentialControlFlowLeak");
+      expect(coalesceOut.writtenTuples).toEqual([]);
+
+      const doWhileFn = extraPcBundle.functions.find(
+        (f) => f.name === "leakViaDoWhileSecondIter",
+      )!;
+      const doWhileOut = wasmEngine.executeFunction({
+        func: doWhileFn,
+        eventId: "ev-pc-dowhile",
+        commitSeq: 11,
+        args: [{ confId: 0, integId: 1, value: "s-null" }],
+        tupleResolver: () => secretNullRow,
+      });
+      expect(doWhileOut.ok).toBe(false);
+      expect(doWhileOut.fault?.code).toBe("ConfidentialControlFlowLeak");
+      expect(doWhileOut.writtenTuples).toEqual([]);
     });
 
     it("lowers modulo % / %= (rem_i64) and mixed i64/f64 promotion (i64_to_f64, lt_f64, le_f64, eq) into WASM-executed TypedSSA", async () => {
@@ -2507,6 +2621,163 @@ describe("lower", () => {
       };
 
       expect(typeof _verifyDslSurface).toBe("function");
+    });
+
+    it("emits `UNRESOLVED_SECURITY_POLICY` and `UNSUPPORTED_TYPE_POLICY_WRAPPER` errors instead of silently omitting policies", () => {
+      const unresolvedPolicySource = `
+        declare const DYNAMIC_SURFACE: { surfaceId: string; actionId: string };
+        declare const DYNAMIC_FLOOR: string[];
+        declare const DYNAMIC_CONF: number;
+        declare const DYNAMIC_PRINCIPALS: string[];
+        declare const DYNAMIC_CHECKS: unknown;
+        declare const DYNAMIC_SKIP: "audited" | "forbidden";
+
+        const Docs = defineRelation("docs", {
+          primaryKey: "id",
+          skipPolicy: DYNAMIC_SKIP,
+          declaredConfId: DYNAMIC_CONF,
+          sharedPartitionMaxExistenceConfId: DYNAMIC_CONF,
+          writeAuthorizedPrincipals: DYNAMIC_PRINCIPALS,
+          ownerColumn: "missingOwnerCol",
+          recipientColumn: "missingRecipientCol",
+          columns: {
+            id: "utf8",
+            secret: {
+              kind: "utf8",
+              declaredConfId: DYNAMIC_CONF,
+              requiredIntegFloor: DYNAMIC_FLOOR,
+            },
+          },
+        });
+
+        export const updateDoc = defineHandler(
+          "updateDoc",
+          {
+            trustedSurface: DYNAMIC_SURFACE,
+            requiredIntegFloor: DYNAMIC_FLOOR,
+            requiredClearanceConfId: DYNAMIC_CONF,
+            authoredByTupleChecks: DYNAMIC_CHECKS,
+            params: [{ name: "id", kind: "utf8" }],
+            returnType: "utf8",
+          },
+          ({ id }) => {
+            Docs.set(id, { id, secret: "x" });
+            return id;
+          },
+        );
+      `;
+
+      const policyBundle = compilePatternSource({
+        file: "patterns/examples/unresolved-policies.ts",
+        sourceText: unresolvedPolicySource,
+      });
+      const policyErrors = policyBundle.diagnostics.filter(
+        (d) =>
+          d.code === "UNRESOLVED_SECURITY_POLICY" && d.severity === "error",
+      );
+      expect(policyErrors.length).toBeGreaterThanOrEqual(10);
+
+      const wrapperSource = `
+        interface WrappedInput {
+          secretBio: Confidential<Writable<string>>;
+          verifiedTag: RequiresIntegrity<Writable<string>>;
+          gatedNotes: Cfc<Writable<string>>;
+          policyItems: WritePolicyAnyOf<Writable<string>>;
+          trustedFlag: TrustedActionWrite<Writable<boolean>>;
+        }
+
+        export default pattern<WrappedInput, { ok: boolean }>(() => ({
+          ok: true,
+        }));
+      `;
+
+      const wrapperBundle = compilePatternSource({
+        file: "patterns/examples/type-policy-wrappers.ts",
+        sourceText: wrapperSource,
+      });
+      const wrapperErrors = wrapperBundle.diagnostics.filter(
+        (d) =>
+          d.code === "UNSUPPORTED_TYPE_POLICY_WRAPPER" &&
+          d.severity === "error",
+      );
+      expect(wrapperErrors.length).toBe(5);
+    });
+
+    it("produces identical counter behavior across renamed user helpers and reordered relations and flags unsupported syntax in `counter.tsx`", async () => {
+      const makeCounterPattern = (
+        helperName: string,
+        counterRelFirst: boolean,
+      ) => {
+        const itemsDecl = `
+          const Items = defineRelation("items", {
+            relationId: 10,
+            primaryKey: "id",
+            writeAuthorizedPrincipals: ["*"],
+            columns: { id: "utf8", seq: "i64" },
+          });
+        `;
+        const ledgerDecl = `
+          const SequenceLedger = defineRelation("sequenceLedger", {
+            relationId: 20,
+            primaryKey: "bucket",
+            writeAuthorizedPrincipals: ["*"],
+            columns: { bucket: "utf8", current: "i64" },
+          });
+        `;
+        return `
+          ${counterRelFirst ? ledgerDecl + itemsDecl : itemsDecl + ledgerDecl}
+          function ${helperName}(bucket: string) {
+            const next = SequenceLedger.has(bucket)
+              ? SequenceLedger.get(bucket).current + 1
+              : 1;
+            SequenceLedger.set(bucket, { bucket, current: next });
+            return next;
+          }
+          export const add = defineHandler(
+            "add",
+            {
+              params: [{ name: "id", kind: "utf8" }],
+              returnType: "i64",
+            },
+            ({ id }) => {
+              const s = ${helperName}("orders");
+              Items.set(id, { id, seq: s });
+              return s;
+            },
+          );
+        `;
+      };
+
+      const bundleA = compilePatternSource({
+        file: "patterns/examples/counter-order-a.ts",
+        sourceText: makeCounterPattern("mintTicketNumber", true),
+      });
+      const bundleB = compilePatternSource({
+        file: "patterns/examples/counter-order-b.ts",
+        sourceText: makeCounterPattern("advanceOrdinalSlot", false),
+      });
+      expect(bundleA.diagnostics).toEqual([]);
+      expect(bundleB.diagnostics).toEqual([]);
+      expect(bundleA.functions[0].instructions).toEqual(
+        bundleB.functions[0].instructions,
+      );
+
+      // Verify `patterns/examples/counter/counter.tsx` emits diagnostics and legacyNodes
+      // instead of silently compiling `value.increment(1)` / `ordinal()` to no-ops.
+      const counterUrl = new URL(
+        "../../../../patterns/examples/counter/counter.tsx",
+        import.meta.url,
+      );
+      const counterSource = await Deno.readTextFile(counterUrl);
+      const counterBundle = compilePatternSource({
+        file: "patterns/examples/counter/counter.tsx",
+        sourceText: counterSource,
+      });
+      const unsupportedDiags = counterBundle.diagnostics.filter(
+        (d) => d.code === "UNSUPPORTED_SYNTAX" && d.severity === "error",
+      );
+      expect(unsupportedDiags.length).toBeGreaterThanOrEqual(2);
+      expect(counterBundle.legacyNodes.length).toBeGreaterThanOrEqual(2);
     });
   });
 });

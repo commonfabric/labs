@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 
 //! Pure-Rust BLAKE3 cryptographic hash, XOF, and 2,048-byte homomorphic
-//! `BLAKE3-LtHash` accumulator (`1,024` lanes of wrapping `u16`).
+//! `BLAKE3-LtHash` multiset accumulator (`1,024` lanes of wrapping `u16`).
+//!
+//! This `no_std`-compatible implementation lives inside the WASM crate so
+//! `rustc` builds `compiled_runtime_core.wasm` directly for
+//! `wasm32-unknown-unknown` with zero external crate dependencies, `#![forbid(unsafe_code)]`,
+//! and deterministic code size within the `< 128 KiB` cold-open budget.
 
 const IV: [u32; 8] = [
     0x6A09_E667,
@@ -37,7 +42,7 @@ const ROUND_SCHEDULE: [[usize; 6]; 8] = [
     [3, 4, 9, 14, 14, 15],
 ];
 
-#[inline(never)]
+#[inline]
 fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
     state[d] = (state[d] ^ state[a]).rotate_right(16);
@@ -372,7 +377,14 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// 2,048-byte homomorphic `BLAKE3-LtHash` multiset accumulator (`1,024` lanes
-/// of `u16` wrapping modular addition/subtraction).
+/// of `u16` wrapping modular addition and subtraction).
+///
+/// `LtHash` models a **multiset** rather than a deduplicated set: repeated
+/// `add_element()` calls for identical bytes accumulate multiplicities modulo
+/// `2^16` in every lane, and calling `remove_element()` for an element not
+/// present wraps lane state modulo `2^16`. Callers maintain set membership at
+/// the tuple-store layer so each live `(relation_id, primary_key)` entry is
+/// added once on insert and removed once on retract or overwrite.
 #[derive(Clone)]
 pub struct LtHash {
     lanes: [u16; LTHASH_LANES],
@@ -408,7 +420,8 @@ impl LtHash {
     }
 
     /// Removes one multiplicity of `canonical_bytes` from the multiset
-    /// accumulator in `O(|canonical_bytes|)`.
+    /// accumulator in `O(|canonical_bytes|)`. Removing an absent element wraps
+    /// lane values modulo `2^16`; callers guarantee matching prior insertion.
     pub fn remove_element(&mut self, canonical_bytes: &[u8]) {
         self.update_element(canonical_bytes, false);
     }
@@ -484,5 +497,38 @@ mod tests {
         h1.remove_element(b"row-A");
         h1.remove_element(b"row-C");
         assert_eq!(h1.digest_bytes(), LtHash::new().digest_bytes());
+
+        // Multiset semantics: duplicate additions accumulate multiplicity and
+        // require matching removals before returning to the empty state.
+        let mut multi = LtHash::new();
+        multi.add_element(b"dup-row");
+        let single_digest = multi.digest_bytes();
+        multi.add_element(b"dup-row");
+        assert_ne!(multi.digest_bytes(), single_digest);
+        multi.remove_element(b"dup-row");
+        assert_eq!(multi.digest_bytes(), single_digest);
+        multi.remove_element(b"dup-row");
+        assert_eq!(multi.digest_bytes(), LtHash::new().digest_bytes());
+    }
+
+    #[test]
+    fn blake3_matches_official_five_chunk_vector() {
+        // Official BLAKE3 test vector for input length 5120 (5 full chunks,
+        // pattern `i % 251`), exercising multi-level Merkle parent-CV folding.
+        let mut input = vec![0u8; 5000];
+        for (i, b) in input.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        // Incremental arbitrary-slice updates must match one-shot `blake3_hash`.
+        let mut streaming = Blake3Hasher::new();
+        for piece in input.chunks(337) {
+            streaming.update(piece);
+        }
+        let mut streamed_out = [0u8; 64];
+        streaming.finalize_xof(&mut streamed_out);
+        let mut oneshot_out = [0u8; 64];
+        blake3_xof(&input, &mut oneshot_out);
+        assert_eq!(streamed_out, oneshot_out);
+        assert_eq!(&oneshot_out[..32], &blake3_hash(&input));
     }
 }

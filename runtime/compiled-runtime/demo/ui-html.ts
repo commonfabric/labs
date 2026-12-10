@@ -43,12 +43,53 @@ const DEMO_STYLES = `
   --cf-radius-sm: 7px;
   --cf-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --cf-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --cf-theme-font-family: var(--cf-sans);
+  --cf-theme-mono-font-family: var(--cf-mono);
+  --cf-theme-color-primary: #2563eb;
+  --cf-theme-color-primary-text: #ffffff;
+  --cf-theme-color-secondary: #e2e8f0;
+  --cf-theme-color-secondary-text: #0f172a;
+  --cf-theme-color-accent: #2563eb;
+  --cf-theme-color-accent-text: #ffffff;
+  --cf-theme-color-danger: #dc2626;
+  --cf-theme-color-danger-text: #ffffff;
+  --cf-theme-color-background: #f3f5f8;
+  --cf-theme-color-surface: #ffffff;
+  --cf-theme-color-surface-subtle: #f8fafc;
+  --cf-theme-color-surface-hover: #f8fafc;
+  --cf-theme-color-text: #0f172a;
+  --cf-theme-color-text-muted: #64748b;
+  --cf-theme-color-border: #d1d5db;
+  --cf-theme-color-border-muted: #e5e7eb;
+  --cf-theme-border-radius: 10px;
+  --cf-theme-border-radius-sm: 7px;
+  --cf-theme-spacing-xs: 0.25rem;
+  --cf-theme-spacing-sm: 0.5rem;
+  --cf-theme-spacing-md: 0.75rem;
+  --cf-theme-spacing-lg: 1rem;
+  --cf-theme-spacing-xl: 1.5rem;
+  --cf-theme-spacing-tight: 0.25rem;
+  --cf-theme-spacing-normal: 0.5rem;
+  --cf-theme-spacing-relaxed: 1rem;
+  --cf-theme-spacing-loose: 1.25rem;
+  --cf-spacing-0: 0px;
+  --cf-spacing-1: 0.25rem;
+  --cf-spacing-2: 0.5rem;
+  --cf-spacing-3: 0.75rem;
+  --cf-spacing-4: 1rem;
+  --cf-spacing-5: 1.25rem;
+  --cf-spacing-6: 1.5rem;
+  --cf-spacing-8: 2rem;
   font-family: var(--cf-sans);
   font-size: 14px;
 }
 
 *, *::before, *::after {
   box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 body {
@@ -305,46 +346,182 @@ body {
   min-height: 320px;
 }
 
-cf-screen,
-cf-vstack,
-cf-hstack,
-cf-card,
-cf-avatar,
-cf-profile-badge {
-  display: block;
+cf-theme {
+  display: contents;
 }
 
 cf-screen {
   display: flex;
   flex-direction: column;
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+}
+
+cf-screen::part(main) {
+  gap: 0.85rem;
+  overflow: visible;
+}
+
+cf-screen:not(:defined) {
   gap: 0.85rem;
 }
 
-cf-vstack {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
+cf-vstack,
+cf-vgroup,
+cf-hstack,
+cf-hgroup,
+cf-card,
+cf-input,
+cf-textarea,
+cf-select,
+cf-submit-input,
+cf-message-input {
+  min-width: 0;
 }
 
-cf-hstack {
+cf-hstack > cf-input,
+cf-hgroup > cf-input {
+  flex: 1 1 160px;
+}
+
+cf-vstack:not(:defined),
+cf-vgroup:not(:defined) {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+cf-hstack:not(:defined),
+cf-hgroup:not(:defined) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
 }
 
-cf-card {
-  background: var(--cf-surface);
-  border: 1px solid var(--cf-border-soft);
-  border-radius: var(--cf-radius);
-  padding: 0.85rem 1rem;
+:is(cf-vstack, cf-vgroup, cf-hstack, cf-hgroup):not(:defined)[gap="0"] {
+  gap: 0;
 }
 
-cf-avatar,
-cf-profile-badge {
+:is(cf-vstack, cf-vgroup, cf-hstack, cf-hgroup):not(:defined)[gap="1"] {
+  gap: 0.25rem;
+}
+
+:is(cf-vstack, cf-vgroup, cf-hstack, cf-hgroup):not(:defined)[gap="2"] {
+  gap: 0.5rem;
+}
+
+:is(cf-vstack, cf-vgroup, cf-hstack, cf-hgroup):not(:defined)[gap="3"] {
+  gap: 0.75rem;
+}
+
+:is(cf-vstack, cf-vgroup, cf-hstack, cf-hgroup):not(:defined)[gap="4"] {
+  gap: 1rem;
+}
+
+:is(cf-vstack, cf-vgroup, cf-hstack, cf-hgroup):not(:defined)[gap="6"] {
+  gap: 1.5rem;
+}
+
+:is(cf-vstack, cf-vgroup, cf-hstack, cf-hgroup):not(:defined)[justify="between"] {
+  justify-content: space-between;
+}
+
+cf-card:not(:defined) {
+  display: block;
+  background: var(--cf-theme-color-surface);
+  border: 1px solid var(--cf-theme-color-border-muted);
+  border-radius: var(--cf-theme-border-radius);
+  padding: 0.9rem 1rem;
+}
+
+cf-card > :not([slot]) + :not([slot]) {
+  margin-top: 0.6rem;
+}
+
+cf-button:not(:defined) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.32rem;
+  padding: 0.38rem 0.75rem;
+  border-radius: var(--cf-theme-border-radius-sm);
+  border: 1px solid var(--cf-theme-color-primary);
+  background: var(--cf-theme-color-primary);
+  color: var(--cf-theme-color-primary-text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+cf-badge:not(:defined),
+cf-chip:not(:defined),
+cf-avatar:not(:defined),
+cf-profile-badge:not(:defined) {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+  padding: 0.14rem 0.52rem;
+  border-radius: 999px;
+  border: 1px solid var(--cf-theme-color-border-muted);
+  background: var(--cf-theme-color-surface-subtle);
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+
+cf-input:not(:defined),
+cf-textarea:not(:defined),
+cf-select:not(:defined) {
+  display: block;
+  width: 100%;
+  min-height: 2.15rem;
+  border: 1px solid var(--cf-theme-color-border);
+  border-radius: var(--cf-theme-border-radius-sm);
+  background: var(--cf-theme-color-surface);
+  padding: 0.4rem 0.65rem;
+}
+
+/*
+** Generic semantic multi-pane workspace shells inside mounted surfaces
+*/
+
+.surface-stage :is(div, section):has(> aside):has(> main) {
+  display: grid;
+  grid-template-columns: minmax(240px, 290px) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.surface-stage :is(div, section):has(> aside ~ main ~ aside) {
+  grid-template-columns: minmax(220px, 270px) minmax(0, 1fr) minmax(250px, 310px);
+}
+
+.surface-stage aside {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  background: var(--cf-surface-subtle);
+  border: 1px solid var(--cf-border-soft);
+  border-radius: var(--cf-radius);
+  padding: 0.85rem;
+}
+
+.surface-stage main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.surface-stage section {
+  min-width: 0;
+}
+
+.surface-stage header,
+.surface-stage footer {
+  min-width: 0;
 }
 
 .surface-stage h1,
@@ -730,11 +907,13 @@ button:disabled,
   color: #ffffff;
 }
 
-@media (max-width: 920px) {
+@media (max-width: 960px) {
   .cf-split,
   .cf-grid-2,
   .cf-grid-3,
-  .inspector-body {
+  .inspector-body,
+  .surface-stage :is(div, section):has(> aside):has(> main),
+  .surface-stage :is(div, section):has(> aside ~ main ~ aside) {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -801,7 +980,11 @@ const DEMO_CLIENT_SCRIPT = `
     open: true,
     selected: true,
     multiple: true,
-    autofocus: true
+    autofocus: true,
+    wrap: true,
+    reverse: true,
+    clickable: true,
+    interactive: true
   };
 
   var state = {
@@ -815,6 +998,7 @@ const DEMO_CLIENT_SCRIPT = `
     rttMs: 0,
     spaceUiState: {},
     currentSnapshot: null,
+    currentSnapshotContextKey: "",
     runtimeMetrics: null,
     lastOp: null,
     ws: null,
@@ -1140,47 +1324,360 @@ const DEMO_CLIENT_SCRIPT = `
 
   function resolveDomTag(rawTag) {
     var lower = String(rawTag || "div").toLowerCase();
-    if (lower === "cf-button") {
-      return { tag: "button", baseClass: "cf-btn", defaultType: "button" };
+    return {
+      tag: lower,
+      baseClass: "",
+      defaultType: "",
+      isCfCustom: lower.indexOf("cf-") === 0
+    };
+  }
+
+  function isCfTextEntryTag(tagLower) {
+    return tagLower === "cf-input" ||
+      tagLower === "cf-textarea" ||
+      tagLower === "cf-submit-input" ||
+      tagLower === "cf-message-input";
+  }
+
+  function isCheckboxControlTag(tagLower, el) {
+    if (tagLower === "cf-checkbox" || tagLower === "cf-switch") return true;
+    if (tagLower === "input") {
+      var t = el && (el.type || el.getAttribute("type") || "");
+      return String(t).toLowerCase() === "checkbox";
     }
-    if (lower === "cf-input" || lower === "cf-submit-input") {
-      return { tag: "input", baseClass: "cf-input", defaultType: "text" };
+    return false;
+  }
+
+  function isSelectControlTag(tagLower) {
+    return tagLower === "select" || tagLower === "cf-select";
+  }
+
+  function isTextEntryControlTag(tagLower, el) {
+    if (isCfTextEntryTag(tagLower)) return true;
+    if (tagLower === "textarea") return true;
+    if (tagLower === "input") {
+      return !isCheckboxControlTag(tagLower, el);
     }
-    if (lower === "cf-textarea" || lower === "cf-message-input") {
-      return { tag: "textarea", baseClass: "cf-textarea", defaultType: "" };
+    return false;
+  }
+
+  function isDisableableControlTag(tagLower) {
+    return tagLower === "button" ||
+      tagLower === "input" ||
+      tagLower === "textarea" ||
+      tagLower === "select" ||
+      tagLower === "cf-button" ||
+      tagLower === "cf-input" ||
+      tagLower === "cf-textarea" ||
+      tagLower === "cf-select" ||
+      tagLower === "cf-checkbox" ||
+      tagLower === "cf-switch" ||
+      tagLower === "cf-submit-input" ||
+      tagLower === "cf-message-input" ||
+      tagLower === "cf-chip";
+  }
+
+  function isReadonlyControlTag(tagLower) {
+    return tagLower === "input" ||
+      tagLower === "textarea" ||
+      isCfTextEntryTag(tagLower);
+  }
+
+  function getShadowFormControl(el) {
+    if (!el || !el.shadowRoot) return null;
+    return el.shadowRoot.querySelector("input, textarea, select");
+  }
+
+  function readLiveControlValue(el) {
+    if (!el) return "";
+    var inner = getShadowFormControl(el);
+    if (inner && typeof inner.value === "string") {
+      return inner.value;
     }
-    if (lower === "cf-select") {
-      return { tag: "select", baseClass: "cf-select", defaultType: "" };
+    if (typeof el.getValue === "function") {
+      var got = el.getValue();
+      return got === null || got === undefined ? "" : String(got);
     }
-    if (lower === "cf-checkbox") {
-      return { tag: "input", baseClass: "cf-checkbox", defaultType: "checkbox" };
+    return el.value === null || el.value === undefined ? "" : String(el.value);
+  }
+
+  function readLiveControlChecked(el) {
+    if (!el) return false;
+    var inner = getShadowFormControl(el);
+    if (inner && typeof inner.checked === "boolean") {
+      return Boolean(inner.checked);
     }
-    return { tag: lower, baseClass: "", defaultType: "" };
+    if (typeof el.getChecked === "function") {
+      return Boolean(el.getChecked());
+    }
+    return Boolean(el.checked);
+  }
+
+  function isElementFocused(el) {
+    if (!el) return false;
+    if (document.activeElement === el) return true;
+    if (el.shadowRoot && el.shadowRoot.activeElement) return true;
+    if (typeof el.matches === "function") {
+      try {
+        if (el.matches(":focus-within")) return true;
+      } catch (_err) {
+        // Ignore unsupported pseudo-class errors in minimal DOM stubs.
+      }
+    }
+    return false;
+  }
+
+  function isElementDisabled(el) {
+    if (!el) return false;
+    return Boolean(el.disabled || el.hasAttribute("disabled"));
+  }
+
+  function applyControlValueToDom(el, desiredVal) {
+    var nextStr = desiredVal === null || desiredVal === undefined
+      ? ""
+      : String(desiredVal);
+    if (el.__cfIsComposing) {
+      el.__cfPendingRemoteValue = nextStr;
+      return;
+    }
+    var tagLower = String(el.tagName || "").toLowerCase();
+    var focused = isElementFocused(el);
+    var liveVal = readLiveControlValue(el);
+    if (focused && liveVal === nextStr) {
+      return;
+    }
+    if (liveVal !== nextStr || el.value !== nextStr) {
+      el.value = nextStr;
+      var inner = getShadowFormControl(el);
+      if (inner && inner.value !== nextStr) {
+        inner.value = nextStr;
+      }
+      if (typeof el.requestUpdate === "function") {
+        el.requestUpdate();
+      }
+      if (
+        focused &&
+        tagLower === "input" &&
+        typeof el.setSelectionRange === "function"
+      ) {
+        var endPos = nextStr.length;
+        try {
+          el.setSelectionRange(endPos, endPos);
+        } catch (_err) {
+          // Non-text input types do not support selection ranges.
+        }
+      }
+    }
+    if (tagLower !== "textarea" && tagLower !== "select") {
+      if (el.getAttribute("value") !== nextStr) {
+        el.setAttribute("value", nextStr);
+      }
+    }
+  }
+
+  function applyControlCheckedToDom(el, desiredChecked) {
+    var on = Boolean(desiredChecked);
+    var liveChecked = readLiveControlChecked(el);
+    if (liveChecked !== on || Boolean(el.checked) !== on) {
+      el.checked = on;
+      var inner = getShadowFormControl(el);
+      if (inner && typeof inner.checked === "boolean" && inner.checked !== on) {
+        inner.checked = on;
+      }
+      if (typeof el.requestUpdate === "function") {
+        el.requestUpdate();
+      }
+    }
+    if (on) {
+      if (!el.hasAttribute("checked")) el.setAttribute("checked", "");
+    } else if (el.hasAttribute("checked")) {
+      el.removeAttribute("checked");
+    }
+  }
+
+  function resolveActiveViewerDisplayName() {
+    for (var i = 0; i < state.identities.length; i++) {
+      if (state.identities[i].did === state.activeViewerDid) {
+        return String(state.identities[i].label || "");
+      }
+    }
+    return "";
+  }
+
+  function extractSelectItemsFromOptions(el) {
+    var items = [];
+    var kids = el.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      var child = kids[i];
+      if (child && String(child.tagName || "").toLowerCase() === "option") {
+        var label = child.textContent || "";
+        var value = child.hasAttribute("value")
+          ? (child.getAttribute("value") || "")
+          : label;
+        items.push({
+          label: label,
+          value: value,
+          disabled: Boolean(child.disabled || child.hasAttribute("disabled"))
+        });
+      }
+    }
+    return items;
+  }
+
+  function normalizeCfVariantAndColor(tagLower, el, hasExplicitColor) {
+    if (hasExplicitColor) return;
+    if (tagLower !== "cf-button" && tagLower !== "cf-badge") return;
+    var rawVar = (el.getAttribute("variant") || "").trim().toLowerCase();
+    if (!rawVar) return;
+    if (rawVar === "secondary" || rawVar === "neutral") {
+      el.setAttribute("color", "neutral");
+      el.setAttribute("variant", "solid");
+    } else if (rawVar === "danger" || rawVar === "destructive" || rawVar === "error") {
+      el.setAttribute("color", "danger");
+      el.setAttribute("variant", "solid");
+    } else if (rawVar === "primary" || rawVar === "accent") {
+      el.setAttribute("color", rawVar);
+      el.setAttribute("variant", "solid");
+    }
   }
 
   function ensureDelegatedListeners(el) {
     if (el.__cfDelegatedBound) return;
     el.__cfDelegatedBound = true;
+
+    el.addEventListener("compositionstart", function () {
+      el.__cfIsComposing = true;
+    });
+
+    el.addEventListener("compositionend", function (ev) {
+      el.__cfIsComposing = false;
+      if (el.__cfPendingRemoteValue !== undefined) {
+        var pending = el.__cfPendingRemoteValue;
+        el.__cfPendingRemoteValue = undefined;
+        applyControlValueToDom(el, pending);
+      }
+      if (el.__cfHandlers && el.__cfHandlers.compositionend) {
+        el.__cfHandlers.compositionend(ev);
+      }
+    });
+
+    el.addEventListener("cf-click", function (ev) {
+      if (isElementDisabled(el)) return;
+      if (el.__cfHandlers && el.__cfHandlers.click) {
+        el.__cfSuppressNextNativeClick = true;
+        Promise.resolve().then(function () {
+          el.__cfSuppressNextNativeClick = false;
+        });
+        el.__cfHandlers.click(ev);
+      }
+    });
+
     el.addEventListener("click", function (ev) {
+      if (el.__cfSuppressNextNativeClick) {
+        el.__cfSuppressNextNativeClick = false;
+        return;
+      }
+      if (isElementDisabled(el)) return;
       if (el.__cfHandlers && el.__cfHandlers.click) {
         el.__cfHandlers.click(ev);
       }
     });
+
     el.addEventListener("submit", function (ev) {
       if (el.__cfHandlers && el.__cfHandlers.submit) {
         el.__cfHandlers.submit(ev);
       }
     });
+
+    el.addEventListener("cf-submit", function (ev) {
+      if (isElementDisabled(el)) return;
+      if (el.__cfHandlers) {
+        if (
+          el.__cfHandlers.textInput &&
+          ev &&
+          ev.detail &&
+          ev.detail.value !== undefined
+        ) {
+          el.__cfHandlers.textInput(String(ev.detail.value), false);
+        }
+        if (el.__cfHandlers.submit) {
+          el.__cfHandlers.submit(ev);
+        }
+      }
+    });
+
+    el.addEventListener("cf-send", function (ev) {
+      if (isElementDisabled(el)) return;
+      if (el.__cfHandlers) {
+        if (
+          el.__cfHandlers.textInput &&
+          ev &&
+          ev.detail &&
+          ev.detail.message !== undefined
+        ) {
+          el.__cfHandlers.textInput(String(ev.detail.message), false);
+        }
+        if (el.__cfHandlers.submit) {
+          el.__cfHandlers.submit(ev);
+        }
+      }
+    });
+
+    el.addEventListener("cf-input", function (ev) {
+      if (!el.__cfHandlers || !el.__cfHandlers.textInput) return;
+      var nextVal = (ev && ev.detail && ev.detail.value !== undefined)
+        ? String(ev.detail.value)
+        : readLiveControlValue(el);
+      el.__cfHandlers.textInput(nextVal, Boolean(el.__cfIsComposing));
+    });
+
     el.addEventListener("input", function (ev) {
-      if (el.__cfHandlers && el.__cfHandlers.input) {
-        el.__cfHandlers.input(ev);
+      var tagUpper = String(el.tagName || "");
+      if (tagUpper.indexOf("CF-") === 0 && tagUpper !== "CF-SUBMIT-INPUT") {
+        return;
+      }
+      if (el.__cfHandlers && el.__cfHandlers.textInput) {
+        el.__cfHandlers.textInput(
+          readLiveControlValue(el),
+          Boolean((ev && ev.isComposing) || el.__cfIsComposing)
+        );
       }
     });
-    el.addEventListener("change", function (ev) {
-      if (el.__cfHandlers && el.__cfHandlers.change) {
-        el.__cfHandlers.change(ev);
+
+    el.addEventListener("cf-change", function (ev) {
+      if (!el.__cfHandlers) return;
+      var tagLower = String(el.tagName || "").toLowerCase();
+      if (isCheckboxControlTag(tagLower, el)) {
+        var nextChecked = (ev && ev.detail && typeof ev.detail.checked === "boolean")
+          ? ev.detail.checked
+          : readLiveControlChecked(el);
+        if (el.__cfHandlers.valueChange) {
+          el.__cfHandlers.valueChange(nextChecked ? "true" : "false");
+        }
+        return;
+      }
+      var nextVal = (ev && ev.detail && ev.detail.value !== undefined)
+        ? formatUiScalarText(ev.detail.value)
+        : readLiveControlValue(el);
+      if (el.__cfHandlers.valueChange) {
+        el.__cfHandlers.valueChange(nextVal);
+      } else if (el.__cfHandlers.textInput) {
+        el.__cfHandlers.textInput(nextVal, false);
       }
     });
+
+    el.addEventListener("change", function () {
+      if (String(el.tagName || "").indexOf("CF-") === 0) {
+        return;
+      }
+      if (!el.__cfHandlers || !el.__cfHandlers.valueChange) return;
+      var tagLower = String(el.tagName || "").toLowerCase();
+      var nextVal = isCheckboxControlTag(tagLower, el)
+        ? (readLiveControlChecked(el) ? "true" : "false")
+        : readLiveControlValue(el);
+      el.__cfHandlers.valueChange(nextVal);
+    });
+
     el.addEventListener("keydown", function (ev) {
       if (el.__cfHandlers && el.__cfHandlers.keydown) {
         el.__cfHandlers.keydown(ev);
@@ -1283,6 +1780,13 @@ const DEMO_CLIENT_SCRIPT = `
 
       var explicitValueAttr = null;
       var hasExplicitType = false;
+      var hasExplicitColor = false;
+      var hasExplicitVariant = false;
+      var hasExplicitSize = false;
+      var hasExplicitGap = false;
+      var hasExplicitAlign = false;
+      var hasExplicitJustify = false;
+      var hasExplicitWrap = false;
       var classListParts = spec.baseClass ? [spec.baseClass] : [];
 
       if (node.attrs) {
@@ -1295,8 +1799,26 @@ const DEMO_CLIENT_SCRIPT = `
             if (clsText.length > 0) classListParts.push(clsText);
             continue;
           }
-          if (attrName === "type") {
-            hasExplicitType = true;
+          if (attrName === "type") hasExplicitType = true;
+          if (attrName === "color") hasExplicitColor = true;
+          if (attrName === "variant") hasExplicitVariant = true;
+          if (attrName === "size") hasExplicitSize = true;
+          if (attrName === "gap") hasExplicitGap = true;
+          if (attrName === "align") hasExplicitAlign = true;
+          if (attrName === "justify") hasExplicitJustify = true;
+          if (attrName === "wrap") hasExplicitWrap = true;
+          if (spec.tag === "cf-theme" && attrName === "theme") {
+            if (rawVal && typeof rawVal === "object") {
+              el.theme = rawVal;
+              el.__cfThemeObj = rawVal;
+            }
+            continue;
+          }
+          if (spec.tag === "cf-profile-badge" && attrName === "profile") {
+            if (rawVal && typeof rawVal === "object") {
+              el.profile = rawVal;
+            }
+            continue;
           }
           if (BOOLEAN_ATTRS[attrName]) {
             var on = isBooleanTruthyValue(rawVal);
@@ -1331,6 +1853,51 @@ const DEMO_CLIENT_SCRIPT = `
       if (classListParts.length > 0) {
         el.className = classListParts.join(" ");
       }
+
+      var joinedClass = " " + el.className + " ";
+
+      if (spec.tag === "cf-vstack" && !hasExplicitGap) {
+        el.setAttribute("gap", "3");
+      } else if (spec.tag === "cf-hstack") {
+        if (!hasExplicitGap) el.setAttribute("gap", "2");
+        if (!hasExplicitAlign) el.setAttribute("align", "center");
+        if (!hasExplicitWrap) el.setAttribute("wrap", "");
+        if (!hasExplicitJustify && joinedClass.indexOf(" cf-row-between ") >= 0) {
+          el.setAttribute("justify", "between");
+        }
+      }
+
+      if (spec.tag === "cf-button") {
+        if (!hasExplicitSize && joinedClass.indexOf(" cf-btn-sm ") >= 0) {
+          el.setAttribute("size", "sm");
+        }
+        if (!hasExplicitVariant && !hasExplicitColor) {
+          if (joinedClass.indexOf(" cf-btn-primary ") >= 0) {
+            el.setAttribute("color", "primary");
+            el.setAttribute("variant", "solid");
+          } else if (joinedClass.indexOf(" cf-btn-danger ") >= 0) {
+            el.setAttribute("color", "danger");
+            el.setAttribute("variant", "solid");
+          } else if (joinedClass.indexOf(" cf-btn-ghost ") >= 0) {
+            el.setAttribute("color", "neutral");
+            el.setAttribute("variant", "ghost");
+          } else if (joinedClass.indexOf(" cf-btn-secondary ") >= 0) {
+            el.setAttribute("color", "neutral");
+            el.setAttribute("variant", "solid");
+          }
+        }
+      }
+
+      normalizeCfVariantAndColor(spec.tag, el, hasExplicitColor);
+
+      if (spec.tag === "cf-profile-badge" && !el.hasAttribute("fallback-name")) {
+        var viewerName = resolveActiveViewerDisplayName();
+        if (viewerName.length > 0) {
+          el.setAttribute("fallback-name", viewerName);
+          el.fallbackName = viewerName;
+        }
+      }
+
       if (spec.tag === "button" && !hasExplicitType && node.onClick) {
         el.setAttribute("type", "button");
       }
@@ -1343,6 +1910,25 @@ const DEMO_CLIENT_SCRIPT = `
         }
       }
 
+      if (
+        spec.tag === "cf-avatar" &&
+        !el.hasAttribute("src") &&
+        !el.hasAttribute("name")
+      ) {
+        var avatarGlyph = (el.textContent || "").trim();
+        if (avatarGlyph.length > 0 && isSafeUrlValue(avatarGlyph)) {
+          el.setAttribute("src", avatarGlyph);
+        }
+      }
+
+      if (spec.tag === "cf-select") {
+        var selectItems = extractSelectItemsFromOptions(el);
+        if (selectItems.length > 0) {
+          el.items = selectItems;
+          el.__cfSelectItems = selectItems;
+        }
+      }
+
       var bindKey = node.uiStateBindKey || node.onChangeSetUiStateKey || "";
       if (bindKey.length > 0) {
         el.setAttribute("data-ui-bind-key", bindKey);
@@ -1351,6 +1937,10 @@ const DEMO_CLIENT_SCRIPT = `
         }
       }
 
+      var isCheckboxCtrl = isCheckboxControlTag(spec.tag, el);
+      var isTextCtrl = isTextEntryControlTag(spec.tag, el);
+      var isSelectCtrl = isSelectControlTag(spec.tag);
+
       if (node.uiStateBindKey) {
         var boundVal = Object.prototype.hasOwnProperty.call(
           evalCtx.uiState,
@@ -1358,21 +1948,27 @@ const DEMO_CLIENT_SCRIPT = `
         )
           ? String(evalCtx.uiState[node.uiStateBindKey])
           : "";
-        if (spec.tag === "input" && el.type === "checkbox") {
+        if (isCheckboxCtrl) {
           var isChecked = isBooleanTruthyValue(boundVal);
-          el.checked = isChecked;
-          if (isChecked) el.setAttribute("checked", "");
-        } else if (
-          spec.tag === "input" ||
-          spec.tag === "textarea" ||
-          spec.tag === "select"
-        ) {
+          el.__cfHasBoundChecked = true;
+          el.__cfDesiredChecked = isChecked;
+          applyControlCheckedToDom(el, isChecked);
+        } else if (isTextCtrl || isSelectCtrl) {
+          el.__cfHasBoundValue = true;
+          el.__cfDesiredValue = boundVal;
           el.value = boundVal;
+          if (spec.tag !== "textarea" && spec.tag !== "select") {
+            el.setAttribute("value", boundVal);
+          }
         }
-      } else if (
-        explicitValueAttr !== null &&
-        (spec.tag === "input" || spec.tag === "textarea" || spec.tag === "select")
-      ) {
+      } else if (isCheckboxCtrl) {
+        var attrChecked = el.hasAttribute("checked");
+        el.__cfHasBoundChecked = true;
+        el.__cfDesiredChecked = attrChecked;
+        el.checked = attrChecked;
+      } else if (explicitValueAttr !== null && (isTextCtrl || isSelectCtrl)) {
+        el.__cfHasBoundValue = true;
+        el.__cfDesiredValue = explicitValueAttr;
         el.value = explicitValueAttr;
       }
 
@@ -1380,29 +1976,22 @@ const DEMO_CLIENT_SCRIPT = `
       var hasHandler = false;
 
       var targetStateKey = node.onChangeSetUiStateKey || node.uiStateBindKey;
-      if (
-        targetStateKey &&
-        (spec.tag === "input" || spec.tag === "textarea" || spec.tag === "select")
-      ) {
+      if (targetStateKey && (isCheckboxCtrl || isSelectCtrl || isTextCtrl)) {
         hasHandler = true;
-        if (spec.tag === "select" || el.type === "checkbox") {
-          handlers.change = function (ev) {
-            var ctrl = ev.currentTarget;
-            var nextVal = ctrl.type === "checkbox"
-              ? (ctrl.checked ? "true" : "false")
-              : String(ctrl.value);
+        if (isCheckboxCtrl || isSelectCtrl) {
+          handlers.valueChange = function (nextVal) {
             var uiMap = getClientUiState(state.activeSpaceId);
+            if (uiMap[targetStateKey] === nextVal) return;
             uiMap[targetStateKey] = nextVal;
             renderCurrentSnapshot();
             sendWsSubscribe();
             refreshActiveSurface();
           };
         } else {
-          handlers.input = function (ev) {
-            var ctrl = ev.currentTarget;
+          handlers.textInput = function (nextVal, composing) {
             var uiMap = getClientUiState(state.activeSpaceId);
-            uiMap[targetStateKey] = String(ctrl.value);
-            if (!ev.isComposing) {
+            uiMap[targetStateKey] = String(nextVal);
+            if (!composing) {
               renderCurrentSnapshot();
             }
             if (
@@ -1413,6 +2002,23 @@ const DEMO_CLIENT_SCRIPT = `
               refreshActiveSurface();
             }
           };
+          handlers.valueChange = function (nextVal) {
+            var uiMap = getClientUiState(state.activeSpaceId);
+            var nextStr = String(nextVal);
+            if (uiMap[targetStateKey] === nextStr) return;
+            uiMap[targetStateKey] = nextStr;
+            renderCurrentSnapshot();
+            if (
+              state.currentSnapshot &&
+              treeUsesUiStateInViewParams(state.currentSnapshot.uiTree, targetStateKey)
+            ) {
+              sendWsSubscribe();
+              refreshActiveSurface();
+            }
+          };
+          handlers.compositionend = function () {
+            renderCurrentSnapshot();
+          };
         }
       }
 
@@ -1420,8 +2026,12 @@ const DEMO_CLIENT_SCRIPT = `
         hasHandler = true;
         var clickAction = node.onClick;
         handlers.click = function (ev) {
-          if (spec.tag === "a") ev.preventDefault();
-          ev.stopPropagation();
+          if (spec.tag === "a" && ev && typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+          }
+          if (ev && typeof ev.stopPropagation === "function") {
+            ev.stopPropagation();
+          }
           executeUiAction(clickAction, evalCtx);
         };
       }
@@ -1431,13 +2041,17 @@ const DEMO_CLIENT_SCRIPT = `
         var submitAction = node.onSubmit;
         if (spec.tag === "form") {
           handlers.submit = function (ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
+            if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+            if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
             executeUiAction(submitAction, evalCtx);
           };
-        } else if (spec.tag === "input" || spec.tag === "textarea") {
+        } else if (isTextCtrl) {
+          handlers.submit = function (ev) {
+            if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+            executeUiAction(submitAction, evalCtx);
+          };
           handlers.keydown = function (ev) {
-            if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+            if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !el.__cfIsComposing) {
               ev.preventDefault();
               executeUiAction(submitAction, evalCtx);
             }
@@ -1473,9 +2087,19 @@ const DEMO_CLIENT_SCRIPT = `
   }
 
   function syncElementAttributes(existing, desired) {
+    var tagLower = String(existing.tagName || "").toLowerCase();
+    var isTextCtrl = isTextEntryControlTag(tagLower, existing);
+    var isCheckboxCtrl = isCheckboxControlTag(tagLower, existing);
+    var isSelectCtrl = isSelectControlTag(tagLower);
+    var managesValueProp = Boolean(
+      (isTextCtrl || isSelectCtrl) && desired.__cfHasBoundValue
+    );
+
     var oldAttrs = existing.attributes;
     for (var i = oldAttrs.length - 1; i >= 0; i--) {
       var name = oldAttrs[i].name;
+      if (managesValueProp && name === "value") continue;
+      if (isCheckboxCtrl && name === "checked") continue;
       if (!desired.hasAttribute(name)) {
         existing.removeAttribute(name);
       }
@@ -1483,9 +2107,19 @@ const DEMO_CLIENT_SCRIPT = `
     var newAttrs = desired.attributes;
     for (var j = 0; j < newAttrs.length; j++) {
       var attr = newAttrs[j];
+      if (managesValueProp && attr.name === "value") continue;
+      if (isCheckboxCtrl && attr.name === "checked") continue;
       if (existing.getAttribute(attr.name) !== attr.value) {
         existing.setAttribute(attr.name, attr.value);
       }
+    }
+
+    if (tagLower === "cf-theme" && desired.__cfThemeObj) {
+      existing.theme = desired.__cfThemeObj;
+      existing.__cfThemeObj = desired.__cfThemeObj;
+    }
+    if (tagLower === "cf-profile-badge" && desired.hasAttribute("fallback-name")) {
+      existing.fallbackName = desired.getAttribute("fallback-name");
     }
 
     existing.__cfHandlers = desired.__cfHandlers;
@@ -1493,28 +2127,16 @@ const DEMO_CLIENT_SCRIPT = `
       ensureDelegatedListeners(existing);
     }
 
-    var tag = existing.tagName;
-    if (tag === "BUTTON" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      existing.disabled = Boolean(desired.disabled);
+    if (isDisableableControlTag(tagLower)) {
+      existing.disabled = Boolean(desired.disabled || desired.hasAttribute("disabled"));
     }
-    if (tag === "INPUT" || tag === "TEXTAREA") {
-      existing.readOnly = Boolean(desired.readOnly);
+    if (isReadonlyControlTag(tagLower)) {
+      existing.readOnly = Boolean(desired.readOnly || desired.hasAttribute("readonly"));
     }
-    if (tag === "INPUT" && existing.type === "checkbox") {
-      existing.checked = Boolean(desired.checked);
-    } else if (tag === "INPUT" || tag === "TEXTAREA") {
-      if (existing.value !== desired.value) {
-        var isFocused = document.activeElement === existing;
-        existing.value = desired.value;
-        if (isFocused && typeof existing.setSelectionRange === "function") {
-          var endPos = desired.value.length;
-          try {
-            existing.setSelectionRange(endPos, endPos);
-          } catch (_err) {
-            // Non-text input types do not support selection ranges.
-          }
-        }
-      }
+    if (isCheckboxCtrl && desired.__cfHasBoundChecked) {
+      applyControlCheckedToDom(existing, desired.__cfDesiredChecked);
+    } else if (managesValueProp) {
+      applyControlValueToDom(existing, desired.__cfDesiredValue);
     }
   }
 
@@ -1540,12 +2162,20 @@ const DEMO_CLIENT_SCRIPT = `
       return;
     }
     if (existing.nodeType === 1 && desired.nodeType === 1) {
-      var isSelect = existing.tagName === "SELECT";
-      var desiredSelectVal = isSelect ? desired.value : "";
+      var tagLower = String(existing.tagName || "").toLowerCase();
+      var isNativeSelect = tagLower === "select";
+      var isCfSelect = tagLower === "cf-select";
+      var desiredSelectVal = (isNativeSelect || isCfSelect)
+        ? (desired.__cfHasBoundValue ? desired.__cfDesiredValue : desired.value)
+        : "";
       syncElementAttributes(existing, desired);
       var nextChildren = Array.prototype.slice.call(desired.childNodes);
       reconcileChildren(existing, nextChildren);
-      if (isSelect && existing.value !== desiredSelectVal) {
+      if (isCfSelect && Array.isArray(desired.__cfSelectItems)) {
+        existing.items = desired.__cfSelectItems;
+        existing.__cfSelectItems = desired.__cfSelectItems;
+      }
+      if ((isNativeSelect || isCfSelect) && readLiveControlValue(existing) !== desiredSelectVal) {
         existing.value = desiredSelectVal;
       }
     }
@@ -1870,10 +2500,53 @@ const DEMO_CLIENT_SCRIPT = `
     reconcileChildren(els.telemetryStrip, chips);
   }
 
-  function applyIncomingSnapshotPayload(data) {
+  function snapshotContextKey(spaceId, viewerDid, tz, rowMode) {
+    return String(spaceId || "") + "|" + String(viewerDid || "") + "|" +
+      String(tz || "") + "|" + String(rowMode || "");
+  }
+
+  function applyIncomingSnapshotPayload(data, sourceContextKey) {
     if (!data || !data.snapshot) return;
     if (data.snapshot.spaceId !== state.activeSpaceId) return;
-    state.currentSnapshot = data.snapshot;
+    var activeKey = snapshotContextKey(
+      state.activeSpaceId,
+      state.activeViewerDid,
+      state.tz,
+      state.rowMode
+    );
+    var effectiveSourceKey = sourceContextKey || (
+      data.viewerDid
+        ? snapshotContextKey(
+          data.snapshot.spaceId,
+          data.viewerDid,
+          data.tz || state.tz,
+          data.rowMode || state.rowMode
+        )
+        : ""
+    );
+    if (effectiveSourceKey && effectiveSourceKey !== activeKey) return;
+    if (
+      state.currentSnapshot &&
+      state.currentSnapshotContextKey === activeKey &&
+      Number(data.snapshot.headSeq || 0) < Number(state.currentSnapshot.headSeq || 0) &&
+      Number(data.snapshot.userHeadSeq || 0) <= Number(state.currentSnapshot.userHeadSeq || 0)
+    ) {
+      return;
+    }
+    var incomingSnap = data.snapshot;
+    if (
+      !incomingSnap.uiTree &&
+      state.currentSnapshot &&
+      state.currentSnapshot.spaceId === incomingSnap.spaceId &&
+      state.currentSnapshot.planHash === incomingSnap.planHash &&
+      state.currentSnapshot.uiTree
+    ) {
+      incomingSnap = Object.assign({}, incomingSnap, {
+        uiTree: state.currentSnapshot.uiTree
+      });
+    }
+    state.currentSnapshot = incomingSnap;
+    state.currentSnapshotContextKey = activeKey;
     if (data.runtimeMetrics) state.runtimeMetrics = data.runtimeMetrics;
     if (data.lastOp) state.lastOp = data.lastOp;
 
@@ -1897,6 +2570,12 @@ const DEMO_CLIENT_SCRIPT = `
     }
     state.surfaceFetchInFlight = true;
     var targetSpaceId = state.activeSpaceId;
+    var reqContextKey = snapshotContextKey(
+      targetSpaceId,
+      state.activeViewerDid,
+      state.tz,
+      state.rowMode
+    );
     try {
       var uiMap = getClientUiState(targetSpaceId);
       var params = new URLSearchParams();
@@ -1917,7 +2596,7 @@ const DEMO_CLIENT_SCRIPT = `
         return;
       }
       if (targetSpaceId === state.activeSpaceId) {
-        applyIncomingSnapshotPayload(data);
+        applyIncomingSnapshotPayload(data, reqContextKey);
       }
     } catch (err) {
       showToast("Network error fetching surface: " + String(err), "err");
@@ -1958,14 +2637,17 @@ const DEMO_CLIENT_SCRIPT = `
         evaluatedArgs[ak] = evalUiValueExpr(rawArgs[ak], evalCtx);
       }
 
+      var uiStateChanged = false;
       var previewUiState = Object.assign({}, getClientUiState(spaceId));
-      if (Array.isArray(actionSpec.clearUiStateKeys)) {
+      if (Array.isArray(actionSpec.clearUiStateKeys) && actionSpec.clearUiStateKeys.length > 0) {
+        uiStateChanged = true;
         for (var c = 0; c < actionSpec.clearUiStateKeys.length; c++) {
           previewUiState[actionSpec.clearUiStateKeys[c]] = "";
         }
       }
       if (actionSpec.setUiStateAfter) {
         var afterKeys = Object.keys(actionSpec.setUiStateAfter);
+        if (afterKeys.length > 0) uiStateChanged = true;
         for (var s = 0; s < afterKeys.length; s++) {
           var sk = afterKeys[s];
           previewUiState[sk] = formatUiScalarText(
@@ -1974,7 +2656,20 @@ const DEMO_CLIENT_SCRIPT = `
         }
       }
 
+      var dispatchContextKey = snapshotContextKey(
+        spaceId,
+        state.activeViewerDid,
+        state.tz,
+        state.rowMode
+      );
       try {
+        var activeSurfaceId = (
+          state.currentSnapshot &&
+          state.currentSnapshot.spaceId === spaceId &&
+          state.currentSnapshot.surfaceId
+        )
+          ? state.currentSnapshot.surfaceId
+          : undefined;
         var res = await fetch(
           "/api/spaces/" + encodeURIComponent(spaceId) +
             "/handlers/" + encodeURIComponent(actionSpec.handlerName),
@@ -1985,7 +2680,7 @@ const DEMO_CLIENT_SCRIPT = `
               callerDid: state.activeViewerDid,
               args: evaluatedArgs,
               uiState: previewUiState,
-              surfaceId: actionSpec.surfaceId,
+              surfaceId: activeSurfaceId,
               tz: state.tz,
               rowMode: state.rowMode,
               rttMs: state.rttMs
@@ -2003,8 +2698,10 @@ const DEMO_CLIENT_SCRIPT = `
         }
         state.spaceUiState[spaceId] = previewUiState;
         showToast("", "");
-        applyIncomingSnapshotPayload(data);
-        sendWsSubscribe();
+        applyIncomingSnapshotPayload(data, dispatchContextKey);
+        if (uiStateChanged) {
+          sendWsSubscribe();
+        }
       } catch (err) {
         showToast("Dispatch error: " + String(err), "err");
       }
@@ -2224,6 +2921,17 @@ const DEMO_CLIENT_SCRIPT = `
     }
   }
 
+  if (
+    typeof customElements !== "undefined" &&
+    typeof customElements.whenDefined === "function"
+  ) {
+    customElements.whenDefined("cf-button").then(function () {
+      if (state.currentSnapshot) {
+        renderCurrentSnapshot();
+      }
+    });
+  }
+
   bootstrap();
 })();
 `;
@@ -2237,6 +2945,7 @@ export function renderDemoHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Compiled Relational Runtime — SpaceHost</title>
   <style>${DEMO_STYLES}</style>
+  <script type="module" src="/assets/cf-ui.js?v=es2022"></script>
 </head>
 <body>
   <div class="host-shell">

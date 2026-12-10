@@ -241,6 +241,7 @@ interface MountedSpaceEntry {
   readonly title: string;
   readonly wishMap: Readonly<Record<string, string>>;
   readonly companionRecord: Record<string, PlanBundleRuntime>;
+  readonly leasedViews: Set<string>;
   wishAliases: Readonly<Record<string, string>>;
 }
 
@@ -608,9 +609,10 @@ export class SpaceHost {
         : {}),
     });
 
+    const leasedViews = new Set<string>();
     for (const viewManifest of spec.bundle.views ?? []) {
       runtime.acquireViewLease(viewManifest.name);
-      runtime.releaseViewLease(viewManifest.name);
+      leasedViews.add(viewManifest.name);
     }
 
     const entry: MountedSpaceEntry = {
@@ -619,6 +621,7 @@ export class SpaceHost {
       title: spec.title ?? spec.bundle.patternName,
       wishMap: spec.wishMap ?? {},
       companionRecord,
+      leasedViews,
       wishAliases: {},
     };
     this.#spaces.set(spec.spaceId, entry);
@@ -877,15 +880,22 @@ export class SpaceHost {
   parkAllCold(): void {
     this.#assertOpen();
     for (const entry of this.#spaces.values()) {
+      entry.leasedViews.clear();
       entry.runtime.parkCold();
     }
   }
 
-  /** Wakes all mounted spaces from `COLD` disk state. */
+  /** Wakes all mounted spaces from `COLD` disk state and restores standing view leases. */
   wakeAll(): void {
     this.#assertOpen();
     for (const entry of this.#spaces.values()) {
       entry.runtime.wakeFromCold();
+      for (const viewManifest of entry.runtime.bundle.views ?? []) {
+        if (!entry.leasedViews.has(viewManifest.name)) {
+          entry.runtime.acquireViewLease(viewManifest.name);
+          entry.leasedViews.add(viewManifest.name);
+        }
+      }
     }
   }
 
@@ -894,6 +904,10 @@ export class SpaceHost {
     if (this.#closed) return;
     this.#closed = true;
     for (const entry of this.#spaces.values()) {
+      for (const viewName of entry.leasedViews) {
+        entry.runtime.releaseViewLease(viewName);
+      }
+      entry.leasedViews.clear();
       entry.runtime.close();
     }
     this.#spaces.clear();

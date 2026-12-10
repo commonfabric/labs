@@ -43,14 +43,24 @@ describe("census", () => {
       }
     });
 
-    it("returns direct-lowered when reactive callbacks mutate only local arrays or maps", () => {
+    it("returns direct-lowered when reactive callbacks mutate only local arrays, maps, sets, or non-Cell callback parameters", () => {
       const source = `
         const grouped = computed(() => {
           const rows: string[] = [];
           const seen = new Map<string, number>();
+          const unique = new Set<string>();
           rows.push("a");
           seen.set("a", 1);
-          return rows;
+          seen.delete("b");
+          unique.delete("c");
+          return items.get().reduce((acc, item) => {
+            acc.push(item.id);
+            return acc;
+          }, rows);
+        });
+        const fromLift = lift(({ plain }: { plain: string[] }) => {
+          plain.push("ok");
+          return plain;
         });
       `;
 
@@ -60,9 +70,11 @@ describe("census", () => {
         source,
       );
 
-      expect(entries.length).toBe(1);
+      expect(entries.length).toBe(2);
       expect(entries[0].classification).toBe("direct-lowered");
       expect(entries[0].reason).toBeUndefined();
+      expect(entries[1].classification).toBe("direct-lowered");
+      expect(entries[1].reason).toBeUndefined();
     });
 
     it("returns direct-lowered when JSX onClick attributes inside computed or pattern call .send()", () => {
@@ -147,6 +159,14 @@ describe("census", () => {
           mapCell.key("k").set(42);
           return 42;
         });
+        const badRemove = computed(() => {
+          Tasks.remove("1");
+          return 0;
+        });
+        const badDelete = computed(() => {
+          Tasks.delete("1");
+          return 0;
+        });
       `;
 
       const entries = analyzePatternSource(
@@ -155,7 +175,7 @@ describe("census", () => {
         source,
       );
 
-      expect(entries.length).toBe(5);
+      expect(entries.length).toBe(7);
       for (const entry of entries) {
         expect(entry.classification).toBe("reactive-write-refactor");
         expect(entry.reason).toBeDefined();
@@ -166,6 +186,8 @@ describe("census", () => {
         "cell-update-in-reactive",
         "stream-send-in-reactive",
         "cell-set-in-reactive",
+        "cell-remove-in-reactive",
+        "cell-delete-in-reactive",
       ]);
     });
 
@@ -173,7 +195,7 @@ describe("census", () => {
       const source = `
         const a = action(async () => { await Promise.resolve(); });
         const b = action(() => Math.random());
-        const c = action(() => Date.now());
+        const c = computed(() => Date.now());
         const d = action(() => eval("1+1"));
         const e = action(() => new Function("return 1")());
         const f = action(() => setTimeout(() => {}, 10));
@@ -224,9 +246,121 @@ describe("census", () => {
       expect(entries[1].classification).toBe("legacy-compartment");
       expect(entries[1].reason).toBe("math-random");
     });
+
+    it("lowers `Date.now()` in handlers while flagging `Date.now()` in reactive views, scopes shadowed helper functions lexically, and emits `defineHandler`/`defineView` nested inside `pattern()`", () => {
+      const source = `
+        function computeLabel() {
+          return "pure-outer";
+        }
+
+        export default pattern(() => {
+          const pureOuterView = computed(computeLabel);
+
+          {
+            function computeLabel() {
+              return Math.random();
+            }
+            const shadowedInnerView = computed(computeLabel);
+          }
+
+          const stillPureOuterView = computed(computeLabel);
+
+          const activeItems = defineView(
+            "activeItems",
+            scan(Items).filter((item) => item.active),
+          );
+          const staleClockView = defineView(
+            "staleClockView",
+            { params: [] },
+            () => scan(Items).filter((item) => item.ts < Date.now()),
+          );
+          const stampAction = action(() => Date.now());
+          const saveStamp = defineHandler(
+            "saveStamp",
+            { params: [] },
+            () => {
+              const now = Date.now();
+              Items.set("1", { ts: now });
+              return now;
+            },
+          );
+
+          return {
+            pureOuterView,
+            stillPureOuterView,
+            activeItems,
+            staleClockView,
+            stampAction,
+            saveStamp,
+          };
+        });
+      `;
+
+      const entries = analyzePatternSource(
+        "lexical-and-dsl.tsx",
+        "examples",
+        source,
+      );
+
+      expect(
+        entries.map((e) => ({
+          kind: e.kind,
+          classification: e.classification,
+          reason: e.reason,
+        })),
+      ).toEqual([
+        {
+          kind: "computed",
+          classification: "direct-lowered",
+          reason: undefined,
+        },
+        {
+          kind: "computed",
+          classification: "legacy-compartment",
+          reason: "math-random",
+        },
+        {
+          kind: "computed",
+          classification: "direct-lowered",
+          reason: undefined,
+        },
+        {
+          kind: "computed",
+          classification: "direct-lowered",
+          reason: undefined,
+        },
+        {
+          kind: "computed",
+          classification: "legacy-compartment",
+          reason: "date-now",
+        },
+        {
+          kind: "action",
+          classification: "direct-lowered",
+          reason: undefined,
+        },
+        {
+          kind: "handler",
+          classification: "direct-lowered",
+          reason: undefined,
+        },
+      ]);
+    });
   });
 
   describe("runPatternCorpusCensus()", () => {
+    it("returns `loweredPercentage: 0` when no pattern callbacks are present", () => {
+      const emptyRoot = Deno.makeTempDirSync({ prefix: "cf-empty-census-" });
+      try {
+        const report = runPatternCorpusCensus(emptyRoot);
+        expect(report.filesScanned).toBe(0);
+        expect(report.entries).toEqual([]);
+        expect(report.loweredPercentage).toBe(0);
+      } finally {
+        Deno.removeSync(emptyRoot, { recursive: true });
+      }
+    });
+
     it("scans the repository patterns directory and computes consistent totals", () => {
       const report = runPatternCorpusCensus(REPO_ROOT);
 
@@ -240,7 +374,55 @@ describe("census", () => {
       ).toBe(report.entries.length);
       expect(report.loweredPercentage).toBeGreaterThanOrEqual(90);
       expect(report.loweredPercentage).toBeLessThanOrEqual(100);
+      expect(typeof report.compilerCleanFileCount).toBe("number");
+      expect(typeof report.compilerCleanCallbackCount).toBe("number");
+      expect(report.compilerCleanCallbackCount).toBeLessThanOrEqual(
+        report.loweredDirectlyCount,
+      );
       expect(Object.keys(report.reasonsBreakdown).length).toBeGreaterThan(0);
+    });
+
+    it("distinguishes syntactic classification from compiler-verified `compilerClean` on `counter.tsx`", async () => {
+      const counterUrl = new URL(
+        "../../../../patterns/examples/counter/counter.tsx",
+        import.meta.url,
+      );
+      const counterSource = await Deno.readTextFile(counterUrl);
+      const counterEntries = analyzePatternSource(
+        "patterns/examples/counter/counter.tsx",
+        "examples",
+        counterSource,
+      );
+      expect(counterEntries.some((e) => e.compilerClean === false)).toBe(true);
+
+      const cleanDslEntries = analyzePatternSource(
+        "patterns/system/clean.ts",
+        "system",
+        `
+          const Items = defineRelation("items", {
+            primaryKey: "id",
+            writeAuthorizedPrincipals: ["*"],
+            columns: { id: "utf8", title: "utf8" },
+          });
+          export const save = defineHandler(
+            "save",
+            {
+              params: [
+                { name: "id", kind: "utf8" },
+                { name: "title", kind: "utf8" },
+              ],
+              returnType: "utf8",
+            },
+            ({ id, title }) => {
+              Items.set(id, { id, title });
+              return id;
+            },
+          );
+          export const allItems = defineView("allItems", scan(Items));
+        `,
+      );
+      expect(cleanDslEntries.length).toBe(2);
+      expect(cleanDslEntries.every((e) => e.compilerClean === true)).toBe(true);
     });
   });
 });

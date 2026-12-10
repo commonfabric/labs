@@ -45,7 +45,74 @@ export type { ExecuteFunctionInput };
 
 const MAX_ALLOWED_FUEL = 50_000;
 const MAX_TUPLE_RESOLUTION_ITERATIONS = 128;
+const MAX_VM_STRING_BYTES = 262_144;
 const TEXT_ENCODER = new TextEncoder();
+
+const REG_CONST_UNSET = 0;
+const REG_CONST_FALSE = 1;
+const REG_CONST_BOOL = 2;
+const REG_DYNAMIC = 3;
+
+function utf8ByteLength(text: string): number {
+  return TEXT_ENCODER.encode(text).byteLength;
+}
+
+function recordRegConstFlagReference(
+  flags: Uint8Array,
+  regIdx: number,
+  inst: SsaInstruction,
+): void {
+  if (inst.op === "const_bool") {
+    const thisFlag = inst.value ? REG_CONST_BOOL : REG_CONST_FALSE;
+    const prev = flags[regIdx];
+    flags[regIdx] = prev === REG_CONST_UNSET
+      ? thisFlag
+      : prev === thisFlag
+      ? prev
+      : prev === REG_CONST_FALSE || prev === REG_CONST_BOOL
+      ? REG_CONST_BOOL
+      : REG_DYNAMIC;
+  } else {
+    flags[regIdx] = REG_DYNAMIC;
+  }
+}
+
+type PcPopUnwindReference =
+  | { readonly kind: "none" }
+  | { readonly kind: "ret" }
+  | { readonly kind: "jump"; readonly targetPc: number };
+
+function classifyPcPopUnwindReference(
+  instructions: readonly SsaInstruction[],
+  pc: number,
+  regConstFlags: Uint8Array,
+): PcPopUnwindReference {
+  let idx = pc + 1;
+  while (idx < instructions.length) {
+    const inst = instructions[idx];
+    if (inst.op === "pc_pop") {
+      idx += 1;
+      continue;
+    }
+    if (inst.op === "ret") {
+      return { kind: "ret" };
+    }
+    if (inst.op === "const_bool" && !inst.value) {
+      const next = instructions[idx + 1];
+      if (
+        next !== undefined &&
+        next.op === "branch_if_not" &&
+        next.condReg === inst.dst &&
+        regConstFlags[next.condReg] === REG_CONST_FALSE
+      ) {
+        return { kind: "jump", targetPc: next.targetPc };
+      }
+      return { kind: "none" };
+    }
+    return { kind: "none" };
+  }
+  return { kind: "none" };
+}
 
 interface InstSpec {
   readonly dst?: readonly [number, SsaValueType];
@@ -97,6 +164,7 @@ export function verifySsaFunctionReference(
     };
   }
   const regTypes: (SsaValueType | undefined)[] = new Array(regCount);
+  const regConstFlags = new Uint8Array(regCount);
   const readRels = new Set(func.declaredReadRelations);
   const writeRels = new Set(func.declaredWriteRelations);
 
@@ -150,6 +218,7 @@ export function verifySsaFunctionReference(
       if (typeErr !== undefined) {
         return typeErr;
       }
+      recordRegConstFlagReference(regConstFlags, spec.dst[0], inst);
     }
 
     if (inst.op === "load_arg") {
@@ -319,6 +388,7 @@ export function verifySsaFunctionReference(
       if (dstErr !== undefined) {
         return dstErr;
       }
+      regConstFlags[inst.dst] = REG_DYNAMIC;
     } else if (inst.op === "branch_if_not") {
       if (
         !Number.isInteger(inst.targetPc) ||
@@ -530,6 +600,65 @@ export function verifySsaFunctionReference(
     }
   }
 
+  const activeBranches: {
+    readonly depth: number;
+    readonly branchPc: number;
+    readonly targetPc: number;
+  }[] = [];
+  for (let pc = 0; pc < n; pc++) {
+    const d = visitedDepth[pc];
+    if (d === undefined) {
+      continue;
+    }
+    for (let i = activeBranches.length - 1; i >= 0; i--) {
+      if (activeBranches[i].targetPc <= pc) {
+        activeBranches.splice(i, 1);
+      }
+    }
+    const inst = func.instructions[pc];
+    if (inst.op === "branch_if_not") {
+      const flag = regConstFlags[inst.condReg];
+      const isConstBool = flag === REG_CONST_FALSE || flag === REG_CONST_BOOL;
+      if (inst.targetPc > pc && !isConstBool) {
+        if (d === 0) {
+          return {
+            ok: false,
+            code: "UnprotectedBranch",
+            message:
+              "forward conditional branch_if_not requires active pc_push",
+          };
+        }
+        activeBranches.push({
+          depth: d,
+          branchPc: pc,
+          targetPc: inst.targetPc,
+        });
+      }
+    } else if (inst.op === "pc_pop") {
+      const unwind = classifyPcPopUnwindReference(
+        func.instructions,
+        pc,
+        regConstFlags,
+      );
+      for (const br of activeBranches) {
+        if (d <= br.depth) {
+          const allowed = unwind.kind === "ret" ||
+            (unwind.kind === "jump" &&
+              (unwind.targetPc <= br.branchPc ||
+                unwind.targetPc >= br.targetPc));
+          if (!allowed) {
+            return {
+              ok: false,
+              code: "UnprotectedBranch",
+              message:
+                "pc_pop exits pc_push region before branch_if_not targetPc",
+            };
+          }
+        }
+      }
+    }
+  }
+
   return { ok: true };
 }
 
@@ -681,6 +810,10 @@ function executeSsaFunctionOnceReference(
     input.func.registerCount,
   );
   const pcStack: (readonly [ConfClassId, IntegRecordId])[] = [];
+  let exitTaintConf: ConfClassId = PUBLIC_CONF;
+  const taintExitConf = (conf: ConfClassId): void => {
+    exitTaintConf = lattice.joinConf(exitTaintConf, conf);
+  };
   const overlay = new Map<
     string,
     { readonly kind: "written"; readonly tuple: StoredTuple } | {
@@ -710,6 +843,24 @@ function executeSsaFunctionOnceReference(
   let fuelUsed = 0;
   let pc = 0;
 
+  const chargeExtraFuel = (extraFuel: number): void => {
+    if (extraFuel > fuelRemaining) {
+      fuelUsed = input.func.maxFuel;
+      fuelRemaining = 0;
+      throw new VmFaultError("FuelExhausted", "instruction fuel exhausted");
+    }
+    fuelRemaining -= extraFuel;
+    fuelUsed += extraFuel;
+  };
+
+  const safeCurrentPcConf = (): ConfClassId => {
+    try {
+      return currentPcLabel(pcStack, exitTaintConf, lattice).pcConf;
+    } catch {
+      return exitTaintConf;
+    }
+  };
+
   while (true) {
     if (fuelRemaining === 0) {
       return {
@@ -719,6 +870,7 @@ function executeSsaFunctionOnceReference(
           "FuelExhausted",
           "instruction fuel exhausted",
           fuelUsed,
+          safeCurrentPcConf(),
         ),
       };
     }
@@ -738,13 +890,17 @@ function executeSsaFunctionOnceReference(
       };
     }
 
-    const { pcConf, pcInteg } = currentPcLabel(pcStack, lattice);
-    const applyPcConf = (c: ConfClassId): ConfClassId =>
-      lattice.joinConf(pcConf, c);
-    const applyPcInteg = (i: IntegRecordId): IntegRecordId =>
-      pcInteg !== undefined ? lattice.meetInteg(i, pcInteg) : i;
-
     try {
+      const { pcConf, pcInteg } = currentPcLabel(
+        pcStack,
+        exitTaintConf,
+        lattice,
+      );
+      const applyPcConf = (c: ConfClassId): ConfClassId =>
+        lattice.joinConf(pcConf, c);
+      const applyPcInteg = (i: IntegRecordId): IntegRecordId =>
+        pcInteg !== undefined ? lattice.meetInteg(i, pcInteg) : i;
+
       switch (inst.op) {
         case "const_null":
           regs[inst.dst] = {
@@ -932,10 +1088,22 @@ function executeSsaFunctionOnceReference(
         case "str_concat": {
           const l = requireReg(regs, inst.lhs);
           const r = requireReg(regs, inst.rhs);
+          const lt = asString(l.value);
+          const rt = asString(r.value);
+          const outBytes = utf8ByteLength(lt) + utf8ByteLength(rt);
+          if (outBytes > MAX_VM_STRING_BYTES) {
+            throw new VmFaultError(
+              "StringLengthExceeded",
+              "string exceeds 262144-byte VM limit",
+            );
+          }
+          const jc = lattice.joinConf(l.confId, r.confId);
+          const ji = lattice.meetInteg(l.integId, r.integId);
+          chargeExtraFuel(Math.floor(outBytes / 1024));
           regs[inst.dst] = {
-            confId: applyPcConf(lattice.joinConf(l.confId, r.confId)),
-            integId: applyPcInteg(lattice.meetInteg(l.integId, r.integId)),
-            value: asString(l.value) + asString(r.value),
+            confId: applyPcConf(jc),
+            integId: applyPcInteg(ji),
+            value: lt + rt,
           };
           pc += 1;
           break;
@@ -981,7 +1149,8 @@ function executeSsaFunctionOnceReference(
         case "regex_extract_all":
         case "regex_match": {
           const s = requireReg(regs, inst.src);
-          const text = asString(s.value);
+          const text = asString(s.value).toWellFormed();
+          chargeExtraFuel(Math.floor(utf8ByteLength(text) / 1024));
           const prog = compileRegexReference(inst.pattern);
           const matched = inst.op === "regex_extract"
             ? regexExtractNfaReference(prog, text)
@@ -1350,6 +1519,15 @@ function executeSsaFunctionOnceReference(
               "branch_if_not on confidential condition requires pc_push",
             );
           }
+          if (
+            branchSpansExitReference(
+              input.func.instructions,
+              pc,
+              inst.targetPc,
+            )
+          ) {
+            taintExitConf(applyPcConf(cr.confId));
+          }
           pc = cond ? pc + 1 : inst.targetPc;
           break;
         }
@@ -1371,8 +1549,11 @@ function executeSsaFunctionOnceReference(
         }
         case "assert_true": {
           const cr = requireReg(regs, inst.condReg);
-          if (!asBoolean(cr.value)) {
-            throw new VmFaultError(inst.errorCode, inst.message);
+          const cond = asBoolean(cr.value);
+          const effConf = applyPcConf(cr.confId);
+          taintExitConf(effConf);
+          if (!cond) {
+            throw new VmFaultError(inst.errorCode, inst.message, effConf);
           }
           pc += 1;
           break;
@@ -1551,13 +1732,21 @@ function executeSsaFunctionOnceReference(
           const srcText = asString(s.value).toWellFormed();
           const fromText = asString(fr.value).toWellFormed();
           const toText = asString(tr.value).toWellFormed();
-          const replaced = fromText.length === 0
-            ? srcText
-            : srcText.split(fromText).join(toText);
+          const outBytes = checkedReplaceAllUtf8Len(srcText, fromText, toText);
+          if (outBytes > MAX_VM_STRING_BYTES) {
+            throw new VmFaultError(
+              "StringLengthExceeded",
+              "string exceeds 262144-byte VM limit",
+            );
+          }
           const c1 = lattice.joinConf(s.confId, fr.confId);
           const c2 = lattice.joinConf(c1, tr.confId);
           const i1 = lattice.meetInteg(s.integId, fr.integId);
           const i2 = lattice.meetInteg(i1, tr.integId);
+          chargeExtraFuel(Math.floor(outBytes / 1024));
+          const replaced = fromText.length === 0
+            ? srcText
+            : srcText.split(fromText).join(toText);
           regs[inst.dst] = {
             confId: applyPcConf(c2),
             integId: applyPcInteg(i2),
@@ -1584,6 +1773,9 @@ function executeSsaFunctionOnceReference(
               limit: inst.limit,
             };
           }
+          const examinedFuel = scan.keys.length + overlay.size;
+          chargeExtraFuel(examinedFuel);
+
           let conf = lattice.joinConf(scan.confId ?? PUBLIC_CONF, pr.confId);
           let integ = lattice.meetInteg(
             scan.integId ?? EMPTY_INTEG,
@@ -1624,20 +1816,6 @@ function executeSsaFunctionOnceReference(
           if (sortedKeys.length > inst.limit) {
             sortedKeys.length = inst.limit;
           }
-          const extraFuel = sortedKeys.length;
-          if (extraFuel > fuelRemaining) {
-            return {
-              kind: "done",
-              output: makeFaultOutput(
-                input,
-                "FuelExhausted",
-                "instruction fuel exhausted",
-                input.func.maxFuel,
-              ),
-            };
-          }
-          fuelRemaining -= extraFuel;
-          fuelUsed += extraFuel;
           regs[inst.dst] = {
             confId: applyPcConf(conf),
             integId: applyPcInteg(integ),
@@ -1768,7 +1946,12 @@ function executeSsaFunctionOnceReference(
           break;
         }
         case "ret": {
-          const retVal = requireReg(regs, inst.src);
+          const rawRet = requireReg(regs, inst.src);
+          const retVal: VmSidecarValue = {
+            confId: applyPcConf(rawRet.confId),
+            integId: applyPcInteg(rawRet.integId),
+            value: rawRet.value,
+          };
           const writtenTuples: StoredTuple[] = [];
           const deletedKeys: VmDeletedKey[] = [];
           const sortedEntries = Array.from(overlay.values()).sort((a, b) => {
@@ -1814,9 +1997,16 @@ function executeSsaFunctionOnceReference(
       }
     } catch (err) {
       if (err instanceof VmFaultError) {
+        const faultConf = err.confId ?? safeCurrentPcConf();
         return {
           kind: "done",
-          output: makeFaultOutput(input, err.code, err.message, fuelUsed),
+          output: makeFaultOutput(
+            input,
+            err.code,
+            err.message,
+            fuelUsed,
+            faultConf,
+          ),
         };
       }
       throw err;
@@ -1858,10 +2048,12 @@ export function deriveSeededRandReference(
 
 class VmFaultError extends Error {
   readonly code: string;
+  readonly confId?: ConfClassId;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, confId?: ConfClassId) {
     super(message);
     this.code = code;
+    this.confId = confId;
   }
 }
 
@@ -1895,14 +2087,21 @@ class ReferenceLattice {
     }
     const lo = a < b ? a : b;
     const hi = a < b ? b : a;
-    return this.#confJoins.get(`${lo}:${hi}`) ?? (a > b ? a : b);
+    const joined = this.#confJoins.get(`${lo}:${hi}`);
+    if (joined === undefined) {
+      throw new VmFaultError(
+        "MissingLatticeEntry",
+        "missing confidentiality join entry in lattice table",
+      );
+    }
+    return joined;
   }
 
   canFlowConf(src: ConfClassId, targetMax: ConfClassId): boolean {
     if (src === 0 || src === targetMax) {
       return true;
     }
-    return this.#confFlows.get(`${src}:${targetMax}`) ?? src <= targetMax;
+    return this.#confFlows.get(`${src}:${targetMax}`) ?? false;
   }
 
   meetInteg(a: IntegRecordId, b: IntegRecordId): IntegRecordId {
@@ -1923,6 +2122,7 @@ function makeFaultOutput(
   code: string,
   message: string,
   fuelUsed: number,
+  confId = 0,
 ): VmExecutionOutput {
   return {
     ok: false,
@@ -1930,7 +2130,7 @@ function makeFaultOutput(
     writtenTuples: [],
     deletedKeys: [],
     stagedOutbox: [],
-    fault: { code, message },
+    fault: confId !== 0 ? { code, message, confId } : { code, message },
   };
 }
 
@@ -1950,11 +2150,63 @@ function compareUtf8Bytes(a: string, b: string): number {
   return ba.length - bb.length;
 }
 
+function branchSpansExitReference(
+  instructions: readonly SsaInstruction[],
+  pc: number,
+  targetPc: number,
+): boolean {
+  if (targetPc <= pc + 1 || targetPc > instructions.length) {
+    return false;
+  }
+  let scanEnd = targetPc;
+  const lastInThen = instructions[targetPc - 1];
+  if (
+    lastInThen !== undefined &&
+    lastInThen.op === "branch_if_not" &&
+    lastInThen.targetPc > targetPc &&
+    lastInThen.targetPc <= instructions.length
+  ) {
+    scanEnd = lastInThen.targetPc;
+  }
+  for (let i = pc + 1; i < scanEnd; i++) {
+    const op = instructions[i].op;
+    if (op === "ret" || op === "assert_true") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkedReplaceAllUtf8Len(
+  src: string,
+  from: string,
+  to: string,
+): number {
+  const srcBytes = utf8ByteLength(src);
+  if (from.length === 0) {
+    return srcBytes;
+  }
+  const fromBytes = utf8ByteLength(from);
+  const toBytes = utf8ByteLength(to);
+  let matchCount = 0;
+  let cursor = 0;
+  while (cursor + from.length <= src.length) {
+    const idx = src.indexOf(from, cursor);
+    if (idx < 0) {
+      break;
+    }
+    matchCount += 1;
+    cursor = idx + from.length;
+  }
+  return (srcBytes - matchCount * fromBytes) + matchCount * toBytes;
+}
+
 function currentPcLabel(
   pcStack: readonly (readonly [ConfClassId, IntegRecordId])[],
+  exitTaintConf: ConfClassId,
   lattice: ReferenceLattice,
 ): { readonly pcConf: ConfClassId; readonly pcInteg?: IntegRecordId } {
-  let pcConf: ConfClassId = PUBLIC_CONF;
+  let pcConf: ConfClassId = exitTaintConf;
   let pcInteg: IntegRecordId | undefined;
   for (const [c, i] of pcStack) {
     pcConf = lattice.joinConf(pcConf, c);
@@ -2142,51 +2394,8 @@ function parseI64DecReference(trimmed: string): bigint {
 
 function lowercaseUtf8Reference(text: string): string {
   let out = "";
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (cp === 0x0130) {
-      out += "i\u0307";
-      continue;
-    }
-    let mapped = cp;
-    if (
-      (cp >= 0x0041 && cp <= 0x005a) ||
-      (cp >= 0x00c0 && cp <= 0x00d6) ||
-      (cp >= 0x00d8 && cp <= 0x00de) ||
-      (cp >= 0x0391 && cp <= 0x03a1) ||
-      (cp >= 0x03a3 && cp <= 0x03ab) ||
-      (cp >= 0x0410 && cp <= 0x042f) ||
-      (cp >= 0xff21 && cp <= 0xff3a)
-    ) {
-      mapped = cp + 32;
-    } else if (cp >= 0x0400 && cp <= 0x040f) {
-      mapped = cp + 80;
-    } else if (cp === 0x0178) {
-      mapped = 0x00ff;
-    } else if (cp === 0x1e9e) {
-      mapped = 0x00df;
-    } else if (
-      ((cp >= 0x0100 && cp <= 0x012f) ||
-        (cp >= 0x0132 && cp <= 0x0137) ||
-        (cp >= 0x014a && cp <= 0x0177)) &&
-      (cp & 1) === 0
-    ) {
-      mapped = cp + 1;
-    } else if (
-      ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017e)) &&
-      (cp & 1) === 1
-    ) {
-      mapped = cp + 1;
-    } else if (cp === 0x0386) {
-      mapped = 0x03ac;
-    } else if (cp >= 0x0388 && cp <= 0x038a) {
-      mapped = cp + 37;
-    } else if (cp === 0x038c) {
-      mapped = 0x03cc;
-    } else if (cp >= 0x038e && cp <= 0x038f) {
-      mapped = cp + 63;
-    }
-    out += String.fromCodePoint(mapped);
+  for (const ch of text.toWellFormed()) {
+    out += ch.toLowerCase();
   }
   return out;
 }
@@ -2275,6 +2484,13 @@ function graphemeScanReference(
     count += 1;
   }
   return [BigInt(count), ""];
+}
+
+function isEmojiScalarCp(cp: number): boolean {
+  return cp === 0x0023 ||
+    cp === 0x002a ||
+    (cp >= 0x0030 && cp <= 0x0039) ||
+    isExtendedPictographicCp(cp);
 }
 
 function isExtendedPictographicCp(cp: number): boolean {
@@ -2637,6 +2853,7 @@ interface CharMatcher {
   readonly ch?: string;
   readonly negated?: boolean;
   readonly pictographic?: boolean;
+  readonly emoji?: boolean;
   readonly ranges?: readonly (readonly [number, number])[];
   readonly singles?: readonly number[];
 }
@@ -2777,7 +2994,7 @@ class RegexParser {
     return { kind: "matcher", matcher: { kind: "literal", ch: c } };
   }
 
-  #parseUnicodeProperty(): void {
+  #parseUnicodeProperty(): "Emoji" | "Extended_Pictographic" {
     if (this.#next() !== "{") {
       throw new Error("expected '{' after \\p");
     }
@@ -2790,7 +3007,7 @@ class RegexParser {
       if (ch === "}") {
         const prop = this.#chars.slice(start, this.#pos - 1).join("");
         if (prop === "Emoji" || prop === "Extended_Pictographic") {
-          return;
+          return prop;
         }
         throw new Error("unsupported Unicode property escape");
       }
@@ -2840,13 +3057,14 @@ class RegexParser {
       };
     }
     if (esc === "p" || esc === "P") {
-      this.#parseUnicodeProperty();
+      const prop = this.#parseUnicodeProperty();
       return {
         kind: "matcher",
         matcher: {
           kind: "class",
           negated: esc === "P",
-          pictographic: true,
+          pictographic: prop === "Extended_Pictographic",
+          emoji: prop === "Emoji",
           ranges: [],
           singles: [],
         },
@@ -2868,6 +3086,7 @@ class RegexParser {
       this.#next();
     }
     let pictographic = false;
+    let emoji = false;
     const ranges: [number, number][] = [];
     const singles: number[] = [];
     let first = true;
@@ -2880,7 +3099,14 @@ class RegexParser {
       if (c === "]" && !first) {
         return {
           kind: "matcher",
-          matcher: { kind: "class", negated, pictographic, ranges, singles },
+          matcher: {
+            kind: "class",
+            negated,
+            pictographic,
+            emoji,
+            ranges,
+            singles,
+          },
         };
       }
       first = false;
@@ -2897,8 +3123,12 @@ class RegexParser {
         } else if (esc === "s") {
           singles.push(32, 9, 10, 13);
         } else if (esc === "p") {
-          this.#parseUnicodeProperty();
-          pictographic = true;
+          const prop = this.#parseUnicodeProperty();
+          if (prop === "Emoji") {
+            emoji = true;
+          } else {
+            pictographic = true;
+          }
         } else if (esc === "P") {
           throw new Error("negated \\P{...} not supported in character class");
         } else {
@@ -3021,6 +3251,7 @@ function charMatcherMatches(matcher: CharMatcher, ch: string): boolean {
   }
   const cp = ch.codePointAt(0)!;
   let hit = (matcher.pictographic === true && isExtendedPictographicCp(cp)) ||
+    (matcher.emoji === true && isEmojiScalarCp(cp)) ||
     (matcher.singles?.includes(cp) ?? false);
   if (!hit && matcher.ranges !== undefined) {
     for (const [lo, hi] of matcher.ranges) {
@@ -3036,6 +3267,7 @@ function charMatcherMatches(matcher: CharMatcher, ch: string): boolean {
 function regexFindCharsReference(
   program: NfaProgram,
   chars: readonly string[],
+  startOffset = 0,
 ): [number, number] | undefined {
   const total = chars.length;
   const numStates = program.states.length;
@@ -3085,7 +3317,7 @@ function regexFindCharsReference(
     }
   };
 
-  for (let pos = 0; pos <= total; pos++) {
+  for (let pos = startOffset; pos <= total; pos++) {
     if (bestMatch === undefined) {
       seen.fill(INF);
       for (const [sid, sp] of current) {
@@ -3102,6 +3334,9 @@ function regexFindCharsReference(
       break;
     }
     if (current.length === 0) {
+      if (pos > 0) {
+        pos = total - 1;
+      }
       continue;
     }
 
@@ -3149,20 +3384,20 @@ function regexExtractAllNfaReference(
   const results: string[] = [];
   let offset = 0;
   while (offset <= chars.length) {
-    const span = regexFindCharsReference(program, chars.slice(offset));
+    const span = regexFindCharsReference(program, chars, offset);
     if (span === undefined) {
       break;
     }
     const [s, e] = span;
     if (e > s) {
-      const matched = chars.slice(offset + s, offset + e).join("");
+      const matched = chars.slice(s, e).join("");
       if (!seenMatches.has(matched)) {
         seenMatches.add(matched);
         results.push(matched);
       }
-      offset += e;
-    } else if (offset + s < chars.length) {
-      offset += s + 1;
+      offset = e;
+    } else if (s < chars.length) {
+      offset = s + 1;
     } else {
       break;
     }

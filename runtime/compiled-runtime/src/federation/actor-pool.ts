@@ -267,7 +267,7 @@ export interface ReceiptFreshGuard {
   /** Expected row `updatedSeq` at read time. */
   readonly expectedUpdatedSeq?: SeqNo;
 
-  /** Expected minimum or exact space `headSeq()`. */
+  /** Minimum space `headSeq()` watermark required for receipt freshness. */
   readonly expectedHeadSeq?: SeqNo;
 
   /** Expected space `policyEpoch` when pinned. */
@@ -481,14 +481,14 @@ export class SpaceActor {
 
     if (
       guard.expectedHeadSeq !== undefined &&
-      observedHeadSeq !== guard.expectedHeadSeq
+      observedHeadSeq < guard.expectedHeadSeq
     ) {
       return {
         fresh: false,
         observedHeadSeq,
         observedPolicyEpoch,
         reason:
-          `space headSeq changed: expected ${guard.expectedHeadSeq}, got ${observedHeadSeq}`,
+          `space headSeq behind watermark: expected >= ${guard.expectedHeadSeq}, got ${observedHeadSeq}`,
       };
     }
 
@@ -908,6 +908,47 @@ function translateConfIdWithCache(
 }
 
 /**
+ * Translates an `IntegRecordId` from `sourceTable` into `targetTable` by
+ * re-interning its `hereditary`, `valueBound`, and `provenance` atom slices,
+ * caching per `(sourceSpaceDid, sourceIntegId)`.
+ */
+function translateIntegIdWithCache(
+  cacheBySpace: Map<string, Map<IntegRecordId, IntegRecordId>>,
+  sourceSpaceDid: string,
+  sourceIntegId: IntegRecordId,
+  sourceTable: IntegRecordTable,
+  targetTable: IntegRecordTable,
+): IntegRecordId {
+  if (sourceIntegId === EMPTY_INTEG_ID || sourceTable === targetTable) {
+    return sourceIntegId;
+  }
+  let perSpace = cacheBySpace.get(sourceSpaceDid);
+  if (perSpace !== undefined) {
+    const hit = perSpace.get(sourceIntegId);
+    if (hit !== undefined) {
+      return hit;
+    }
+  } else {
+    perSpace = new Map();
+    cacheBySpace.set(sourceSpaceDid, perSpace);
+  }
+  const rec = sourceTable.recordOf(sourceIntegId);
+  const hereditary = sourceTable.hereditaryAtomsOf(sourceIntegId);
+  const valueBound = Array.from(
+    rec.valueBound,
+    (atomId) => sourceTable.atomOf(atomId),
+  );
+  const provenance = sourceTable.provenanceAtomsOf(sourceIntegId);
+  const translated = targetTable.internRecord({
+    hereditary,
+    valueBound,
+    provenance,
+  });
+  perSpace.set(sourceIntegId, translated);
+  return translated;
+}
+
+/**
  * In-process pool sharding independent {@link SpaceActor}s, providing
  * zero-copy co-hosted foreign joins, CFC §4.6.4.1 cross-space cascades, and
  * `100`-space `Weaver` root summary fan-out.
@@ -917,6 +958,10 @@ export class CoHostedActorPool {
   readonly #confTranslationCache = new Map<
     string,
     Map<string, Map<ConfClassId, ConfClassId>>
+  >();
+  readonly #integTranslationCache = new Map<
+    string,
+    Map<string, Map<IntegRecordId, IntegRecordId>>
   >();
 
   //
@@ -931,12 +976,12 @@ export class CoHostedActorPool {
   /** Registers `actor` under `actor.spaceDid`. */
   registerActor(actor: SpaceActor): void {
     this.#actors.set(actor.spaceDid, actor);
-    this.#confTranslationCache.delete(actor.spaceDid);
+    this.#invalidateTranslationsForSpace(actor.spaceDid);
   }
 
   /** Removes a space actor from this pool, returning `true` if present. */
   unregisterActor(spaceDid: string): boolean {
-    this.#confTranslationCache.delete(spaceDid);
+    this.#invalidateTranslationsForSpace(spaceDid);
     return this.#actors.delete(spaceDid);
   }
 
@@ -1056,6 +1101,16 @@ export class CoHostedActorPool {
       translationByTarget = new Map();
       this.#confTranslationCache.set(localActor.spaceDid, translationByTarget);
     }
+    let integTranslationByTarget = this.#integTranslationCache.get(
+      localActor.spaceDid,
+    );
+    if (integTranslationByTarget === undefined) {
+      integTranslationByTarget = new Map();
+      this.#integTranslationCache.set(
+        localActor.spaceDid,
+        integTranslationByTarget,
+      );
+    }
 
     const matches: CoHostedJoinMatch[] = [];
     for (const localTuple of localRows) {
@@ -1108,10 +1163,18 @@ export class CoHostedActorPool {
           input.counters,
         );
 
+        const translatedForeignInteg = translateIntegIdWithCache(
+          integTranslationByTarget,
+          foreignActor.spaceDid,
+          foreignTuple.header.derivedIntegId,
+          foreignActor.integTable,
+          localActor.integTable,
+        );
+
         const check = localActor.cfcEngine.checkBoundary(
           {
             exchangedConfId: joinedConf,
-            derivedIntegId: foreignTuple.header.derivedIntegId,
+            derivedIntegId: translatedForeignInteg,
             boundary,
             actorContext: input.viewerContext,
           },
@@ -1136,7 +1199,7 @@ export class CoHostedActorPool {
             ? { projectedForeignValues }
             : {}),
           effectiveConfId: check.effectiveConfId,
-          effectiveIntegId: foreignTuple.header.derivedIntegId,
+          effectiveIntegId: translatedForeignInteg,
         });
       }
     }
@@ -1369,9 +1432,13 @@ export class CoHostedActorPool {
       };
     }
     const writeAuth = targetSchema.writeAuthorizedPrincipals;
-    if (
-      !writeAuth.includes("*") && !writeAuth.includes(effectiveActorDid)
-    ) {
+    const principalAuthorized = writeAuth.includes("*") ||
+      (writeAuth.length > 0
+        ? effectiveActorDid.length > 0 &&
+          writeAuth.includes(effectiveActorDid)
+        : targetSchema.tableKind === "statement" &&
+          effectiveActorDid.length > 0);
+    if (!principalAuthorized) {
       return {
         status: "refused",
         hopCount: input.hopCount,
@@ -1559,5 +1626,17 @@ export class CoHostedActorPool {
       wokenColdSpaces,
       elapsedMs: performance.now() - startMs,
     };
+  }
+
+  /** Clears cached target and source label translations referencing `spaceDid`. */
+  #invalidateTranslationsForSpace(spaceDid: string): void {
+    this.#confTranslationCache.delete(spaceDid);
+    for (const bySource of this.#confTranslationCache.values()) {
+      bySource.delete(spaceDid);
+    }
+    this.#integTranslationCache.delete(spaceDid);
+    for (const bySource of this.#integTranslationCache.values()) {
+      bySource.delete(spaceDid);
+    }
   }
 }

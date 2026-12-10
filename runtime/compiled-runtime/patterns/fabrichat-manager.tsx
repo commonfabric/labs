@@ -42,6 +42,12 @@ export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
 /** Personal isolated `.uhot` catalog confidentiality class (`owner-private`). */
 export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
 
+/** Combined team and personal `.uhot` confidentiality class. */
+export const TEAM_OWNER_PRIVATE_CONF = defineConfClass(3, [
+  "team-eng",
+  "owner-private",
+]);
+
 const ROOM_SEQ_KEY = "room_seq";
 
 type ViewRow<V> = V extends CompiledViewRef<infer R> ? R : never;
@@ -114,15 +120,14 @@ export const RoomMembers = defineRelation("roomMembers", {
   },
 });
 
-/** Isolated `owner-private` per-user `.uhot` room catalog relation. */
+/** Isolated `owner-private` per-user room catalog relation. */
 export const UserCatalog = defineRelation("userCatalog", {
   relationId: 23,
   primaryKey: "catalogKey",
   skipPolicy: "audited",
   ownerColumn: "ownerDid",
-  recipientColumn: "ownerDid",
   declaredConfId: OWNER_PRIVATE_CONF,
-  sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
+  sharedPartitionMaxExistenceConfId: TEAM_OWNER_PRIVATE_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
@@ -309,18 +314,33 @@ export const createRoom = defineHandler(
     }
 
     const catalogKey = callerDid + ":" + resolvedRoomId;
-    UserCatalog.set(
-      catalogKey,
-      {
+    if (isTeam) {
+      UserCatalog.set(
         catalogKey,
-        ownerDid: callerDid,
-        roomId: resolvedRoomId,
-        roomCap,
-        state: "saved",
-        lastTitle: cleanTitle,
-      },
-      OWNER_PRIVATE_CONF,
-    );
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: resolvedRoomId,
+          roomCap,
+          state: "saved",
+          lastTitle: cleanTitle,
+        },
+        TEAM_OWNER_PRIVATE_CONF,
+      );
+    } else {
+      UserCatalog.set(
+        catalogKey,
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: resolvedRoomId,
+          roomCap,
+          state: "saved",
+          lastTitle: cleanTitle,
+        },
+        OWNER_PRIVATE_CONF,
+      );
+    }
     return resolvedRoomId;
   },
 );
@@ -512,18 +532,33 @@ export const joinJoinableRoom = defineHandler(
     }
 
     const catalogKey = callerDid + ":" + cleanRoomId;
-    UserCatalog.set(
-      catalogKey,
-      {
+    if (room.requiresTeamOnly) {
+      UserCatalog.set(
         catalogKey,
-        ownerDid: callerDid,
-        roomId: cleanRoomId,
-        roomCap: room.roomCap,
-        state: "saved",
-        lastTitle: room.title,
-      },
-      OWNER_PRIVATE_CONF,
-    );
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: "saved",
+          lastTitle: room.title,
+        },
+        TEAM_OWNER_PRIVATE_CONF,
+      );
+    } else {
+      UserCatalog.set(
+        catalogKey,
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: "saved",
+          lastTitle: room.title,
+        },
+        OWNER_PRIVATE_CONF,
+      );
+    }
     return cleanRoomId;
   },
 );
@@ -552,47 +587,43 @@ export const setCatalogState = defineHandler(
         "Room requires team clearance",
       );
     }
+    assert(
+      effectiveAccessLevel(cleanRoomId, callerDid) !== "NONE",
+      "ROOM_ACCESS_DENIED",
+      "Caller lacks access to update catalog state for this room",
+    );
 
     const effectiveState = strTrim(state) === "archived" ? "archived" : "saved";
     const resolvedTitle = !isNull(lastTitle) && strTrim(lastTitle).length > 0
       ? strTrim(lastTitle)
       : room.title;
     const catalogKey = callerDid + ":" + cleanRoomId;
-    UserCatalog.set(
-      catalogKey,
-      {
+    if (room.requiresTeamOnly) {
+      UserCatalog.set(
         catalogKey,
-        ownerDid: callerDid,
-        roomId: cleanRoomId,
-        roomCap: room.roomCap,
-        state: effectiveState,
-        lastTitle: resolvedTitle,
-      },
-      OWNER_PRIVATE_CONF,
-    );
-
-    const memberKey = cleanRoomId + ":" + callerDid;
-    if (RoomMembers.has(memberKey)) {
-      const mem = RoomMembers.get(memberKey);
-      if (room.requiresTeamOnly) {
-        RoomMembers.set(
-          memberKey,
-          {
-            ...mem,
-            catalogState: effectiveState,
-          },
-          TEAM_CONF,
-        );
-      } else {
-        RoomMembers.set(
-          memberKey,
-          {
-            ...mem,
-            catalogState: effectiveState,
-          },
-          0,
-        );
-      }
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: effectiveState,
+          lastTitle: resolvedTitle,
+        },
+        TEAM_OWNER_PRIVATE_CONF,
+      );
+    } else {
+      UserCatalog.set(
+        catalogKey,
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: effectiveState,
+          lastTitle: resolvedTitle,
+        },
+        OWNER_PRIVATE_CONF,
+      );
     }
     return catalogKey;
   },
@@ -609,40 +640,18 @@ export const visibleRoomsView = defineView(
   },
   (env) =>
     scan(Rooms)
-      .filter((r) => effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE")
-      .map((r) => ({
-        key: r.roomId,
-        roomId: r.roomId,
-        roomSpaceDid: r.roomSpaceDid,
-        slug: r.slug,
-        title: r.title,
-        kind: r.kind,
-        joinable: r.joinable,
-        requiresTeamOnly: r.requiresTeamOnly,
-        ownersMayObliterate: r.ownersMayObliterate,
-        ownerDid: r.ownerDid,
-        createdAt: r.createdAt,
-        createdNsec: r.createdNsec,
-        viewerCatalogKey: env.viewerDid + ":" + r.roomId,
-        viewerMemberKey: r.roomId + ":" + env.viewerDid,
-      }))
-      .leftJoin(UserCatalog, "viewerCatalogKey", "catalogKey", {
-        rightPrefix: "cat",
-      })
-      .leftJoin(RoomMembers, "viewerMemberKey", "memberKey", {
-        rightPrefix: "mem",
-      })
       .filter((r) => {
+        const accessible =
+          effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE";
         const want = !isNull(env.catalogFilter) &&
             env.catalogFilter === "archived"
           ? "archived"
           : "saved";
-        const resolvedState = r.catState.length > 0
-          ? r.catState
-          : r.memCatalogState.length > 0
-          ? r.memCatalogState
+        const catKey = env.viewerDid + ":" + r.roomId;
+        const resolvedState = UserCatalog.has(catKey)
+          ? UserCatalog.get(catKey).state
           : "saved";
-        return resolvedState === want;
+        return accessible && resolvedState === want;
       })
       .map((r) => ({
         roomId: r.roomId,
@@ -657,19 +666,51 @@ export const visibleRoomsView = defineView(
         createdAt: r.createdAt,
         createdNsec: r.createdNsec,
       }))
-      .topK("createdNsec", "asc", 50),
+      .topK("createdNsec", "desc", 50),
 );
 
-/** Bounded `O(K)` room directory view (`K = 50`). */
+/**
+ * Viewer-scoped bounded `O(K)` room directory view (`K = 50`) excluding foreign
+ * non-joinable rooms and omitting `roomCap`.
+ */
 export const activeRoomsWindow = defineView(
   "activeRoomsWindow",
-  scan(Rooms).topK("createdNsec", "desc", 50),
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  (env) =>
+    scan(Rooms)
+      .filter((r) => effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE")
+      .map((r) => ({
+        roomId: r.roomId,
+        roomSpaceDid: r.roomSpaceDid,
+        slug: r.slug,
+        title: r.title,
+        kind: r.kind,
+        joinable: r.joinable,
+        requiresTeamOnly: r.requiresTeamOnly,
+        ownersMayObliterate: r.ownersMayObliterate,
+        ownerDid: r.ownerDid,
+        createdAt: r.createdAt,
+        createdNsec: r.createdNsec,
+      }))
+      .topK("createdNsec", "desc", 50),
 );
 
-/** Owner-isolated per-user catalog view evaluated against `.uhot` `user_cur`. */
+/** Owner-scoped per-user catalog view. */
 export const userCatalogView = defineView(
   "userCatalogView",
-  scan(UserCatalog).topK("roomId", "asc", 200),
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  (env) =>
+    scan(UserCatalog)
+      .filter((c) => c.ownerDid === env.viewerDid)
+      .topK("roomId", "asc", 200),
 );
 
 export default pattern(() => {

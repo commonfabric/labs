@@ -48,6 +48,8 @@ const FORBIDDEN_HOST_TOKENS = [
   "CF_STATEMENT_FIELD_NAMES",
   "LunchProfileCell",
   "ManagerProfileCell",
+  "OwnerProtectedProfileWrite",
+  "allocateSeq",
   '"team-eng"',
   "'team-eng'",
   '"owner-private"',

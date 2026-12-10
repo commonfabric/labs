@@ -10,6 +10,7 @@ import { CFC_ATOM_TYPE, type CfcAtom, cfcAtom } from "@commonfabric/api/cfc";
 import {
   buildCfcPolicySnapshot,
   buildCfcTrustConfig,
+  cfcCanonicalClauseDigest,
   type CfcConfClause,
   collectDeclaredMonotonicityViolations,
   createTrustResolver,
@@ -239,6 +240,43 @@ describe("trust-gate", () => {
           proposedDeclaredIntegId: addedIntegId,
         }).allowed,
       ).toBe(false);
+
+      // Canonical Route-2b `exemption` succeeds only when `(space, id, path, clauseDigest)` match.
+      const clauseDigest = cfcCanonicalClauseDigest(
+        engine.confInterner.clausesOf(storedConfId)[0] as CfcConfClause,
+      );
+      expect(
+        engine.ratchet.checkUpdate({
+          space: SPACE_TEAM,
+          docId: "of:doc-1",
+          storedDeclaredConfId: storedConfId,
+          proposedDeclaredConfId: weakenedConfId,
+          storedDeclaredIntegId: storedIntegId,
+          proposedDeclaredIntegId: storedIntegId,
+          exemption: {
+            space: SPACE_TEAM,
+            id: "of:other-doc",
+            path: [],
+            clauseDigest,
+          },
+        }).allowed,
+      ).toBe(false);
+      expect(
+        engine.ratchet.checkUpdate({
+          space: SPACE_TEAM,
+          docId: "of:doc-1",
+          storedDeclaredConfId: storedConfId,
+          proposedDeclaredConfId: weakenedConfId,
+          storedDeclaredIntegId: storedIntegId,
+          proposedDeclaredIntegId: storedIntegId,
+          exemption: {
+            space: SPACE_TEAM,
+            id: "of:doc-1",
+            path: [],
+            clauseDigest,
+          },
+        }).allowed,
+      ).toBe(true);
     });
   });
 
@@ -988,6 +1026,96 @@ describe("trust-gate", () => {
       });
       expect(bobEgressSameEpoch.permitted).toBe(false);
       expect(bobEgressSameEpoch.cacheHit).toBe(false);
+
+      // 5. Sorted `roles` hit the Stage 2 cache in any order while distinct
+      // `roles` or standing grant ledger mutations never alias at the same
+      // `(viewerEpoch, policyEpoch, grantEpoch)`.
+      const standingLedger = new SingleUseGrantLedger();
+      standingLedger.add({
+        grantId: "standing-1",
+        kind: "ShareGrant",
+        owner: ALICE,
+        resource: "of:doc-atomic",
+        audience: [cfcAtom.user(BOB)],
+      });
+      const bobStandingBeforeRevoke = engine.checkBoundary({
+        exchangedConfId: aliceOnlyConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: bobBoundary,
+        actorContext: {
+          viewerPrincipal: BOB,
+          roles: ["member", "auditor"],
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          singleUseGrants: standingLedger,
+          grantConsumption: "observing",
+        },
+      });
+      expect(bobStandingBeforeRevoke.permitted).toBe(true);
+      expect(bobStandingBeforeRevoke.cacheHit).toBe(false);
+
+      const bobSameRolesPermuted = engine.checkBoundary({
+        exchangedConfId: aliceOnlyConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: bobBoundary,
+        actorContext: {
+          viewerPrincipal: BOB,
+          roles: ["auditor", "member"],
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          singleUseGrants: standingLedger,
+          grantConsumption: "observing",
+        },
+      });
+      expect(bobSameRolesPermuted.permitted).toBe(true);
+      expect(bobSameRolesPermuted.cacheHit).toBe(true);
+
+      const bobDifferentRoles = engine.checkBoundary({
+        exchangedConfId: aliceOnlyConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: bobBoundary,
+        actorContext: {
+          viewerPrincipal: BOB,
+          roles: ["guest"],
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          singleUseGrants: standingLedger,
+          grantConsumption: "observing",
+        },
+      });
+      expect(bobDifferentRoles.permitted).toBe(true);
+      expect(bobDifferentRoles.cacheHit).toBe(false);
+
+      // Revoking `standing-1` without bumping `grantEpoch` still invalidates
+      // the Stage 2 memo entry via `SingleUseGrantLedger.revision`.
+      standingLedger.revoke("standing-1");
+      const bobStandingAfterRevoke = engine.checkBoundary({
+        exchangedConfId: aliceOnlyConf,
+        derivedIntegId: EMPTY_INTEG_ID,
+        boundary: bobBoundary,
+        actorContext: {
+          viewerPrincipal: BOB,
+          roles: ["member", "auditor"],
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+          singleUseGrants: standingLedger,
+          grantConsumption: "observing",
+        },
+      });
+      expect(bobStandingAfterRevoke.permitted).toBe(false);
+      expect(bobStandingAfterRevoke.cacheHit).toBe(false);
     });
 
     it("falls back conservatively to transaction-consumed read labels when `trustsFlowPrecisionVerifier === false` (§8.9.1.2)", () => {
@@ -1051,7 +1179,9 @@ describe("trust-gate", () => {
         ],
       });
       const secretPcConf = engine.confInterner.intern([cfcAtom.user(ALICE)]);
-      const floorIntegId = engine.integTable.internAtoms(["reviewed-input"]);
+      const floorIntegId = engine.integTable.internRecord({
+        hereditary: ["reviewed-input"],
+      });
       const counters = createWorkCounters();
 
       // No-op write (written value matches stored value) under secret `pcConf`
@@ -1118,6 +1248,25 @@ describe("trust-gate", () => {
         }],
       });
       expect(unauthorizedPrincipal.permitted).toBe(false);
+
+      // Authorized principal with hereditary floor succeeds.
+      const authorizedWithFloor = engine.verifyCommitAttempt({
+        actorContext: {
+          viewerPrincipal: ALICE,
+          trustsFlowPrecisionVerifier: true,
+          viewerEpoch: 1,
+          policyEpoch: 1,
+          grantEpoch: 1,
+          nowSec: 100,
+        },
+        writes: [{
+          relation,
+          slotId: 1,
+          writtenConfId: PUBLIC_CONF_ID,
+          writtenIntegId: floorIntegId,
+        }],
+      });
+      expect(authorizedWithFloor.permitted).toBe(true);
     });
   });
 

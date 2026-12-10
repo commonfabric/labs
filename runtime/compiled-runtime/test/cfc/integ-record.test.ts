@@ -33,7 +33,8 @@ describe("integ-record", () => {
     describe("instance members", () => {
       describe("internAtom() and internRecord()", () => {
         it("supports more than 100 distinct parameterized integrity atoms without a 64-bit bitmask ceiling", () => {
-          const table = new IntegRecordTable();
+          const registry = new ValueWitnessRegistry();
+          const table = new IntegRecordTable(registry);
           const atoms: string[] = [];
           for (let i = 0; i < 140; i++) {
             atoms.push(`param-atom:${i}`);
@@ -52,12 +53,49 @@ describe("integ-record", () => {
             table.satisfiesRequiredFloor(fullId, [
               "param-atom:0",
               "param-atom:69",
-              "param-atom:70",
-              "param-atom:119",
             ]),
           ).toBe(true);
-          expect(table.satisfiesRequiredFloor(fullId, ["param-atom:120"])).toBe(
-            false,
+          expect(
+            table.satisfiesRequiredFloor(fullId, ["param-atom:70"]),
+          ).toBe(false);
+          for (const atomId of rec.valueBound) {
+            registry.bind("row-1", 0, 1, atomId);
+          }
+          expect(
+            table.satisfiesRequiredFloor(
+              fullId,
+              [
+                "param-atom:0",
+                "param-atom:69",
+                "param-atom:70",
+                "param-atom:119",
+              ],
+              {
+                entityKey: "row-1",
+                slotId: 0,
+                currentSlotWriteSeq: 1,
+              },
+            ),
+          ).toBe(true);
+          expect(
+            table.satisfiesRequiredFloor(fullId, ["param-atom:120"], {
+              entityKey: "row-1",
+              slotId: 0,
+              currentSlotWriteSeq: 1,
+            }),
+          ).toBe(false);
+        });
+
+        it("throws when re-interning an atom under a conflicting `propagationClass`", () => {
+          const table = new IntegRecordTable();
+          const id = table.internAtom("domain-claim", "hereditary");
+          expect(table.internAtom("domain-claim", "hereditary")).toBe(id);
+          expect(table.internAtom("domain-claim")).toBe(id);
+          expect(() => table.internAtom("domain-claim", "value-bound")).toThrow(
+            /propagationClass/,
+          );
+          expect(() => table.internAtom("domain-claim", "provenance")).toThrow(
+            /propagationClass/,
           );
         });
 
@@ -108,9 +146,8 @@ describe("integ-record", () => {
           expect(table.hereditaryAtomsOf(id)).toEqual(["h-safe"]);
           expect(table.valueBoundAtomsOf(id)).toEqual(["v-safe"]);
           expect(table.provenanceAtomsOf(id)).toEqual(["p-safe"]);
-          expect(table.satisfiesRequiredFloor(id, ["h-safe", "v-safe"])).toBe(
-            true,
-          );
+          expect(table.satisfiesRequiredFloor(id, ["h-safe"])).toBe(true);
+          expect(table.satisfiesRequiredFloor(id, ["v-safe"])).toBe(false);
         });
       });
 
@@ -169,8 +206,9 @@ describe("integ-record", () => {
       });
 
       describe("satisfiesRequiredFloor()", () => {
-        it("checks `hereditary` and live `valueBound` while rejecting `provenance` and smuggled `Concept` atoms", () => {
-          const table = new IntegRecordTable();
+        it("checks `hereditary` and witness-validated `valueBound` while rejecting unvalidated `valueBound`, `provenance`, and smuggled `Concept` atoms", () => {
+          const registry = new ValueWitnessRegistry();
+          const table = new IntegRecordTable(registry);
           const gps = { type: "https://example.org/atoms/GPSMeasurement" };
           const trustConfig = buildCfcTrustConfig({
             statements: [{
@@ -186,6 +224,7 @@ describe("integ-record", () => {
           });
           const trustResolver = createTrustResolver(trustConfig);
 
+          const gpsAtomId = table.internAtom(gps, "value-bound");
           const validId = table.internRecord({
             hereditary: ["h-ok"],
             valueBound: [gps],
@@ -194,6 +233,44 @@ describe("integ-record", () => {
           expect(table.satisfiesRequiredFloor(validId, ["prov-only"])).toBe(
             false,
           );
+          // Without a bound witness or without `liveContext`, `valueBound`
+          // atoms do not satisfy integrity floors.
+          expect(
+            table.satisfiesRequiredFloor(
+              validId,
+              [{ type: CFC_ATOM_TYPE.Concept, uri: CONCEPT_TRUSTED }],
+            ),
+          ).toBe(false);
+          expect(
+            table.satisfiesRequiredFloor(
+              validId,
+              [{ type: CFC_ATOM_TYPE.Concept, uri: CONCEPT_TRUSTED }],
+              {
+                entityKey: "e1",
+                slotId: 0,
+                currentSlotWriteSeq: 1,
+                trustResolver,
+                actingPrincipal: ALICE,
+              },
+            ),
+          ).toBe(false);
+          const unbackedTable = new IntegRecordTable();
+          const unbackedId = unbackedTable.internRecord({
+            valueBound: [gps],
+          });
+          expect(
+            unbackedTable.satisfiesRequiredFloor(
+              unbackedId,
+              [gps],
+              {
+                entityKey: "e1",
+                slotId: 0,
+                currentSlotWriteSeq: 1,
+              },
+            ),
+          ).toBe(false);
+
+          registry.bind("e1", 0, 1, gpsAtomId);
           expect(
             table.satisfiesRequiredFloor(
               validId,
@@ -209,9 +286,15 @@ describe("integ-record", () => {
           ).toBe(true);
 
           // Smuggled literal Concept atom in carried integrity never satisfies a Concept floor.
+          const smuggledAtom = {
+            type: CFC_ATOM_TYPE.Concept,
+            uri: CONCEPT_TRUSTED,
+          };
+          const smuggledAtomId = table.internAtom(smuggledAtom, "value-bound");
           const smuggledId = table.internRecord({
-            valueBound: [{ type: CFC_ATOM_TYPE.Concept, uri: CONCEPT_TRUSTED }],
+            valueBound: [smuggledAtom],
           });
+          registry.bind("e1", 0, 1, smuggledAtomId);
           expect(
             table.satisfiesRequiredFloor(
               smuggledId,

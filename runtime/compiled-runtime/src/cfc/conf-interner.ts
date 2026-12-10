@@ -330,6 +330,8 @@ export class ConfClassInterner {
           ) {
             this.#isDataClassById[candidateId] = true;
             this.#dataClassIds.push(candidateId);
+            this.#joinCache.clear();
+            this.#joinOverflowCache.clear();
           }
           return candidateId;
         }
@@ -617,6 +619,80 @@ export class ConfClassInterner {
       throw new RangeError(`Unknown ConfClassId: ${confId}`);
     }
   }
+
+  /**
+   * Exports all interned `ConfClassId` definitions (`1 .. size - 1`) so durable
+   * stores can persist and reload dynamically joined classes across restarts.
+   */
+  exportCatalog(): readonly {
+    readonly id: ConfClassId;
+    readonly clauses: readonly InternedConfClause[];
+    readonly isDataClass: boolean;
+  }[] {
+    const entries: {
+      readonly id: ConfClassId;
+      readonly clauses: readonly InternedConfClause[];
+      readonly isDataClass: boolean;
+    }[] = [];
+    for (let id = 1; id < this.#clausesById.length; id++) {
+      entries.push({
+        id,
+        clauses: this.#clausesById[id],
+        isDataClass: this.#isDataClassById[id],
+      });
+    }
+    return entries;
+  }
+
+  /**
+   * Restores interned `ConfClassId` definitions exported by `exportCatalog()`
+   * at their original numeric slot IDs.
+   */
+  importCatalog(
+    entries: readonly {
+      readonly id: ConfClassId;
+      readonly clauses: readonly InternedConfClause[];
+      readonly isDataClass?: boolean;
+    }[],
+  ): void {
+    const sorted = [...entries].sort((a, b) => a.id - b.id);
+    for (const entry of sorted) {
+      if (entry.id <= PUBLIC_CONF_ID) continue;
+      while (this.#clausesById.length < entry.id) {
+        const padSlot = this.#clausesById.length;
+        this.intern([`cfc-catalog-pad:${padSlot}`], undefined, {
+          boundaryCeilingOnly: true,
+        });
+      }
+      const isData = entry.isDataClass !== false;
+      if (entry.id < this.#clausesById.length) {
+        if (isData && !this.#isDataClassById[entry.id]) {
+          this.#isDataClassById[entry.id] = true;
+          this.#dataClassIds.push(entry.id);
+          this.#joinCache.clear();
+          this.#joinOverflowCache.clear();
+        }
+        continue;
+      }
+      const interned = this.intern(
+        entry.clauses,
+        undefined,
+        isData ? undefined : { boundaryCeilingOnly: true },
+      );
+      if (interned !== entry.id) {
+        const cloneClauses = Object.freeze([...this.#clausesById[interned]]);
+        this.#clausesById.push(cloneClauses);
+        this.#coarseExpiryById.push(this.#coarseExpiryById[interned]);
+        this.#hasExpiryById.push(this.#hasExpiryById[interned]);
+        this.#hasTrustGateById.push(this.#hasTrustGateById[interned]);
+        this.#hasReadFailedById.push(this.#hasReadFailedById[interned]);
+        this.#isDataClassById.push(isData);
+        if (isData) {
+          this.#dataClassIds.push(entry.id);
+        }
+      }
+    }
+  }
 }
 
 interface WheelHeapEntry {
@@ -723,8 +799,10 @@ export class ExpiryTimerWheel {
   }
 
   /**
-   * Advances the coarse clock to `nowEpochSec` (`>= tickWidthSec` per tick,
-   * CFC §8.12.6) and pops all targets with `expiryEpochSec <= tickSec`.
+   * Advances the coarse clock to `nowEpochSec` (`>= tickWidthSec` grid,
+   * CFC §8.12.6) and pops all targets with `expiryEpochSec <= lastTickSec`,
+   * including entries scheduled at or below the current tick after an earlier
+   * `advanceTo()` call.
    */
   advanceTo(nowEpochSec: number): readonly ExpirySlotTarget[] {
     if (!Number.isFinite(nowEpochSec)) {
@@ -734,17 +812,17 @@ export class ExpiryTimerWheel {
     }
     const tickSec = Math.floor(nowEpochSec / this.#tickWidthSec) *
       this.#tickWidthSec;
-    if (
-      this.#lastTickSec !== undefined &&
-      tickSec < this.#lastTickSec + this.#tickWidthSec
-    ) {
+    if (this.#lastTickSec !== undefined && tickSec < this.#lastTickSec) {
       return [];
     }
-    this.#lastTickSec = tickSec;
+    if (this.#lastTickSec === undefined || tickSec > this.#lastTickSec) {
+      this.#lastTickSec = tickSec;
+    }
+    const cutoffSec = this.#lastTickSec;
     const expired: ExpirySlotTarget[] = [];
     while (
       this.#heap.length > 0 &&
-      this.#heap[0].expiryEpochSec <= tickSec
+      this.#heap[0].expiryEpochSec <= cutoffSec
     ) {
       const root = this.#removeAt(0);
       expired.push(root.target);

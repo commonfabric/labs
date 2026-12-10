@@ -298,6 +298,18 @@ export interface DemandIvmEngineOptions {
    * `map_project` `TypedSSA` kernels.
    */
   readonly wasmEngine?: WasmCoreEngine;
+
+  /**
+   * Optional tuple lookup hook resolving `(relationId, primaryKey)` across
+   * shared, per-user `.uhot`, and foreign companion relations during kernel
+   * evaluation.
+   */
+  readonly tupleResolver?: (
+    relationId: RelationId,
+    primaryKey: string,
+    callerDid: string | undefined,
+    counters?: WorkCounters,
+  ) => StoredTuple | undefined;
 }
 
 /** Custom error recognized as a per-tuple `FuelExhausted` fault by native kernels. */
@@ -353,6 +365,7 @@ interface AggregateGroupState {
   readonly groupValues: readonly ScalarValue[];
   readonly strata: Map<ConfClassId, StratAccumulator>;
   readonly spilledBuckets: Map<string, SpilledBucketAccumulator>;
+  readonly spilledMaskByPk: Map<string, string[]>;
 }
 
 interface DistinctKeyState {
@@ -392,6 +405,7 @@ interface TopKState {
   readonly rowsByPk: Map<string, StoredTuple>;
   sortedRows: StoredTuple[];
   dirty: boolean;
+  truncatedCutoffTuple?: StoredTuple;
 }
 
 type OperatorState =
@@ -458,6 +472,7 @@ interface ViewRecord {
   readonly opById: Map<string, GraphOperator>;
   readonly topoOrder: readonly GraphOperator[];
   readonly boundRelations: readonly RelationId[];
+  readonly indirectReadRelations: ReadonlySet<RelationId>;
   readonly relationToOps: Map<RelationId, string[]>;
   readonly sourceRelationsByOp: Map<string, readonly RelationId[]>;
   readonly tier1ExactOps: ReadonlySet<string>;
@@ -891,6 +906,7 @@ export class DemandIvmEngine {
   readonly #store: TupleStore;
   readonly #cfcEngine: SplitCfcEngine;
   readonly #wasmEngine: WasmCoreEngine | undefined;
+  readonly #tupleResolver: DemandIvmEngineOptions["tupleResolver"];
   readonly #maxParkedViews: number;
   readonly #views = new Map<string, ViewRecord>();
   readonly #parkedLru: string[] = [];
@@ -926,6 +942,7 @@ export class DemandIvmEngine {
     this.#store = store;
     this.#cfcEngine = cfcEngine;
     this.#wasmEngine = options.wasmEngine;
+    this.#tupleResolver = options.tupleResolver;
     this.#maxParkedViews = options.maxParkedViews ?? 64;
     if (this.#maxParkedViews < 1) {
       throw new RangeError("maxParkedViews must be >= 1");
@@ -1033,6 +1050,7 @@ export class DemandIvmEngine {
 
     const sourceRelationsByOp = new Map<string, readonly RelationId[]>();
     const tier1ExactOps = new Set<string>();
+    const indirectReadRelations = new Set<RelationId>();
     const unionRels = (
       a: readonly RelationId[],
       b: readonly RelationId[],
@@ -1051,13 +1069,16 @@ export class DemandIvmEngine {
           op.operatorId,
           sourceRelationsByOp.get(op.inputId) ?? [],
         );
-        if (tier1ExactOps.has(op.inputId)) {
-          tier1ExactOps.add(op.operatorId);
-        }
         const fnName = op.kind === "filter" ? op.predicateFn : op.projectFn;
         const fn = fnByName.get(fnName);
+        const hasExternalKernelReads = fn !== undefined &&
+          fn.declaredReadRelations.length > 0;
+        if (tier1ExactOps.has(op.inputId) && !hasExternalKernelReads) {
+          tier1ExactOps.add(op.operatorId);
+        }
         if (fn !== undefined) {
           for (const relId of fn.declaredReadRelations) {
+            indirectReadRelations.add(relId);
             boundSet.add(relId);
             const list = relationToOps.get(relId) ?? [];
             if (!list.includes(op.operatorId)) {
@@ -1108,6 +1129,7 @@ export class DemandIvmEngine {
       opById,
       topoOrder,
       boundRelations: [...boundSet],
+      indirectReadRelations,
       relationToOps,
       sourceRelationsByOp,
       tier1ExactOps,
@@ -1132,7 +1154,20 @@ export class DemandIvmEngine {
     }
     this.#removeFromParkedLru(viewId);
     if (view.mat === undefined) {
-      view.mat = this.#buildInitialMat(view, counters);
+      const checkpoint = !this.#store.isParkedCold()
+        ? this.#store.loadMatCheckpoint(viewId, view.def.planHash)
+        : undefined;
+      if (checkpoint !== undefined) {
+        view.mat = this.#buildMatFromCheckpoint(
+          view,
+          checkpoint.atSeq,
+          checkpoint.payload,
+          counters,
+        );
+        this.#catchUpMatTarget(view, view.mat, "UTC", undefined, counters);
+      } else {
+        view.mat = this.#buildInitialMat(view, counters);
+      }
     } else {
       this.#catchUpMatTarget(view, view.mat, "UTC", undefined, counters);
     }
@@ -1243,6 +1278,7 @@ export class DemandIvmEngine {
     }
     const rootOp = view.opById.get(view.def.rootOperatorId);
     let allowedTopKPks: Set<string> | undefined;
+    let truncatedCutoffTuple: StoredTuple | undefined;
     if (
       rootOp?.kind === "top_k" &&
       view.topoOrder.every(
@@ -1268,6 +1304,9 @@ export class DemandIvmEngine {
           for (let i = 0; i < cap; i++) {
             allowedTopKPks.add(topState.state.sortedRows[i].primaryKey);
           }
+          truncatedCutoffTuple = topState.state.sortedRows[cap - 1];
+        } else if (topState.state.truncatedCutoffTuple !== undefined) {
+          truncatedCutoffTuple = topState.state.truncatedCutoffTuple;
         }
       }
     }
@@ -1292,6 +1331,15 @@ export class DemandIvmEngine {
     for (const tuple of scanTuples) {
       w.writeU32(tuple.relationId);
       w.writeBytes(tuple.encodedBytes);
+    }
+    if (truncatedCutoffTuple !== undefined) {
+      const cutoffBytes = truncatedCutoffTuple.encodedBytes.length > 0
+        ? truncatedCutoffTuple.encodedBytes
+        : encodeBinaryTuple(truncatedCutoffTuple);
+      w.writeU8(1);
+      w.writeBytes(cutoffBytes);
+    } else {
+      w.writeU8(0);
     }
     this.#store.saveMatCheckpoint(
       viewId,
@@ -1644,8 +1692,8 @@ export class DemandIvmEngine {
 
   /**
    * Fused zero-allocation streaming evaluator for `"Cold"` one-shot linear
-   * `scan -> (filter | map_project)*` pulls (`0` intermediate `Map`s, `0` WAL
-   * writes, `0` retained `mat` state).
+   * `scan -> (filter | map_project)* -> aggregate(count, [])?` pulls (`0`
+   * intermediate `Map`s, `0` WAL writes, `0` retained `mat` state).
    */
   #tryEvaluateColdStreaming(
     view: ViewRecord,
@@ -1660,16 +1708,25 @@ export class DemandIvmEngine {
       return undefined;
     }
     const rootId = view.def.rootOperatorId;
-    if (view.topoOrder[view.topoOrder.length - 1].operatorId !== rootId) {
+    const lastOp = view.topoOrder[view.topoOrder.length - 1];
+    if (lastOp.operatorId !== rootId) {
       return undefined;
     }
-    for (let i = 1; i < view.topoOrder.length; i++) {
+    const isTerminalCountAgg = lastOp.kind === "aggregate" &&
+      lastOp.groupBySlots.length === 0 &&
+      lastOp.aggKind === "count" &&
+      (lastOp.measures === undefined || lastOp.measures.length === 0);
+    const pipeEnd = isTerminalCountAgg
+      ? view.topoOrder.length - 1
+      : view.topoOrder.length;
+    for (let i = 1; i < pipeEnd; i++) {
       const k = view.topoOrder[i].kind;
       if (k !== "filter" && k !== "map_project") {
         return undefined;
       }
     }
-    const rowMode = options.rowModeOverride ?? "fail";
+    const rowMode = options.rowModeOverride ??
+      (isTerminalCountAgg ? lastOp.rowMode : "fail");
     if (rowMode === "cleared" && this.#resolveSkipPolicy(view) !== "audited") {
       return {
         status: "refused",
@@ -1694,6 +1751,7 @@ export class DemandIvmEngine {
     let effectiveConfId = PUBLIC_CONF_ID;
     let effectiveIntegId: IntegRecordId | undefined;
     let skippedCount = 0;
+    let clearedCount = 0;
 
     let cachedHeaderConfKey = -1;
     let cachedHeaderIntegKey = -1;
@@ -1706,7 +1764,7 @@ export class DemandIvmEngine {
     outer:
     for (let idx = 0; idx < baseTuples.length; idx++) {
       let current = baseTuples[idx];
-      for (let step = 1; step < view.topoOrder.length; step++) {
+      for (let step = 1; step < pipeEnd; step++) {
         const op = view.topoOrder[step];
         if (op.kind === "filter") {
           const pred = this.#evalPredicate(
@@ -1807,10 +1865,11 @@ export class DemandIvmEngine {
         continue;
       }
 
-      if (outRowConf !== effectiveConfId) {
+      const contribConf = isTerminalCountAgg ? rowConf : outRowConf;
+      if (contribConf !== effectiveConfId) {
         effectiveConfId = confInterner.joinConf(
           effectiveConfId,
-          outRowConf,
+          contribConf,
           options.counters,
         );
       }
@@ -1823,13 +1882,28 @@ export class DemandIvmEngine {
         );
       }
 
+      if (isTerminalCountAgg) {
+        clearedCount += 1;
+      } else {
+        rows.push({
+          primaryKey: current.primaryKey,
+          values: current.values,
+          confId: outRowConf,
+          integId: rowInteg,
+          createdSeq: current.createdSeq,
+          opIdx: current.opIdx,
+        });
+      }
+    }
+
+    if (isTerminalCountAgg && clearedCount > 0) {
       rows.push({
-        primaryKey: current.primaryKey,
-        values: current.values,
-        confId: outRowConf,
-        integId: rowInteg,
-        createdSeq: current.createdSeq,
-        opIdx: current.opIdx,
+        primaryKey: canonicalKeyString([]),
+        values: [BigInt(clearedCount)],
+        confId: effectiveConfId,
+        integId: effectiveIntegId ?? EMPTY_INTEG_ID,
+        createdSeq: 0,
+        opIdx: 0,
       });
     }
 
@@ -1915,7 +1989,10 @@ export class DemandIvmEngine {
 
   /** Helper returning current shared sequence for `relationId`. */
   #currentRelationSeq(relationId: RelationId): SeqNo {
-    if (this.#store instanceof InMemoryTupleStore) {
+    if (
+      "relationHeadSeq" in this.#store &&
+      typeof this.#store.relationHeadSeq === "function"
+    ) {
       return this.#store.relationHeadSeq(relationId);
     }
     return this.#trackedRelationSeqs.get(relationId) ?? this.#store.headSeq();
@@ -2056,7 +2133,6 @@ export class DemandIvmEngine {
       context?: KernelEvalContext,
     ): boolean => {
       let touched = false;
-      let needsFullRebuild = false;
       const nextFrontierSeqs: Record<number, SeqNo> = {
         ...targetMat.frontier.boundRelationSeqs,
       };
@@ -2068,9 +2144,7 @@ export class DemandIvmEngine {
           continue;
         }
         touched = true;
-        if (this.#isKernelReadOnlyRelation(view, relId)) {
-          needsFullRebuild = true;
-        } else if (!needsFullRebuild) {
+        if (!this.#isKernelReadOnlyRelation(view, relId)) {
           this.#applyRelationDeltasToMat(
             view,
             targetMat,
@@ -2084,19 +2158,6 @@ export class DemandIvmEngine {
       }
       if (!touched) {
         return false;
-      }
-      if (needsFullRebuild) {
-        const rebuilt = this.#buildInitialMat(
-          view,
-          counters,
-          context,
-          targetMat.frontier.viewerTzBucket,
-          targetMat.frontier.remoteFrontiers,
-        );
-        targetMat.operatorStates.clear();
-        for (const [k, v] of rebuilt.operatorStates) {
-          targetMat.operatorStates.set(k, v);
-        }
       }
       targetMat.viewerCache.clear();
       targetMat.frontier = {
@@ -2312,9 +2373,25 @@ export class DemandIvmEngine {
       }
       list.push({ relationId: relId, tuple, weight: 1 });
     }
+    let truncatedCutoffTuple: StoredTuple | undefined;
+    if (r.position < payload.byteLength) {
+      const hasCutoff = r.readU8();
+      if (hasCutoff === 1) {
+        truncatedCutoffTuple = decodeBinaryTuple(r.readBytes());
+      }
+    }
     const mat = this.#createEmptyMat(view, checkpointRelSeqs);
     for (const [relId, deltas] of deltasByRel) {
       this.#applyRelationDeltasToMat(view, mat, relId, deltas, counters);
+    }
+    if (truncatedCutoffTuple !== undefined) {
+      const rootOp = view.opById.get(view.def.rootOperatorId);
+      if (rootOp?.kind === "top_k") {
+        const topState = mat.operatorStates.get(rootOp.operatorId);
+        if (topState?.kind === "top_k") {
+          topState.state.truncatedCutoffTuple = truncatedCutoffTuple;
+        }
+      }
     }
     return mat;
   }
@@ -2332,7 +2409,6 @@ export class DemandIvmEngine {
       ...mat.frontier.boundRelationSeqs,
     };
     let changed = false;
-    let needsFullRebuild = false;
 
     for (const relId of view.boundRelations) {
       if (kernelContext?.externalRelations?.[relId] !== undefined) {
@@ -2341,9 +2417,7 @@ export class DemandIvmEngine {
       const parkedSeq = nextSeqs[relId] ?? 0;
       const currentSeq = this.#currentRelationSeq(relId);
       if (parkedSeq < currentSeq) {
-        if (this.#isKernelReadOnlyRelation(view, relId)) {
-          needsFullRebuild = true;
-        } else if (!needsFullRebuild) {
+        if (!this.#isKernelReadOnlyRelation(view, relId)) {
           const deltas = this.#store.readAspectDeltasSince(
             relId,
             parkedSeq,
@@ -2362,20 +2436,6 @@ export class DemandIvmEngine {
         }
         nextSeqs[relId] = currentSeq;
         changed = true;
-      }
-    }
-
-    if (needsFullRebuild) {
-      const rebuilt = this.#buildInitialMat(
-        view,
-        counters,
-        kernelContext,
-        viewerTzBucket,
-        remoteFrontiers ?? mat.frontier.remoteFrontiers,
-      );
-      mat.operatorStates.clear();
-      for (const [k, v] of rebuilt.operatorStates) {
-        mat.operatorStates.set(k, v);
       }
     }
 
@@ -2526,14 +2586,7 @@ export class DemandIvmEngine {
         if (inDeltas === undefined || inDeltas.length === 0) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
         if (state.kind === "top_k") {
-          for (const d of inDeltas) {
-            if (d.weight === 1) {
-              state.state.rowsByPk.set(d.tuple.primaryKey, d.tuple);
-            } else {
-              state.state.rowsByPk.delete(d.tuple.primaryKey);
-            }
-          }
-          state.state.dirty = true;
+          this.#applyTopKDeltas(op, state.state, inDeltas);
         }
       } else if (op.kind === "distinct" && view.tier1ExactOps.has(op.inputId)) {
         const inDeltas = outDeltasByOp.get(op.inputId);
@@ -2892,6 +2945,94 @@ export class DemandIvmEngine {
     }
   }
 
+  /**
+   * Helper maintaining `TopKState` in `O(|Δ| log N)` via binary search for
+   * small delta batches and deferring to bulk TimSort on large initial loads.
+   */
+  #applyTopKDeltas(
+    op: Extract<GraphOperator, { readonly kind: "top_k" }>,
+    topState: TopKState,
+    inDeltas: readonly ZSetDelta[],
+  ): void {
+    if (topState.dirty || inDeltas.length > 32) {
+      for (const d of inDeltas) {
+        if (d.weight === 1) {
+          topState.rowsByPk.set(d.tuple.primaryKey, d.tuple);
+        } else {
+          topState.rowsByPk.delete(d.tuple.primaryKey);
+        }
+      }
+      topState.dirty = true;
+      return;
+    }
+
+    const sorted = topState.sortedRows;
+    const removeSorted = (target: StoredTuple): boolean => {
+      let lo = 0;
+      let hi = sorted.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const cmp = compareTopKTuples(
+          sorted[mid],
+          target,
+          op.orderBySlot,
+          op.direction,
+        );
+        if (cmp === 0) {
+          if (sorted[mid].primaryKey === target.primaryKey) {
+            sorted.splice(mid, 1);
+            return true;
+          }
+          break;
+        }
+        if (cmp < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return false;
+    };
+
+    const insertSorted = (target: StoredTuple): void => {
+      let lo = 0;
+      let hi = sorted.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const cmp = compareTopKTuples(
+          sorted[mid],
+          target,
+          op.orderBySlot,
+          op.direction,
+        );
+        if (cmp < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      sorted.splice(lo, 0, target);
+    };
+
+    for (const d of inDeltas) {
+      const pk = d.tuple.primaryKey;
+      const prev = topState.rowsByPk.get(pk);
+      if (prev !== undefined && !topState.dirty) {
+        if (!removeSorted(prev)) {
+          topState.dirty = true;
+        }
+      }
+      if (d.weight === 1) {
+        topState.rowsByPk.set(pk, d.tuple);
+        if (!topState.dirty) {
+          insertSorted(d.tuple);
+        }
+      } else {
+        topState.rowsByPk.delete(pk);
+      }
+    }
+  }
+
   /** Helper folding deltas into stratified `(groupKey, ConfClassId)` or spilled buckets. */
   #applyAggregateDeltas(
     op: Extract<GraphOperator, { readonly kind: "aggregate" }>,
@@ -2935,12 +3076,23 @@ export class DemandIvmEngine {
           groupValues,
           strata: new Map(),
           spilledBuckets: new Map(),
+          spilledMaskByPk: new Map(),
         };
         state.groups.set(groupKey, group);
       }
 
       const confId = this.#rowEffectiveConf(d.tuple, counters);
       const integId = d.tuple.header.derivedIntegId;
+      let recordedSpillMask: string | undefined;
+      if (d.weight === -1) {
+        const stack = group.spilledMaskByPk.get(d.tuple.primaryKey);
+        if (stack !== undefined && stack.length > 0) {
+          recordedSpillMask = stack.pop();
+          if (stack.length === 0) {
+            group.spilledMaskByPk.delete(d.tuple.primaryKey);
+          }
+        }
+      }
 
       const parsedNumeric: (
         | { readonly kind: "i64"; readonly value: bigint }
@@ -2969,9 +3121,11 @@ export class DemandIvmEngine {
       }
 
       const existingStratum = group.strata.get(confId);
-      const useDirect = existingStratum !== undefined ||
+      const useDirect = recordedSpillMask === undefined && (
+        existingStratum !== undefined ||
         state.activeDirectClasses.has(confId) ||
-        state.activeDirectClasses.size < MAX_DIRECT_STRATA;
+        state.activeDirectClasses.size < MAX_DIRECT_STRATA
+      );
 
       if (useDirect) {
         state.activeDirectClasses.add(confId);
@@ -3020,14 +3174,27 @@ export class DemandIvmEngine {
         }
       } else {
         // Spill into EffectiveMask(u, Op) bucket so > 64 classes stay O(1).
-        const { maskId, viewerDecisions, validUntilSec } = this
-          .#computeEffectiveMask(confId, integId, counters);
+        let maskId: string;
+        let viewerDecisions: Map<string, boolean> | undefined;
+        let validUntilSec = Infinity;
+        if (d.weight === -1 && recordedSpillMask !== undefined) {
+          maskId = recordedSpillMask;
+        } else {
+          const computed = this.#computeEffectiveMask(
+            confId,
+            integId,
+            counters,
+          );
+          maskId = computed.maskId;
+          viewerDecisions = computed.viewerDecisions;
+          validUntilSec = computed.validUntilSec;
+        }
         let bucket = group.spilledBuckets.get(maskId);
         if (bucket === undefined) {
           if (d.weight === -1) continue;
           bucket = {
             maskId,
-            viewerDecisions,
+            viewerDecisions: viewerDecisions ?? new Map(),
             minValidUntilSec: validUntilSec,
             rowCount: 0,
             measureSumsI64: new Array(measures.length).fill(0n),
@@ -3040,8 +3207,16 @@ export class DemandIvmEngine {
             contribIntegCounts: new Map(),
           };
           group.spilledBuckets.set(maskId, bucket);
-        } else if (validUntilSec < bucket.minValidUntilSec) {
+        } else if (d.weight === 1 && validUntilSec < bucket.minValidUntilSec) {
           bucket.minValidUntilSec = validUntilSec;
+        }
+        if (d.weight === 1) {
+          const stack = group.spilledMaskByPk.get(d.tuple.primaryKey);
+          if (stack !== undefined) {
+            stack.push(maskId);
+          } else {
+            group.spilledMaskByPk.set(d.tuple.primaryKey, [maskId]);
+          }
         }
         bucket.rowCount += d.weight;
         adjustRefCount(bucket.confCounts, confId, d.weight);
@@ -3193,6 +3368,7 @@ export class DemandIvmEngine {
     ) {
       return this.#evalTopKTier2(
         view,
+        mat,
         rootOp,
         state,
         demandState,
@@ -3387,6 +3563,7 @@ export class DemandIvmEngine {
       const boundaryOp = isTier1Boundary(op);
       const stepOutcome = this.#evalTier2OperatorStep(
         view,
+        mat,
         op,
         opState,
         boundaryOp,
@@ -3572,6 +3749,7 @@ export class DemandIvmEngine {
   /** Helper evaluating a single operator step inside compositional Tier-2 DAG execution. */
   #evalTier2OperatorStep(
     view: ViewRecord,
+    mat: MaterializedViewState,
     op: GraphOperator,
     state: OperatorState,
     isBoundary: boolean,
@@ -3881,6 +4059,7 @@ export class DemandIvmEngine {
         if (isBoundary && state.kind === "top_k") {
           return this.#evalTopKStateToStream(
             view,
+            mat,
             op,
             state,
             options,
@@ -4609,6 +4788,7 @@ export class DemandIvmEngine {
    */
   #evalTopKTier2(
     view: ViewRecord,
+    mat: MaterializedViewState,
     op: Extract<GraphOperator, { readonly kind: "top_k" }>,
     state: Extract<OperatorState, { readonly kind: "top_k" }>,
     demandState: DemandState,
@@ -4619,6 +4799,7 @@ export class DemandIvmEngine {
   ): ViewPullResult {
     const outcome = this.#evalTopKStateToStream(
       view,
+      mat,
       op,
       state,
       options,
@@ -4684,6 +4865,7 @@ export class DemandIvmEngine {
   /** Helper evaluating Tier-1 `top_k` sorted index into an ordered `EvaluatedStream`. */
   #evalTopKStateToStream(
     view: ViewRecord,
+    mat: MaterializedViewState,
     op: Extract<GraphOperator, { readonly kind: "top_k" }>,
     state: Extract<OperatorState, { readonly kind: "top_k" }>,
     options: ViewPullOptions,
@@ -4708,6 +4890,7 @@ export class DemandIvmEngine {
       state.state.dirty = false;
     }
 
+    const cutoff = state.state.truncatedCutoffTuple;
     const personalRows = options.includeUserPartitionDid !== undefined
       ? this.#collectUserPartitionRowsForOperator(
         view,
@@ -4720,6 +4903,7 @@ export class DemandIvmEngine {
     const items: EvaluatedStreamItem[] = [];
     const seenPks = new Set<string>();
     let skippedCount = 0;
+    let hitTruncationCutoff = false;
 
     let si = 0;
     let pi = 0;
@@ -4728,8 +4912,10 @@ export class DemandIvmEngine {
       (si < sharedRows.length || pi < personalRows.length)
     ) {
       let nextTuple: StoredTuple;
+      let fromShared = false;
       if (pi >= personalRows.length) {
         nextTuple = sharedRows[si++];
+        fromShared = true;
       } else if (si >= sharedRows.length) {
         nextTuple = personalRows[pi++];
       } else {
@@ -4739,8 +4925,23 @@ export class DemandIvmEngine {
           op.orderBySlot,
           op.direction,
         );
-        nextTuple = cmp <= 0 ? personalRows[pi++] : sharedRows[si++];
+        if (cmp <= 0) {
+          nextTuple = personalRows[pi++];
+        } else {
+          nextTuple = sharedRows[si++];
+          fromShared = true;
+        }
       }
+
+      if (
+        fromShared &&
+        cutoff !== undefined &&
+        compareTopKTuples(nextTuple, cutoff, op.orderBySlot, op.direction) > 0
+      ) {
+        hitTruncationCutoff = true;
+        break;
+      }
+
       if (seenPks.has(nextTuple.primaryKey)) {
         continue;
       }
@@ -4776,6 +4977,41 @@ export class DemandIvmEngine {
         confId: check.effectiveConfId,
         integId: nextTuple.header.derivedIntegId,
       });
+    }
+
+    if (
+      cutoff !== undefined &&
+      (hitTruncationCutoff || items.length < op.limit)
+    ) {
+      const kernelContext: KernelEvalContext = {
+        kernelArgs: options.kernelArgs,
+        externalRelations: options.externalRelations,
+        callerDid: options.callerDid,
+        clearedConfIds: options.clearedConfIds,
+      };
+      const rebuilt = this.#buildInitialMat(
+        view,
+        options.counters,
+        kernelContext,
+        mat.frontier.viewerTzBucket,
+        mat.frontier.remoteFrontiers,
+      );
+      mat.operatorStates.clear();
+      for (const [k, v] of rebuilt.operatorStates) {
+        mat.operatorStates.set(k, v);
+      }
+      mat.viewerCache.clear();
+      const refilled = mat.operatorStates.get(op.operatorId);
+      if (refilled?.kind === "top_k") {
+        return this.#evalTopKStateToStream(
+          view,
+          mat,
+          op,
+          refilled,
+          options,
+          boundary,
+        );
+      }
     }
 
     return {
@@ -5386,13 +5622,24 @@ export class DemandIvmEngine {
 
     const hasReadRelations = fn.declaredReadRelations.length > 0;
     const extRelations = kernelContext?.externalRelations;
+    const customResolver = this.#tupleResolver;
     const tupleResolver = hasReadRelations
       ? (relId: RelationId, pk: string): StoredTuple | undefined => {
         if (extRelations !== undefined && Object.hasOwn(extRelations, relId)) {
           const idxMap = this.#getExternalRelationIndex(extRelations);
           return idxMap.get(relId)?.get(pk);
         }
-        return this.#store.getTuple(relId, pk, { counters });
+        if (customResolver !== undefined) {
+          return customResolver(relId, pk, kernelContext?.callerDid, counters);
+        }
+        const shared = this.#store.getTuple(relId, pk, { counters });
+        if (shared !== undefined || kernelContext?.callerDid === undefined) {
+          return shared;
+        }
+        return this.#store.getTuple(relId, pk, {
+          userPartitionDid: kernelContext.callerDid,
+          counters,
+        });
       }
       : undefined;
 
@@ -5782,7 +6029,7 @@ export class DemandIvmEngine {
     const integTable = this.#cfcEngine.integTable;
     const dataClasses = confInterner.dataClassIds;
     const integSize = integTable.recordCount;
-    if (dataClasses.length > 32 || integSize > 128) {
+    if (dataClasses.length > 64 || integSize > 128) {
       return undefined;
     }
     const prev = this.#cachedSmallLattice;
@@ -6216,9 +6463,12 @@ export class DemandIvmEngine {
     const acceptKey = options.acceptFilters !== undefined
       ? JSON.stringify(options.acceptFilters)
       : "";
+    const userSeq = options.actorContext.viewerPrincipal !== undefined
+      ? this.#store.userHeadSeq(options.actorContext.viewerPrincipal)
+      : 0;
     return `${viewerKey}|${
       options.viewerTzBucket ?? "UTC"
-    }|${options.actorContext.viewerEpoch}|${options.actorContext.grantEpoch}|${
+    }|${options.actorContext.viewerEpoch}|${options.actorContext.grantEpoch}|u:${userSeq}|${
       options.lookupKey ?? ""
     }|${acceptKey}|${paramKey}`;
   }

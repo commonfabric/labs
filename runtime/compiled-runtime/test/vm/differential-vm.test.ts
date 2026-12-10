@@ -15,8 +15,25 @@ import {
   executeSsaFunctionReference,
   type VmExecutionInput,
   type VmExecutionOutput,
+  type VmLatticeConfig,
   WasmCoreEngine,
 } from "../../src/vm/mod.ts";
+
+const TEST_THREE_CLASS_LATTICE: VmLatticeConfig = {
+  confJoins: [
+    [1, 2, 2],
+    [1, 3, 3],
+    [2, 3, 3],
+  ],
+  confFlows: [
+    [1, 2, true],
+    [1, 3, true],
+    [2, 3, true],
+    [2, 1, false],
+    [3, 1, false],
+    [3, 2, false],
+  ],
+};
 
 function assertOutputsBitExact(
   wasmOut: VmExecutionOutput,
@@ -102,6 +119,7 @@ describe("differential-vm", () => {
           { confId: 1, integId: 4, value: 9_223_372_036_854_775_800n },
           { confId: 2, integId: 4, value: 100n },
         ],
+        lattice: TEST_THREE_CLASS_LATTICE,
       });
       expect(wasmOut.ok).toBe(true);
       expect(wasmOut.returnValue?.confId).toBe(2);
@@ -335,6 +353,7 @@ describe("differential-vm", () => {
           { confId: 0, integId: 5, value: writeCap },
           { confId: 0, integId: 5, value: compareCap },
         ],
+        lattice: TEST_THREE_CLASS_LATTICE,
       });
       expect(wasmOut.ok).toBe(true);
       expect(wasmOut.returnValue?.value).toBe(100n);
@@ -620,6 +639,9 @@ describe("differential-vm", () => {
             { op: "const_i64", dst: 1, value: 1n },
             { op: "const_i64", dst: 2, value: 100n },
             { op: "const_utf8", dst: 4, value: "fuel-pk" },
+            { op: "lt_i64", dst: 3, lhs: 0, rhs: 2 },
+            { op: "pc_push", condReg: 3 },
+            { op: "branch_if_not", condReg: 3, targetPc: 13 },
             {
               op: "write_tuple",
               relationId: 1,
@@ -628,10 +650,11 @@ describe("differential-vm", () => {
               targetMaxConfId: 0,
             },
             { op: "add_i64", dst: 0, lhs: 0, rhs: 1 },
-            { op: "lt_i64", dst: 3, lhs: 0, rhs: 2 },
-            { op: "branch_if_not", condReg: 3, targetPc: 10 },
+            { op: "pc_pop" },
             { op: "const_bool", dst: 5, value: false },
-            { op: "branch_if_not", condReg: 5, targetPc: 5 },
+            { op: "branch_if_not", condReg: 5, targetPc: 4 },
+            { op: "pc_push", condReg: 5 },
+            { op: "pc_pop" },
             { op: "ret", src: 0 },
           ],
         },
@@ -724,6 +747,7 @@ describe("differential-vm", () => {
           },
           { confId: 1, integId: 5, value: 25n },
         ],
+        lattice: TEST_THREE_CLASS_LATTICE,
       });
       expect(wasmOut.ok).toBe(true);
       expect(wasmOut.returnValue?.value).toBe("café_éclair=-72");
@@ -758,6 +782,7 @@ describe("differential-vm", () => {
           { confId: 2, integId: 5, value: "  ITEM:420  " },
           { confId: 1, integId: 5, value: 1n },
         ],
+        lattice: TEST_THREE_CLASS_LATTICE,
       });
       expect(preservedInteg.ok).toBe(true);
       expect(preservedInteg.returnValue?.value).toBe("420");
@@ -1250,6 +1275,7 @@ describe("differential-vm", () => {
         commitSeq: 5,
         func: multiHopFn,
         args: [{ confId: 0, integId: 4, value: "hop-a" }],
+        lattice: TEST_THREE_CLASS_LATTICE,
         tupleResolver: (relId, pk) => {
           wasmLookups.push(`${relId}:${pk}`);
           return backingStore.get(`${relId}:${pk}`);
@@ -1262,6 +1288,7 @@ describe("differential-vm", () => {
         commitSeq: 5,
         func: multiHopFn,
         args: [{ confId: 0, integId: 4, value: "hop-a" }],
+        lattice: TEST_THREE_CLASS_LATTICE,
         tupleResolver: (relId, pk) => {
           refLookups.push(`${relId}:${pk}`);
           return backingStore.get(`${relId}:${pk}`);
@@ -1346,6 +1373,7 @@ describe("differential-vm", () => {
             { confId: 1, integId: 3, value: lhs },
             { confId: 2, integId: 3, value: rhs },
           ],
+          lattice: TEST_THREE_CLASS_LATTICE,
         });
         expect(wasmOut.ok).toBe(true);
         expect(wasmOut.returnValue).toEqual({
@@ -1498,6 +1526,7 @@ describe("differential-vm", () => {
             { confId: 1, integId: 4, value: multiCluster },
             { confId: 2, integId: 4, value: BigInt(idx) },
           ],
+          lattice: TEST_THREE_CLASS_LATTICE,
         });
         const expectedAt = idx >= 0 && idx < expectedClusters.length
           ? expectedClusters[idx]
@@ -1563,6 +1592,7 @@ describe("differential-vm", () => {
           { confId: 0, integId: 5, value: "world" },
           { confId: 0, integId: 5, value: "$&$$" },
         ],
+        lattice: TEST_THREE_CLASS_LATTICE,
       });
       expect(scalarOut.ok).toBe(true);
       expect(scalarOut.returnValue).toEqual({
@@ -1660,6 +1690,7 @@ describe("differential-vm", () => {
         eventId: "ev-rel-keys",
         func: scanHandlerFn,
         args: [{ confId: 2, integId: 5, value: "msg:" }],
+        lattice: TEST_THREE_CLASS_LATTICE,
         relationKeysResolver: (relId, prefix, limit) => {
           wasmScans.push(`${relId}:${prefix}:${limit}`);
           return baseScanResponse;
@@ -1669,31 +1700,46 @@ describe("differential-vm", () => {
         eventId: "ev-rel-keys",
         func: scanHandlerFn,
         args: [{ confId: 2, integId: 5, value: "msg:" }],
+        lattice: TEST_THREE_CLASS_LATTICE,
         relationKeysResolver: (relId, prefix, limit) => {
           refScans.push(`${relId}:${prefix}:${limit}`);
           return baseScanResponse;
         },
       });
-      assertOutputsBitExact(wasmOut, refOut);
       expect(wasmOut.ok).toBe(true);
+      expect(refOut.ok).toBe(true);
       expect(wasmScans).toEqual(["4:msg::3"]);
       expect(refScans).toEqual(wasmScans);
+      expect(wasmOut.returnValue).toEqual(refOut.returnValue);
+      expect(wasmOut.deletedKeys).toEqual(refOut.deletedKeys);
+      expect(wasmOut.writtenTuples.map((t) => t.encodedBytes)).toEqual(
+        refOut.writtenTuples.map((t) => t.encodedBytes),
+      );
       expect(wasmOut.returnValue?.value).toBe("msg:001\nmsg:0015\nmsg:003");
       expect(wasmOut.returnValue?.confId).toBe(2);
-      // 10 instructions + 3 returned keys = 13 fuel.
-      expect(wasmOut.fuelUsed).toBe(13);
+      // 10 instructions + 5 examined base keys + 3 examined overlay entries = 18 fuel.
+      expect(wasmOut.fuelUsed).toBe(18);
 
-      // Omitting `relationKeysResolver` defaults to `{ keys: [] }` and still sees overlay writes.
-      const { wasmOut: defaultEmpty } = await runDifferential({
+      // Omitting `relationKeysResolver` defaults to `{ keys: [] }` and still meters examined overlay entries.
+      const defaultEmpty = engine.executeFunction({
         eventId: "ev-rel-keys-default",
         func: scanHandlerFn,
         args: [{ confId: 0, integId: 0, value: "msg:" }],
+        lattice: TEST_THREE_CLASS_LATTICE,
+      });
+      const defaultEmptyRef = executeSsaFunctionReference({
+        eventId: "ev-rel-keys-default",
+        func: scanHandlerFn,
+        args: [{ confId: 0, integId: 0, value: "msg:" }],
+        lattice: TEST_THREE_CLASS_LATTICE,
       });
       expect(defaultEmpty.ok).toBe(true);
+      expect(defaultEmptyRef.ok).toBe(true);
+      expect(defaultEmpty.returnValue).toEqual(defaultEmptyRef.returnValue);
       expect(defaultEmpty.returnValue?.value).toBe("msg:0015");
-      expect(defaultEmpty.fuelUsed).toBe(11);
+      expect(defaultEmpty.fuelUsed).toBe(13);
 
-      // Exceeding `maxFuel` during per-key fuel charge aborts and rolls back overlay mutations.
+      // Exceeding `maxFuel` during per-entry fuel charge aborts and rolls back overlay mutations.
       const tightFuelFn: VmExecutionInput["func"] = {
         ...scanHandlerFn,
         maxFuel: 11,
@@ -1702,6 +1748,7 @@ describe("differential-vm", () => {
         eventId: "ev-rel-keys-fuel",
         func: tightFuelFn,
         args: [{ confId: 0, integId: 0, value: "msg:" }],
+        lattice: TEST_THREE_CLASS_LATTICE,
         relationKeysResolver: () => ({
           keys: ["msg:a", "msg:b", "msg:c"],
         }),
@@ -1812,6 +1859,7 @@ describe("differential-vm", () => {
         args: [],
         callerDid: "did:cf:caller-carol",
         clearedConfIds: [2, 5],
+        lattice: TEST_THREE_CLASS_LATTICE,
         baseTuples: [makeAuthoredTuple("base-alice", "did:cf:alice", 1, 4)],
         tupleResolver: (_relId, pk) =>
           pk === "ondemand-bob"
@@ -1855,9 +1903,10 @@ describe("differential-vm", () => {
       });
     });
 
-    it("faults fail-closed with UnprotectedSecretBranch when branch_if_not lacks pc_push", async () => {
-      const unprotectedFn: VmExecutionInput["func"] = {
-        name: "unprotected_secret_branch",
+    it("faults fail-closed with UnprotectedBranch statically or UnprotectedSecretBranch at runtime", async () => {
+      // Uncovered forward `branch_if_not` (`depth === 0`) is rejected by `PlanVerifier`.
+      const uncoveredFn: VmExecutionInput["func"] = {
+        name: "uncovered_forward_branch",
         role: "handler",
         paramTypes: ["bool"],
         returnType: "i64",
@@ -1867,6 +1916,40 @@ describe("differential-vm", () => {
         declaredWriteRelations: [1],
         instructions: [
           { op: "load_arg", dst: 0, argIndex: 0, expectedType: "bool" },
+          { op: "const_i64", dst: 2, value: 10n },
+          { op: "branch_if_not", condReg: 0, targetPc: 4 },
+          { op: "const_i64", dst: 2, value: 20n },
+          { op: "ret", src: 2 },
+        ],
+      };
+      const { wasmOut: staticReject, refOut: staticRejectRef } =
+        await runDifferential({
+          eventId: "ev-static-unprotected-branch",
+          func: uncoveredFn,
+          args: [{ confId: 0, integId: 3, value: true }],
+        });
+      expect(staticReject.ok).toBe(false);
+      expect(staticReject.fuelUsed).toBe(0);
+      expect(staticReject.fault).toEqual({
+        code: "UnprotectedBranch",
+        message: "forward conditional branch_if_not requires active pc_push",
+      });
+      expect(staticRejectRef.fault).toEqual(staticReject.fault);
+
+      // Inside an outer `pc_push(publicFlag)` (`depth === 1`), branching on an
+      // unpushed confidential condition faults at runtime with `UnprotectedSecretBranch`.
+      const underProtectedFn: VmExecutionInput["func"] = {
+        name: "underprotected_secret_branch",
+        role: "handler",
+        paramTypes: ["bool", "bool"],
+        returnType: "i64",
+        registerCount: 4,
+        maxFuel: 30,
+        declaredReadRelations: [],
+        declaredWriteRelations: [1],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "bool" },
+          { op: "load_arg", dst: 3, argIndex: 1, expectedType: "bool" },
           { op: "const_utf8", dst: 1, value: "pre-branch-row" },
           { op: "const_i64", dst: 2, value: 10n },
           {
@@ -1876,8 +1959,10 @@ describe("differential-vm", () => {
             slotValues: [{ slotId: 0, reg: 2 }],
             targetMaxConfId: 2,
           },
-          { op: "branch_if_not", condReg: 0, targetPc: 6 },
+          { op: "pc_push", condReg: 3 },
+          { op: "branch_if_not", condReg: 0, targetPc: 8 },
           { op: "const_i64", dst: 2, value: 20n },
+          { op: "pc_pop" },
           { op: "ret", src: 2 },
         ],
       };
@@ -1885,8 +1970,11 @@ describe("differential-vm", () => {
       const { wasmOut: secretFault, refOut: secretFaultRef } =
         await runDifferential({
           eventId: "ev-secret-branch-fault",
-          func: unprotectedFn,
-          args: [{ confId: 1, integId: 3, value: true }],
+          func: underProtectedFn,
+          args: [
+            { confId: 1, integId: 3, value: true },
+            { confId: 0, integId: 3, value: true },
+          ],
         });
       expect(secretFault.ok).toBe(false);
       expect(secretFault.fault).toEqual({
@@ -1896,15 +1984,299 @@ describe("differential-vm", () => {
       expect(secretFaultRef.fault).toEqual(secretFault.fault);
       expect(secretFault.writtenTuples).toEqual([]);
 
-      // Public condition (`confId: 0`) on the exact same function succeeds without `pc_push`.
+      // Public condition (`confId: 0`) on the exact same function succeeds cleanly.
       const { wasmOut: publicOk } = await runDifferential({
         eventId: "ev-public-branch-ok",
-        func: unprotectedFn,
-        args: [{ confId: 0, integId: 3, value: false }],
+        func: underProtectedFn,
+        args: [
+          { confId: 0, integId: 3, value: false },
+          { confId: 0, integId: 3, value: true },
+        ],
       });
       expect(publicOk.ok).toBe(true);
       expect(publicOk.returnValue?.value).toBe(10n);
       expect(publicOk.writtenTuples.length).toBe(1);
+    });
+
+    it("propagates monotonic exit_taint across early-return guards and assert_true oracles", async () => {
+      // `if (secret === guess) return yesArg; return noArg;` taints BOTH taken
+      // and untaken paths even when `yesArg` and `noArg` were loaded beforehand.
+      const earlyReturnFn: VmExecutionInput["func"] = {
+        name: "early_return_implicit_flow",
+        role: "kernel",
+        paramTypes: ["utf8", "utf8", "utf8", "utf8"],
+        returnType: "utf8",
+        registerCount: 5,
+        maxFuel: 40,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" },
+          { op: "load_arg", dst: 2, argIndex: 2, expectedType: "utf8" },
+          { op: "load_arg", dst: 3, argIndex: 3, expectedType: "utf8" },
+          { op: "eq", dst: 4, lhs: 0, rhs: 1 },
+          { op: "pc_push", condReg: 4 },
+          { op: "branch_if_not", condReg: 4, targetPc: 9 },
+          { op: "pc_pop" },
+          { op: "ret", src: 2 },
+          { op: "pc_pop" },
+          { op: "ret", src: 3 },
+        ],
+      };
+
+      for (
+        const [guess, expectedText] of [
+          ["s3cr3t", "yes"],
+          ["wrong", "no"],
+        ] as const
+      ) {
+        const { wasmOut } = await runDifferential({
+          eventId: `ev-early-ret-${guess}`,
+          func: earlyReturnFn,
+          args: [
+            { confId: 2, integId: 4, value: "s3cr3t" },
+            { confId: 0, integId: 6, value: guess },
+            { confId: 0, integId: 6, value: "yes" },
+            { confId: 0, integId: 6, value: "no" },
+          ],
+          lattice: {
+            ...TEST_THREE_CLASS_LATTICE,
+            integMeets: [[4, 6, 4]],
+          },
+        });
+        expect(wasmOut.ok).toBe(true);
+        expect(wasmOut.returnValue).toEqual({
+          confId: 2,
+          integId: 6,
+          value: expectedText,
+        });
+      }
+
+      // Public `write_tuple` after an untaken secret early-return guard faults
+      // with `ConfidentialControlFlowLeak` (carrying `fault.confId = 2`) and rolls back.
+      const earlyReturnWriteLeakFn: VmExecutionInput["func"] = {
+        name: "early_return_write_leak",
+        role: "handler",
+        paramTypes: ["bool"],
+        returnType: "utf8",
+        registerCount: 3,
+        maxFuel: 40,
+        declaredReadRelations: [],
+        declaredWriteRelations: [1],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "bool" },
+          { op: "const_utf8", dst: 1, value: "early" },
+          { op: "const_utf8", dst: 2, value: "public-pk" },
+          { op: "pc_push", condReg: 0 },
+          { op: "branch_if_not", condReg: 0, targetPc: 7 },
+          { op: "pc_pop" },
+          { op: "ret", src: 1 },
+          { op: "pc_pop" },
+          {
+            op: "write_tuple",
+            relationId: 1,
+            keyReg: 2,
+            slotValues: [{ slotId: 0, reg: 2 }],
+            targetMaxConfId: 0,
+          },
+          { op: "ret", src: 2 },
+        ],
+      };
+      const { wasmOut: untakenWriteLeak } = await runDifferential({
+        eventId: "ev-early-ret-write-leak",
+        func: earlyReturnWriteLeakFn,
+        args: [{ confId: 2, integId: 4, value: false }],
+      });
+      expect(untakenWriteLeak.ok).toBe(false);
+      expect(untakenWriteLeak.fault).toEqual({
+        code: "ConfidentialControlFlowLeak",
+        message: "write_tuple confidentiality cannot flow to targetMaxConfId",
+        confId: 2,
+      });
+      expect(untakenWriteLeak.writtenTuples).toEqual([]);
+
+      // `assert_true` attaches `fault.confId` on failure and taints turn on pass.
+      const secretAssertFn: VmExecutionInput["func"] = {
+        name: "secret_assert_oracle",
+        role: "kernel",
+        paramTypes: ["utf8", "utf8", "utf8"],
+        returnType: "utf8",
+        registerCount: 4,
+        maxFuel: 30,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" },
+          { op: "load_arg", dst: 2, argIndex: 2, expectedType: "utf8" },
+          { op: "eq", dst: 3, lhs: 0, rhs: 1 },
+          {
+            op: "assert_true",
+            condReg: 3,
+            errorCode: "GUESS_WRONG",
+            message: "secret guess mismatch",
+          },
+          { op: "ret", src: 2 },
+        ],
+      };
+
+      const { wasmOut: assertFail, refOut: assertFailRef } =
+        await runDifferential({
+          eventId: "ev-secret-assert-fail",
+          func: secretAssertFn,
+          args: [
+            { confId: 2, integId: 4, value: "pin-8842" },
+            { confId: 0, integId: 6, value: "pin-0000" },
+            { confId: 0, integId: 6, value: "ok" },
+          ],
+          lattice: {
+            ...TEST_THREE_CLASS_LATTICE,
+            integMeets: [[4, 6, 4]],
+          },
+        });
+      expect(assertFail.ok).toBe(false);
+      expect(assertFail.fault).toEqual({
+        code: "GUESS_WRONG",
+        message: "secret guess mismatch",
+        confId: 2,
+      });
+      expect(assertFailRef.fault).toEqual(assertFail.fault);
+
+      const { wasmOut: assertPass } = await runDifferential({
+        eventId: "ev-secret-assert-pass",
+        func: secretAssertFn,
+        args: [
+          { confId: 2, integId: 4, value: "pin-8842" },
+          { confId: 0, integId: 6, value: "pin-8842" },
+          { confId: 0, integId: 6, value: "ok" },
+        ],
+        lattice: {
+          ...TEST_THREE_CLASS_LATTICE,
+          integMeets: [[4, 6, 4]],
+        },
+      });
+      expect(assertPass.ok).toBe(true);
+      expect(assertPass.returnValue).toEqual({
+        confId: 2,
+        integId: 6,
+        value: "ok",
+      });
+    });
+
+    it("enforces the 256 KiB string cap, charges byte-proportional fuel, and deduplicates large regex_extract_all outputs", async () => {
+      // 29 doublings (`s = s + s`) fault cleanly at doubling 19 (`524,288 > 262,144` bytes).
+      const concatBombInsts:
+        VmExecutionInput["func"]["instructions"][number][] = [{
+          op: "const_utf8",
+          dst: 0,
+          value: "a",
+        }];
+      for (let i = 0; i < 29; i++) {
+        concatBombInsts.push({ op: "str_concat", dst: 0, lhs: 0, rhs: 0 });
+      }
+      concatBombInsts.push({ op: "ret", src: 0 });
+      const concatBombFn: VmExecutionInput["func"] = {
+        name: "str_concat_29_doublings",
+        role: "kernel",
+        paramTypes: [],
+        returnType: "utf8",
+        registerCount: 1,
+        maxFuel: 5_000,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: concatBombInsts,
+      };
+      const { wasmOut: bombOut, refOut: bombOutRef } = await runDifferential({
+        eventId: "ev-concat-bomb",
+        func: concatBombFn,
+        args: [],
+      });
+      expect(bombOut.ok).toBe(false);
+      expect(bombOut.fault).toEqual({
+        code: "StringLengthExceeded",
+        message: "string exceeds 262144-byte VM limit",
+      });
+      expect(bombOutRef.fault).toEqual(bombOut.fault);
+      // 1 const_utf8 + 18 valid doublings + (1+2+4+...+256 = 511 extra fuel) + 1 faulting doubling = 531.
+      expect(bombOut.fuelUsed).toBe(531);
+
+      // `str_replace_all` expanding beyond 262,144 bytes faults before allocation.
+      const replaceExpandFn: VmExecutionInput["func"] = {
+        name: "str_replace_all_cap",
+        role: "kernel",
+        paramTypes: ["utf8", "utf8", "utf8"],
+        returnType: "utf8",
+        registerCount: 4,
+        maxFuel: 1_000,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          { op: "load_arg", dst: 1, argIndex: 1, expectedType: "utf8" },
+          { op: "load_arg", dst: 2, argIndex: 2, expectedType: "utf8" },
+          {
+            op: "str_replace_all",
+            dst: 3,
+            src: 0,
+            fromReg: 1,
+            toReg: 2,
+          },
+          { op: "ret", src: 3 },
+        ],
+      };
+      const { wasmOut: replaceOver } = await runDifferential({
+        eventId: "ev-replace-over",
+        func: replaceExpandFn,
+        args: [
+          { confId: 0, integId: 0, value: "a".repeat(1_024) },
+          { confId: 0, integId: 0, value: "a" },
+          { confId: 0, integId: 0, value: "b".repeat(300) },
+        ],
+      });
+      expect(replaceOver.ok).toBe(false);
+      expect(replaceOver.fault?.code).toBe("StringLengthExceeded");
+
+      // `regex_extract_all` charges `in_bytes / 1024` fuel and deduplicates many matches in first-seen order.
+      const tokens: string[] = [];
+      for (let i = 0; i < 400; i++) {
+        tokens.push(`@u${i % 50}`);
+      }
+      const paddedInput = `${tokens.join(" ")} ${".".repeat(4_096)}`;
+      const regexFuelFn: VmExecutionInput["func"] = {
+        name: "regex_extract_all_metered",
+        role: "kernel",
+        paramTypes: ["utf8"],
+        returnType: "utf8",
+        registerCount: 2,
+        maxFuel: 100,
+        declaredReadRelations: [],
+        declaredWriteRelations: [],
+        instructions: [
+          { op: "load_arg", dst: 0, argIndex: 0, expectedType: "utf8" },
+          {
+            op: "regex_extract_all",
+            dst: 1,
+            src: 0,
+            pattern: "@u[0-9]+",
+          },
+          { op: "ret", src: 1 },
+        ],
+      };
+      const { wasmOut: regexMetered } = await runDifferential({
+        eventId: "ev-regex-metered",
+        func: regexFuelFn,
+        args: [{ confId: 0, integId: 0, value: paddedInput }],
+      });
+      expect(regexMetered.ok).toBe(true);
+      const expectedUnique = Array.from(
+        { length: 50 },
+        (_, idx) => `@u${idx}`,
+      ).join("\n");
+      expect(regexMetered.returnValue?.value).toBe(expectedUnique);
+      expect(regexMetered.fuelUsed).toBe(
+        3 + Math.floor(paddedInput.length / 1024),
+      );
     });
   });
 });

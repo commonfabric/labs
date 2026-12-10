@@ -301,8 +301,15 @@ const TOPICS_PATTERN_SOURCE = `
     limit: 50,
   });
 
+  function bumpTopicCounter(key: string) {
+    const cur = Counters.get(key);
+    const nextVal = cur.seqValue + 1;
+    Counters.set(key, { counterKey: key, seqValue: nextVal });
+    return nextVal;
+  }
+
   const createTopic = handler((ev) => {
-    const seq = allocateSeq("top/");
+    const seq = bumpTopicCounter("top/");
     const mention = regexExtract(ev.body, "@top/[0-9]+");
     Topics.set(ev.topicId, {
       topicId: ev.topicId,

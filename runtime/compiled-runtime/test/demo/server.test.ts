@@ -197,10 +197,13 @@ describe("CompiledRuntimeDemoApp", () => {
     const rootRes = await app.handleRequest(new Request("http://demo.local/"));
     expect(rootRes.status).toBe(200);
     const html = await rootRes.text();
+    expect(html).toContain(
+      '<script type="module" src="/assets/cf-ui.js?v=es2022">',
+    );
     const scriptMatches = [
       ...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g),
     ];
-    expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
+    expect(scriptMatches.length).toBeGreaterThanOrEqual(2);
     for (const match of scriptMatches) {
       expect(() => new Function(match[1])).not.toThrow();
     }
@@ -211,6 +214,63 @@ describe("CompiledRuntimeDemoApp", () => {
     expect(explainerRes.status).toBe(200);
     const explainerHtml = await explainerRes.text();
     expect(explainerHtml).toContain("<!DOCTYPE html>");
+  });
+
+  it("lazily serves and caches the Common UI v2 custom-element bundle on GET /assets/cf-ui.js", async () => {
+    // Verifies GET /assets/cf-ui.js returns valid JavaScript registering Common
+    // UI v2 cf-* custom elements and serves subsequent requests from memory.
+
+    const app = await CompiledRuntimeDemoApp.create({
+      spaces: [
+        {
+          spaceId: "notes",
+          title: "Custom Notes",
+          sourceText: CUSTOM_NOTES_PATTERN_TSX,
+        },
+      ],
+      seedFn: null,
+    });
+    openApps.push(app);
+
+    const firstRes = await app.handleRequest(
+      new Request("http://demo.local/assets/cf-ui.js"),
+    );
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.headers.get("content-type")).toContain(
+      "application/javascript",
+    );
+    const bundleText = await firstRes.text();
+    expect(bundleText.length).toBeGreaterThan(1024);
+    expect(
+      () => new Function(`return async () => {\n${bundleText}\n}`),
+    ).not.toThrow();
+    expect(bundleText).toContain("customElements.define");
+    for (
+      const tag of [
+        "cf-theme",
+        "cf-screen",
+        "cf-vstack",
+        "cf-hstack",
+        "cf-card",
+        "cf-button",
+        "cf-input",
+        "cf-textarea",
+        "cf-checkbox",
+        "cf-select",
+        "cf-badge",
+        "cf-chip",
+        "cf-avatar",
+        "cf-profile-badge",
+      ]
+    ) {
+      expect(bundleText).toContain(tag);
+    }
+
+    const secondRes = await app.handleRequest(
+      new Request("http://demo.local/assets/cf-ui.js"),
+    );
+    expect(secondRes.status).toBe(200);
+    expect(await secondRes.text()).toBe(bundleText);
   });
 
   it("mounts an arbitrary custom .tsx pattern, dispatches .wasm handlers, enforces viewer CFC clearance, and broadcasts viewer-isolated WebSocket frames", async () => {

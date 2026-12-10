@@ -269,9 +269,73 @@ fn check_mutation_role(
     Ok(())
 }
 
+const REG_CONST_UNSET: u8 = 0;
+const REG_CONST_FALSE: u8 = 1;
+const REG_CONST_BOOL: u8 = 2;
+const REG_DYNAMIC: u8 = 3;
+
+#[inline]
+fn record_reg_const_flag(reg_const_flags: &mut [u8], reg_idx: usize, inst: &SsaInstruction) {
+    let next = if inst.op == SsaOp::ConstBool {
+        let this_flag = if inst.b == 0 {
+            REG_CONST_FALSE
+        } else {
+            REG_CONST_BOOL
+        };
+        match reg_const_flags[reg_idx] {
+            REG_CONST_UNSET => this_flag,
+            f if f == this_flag => f,
+            REG_CONST_FALSE | REG_CONST_BOOL => REG_CONST_BOOL,
+            _ => REG_DYNAMIC,
+        }
+    } else {
+        REG_DYNAMIC
+    };
+    reg_const_flags[reg_idx] = next;
+}
+
+#[derive(Clone, Copy)]
+enum PcPopUnwind {
+    None,
+    ToRet,
+    ToJump(usize),
+}
+
+#[inline(never)]
+fn classify_pc_pop_unwind(
+    instructions: &[SsaInstruction],
+    pc: usize,
+    reg_const_flags: &[u8],
+) -> PcPopUnwind {
+    let mut idx = pc + 1;
+    while let Some(inst) = instructions.get(idx) {
+        match inst.op {
+            SsaOp::PcPop => idx += 1,
+            SsaOp::Ret => return PcPopUnwind::ToRet,
+            SsaOp::ConstBool if inst.b == 0 => {
+                if let Some(next) = instructions.get(idx + 1) {
+                    if next.op == SsaOp::BranchIfNot
+                        && next.a == inst.a
+                        && reg_const_flags[next.a as usize] == REG_CONST_FALSE
+                    {
+                        return PcPopUnwind::ToJump(next.b as usize);
+                    }
+                }
+                return PcPopUnwind::None;
+            }
+            _ => return PcPopUnwind::None,
+        }
+    }
+    PcPopUnwind::None
+}
+
 #[cold]
 #[inline(never)]
-fn verify_pass1(func: &TypedSsaFunction, reg_types: &mut [u8]) -> Result<(), VerifyError> {
+fn verify_pass1(
+    func: &TypedSsaFunction,
+    reg_types: &mut [u8],
+    reg_const_flags: &mut [u8],
+) -> Result<(), VerifyError> {
     let reg_count = func.register_count as usize;
     let n = func.instructions.len();
     for (pc, inst) in func.instructions.iter().enumerate() {
@@ -282,6 +346,7 @@ fn verify_pass1(func: &TypedSsaFunction, reg_types: &mut [u8]) -> Result<(), Ver
         if let Some((dst, dst_ty)) = spec.dst {
             let d = check_reg_bound(dst, reg_count)?;
             set_reg_type(reg_types, d, dst_ty, pc)?;
+            record_reg_const_flag(reg_const_flags, d, inst);
         }
         match inst.op {
             SsaOp::LoadArg => {
@@ -387,6 +452,7 @@ fn verify_pass1(func: &TypedSsaFunction, reg_types: &mut [u8]) -> Result<(), Ver
                 }
                 let d = check_reg_bound(inst.a, reg_count)?;
                 set_reg_type(reg_types, d, t_ty, pc)?;
+                reg_const_flags[d] = REG_DYNAMIC;
             }
             SsaOp::BranchIfNot => {
                 let target = inst.b as usize;
@@ -444,7 +510,8 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
     }
 
     let mut reg_types: Vec<u8> = vec![UNSET_TYPE; reg_count];
-    verify_pass1(func, &mut reg_types)?;
+    let mut reg_const_flags: Vec<u8> = vec![REG_CONST_UNSET; reg_count];
+    verify_pass1(func, &mut reg_types, &mut reg_const_flags)?;
     let mut visited_depth: Vec<usize> = vec![usize::MAX; n];
     let mut visited_assigned: Vec<u8> = vec![0; n * reg_count];
     let mut assigned: Vec<u8> = vec![0; reg_count];
@@ -615,6 +682,55 @@ pub fn verify_ssa_function(func: &TypedSsaFunction) -> Result<(), VerifyError> {
         }
     }
 
+    // Verify every reachable forward conditional `branch_if_not` is covered by
+    // an active `pc_push` region that remains open until `targetPc` (except on
+    // immediate return or outward depth-balanced jump unwinds).
+    let mut active_branches: Vec<u64> = Vec::new();
+    for (pc, inst) in func.instructions.iter().enumerate() {
+        let d = visited_depth[pc];
+        if d == usize::MAX {
+            continue;
+        }
+        active_branches.retain(|&packed| ((packed & 0xFFFF) as usize) > pc);
+        if inst.op == SsaOp::BranchIfNot {
+            let target = inst.b as usize;
+            let is_const_bool = matches!(
+                reg_const_flags[inst.a as usize],
+                REG_CONST_FALSE | REG_CONST_BOOL
+            );
+            if target > pc && !is_const_bool {
+                if d == 0 {
+                    return Err(VerifyError::new(
+                        "UnprotectedBranch",
+                        "forward conditional branch_if_not requires active pc_push",
+                    ));
+                }
+                let packed = ((d as u64) << 32) | ((pc as u64) << 16) | (target as u64);
+                active_branches.push(packed);
+            }
+        } else if inst.op == SsaOp::PcPop {
+            let unwind = classify_pc_pop_unwind(&func.instructions, pc, &reg_const_flags);
+            for &packed in &active_branches {
+                let branch_depth = (packed >> 32) as usize;
+                let branch_pc = ((packed >> 16) & 0xFFFF) as usize;
+                let target = (packed & 0xFFFF) as usize;
+                if d <= branch_depth {
+                    let allowed = match unwind {
+                        PcPopUnwind::ToRet => true,
+                        PcPopUnwind::ToJump(jt) => jt <= branch_pc || jt >= target,
+                        PcPopUnwind::None => false,
+                    };
+                    if !allowed {
+                        return Err(VerifyError::new(
+                            "UnprotectedBranch",
+                            "pc_pop exits pc_push region before branch_if_not targetPc",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -647,6 +763,9 @@ fn set_reg_type(
 //
 // Linear-time Thompson NFA regex compiler and leftmost-longest matcher
 //
+
+const PROP_EXTENDED_PICTOGRAPHIC: u8 = 1;
+const PROP_EMOJI: u8 = 2;
 
 /// Returns `true` when `cp` is in the Unicode `Extended_Pictographic` scalar set.
 #[inline(never)]
@@ -685,6 +804,13 @@ pub fn is_extended_pictographic(cp: u32) -> bool {
     )
 }
 
+/// Returns `true` when `cp` has the Unicode `Emoji` binary property (UTS #51),
+/// which includes `#`, `*`, `0`–`9` keycap bases alongside pictographic scalars.
+#[inline(never)]
+pub fn is_emoji_scalar(cp: u32) -> bool {
+    matches!(cp, 0x0023 | 0x002A | 0x0030..=0x0039) || is_extended_pictographic(cp)
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 pub enum CharMatcher {
@@ -692,7 +818,7 @@ pub enum CharMatcher {
     AnyNonNewline,
     Class {
         negated: bool,
-        pictographic: bool,
+        prop_flags: u8,
         ranges: Vec<u64>,
     },
 }
@@ -733,11 +859,13 @@ impl CharMatcher {
             Self::AnyNonNewline => ch != '\n',
             Self::Class {
                 negated,
-                pictographic,
+                prop_flags,
                 ranges,
             } => {
                 let cp = ch as u32;
-                let mut hit = *pictographic && is_extended_pictographic(cp);
+                let mut hit = ((*prop_flags & PROP_EXTENDED_PICTOGRAPHIC) != 0
+                    && is_extended_pictographic(cp))
+                    || ((*prop_flags & PROP_EMOJI) != 0 && is_emoji_scalar(cp));
                 if !hit {
                     for &packed in ranges {
                         let lo = (packed >> 32) as u32;
@@ -894,7 +1022,7 @@ impl RegexParser {
 
     #[cold]
     #[inline(never)]
-    fn parse_unicode_property(&mut self) -> Result<(), &'static str> {
+    fn parse_unicode_property(&mut self) -> Result<u8, &'static str> {
         if self.next() != Some('{') {
             return Err("expected '{' after \\p");
         }
@@ -902,14 +1030,13 @@ impl RegexParser {
         while let Some(ch) = self.next() {
             if ch == '}' {
                 let slice = &self.chars[start..self.pos - 1];
-                let ok = (slice.len() == 5 && slice == ['E', 'm', 'o', 'j', 'i'])
-                    || (slice.len() == 21
-                        && slice.iter().copied().eq("Extended_Pictographic".chars()));
-                return if ok {
-                    Ok(())
-                } else {
-                    Err("unsupported Unicode property escape")
-                };
+                if slice.len() == 5 && slice == ['E', 'm', 'o', 'j', 'i'] {
+                    return Ok(PROP_EMOJI);
+                }
+                if slice.len() == 21 && slice.iter().copied().eq("Extended_Pictographic".chars()) {
+                    return Ok(PROP_EXTENDED_PICTOGRAPHIC);
+                }
+                return Err("unsupported Unicode property escape");
             }
         }
         Err("unclosed \\p{...} property escape")
@@ -925,15 +1052,15 @@ impl RegexParser {
                 push_preset_class(&mut ranges, esc);
                 CharMatcher::Class {
                     negated: matches!(esc, 'D' | 'W' | 'S'),
-                    pictographic: false,
+                    prop_flags: 0,
                     ranges,
                 }
             }
             'p' | 'P' => {
-                self.parse_unicode_property()?;
+                let prop_flags = self.parse_unicode_property()?;
                 CharMatcher::Class {
                     negated: esc == 'P',
-                    pictographic: true,
+                    prop_flags,
                     ranges: Vec::new(),
                 }
             }
@@ -954,7 +1081,7 @@ impl RegexParser {
         } else {
             false
         };
-        let mut pictographic = false;
+        let mut prop_flags = 0u8;
         let mut ranges = Vec::new();
         let mut first = true;
 
@@ -962,7 +1089,7 @@ impl RegexParser {
             if c == ']' && !first {
                 return Ok(RegexAst::Matcher(CharMatcher::Class {
                     negated,
-                    pictographic,
+                    prop_flags,
                     ranges,
                 }));
             }
@@ -972,8 +1099,7 @@ impl RegexParser {
                 match esc {
                     'd' | 'w' | 's' => push_preset_class(&mut ranges, esc),
                     'p' => {
-                        self.parse_unicode_property()?;
-                        pictographic = true;
+                        prop_flags |= self.parse_unicode_property()?;
                     }
                     'P' => return Err("negated \\P{...} not supported in character class"),
                     'n' => push_char_range(&mut ranges, '\n', '\n'),
@@ -1119,7 +1245,11 @@ fn unpack_pair(v: u64) -> (usize, usize) {
 }
 
 #[inline(never)]
-fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usize)> {
+fn regex_find_chars(
+    program: &NfaProgram,
+    chars: &[char],
+    start_offset: usize,
+) -> Option<(usize, usize)> {
     let total = chars.len();
     let num_states = program.states.len();
 
@@ -1180,7 +1310,8 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
     let mut seen = vec![usize::MAX; num_states];
     let mut stack = Vec::new();
 
-    for pos in 0..=total {
+    let mut pos = start_offset;
+    while pos <= total {
         if best_match.is_none() {
             seen.fill(usize::MAX);
             for &packed in &current {
@@ -1207,6 +1338,11 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
             break;
         }
         if current.is_empty() {
+            if pos > 0 {
+                pos = total;
+            } else {
+                pos += 1;
+            }
             continue;
         }
 
@@ -1239,6 +1375,7 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
         if best_match.is_some() && current.is_empty() {
             break;
         }
+        pos += 1;
     }
 
     best_match
@@ -1249,7 +1386,7 @@ fn regex_find_chars(program: &NfaProgram, chars: &[char]) -> Option<(usize, usiz
 #[inline(never)]
 pub fn regex_find_nfa(program: &NfaProgram, slice: &str) -> Option<(usize, usize, String)> {
     let chars = collect_chars(slice);
-    let (s, e) = regex_find_chars(program, &chars)?;
+    let (s, e) = regex_find_chars(program, &chars, 0)?;
     Some((s, e, chars_to_string(&chars[s..e])))
 }
 
@@ -1257,7 +1394,7 @@ pub fn regex_find_nfa(program: &NfaProgram, slice: &str) -> Option<(usize, usize
 #[inline(never)]
 pub fn regex_match_nfa(program: &NfaProgram, text: &str) -> bool {
     let chars = collect_chars(text);
-    regex_find_chars(program, &chars).is_some()
+    regex_find_chars(program, &chars, 0).is_some()
 }
 
 /// Extracts the leftmost-longest match of `program` in `text`, or `""` if none.
@@ -1266,35 +1403,138 @@ pub fn regex_extract_nfa(program: &NfaProgram, text: &str) -> String {
     regex_find_nfa(program, text).map_or_else(String::new, |(_, _, m)| m)
 }
 
+#[inline]
+fn pack_span_seq(s: usize, e: usize, seq: usize) -> u64 {
+    ((s as u64) << 42) | ((e as u64) << 21) | (seq as u64)
+}
+
+#[inline]
+fn unpack_span_seq(v: u64) -> (usize, usize, usize) {
+    (
+        (v >> 42) as usize,
+        ((v >> 21) & 0x1F_FFFF) as usize,
+        (v & 0x1F_FFFF) as usize,
+    )
+}
+
+#[inline(never)]
+fn span_less(a: u64, b: u64, chars: &[char], by_seq_only: bool) -> bool {
+    let (sa, ea, seqa) = unpack_span_seq(a);
+    let (sb, eb, seqb) = unpack_span_seq(b);
+    if by_seq_only {
+        return seqa < seqb;
+    }
+    let la = ea - sa;
+    let lb = eb - sb;
+    let min_len = la.min(lb);
+    for i in 0..min_len {
+        let ca = chars[sa + i];
+        let cb = chars[sb + i];
+        if ca != cb {
+            return ca < cb;
+        }
+    }
+    if la != lb { la < lb } else { seqa < seqb }
+}
+
+#[inline(never)]
+fn heapsort_spans(spans: &mut [u64], chars: &[char], by_seq_only: bool) {
+    let n = spans.len();
+    if n <= 1 {
+        return;
+    }
+    let mut phase = 0u8;
+    let mut start = n / 2;
+    let mut end = n;
+    loop {
+        let mut root = if phase == 0 {
+            if start == 0 {
+                phase = 1;
+                end = n - 1;
+                if end == 0 {
+                    break;
+                }
+                spans.swap(0, end);
+                0
+            } else {
+                start -= 1;
+                start
+            }
+        } else {
+            end -= 1;
+            if end == 0 {
+                break;
+            }
+            spans.swap(0, end);
+            0
+        };
+        loop {
+            let child = 2 * root + 1;
+            if child >= end {
+                break;
+            }
+            let mut swap_idx = root;
+            if span_less(spans[swap_idx], spans[child], chars, by_seq_only) {
+                swap_idx = child;
+            }
+            if child + 1 < end && span_less(spans[swap_idx], spans[child + 1], chars, by_seq_only) {
+                swap_idx = child + 1;
+            }
+            if swap_idx == root {
+                break;
+            }
+            spans.swap(root, swap_idx);
+            root = swap_idx;
+        }
+    }
+}
+
 /// Scans `text` left-to-right repeatedly with `program`, collecting non-empty
-/// matches deduplicated in first-seen order and joined with `"\n"`.
+/// matches deduplicated in first-seen order (`O(M log M)`) and joined with `"\n"`.
 #[inline(never)]
 pub fn regex_extract_all_nfa(program: &NfaProgram, text: &str) -> String {
     let chars = collect_chars(text);
-    let mut results: Vec<String> = Vec::new();
+    let mut spans: Vec<u64> = Vec::new();
     let mut offset = 0usize;
     while offset <= chars.len() {
-        let Some((s, e)) = regex_find_chars(program, &chars[offset..]) else {
+        let Some((s, e)) = regex_find_chars(program, &chars, offset) else {
             break;
         };
         if e > s {
-            let matched = chars_to_string(&chars[offset + s..offset + e]);
-            if !results.contains(&matched) {
-                results.push(matched);
-            }
-            offset += e;
-        } else if offset + s < chars.len() {
-            offset += s + 1;
+            let seq = spans.len();
+            spans.push(pack_span_seq(s, e, seq));
+            offset = e;
+        } else if s < chars.len() {
+            offset = s + 1;
         } else {
             break;
         }
     }
+    if spans.is_empty() {
+        return String::new();
+    }
+    heapsort_spans(&mut spans, &chars, false);
+    let mut write = 1usize;
+    for read in 1..spans.len() {
+        let (ps, pe, _) = unpack_span_seq(spans[write - 1]);
+        let (cs, ce, _) = unpack_span_seq(spans[read]);
+        if chars[ps..pe] != chars[cs..ce] {
+            spans[write] = spans[read];
+            write += 1;
+        }
+    }
+    spans.truncate(write);
+    heapsort_spans(&mut spans, &chars, true);
+
     let mut out = String::new();
-    for (idx, item) in results.iter().enumerate() {
+    for (idx, &packed) in spans.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        out.push_str(item);
+        let (s, e, _) = unpack_span_seq(packed);
+        for &ch in &chars[s..e] {
+            out.push(ch);
+        }
     }
     out
 }
@@ -1405,6 +1645,60 @@ mod tests {
             verify_ssa_function(&unbalanced).unwrap_err().code,
             "UnbalancedPcStack"
         );
+
+        let mut uncovered_branch = base_fn(
+            FunctionRole::Kernel,
+            vec![
+                SsaInstruction {
+                    ty: SsaValueType::Bool,
+                    ..SsaInstruction::op2(SsaOp::LoadArg, 0, 0)
+                },
+                SsaInstruction {
+                    extra: InstExtra::I64(1),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 1)
+                },
+                SsaInstruction::op2(SsaOp::BranchIfNot, 0, 4),
+                SsaInstruction {
+                    extra: InstExtra::I64(2),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 1)
+                },
+                SsaInstruction::op1(SsaOp::Ret, 1),
+            ],
+        );
+        uncovered_branch.param_types = vec![SsaValueType::Bool];
+        assert_eq!(
+            verify_ssa_function(&uncovered_branch).unwrap_err().code,
+            "UnprotectedBranch"
+        );
+
+        let mut early_pop_repush = base_fn(
+            FunctionRole::Kernel,
+            vec![
+                SsaInstruction {
+                    ty: SsaValueType::Bool,
+                    ..SsaInstruction::op2(SsaOp::LoadArg, 0, 0)
+                },
+                SsaInstruction {
+                    extra: InstExtra::I64(1),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 1)
+                },
+                SsaInstruction::op1(SsaOp::PcPush, 0),
+                SsaInstruction::op2(SsaOp::BranchIfNot, 0, 7),
+                SsaInstruction::empty(SsaOp::PcPop),
+                SsaInstruction {
+                    extra: InstExtra::I64(2),
+                    ..SsaInstruction::op1(SsaOp::ConstI64, 1)
+                },
+                SsaInstruction::op1(SsaOp::PcPush, 0),
+                SsaInstruction::empty(SsaOp::PcPop),
+                SsaInstruction::op1(SsaOp::Ret, 1),
+            ],
+        );
+        early_pop_repush.param_types = vec![SsaValueType::Bool];
+        assert_eq!(
+            verify_ssa_function(&early_pop_repush).unwrap_err().code,
+            "UnprotectedBranch"
+        );
     }
 
     #[test]
@@ -1428,6 +1722,18 @@ mod tests {
         let emoji_prog = compile_regex(r"^\p{Extended_Pictographic}+$").unwrap();
         assert!(regex_match_nfa(&emoji_prog, "👍🚀"));
         assert!(!regex_match_nfa(&emoji_prog, "👍a"));
+        assert!(!regex_match_nfa(&emoji_prog, "5"));
+        assert!(!regex_match_nfa(&emoji_prog, "#"));
+
+        let unicode_emoji_prog = compile_regex(r"^\p{Emoji}+$").unwrap();
+        assert!(regex_match_nfa(&unicode_emoji_prog, "👍🚀"));
+        assert!(regex_match_nfa(&unicode_emoji_prog, "0123456789#*"));
+        assert!(!regex_match_nfa(&unicode_emoji_prog, "a"));
+
+        let anchored_start = compile_regex(r"^(a|b)").unwrap();
+        assert_eq!(regex_extract_all_nfa(&anchored_start, "ab"), "a");
+        let anchored_end = compile_regex(r"(a|b)$").unwrap();
+        assert_eq!(regex_extract_all_nfa(&anchored_end, "ab"), "b");
     }
 
     #[test]

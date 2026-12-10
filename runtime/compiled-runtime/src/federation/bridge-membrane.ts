@@ -154,8 +154,11 @@ export class BridgeMembrane {
    */
   wrapCapability(capRef: CapabilityRef): BridgeCellProxy {
     const frozenCap: CapabilityRef = Object.freeze({ ...capRef });
+    const linkPath = frozenCap.handleId.startsWith("/")
+      ? frozenCap.handleId
+      : `/${frozenCap.handleId}`;
     const proxy: BridgeCellProxy = Object.freeze({
-      $link: `/${frozenCap.targetSpaceDid}/${frozenCap.handleId}`,
+      $link: linkPath,
       targetSpaceDid: frozenCap.targetSpaceDid,
       handleId: frozenCap.handleId,
       right: frozenCap.right,
@@ -365,6 +368,38 @@ export interface SqliteSidecarCutoverResult extends GovernanceRevisionAnchor {
 }
 
 /** Encodes a cell entry value into `(kindTag, scalarPayload)` for `CFT1` binary tuples. */
+const BIGINT_JSON_PREFIX = "__cf_bigint_:";
+const BIGINT_VALUE_TAG = `${BIGINT_JSON_PREFIX}n:`;
+const BIGINT_ESCAPE_TAG = `${BIGINT_JSON_PREFIX}s:`;
+
+/** Serializes JSON with an injective `bigint` string-tag encoding. */
+function stringifyBigIntSafeJson(value: unknown): string {
+  return JSON.stringify(value ?? null, (_k, v) => {
+    if (typeof v === "bigint") {
+      return `${BIGINT_VALUE_TAG}${v.toString()}`;
+    }
+    if (typeof v === "string" && v.startsWith(BIGINT_JSON_PREFIX)) {
+      return `${BIGINT_ESCAPE_TAG}${v}`;
+    }
+    return v;
+  });
+}
+
+/** Parses JSON produced by {@link stringifyBigIntSafeJson}, restoring `bigint`s. */
+function parseBigIntSafeJson(serialized: string): unknown {
+  return JSON.parse(serialized, (_k, v) => {
+    if (typeof v === "string") {
+      if (v.startsWith(BIGINT_VALUE_TAG)) {
+        return BigInt(v.slice(BIGINT_VALUE_TAG.length));
+      }
+      if (v.startsWith(BIGINT_ESCAPE_TAG)) {
+        return v.slice(BIGINT_ESCAPE_TAG.length);
+      }
+    }
+    return v;
+  });
+}
+
 function encodeCutoverCellValue(value: unknown): {
   readonly kindTag: string;
   readonly encodedVal: ScalarValue;
@@ -381,10 +416,7 @@ function encodeCutoverCellValue(value: unknown): {
   }
   return {
     kindTag: "json",
-    encodedVal: JSON.stringify(
-      value,
-      (_k, v) => typeof v === "bigint" ? `${v}n` : v,
-    ),
+    encodedVal: stringifyBigIntSafeJson(value),
   };
 }
 
@@ -466,10 +498,7 @@ export class SqliteSidecarAtomicCutover {
 
     for (const row of input.sidecarRows) {
       const pk = `${row.tableName}:${row.rowKey}`;
-      const payloadJson = JSON.stringify(
-        row.columns,
-        (_k, v) => typeof v === "bigint" ? `${v}n` : v,
-      );
+      const payloadJson = stringifyBigIntSafeJson(row.columns);
       const tuple = buildEncodedTuple(
         input.sidecarRelationSchema.relationId,
         input.sidecarRelationSchema.descriptorId,
@@ -808,10 +837,7 @@ export class OfflineSpaceCloneMigrator {
     const actorDid = input.actorDid ?? input.spaceDid;
     const timeSec = input.timeSec ?? 1000;
 
-    const canonicalSnapshotJson = JSON.stringify(
-      input.snapshot,
-      (_k, v) => (typeof v === "bigint" ? `${v}n` : v),
-    );
+    const canonicalSnapshotJson = stringifyBigIntSafeJson(input.snapshot);
     const v2SnapshotSha256 = `sha256:${
       bytesToHex(sha256(TEXT_ENCODER.encode(canonicalSnapshotJson)))
     }`;
@@ -861,21 +887,62 @@ export class OfflineSpaceCloneMigrator {
         ? integTable.internAtoms(doc.cfc.integrity)
         : EMPTY_INTEG_ID;
 
+      const existingRow =
+        input.cloneStore.getTuple(MIGRATED_ENTITY_RELATION_ID, doc.docId) ??
+          input.cloneStore.getTuple(MIGRATED_COLLAB_RELATION_ID, doc.docId);
       const prior = input.priorDeclaredPolicies?.[doc.docId];
-      const ratchetRes = ratchet.checkUpdate({
-        space: input.spaceDid as `did:${string}:${string}`,
-        docId: doc.docId,
-        storedDeclaredConfId: prior?.confId ?? PUBLIC_CONF_ID,
-        proposedDeclaredConfId: confId,
-        storedDeclaredIntegId: prior?.integId ?? EMPTY_INTEG_ID,
-        proposedDeclaredIntegId: integId,
-      });
-      if (!ratchetRes.allowed) {
+      if (
+        existingRow !== undefined &&
+        input.priorDeclaredPolicies !== undefined &&
+        prior === undefined &&
+        (existingRow.header.declaredConfId !== PUBLIC_CONF_ID ||
+          existingRow.header.declaredIntegId !== EMPTY_INTEG_ID)
+      ) {
         throw new CutoverFenceError(
-          `DeclaredPolicyRatchet rejected migration of ${doc.docId}: ${
-            ratchetRes.violations.join("; ")
-          }`,
+          `priorDeclaredPolicies omitted existing protected document ${doc.docId}`,
         );
+      }
+      if (existingRow !== undefined) {
+        if (
+          existingRow.header.declaredConfId >= confInterner.size ||
+          existingRow.header.declaredIntegId >= integTable.recordCount
+        ) {
+          throw new CutoverFenceError(
+            `Clone store baseline policy IDs for ${doc.docId} are unknown to migration interners`,
+          );
+        }
+        const storeRatchetRes = ratchet.checkUpdate({
+          space: input.spaceDid as `did:${string}:${string}`,
+          docId: doc.docId,
+          storedDeclaredConfId: existingRow.header.declaredConfId,
+          proposedDeclaredConfId: confId,
+          storedDeclaredIntegId: existingRow.header.declaredIntegId,
+          proposedDeclaredIntegId: integId,
+        });
+        if (!storeRatchetRes.allowed) {
+          throw new CutoverFenceError(
+            `DeclaredPolicyRatchet rejected migration of ${doc.docId}: ${
+              storeRatchetRes.violations.join("; ")
+            }`,
+          );
+        }
+      }
+      if (prior !== undefined) {
+        const priorRatchetRes = ratchet.checkUpdate({
+          space: input.spaceDid as `did:${string}:${string}`,
+          docId: doc.docId,
+          storedDeclaredConfId: prior.confId,
+          proposedDeclaredConfId: confId,
+          storedDeclaredIntegId: prior.integId,
+          proposedDeclaredIntegId: integId,
+        });
+        if (!priorRatchetRes.allowed) {
+          throw new CutoverFenceError(
+            `DeclaredPolicyRatchet rejected migration of ${doc.docId}: ${
+              priorRatchetRes.violations.join("; ")
+            }`,
+          );
+        }
       }
 
       migratedConfIdsByDocId[doc.docId] = confId;
@@ -900,7 +967,7 @@ export class OfflineSpaceCloneMigrator {
         });
         expectedCollab.set(doc.docId, { text, confId, integId });
       } else {
-        const serializedVal = JSON.stringify(doc.value);
+        const serializedVal = stringifyBigIntSafeJson(doc.value);
         const tuple = buildEncodedTuple(
           MIGRATED_ENTITY_RELATION_ID,
           schemas.entitySchema.descriptorId,
@@ -917,7 +984,7 @@ export class OfflineSpaceCloneMigrator {
           weight: 1,
         });
         expectedEntities.set(doc.docId, {
-          value: JSON.parse(serializedVal),
+          value: parseBigIntSafeJson(serializedVal),
           confId,
           integId,
         });
@@ -979,7 +1046,7 @@ export class OfflineSpaceCloneMigrator {
           equivalenceVerified = false;
           break;
         }
-        const exportedVal = JSON.parse(String(row.values[2]));
+        const exportedVal = parseBigIntSafeJson(String(row.values[2]));
         if (
           !deepEqual(exportedVal, expected.value) ||
           row.header.declaredConfId !== expected.confId ||

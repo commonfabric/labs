@@ -29,6 +29,7 @@ import type {
   TrustedSlotRole,
 } from "../src/ui/mod.ts";
 import { getCompiledRuntimeWasmPath, isCapabilityRef } from "../src/vm/mod.ts";
+import { getCfUiBrowserBundle } from "./cf-ui-bundle.ts";
 import {
   DEMO_IDENTITIES,
   DEMO_PATTERN_SPACES,
@@ -696,6 +697,17 @@ export class CompiledRuntimeDemoApp {
         });
       }
 
+      if (method === "GET" && path === "/assets/cf-ui.js") {
+        const bundleBytes = await getCfUiBrowserBundle();
+        return new Response(bundleBytes, {
+          status: 200,
+          headers: {
+            "content-type": "application/javascript; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
+      }
+
       if (method === "GET" && path === "/explainer") {
         const html = await Deno.readTextFile(EXPLAINER_PATH);
         return new Response(html, {
@@ -1142,6 +1154,9 @@ export class CompiledRuntimeDemoApp {
             payload: {
               ok: true,
               spaceId: sub.spaceId,
+              viewerDid: sub.viewerDid,
+              tz: sub.tz,
+              rowMode: sub.rowMode,
               snapshot,
               runtimeMetrics,
               lastOp: this.#lastOp,
@@ -1237,6 +1252,9 @@ export class CompiledRuntimeDemoApp {
             payload: {
               ok: true,
               spaceId,
+              viewerDid: sub.viewerDid,
+              tz: sub.tz,
+              rowMode: sub.rowMode,
               snapshot,
               runtimeMetrics,
               lastOp: this.#lastOp,
@@ -1461,5 +1479,17 @@ export async function startDemoServer(
 }
 
 if (import.meta.main) {
-  await startDemoServer({ preloadLocalSnapshot: true });
+  const { app, server } = await startDemoServer({ preloadLocalSnapshot: true });
+  let shuttingDown = false;
+  const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      app.close();
+    } finally {
+      void server.shutdown().finally(() => Deno.exit(0));
+    }
+  };
+  Deno.addSignalListener("SIGINT", shutdown);
+  Deno.addSignalListener("SIGTERM", shutdown);
 }

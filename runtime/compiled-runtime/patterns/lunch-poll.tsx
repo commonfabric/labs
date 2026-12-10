@@ -8,6 +8,7 @@
 import {
   assert,
   bindUiState,
+  capHandleId,
   type CompiledViewRef,
   defineHandler,
   defineRelation,
@@ -16,6 +17,7 @@ import {
   type DslColumnSpec,
   i64ToUtf8,
   isNull,
+  mintCap,
   NAME,
   pattern,
   scan,
@@ -106,7 +108,7 @@ export const Users = defineRelation("users", {
   },
 });
 
-/** Candidate lunch spots on the board. */
+/** Candidate lunch spots on the board keyed by opaque `of:fid1:...` entity IDs. */
 export const Options = defineRelation("options", {
   relationId: 22,
   primaryKey: "id",
@@ -116,13 +118,15 @@ export const Options = defineRelation("options", {
     id: "utf8",
     title: "utf8",
     order: "i64",
+    addedByDid: "utf8",
     addedByName: "utf8",
   },
 });
 
 /**
- * Keyed per-`(profileDid, optionId)` vote tuples (`callerDid + ":" + optionId`)
- * stamped with kernel `authored-by` integrity claims.
+ * Keyed per-`(profileDid, optionId)` vote tuples
+ * (`i64ToUtf8(callerDid.length) + ":" + callerDid + ":" + optionId`) stamped
+ * with kernel `authored-by` integrity claims.
  */
 export const Votes = defineRelation("votes", {
   relationId: 23,
@@ -155,7 +159,7 @@ export const History = defineRelation("history", {
   },
 });
 
-/** Per-visit vote snapshot rows scoped to the visited spot. */
+/** Per-visit vote snapshot rows scoped to the visited spot's `optionId`. */
 export const HistoryVotes = defineRelation("historyVotes", {
   relationId: 25,
   primaryKey: "id",
@@ -164,6 +168,7 @@ export const HistoryVotes = defineRelation("historyVotes", {
   columns: {
     id: "utf8",
     historyId: "utf8",
+    optionId: "utf8",
     title: "utf8",
     voterDid: "utf8",
     voteType: "utf8",
@@ -279,6 +284,46 @@ function requireHost(callerDid: string): void {
     "CFC_INTEGRITY_FLOOR_UNMET",
     "Only the Lunch Poll host can perform this action",
   );
+}
+
+/**
+ * Helper for `castVote()`, which builds an injective length-prefixed primary
+ * key `<didLen>:<voterDid>:<optionId>` immune to `:` separator collisions.
+ */
+function makeCanonicalVoteKey(voterDid: string, optionId: string): string {
+  return i64ToUtf8(voterDid.length) + ":" + voterDid + ":" + optionId;
+}
+
+/**
+ * Helper for `removeOption()` and `logVisit()`, which checks whether `voteKey`
+ * targets `targetOptionId` without loading tuples for non-matching options.
+ */
+function voteKeyMatchesOption(
+  voteKey: string,
+  targetOptionId: string,
+): boolean {
+  let matched = false;
+  if (voteKey.includes(targetOptionId)) {
+    const colonIdx = voteKey.indexOf(":");
+    if (colonIdx > 0) {
+      const didLen = utf8ToI64(voteKey.slice(0, colonIdx));
+      if (didLen > 0) {
+        const sepIdx = colonIdx + 1 + didLen;
+        if (
+          voteKey.slice(sepIdx, sepIdx + 1) === ":" &&
+          voteKey.slice(sepIdx + 1) === targetOptionId
+        ) {
+          matched = true;
+        }
+      } else if (Votes.has(voteKey)) {
+        const legacyRow = Votes.get(voteKey);
+        if (legacyRow.optionId === targetOptionId) {
+          matched = true;
+        }
+      }
+    }
+  }
+  return matched;
 }
 
 /**
@@ -410,6 +455,9 @@ export const rankedOptionsView = defineView(
       });
 
     return scan(Options)
+      .leftJoin(WishedProfiles, "addedByDid", "principalDid", {
+        rightPrefix: "adder",
+      })
       .leftJoin(tallies, "id", "optionId")
       .map((row) => {
         const greens = row.greens ?? 0;
@@ -418,17 +466,22 @@ export const rankedOptionsView = defineView(
         const totalVotes = row.totalVotes ?? 0;
         const viewerVote = row.viewerVote ?? "";
         const voterChips = row.voterChips ?? "";
+        const addedByName = row.adderName.length > 0
+          ? row.adderName
+          : row.addedByName;
+        const clampedOrder = row.order < 0 ? 0 : row.order;
+        const orderTie = clampedOrder < 999 ? 999 - clampedOrder : 0;
         const rankScore = (1000 - reds) * 1000000000 +
           greens * 1000000 +
           yellows * 1000 +
-          (1000 - row.order);
+          orderTie;
         const isHostViewer = PollMeta.has("hostDid") &&
           PollMeta.get("hostDid").value === viewerDid;
         return {
           id: row.id,
           title: row.title,
           order: row.order,
-          addedByName: row.addedByName,
+          addedByName,
           greens,
           yellows,
           reds,
@@ -440,6 +493,113 @@ export const rankedOptionsView = defineView(
         };
       })
       .topK("rankScore", "desc", 100);
+  },
+);
+
+/**
+ * Interactive options board ordered stably by insertion `order` so cards do not
+ * jump under the viewer's pointer as votes change.
+ */
+export const optionsListView = defineView(
+  "optionsListView",
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+      { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
+      { name: "tzOffsetMin", kind: "i64", systemBinding: "tzOffsetMin" },
+    ],
+  },
+  ({ viewerDid, nowMs, tzOffsetMin }) => {
+    const tallies = scan(Votes)
+      .filter(
+        (v) =>
+          formatCivilDayKey(v.castAt, tzOffsetMin) ===
+            formatCivilDayKey(nowMs, tzOffsetMin),
+      )
+      .leftJoin(WishedProfiles, "profileDid", "principalDid", {
+        rightPrefix: "live",
+      })
+      .map((v) => {
+        const voterName = v.liveName.length > 0
+          ? v.liveName
+          : Users.has(v.profileDid)
+          ? Users.get(v.profileDid).name
+          : v.profileDid;
+        const icon = v.voteType === "green"
+          ? "🟢"
+          : v.voteType === "yellow"
+          ? "🟡"
+          : "🔴";
+        const avatarPart = v.liveAvatar.length > 0 ? v.liveAvatar + " " : "";
+        return {
+          optionId: v.optionId,
+          greenOne: v.voteType === "green" ? 1 : 0,
+          yellowOne: v.voteType === "yellow" ? 1 : 0,
+          redOne: v.voteType === "red" ? 1 : 0,
+          viewerVotePart: v.profileDid === viewerDid ? v.voteType : "",
+          voterChip: icon + " " + avatarPart + voterName,
+        };
+      })
+      .aggregate({
+        groupBy: ["optionId"],
+        measures: [
+          { name: "greens", kind: "sum_i64", valueColumn: "greenOne" },
+          { name: "yellows", kind: "sum_i64", valueColumn: "yellowOne" },
+          { name: "reds", kind: "sum_i64", valueColumn: "redOne" },
+          { name: "totalVotes", kind: "count" },
+          {
+            name: "viewerVote",
+            kind: "max_utf8",
+            valueColumn: "viewerVotePart",
+          },
+          {
+            name: "voterChips",
+            kind: "string_agg",
+            valueColumn: "voterChip",
+            separator: " · ",
+          },
+        ],
+      });
+
+    return scan(Options)
+      .leftJoin(WishedProfiles, "addedByDid", "principalDid", {
+        rightPrefix: "adder",
+      })
+      .leftJoin(tallies, "id", "optionId")
+      .map((row) => {
+        const greens = row.greens ?? 0;
+        const yellows = row.yellows ?? 0;
+        const reds = row.reds ?? 0;
+        const totalVotes = row.totalVotes ?? 0;
+        const viewerVote = row.viewerVote ?? "";
+        const voterChips = row.voterChips ?? "";
+        const addedByName = row.adderName.length > 0
+          ? row.adderName
+          : row.addedByName;
+        const clampedOrder = row.order < 0 ? 0 : row.order;
+        const orderTie = clampedOrder < 999 ? 999 - clampedOrder : 0;
+        const rankScore = (1000 - reds) * 1000000000 +
+          greens * 1000000 +
+          yellows * 1000 +
+          orderTie;
+        const isHostViewer = PollMeta.has("hostDid") &&
+          PollMeta.get("hostDid").value === viewerDid;
+        return {
+          id: row.id,
+          title: row.title,
+          order: row.order,
+          addedByName,
+          greens,
+          yellows,
+          reds,
+          totalVotes,
+          viewerVote,
+          voterChips,
+          rankScore,
+          isHostViewer,
+        };
+      })
+      .topK("order", "asc", 100);
   },
 );
 
@@ -509,6 +669,9 @@ export const pollWinnerView = defineView(
       });
 
     return scan(Options)
+      .leftJoin(WishedProfiles, "addedByDid", "principalDid", {
+        rightPrefix: "adder",
+      })
       .leftJoin(tallies, "id", "optionId")
       .map((row) => {
         const greens = row.greens ?? 0;
@@ -517,17 +680,22 @@ export const pollWinnerView = defineView(
         const totalVotes = row.totalVotes ?? 0;
         const viewerVote = row.viewerVote ?? "";
         const voterChips = row.voterChips ?? "";
+        const addedByName = row.adderName.length > 0
+          ? row.adderName
+          : row.addedByName;
+        const clampedOrder = row.order < 0 ? 0 : row.order;
+        const orderTie = clampedOrder < 999 ? 999 - clampedOrder : 0;
         const rankScore = (1000 - reds) * 1000000000 +
           greens * 1000000 +
           yellows * 1000 +
-          (1000 - row.order);
+          orderTie;
         const isHostViewer = PollMeta.has("hostDid") &&
           PollMeta.get("hostDid").value === viewerDid;
         return {
           id: row.id,
           title: row.title,
           order: row.order,
-          addedByName: row.addedByName,
+          addedByName,
           greens,
           yellows,
           reds,
@@ -561,7 +729,7 @@ export const recentHistoryView = defineView(
       .topK("seq", "desc", 20),
 );
 
-/** Per-place aggregate visit counts, vote sums, and last visit date. */
+/** Per-option aggregate visit counts, vote sums, and last visit date. */
 export const lunchStatsView = defineView(
   "lunchStatsView",
   scan(History)
@@ -585,8 +753,9 @@ export const lunchStatsView = defineView(
       "historyId",
     )
     .aggregate({
-      groupBy: ["title"],
+      groupBy: ["optionId"],
       measures: [
+        { name: "title", kind: "max_utf8", valueColumn: "title" },
         { name: "visits", kind: "count" },
         { name: "greens", kind: "sum_i64", valueColumn: "gSum" },
         { name: "yellows", kind: "sum_i64", valueColumn: "ySum" },
@@ -680,12 +849,13 @@ export const addOption = defineHandler(
   {
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
       { name: "title", kind: "utf8" },
       { name: "optionId", kind: "utf8", optional: true },
     ],
     returnType: "utf8",
   },
-  ({ callerDid, title, optionId }) => {
+  ({ callerDid, spaceDid, title, optionId }) => {
     requireHost(callerDid);
     const cleanTitle = strTrim(title);
     assert(
@@ -694,13 +864,18 @@ export const addOption = defineHandler(
       "Option title cannot be empty",
     );
     const seq = nextCounter("nextOptSeq");
-    let resolvedId = "opt-" + i64ToUtf8(seq);
+    let resolvedId = capHandleId(mintCap(spaceDid, "lunch-option", "read"));
     if (!isNull(optionId)) {
       const trimmedId = strTrim(optionId);
       if (trimmedId.length > 0) {
         resolvedId = trimmedId;
       }
     }
+    assert(
+      !Options.has(resolvedId),
+      "DUPLICATE_OPTION_ID",
+      "Poll option ID already exists",
+    );
     const addedBy = WishedProfiles.has(callerDid)
       ? WishedProfiles.get(callerDid).name
       : Users.has(callerDid)
@@ -710,6 +885,7 @@ export const addOption = defineHandler(
       id: resolvedId,
       title: cleanTitle,
       order: seq,
+      addedByDid: callerDid,
       addedByName: addedBy,
     });
     return resolvedId;
@@ -736,14 +912,65 @@ export const removeOption = defineHandler(
       return false;
     }
     Options.delete(optionId);
-    const keysNl = Votes.keys("", 2000);
-    const count = strSplitCount(keysNl, "\n");
-    for (let i = 0; i < count; i++) {
-      const vk = strSplitAt(keysNl, "\n", i);
-      if (vk.length > 0 && Votes.has(vk)) {
-        if (Votes.get(vk).optionId === optionId) {
-          Votes.delete(vk);
+    const optionSuffix = ":" + optionId;
+    let totalDeleted = 0;
+    for (let pass = 0; pass < 8; pass++) {
+      const prevDeleted = totalDeleted;
+      let keysNl = "";
+      if (pass === 0) {
+        keysNl = Votes.keys("", 500);
+      } else if (pass === 1) {
+        keysNl = Votes.keys("", 1000);
+      } else if (pass === 2) {
+        keysNl = Votes.keys("", 1500);
+      } else if (pass === 3) {
+        keysNl = Votes.keys("", 2000);
+      } else if (pass === 4) {
+        keysNl = Votes.keys("", 2500);
+      } else if (pass === 5) {
+        keysNl = Votes.keys("", 3000);
+      } else if (pass === 6) {
+        keysNl = Votes.keys("", 3500);
+      } else {
+        keysNl = Votes.keys("", 4000);
+      }
+      if (keysNl.length === 0) {
+        break;
+      }
+      const count = strSplitCount(keysNl, "\n");
+      const startIdx = pass * 500 - prevDeleted;
+      if (count <= startIdx) {
+        break;
+      }
+      let remaining = keysNl;
+      for (let m = 0; m < 500; m++) {
+        const pos = remaining.indexOf(optionSuffix);
+        if (pos < 0) {
+          break;
         }
+        const prefixBeforePos = remaining.slice(0, pos);
+        const segs = strSplitCount(prefixBeforePos, "\n");
+        const lineHead = strSplitAt(prefixBeforePos, "\n", segs - 1);
+        const tail = remaining.slice(pos);
+        const nlAfter = tail.indexOf("\n");
+        let lineFromPos = tail;
+        if (nlAfter >= 0) {
+          lineFromPos = tail.slice(0, nlAfter);
+          remaining = tail.slice(nlAfter + 1);
+        } else {
+          remaining = "";
+        }
+        const vk = lineHead + lineFromPos;
+        if (voteKeyMatchesOption(vk, optionId)) {
+          Votes.delete(vk);
+          totalDeleted = totalDeleted + 1;
+        }
+        if (remaining.length === 0) {
+          break;
+        }
+      }
+      if (count - startIdx < 500) {
+        break;
       }
     }
     return true;
@@ -806,7 +1033,7 @@ export const castVote = defineHandler(
       "Poll option not found",
     );
 
-    const canonicalKey = callerDid + ":" + optionId;
+    const canonicalKey = makeCanonicalVoteKey(callerDid, optionId);
     let voteKey = canonicalKey;
     if (!isNull(overrideVoteKey)) {
       voteKey = overrideVoteKey;
@@ -814,7 +1041,7 @@ export const castVote = defineHandler(
     assert(
       voteKey === canonicalKey,
       "CFC_VOTE_KEY_MISMATCH",
-      "Vote key must match canonical callerDid:optionId",
+      "Vote key must match canonical length-prefixed callerDid:optionId",
     );
 
     if (Votes.has(voteKey)) {
@@ -865,14 +1092,44 @@ export const resetVotes = defineHandler(
   },
   ({ callerDid }) => {
     requireHost(callerDid);
-    const keysNl = Votes.keys("", 5000);
-    const count = strSplitCount(keysNl, "\n");
     let removed = 0;
-    for (let i = 0; i < count; i++) {
-      const vk = strSplitAt(keysNl, "\n", i);
-      if (vk.length > 0) {
-        Votes.delete(vk);
-        removed = removed + 1;
+    for (let pass = 0; pass < 8; pass++) {
+      let keysNl = "";
+      if (pass === 0) {
+        keysNl = Votes.keys("", 500);
+      } else if (pass === 1) {
+        keysNl = Votes.keys("", 1000);
+      } else if (pass === 2) {
+        keysNl = Votes.keys("", 1500);
+      } else if (pass === 3) {
+        keysNl = Votes.keys("", 2000);
+      } else if (pass === 4) {
+        keysNl = Votes.keys("", 2500);
+      } else if (pass === 5) {
+        keysNl = Votes.keys("", 3000);
+      } else if (pass === 6) {
+        keysNl = Votes.keys("", 3500);
+      } else {
+        keysNl = Votes.keys("", 4000);
+      }
+      if (keysNl.length === 0) {
+        break;
+      }
+      const count = strSplitCount(keysNl, "\n");
+      const endIdx = count < 500 ? count : 500;
+      const fullEnd = endIdx - (endIdx % 4);
+      for (let i = 0; i < fullEnd; i = i + 4) {
+        Votes.delete(strSplitAt(keysNl, "\n", i));
+        Votes.delete(strSplitAt(keysNl, "\n", i + 1));
+        Votes.delete(strSplitAt(keysNl, "\n", i + 2));
+        Votes.delete(strSplitAt(keysNl, "\n", i + 3));
+      }
+      for (let r = fullEnd; r < endIdx; r++) {
+        Votes.delete(strSplitAt(keysNl, "\n", r));
+      }
+      removed = removed + endIdx;
+      if (count < 500) {
+        break;
       }
     }
     return removed;
@@ -889,6 +1146,7 @@ export const logVisit = defineHandler(
     maxFuel: 50_000,
     params: [
       { name: "callerDid", kind: "utf8", systemBinding: "callerDid" },
+      { name: "spaceDid", kind: "utf8", systemBinding: "spaceDid" },
       { name: "nowMs", kind: "i64", systemBinding: "nowMs" },
       { name: "tzOffsetMin", kind: "i64", systemBinding: "tzOffsetMin" },
       { name: "optionId", kind: "utf8" },
@@ -896,7 +1154,7 @@ export const logVisit = defineHandler(
     ],
     returnType: "utf8",
   },
-  ({ callerDid, nowMs, tzOffsetMin, optionId, wentAt }) => {
+  ({ callerDid, spaceDid, nowMs, tzOffsetMin, optionId, wentAt }) => {
     requireHost(callerDid);
     assert(
       Options.has(optionId),
@@ -905,7 +1163,7 @@ export const logVisit = defineHandler(
     );
     const opt = Options.get(optionId);
     const seq = nextCounter("nextVisitSeq");
-    const historyId = "visit-" + i64ToUtf8(seq);
+    const historyId = capHandleId(mintCap(spaceDid, "lunch-visit", "read"));
     const today = formatCivilDayKey(nowMs, tzOffsetMin);
 
     let visitDate = today;
@@ -916,44 +1174,102 @@ export const logVisit = defineHandler(
       }
     }
 
-    const keysNl = Votes.keys("", 2000);
-    const count = strSplitCount(keysNl, "\n");
+    const optionSuffix = ":" + optionId;
     let idx = 0;
     let votesSummary = "";
-    for (let i = 0; i < count; i++) {
-      const vk = strSplitAt(keysNl, "\n", i);
-      if (vk.length > 0 && Votes.has(vk)) {
-        const v = Votes.get(vk);
-        if (
-          v.optionId === optionId &&
-          formatCivilDayKey(v.castAt, tzOffsetMin) === today
-        ) {
-          const hvId = historyId + ":" + i64ToUtf8(idx);
-          HistoryVotes.set(hvId, {
-            id: hvId,
-            historyId,
-            title: opt.title,
-            voterDid: v.profileDid,
-            voteType: v.voteType,
-          });
-          idx = idx + 1;
+    let prevCount = 0;
+    for (let pass = 0; pass < 8; pass++) {
+      let keysNl = "";
+      if (pass === 0) {
+        keysNl = Votes.keys("", 500);
+      } else if (pass === 1) {
+        keysNl = Votes.keys("", 1000);
+      } else if (pass === 2) {
+        keysNl = Votes.keys("", 1500);
+      } else if (pass === 3) {
+        keysNl = Votes.keys("", 2000);
+      } else if (pass === 4) {
+        keysNl = Votes.keys("", 2500);
+      } else if (pass === 5) {
+        keysNl = Votes.keys("", 3000);
+      } else if (pass === 6) {
+        keysNl = Votes.keys("", 3500);
+      } else {
+        keysNl = Votes.keys("", 4000);
+      }
+      if (keysNl.length === 0) {
+        break;
+      }
+      const count = strSplitCount(keysNl, "\n");
+      if (count <= prevCount) {
+        break;
+      }
+      let remaining = keysNl;
+      let lineBase = 0;
+      for (let m = 0; m < 500; m++) {
+        const pos = remaining.indexOf(optionSuffix);
+        if (pos < 0) {
+          break;
+        }
+        const prefixBeforePos = remaining.slice(0, pos);
+        const segs = strSplitCount(prefixBeforePos, "\n");
+        const matchedLineIdx = lineBase + segs - 1;
+        const lineHead = strSplitAt(prefixBeforePos, "\n", segs - 1);
+        const tail = remaining.slice(pos);
+        const nlAfter = tail.indexOf("\n");
+        let lineFromPos = tail;
+        if (nlAfter >= 0) {
+          lineFromPos = tail.slice(0, nlAfter);
+          remaining = tail.slice(nlAfter + 1);
+          lineBase = matchedLineIdx + 1;
+        } else {
+          remaining = "";
+          lineBase = matchedLineIdx + 1;
+        }
+        if (matchedLineIdx >= prevCount) {
+          const vk = lineHead + lineFromPos;
+          if (voteKeyMatchesOption(vk, optionId) && Votes.has(vk)) {
+            const v = Votes.get(vk);
+            if (
+              v.optionId === optionId &&
+              formatCivilDayKey(v.castAt, tzOffsetMin) === today
+            ) {
+              const hvId = historyId + ":" + i64ToUtf8(idx);
+              HistoryVotes.set(hvId, {
+                id: hvId,
+                historyId,
+                optionId,
+                title: opt.title,
+                voterDid: v.profileDid,
+                voteType: v.voteType,
+              });
+              idx = idx + 1;
 
-          const voterName = WishedProfiles.has(v.profileDid)
-            ? WishedProfiles.get(v.profileDid).name
-            : Users.has(v.profileDid)
-            ? Users.get(v.profileDid).name
-            : v.profileDid;
-          const icon = v.voteType === "green"
-            ? "🟢"
-            : v.voteType === "yellow"
-            ? "🟡"
-            : "🔴";
-          const chip = icon + " " + voterName;
-          votesSummary = votesSummary.length > 0
-            ? votesSummary + " · " + chip
-            : chip;
+              const voterName = WishedProfiles.has(v.profileDid)
+                ? WishedProfiles.get(v.profileDid).name
+                : Users.has(v.profileDid)
+                ? Users.get(v.profileDid).name
+                : v.profileDid;
+              const icon = v.voteType === "green"
+                ? "🟢"
+                : v.voteType === "yellow"
+                ? "🟡"
+                : "🔴";
+              const chip = icon + " " + voterName;
+              votesSummary = votesSummary.length > 0
+                ? votesSummary + " · " + chip
+                : chip;
+            }
+          }
+        }
+        if (remaining.length === 0) {
+          break;
         }
       }
+      if (count - prevCount < 500) {
+        break;
+      }
+      prevCount = count;
     }
     if (votesSummary.length === 0) {
       votesSummary = "No votes cast";
@@ -985,12 +1301,32 @@ export const removeHistoryEntry = defineHandler(
   ({ callerDid, historyId }) => {
     requireHost(callerDid);
     History.delete(historyId);
-    const hvKeysNl = HistoryVotes.keys(historyId + ":", 500);
-    const hvCount = strSplitCount(hvKeysNl, "\n");
-    for (let i = 0; i < hvCount; i++) {
-      const hvk = strSplitAt(hvKeysNl, "\n", i);
-      if (hvk.length > 0) {
-        HistoryVotes.delete(hvk);
+    const prefix = historyId + ":";
+    for (let pass = 0; pass < 6; pass++) {
+      let hvKeysNl = "";
+      if (pass === 0) {
+        hvKeysNl = HistoryVotes.keys(prefix, 500);
+      } else if (pass === 1) {
+        hvKeysNl = HistoryVotes.keys(prefix, 1000);
+      } else if (pass === 2) {
+        hvKeysNl = HistoryVotes.keys(prefix, 1500);
+      } else if (pass === 3) {
+        hvKeysNl = HistoryVotes.keys(prefix, 2000);
+      } else if (pass === 4) {
+        hvKeysNl = HistoryVotes.keys(prefix, 2500);
+      } else {
+        hvKeysNl = HistoryVotes.keys(prefix, 3000);
+      }
+      if (hvKeysNl.length === 0) {
+        break;
+      }
+      const hvCount = strSplitCount(hvKeysNl, "\n");
+      const endIdx = hvCount < 500 ? hvCount : 500;
+      for (let i = 0; i < endIdx; i++) {
+        HistoryVotes.delete(strSplitAt(hvKeysNl, "\n", i));
+      }
+      if (hvCount < 500) {
+        break;
       }
     }
     return true;
@@ -1009,22 +1345,70 @@ export const clearHistory = defineHandler(
   },
   ({ callerDid }) => {
     requireHost(callerDid);
-    const hKeysNl = History.keys("", 2000);
-    const hCount = strSplitCount(hKeysNl, "\n");
     let removed = 0;
-    for (let i = 0; i < hCount; i++) {
-      const hk = strSplitAt(hKeysNl, "\n", i);
-      if (hk.length > 0) {
-        History.delete(hk);
-        removed = removed + 1;
+    for (let pass = 0; pass < 5; pass++) {
+      let hKeysNl = "";
+      if (pass === 0) {
+        hKeysNl = History.keys("", 500);
+      } else if (pass === 1) {
+        hKeysNl = History.keys("", 1000);
+      } else if (pass === 2) {
+        hKeysNl = History.keys("", 1500);
+      } else if (pass === 3) {
+        hKeysNl = History.keys("", 2000);
+      } else {
+        hKeysNl = History.keys("", 2500);
+      }
+      if (hKeysNl.length === 0) {
+        break;
+      }
+      const hCount = strSplitCount(hKeysNl, "\n");
+      const hEnd = hCount < 500 ? hCount : 500;
+      const hFullEnd = hEnd - (hEnd % 4);
+      for (let i = 0; i < hFullEnd; i = i + 4) {
+        History.delete(strSplitAt(hKeysNl, "\n", i));
+        History.delete(strSplitAt(hKeysNl, "\n", i + 1));
+        History.delete(strSplitAt(hKeysNl, "\n", i + 2));
+        History.delete(strSplitAt(hKeysNl, "\n", i + 3));
+      }
+      for (let r = hFullEnd; r < hEnd; r++) {
+        History.delete(strSplitAt(hKeysNl, "\n", r));
+      }
+      removed = removed + hEnd;
+      if (hCount < 500) {
+        break;
       }
     }
-    const hvKeysNl = HistoryVotes.keys("", 5000);
-    const hvCount = strSplitCount(hvKeysNl, "\n");
-    for (let j = 0; j < hvCount; j++) {
-      const hvk = strSplitAt(hvKeysNl, "\n", j);
-      if (hvk.length > 0) {
-        HistoryVotes.delete(hvk);
+    for (let pass = 0; pass < 5; pass++) {
+      let hvKeysNl = "";
+      if (pass === 0) {
+        hvKeysNl = HistoryVotes.keys("", 500);
+      } else if (pass === 1) {
+        hvKeysNl = HistoryVotes.keys("", 1000);
+      } else if (pass === 2) {
+        hvKeysNl = HistoryVotes.keys("", 1500);
+      } else if (pass === 3) {
+        hvKeysNl = HistoryVotes.keys("", 2000);
+      } else {
+        hvKeysNl = HistoryVotes.keys("", 2500);
+      }
+      if (hvKeysNl.length === 0) {
+        break;
+      }
+      const hvCount = strSplitCount(hvKeysNl, "\n");
+      const hvEnd = hvCount < 500 ? hvCount : 500;
+      const hvFullEnd = hvEnd - (hvEnd % 4);
+      for (let j = 0; j < hvFullEnd; j = j + 4) {
+        HistoryVotes.delete(strSplitAt(hvKeysNl, "\n", j));
+        HistoryVotes.delete(strSplitAt(hvKeysNl, "\n", j + 1));
+        HistoryVotes.delete(strSplitAt(hvKeysNl, "\n", j + 2));
+        HistoryVotes.delete(strSplitAt(hvKeysNl, "\n", j + 3));
+      }
+      for (let r = hvFullEnd; r < hvEnd; r++) {
+        HistoryVotes.delete(strSplitAt(hvKeysNl, "\n", r));
+      }
+      if (hvCount < 500) {
+        break;
       }
     }
     return removed;
@@ -1036,287 +1420,305 @@ export default pattern(() => {
   return {
     [NAME]: "Where should we eat?",
     [UI]: (
-      <div className="cf-screen" data-ui-pattern={LUNCH_POLL_SURFACE}>
-        <div className="cf-stack">
-          <div className="cf-card">
-            <div className="cf-stack">
-              <div className="cf-row cf-row-between">
-                <h1>🍽️ Where should we eat?</h1>
-                <cf-each view={pollStatusView} key="key">
-                  {(st: ViewRow<typeof pollStatusView>) => (
-                    <span className="cf-pill">
-                      Today: {st.todayDate}
-                    </span>
-                  )}
-                </cf-each>
-              </div>
-              <cf-each
-                view={pollWinnerView}
-                key="id"
-                empty={
-                  <div className="cf-banner cf-banner-muted">
-                    No votes cast today yet — tap 🟢, 🟡, or 🔴 on any spot
-                    below!
-                  </div>
-                }
-              >
-                {(w: ViewRow<typeof pollWinnerView>) => (
-                  <div className="cf-banner cf-banner-success">
-                    <strong>🏆 Today's pick: {w.title}</strong>
-                    <span>
-                      {" "}
-                      — 🟢 {w.greens} · 🟡 {w.yellows} · 🔴 {w.reds}
-                    </span>
-                  </div>
-                )}
-              </cf-each>
-            </div>
-          </div>
-
-          <div className="cf-card">
-            <div className="cf-stack">
-              <div className="cf-row cf-row-between">
-                <h3>Participants ({viewCount(participantsView)})</h3>
-                <div className="cf-row">
-                  <button
-                    type="button"
-                    className="cf-btn cf-btn-primary cf-btn-sm"
-                    onClick={joinPoll({})}
-                  >
-                    Join Poll
-                  </button>
-                  <button
-                    type="button"
-                    className="cf-btn cf-btn-sm"
-                    onClick={claimHost({})}
-                  >
-                    Claim Host
-                  </button>
-                </div>
-              </div>
-              <div className="cf-row">
+      <cf-theme>
+        <cf-screen data-ui-pattern={LUNCH_POLL_SURFACE}>
+          <cf-vstack>
+            <cf-card>
+              <cf-vstack>
+                <cf-hstack className="cf-row-between">
+                  <h1>🍽️ Where should we eat?</h1>
+                  <cf-each view={pollStatusView} key="key">
+                    {(st: ViewRow<typeof pollStatusView>) => (
+                      <span className="cf-pill">
+                        Today: {st.todayDate}
+                      </span>
+                    )}
+                  </cf-each>
+                </cf-hstack>
                 <cf-each
-                  view={participantsView}
-                  key="profileDid"
+                  view={pollWinnerView}
+                  key="id"
                   empty={
-                    <span className="cf-muted">
-                      No participants joined yet — create a #profile and join!
-                    </span>
+                    <div className="cf-banner cf-banner-muted">
+                      No votes cast today yet — tap 🟢, 🟡, or 🔴 on any spot
+                      below!
+                    </div>
                   }
                 >
-                  {(p: ViewRow<typeof participantsView>) => (
-                    <span className="cf-pill">
-                      {p.avatar ? `${p.avatar} ` : `${p.initials} `}
-                      {p.name}
-                      {p.isHost ? " 👑" : ""}
-                    </span>
+                  {(w: ViewRow<typeof pollWinnerView>) => (
+                    <div className="cf-banner cf-banner-success">
+                      <strong>🏆 Today's pick: {w.title}</strong>
+                      <span>
+                        {" "}
+                        — 🟢 {w.greens} · 🟡 {w.yellows} · 🔴 {w.reds}
+                      </span>
+                    </div>
                   )}
                 </cf-each>
-              </div>
-            </div>
-          </div>
+              </cf-vstack>
+            </cf-card>
 
-          <div className="cf-card">
-            <div className="cf-stack">
-              <div className="cf-row cf-row-between">
-                <h3>Lunch Spots ({viewCount(rankedOptionsView)})</h3>
-              </div>
-              <cf-each
-                view={rankedOptionsView}
-                key="id"
-                empty={
-                  <p className="cf-muted">
-                    No lunch spots added yet — the host can add options below.
-                  </p>
-                }
-              >
-                {(opt: ViewRow<typeof rankedOptionsView>) => (
-                  <div className="cf-card">
-                    <div className="cf-stack">
-                      <div className="cf-row cf-row-between">
-                        <div className="cf-stack">
-                          <div className="cf-row">
-                            <strong>{opt.title}</strong>
-                            <span className="cf-muted">
-                              added by {opt.addedByName}
-                            </span>
-                          </div>
-                          {opt.voterChips && (
-                            <span className="cf-muted">{opt.voterChips}</span>
-                          )}
-                        </div>
-                        <div className="cf-row">
-                          <button
-                            type="button"
-                            className={opt.viewerVote === "green"
-                              ? "cf-btn cf-btn-primary cf-btn-sm"
-                              : "cf-btn cf-btn-sm"}
-                            onClick={castVote({
-                              optionId: opt.id,
-                              voteType: "green",
-                            })}
-                          >
-                            🟢 {opt.greens}
-                          </button>
-                          <button
-                            type="button"
-                            className={opt.viewerVote === "yellow"
-                              ? "cf-btn cf-btn-primary cf-btn-sm"
-                              : "cf-btn cf-btn-sm"}
-                            onClick={castVote({
-                              optionId: opt.id,
-                              voteType: "yellow",
-                            })}
-                          >
-                            🟡 {opt.yellows}
-                          </button>
-                          <button
-                            type="button"
-                            className={opt.viewerVote === "red"
-                              ? "cf-btn cf-btn-primary cf-btn-sm"
-                              : "cf-btn cf-btn-sm"}
-                            onClick={castVote({
-                              optionId: opt.id,
-                              voteType: "red",
-                            })}
-                          >
-                            🔴 {opt.reds}
-                          </button>
-                        </div>
-                      </div>
-                      {opt.isHostViewer && (
-                        <div className="cf-row">
-                          <button
-                            type="button"
-                            className="cf-btn cf-btn-sm"
-                            onClick={logVisit({ optionId: opt.id })}
-                          >
-                            ✓ we went here
-                          </button>
-                          <button
-                            type="button"
-                            className="cf-btn cf-btn-sm"
-                            onClick={removeOption({ optionId: opt.id })}
-                          >
-                            remove
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </cf-each>
+            <cf-card>
+              <cf-vstack>
+                <cf-hstack className="cf-row-between">
+                  <h3>Participants ({viewCount(participantsView)})</h3>
+                  <cf-hstack>
+                    <cf-button
+                      color="primary"
+                      variant="solid"
+                      size="sm"
+                      onClick={joinPoll({})}
+                    >
+                      Join Poll
+                    </cf-button>
+                    <cf-button
+                      color="neutral"
+                      variant="outline"
+                      size="sm"
+                      onClick={claimHost({})}
+                    >
+                      Claim Host
+                    </cf-button>
+                  </cf-hstack>
+                </cf-hstack>
+                <cf-hstack>
+                  <cf-each
+                    view={participantsView}
+                    key="profileDid"
+                    empty={
+                      <span className="cf-muted">
+                        No participants joined yet — create a #profile and join!
+                      </span>
+                    }
+                  >
+                    {(p: ViewRow<typeof participantsView>) => (
+                      <span className="cf-pill">
+                        {p.avatar ? `${p.avatar} ` : `${p.initials} `}
+                        {p.name}
+                        {p.isHost ? " 👑" : ""}
+                      </span>
+                    )}
+                  </cf-each>
+                </cf-hstack>
+              </cf-vstack>
+            </cf-card>
 
-              <cf-each view={pollStatusView} key="key">
-                {(st: ViewRow<typeof pollStatusView>) =>
-                  st.isAdmin && (
-                    <div className="cf-row">
-                      <input
-                        className="cf-input"
-                        placeholder="Add a lunch spot (e.g. Ramen Nagi)"
-                        value={uiState("newOptionTitle")}
-                        onChange={bindUiState("newOptionTitle")}
-                      />
-                      <button
-                        type="button"
-                        className="cf-btn cf-btn-primary"
-                        onClick={addOption(
-                          { title: uiState("newOptionTitle") },
-                          { clearUiState: ["newOptionTitle"] },
+            <cf-card>
+              <cf-vstack>
+                <cf-hstack className="cf-row-between">
+                  <h3>Lunch Spots ({viewCount(rankedOptionsView)})</h3>
+                </cf-hstack>
+                <cf-each
+                  view={optionsListView}
+                  key="id"
+                  empty={
+                    <p className="cf-muted">
+                      No lunch spots added yet — the host can add options below.
+                    </p>
+                  }
+                >
+                  {(opt: ViewRow<typeof optionsListView>) => (
+                    <cf-card>
+                      <cf-vstack>
+                        <cf-hstack className="cf-row-between">
+                          <cf-vstack>
+                            <cf-hstack>
+                              <strong>{opt.title}</strong>
+                              <span className="cf-muted">
+                                added by {opt.addedByName}
+                              </span>
+                            </cf-hstack>
+                            {opt.voterChips && (
+                              <span className="cf-muted">{opt.voterChips}</span>
+                            )}
+                          </cf-vstack>
+                          <cf-hstack>
+                            <cf-button
+                              size="sm"
+                              color={opt.viewerVote === "green"
+                                ? "primary"
+                                : "neutral"}
+                              variant={opt.viewerVote === "green"
+                                ? "solid"
+                                : "outline"}
+                              onClick={castVote({
+                                optionId: opt.id,
+                                voteType: "green",
+                              })}
+                            >
+                              🟢 {opt.greens}
+                            </cf-button>
+                            <cf-button
+                              size="sm"
+                              color={opt.viewerVote === "yellow"
+                                ? "primary"
+                                : "neutral"}
+                              variant={opt.viewerVote === "yellow"
+                                ? "solid"
+                                : "outline"}
+                              onClick={castVote({
+                                optionId: opt.id,
+                                voteType: "yellow",
+                              })}
+                            >
+                              🟡 {opt.yellows}
+                            </cf-button>
+                            <cf-button
+                              size="sm"
+                              color={opt.viewerVote === "red"
+                                ? "danger"
+                                : "neutral"}
+                              variant={opt.viewerVote === "red"
+                                ? "solid"
+                                : "outline"}
+                              onClick={castVote({
+                                optionId: opt.id,
+                                voteType: "red",
+                              })}
+                            >
+                              🔴 {opt.reds}
+                            </cf-button>
+                          </cf-hstack>
+                        </cf-hstack>
+                        {opt.isHostViewer && (
+                          <cf-hstack>
+                            <cf-button
+                              size="sm"
+                              color="neutral"
+                              variant="outline"
+                              onClick={logVisit({ optionId: opt.id })}
+                            >
+                              ✓ we went here
+                            </cf-button>
+                            <cf-button
+                              size="sm"
+                              color="danger"
+                              variant="ghost"
+                              onClick={removeOption({ optionId: opt.id })}
+                            >
+                              remove
+                            </cf-button>
+                          </cf-hstack>
                         )}
-                      >
-                        Add Spot
-                      </button>
-                      <button
-                        type="button"
-                        className="cf-btn"
-                        onClick={resetVotes({})}
-                      >
-                        Reset Votes
-                      </button>
-                    </div>
+                      </cf-vstack>
+                    </cf-card>
                   )}
-              </cf-each>
-            </div>
-          </div>
+                </cf-each>
 
-          <div className="cf-card">
-            <div className="cf-stack">
-              <div className="cf-row cf-row-between">
-                <h3>Recently eaten ({viewCount(recentHistoryView)})</h3>
                 <cf-each view={pollStatusView} key="key">
                   {(st: ViewRow<typeof pollStatusView>) =>
-                    st.isAdmin && viewCount(recentHistoryView) > 0 && (
-                      <button
-                        type="button"
-                        className="cf-btn cf-btn-sm"
-                        onClick={clearHistory({})}
-                      >
-                        Clear History
-                      </button>
+                    st.isAdmin && (
+                      <cf-hstack>
+                        <cf-input
+                          placeholder="Add a lunch spot (e.g. Ramen Nagi)"
+                          value={uiState("newOptionTitle")}
+                          oncf-input={bindUiState("newOptionTitle")}
+                        />
+                        <cf-button
+                          color="primary"
+                          variant="solid"
+                          onClick={addOption(
+                            { title: uiState("newOptionTitle") },
+                            { clearUiState: ["newOptionTitle"] },
+                          )}
+                        >
+                          Add Spot
+                        </cf-button>
+                        <cf-button
+                          color="neutral"
+                          variant="outline"
+                          onClick={resetVotes({})}
+                        >
+                          Reset Votes
+                        </cf-button>
+                      </cf-hstack>
                     )}
                 </cf-each>
-              </div>
-              <cf-each
-                view={recentHistoryView}
-                key="id"
-                empty={<p className="cf-muted">No visits logged yet.</p>}
-              >
-                {(visit: ViewRow<typeof recentHistoryView>) => (
-                  <div className="cf-row cf-row-between">
-                    <div className="cf-stack">
-                      <div className="cf-row">
-                        <strong>{visit.title}</strong>
-                        <span className="cf-pill">{visit.wentAt}</span>
-                      </div>
-                      <span className="cf-muted">{visit.votesSummary}</span>
-                    </div>
-                    {visit.isHostViewer && (
-                      <button
-                        type="button"
-                        className="cf-btn cf-btn-sm"
-                        onClick={removeHistoryEntry({ historyId: visit.id })}
-                      >
-                        remove
-                      </button>
-                    )}
-                  </div>
-                )}
-              </cf-each>
-            </div>
-          </div>
+              </cf-vstack>
+            </cf-card>
 
-          <div className="cf-card">
-            <div className="cf-stack">
-              <h3>Lunch stats ({viewCount(lunchStatsView)})</h3>
-              <cf-each
-                view={lunchStatsView}
-                key="title"
-                empty={
-                  <p className="cf-muted">
-                    Log a visit to see favorite lunch spot stats!
-                  </p>
-                }
-              >
-                {(stat: ViewRow<typeof lunchStatsView>) => (
-                  <div className="cf-row cf-row-between">
-                    <div className="cf-row">
-                      <strong>{stat.title}</strong>
-                      <span className="cf-pill">{stat.visits} visits</span>
-                    </div>
-                    <span className="cf-muted">
-                      🟢 {stat.greens} · 🟡 {stat.yellows} · 🔴 {stat.reds}{" "}
-                      · last {stat.lastWentAt}
-                    </span>
-                  </div>
-                )}
-              </cf-each>
-            </div>
-          </div>
-        </div>
-      </div>
+            <cf-card>
+              <cf-vstack>
+                <cf-hstack className="cf-row-between">
+                  <h3>Recently eaten ({viewCount(recentHistoryView)})</h3>
+                  <cf-each view={pollStatusView} key="key">
+                    {(st: ViewRow<typeof pollStatusView>) =>
+                      st.isAdmin && viewCount(recentHistoryView) > 0 && (
+                        <cf-button
+                          size="sm"
+                          color="danger"
+                          variant="ghost"
+                          onClick={clearHistory({})}
+                        >
+                          Clear History
+                        </cf-button>
+                      )}
+                  </cf-each>
+                </cf-hstack>
+                <cf-each
+                  view={recentHistoryView}
+                  key="id"
+                  empty={<p className="cf-muted">No visits logged yet.</p>}
+                >
+                  {(visit: ViewRow<typeof recentHistoryView>) => (
+                    <cf-hstack className="cf-row-between">
+                      <cf-vstack>
+                        <cf-hstack>
+                          <strong>{visit.title}</strong>
+                          <span className="cf-pill">{visit.wentAt}</span>
+                        </cf-hstack>
+                        <span className="cf-muted">{visit.votesSummary}</span>
+                      </cf-vstack>
+                      {visit.isHostViewer && (
+                        <cf-button
+                          size="sm"
+                          color="danger"
+                          variant="ghost"
+                          onClick={removeHistoryEntry({ historyId: visit.id })}
+                        >
+                          remove
+                        </cf-button>
+                      )}
+                    </cf-hstack>
+                  )}
+                </cf-each>
+              </cf-vstack>
+            </cf-card>
+
+            <cf-card>
+              <cf-vstack>
+                <h3>Lunch stats ({viewCount(lunchStatsView)})</h3>
+                <cf-each
+                  view={lunchStatsView}
+                  key="optionId"
+                  empty={
+                    <p className="cf-muted">
+                      Log a visit to see favorite lunch spot stats!
+                    </p>
+                  }
+                >
+                  {(stat: ViewRow<typeof lunchStatsView>) => (
+                    <cf-hstack className="cf-row-between">
+                      <cf-hstack>
+                        <strong>{stat.title}</strong>
+                        <span className="cf-pill">{stat.visits} visits</span>
+                      </cf-hstack>
+                      <span className="cf-muted">
+                        🟢 {stat.greens} · 🟡 {stat.yellows} · 🔴 {stat.reds}
+                        {" "}
+                        · last {stat.lastWentAt}
+                      </span>
+                    </cf-hstack>
+                  )}
+                </cf-each>
+              </cf-vstack>
+            </cf-card>
+          </cf-vstack>
+        </cf-screen>
+      </cf-theme>
     ),
     participantsView,
+    optionsListView,
     rankedOptionsView,
     pollWinnerView,
     recentHistoryView,

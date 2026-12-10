@@ -1,9 +1,7 @@
 # Compiled relational runtime
 
-**Status:** architecture, latency contract, and reference substrate
-(`@commonfabric/compiled-runtime` under `runtime/compiled-runtime/`, validated in
-[the December 2026 validation record](../history/development/performance/2026-12-09-compiled-relational-runtime-validation.md)).
-Companion visual walkthrough:
+**Status:** forward-looking architecture and latency contract. Companion visual
+walkthrough:
 [`compiled-relational-runtime-explainer.html`](compiled-relational-runtime-explainer.html).
 
 Common Fabric executes agent-authored reactive multiplayer programs
@@ -104,7 +102,7 @@ attestation**.
    (ACLs, grants, nullifiers, post-send `seq' > seq` egress with *then/now*
    intervals, `2f+1` witness quorum anti-rollback) from **Per-Branch
    `DeclaredPolicyRatchet` & `WriteAuthBindings`** across delta-overlay
-   branches, keeping Multiplayer User Undo distinct from §8.12.10 Owner Space
+   branches, keeping Multiplayer User Undo distinct from Owner Space
    Recovery.
 
 ---
@@ -231,39 +229,6 @@ misses these budgets by `20×–1,000×`:
 | `Topics` board (`217`-topic CLI survey; historical list-board seed `100` items; cold park wake) | `3.5–5.1 s` (`24.7 MB`, `20,039` docs); `274 s` & `2.6 GB` (list board); `21.9–22.8 s` wake | `57 KB`/topic metadata & persisted `computed:` rows ([CLI board cost](../history/development/performance/2026-09-cf-cli-topics-board-cost.md), [write storm](../history/development/performance/2026-10-07-topics-space-write-storm.md)). Newer `main` (`93e7cf5ed0`) indexes membership in SQL (`LIMIT 50`) and serves as the live Phase 0 control. |
 | `Weaver` `93`-space family root (`cell:get` / `cell:getCfcLabel`) | `4.2–6.3 s` p50 / `22.8–36.5 s` p90 / `301 s` max | Handler takes `3–8 ms`, waiting behind `5–76 s` synchronous stalls on one serial worker holding `93` spaces ([Weaver label reads](../history/development/performance/2026-10-18-weaver-family-root-label-reads.md)). |
 
-#### Measured heap, WebAssembly linear memory, and SQLite disk footprint (`runHeapProfileSlice`)
-
-Measured on Apple M5 Max (`Deno 2.9.8 --v8-flags=--expose-gc`, double full
-mark-sweep-compact GC around every phase):
-
-| Subsystem / scale (`K = 50` viewport) | Measured (`@commonfabric/compiled-runtime`) | `main` baseline / budget comparison |
-| --- | --- | --- |
-| Shared `compiled_runtime_core.wasm` binary & steady-state linear memory arena | `126.56 KiB` (`129,597 B`) binary; `1,152 KiB` (`1.125 MiB`) arena; **`0 B` growth** across `10,000` handler calls; `10.08 KiB` V8 wrapper | `< 128 KiB` binary budget; `0` per-call arena leaks |
-| Client `RebaseableOptimisticClient` (`K = 50` confirmed rows + `4` pending intents) | `8.35 KiB` (`N=100`) → **`5.88 KiB` (`N=1,000`)** → **`5.89 KiB` (`N=10,000`)** | **`O(K)` invariant** (`1 B` delta across `1,000 → 10,000` rows) |
-| Server checkpoint-woken `HOT`/`PARKED` space (`max(4K, 256)` bounded `mat` checkpoint) | **`578.3 KiB` (`N=100`)** → **`475.4 KiB` (`N=1,000`)** → **`506.5 KiB` (`N=10,000`)** (`79.5 KiB` checkpoint) | **`O(K)` invariant** (`~0.49 MiB` server heap at `N = 10,000`) |
-| Server full unpruned `HOT` `mat` (all `N` decoded rows cached in `scan` + `top_k` `Map`s) | `440.0 KiB` (`N=100`) → `1.35 MiB` (`N=1,000`) → `13.17 MiB` (`N=10,000`, `~1.35 KiB`/row) | Dropped to `10.10 KiB` on `parkCold()` and `506.5 KiB` on checkpoint wake |
-| On-disk SQLite footprint (`.sqlite` + `-wal`, `0` `computed:` / `[UI]` VDOM docs) | `188.0 KiB` (`N=100`) → `1.02 MiB` (`N=1,000`) → **`8.98 MiB` (`N=10,000`, `~941 B`/row)** | vs. `24.7 MB` (`20,039` docs) for `217` topics on `main` |
-| `217`-topic CLI summary survey & `1,000`-row `Cold` one-shot pull | **`20.35 KiB` wire** (`151.4 KiB` V8 payload); `Cold` pull writes **`0` WAL records** (`0` retained `mat`) | **`1,213×` smaller wire** than `24.7 MB` on `main` |
-| `SplitCfcEngine` across `10,000` labeled rows (`16` CNF classes, `32` integrity chains, boundary ceilings separated) | **`308.3 KiB` (`315,712 B`)** total retained V8 heap (**`31.57 B`/row** incl. `80 KB` `Uint32Array` columns) | Replaces `10,000` per-cell un-interned JSON label trees |
-| `LunchPoll` `100`-vote concurrent recast burst (`N = 10,000` votes + `3` active viewers) | `35.55 MiB` pre → `48.57 MiB` peak → **`35.45 MiB` post-GC (`0 B` net leak)**; **`247.4 MiB` process RSS** | vs. **`2.69 GiB` (`2,888 MB`) RSS** on `main` (`11.1×` lower RSS) |
-| `100`-space co-hosted `CoHostedActorPool` (`3,200` summary rows across `100` SQLite spaces) | **`1,010.0 KiB` total `COLD` (`10.10 KiB`/space, `0` FDs)**; **`5.48 MiB` total `WARM` (`56.1 KiB`/space)** | Supports thousands of parked spaces per worker GB |
-
-#### Measured self-contained pure-`.tsx` application benchmarks (`runFaithfulPatternsBenchmark`, zero host app code)
-
-Measured on Apple M5 Max (`7` warm samples per operation, SQLite WAL on disk,
-`strictWasmIsolation: true`, mechanically enforced by
-`runtime/compiled-runtime/test/purity-gate.test.ts` with zero use-case-specific
-code in `rust/`, `src/`, `demo/server.ts`, or `demo/ui-html.ts`):
-
-| Pure `.tsx` workload (`SpaceHost` + Safe-Rust `.wasm` + `DemandIvmEngine`) | Measured median | Scaling & isolation invariant |
-| --- | --- | --- |
-| Ahead-of-time compile + `.wasm` `PlanVerifier` across all `6` `.tsx` modules (`276.1 KB` source) | **`111.9–137.6 ms` compile**; **`15.2–18.2 ms` verify** | `117` `.wasm`-verified `TypedSsaFunction`s (`15` `profile-home`, `23` `topics`, `5` `topic-detail`, `21` `lunch-poll`, `8` `fabrichat-manager`, `45` `fabrichat-room`), **`0` `LegacyCompartmentNode`s** |
-| `Topics` `K = 50` active board open (`250 → 1,257` synthetic & `4,222 → 5,229` local board) | **`0.241 ms` (`4,222` topics) → `0.156 ms` (`5,229` topics)** (`0.253 → 0.174 ms` synthetic) | Strictly **`O(K)` history-invariant** across `+1,000` older archived topics (`13,161` comments, `3,861` links, `4,529` crossrefs) |
-| `Topics` detail open (`top/45`, `59` comments + `11` links) & `top/42` inbound hub backlinks | **`326–333 µs` detail** (`132–154 µs` cached); **`39.4–46.2 µs` backlinks** | CFC §8.17 `fail` refuses non-`team-eng` viewer on mixed strata; `cleared` filters and emits `SkipAuditRecord` |
-| `Topics` live `.wasm` `submitTopic` (`top/251` / `top/4223` + Thompson NFA `@top/N` mentions + WAL) | **`1.08 ms`** (`250`-topic DB) / **`3.15 ms`** (`4,222`-topic `417 MiB` SQLite WAL) | Unforgeable `callerDid` / `spaceDid` / `nowMs` / `nowIso` `systemBindings` + cross-space `WishedProfiles` check |
-| `Cozy Lunch Poll` single `.wasm` `castVote`, `10×10 = 100` vote burst, & `10,000`-vote civil-day rollover | **`0.431 ms` vote**; **`45.6–59.4 ms` `100`-vote burst** (`0.436–0.529 ms`/vote); **`0.586 ms` `10k` rollover** | **`195×–254×` faster** than `11.6 s` on `main`; 100% `GraphIr` tallying, ranking, winner derivation, and `.wasm` Hinnant `civil_from_days` (**`0` WAL writes** on midnight rollover) |
-| `FabriChat` `K = 50` room open (`N = 100` vs `N = 10,000` msgs) & `ProfileHome` `.uhot` `Inbox` | **`0.325–0.496 ms` @ `10,000` msgs** (vs. `0.455–0.674 ms` @ `100` msgs) | Narrow-waist `topK(50)` + `O(1)` `tupleResolver` before 5-way `leftJoin`; `.wasm` Unicode grapheme + `Extended_Pictographic` single-emoji check |
-
 ```mermaid
 flowchart TD
   SRC["Legal TypeScript + JSX (pattern / computed / handler + Relation / Statement / Rule)"] --> COMP["Untrusted AOT Compiler (oxc_parser + warm tsgo, <15 ms)"]
@@ -296,19 +261,17 @@ functions run faster—pattern code is already `< 3%` of CPU. It speeds up Commo
 Fabric by letting the runtime know **every relation schema, dependency edge,
 view template, and CFC label derivation without executing JavaScript**.
 
-An automated AST lowering census (`runPatternCorpusCensus`) across `289`
-non-test pattern modules (`2,114` callbacks and bodies: `1,367` reactive
-`computed`/`lift`/`derive` callbacks, `677` `handler`/`action` callbacks, and
-`70` stateful `pattern` bodies) under `patterns/system`, `patterns/product`,
-`patterns/apps`, `patterns/examples`, and `patterns/showcase` confirms that
-**`95.79%` (`2,025 / 2,114`)** lower directly without a
-`LegacyCompartmentNode` (`1,951` declarative `GraphIR` callbacks plus `74`
-fuel-metered `TypedSSA` local-loop/let callbacks). Only `23` (`1.09%`) perform
-durable `Cell` writes inside reactive callbacks, and **zero** pattern modules
-use `eval`, `Proxy`, `async`/promises, or timers—all `66` `legacy-compartment`
-sites consist solely of `Date.now()` (`60`) and `Math.random()` (`6`), which
-auto-lower inside deterministic handlers to `event.timeSec * 1000` and
-`seeded_rand_u64` to reach **`98.91%` (`2,091 / 2,114`)** direct lowering.
+A static AST construct scan across `289` non-test pattern modules (`2,114`
+callbacks and bodies: `1,367` reactive `computed`/`lift`/`derive` callbacks,
+`677` `handler`/`action` callbacks, and `70` stateful `pattern` bodies) under
+`patterns/system`, `patterns/product`, `patterns/apps`, `patterns/examples`, and
+`patterns/showcase` shows **zero** uses of `eval`, `Proxy`, `async`/promises, or
+timers, `23` (`1.09%`) durable `Cell` writes inside reactive callbacks, and `66`
+`Date.now()` (`60`) / `Math.random()` (`6`) sites (which inside handlers map to
+`event.timeSec * 1000` and `seeded_rand_u64`). The authoritative compiler gate
+runs the actual lowering compiler over the existing pattern corpus, requiring
+every unlowered construct to emit either a hard compile diagnostic or a runnable
+`LegacyCompartmentNode` with **zero silent placeholder drops**.
 
 The authoring language therefore stays **legal TypeScript and JSX**:
 - Authors import `pattern`, `computed`, `handler`, `Relation`, `Statement`,
@@ -470,11 +433,12 @@ across compiled plans, replication, and effect outboxes:
    ticks (`≥ 1 s`). Remaining fuel is hidden from pattern code; once a handler
    branches on a secret, writes to lower-confidentiality targets are refused so
    fuel exhaustion cannot act as a 1-bit termination oracle.
-3. **Root-domain ingress shaping:** Intra-space gestures allow a small human
-   burst and then shape sustained delivery (~1 Hz, bounded queue `256` with
-   same-field edit coalescing) aggregated per `(spaceDid, rootPieceUid,
-   authorityDomain)`—never per child stream (closing multi-stream oscillator
-   amplification, W3, and backlog timing oracles, W4).
+3. **Root-domain ingress bounds & frame-tick release:** Interactive human
+   gestures run **unshaped** subject to a per-principal burst/rate bound, while
+   machine-paced and guest-originated inputs are rate-capped and coalesced per
+   `(spaceDid, rootPieceUid, authorityDomain)`—never per child stream (closing
+   multi-stream oscillator amplification, W3, and backlog timing oracles, W4)—and
+   mixed-confidentiality UI/view updates release on a frame tick.
 4. **Quantized outbox release & plan-static fixed delay:** External sink
    requests leave only from committed outbox records on ticks of period `t`,
    bounding timing leakage to `log2(1 + W/t)` bits for wave budget `W`. When the
@@ -1022,7 +986,8 @@ payload than HTML+DSD).
   tracks a monotone `iframePcLabel` across every row, SQLite projection, and
   message delivered to the guest, gating every outbound `MessagePort` event,
   bridged SQLite write, **and `ephemeralRoom` presence broadcast** against
-  `canFlow(iframePcLabel, targetCeiling)`, shaping guest→pattern events at ~1 Hz,
+  `canFlow(iframePcLabel, targetCeiling)`, capping machine-paced guest→pattern
+  event rates per root domain,
   reloading on ACL tightening, and barring `cf-iframe` inside `<TrustedSurface>`.
 
 ### 5.3 Rebaseable client optimism (`1 frame / 50 ms` local feedback)
@@ -1113,7 +1078,7 @@ live `main`. Monotone security state therefore splits cleanly into two planes:
 | **2. Client optimistic rollback** | Drops rejected `intentId` from `pending_ring`, rebases remaining view-local predictors, cancels in-transit dependents on server. | Speculation never stages egress, claims nullifiers, or enters `<TrustedSurface>`. |
 | **3. Multiplayer user undo / redo** | **Actor-attributed forward compensating command.** Server checks expected current values (CAS) or refcounted `CounterDelta(-d)` against server-only pre-images (preventing blind-overwrite secret leaks and normalized conflict oracles). | **Strips foreign `value-bound` and `provenance` integrity** (retaining hereditary meet + `TransformedBy(Undo, actor)` so Bob cannot forge Alice's retracted signature), joins `undoGesturePc`, mints fresh `shape` on re-created rows, and leaves `space.sec` and `DeclaredPolicyRatchet` untouched. |
 | **4. Rehearsal branch & merge** | Delta-overlay branch (`branchDeltas + forkSeq`, `0` CoW page pinning) cloning per-branch `DeclaredPolicyRatchet` + `WriteAuthBindings` while consulting live `space.sec` (`sinkPolicy: "quarantine"`). | `setsrc` rehearsals test tightened policies and migrations without touching `main`. Merging replays/validates deterministic intents and 3-way row/CRDT merges against `main`'s live `space.sec` and ratchets `main`'s policy trees. |
-| **5. Owner space recovery (PITR, CFC §8.12.10)** | Owner-quorum-authenticated `RecoveryCommit(targetSeq)` at `headSeq + 1` under a fenced generation. | **Obeys §8.12.10 verbatim:** leaves every standing record in `space.sec` untouched, filters elapsed `Expires(t)` rows, restores recorded bytes **with their original writer's evidence intact** (minting no new authorship), and clamps every slot to `join(recordedDeclared, currentBranchDeclared)`—refusing the whole restore if any historical row fails a tightened `requiredIntegrity` floor. |
+| **5. Owner space recovery (PITR)** | Owner-quorum-authenticated `RecoveryCommit(targetSeq)` at `headSeq + 1` under a fenced generation (spec extension over §8.12.1 / §8.12.8). | Leaves every standing record in `space.sec` untouched, filters elapsed `Expires(t)` rows, restores recorded bytes **with their original writer's evidence intact** (minting no new authorship), and clamps every slot to `join(recordedDeclared, currentBranchDeclared)`—refusing the whole restore if any historical row fails a tightened `requiredIntegrity` floor. |
 
 ### 6.2 Schema evolution, `pieceCodeEpoch` cutover, and `BridgeMembrane` coexistence
 
@@ -1262,8 +1227,8 @@ document assumptions:
 | Multi-issuer `Statement`s in named universes, `notice`s, and per-user partition union under `skipPolicy: "audited"` (§2.3) | **Spec extension + proof** | Extend §8.5 / §8.17 to cover multi-issuer statement universes, `accepted(by:)` integrity predicates, and multi-partition union without existence leakage. |
 | Plan-bound `<TrustedSurface>` Live Point-Witness Read Cone verification at `head` (§5.4) | **Spec update + proof** | Update §6.3 and §18.4 so server verification of `UiSurfaceManifest` + `lastChangeSeq <= renderSeq` watermarks + canonical `DisclosurePayload` is a first-class attested gesture binding alongside stored render snapshots. |
 | Server-side authenticated DSD / bound-slot first-screen rendering (§5.1) | **Host arrangement / §18.4 profile** | Document server execution of `CfcTrustedRenderProfile` (§18.4 display, `remoteLoadPolicy`, `textIntegrity`) prior to streaming HTML/slot bytes to an authenticated viewer session. |
-| Federated projection leases & `1`-RTT `SubPlanProjection` query shipping (§4.4) | **Conforming implementation / host arrangement** | Enforces §4.6.4.1 cross-space metadata redaction, demand-leak gating, and §8.2.5 `VerifyReceiptFresh` commit fences across distinct server authorities. |
-| Per-branch `DeclaredPolicyRatchet` merge & §8.12.10 PITR floor clamping (§6.1) | **Spec ruling + proof** | Confirm per-branch monotone policy trees across rehearsal merges and whole-restore refusal on unmeetable tightened `requiredIntegrity` floors (§8.12.1, §8.12.10). |
+| Federated projection leases, revocation windows, & `1`-RTT `SubPlanProjection` query shipping (§4.4) | **Spec extension + proof** | Formalize cross-server lease validity/revocation semantics alongside §4.6.4.1 cross-space metadata redaction, demand-leak gating, and §8.2.5 `VerifyReceiptFresh` commit fences across distinct server authorities (gated by `SPEC-PENDING` until ruled). |
+| Per-branch `DeclaredPolicyRatchet` merge & Owner Space Recovery floor clamping (§6.1) | **Spec ruling + proof** | Formalize per-branch monotone policy trees across rehearsal merges and whole-restore refusal on unmeetable tightened `requiredIntegrity` floors (extending §8.12.1 and §8.12.8). |
 
 ### 8.2 Phase 0 — Real-substrate vertical experiment & compiler census (2–3 weeks)
 
@@ -1380,142 +1345,70 @@ full compiler migration or custom MMR disk storage:
 
 ---
 
-## 9. Implementation feedback and lessons for a clean-slate build
+## 9. Incremental execution discipline & design invariants for clean-slate implementation
 
-Building and validating the reference implementation
-(`@commonfabric/compiled-runtime`, recorded in
-[the December 2026 validation report](../history/development/performance/2026-12-09-compiled-relational-runtime-validation.md))
-surfaced nine consolidated engineering lessons that a clean-slate production
-build should apply from day one:
+To ensure every claimed latency, noninterference, and scaling invariant holds
+end to end without premature breadth, implementation follows eight mandatory
+engineering rules:
 
-1. **Compiler AST boundary rules eliminate false reactive-write errors and lift
-   direct lowering to `98.91%`:**
-   - Patterns routinely embed imperative JSX event callbacks (`onClick={() =>
-     stream.send(...)}`, `oncf-*`) inside JSX trees returned by `computed()` or
-     `pattern()`, and allocate unescaped local JS `Array` / `Map` scratch
-     collections (`const out = []; out.push(...)`). Stopping reactive-write AST
-     traversal at `JsxAttribute` event props and tracking lexical local
-     collections eliminated `37+` false positives across the `289`-file corpus,
-     isolating the exact `23` genuine reactive-write sites.
-   - Across all `2,114` analyzed callbacks, `60` of `66` `legacy-compartment`
-     sites are `Date.now()` and the remaining `6` are `Math.random()`. Lowering
-     handler `Date.now()` to `event.timeSec * 1000` (with an info diagnostic
-     noting `1 s` causal quantization) and handler `Math.random()` to
-     `seeded_rand_u64` raises direct lowering from **`95.79%` to `98.91%`**.
-   - Compile-time CFC §8.17 `skipPolicy` checks on `rowMode: "cleared"` must
-     inspect the joined `tableKind === "statement"` (`Statement` / `AspectDef`)
-     rather than the left-hand owned base `Relation` (which defaults to
-     `skipPolicy: "forbidden"`).
-2. **Rust Edition 2024 `#![forbid(unsafe_code)]` split & `< 128 KiB` `.wasm`
-   discipline:**
-   - Under `rustc 1.93+` (Edition 2024), `#[no_mangle]` is an unsafe attribute
-     (`#[unsafe(no_mangle)]`). Enforce `#![forbid(unsafe_code)]` on every
-     internal module (`core_types`, `verifier`, `vm`, `lthash`) and keep only a
-     `~200`-LOC outer `cdylib` arena shim under `#![deny(unsafe_op_in_unsafe_fn)]`
-     with zero raw pointer dereferences.
-   - Standard Rust `HashMap` / `BTreeMap`, `format!()` panic formatting, and
-     unconditional `#[derive(Debug)]` push the shared browser `.wasm` past
-     `190 KiB`. Using compact `SortedMap<K, V>` over `Vec`, static `&'static str`
-     fault codes, and `#[cfg_attr(test, derive(Debug))]` keeps the full codec +
-     verifier + Thompson NFA regex + `SsaVm` + BLAKE3-LtHash `.wasm` at
-     **`126.2 KiB`** (`0.64 ms` cold instantiation).
-   - Differential testing between `WasmCoreEngine` and `ReferenceInterpreter`
-     caught that `allocate_seq` sequence allocations inside a handler turn must
-     roll back alongside `TxOverlay` tuple writes whenever a later instruction
-     faults (`FuelExhausted` or `ConfidentialControlFlowLeak`).
-3. **Two-Stage `TrustGate` interaction with Stage-2 `valueRefDischarges`:**
-   - Stage 2 (`checkBoundary`) normally passes
-     `admitsRulesOfKind("not-value-intrinsic")` because Stage 1 (`observeSlot`)
-     already evaluated location-scoped value-intrinsic exchange rules before
-     input joins. When a `<TrustedSurface>` review supplies Stage-2
-     `valueRefDischarges` (`CaveatScreened(valueRef)`), Stage 2 must re-enable
-     value-intrinsic exchange rules (and bypass the boundary memo cache) so the
-     freshly discharged value-bound witness can fire its matching rule.
-4. **Partition admission ceiling vs. row `declared` confidentiality:**
-   - `sharedPartitionMaxExistenceConf` on a `Statement` schema is strictly a
-     partition-routing predicate (`canFlow(existenceConf,
-     sharedPartitionMaxExistenceConf)`). Never copy it onto `header.declaredConf`:
-     doing so taints `Public` statements written into a space-ceiling board with
-     `Space(Board)`.
-5. **Narrow-waist `top_k(K)` `mat` checkpoints and wake ownership:**
-   - Serializing all `N = 10,000` Tier-1 scan rows into a `top_k(50)` `mat`
-     checkpoint added `~77 ms` of cold-wake deserialization even though
-     `rowsVisited` on `cur` was `50`. Capping `top_k(K)` `mat` checkpoints to
-     the sorted top `max(4 * K, 256)` binary tuples keeps `COLD` wake `O(K)`
-     regardless of history size.
-   - `ServerFirstScreenAssembler` must let `DemandIvmEngine.pull()` drive
-     `TupleStore.wakeFromCold()` rather than waking the store beforehand, so the
-     engine deterministically enters Regime 5 (`loadMatCheckpoint` + tail delta
-     replay).
-6. **Lazy single-slot projection on `Cold` `1,000`-row scans & `Maintained`
-   `viewerCache` reuse:**
-   - Reusing the frontier-guarded `viewerCache` on `Maintained` pulls (cleared
-     automatically on every touching delta or policy epoch bump, and bypassed
-     for single-use grants / `valueRef` discharges) drops `Maintained` `K = 50`
-     reads from `0.29 ms` to **`1.5 µs`**.
-   - On `Cold` `1,000`-row one-shot scans over Stage A `@db/sqlite` FFI, eager
-     full-row JS object decoding creates a `~3.0–3.4 ms` FFI/allocation floor
-     (`<= 4.0 ms` p95). Hitting `< 0.5–1.0 ms` median on `1,000`-row `Cold`
-     scans requires evaluating predicates directly against lazy `16 B`-directory
-     `readBinaryTupleSlot` slices inside Rust before materializing surviving JS
-     objects.
-   - Like `aggregate`, `distinct` must normalize `(createdSeq: 0, opIdx: 0)` on
-     emitted deduplicated tuples so duplicate insert/retract orderings never
-     drift from a full-recomputation oracle.
-7. **macOS `fsync` vs. `F_FULLFSYNC` benchmark parity, WAL tail seek, and
-   fail-closed enclave wake:**
-   - On macOS/APFS, Rust/Deno `syncDataSync()` invokes `fcntl(fd, F_FULLFSYNC)`
-     (`~3.8–4.0 ms` NVMe cache flush per unbatched commit), whereas SQLite's
-     default `PRAGMA synchronous = FULL` uses `fsync()` (`~0.42 ms`) unless
-     `PRAGMA fullfsync = ON` is set. Storage A/B attribution runs must match
-     `fullfsync` settings (or compare group-commit bursts, where
-     `MmrSlottedTupleStore` completes `100` waves in `11.0 ms` vs. `13.1 ms` on
-     SQLite).
-   - Storing `appliedCheckpointWalOffset` alongside `appliedSeq` lets `COLD`
-     MMR recovery `seek()` directly to uncheckpointed tail frames, and any
-     `EnclavePageAuthenticationError` during `wakeFromCold()` must leave
-     `isParkedCold() === true` so retries cannot observe partial state.
-8. **Cross-actor / cross-server `ConfClassId` wire dictionary re-stamping:**
-   - Because `ConfClassId: u32` integers are local to each `SpaceActor`'s
-     `ConfClassInterner`, `CFT1` binary tuple `16 B` slot directories carry
-     sender-local IDs. Every cross-space and federated `ZSetDelta` frame must
-     ship a compact per-frame `(wireLabelIdx -> §4.6.4.1 redacted
-     InternedConfClause[])` table and re-stamp the `16 B` slot directory into
-     the receiver's interner on arrival.
-9. **`SpaceActor.parkCold()` must evict `DemandIvmEngine` `mat` maps after
-   checkpointing so `COLD` parking and checkpoint wakes stay `O(K)` in RAM:**
-   - Double-GC heap profiling (`runHeapProfileSlice` under
-     `--v8-flags=--expose-gc`) caught that closing only the backing
-     `SqliteTupleStore` file descriptor on `parkCold()` leaves any previously
-     materialized `scan` + `top_k` `Map`s alive in V8 heap (`13.17 MiB` at
-     `N = 10,000`). Flushing the `max(4K, 256)`-capped `mat` checkpoint and
-     calling `DemandIvmEngine.evictToCold()` + `SplitCfcEngine.clearCaches()`
-     inside `SpaceActor.parkCold()` drops `COLD` space retention to
-     **`10.10 KiB`/space** (`1,010.0 KiB` across `100` co-hosted spaces, `0`
-     open FDs) and ensures subsequent wakes restore only the bounded `256`-row
-     checkpoint (**`506.5 KiB`** total server retained heap at `N = 10,000`,
-     matching `578.3 KiB` at `N = 100`).
-10. **Sink boundary ceilings must be separated from data confidentiality classes
-    in `ConfClassInterner` to prevent $2^V$ viewer power-set blowup:**
-    - `TrustGate.createDisplayBoundaryProfile(viewerPrincipal)` interns one
-      display sink ceiling per distinct viewer/voter. Joining sink boundary
-      ceilings into the same pairwise closure table as data confidentiality
-      classes materializes $2^V$ subsets across $V$ viewers (`50` Lunch Poll
-      voters) and runs $2^V$ CNF solver calls per handler dispatch. Marking sink
-      ceilings `boundaryCeilingOnly: true` and closing only over
-      `confInterner.dataClassIds` keeps the exported `.wasm` lattice $O(1)$
-      (`<= 4` classes) even with thousands of viewers.
-11. **Lazy `O(1)` `tupleResolver` in `.wasm` view kernels, `WasmArena`
-    pre-verified SSA caching, and mechanical host-purity enforcement:**
-    - View `filter` / `map_project` `.wasm` kernels declaring
-      `declaredReadRelations` (such as point lookups into `Messages`, `Rooms`,
-      or `RoomMembers`) must resolve tuples on demand through
-      `StepError::NeedsTuple` + `tupleResolver` rather than eagerly scanning
-      base tables per row (which turns $10{,}000$-row pulls into $10^8$ tuple
-      serializations), while caching encoded wire bytes on the host and keeping
-      a 16-entry verified `TypedSsaFunction` cache in `WasmArena`.
-    - `runtime/compiled-runtime/test/purity-gate.test.ts` mechanically enforces
-      that `rust/`, `src/`, `demo/server.ts`, and `demo/ui-html.ts` contain zero
-      use-case-specific identifiers so evaluation benchmarks always measure
-      self-contained compiled `.tsx` patterns rather than handwritten host
-      TypeScript.
+1. **Controls first on named hardware with confirmed media flush:** Record
+   `main` for each target workload under identical conditions in the real
+   multi-runtime browser harness at one pinned commit on named reference
+   hardware, confirming durable flushes reach stable media (`PRAGMA fullfsync =
+   ON` on macOS/APFS).
+2. **One vertical slice at a time, end to end:** Start with hand-written
+   TypeScript plans for a single end-to-end slice (keyed vote cast and recast
+   across three real browser viewers over an injected transport-socket delay).
+   Do not start a second slice, a compiler, or a native/WASM executor until the
+   first slice holds every end-to-end target.
+3. **Two mandatory correctness gates before reporting any latency:**
+   - *Two-World Noninterference Gate:* Run pairs of worlds differing only in
+     data a viewer is not cleared to read, requiring bit-identical observations
+     for that viewer across return values, refusals, fault codes, fuel, work
+     counters, and caller-visible audit records.
+   - *Random-Trace Recomputation Oracle:* Require 100% agreement between the
+     incremental evaluator and a from-scratch full-recomputation evaluator after
+     every step of generated event sequences covering insert, delete, relabel,
+     grant revocation, embargo expiry, process restart, and a second viewer
+     joining.
+4. **Strict measurement & reporting discipline:**
+   - Report **first cold read**, **read after a write**, and **a second
+     viewer's first read** as headline rows, with repeated identical reads
+     labeled separately as cache hits.
+   - Inject network RTT on real sockets between processes/contexts (never by
+     adding constants to in-process timers), instrument actual round trips,
+     rows scanned, and media syncs, collect `>= 200` samples before quoting a
+     95th percentile, and emit every published figure from a single script.
+5. **Existing pattern API, zero silent drops, and runnable legacy fallback:**
+   Target the existing Common Fabric pattern API (including parameterized
+   instantiation and per-row sub-plans for stateful rows); every construct the
+   compiler does not lower must emit a hard diagnostic or a runnable
+   `LegacyCompartmentNode` (`0` silent placeholders across the repository
+   pattern corpus, with census numbers produced by running the real compiler).
+   Never expose bundle-local `relationId` slots, plaintext DIDs, baked display
+   names, or `utf8` ambient-authority primary keys in authored patterns: use
+   structural duck typing (`ProjectionLayoutCache`), opaque `PrincipalCap` /
+   `EntityId<T>` handles (with context-seeded `deriveId(seedCap, tag)` in pure
+   derives), and `Opaque<T>` (`cap_opaque`) pass-without-read handles.
+6. **Verified label derivations & durable space catalogs:** Keep the compiler
+   outside the TCB by checking static label-region coverage and conservative
+   joins in `PlanVerifier` (joining branch labels into untaken arms, early
+   returns, and `assert` faults), separate sink `boundaryCeilingOnly` ceilings
+   from `dataClassIds` (avoiding $2^V$ viewer closure blowup), re-stamp wire
+   label dictionaries across space boundaries, and persist monotonic event
+   nonces plus dynamically interned `ConfClassId`/`IntegRecordId` catalogs
+   durably across restarts.
+7. **In-memory warm columns, output-delta push, and cutoff-backed `top_k`
+   checkpoints:** Hold active demand leases on mounted views, serve warm reads
+   from in-memory column arrays, push output deltas to subscribers, track
+   indirect kernel `declaredReadRelations` in invalidation graphs, and store a
+   `(truncated, cutoffWatermark)` continuation on `max(4K, 256)`-capped `top_k`
+   checkpoints so demoting or deleting top candidates refills accurately from
+   authoritative data.
+8. **Defer breadth until one server holds every target:** Defer the custom
+   Single-WAL MMR store, Rust/WASM bytecode VM, multi-server WAN federation,
+   enclave page encryption, `BridgeMembrane`, and live schema evolution until
+   one server holds every single-server latency, noninterference, and
+   recomputation gate end to end, and keep live plan documents strictly
+   forward-looking while archiving point-in-time experiment records in
+   `docs/history/`.

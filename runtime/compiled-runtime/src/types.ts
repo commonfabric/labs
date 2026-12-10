@@ -271,7 +271,10 @@ export interface CompileDiagnostic {
     | "LEGACY_COMPARTMENT"
     | "REACTIVE_WRITE_FORBIDDEN"
     | "NON_INCREMENTAL_FALLBACK"
-    | "UNSAFE_SKIP_POLICY";
+    | "UNSAFE_SKIP_POLICY"
+    | "UNRESOLVED_SECURITY_POLICY"
+    | "UNSUPPORTED_TYPE_POLICY_WRAPPER"
+    | "UNSUPPORTED_SYNTAX";
   /** Severity (`"error"` blocks compilation; `"cost-opt-in"` requires flag). */
   readonly severity: "error" | "cost-opt-in" | "info";
   /** Source file path relative to repository or pattern root. */
@@ -1176,6 +1179,8 @@ export interface PatternCallbackCensusEntry {
     | "legacy-compartment";
   /** Specific syntactic reason when not `"direct-lowered"`. */
   readonly reason?: string;
+  /** Whether the file compiled through `compilePatternSource` with zero errors and zero `legacyNodes`. */
+  readonly compilerClean?: boolean;
 }
 
 /** Aggregate 221+ pattern lowering census report. */
@@ -1194,6 +1199,10 @@ export interface PatternCensusReport {
   readonly reactiveWriteCount: number;
   /** Count requiring `LegacyCompartmentNode` fallback. */
   readonly legacyCompartmentCount: number;
+  /** Count of files compiling cleanly through `compilePatternSource` with zero errors and zero `legacyNodes`. */
+  readonly compilerCleanFileCount?: number;
+  /** Count of callbacks in files compiling cleanly through `compilePatternSource` with zero errors and zero `legacyNodes`. */
+  readonly compilerCleanCallbackCount?: number;
   /** Breakdown by category and blocker reason. */
   readonly reasonsBreakdown: Readonly<Record<string, number>>;
   /** Individual callback entries. */

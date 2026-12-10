@@ -18,6 +18,7 @@ import {
   PUBLIC_CONF_ID,
   SplitCfcEngine,
 } from "../../src/cfc/mod.ts";
+import { compilePatternSource } from "../../src/compiler/mod.ts";
 import {
   DemandIvmEngine,
   InMemoryTupleStore,
@@ -41,6 +42,7 @@ import {
   type TupleStore,
   type TypedSsaFunction,
 } from "../../src/types.ts";
+import { SqliteTupleStore } from "../../src/store/sqlite-store.ts";
 import { encodeBinaryTuple, isCapabilityRef } from "../../src/vm/mod.ts";
 
 const ALICE = "did:key:z6MkAlice";
@@ -2557,6 +2559,435 @@ describe("demand-ivm", () => {
         expect(r1UpdatedExt.rows.map((r) => r.values)).toEqual([
           ["m1", "Alice Renamed", "[R1] Hello R1"],
         ]);
+      }
+    });
+
+    it("executes compiled `.aggregate(...).orderBy(...).limit(...)` and `.aggregate(...).topK(...)` views across Cold, Maintained `+1/-1`, and Parked regimes", () => {
+      const source = `
+        const Sales = defineRelation("sales", {
+          relationId: 1,
+          primaryKey: "id",
+          columns: {
+            id: "utf8",
+            team: "utf8",
+            amount: "i64",
+          },
+        });
+
+        export const topTeamsByOrderLimit = defineView(
+          "topTeamsByOrderLimit",
+          scan(Sales)
+            .aggregate({
+              groupBy: ["team"],
+              measures: [
+                { name: "total", kind: "sum_i64", valueColumn: "amount" },
+                { name: "orders", kind: "count" },
+              ],
+            })
+            .orderBy("total", "desc")
+            .limit(2),
+        );
+
+        export const topTeamsByTopK = defineView(
+          "topTeamsByTopK",
+          scan(Sales)
+            .aggregate({
+              groupBy: ["team"],
+              measures: [
+                { name: "total", kind: "sum_i64", valueColumn: "amount" },
+                { name: "orders", kind: "count" },
+              ],
+            })
+            .topK({ orderBy: "total", direction: "desc", limit: 2 }),
+        );
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/system/agg-topk.ts",
+        sourceText: source,
+      });
+      expect(bundle.diagnostics.filter((d) => d.severity === "error")).toEqual(
+        [],
+      );
+
+      const store = new InMemoryTupleStore(SPACE_MAIN);
+      for (const rel of bundle.relations) {
+        store.registerSchema(rel);
+      }
+      const cfc = new SplitCfcEngine();
+      const ivm = new DemandIvmEngine(store, cfc);
+
+      for (const v of bundle.views ?? []) {
+        ivm.registerView({
+          viewId: v.name,
+          planHash: bundle.planHash,
+          rootOperatorId: v.rootOperatorId,
+          operators: bundle.operators,
+        });
+      }
+
+      const saleTuple = (id: string, team: string, amount: bigint) =>
+        makeTuple(1, id, [id, team, amount]);
+
+      // Seed 3 teams in Cold regime before acquiring leases.
+      ivm.commitWave({
+        eventId: "sales-seed",
+        actorDid: ALICE,
+        timeSec: 1000,
+        partition: { kind: "space" },
+        deltas: [
+          { relationId: 1, tuple: saleTuple("s1", "alpha", 40n), weight: 1 },
+          { relationId: 1, tuple: saleTuple("s2", "beta", 90n), weight: 1 },
+          { relationId: 1, tuple: saleTuple("s3", "gamma", 60n), weight: 1 },
+        ],
+        stagedOutboxIntents: [],
+      });
+
+      const coldOrderLimit = ivm.pull("topTeamsByOrderLimit", {
+        actorContext: actor(ALICE),
+      });
+      const coldTopK = ivm.pull("topTeamsByTopK", {
+        actorContext: actor(ALICE),
+      });
+      expect(coldOrderLimit.status).toBe("ok");
+      expect(coldTopK.status).toBe("ok");
+      if (coldOrderLimit.status === "ok" && coldTopK.status === "ok") {
+        const expectedInitial = [
+          ["beta", 90n, 1n],
+          ["gamma", 60n, 1n],
+        ];
+        expect(coldOrderLimit.rows.map((r) => r.values)).toEqual(
+          expectedInitial,
+        );
+        expect(coldTopK.rows.map((r) => r.values)).toEqual(expectedInitial);
+      }
+
+      // Transition both views to Maintained and apply +1 / -1 deltas that reorder Top-2.
+      ivm.acquireLease("topTeamsByOrderLimit");
+      ivm.acquireLease("topTeamsByTopK");
+
+      ivm.commitWave({
+        eventId: "sales-delta-1",
+        actorDid: ALICE,
+        timeSec: 1001,
+        partition: { kind: "space" },
+        deltas: [
+          { relationId: 1, tuple: saleTuple("s4", "alpha", 80n), weight: 1 },
+          { relationId: 1, tuple: saleTuple("s2", "beta", 90n), weight: -1 },
+        ],
+        stagedOutboxIntents: [],
+      });
+
+      const maintOrderLimit = ivm.pull("topTeamsByOrderLimit", {
+        actorContext: actor(ALICE),
+      });
+      const maintTopK = ivm.pull("topTeamsByTopK", {
+        actorContext: actor(ALICE),
+      });
+      expect(maintOrderLimit.status).toBe("ok");
+      expect(maintTopK.status).toBe("ok");
+      if (maintOrderLimit.status === "ok" && maintTopK.status === "ok") {
+        const expectedUpdated = [
+          ["alpha", 120n, 2n],
+          ["gamma", 60n, 1n],
+        ];
+        expect(maintOrderLimit.rows.map((r) => r.values)).toEqual(
+          expectedUpdated,
+        );
+        expect(maintTopK.rows.map((r) => r.values)).toEqual(expectedUpdated);
+      }
+
+      // Park both views, commit another wave, and verify Parked catch-up.
+      ivm.releaseLease("topTeamsByOrderLimit");
+      ivm.releaseLease("topTeamsByTopK");
+      ivm.commitWave({
+        eventId: "sales-delta-2",
+        actorDid: ALICE,
+        timeSec: 1002,
+        partition: { kind: "space" },
+        deltas: [
+          { relationId: 1, tuple: saleTuple("s5", "beta", 200n), weight: 1 },
+        ],
+        stagedOutboxIntents: [],
+      });
+
+      const parkedOrderLimit = ivm.pull("topTeamsByOrderLimit", {
+        actorContext: actor(ALICE),
+      });
+      const parkedTopK = ivm.pull("topTeamsByTopK", {
+        actorContext: actor(ALICE),
+      });
+      expect(parkedOrderLimit.status).toBe("ok");
+      expect(parkedTopK.status).toBe("ok");
+      if (parkedOrderLimit.status === "ok" && parkedTopK.status === "ok") {
+        const expectedParked = [
+          ["beta", 200n, 1n],
+          ["alpha", 120n, 2n],
+        ];
+        expect(parkedOrderLimit.rows.map((r) => r.values)).toEqual(
+          expectedParked,
+        );
+        expect(parkedTopK.rows.map((r) => r.values)).toEqual(expectedParked);
+      }
+    });
+
+    it("refills truncated `top_k(1)` checkpoint state on `COLD` wake when all 256 saved candidates drop below omitted rows", async () => {
+      const tempDir = await Deno.makeTempDir({
+        prefix: "cf-ivm-topk-refill-",
+      });
+      const dbPath = `${tempDir}/topk.sqlite`;
+      const scoresSchema: RelationSchema = {
+        relationId: 1,
+        descriptorId: 1,
+        name: "scores",
+        tableKind: "relation",
+        primaryKeyFieldUids: [1],
+        columns: [
+          { slotId: 0, fieldUid: 1, name: "id", kind: "utf8", nullable: false },
+          {
+            slotId: 1,
+            fieldUid: 2,
+            name: "score",
+            kind: "i64",
+            nullable: false,
+          },
+        ],
+        skipPolicy: "audited",
+        sharedPartitionMaxExistenceConfId: PUBLIC_CONF_ID,
+        announcedAcrossSpaces: false,
+        writeAuthorizedPrincipals: ["*"],
+      };
+
+      const buildScoreTuple = (
+        id: string,
+        score: bigint,
+        seq: number,
+        opIdx: number,
+      ): StoredTuple => {
+        const logical: Omit<StoredTuple, "encodedBytes"> = {
+          relationId: 1,
+          descriptorId: 1,
+          primaryKey: id,
+          createdSeq: seq,
+          opIdx,
+          updatedSeq: seq,
+          header: createRowLabelHeader(),
+          slots: [
+            {
+              slotId: 0,
+              confId: PUBLIC_CONF_ID,
+              integId: EMPTY_INTEG_ID,
+              lastSlotWriteSeq: seq,
+            },
+            {
+              slotId: 1,
+              confId: PUBLIC_CONF_ID,
+              integId: EMPTY_INTEG_ID,
+              lastSlotWriteSeq: seq,
+            },
+          ],
+          values: [id, score],
+        };
+        return {
+          ...logical,
+          encodedBytes: encodeBinaryTuple(logical, scoresSchema.columns),
+        };
+      };
+
+      const store = new SqliteTupleStore({ spaceDid: SPACE_MAIN, dbPath });
+      try {
+        store.registerSchema(scoresSchema);
+        const cfc = new SplitCfcEngine();
+        const ivm = new DemandIvmEngine(store, cfc);
+        const viewDef = {
+          viewId: "v:top1-score",
+          planHash: "blake3:top1-score-refill" as const,
+          rootOperatorId: "tk",
+          operators: [
+            { kind: "scan" as const, operatorId: "sc", relationId: 1 },
+            {
+              kind: "top_k" as const,
+              operatorId: "tk",
+              inputId: "sc",
+              orderBySlot: 1,
+              direction: "desc" as const,
+              limit: 1,
+            },
+          ],
+        };
+        ivm.registerView(viewDef);
+        ivm.acquireLease("v:top1-score");
+
+        const initialTuples = new Map<number, StoredTuple>();
+        const seedDeltas = [];
+        for (let i = 0; i <= 256; i++) {
+          const t = buildScoreTuple(`row-${i}`, BigInt(i), 1, i);
+          initialTuples.set(i, t);
+          seedDeltas.push({ relationId: 1, tuple: t, weight: 1 as const });
+        }
+        ivm.commitWave({
+          eventId: "seed-257",
+          actorDid: ALICE,
+          timeSec: 1000,
+          partition: { kind: "space" },
+          deltas: seedDeltas,
+          stagedOutboxIntents: [],
+        });
+
+        // Save truncated checkpoint (`cap = max(4 * 1, 256) = 256`, omitting `row-0` with score `0n`)
+        // and park store COLD.
+        ivm.evictToCold({ saveCheckpoints: true });
+        store.parkCold();
+
+        // Wake store, lower rows `1..256` to `-1n..-256n`, and park COLD again so pull() exercises
+        // checkpoint wake + tail delta replay.
+        store.wakeFromCold();
+        const lowerDeltas = [];
+        for (let i = 1; i <= 256; i++) {
+          lowerDeltas.push({
+            relationId: 1,
+            tuple: initialTuples.get(i)!,
+            weight: -1 as const,
+          });
+          lowerDeltas.push({
+            relationId: 1,
+            tuple: buildScoreTuple(`row-${i}`, BigInt(-i), 2, i),
+            weight: 1 as const,
+          });
+        }
+        store.commitWave({
+          eventId: "lower-1-to-256",
+          actorDid: ALICE,
+          timeSec: 1001,
+          partition: { kind: "space" },
+          deltas: lowerDeltas,
+          stagedOutboxIntents: [],
+        });
+        store.parkCold();
+
+        const wokenRes = ivm.pull("v:top1-score", {
+          actorContext: actor(ALICE),
+        });
+        expect(wokenRes.status).toBe("ok");
+        if (wokenRes.status === "ok") {
+          expect(wokenRes.rows).toHaveLength(1);
+          expect(wokenRes.rows[0].primaryKey).toBe("row-0");
+          expect(wokenRes.rows[0].values[1]).toBe(0n);
+        }
+
+        // Verify exact agreement with a fresh full-recomputation runtime.
+        const freshIvm = new DemandIvmEngine(store, cfc);
+        freshIvm.registerView(viewDef);
+        const freshRes = freshIvm.pull("v:top1-score", {
+          actorContext: actor(ALICE),
+        });
+        expect(freshRes.status).toBe("ok");
+        if (freshRes.status === "ok" && wokenRes.status === "ok") {
+          expect(wokenRes.rows).toEqual(freshRes.rows);
+        }
+      } finally {
+        store.close();
+        await Deno.remove(tempDir, { recursive: true });
+      }
+    });
+
+    it("retracts `EffectiveMask` > 64-class spilled aggregate rows accurately after a new viewer registers", () => {
+      const store = new InMemoryTupleStore(SPACE_MAIN);
+      const cfc = new SplitCfcEngine();
+      const ivm = new DemandIvmEngine(store, cfc);
+      store.registerSchema(makeSchema(1, "spilledEvents", "audited"));
+
+      ivm.registerView({
+        viewId: "v:spilled-count",
+        planHash: "blake3:spilled-count",
+        rootOperatorId: "agg",
+        operators: [
+          { kind: "scan", operatorId: "sc", relationId: 1 },
+          {
+            kind: "aggregate",
+            operatorId: "agg",
+            inputId: "sc",
+            groupBySlots: [1],
+            aggKind: "count",
+            rowMode: "cleared",
+          },
+        ],
+      });
+      ivm.acquireLease("v:spilled-count");
+
+      const atoms: string[] = [];
+      const confIds: number[] = [];
+      for (let i = 1; i <= 70; i++) {
+        const atom = `tag:class-${i}`;
+        atoms.push(atom);
+        confIds.push(cfc.confInterner.intern([atom]));
+      }
+      const allClearedBoundary: BoundaryProfile = {
+        boundaryProfileId: "display:all-70",
+        sinkClass: "display",
+        sinkName: "render",
+        fieldRole: "content",
+        ceilingConfId: cfc.confInterner.intern(atoms),
+      };
+      ivm.registerViewerClearance({
+        viewerId: `${ALICE}|display:all-70|cleared`,
+        actorContext: actor(ALICE),
+        boundary: allClearedBoundary,
+      });
+
+      const insertedTuples: StoredTuple[] = [];
+      const insertDeltas = [];
+      for (let i = 0; i < 70; i++) {
+        const t = makeTuple(1, `ev-${i + 1}`, [`ev-${i + 1}`, "g1"], {
+          derivedConfId: confIds[i],
+        });
+        insertedTuples.push(t);
+        insertDeltas.push({ relationId: 1, tuple: t, weight: 1 as const });
+      }
+      ivm.commitWave({
+        eventId: "spill-insert-70",
+        actorDid: ALICE,
+        timeSec: 1000,
+        partition: { kind: "space" },
+        deltas: insertDeltas,
+        stagedOutboxIntents: [],
+      });
+
+      const beforeNewViewer = ivm.pull("v:spilled-count", {
+        actorContext: actor(ALICE),
+        boundary: allClearedBoundary,
+        rowModeOverride: "cleared",
+      });
+      expect(beforeNewViewer.status).toBe("ok");
+      if (beforeNewViewer.status === "ok") {
+        expect(beforeNewViewer.rows[0].values).toEqual(["g1", 70n]);
+      }
+
+      // Register a second viewer (growing `#registeredViewers` after rows 65..70 spilled),
+      // then retract spilled row 70 (`weight: -1`) leaving 69 rows.
+      const bobPull = ivm.pull("v:spilled-count", {
+        actorContext: actor(BOB),
+        rowModeOverride: "cleared",
+      });
+      expect(bobPull.status).toBe("ok");
+
+      ivm.commitWave({
+        eventId: "spill-retract-70",
+        actorDid: ALICE,
+        timeSec: 1001,
+        partition: { kind: "space" },
+        deltas: [{ relationId: 1, tuple: insertedTuples[69], weight: -1 }],
+        stagedOutboxIntents: [],
+      });
+
+      const afterRetract = ivm.pull("v:spilled-count", {
+        actorContext: actor(ALICE),
+        boundary: allClearedBoundary,
+        rowModeOverride: "cleared",
+      });
+      expect(afterRetract.status).toBe("ok");
+      if (afterRetract.status === "ok") {
+        expect(afterRetract.rows[0].values).toEqual(["g1", 69n]);
       }
     });
   });

@@ -39,6 +39,9 @@ import {
 
 const TEXT_ENCODER = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
+const SYS_META_PLAN_HASH: ContentDigest =
+  "blake3:__cf_sys_meta__" as ContentDigest;
+const EVENT_NONCE_META_KEY = "__cf_event_nonce__";
 
 /** Secondary covering index definition over one slot of a relation. */
 export interface SecondaryIndexSpec {
@@ -88,6 +91,7 @@ interface PreparedStatements {
   readonly insertLog: Statement;
   readonly insertAspectPosting: Statement;
   readonly selectAspectPostingsSince: Statement;
+  readonly selectMaxRelationSeq: Statement;
   readonly upsertMat: Statement;
   readonly selectMat: Statement;
   readonly insertOutbox: Statement;
@@ -134,10 +138,12 @@ export class SqliteTupleStore implements TupleStore {
   #closed = false;
 
   #headSeq = 0;
+  #eventNonce = 0;
   readonly #ltHash = new Blake3LtHash();
   readonly #mmr = new Blake3Mmr();
   readonly #schemas = new Map<RelationId, RelationSchema>();
   readonly #userSeqHeads = new Map<string, UserSeqNo>();
+  readonly #relationSeqHeads = new Map<RelationId, SeqNo>();
   readonly #secondaryIndexes = new Map<RelationId, SecondaryIndexSpec[]>();
 
   /** Constructs or opens a WAL `WITHOUT ROWID` `SqliteTupleStore` at `dbPath`. */
@@ -181,6 +187,65 @@ export class SqliteTupleStore implements TupleStore {
   /** @inheritDoc */
   headSeq(): SeqNo {
     return this.#headSeq;
+  }
+
+  /** Returns the latest shared-partition sequence number touching `relationId`. */
+  relationHeadSeq(relationId: RelationId): SeqNo {
+    const cached = this.#relationSeqHeads.get(relationId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (this.#parkedCold || this.#closed) {
+      return this.#headSeq;
+    }
+    const row = this.#stmts!.selectMaxRelationSeq.get<
+      { max_seq: number | null }
+    >(relationId);
+    const seq = row?.max_seq ?? 0;
+    this.#relationSeqHeads.set(relationId, seq);
+    return seq;
+  }
+
+  /** Returns the current persisted monotonic event nonce watermark. */
+  currentEventNonce(): number {
+    return this.#eventNonce;
+  }
+
+  /**
+   * Allocates and durably persists the next strictly monotonic event nonce so
+   * default `eventId`s never collide across process restarts.
+   */
+  allocateEventNonce(): number {
+    this.#assertActive();
+    const next = Math.max(this.#eventNonce, this.#headSeq) + 1;
+    this.#eventNonce = next;
+    this.#stmts!.upsertMat.run(
+      EVENT_NONCE_META_KEY,
+      SYS_META_PLAN_HASH,
+      next,
+      EMPTY_BYTES,
+    );
+    return next;
+  }
+
+  /** Persists a named runtime metadata blob inside the durable store. */
+  saveMetadataBlob(key: string, payload: Uint8Array): void {
+    this.#assertActive();
+    this.#stmts!.upsertMat.run(
+      `__cf_meta__:${key}`,
+      SYS_META_PLAN_HASH,
+      this.#headSeq,
+      payload,
+    );
+  }
+
+  /** Loads a named runtime metadata blob previously persisted via `saveMetadataBlob()`. */
+  loadMetadataBlob(key: string): Uint8Array | undefined {
+    this.#assertActive();
+    const row = this.#stmts!.selectMat.get<
+      { at_seq: number; payload: Uint8Array }
+    >(`__cf_meta__:${key}`, SYS_META_PLAN_HASH);
+    return row !== undefined ? row.payload.slice() : undefined;
   }
 
   /** @inheritDoc */
@@ -287,10 +352,12 @@ export class SqliteTupleStore implements TupleStore {
 
     const db = this.#db!;
     const savedHeadSeq = this.#headSeq;
+    const savedEventNonce = this.#eventNonce;
     const savedLtHash = this.#ltHash.exportBytes();
     const savedMmrLeaves = this.#mmr.leafCount;
     const savedMmrPeaks = this.#mmr.exportPeaks();
     const savedUserHeads = new Map(this.#userSeqHeads);
+    const savedRelationHeads = new Map(this.#relationSeqHeads);
 
     const results: CommitWaveResult[] = [];
     let approxWalBytes = 0;
@@ -305,6 +372,10 @@ export class SqliteTupleStore implements TupleStore {
           ltHashHex: this.#ltHash.digestHex(),
           mmrRootHex: this.#mmr.rootHex(),
         });
+      }
+
+      if (this.#headSeq > this.#eventNonce) {
+        this.#eventNonce = this.#headSeq;
       }
 
       this.#stmts!.upsertMeta.run(
@@ -322,11 +393,16 @@ export class SqliteTupleStore implements TupleStore {
         // Ignore secondary rollback failure if SQLite already aborted.
       }
       this.#headSeq = savedHeadSeq;
+      this.#eventNonce = savedEventNonce;
       this.#ltHash.loadBytes(savedLtHash);
       this.#mmr.loadState(savedMmrLeaves, savedMmrPeaks);
       this.#userSeqHeads.clear();
       for (const [k, v] of savedUserHeads) {
         this.#userSeqHeads.set(k, v);
+      }
+      this.#relationSeqHeads.clear();
+      for (const [k, v] of savedRelationHeads) {
+        this.#relationSeqHeads.set(k, v);
       }
       throw err;
     }
@@ -666,6 +742,7 @@ export class SqliteTupleStore implements TupleStore {
     this.#db = undefined;
     this.#schemas.clear();
     this.#userSeqHeads.clear();
+    this.#relationSeqHeads.clear();
     this.#secondaryIndexes.clear();
     this.#parkedCold = true;
   }
@@ -863,6 +940,12 @@ export class SqliteTupleStore implements TupleStore {
       );
     }
 
+    const nonceRow = this.#stmts.selectMat.get<
+      { at_seq: number; payload: Uint8Array }
+    >(EVENT_NONCE_META_KEY, SYS_META_PLAN_HASH);
+    this.#eventNonce = Math.max(nonceRow?.at_seq ?? 0, this.#headSeq);
+    this.#relationSeqHeads.clear();
+
     this.#schemas.clear();
     const schemaRows = this.#stmts.selectSchemas.values<[string]>();
     for (const r of schemaRows) {
@@ -950,6 +1033,9 @@ export class SqliteTupleStore implements TupleStore {
       ),
       selectAspectPostingsSince: db.prepare(
         "SELECT weight, encoded_bytes FROM aspect_postings WHERE relation_id = ? AND seq > ? ORDER BY seq ASC, op_idx ASC",
+      ),
+      selectMaxRelationSeq: db.prepare(
+        "SELECT MAX(seq) AS max_seq FROM aspect_postings WHERE relation_id = ?",
       ),
       upsertMat: db.prepare(
         "INSERT OR REPLACE INTO mat (mat_key, plan_hash, at_seq, payload) VALUES (?, ?, ?, ?)",
@@ -1064,6 +1150,7 @@ export class SqliteTupleStore implements TupleStore {
       for (let i = 0; i < wave.deltas.length; i++) {
         const delta = wave.deltas[i];
         const relId = delta.tuple.relationId;
+        this.#relationSeqHeads.set(relId, committedSeq);
         const pk = delta.tuple.primaryKey;
         const encoded = ensureTupleEncoded(
           delta.tuple,

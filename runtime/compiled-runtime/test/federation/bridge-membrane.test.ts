@@ -76,6 +76,8 @@ describe("bridge-membrane", () => {
 
       const proxy = membrane.wrapCapability(cap);
       expect(Object.isFrozen(proxy)).toBe(true);
+      expect(proxy.$link).toBe("/of:note-1");
+      expect(proxy.targetSpaceDid).toBe(SPACE_MAIN);
       expect(membrane.isAuthenticProxy(proxy)).toBe(true);
       expect(membrane.unwrapCapability(proxy)).toEqual(cap);
 
@@ -88,7 +90,7 @@ describe("bridge-membrane", () => {
 
       // Forged plain JSON objects or shallow clones are rejected immediately.
       const forgedPlain = {
-        $link: `/${SPACE_MAIN}/of:note-1`,
+        $link: "/of:note-1",
         targetSpaceDid: SPACE_MAIN,
         handleId: "of:note-1",
         right: "write",
@@ -489,6 +491,82 @@ describe("bridge-membrane", () => {
           actorDid: ALICE,
         })
       ).toThrow(CutoverFenceError);
+
+      // Re-migrating onto `cloneStore` without `priorDeclaredPolicies` (or with
+      // `priorDeclaredPolicies` omitting an existing confidential doc) derives
+      // the baseline from `cloneStore` and fails closed instead of defaulting to PUBLIC.
+      expect(() =>
+        migrateV2SnapshotOnClone({
+          spaceDid: SPACE_MAIN,
+          snapshot: [{ docId: "of:doc-1", value: { ok: true } }],
+          cloneStore,
+          confInterner,
+          integTable,
+          actorDid: ALICE,
+        })
+      ).toThrow(CutoverFenceError);
+      expect(() =>
+        migrateV2SnapshotOnClone({
+          spaceDid: SPACE_MAIN,
+          snapshot: [{
+            docId: "of:doc-1",
+            value: { ok: true },
+            cfc: { confidentiality: [cfcAtom.user(ALICE)] },
+          }],
+          cloneStore,
+          confInterner,
+          integTable,
+          priorDeclaredPolicies: {},
+          actorDid: ALICE,
+        })
+      ).toThrow(CutoverFenceError);
+    });
+
+    it('round-trips `bigint` entity values and produces distinct SHA-256 fingerprints for `1n`, `"1n"`, and tag-prefixed strings', () => {
+      const storeBigInt = new InMemoryTupleStore(SPACE_MAIN);
+      const storeString = new InMemoryTupleStore(SPACE_MAIN);
+      const storePrefixed = new InMemoryTupleStore(SPACE_MAIN);
+
+      const reportBigInt = migrateV2SnapshotOnClone({
+        spaceDid: SPACE_MAIN,
+        snapshot: [{
+          docId: "of:counter",
+          value: { count: 1n, literal: "__cf_bigint_:n:1" },
+        }],
+        cloneStore: storeBigInt,
+        actorDid: ALICE,
+      });
+      const reportString = migrateV2SnapshotOnClone({
+        spaceDid: SPACE_MAIN,
+        snapshot: [{
+          docId: "of:counter",
+          value: { count: "1n", literal: "__cf_bigint_:n:1" },
+        }],
+        cloneStore: storeString,
+        actorDid: ALICE,
+      });
+      const reportPrefixed = migrateV2SnapshotOnClone({
+        spaceDid: SPACE_MAIN,
+        snapshot: [{
+          docId: "of:counter",
+          value: { count: "__cf_bigint_:n:1", literal: "__cf_bigint_:n:1" },
+        }],
+        cloneStore: storePrefixed,
+        actorDid: ALICE,
+      });
+
+      expect(reportBigInt.equivalenceVerified).toBe(true);
+      expect(reportString.equivalenceVerified).toBe(true);
+      expect(reportPrefixed.equivalenceVerified).toBe(true);
+      expect(reportBigInt.v2SnapshotSha256).not.toBe(
+        reportString.v2SnapshotSha256,
+      );
+      expect(reportBigInt.v2SnapshotSha256).not.toBe(
+        reportPrefixed.v2SnapshotSha256,
+      );
+      expect(reportString.v2SnapshotSha256).not.toBe(
+        reportPrefixed.v2SnapshotSha256,
+      );
     });
   });
 });

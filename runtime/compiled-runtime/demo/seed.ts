@@ -39,7 +39,6 @@ export const CHARLIE_DEMO_DID = "did:key:z6MkCharlieCompiledDemo";
 /** Demo principal DID for an unprofiled visitor session. */
 export const VISITOR_DEMO_DID = "did:key:z6MkVisitorCompiledDemo";
 
-const CROSSREF_FIELD_SEP = "||CF||";
 const TOP_MENTION_RE = /(?:^|[^A-Za-z0-9_/])@?top\/([1-9][0-9]*)/g;
 
 /** Normalized author metadata inside a `TopicsBoardSnapshot` JSON file. */
@@ -380,8 +379,9 @@ function bindDeclaredHandlerArgs(
 }
 
 /**
- * Dispatches `handlerName` on `spaceId` if both the space and handler exist,
- * returning the handler's `returnValue` or `undefined` if skipped or refused.
+ * Dispatches `handlerName` on `spaceId` when both the space and handler exist
+ * in the mounted bundle, returning `undefined` only when the space or handler
+ * is absent and letting handler execution failures propagate.
  */
 function tryDispatchSeedHandler(
   host: SpaceHost,
@@ -400,25 +400,21 @@ function tryDispatchSeedHandler(
   if (manifest === undefined) {
     return undefined;
   }
-  try {
-    const res = host.dispatchHandler(spaceId, handlerName, {
-      callerDid,
-      args: bindDeclaredHandlerArgs(manifest, candidateArgs),
-    });
-    const ret = res.returnValue;
-    if (
-      ret === null ||
-      typeof ret === "string" ||
-      typeof ret === "number" ||
-      typeof ret === "bigint" ||
-      typeof ret === "boolean"
-    ) {
-      return ret;
-    }
-    return undefined;
-  } catch {
-    return undefined;
+  const res = host.dispatchHandler(spaceId, handlerName, {
+    callerDid,
+    args: bindDeclaredHandlerArgs(manifest, candidateArgs),
+  });
+  const ret = res.returnValue;
+  if (
+    ret === null ||
+    typeof ret === "string" ||
+    typeof ret === "number" ||
+    typeof ret === "bigint" ||
+    typeof ret === "boolean"
+  ) {
+    return ret;
   }
+  return undefined;
 }
 
 /** Resolves the local untracked Topics snapshot path, or `undefined` if unset. */
@@ -606,6 +602,27 @@ function extractMentionNumbers(text: string): readonly string[] {
   return [...out];
 }
 
+/** Slices up to `maxCodepoints` Unicode codepoints from `text`. */
+function sliceCodepoints(text: string, maxCodepoints: number): string {
+  return Array.from(text).slice(0, maxCodepoints).join("");
+}
+
+/** Resolves a deterministic principal DID from snapshot author metadata. */
+function resolveSnapshotAuthorDid(
+  author: SnapshotAuthorInfo,
+  fallbackDid?: string,
+): string {
+  if (author.principalDid !== undefined && author.principalDid.length > 0) {
+    return author.principalDid;
+  }
+  if (author.name.length > 0) {
+    return `did:key:snapshot-author:${
+      author.name.replace(/[^A-Za-z0-9_-]/g, "_") || "member"
+    }`;
+  }
+  return fallbackDid ?? "did:key:snapshot-author:member";
+}
+
 /**
  * Seeds a parsed `TopicsBoardSnapshot` into a mounted `topics` `PlanBundleRuntime`
  * via `seedTuples()`, matching the exact relational schema of `patterns/topics.tsx`.
@@ -669,10 +686,7 @@ export function importTopicsSnapshotIntoSpace(
       );
     const isTeamOnly = item.confidentiality !== "public";
     const confId = isTeamOnly ? teamConfId : PUBLIC_CONF_ID;
-    const authorDid = item.author.principalDid ??
-      `did:key:snapshot-author:${
-        item.author.name.replace(/[^A-Za-z0-9_-]/g, "_") || "member"
-      }`;
+    const authorDid = resolveSnapshotAuthorDid(item.author);
     const topicCap = makeEntityCapRef({
       spaceDid,
       entityId,
@@ -820,7 +834,10 @@ export function importTopicsSnapshotIntoSpace(
     if (linksSchema !== undefined) {
       for (const link of t.entry.links) {
         importedLinks++;
-        const linkAuthorDid = link.addedBy.principalDid ?? t.authorDid;
+        const linkAuthorDid = resolveSnapshotAuthorDid(
+          link.addedBy,
+          t.authorDid,
+        );
         const isRemoved = link.removedAt !== undefined &&
           link.removedAt.length > 0;
         entries.push({
@@ -853,7 +870,7 @@ export function importTopicsSnapshotIntoSpace(
       for (const cmt of t.entry.comments) {
         cIdx++;
         importedComments++;
-        const cmtAuthorDid = cmt.author.principalDid ?? t.authorDid;
+        const cmtAuthorDid = resolveSnapshotAuthorDid(cmt.author, t.authorDid);
         const parsedCmtMs = Date.parse(cmt.createdAt);
         const createdMs = BigInt(
           Number.isFinite(parsedCmtMs)
@@ -889,12 +906,7 @@ export function importTopicsSnapshotIntoSpace(
     }
 
     if (crossrefsSchema !== undefined) {
-      const proseNums = new Set<string>(extractMentionNumbers(t.entry.body));
-      for (const cmt of activeComments) {
-        for (const num of extractMentionNumbers(cmt.body)) {
-          proseNums.add(num);
-        }
-      }
+      const bodyProseNums = extractMentionNumbers(t.entry.body);
       const explicitNums = new Set<string>();
       for (const rawMention of t.entry.mentions) {
         const cleaned = rawMention.startsWith("@")
@@ -908,37 +920,27 @@ export function importTopicsSnapshotIntoSpace(
 
       const emitCrossref = (
         targetShortName: string,
-        prefix: "prose" | "explicit",
+        stmtIdPrefix: string,
+        kindCategory: "prose" | "explicit",
         stmtKind: string,
+        issuerDid: string,
+        excerpt: string,
       ): void => {
         if (targetShortName === t.shortName) return;
         const target = topicByShortName.get(targetShortName);
         if (target === undefined) return;
-        if (prefix === "prose") {
+        if (kindCategory === "prose") {
           proseCrossrefs++;
         } else {
           explicitCrossrefs++;
         }
-        const stmtId = `${prefix}:${t.entityId}->${target.entityId}`;
-        const excerpt = t.entry.body.slice(0, 120);
+        const stmtId = `${stmtIdPrefix}:${t.entityId}->${target.entityId}`;
         const confidentialityTag = t.isTeamOnly ? "team-eng" : "public";
-        const payload = [
-          stmtId,
-          t.displayId,
-          t.entityId,
-          t.entry.title,
-          target.displayId,
-          target.entityId,
-          t.authorDid,
-          stmtKind,
-          confidentialityTag,
-          excerpt,
-        ].join(CROSSREF_FIELD_SEP);
 
         entries.push({
           relation: crossrefsSchema.relationId,
           primaryKey: stmtId,
-          actorDid: t.authorDid,
+          actorDid: issuerDid,
           confId: t.confId,
           values: adaptSeedRecordToSchema(
             crossrefsSchema,
@@ -955,11 +957,11 @@ export function importTopicsSnapshotIntoSpace(
               sourceTitle: t.entry.title,
               targetTopicId: target.displayId,
               targetEntityId: target.entityId,
-              issuerDid: t.authorDid,
+              issuerDid,
               stmtKind,
               confidentialityTag,
               excerpt,
-              payload,
+              payload: excerpt,
             },
             spaceDid,
             stmtId,
@@ -967,17 +969,71 @@ export function importTopicsSnapshotIntoSpace(
         });
       };
 
-      for (const num of proseNums) {
-        emitCrossref(num, "prose", "prose-mention");
+      const bodyExcerpt = sliceCodepoints(t.entry.body, 120);
+      for (const num of bodyProseNums) {
+        emitCrossref(
+          num,
+          "prose:body",
+          "prose",
+          "prose-mention",
+          t.authorDid,
+          bodyExcerpt,
+        );
+      }
+      for (const cmt of activeComments) {
+        const cmtAuthorDid = resolveSnapshotAuthorDid(cmt.author, t.authorDid);
+        const cleanCmtBody = cmt.body.trim();
+        const cmtExcerpt = sliceCodepoints(cleanCmtBody, 120);
+        for (const num of extractMentionNumbers(cleanCmtBody)) {
+          emitCrossref(
+            num,
+            `prose:cmt:${cmt.id}`,
+            "prose",
+            "prose-mention",
+            cmtAuthorDid,
+            cmtExcerpt,
+          );
+        }
       }
       for (const num of explicitNums) {
-        emitCrossref(num, "explicit", "explicit-mention");
+        emitCrossref(
+          num,
+          "explicit",
+          "explicit",
+          "explicit-mention",
+          t.authorDid,
+          bodyExcerpt,
+        );
       }
     }
   }
 
-  if (countersSchema !== undefined && maxNumericId > 0) {
-    for (const key of ["topic_seq", "names_counter"]) {
+  if (countersSchema !== undefined) {
+    if (maxNumericId > 0) {
+      for (const key of ["topic_seq", "names_counter"]) {
+        entries.push({
+          relation: countersSchema.relationId,
+          primaryKey: key,
+          actorDid: ALICE_DEMO_DID,
+          confId: PUBLIC_CONF_ID,
+          values: adaptSeedRecordToSchema(
+            countersSchema,
+            {
+              counterKey: key,
+              nextValue: BigInt(maxNumericId),
+            },
+            spaceDid,
+            key,
+          ),
+        });
+      }
+    }
+    for (
+      const [key, count] of [
+        ["link_seq", importedLinks],
+        ["comment_seq", importedComments],
+      ] as const
+    ) {
       entries.push({
         relation: countersSchema.relationId,
         primaryKey: key,
@@ -987,7 +1043,7 @@ export function importTopicsSnapshotIntoSpace(
           countersSchema,
           {
             counterKey: key,
-            nextValue: BigInt(maxNumericId),
+            nextValue: BigInt(count),
           },
           spaceDid,
           key,
@@ -1167,35 +1223,50 @@ export async function seedDefaultDemoSpaces(
       {},
     );
 
-    tryDispatchSeedHandler(host, "lunch-poll", "addOption", ALICE_DEMO_DID, {
-      optionId: "opt-ramen",
-      title: "Hinode Ramen Bar",
-    });
-    tryDispatchSeedHandler(host, "lunch-poll", "addOption", ALICE_DEMO_DID, {
-      optionId: "opt-tacos",
-      title: "Sol Taqueria",
-    });
-    tryDispatchSeedHandler(host, "lunch-poll", "addOption", ALICE_DEMO_DID, {
-      optionId: "opt-mezze",
-      title: "Cedar Mezze Kitchen",
-    });
+    const ramenId = tryDispatchSeedHandler(
+      host,
+      "lunch-poll",
+      "addOption",
+      ALICE_DEMO_DID,
+      { title: "Hinode Ramen Bar" },
+    );
+    const tacosId = tryDispatchSeedHandler(
+      host,
+      "lunch-poll",
+      "addOption",
+      ALICE_DEMO_DID,
+      { title: "Sol Taqueria" },
+    );
+    const mezzeId = tryDispatchSeedHandler(
+      host,
+      "lunch-poll",
+      "addOption",
+      ALICE_DEMO_DID,
+      { title: "Cedar Mezze Kitchen" },
+    );
 
-    tryDispatchSeedHandler(host, "lunch-poll", "castVote", ALICE_DEMO_DID, {
-      optionId: "opt-ramen",
-      voteType: "green",
-    });
-    tryDispatchSeedHandler(host, "lunch-poll", "castVote", BOB_DEMO_DID, {
-      optionId: "opt-ramen",
-      voteType: "green",
-    });
-    tryDispatchSeedHandler(host, "lunch-poll", "castVote", CHARLIE_DEMO_DID, {
-      optionId: "opt-tacos",
-      voteType: "green",
-    });
-    tryDispatchSeedHandler(host, "lunch-poll", "castVote", BOB_DEMO_DID, {
-      optionId: "opt-mezze",
-      voteType: "yellow",
-    });
+    if (typeof ramenId === "string" && ramenId.length > 0) {
+      tryDispatchSeedHandler(host, "lunch-poll", "castVote", ALICE_DEMO_DID, {
+        optionId: ramenId,
+        voteType: "green",
+      });
+      tryDispatchSeedHandler(host, "lunch-poll", "castVote", BOB_DEMO_DID, {
+        optionId: ramenId,
+        voteType: "green",
+      });
+    }
+    if (typeof tacosId === "string" && tacosId.length > 0) {
+      tryDispatchSeedHandler(host, "lunch-poll", "castVote", CHARLIE_DEMO_DID, {
+        optionId: tacosId,
+        voteType: "green",
+      });
+    }
+    if (typeof mezzeId === "string" && mezzeId.length > 0) {
+      tryDispatchSeedHandler(host, "lunch-poll", "castVote", BOB_DEMO_DID, {
+        optionId: mezzeId,
+        voteType: "yellow",
+      });
+    }
   }
 
   // 4. Seed `fabrichat` via compiled handlers.

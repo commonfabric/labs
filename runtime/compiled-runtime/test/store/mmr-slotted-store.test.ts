@@ -440,6 +440,16 @@ describe("MmrSlottedTupleStore", () => {
       expect(
         () => new MmrSlottedTupleStore({ spaceDid: SPACE_DID, storeDir }),
       ).toThrow(/WAL payload hash mismatch/);
+      expect(Deno.statSync(walPath).size).toBe(validFreshWal.byteLength);
+
+      // 4. Mid-file corruption inside an earlier frame throws without truncating.
+      const corruptedMidFile = validFreshWal.slice();
+      corruptedMidFile[132] ^= 0xff;
+      Deno.writeFileSync(walPath, corruptedMidFile);
+      expect(
+        () => new MmrSlottedTupleStore({ spaceDid: SPACE_DID, storeDir }),
+      ).toThrow(/WAL/);
+      expect(Deno.statSync(walPath).size).toBe(validFreshWal.byteLength);
 
       // Restore valid WAL for afterEach cleanup.
       Deno.writeFileSync(walPath, validFreshWal);

@@ -6,6 +6,7 @@
 pub const TUPLE_MAGIC: &[u8; 4] = b"CFT1";
 pub const TUPLE_HEADER_BYTES: usize = 64;
 pub const TUPLE_SLOT_ENTRY_BYTES: usize = 16;
+pub const MAX_TUPLE_SEQ: u64 = 1u64 << 48;
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
 pub const TAG_NULL: u8 = 0;
@@ -79,7 +80,7 @@ impl CapRight {
             1 => Ok(Self::Read),
             2 => Ok(Self::Write),
             3 => Ok(Self::Stream),
-            _ => Err(CodecError),
+            _ => Err(CodecError("invalid capability right tag")),
         }
     }
 
@@ -144,7 +145,7 @@ impl ScalarValue {
             (Self::I64(_), SsaValueType::I64) => true,
             (Self::F64(_), SsaValueType::F64) => true,
             (Self::Decimal128 { .. }, SsaValueType::Decimal128) => true,
-            (Self::Utf8 { .. }, SsaValueType::Utf8) => true,
+            (Self::Utf8 { .. } | Self::CrdtText(_), SsaValueType::Utf8) => true,
             (Self::Bytes(_), SsaValueType::Bytes) => true,
             (Self::Cap(cap), _) => cap.right.satisfies_expected(expected),
             _ => false,
@@ -229,7 +230,7 @@ impl SsaValueType {
             9 => Ok(Self::CapWrite),
             10 => Ok(Self::CapStream),
             11 => Ok(Self::Tuple),
-            _ => Err(CodecError),
+            _ => Err(CodecError("invalid SSA value type tag")),
         }
     }
 
@@ -273,7 +274,7 @@ impl FunctionRole {
         match v {
             0 => Ok(Self::Kernel),
             1 => Ok(Self::Handler),
-            _ => Err(CodecError),
+            _ => Err(CodecError("invalid function role tag")),
         }
     }
 }
@@ -429,7 +430,10 @@ impl SsaOp {
             Some(SsaOp::TupleAuthorDid),
             Some(SsaOp::CallerHasClearance),
         ];
-        TABLE.get(v as usize).and_then(|o| *o).ok_or(CodecError)
+        TABLE
+            .get(v as usize)
+            .and_then(|o| *o)
+            .ok_or(CodecError("invalid SSA opcode"))
     }
 }
 
@@ -559,11 +563,11 @@ pub struct TypedSsaFunction {
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct CodecError;
+pub struct CodecError(pub &'static str);
 
 impl CodecError {
     pub const fn message(self) -> &'static str {
-        "binary wire codec error"
+        self.0
     }
 }
 
@@ -667,35 +671,48 @@ impl<'a> ByteReader<'a> {
 
     pub fn at(bytes: &'a [u8], pos: usize) -> Result<Self, CodecError> {
         if pos > bytes.len() {
-            return Err(CodecError);
+            return Err(CodecError("reader offset out of bounds"));
         }
         Ok(Self { bytes, pos })
     }
 
     #[inline(never)]
     pub fn read_u8(&mut self) -> Result<u8, CodecError> {
-        let b = self.bytes.get(self.pos).copied().ok_or(CodecError)?;
+        let b = self
+            .bytes
+            .get(self.pos)
+            .copied()
+            .ok_or(CodecError("unexpected EOF"))?;
         self.pos += 1;
         Ok(b)
     }
 
     #[inline(never)]
     pub fn read_u16(&mut self) -> Result<u16, CodecError> {
-        let slice = self.bytes.get(self.pos..self.pos + 2).ok_or(CodecError)?;
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 2)
+            .ok_or(CodecError("unexpected EOF"))?;
         self.pos += 2;
         Ok(u16::from_le_bytes([slice[0], slice[1]]))
     }
 
     #[inline(never)]
     pub fn read_u32(&mut self) -> Result<u32, CodecError> {
-        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or(CodecError)?;
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or(CodecError("unexpected EOF"))?;
         self.pos += 4;
         Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
     }
 
     #[inline(never)]
     pub fn read_u64(&mut self) -> Result<u64, CodecError> {
-        let slice = self.bytes.get(self.pos..self.pos + 8).ok_or(CodecError)?;
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 8)
+            .ok_or(CodecError("unexpected EOF"))?;
         self.pos += 8;
         Ok(u64::from_le_bytes([
             slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -708,7 +725,10 @@ impl<'a> ByteReader<'a> {
     }
 
     pub fn read_i128(&mut self) -> Result<i128, CodecError> {
-        let slice = self.bytes.get(self.pos..self.pos + 16).ok_or(CodecError)?;
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 16)
+            .ok_or(CodecError("unexpected EOF"))?;
         self.pos += 16;
         let mut arr = [0u8; 16];
         arr.copy_from_slice(slice);
@@ -724,7 +744,10 @@ impl<'a> ByteReader<'a> {
     #[inline(never)]
     pub fn read_bytes(&mut self) -> Result<Vec<u8>, CodecError> {
         let len = self.read_u32()? as usize;
-        let slice = self.bytes.get(self.pos..self.pos + len).ok_or(CodecError)?;
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + len)
+            .ok_or(CodecError("unexpected EOF"))?;
         self.pos += len;
         Ok(slice.to_vec())
     }
@@ -732,7 +755,7 @@ impl<'a> ByteReader<'a> {
     #[inline(never)]
     pub fn read_str(&mut self) -> Result<String, CodecError> {
         let raw = self.read_bytes()?;
-        String::from_utf8(raw).map_err(|_| CodecError)
+        String::from_utf8(raw).map_err(|_| CodecError("invalid UTF-8 string"))
     }
 }
 
@@ -765,7 +788,7 @@ fn read_cap_payload(r: &mut ByteReader<'_>) -> Result<CapabilityRef, CodecError>
     } else if has_grant == 0 {
         None
     } else {
-        return Err(CodecError);
+        return Err(CodecError("invalid capability grant flag"));
     };
     Ok(CapabilityRef {
         right,
@@ -782,8 +805,14 @@ fn read_cap_payload(r: &mut ByteReader<'_>) -> Result<CapabilityRef, CodecError>
 #[cold]
 #[inline(never)]
 pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
-    if tuple.slots.len() != tuple.values.len() || tuple.slots.len() > u16::MAX as usize {
-        return Err(CodecError);
+    if tuple.slots.len() != tuple.values.len() {
+        return Err(CodecError("tuple slots and values length mismatch"));
+    }
+    if tuple.slots.len() > u16::MAX as usize {
+        return Err(CodecError("tuple slot count exceeds u16 max"));
+    }
+    if tuple.created_seq >= MAX_TUPLE_SEQ || tuple.updated_seq >= MAX_TUPLE_SEQ {
+        return Err(CodecError("tuple sequence exceeds 48-bit bound"));
     }
     let slot_count = tuple.slots.len();
     let dir_bytes = slot_count * TUPLE_SLOT_ENTRY_BYTES;
@@ -820,6 +849,12 @@ pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
 
     for idx in 0..slot_count {
         let meta = &tuple.slots[idx];
+        if meta.slot_id as usize != idx {
+            return Err(CodecError("tuple slot_id does not match directory index"));
+        }
+        if meta.last_slot_write_seq >= MAX_TUPLE_SEQ {
+            return Err(CodecError("slot write sequence exceeds 48-bit bound"));
+        }
         let val = &tuple.values[idx];
         let mut flags: u8 = 0;
         let has_seq_hi16 = meta.last_slot_write_seq > u32::MAX as u64;
@@ -859,7 +894,7 @@ pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
         let payload_offset_or_inline: u32 = if needs_arena {
             let offset = w.len();
             if offset > 0x00FF_FFFF {
-                return Err(CodecError);
+                return Err(CodecError("tuple arena exceeds 24-bit offset"));
             }
             if has_seq_hi16 {
                 w.write_u16(((meta.last_slot_write_seq >> 32) & 0xFFFF) as u16);
@@ -918,15 +953,15 @@ pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
 #[inline(never)]
 pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTupleSlot, CodecError> {
     if bytes.len() < TUPLE_HEADER_BYTES || &bytes[0..4] != TUPLE_MAGIC {
-        return Err(CodecError);
+        return Err(CodecError("invalid CFT1 tuple header"));
     }
     let slot_count = u16::from_le_bytes([bytes[12], bytes[13]]);
     if slot_id >= slot_count {
-        return Err(CodecError);
+        return Err(CodecError("tuple slot_id out of bounds"));
     }
     let dir_off = TUPLE_HEADER_BYTES + (slot_id as usize) * TUPLE_SLOT_ENTRY_BYTES;
     if dir_off + TUPLE_SLOT_ENTRY_BYTES > bytes.len() {
-        return Err(CodecError);
+        return Err(CodecError("tuple slot directory truncated"));
     }
 
     let conf_id = u32::from_le_bytes([
@@ -1001,7 +1036,7 @@ pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTuple
         TAG_BYTES => ScalarValue::Bytes(r.read_bytes()?),
         TAG_CAP => ScalarValue::Cap(read_cap_payload(&mut r)?),
         TAG_CRDT_TEXT => ScalarValue::CrdtText(r.read_str()?),
-        _ => return Err(CodecError),
+        _ => return Err(CodecError("invalid tuple scalar tag")),
     };
 
     Ok(DecodedTupleSlot {
@@ -1021,7 +1056,7 @@ pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTuple
 #[inline(never)]
 pub fn decode_binary_tuple(bytes: &[u8]) -> Result<StoredTuple, CodecError> {
     if bytes.len() < TUPLE_HEADER_BYTES || &bytes[0..4] != TUPLE_MAGIC {
-        return Err(CodecError);
+        return Err(CodecError("invalid CFT1 tuple header"));
     }
     let mut hr = ByteReader::at(bytes, 4)?;
     let relation_id = hr.read_u32()?;
@@ -1588,7 +1623,7 @@ pub fn read_scalar_with_tag(r: &mut ByteReader<'_>, tag: u8) -> Result<ScalarVal
         TAG_BYTES => Ok(ScalarValue::Bytes(r.read_bytes()?)),
         TAG_CAP => Ok(ScalarValue::Cap(read_cap_payload(r)?)),
         TAG_CRDT_TEXT => Ok(ScalarValue::CrdtText(r.read_str()?)),
-        _ => Err(CodecError),
+        _ => Err(CodecError("invalid wire scalar tag")),
     }
 }
 
@@ -1666,6 +1701,43 @@ mod tests {
         assert_eq!(decoded.issuer_did.as_deref(), Some("did:cf:alice"));
         assert_eq!(decoded.slots.len(), 3);
         assert_eq!(decoded.values[2], tuple.values[2]);
+
+        assert!(ScalarValue::CrdtText("collab".to_string()).matches_ssa_type(SsaValueType::Utf8));
+        assert!(!ScalarValue::CrdtText("collab".to_string()).matches_ssa_type(SsaValueType::I64));
+
+        let mut bad_created = tuple.clone();
+        bad_created.created_seq = MAX_TUPLE_SEQ;
+        assert_eq!(
+            encode_binary_tuple(&bad_created),
+            Err(CodecError("tuple sequence exceeds 48-bit bound"))
+        );
+
+        let mut bad_slot_seq = tuple.clone();
+        bad_slot_seq.slots[0].last_slot_write_seq = MAX_TUPLE_SEQ;
+        assert_eq!(
+            encode_binary_tuple(&bad_slot_seq),
+            Err(CodecError("slot write sequence exceeds 48-bit bound"))
+        );
+
+        let mut max_valid_seq = tuple.clone();
+        max_valid_seq.created_seq = MAX_TUPLE_SEQ - 1;
+        max_valid_seq.updated_seq = MAX_TUPLE_SEQ - 1;
+        max_valid_seq.slots[0].last_slot_write_seq = MAX_TUPLE_SEQ - 1;
+        let max_encoded = encode_binary_tuple(&max_valid_seq).expect("encode max u48 seq");
+        assert_eq!(
+            read_binary_tuple_slot(&max_encoded, 0)
+                .expect("read max u48 slot")
+                .meta
+                .last_slot_write_seq,
+            MAX_TUPLE_SEQ - 1
+        );
+
+        let mut bad_slot_idx = tuple;
+        bad_slot_idx.slots[1].slot_id = 5;
+        assert_eq!(
+            encode_binary_tuple(&bad_slot_idx),
+            Err(CodecError("tuple slot_id does not match directory index"))
+        );
     }
 
     #[test]

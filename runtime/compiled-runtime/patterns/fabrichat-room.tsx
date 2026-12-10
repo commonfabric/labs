@@ -95,6 +95,12 @@ export const TEAM_CONF = defineConfClass(1, ["team-eng"]);
 /** Personal isolated `.uhot` catalog confidentiality class (`owner-private`). */
 export const OWNER_PRIVATE_CONF = defineConfClass(2, ["owner-private"]);
 
+/** Combined team and personal `.uhot` confidentiality class. */
+export const TEAM_OWNER_PRIVATE_CONF = defineConfClass(3, [
+  "team-eng",
+  "owner-private",
+]);
+
 const ROOM_SEQ_KEY = "room_seq";
 const MSG_SEQ_KEY = "msg_seq";
 const RX_SEQ_KEY = "rx_seq";
@@ -120,6 +126,19 @@ const ChatCounters = defineRelation("chatCounters", {
   relationId: 28,
   primaryKey: "counterKey",
   skipPolicy: "audited",
+  writeAuthorizedPrincipals: ["*"],
+  columns: {
+    counterKey: "utf8",
+    nextValue: "i64",
+  },
+});
+
+const TeamChatCounters = defineRelation("teamChatCounters", {
+  relationId: 29,
+  primaryKey: "counterKey",
+  skipPolicy: "audited",
+  sharedPartitionMaxExistenceConfId: TEAM_CONF,
+  declaredConfId: TEAM_CONF,
   writeAuthorizedPrincipals: ["*"],
   columns: {
     counterKey: "utf8",
@@ -175,9 +194,8 @@ export const UserCatalog = defineRelation("userCatalog", {
   primaryKey: "catalogKey",
   skipPolicy: "audited",
   ownerColumn: "ownerDid",
-  recipientColumn: "ownerDid",
   declaredConfId: OWNER_PRIVATE_CONF,
-  sharedPartitionMaxExistenceConfId: OWNER_PRIVATE_CONF,
+  sharedPartitionMaxExistenceConfId: TEAM_OWNER_PRIVATE_CONF,
   writeAuthorizedPrincipals: ["*"],
   stampAuthoredByCaller: true,
   columns: {
@@ -278,8 +296,8 @@ export const Reactions = defineStatement("reactions", {
 });
 
 /**
- * Helper for room, message, and reaction handlers, which increments and returns
- * the monotonic sequence counter stored at `counterKey`.
+ * Helper for public room, message, and reaction handlers, which increments and
+ * returns the monotonic sequence counter stored at `counterKey`.
  */
 function allocChatCounter(counterKey: string): number {
   let nextValue = 1;
@@ -287,6 +305,20 @@ function allocChatCounter(counterKey: string): number {
     nextValue = ChatCounters.get(counterKey).nextValue + 1;
   }
   ChatCounters.set(counterKey, { counterKey, nextValue }, 0);
+  return nextValue;
+}
+
+/**
+ * Helper for `team-eng` room handlers, which increments and returns the
+ * confidential sequence counter stored at `counterKey` without mutating public
+ * `ChatCounters`.
+ */
+function allocTeamChatCounter(counterKey: string): number {
+  let nextValue = 1;
+  if (TeamChatCounters.has(counterKey)) {
+    nextValue = TeamChatCounters.get(counterKey).nextValue + 1;
+  }
+  TeamChatCounters.set(counterKey, { counterKey, nextValue }, TEAM_CONF);
   return nextValue;
 }
 
@@ -490,18 +522,33 @@ export const createRoom = defineHandler(
     }
 
     const catalogKey = callerDid + ":" + resolvedRoomId;
-    UserCatalog.set(
-      catalogKey,
-      {
+    if (isTeam) {
+      UserCatalog.set(
         catalogKey,
-        ownerDid: callerDid,
-        roomId: resolvedRoomId,
-        roomCap,
-        state: "saved",
-        lastTitle: cleanTitle,
-      },
-      OWNER_PRIVATE_CONF,
-    );
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: resolvedRoomId,
+          roomCap,
+          state: "saved",
+          lastTitle: cleanTitle,
+        },
+        TEAM_OWNER_PRIVATE_CONF,
+      );
+    } else {
+      UserCatalog.set(
+        catalogKey,
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: resolvedRoomId,
+          roomCap,
+          state: "saved",
+          lastTitle: cleanTitle,
+        },
+        OWNER_PRIVATE_CONF,
+      );
+    }
     return resolvedRoomId;
   },
 );
@@ -694,18 +741,33 @@ export const joinJoinableRoom = defineHandler(
     }
 
     const catalogKey = callerDid + ":" + cleanRoomId;
-    UserCatalog.set(
-      catalogKey,
-      {
+    if (room.requiresTeamOnly) {
+      UserCatalog.set(
         catalogKey,
-        ownerDid: callerDid,
-        roomId: cleanRoomId,
-        roomCap: room.roomCap,
-        state: "saved",
-        lastTitle: room.title,
-      },
-      OWNER_PRIVATE_CONF,
-    );
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: "saved",
+          lastTitle: room.title,
+        },
+        TEAM_OWNER_PRIVATE_CONF,
+      );
+    } else {
+      UserCatalog.set(
+        catalogKey,
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: "saved",
+          lastTitle: room.title,
+        },
+        OWNER_PRIVATE_CONF,
+      );
+    }
     return cleanRoomId;
   },
 );
@@ -911,47 +973,43 @@ export const setCatalogState = defineHandler(
         "Room requires team clearance",
       );
     }
+    assert(
+      effectiveAccessLevel(cleanRoomId, callerDid) !== "NONE",
+      "ROOM_ACCESS_DENIED",
+      "Caller lacks access to update catalog state for this room",
+    );
 
     const effectiveState = strTrim(state) === "archived" ? "archived" : "saved";
     const resolvedTitle = !isNull(lastTitle) && strTrim(lastTitle).length > 0
       ? strTrim(lastTitle)
       : room.title;
     const catalogKey = callerDid + ":" + cleanRoomId;
-    UserCatalog.set(
-      catalogKey,
-      {
+    if (room.requiresTeamOnly) {
+      UserCatalog.set(
         catalogKey,
-        ownerDid: callerDid,
-        roomId: cleanRoomId,
-        roomCap: room.roomCap,
-        state: effectiveState,
-        lastTitle: resolvedTitle,
-      },
-      OWNER_PRIVATE_CONF,
-    );
-
-    const memberKey = cleanRoomId + ":" + callerDid;
-    if (RoomMembers.has(memberKey)) {
-      const mem = RoomMembers.get(memberKey);
-      if (room.requiresTeamOnly) {
-        RoomMembers.set(
-          memberKey,
-          {
-            ...mem,
-            catalogState: effectiveState,
-          },
-          TEAM_CONF,
-        );
-      } else {
-        RoomMembers.set(
-          memberKey,
-          {
-            ...mem,
-            catalogState: effectiveState,
-          },
-          0,
-        );
-      }
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: effectiveState,
+          lastTitle: resolvedTitle,
+        },
+        TEAM_OWNER_PRIVATE_CONF,
+      );
+    } else {
+      UserCatalog.set(
+        catalogKey,
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: effectiveState,
+          lastTitle: resolvedTitle,
+        },
+        OWNER_PRIVATE_CONF,
+      );
     }
     return catalogKey;
   },
@@ -1007,18 +1065,33 @@ export const retitleRoom = defineHandler(
     const prevState = UserCatalog.has(catalogKey)
       ? UserCatalog.get(catalogKey).state
       : "saved";
-    UserCatalog.set(
-      catalogKey,
-      {
+    if (room.requiresTeamOnly) {
+      UserCatalog.set(
         catalogKey,
-        ownerDid: callerDid,
-        roomId: cleanRoomId,
-        roomCap: room.roomCap,
-        state: prevState,
-        lastTitle: cleanTitle,
-      },
-      OWNER_PRIVATE_CONF,
-    );
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: prevState,
+          lastTitle: cleanTitle,
+        },
+        TEAM_OWNER_PRIVATE_CONF,
+      );
+    } else {
+      UserCatalog.set(
+        catalogKey,
+        {
+          catalogKey,
+          ownerDid: callerDid,
+          roomId: cleanRoomId,
+          roomCap: room.roomCap,
+          state: prevState,
+          lastTitle: cleanTitle,
+        },
+        OWNER_PRIVATE_CONF,
+      );
+    }
     return cleanTitle;
   },
 );
@@ -1257,7 +1330,9 @@ export const sendMessage = defineHandler(
     const shownIn = cleanRootId.length > 0
       ? (broadcastToMain ? "both" : "thread")
       : "main";
-    const seq = allocChatCounter(MSG_SEQ_KEY);
+    const seq = room.requiresTeamOnly
+      ? allocTeamChatCounter(MSG_SEQ_KEY)
+      : allocChatCounter(MSG_SEQ_KEY);
     const sentAtNsec = nowNsec + seq;
     const topicMentions = regexExtractAll(cleanBody, "top/[1-9][0-9]*");
 
@@ -1378,7 +1453,10 @@ export const editMessage = defineHandler(
     );
 
     const room = Rooms.get(cleanRoomId);
-    const editedAtNsec = nowNsec + allocChatCounter(MSG_SEQ_KEY);
+    const editedAtNsec = nowNsec +
+      (room.requiresTeamOnly
+        ? allocTeamChatCounter(MSG_SEQ_KEY)
+        : allocChatCounter(MSG_SEQ_KEY));
     const topicMentions = regexExtractAll(cleanBody, "top/[1-9][0-9]*");
 
     if (room.requiresTeamOnly) {
@@ -1451,7 +1529,10 @@ export const deleteMessage = defineHandler(
     );
 
     const room = Rooms.get(cleanRoomId);
-    const editedAtNsec = nowNsec + allocChatCounter(MSG_SEQ_KEY);
+    const editedAtNsec = nowNsec +
+      (room.requiresTeamOnly
+        ? allocTeamChatCounter(MSG_SEQ_KEY)
+        : allocChatCounter(MSG_SEQ_KEY));
 
     if (room.requiresTeamOnly) {
       Messages.set(
@@ -1540,7 +1621,10 @@ export const obliterateMessage = defineHandler(
       );
     }
 
-    const editedAtNsec = nowNsec + allocChatCounter(MSG_SEQ_KEY);
+    const editedAtNsec = nowNsec +
+      (room.requiresTeamOnly
+        ? allocTeamChatCounter(MSG_SEQ_KEY)
+        : allocChatCounter(MSG_SEQ_KEY));
     if (room.requiresTeamOnly) {
       Messages.set(
         cleanMsgId,
@@ -1638,7 +1722,10 @@ export const toggleReaction = defineHandler(
       result = "removed";
     } else {
       const reactionCap = mintCap(spaceDid, "reaction", "read");
-      const sentAtNsec = nowNsec + allocChatCounter(RX_SEQ_KEY);
+      const sentAtNsec = nowNsec +
+        (room.requiresTeamOnly
+          ? allocTeamChatCounter(RX_SEQ_KEY)
+          : allocChatCounter(RX_SEQ_KEY));
       const payload = cleanEmoji + ":" + callerDid + ":" +
         i64ToUtf8(sentAtNsec);
 
@@ -1756,7 +1843,10 @@ export const reactMessage = defineHandler(
     }
 
     const reactionCap = mintCap(spaceDid, "reaction", "read");
-    const sentAtNsec = nowNsec + allocChatCounter(RX_SEQ_KEY);
+    const sentAtNsec = nowNsec +
+      (room.requiresTeamOnly
+        ? allocTeamChatCounter(RX_SEQ_KEY)
+        : allocChatCounter(RX_SEQ_KEY));
     const payload = cleanEmoji + ":" + callerDid + ":" + i64ToUtf8(sentAtNsec);
 
     if (room.requiresTeamOnly) {
@@ -1874,47 +1964,24 @@ export const visibleRoomsView = defineView(
   },
   (env) =>
     scan(Rooms)
-      .filter((r) => effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE")
-      .map((r) => ({
-        key: r.roomId,
-        roomId: r.roomId,
-        roomSpaceDid: r.roomSpaceDid,
-        slug: r.slug,
-        title: r.title,
-        kind: r.kind,
-        joinable: r.joinable,
-        requiresTeamOnly: r.requiresTeamOnly,
-        ownersMayObliterate: r.ownersMayObliterate,
-        ownerDid: r.ownerDid,
-        createdAt: r.createdAt,
-        createdNsec: r.createdNsec,
-        viewerCatalogKey: env.viewerDid + ":" + r.roomId,
-        viewerMemberKey: r.roomId + ":" + env.viewerDid,
-      }))
-      .leftJoin(UserCatalog, "viewerCatalogKey", "catalogKey", {
-        rightPrefix: "cat",
-      })
-      .leftJoin(RoomMembers, "viewerMemberKey", "memberKey", {
-        rightPrefix: "mem",
-      })
       .filter((r) => {
+        const accessible =
+          effectiveAccessLevel(r.roomId, env.viewerDid) !== "NONE";
         const want = !isNull(env.catalogFilter) &&
             env.catalogFilter === "archived"
           ? "archived"
           : "saved";
-        const resolvedState = r.catState.length > 0
-          ? r.catState
-          : r.memCatalogState.length > 0
-          ? r.memCatalogState
+        const catKey = env.viewerDid + ":" + r.roomId;
+        const resolvedState = UserCatalog.has(catKey)
+          ? UserCatalog.get(catKey).state
           : "saved";
-        return resolvedState === want;
+        return accessible && resolvedState === want;
       })
       .map((r) => {
         const accessLevel = effectiveAccessLevel(r.roomId, env.viewerDid);
-        const catalogState = r.catState.length > 0
-          ? r.catState
-          : r.memCatalogState.length > 0
-          ? r.memCatalogState
+        const catKey = env.viewerDid + ":" + r.roomId;
+        const catalogState = UserCatalog.has(catKey)
+          ? UserCatalog.get(catKey).state
           : "saved";
         return {
           roomId: r.roomId,
@@ -1934,7 +2001,7 @@ export const visibleRoomsView = defineView(
           catalogState,
         };
       })
-      .topK("createdNsec", "asc", 50),
+      .topK("createdNsec", "desc", 50),
 );
 
 /** Selected room header metadata and viewer capability projection view. */
@@ -1966,12 +2033,8 @@ export const selectedRoomView = defineView(
         ownerDid: r.ownerDid,
         createdAt: r.createdAt,
         createdNsec: r.createdNsec,
-        viewerCatalogKey: env.viewerDid + ":" + r.roomId,
         viewerMemberKey: r.roomId + ":" + env.viewerDid,
       }))
-      .leftJoin(UserCatalog, "viewerCatalogKey", "catalogKey", {
-        rightPrefix: "cat",
-      })
       .leftJoin(RoomMembers, "viewerMemberKey", "memberKey", {
         rightPrefix: "mem",
       })
@@ -1979,10 +2042,9 @@ export const selectedRoomView = defineView(
         const accessLevel = effectiveAccessLevel(r.roomId, env.viewerDid);
         const isExplicitMember = r.memMemberDid.length > 0 &&
           r.memAccessLevel !== "REVOKED";
-        const catalogState = r.catState.length > 0
-          ? r.catState
-          : r.memCatalogState.length > 0
-          ? r.memCatalogState
+        const catKey = env.viewerDid + ":" + r.roomId;
+        const catalogState = UserCatalog.has(catKey)
+          ? UserCatalog.get(catKey).state
           : "saved";
         return {
           roomId: r.roomId,
@@ -2477,10 +2539,18 @@ export const messageReactions = defineView(
   { keyLookupColumn: "msgId" },
 );
 
-/** Owner-isolated per-user catalog view evaluated against `.uhot` `user_cur`. */
+/** Owner-scoped per-user catalog view. */
 export const userCatalogView = defineView(
   "userCatalogView",
-  scan(UserCatalog).topK("roomId", "asc", 200),
+  {
+    params: [
+      { name: "viewerDid", kind: "utf8", systemBinding: "viewerDid" },
+    ],
+  },
+  (env) =>
+    scan(UserCatalog)
+      .filter((c) => c.ownerDid === env.viewerDid)
+      .topK("roomId", "asc", 200),
 );
 
 export default pattern(() => {

@@ -145,6 +145,29 @@ describe("conf-interner", () => {
           expect(ab1).toBe(ab2);
           expect(counters.cfcChecks).toBe(0);
         });
+
+        it("promotes cached join results into `dataClassIds` when a `boundaryCeilingOnly` operand becomes a data class", () => {
+          const interner = new ConfClassInterner();
+          const dataA = interner.intern([cfcAtom.user(ALICE)]);
+          const ceilingB = interner.intern([cfcAtom.user(BOB)], undefined, {
+            boundaryCeilingOnly: true,
+          });
+          expect(interner.isDataClass(dataA)).toBe(true);
+          expect(interner.isDataClass(ceilingB)).toBe(false);
+
+          const joinedWhileCeiling = interner.joinConf(dataA, ceilingB);
+          expect(interner.isDataClass(joinedWhileCeiling)).toBe(false);
+          expect(interner.dataClassIds).not.toContain(joinedWhileCeiling);
+
+          const promotedB = interner.intern([cfcAtom.user(BOB)]);
+          expect(promotedB).toBe(ceilingB);
+          expect(interner.isDataClass(ceilingB)).toBe(true);
+
+          const joinedAfterPromotion = interner.joinConf(dataA, promotedB);
+          expect(joinedAfterPromotion).toBe(joinedWhileCeiling);
+          expect(interner.isDataClass(joinedAfterPromotion)).toBe(true);
+          expect(interner.dataClassIds).toContain(joinedAfterPromotion);
+        });
       });
 
       describe("canFlowStructural()", () => {
@@ -297,6 +320,14 @@ describe("conf-interner", () => {
           expect(wheel.advanceTo(100)).toEqual([slotB]);
           expect(wheel.size).toBe(1);
           expect(wheel.peekNextExpirySec()).toBe(150);
+
+          // Scheduling a deadline at or below the active tick drains on a
+          // repeated `advanceTo()` call at the same tick without waiting for
+          // the next coarse tick.
+          const slotLate = { relationId: 3, primaryKey: "row-late", slotId: 0 };
+          wheel.schedule(slotLate, 100);
+          expect(wheel.advanceTo(100)).toEqual([slotLate]);
+          expect(wheel.size).toBe(1);
 
           expect(wheel.advanceTo(200)).toEqual([slotA]);
           expect(wheel.size).toBe(0);

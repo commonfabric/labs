@@ -57,6 +57,7 @@ fn write_exec_error_frame(buf: &mut Vec<u8>, fuel: u32, code: &str, message: &st
     w.write_u32(fuel);
     w.write_str(code);
     w.write_str(message);
+    w.write_u32(0);
     *buf = w.into_vec();
 }
 
@@ -100,7 +101,7 @@ pub extern "C" fn wasm_verify_function() -> u32 {
         let mut reader = ByteReader::new(&arena.input_buf);
         match decode_ssa_function(&mut reader) {
             Err(err) => {
-                write_error_frame(&mut arena.output_buf, "CodecError", err.message());
+                write_error_frame(&mut arena.output_buf, "CodecError", err.0);
                 0
             }
             Ok(func) => match verify_ssa_function(&func) {
@@ -131,17 +132,12 @@ pub extern "C" fn wasm_execute_function() -> u32 {
         } = &mut *arena;
         match decode_and_execute_cached(input_buf, func_cache) {
             Err(err) => {
-                write_exec_error_frame(output_buf, 0, "CodecError", err.message());
+                write_exec_error_frame(output_buf, 0, "CodecError", err.0);
             }
             Ok(output) => match encode_vm_execution_output(&output) {
                 Ok(encoded) => *output_buf = encoded,
                 Err(err) => {
-                    write_exec_error_frame(
-                        output_buf,
-                        output.fuel_used,
-                        "CodecError",
-                        err.message(),
-                    );
+                    write_exec_error_frame(output_buf, output.fuel_used, "CodecError", err.0);
                 }
             },
         }
@@ -165,7 +161,7 @@ pub extern "C" fn wasm_read_tuple_slot(slot_id: u32) -> u32 {
                 1
             }
             Err(err) => {
-                write_error_frame(&mut arena.output_buf, "CodecError", err.message());
+                write_error_frame(&mut arena.output_buf, "CodecError", err.0);
                 0
             }
         }
