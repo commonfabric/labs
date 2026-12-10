@@ -33,7 +33,7 @@
     "@node/vm": "node:vm",
     "@opentelemetry/api": "npm:@opentelemetry/api@^1.9.1",
     "@types/ws": "npm:@types/ws@^8.18.1",
-    "ses": "npm:ses@^2.2.0",
+    "ses": "npm:ses@2.2.0",
     "typescript": "npm:typescript@6.0.3",
     "ws": "npm:ws@^8.21.3"
   },
