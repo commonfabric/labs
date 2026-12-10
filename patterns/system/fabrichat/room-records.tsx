@@ -514,19 +514,13 @@ export interface MessageEntry extends ViewItem {
   authorKey?: string;
 }
 
-/** The entries of a room's messages, and every author among them. */
+/** The entries of a room's messages. */
 export interface MessageEntries {
   /**
    * Every stored message the room can read (see `readableMessage()`), in
    * the order recorded.
    */
   entries: MessageEntry[];
-
-  /**
-   * Every author, each once, in the order each first appears, by the link
-   * each message stores; an obliterated message names none.
-   */
-  authors: ProfileCell[];
 
   /** Each entry's record, by its key. */
   records: ReadonlyMap<string, MessageRecord>;
@@ -631,19 +625,16 @@ export const readableReactions = (
 
 /**
  * Every stored message of `messages` the room can read (see
- * `readableMessage()`), as an entry, with the authors among them, in one walk
- * of the list. A message it can't read is one no handler stores, and has no
- * entry, so the other messages' entries don't depend on it. It writes nothing,
- * which its parameter declares by being a `Cell` where `MessagesCell` is a
- * `Writable`: a computation that hands a cell to a helper of another module is
- * scheduled as a writer of that cell when the helper's parameter is a
- * `Writable`.
+ * `readableMessage()`), as an entry, in one walk of the list. A message it
+ * can't read is one no handler stores, and has no entry, so the other
+ * messages' entries don't depend on it. It writes nothing, which its
+ * parameter declares by being a `Cell` where `MessagesCell` is a `Writable`:
+ * a computation that hands a cell to a helper of another module is scheduled
+ * as a writer of that cell when the helper's parameter is a `Writable`.
  */
 export const messageEntries = (
   messages: Cell<MessagesValue>,
 ): MessageEntries => {
-  const authorKeys = new Set<string>();
-  const authors: ProfileCell[] = [];
   const records = new Map<string, MessageRecord>();
   let legacyReplies = 0;
   const entries = indexesOf(messages).flatMap(
@@ -684,12 +675,6 @@ export const messageEntries = (
       };
       const author = record.authorProfile;
       const authorKey = author === undefined ? undefined : profileKeyOf(author);
-      if (author !== undefined && authorKey !== undefined) {
-        if (!authorKeys.has(authorKey)) {
-          authorKeys.add(authorKey);
-          authors.push(author);
-        }
-      }
       return [{
         ...item,
         cell,
@@ -699,7 +684,7 @@ export const messageEntries = (
       }];
     },
   );
-  return { entries, authors, records, legacyReplies };
+  return { entries, records, legacyReplies };
 };
 
 /** What `messageRightsOf()` reads of a message: its author and its body. */

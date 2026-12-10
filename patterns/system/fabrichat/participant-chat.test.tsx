@@ -1,22 +1,26 @@
 /**
- * Starting a direct chat from a FabriChat room's participants. A participant
- * other than the viewer, whose profile attests a principal, offers a chat, and
- * starting one asks the viewer's manager for a direct room with that
- * principal. A participant whose profile points at no inbox is sent nothing,
- * and, named by their profile, gets no notice. Each person writes their own
- * profile here, so its label names them, as a Fabric profile's does.
+ * Starting a direct chat from a FabriChat room's members. A member other than
+ * the viewer, who has a profile, offers a chat, and starting one asks the
+ * viewer's manager for a direct room with that member's principal. A member
+ * whose profile points at no inbox is sent nothing, and, named by their
+ * profile, gets no notice. Each person writes their own profile here, so its
+ * label names them, as a Fabric profile's does.
  */
 import {
   action,
-  type AddIntegrity,
   assert,
+  type Cell,
+  computed,
   currentPrincipal,
   equals,
   handler,
+  isWellFormedDID,
   multiUserTest,
   pattern,
   principalOf,
   type RepresentsCurrentUser,
+  type SpaceGrantLevel,
+  type SpaceMemberOf,
   TESTS,
   type TrustedActionWrite,
   UI,
@@ -32,7 +36,7 @@ import {
 } from "../../tools/test-support/vnode-helpers.ts";
 import { FabriChatManagerCore } from "./manager.tsx";
 import { type MessagesValue } from "./room-records.tsx";
-import { FabriChatRoomCore, ParticipantChip } from "./room.tsx";
+import { FabriChatRoomCore, MemberChip } from "./room.tsx";
 import {
   CHAT_SEND_ACTION,
   CHAT_SEND_SURFACE,
@@ -50,7 +54,7 @@ type ManagerArg = Parameters<typeof FabriChatManagerCore>[0];
 /** An empty shared-space catalog, as a manager lists its rooms from. */
 const emptyCatalog = () =>
   Writable.of<SharedSpaceCatalogStorage>({ entries: {}, offers: {} });
-type ChipArg = Parameters<typeof ParticipantChip>[0];
+type ChipArg = Parameters<typeof MemberChip>[0];
 
 /** The reviewed surface and action a person writes their own profile from. */
 const PROFILE_SURFACE = "FabriChatTestProfileSurface";
@@ -89,16 +93,21 @@ const writeOwnProfile = handler<unknown, ProfileWriteState>((
   profile.set({ name } as OwnProfile);
 });
 
-/** A profile whose label names no principal. */
-type UnclaimedProfile = AddIntegrity<
-  ChatProfile,
-  readonly ["fabrichat-test-profile"]
->;
-
 const sendGesture = { surface: CHAT_SEND_SURFACE, action: CHAT_SEND_ACTION };
 const startGesture = { surface: CHAT_START_SURFACE, action: CHAT_START_ACTION };
 
 const typed = (text: string) => ({ type: "click", target: { value: text } });
+
+/**
+ * The member `did` names, as the room's `members` lists them, once `did` is
+ * recorded.
+ */
+const memberNamed = (
+  did: string,
+  level: SpaceGrantLevel,
+  profiles: Cell<unknown>[],
+): SpaceMemberOf<Cell<unknown>> | undefined =>
+  isWellFormedDID(did) ? { principal: did, level, profiles } : undefined;
 
 // How a chip shows its chat control.
 const chatDisplay = (chip: unknown): unknown =>
@@ -157,8 +166,8 @@ export const setup = pattern(() => ({
   aliceDid: Writable.of<string>(""),
 }));
 
-// Writes her profile, notes her principal, and sends a message, which makes
-// her one of the room's participants.
+// Writes her profile, notes her principal, and sends a message, through which
+// Bob reaches her profile.
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<OwnProfile>();
   const writeProfile = writeOwnProfile({ profile, name: "Alice" });
@@ -189,7 +198,6 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
 // Has a manager, and finds a chat offered with Alice alone.
 export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<OwnProfile>();
-  const unclaimed = Writable.of<UnclaimedProfile>({ name: "Nobody" });
   const writeProfile = writeOwnProfile({ profile, name: "Bob" });
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const bobDid = Writable.of<string>("");
@@ -209,18 +217,24 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     myProfile: profile,
     startDirect: manager.openDirect,
   };
-  // Alice's profile, reached as the room reaches it: through her message.
+  // Alice's profile, reached through her message.
   const aliceProfile = setup.records.messages.key(0).key("authorProfile");
-  const aliceChip = ParticipantChip({
-    participant: aliceProfile,
+  // Each member as the room's `members` lists them: Alice with her profile,
+  // Bob with his own, and Alice again with none of hers on the roster.
+  const aliceChip = MemberChip({
+    member: computed(() =>
+      memberNamed(setup.aliceDid.get(), "WRITE", [aliceProfile])
+    ),
     ...chipFor,
   } as ChipArg);
-  const ownChip = ParticipantChip(
-    { participant: profile, ...chipFor } as ChipArg,
-  );
-  const unclaimedChip = ParticipantChip(
-    { participant: unclaimed, ...chipFor } as ChipArg,
-  );
+  const ownChip = MemberChip({
+    member: computed(() => memberNamed(bobDid.get(), "OWNER", [profile])),
+    ...chipFor,
+  } as ChipArg);
+  const profilelessChip = MemberChip({
+    member: computed(() => memberNamed(setup.aliceDid.get(), "WRITE", [])),
+    ...chipFor,
+  } as ChipArg);
 
   return {
     [TESTS]: [
@@ -247,7 +261,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         assertion: assert(() =>
           chatDisplay(aliceChip[UI]) === "inline-flex" &&
           chatDisplay(ownChip[UI]) === "none" &&
-          chatDisplay(unclaimedChip[UI]) === "none"
+          chatDisplay(profilelessChip[UI]) === "none"
         ),
       },
       // Alice's chip names her by her profile, and its click is the viewer's

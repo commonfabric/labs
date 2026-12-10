@@ -225,11 +225,11 @@ export default pattern(() => {
         ),
       },
       { assertion: assert(() => alice.messages.count === 3) },
+      // The participants are those who joined, and no one has: a sender is
+      // not one for having sent.
       {
         assertion: assert(() =>
-          alice.participants.length === 2 &&
-          equals(alice.participants[0], aliceProfile) &&
-          equals(alice.participants[1], bobProfile)
+          alice.messages.count === 3 && alice.participants.length === 0
         ),
       },
 

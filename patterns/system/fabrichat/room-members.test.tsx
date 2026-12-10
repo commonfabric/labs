@@ -1,23 +1,27 @@
 /**
  * A FabriChat room's members, as a client that draws natively reads them from
- * the room's views: its space's members, each principal the space's access
- * list names with the profiles on the room's roster that are their own, and
- * not the room's participants, which are claims. Alice, the space's OWNER,
- * joins under her profile, adds one whose label names no one, and sends under
- * a second profile of her own without joining under it. Bob, at WRITE, sends
- * without joining. Carol, at READ, does neither. Dave, whom the list leaves
- * out, joins anyway. The participants are all five profiles, and the members
- * are Alice, Bob and Carol, sorted by DID: Alice with the one profile she
- * joined under, and Bob and Carol with none. Each person writes their own
- * profile here, so its label names them, as a Fabric profile's does. That a
- * reader whom a profile's space refuses reads the members without a write
- * fight is something only spaces other than the test's own show, so
+ * the room's views and as the room's chip row shows them: its space's
+ * members, each principal the space's access list names with the profiles on
+ * the room's roster that are their own, and not the room's participants,
+ * which are claims. Alice, the space's OWNER, joins under her profile, adds
+ * one whose label names no one, and sends under a second profile of her own
+ * without joining under it. Bob, at WRITE, sends without joining. Carol, at
+ * READ, does neither. Dave, whom the list leaves out, joins anyway. The
+ * participants are the three profiles joined, and no author besides; the
+ * members are Alice, Bob and Carol, sorted by DID: Alice with the one profile
+ * she joined under, and Bob and Carol with none, so their chips show their
+ * principals, and no chip shows a profile someone only sent under.
+ * Each person writes their own profile here, so its label names them, as a
+ * Fabric profile's does. That a reader whom a profile's space refuses reads
+ * the members without a write fight is something only spaces other than the
+ * test's own show, so
  * `../../integration/fabrichat-room-members-multi-runtime.test.ts` checks it.
  */
 import {
   action,
   type AddIntegrity,
   assert,
+  type Cell,
   computed,
   currentPrincipal,
   equals,
@@ -27,17 +31,27 @@ import {
   type RepresentsCurrentUser,
   TESTS,
   type TrustedActionWrite,
+  UI,
   VIEWS,
   Writable,
 } from "commonfabric";
 import type { ParticipantRoster } from "../loom/participants.tsx";
 import type { SpaceMember } from "../social-space/member-set.ts";
+import { shortDid } from "../social-space/short-did.ts";
+import {
+  findElement,
+  findElements,
+  findNodeById,
+  findNodeByProp,
+  propValue,
+} from "../../tools/test-support/vnode-helpers.ts";
 import { type MessagesValue } from "./room-records.tsx";
 import { FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_SEND_ACTION,
   CHAT_SEND_SURFACE,
   type ChatProfile,
+  type ProfileCell,
 } from "./schemas.tsx";
 
 type RoomArg = Parameters<typeof FabriChatRoomCore>[0];
@@ -124,9 +138,34 @@ const memberOf = (
 ): SpaceMember | undefined =>
   members?.find((member) => member.principal === did);
 
+/**
+ * The profile the message of `messages` whose text is `text` was sent under,
+ * if there is one.
+ */
+const authorOf = (
+  messages: Writable<MessagesValue>,
+  text: string,
+): Cell<ProfileCell | undefined> | undefined => {
+  const index = messages.get().findIndex((message) => message?.body === text);
+  return index < 0 ? undefined : messages.key(index).key("authorProfile");
+};
+
+/** The chip the room's chip row shows for the principal `did`, if any. */
+const chipOf = (room: unknown, did: string): unknown | undefined =>
+  findNodeByProp(findNodeById(room, "fabrichat-members"), "title", did);
+
+/** The badge of the chip the room's chip row shows for `did`, if any. */
+const badgeOf = (room: unknown, did: string): unknown | undefined =>
+  findElement(chipOf(room, did), "cf-profile-badge");
+
+/** The profile the badge of the chip for `did` shows, if any. */
+const badgeProfileOf = (room: unknown, did: string): object | undefined => {
+  const bound = propValue(badgeOf(room, did), "$profile");
+  return typeof bound === "object" && bound !== null ? bound : undefined;
+};
+
 // Joins the room under her profile, adds one that attests no one, and sends a
-// message under a second profile of her own, which makes it a participant
-// without joining under it.
+// message under a second profile of her own without joining under it.
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<OwnProfile>();
   const otherProfile = Writable.of<OwnProfile>();
@@ -174,8 +213,8 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   };
 });
 
-// Sends a message without joining, which makes him a participant only as an
-// author, and reads the members through the room's views.
+// Sends a message without joining, and reads the participants and members
+// through the room's views and its chip row.
 export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<OwnProfile>();
   const room = FabriChatRoomCore({
@@ -204,9 +243,24 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         event: typed("Hello from Bob"),
         trustedUi: sendGesture,
       },
-      // Five participants: Alice's profile, the unclaimed one and Dave's, as
-      // joined, then the two authors, Alice's other profile and Bob's.
-      { assertion: assert(() => room.participants.length === 5) },
+      // Three participants, those joined: Alice's profile, the unclaimed one
+      // and Dave's. Neither profile sent under without joining is among
+      // them, Alice's other one or Bob's.
+      {
+        assertion: assert(() => {
+          const authors = [
+            authorOf(setup.records.messages, "Hello from Alice at work"),
+            authorOf(setup.records.messages, "Hello from Bob"),
+          ];
+          return room.participants.length === 3 &&
+            authors.every((author) =>
+              author !== undefined &&
+              !room.participants.some((participant) =>
+                equals(participant, author)
+              )
+            );
+        }),
+      },
       // Three members: everyone the access list names, in DID order, and not
       // Dave, whose profile is on the roster all the same.
       {
@@ -249,6 +303,48 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
               0 &&
             memberOf(room.members, setup.carolDid.get())?.profiles.length ===
               0;
+        }),
+      },
+      // The chip row shows one chip for each member. Alice's shows the
+      // profile she joined under; Bob's and Carol's, with no profile, show
+      // their principals, shortened.
+      {
+        assertion: assert(() => {
+          const own = memberOf(room.members, setup.aliceDid.get())?.profiles ??
+            [];
+          const bob = setup.bobDid.get();
+          const carol = setup.carolDid.get();
+          return findElements(
+                findNodeById(room[UI], "fabrichat-members"),
+                "cf-profile-badge",
+              ).length === 3 &&
+            equals(badgeProfileOf(room[UI], setup.aliceDid.get()), own[0]) &&
+            badgeProfileOf(room[UI], bob) === undefined &&
+            propValue(badgeOf(room[UI], bob), "fallbackName") ===
+              shortDid(bob) &&
+            propValue(badgeOf(room[UI], carol), "fallbackName") ===
+              shortDid(carol);
+        }),
+      },
+      // No chip shows Dave, whom the list doesn't name though he joined, nor
+      // a profile sent under without joining, Alice's other one or Bob's.
+      {
+        assertion: assert(() => {
+          const authors = [
+            authorOf(setup.records.messages, "Hello from Alice at work"),
+            authorOf(setup.records.messages, "Hello from Bob"),
+          ];
+          const shown = [
+            setup.aliceDid.get(),
+            setup.bobDid.get(),
+            setup.carolDid.get(),
+          ].map((did) => badgeProfileOf(room[UI], did));
+          return setup.daveDid.get() !== "" &&
+            chipOf(room[UI], setup.daveDid.get()) === undefined &&
+            authors.every((author) =>
+              author !== undefined &&
+              !shown.some((profile) => equals(profile, author))
+            );
         }),
       },
     ],

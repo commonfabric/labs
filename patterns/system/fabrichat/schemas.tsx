@@ -468,8 +468,9 @@ export interface ChatRoomActivity {
  * costs little to read: what the room says about itself, how many messages it
  * holds and when the newest was sent, which the room derives from its
  * messages alone, and its roster, which the room stores. It leaves out the
- * rest of the room's data face. Its `participants` lists every author beside
- * those the roster holds, so deriving it reads every message. A room's
+ * rest of the room's data face. Its `participants` is the roster for a room
+ * that is its space's root, and for any other room also reads the
+ * participants that root lists, so the link carries the roster alone. A room's
  * `canSend` is decided per reader, from their own profile, and its
  * `messages.windows` are each session's own, so both reach documents of a
  * member's own, as the room's rendering does. Its `messages.latest` is

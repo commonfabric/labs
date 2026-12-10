@@ -1070,7 +1070,7 @@ of a room (`joinVisitedRoomOf()`), so every room has all of its members on the
 roster whatever its size.
 
 The profiles are the reason the fixture goes through Home rather than a
-stand-in. Every participant chip and every author badge reads a profile in
+stand-in. Every member chip and every author badge reads a profile in
 another space, so a room of twelve members opens thirteen spaces besides its
 own, and a stand-in profile would leave all of those reads out.
 

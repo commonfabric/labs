@@ -7,7 +7,7 @@
  * starter created from their manager, and thirty messages written by the
  * members in turn, one thread of five replies, and a reaction on every third
  * message. `fabrichat-room-fixture.ts` builds it, and says why the profiles
- * matter: every participant chip and author badge reads a document in another
+ * matter: every member chip and author badge reads a document in another
  * space.
  *
  * Each segment is its own benchmark, so the dashboard charts what a person

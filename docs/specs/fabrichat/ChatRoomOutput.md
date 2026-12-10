@@ -15,7 +15,7 @@ interface ChatRoomOutput {
   /** The shape of `replyTo` the room reads and stores. */
   replyShape: "thread-quotes";
 
-  /** The room's participants, plus any author it doesn't list. */
+  /** The room's participants, as its space's root lists them. */
   participants: Cell<ChatProfile>[];
 
   /** Those who joined the room itself, in the order they joined. */
@@ -213,37 +213,37 @@ space.
 - The room stores no names or avatars. Messages and reactions link people's
   profiles ([`ChatProfile`](ChatProfile.md)) and copy nothing from them.
 - **`participants`** are links to profiles, compared with `equals()`: the
-  profiles its space's root lists, as [membership](#membership) says, plus any
-  author none of them is, each once. They are not proof of access.
+  profiles its space's root lists, as [membership](#membership) says, each
+  once. An author who never joined is not among them. They are not proof of
+  access.
 - **`roster`** holds the profiles of those who joined the room itself, each
-  added once through
-  [`addParticipant`](#addparticipantprofile-cellchatprofile), in the order they
-  were added: for a room in a space of its own, its space's participants. It
-  is absent until someone joins, and in a room nobody can join. It lists no
-  author it doesn't hold: it is a link to the roster the room stores, so it is
-  read without reading the room's messages, and a reader, a handler included,
-  reads what is stored whether or not any runtime has derived anything of the
-  room since. That is how a chat manager reads who is in each of its user's
-  rooms (see [`ChatIndexEntry`](ChatIndexEntry.md#fields)). Like
-  `participants`, it is a claim, not proof of access.
-- **`members`** are the room space's members: one for each principal the
-  space's access list names, sorted by DID, holding the `principal`, the
-  `level` the list grants it, and, as `profiles`, those of the participants'
-  profiles, as [membership](#membership) lists them and without the authors,
-  that are that principal's own (`profileOwnerOf()`), in that order. The
-  list's `"*"` entry names no one, so it adds no member, and a profile that is
-  no one's, as one whose `name` links outside its own documents is, or whose
-  owner the list doesn't name, counts toward no member. A member who has never joined has no profiles. A profile
+  added once through [`addParticipant`](#addparticipantprofile-cellchatprofile),
+  in the order they were added: for a room in a space of its own, its space's
+  participants. It is absent until someone joins, and in a room nobody can join.
+  It is a link to the roster the room stores, so it is read without reading the
+  room's messages, and a reader, a handler included, reads what is stored
+  whether or not any runtime has derived anything of the room since. That is how
+  a chat manager reads who is in each of its user's rooms (see
+  [`ChatIndexEntry`](ChatIndexEntry.md#fields)). Like `participants`, it is a
+  claim, not proof of access.
+- **`members`** are the room space's members: one for each principal the space's
+  access list names, sorted by DID, holding the `principal`, the `level` the
+  list grants it, and, as `profiles`, those of the participants' profiles, as
+  [membership](#membership) lists them, that are that principal's own
+  (`profileOwnerOf()`), in that order. The list's `"*"` entry names no one, so
+  it adds no member, and a profile that is no one's, as one whose `name` links
+  outside its own documents is, or whose owner the list doesn't name, counts
+  toward no member. A member who has never joined has no profiles. A profile
   whose label can't be read where the list is derived, as when the profile's
-  space refuses the reader, counts toward no one either, so two readers can
-  read different profiles for the same member. `members` is absent while the
-  reader can't read the access list: before it arrives, and to a reader the
-  list doesn't admit. A client uses it to name each member, by their first
-  profile, to tell which of them is the reader, whose `principal` is the
-  reader's own, and to leave the members out of its own add control. For a
-  room that is its space's root, `members` is the member set the space offers;
-  a room in an existing social space derives the same set from that space's
-  access list and the participants it lists.
+  space refuses the reader, counts toward no one either, so two readers can read
+  different profiles for the same member. `members` is absent while the reader
+  can't read the access list: before it arrives, and to a reader the list
+  doesn't admit. A client uses it to name each member, by their first profile,
+  to tell which of them is the reader, whose `principal` is the reader's own,
+  and to leave the members out of its own add control. For a room that is its
+  space's root, `members` is the member set the space offers; a room in an
+  existing social space derives the same set from that space's access list and
+  the participants it lists.
 - **`messages`** is a [`ChatMessageList`](ChatMessageList.md): how many messages
   the room holds, the span of their times, `latest`, the newest messages of
   the main conversation, and `threads`, each thread's reply count and latest

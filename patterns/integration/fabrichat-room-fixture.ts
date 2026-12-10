@@ -6,7 +6,7 @@
  *
  * The profiles are what makes this different from a room seeded under a
  * stand-in. A profile Home creates is the root of a space of its own, so every
- * participant chip and every author badge a room renders reads a document in
+ * member chip and every author badge a room renders reads a document in
  * another space, and each carries the `represents-principal` label a message's
  * authorship is verified against. A room of twelve members opens thirteen
  * spaces besides its own.

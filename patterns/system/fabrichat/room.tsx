@@ -10,11 +10,10 @@
  * `addParticipant`, the roster's one writer (`../loom/participants.tsx`). A
  * room in some other social space, which isn't its space's root, lists that
  * space's participants as the root lists them (`wish("#default")`), then those
- * who joined the room itself. The room shows every author alongside them.
- * Its members are its space's: each principal the space's access list names,
- * with the participants whose profiles are theirs (`memberSet()`, in
- * `../social-space/member-set.ts`), read the way every social space reads
- * them.
+ * who joined the room itself. Its members are its space's: each principal the
+ * space's access list names, with the participants whose profiles are theirs
+ * (`memberSet()`, in `../social-space/member-set.ts`), read the way every
+ * social space reads them. The room shows its members, not its participants.
  *
  * `FabriChatRoomCore` takes the viewer's profile as an input, so a test can
  * supply a stand-in. The default export, `FabriChatRoom`, resolves the real
@@ -65,6 +64,7 @@ import {
 } from "../loom/participants.tsx";
 import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
+import { shortDid } from "../social-space/short-did.ts";
 import {
   sameNameMarks,
   type ShownIn,
@@ -159,18 +159,13 @@ import {
 } from "./schemas.tsx";
 
 /**
- * The room's participants: those listed, then every author not among them,
- * each once, in the order each first appears. Two are the same person when
- * their profiles are the same cell. `authors` holds each author once already,
- * so what is compared here is the listed profiles against each other and
- * against the authors, which is as many comparisons as the room has people,
- * however many messages it holds.
+ * The room's participants: those `listed`, each once, in the order each first
+ * appears. Two are the same person when their profiles are the same cell.
  */
 export const participantsOf = (
   listed: readonly ProfileCell[],
-  authors: readonly ProfileCell[],
 ): ProfileCell[] =>
-  [...listed, ...authors].reduce<ProfileCell[]>(
+  listed.reduce<ProfileCell[]>(
     (found, profile) =>
       found.some((known) => equals(known, profile))
         ? found
@@ -199,10 +194,10 @@ export interface StartDirectEvent {
   };
 }
 
-/** What a participant's chip needs. */
-export interface ParticipantChipInput {
-  /** The participant's profile. */
-  participant: ProfileCell;
+/** What a member's chip needs. */
+export interface MemberChipInput {
+  /** The member, as the room's `members` lists them. */
+  member: SpaceMember;
 
   /** The viewer's profile, which holds no value while it is unknown. */
   myProfile: ProfileCell | undefined;
@@ -214,70 +209,79 @@ export interface ParticipantChipInput {
   startDirect?: Stream<StartDirectEvent>;
 }
 
-/** What a participant's chip provides. */
-export interface ParticipantChipOutput {
-  /** The participant's badge, and the control that starts a chat with them. */
+/** What a member's chip provides. */
+export interface MemberChipOutput {
+  /** The member's badge, and the control that starts a chat with them. */
   [UI]: VNode;
 }
 
 /**
- * One participant, shown by their profile, with a control that starts a direct
- * chat with them. The control shows for someone other than the viewer, whose
- * profile attests a principal, to a viewer with a profile. Whether the viewer
- * has a manager is not read here. The chip's display is a computed cell in the
- * room's space, and the viewer's manager lives in their Home's space: a
- * computed that reads labeled data from another space is held to what the
- * room's space admits, which a manager carrying its person's `PersonalSpace`
- * label does not fit, so a display that read the manager would be refused. So
- * the control shows while the viewer's `#chatManager` wish has yet to find a
- * manager, and to a viewer whose Home has none, and a click then reaches no
- * one. It names the participant to the manager by their profile, bound as the
- * control's `name`, which crosses into the click's event as the profile's own
- * cell; the manager reads whom it names as the principal whose own profile it
- * is (`profileOwnerOf()`), and offers the room through the share inbox the
- * profile points at.
+ * One member of the room's space, shown by the first of their profiles, or by
+ * their principal, shortened (`shortDid()`), while they have none, with a
+ * control that starts a direct chat with them. The control shows for a member
+ * other than the viewer, who has a profile, to a viewer with a profile.
+ * Whether the viewer has a manager is not read here. The chip's display is a
+ * computed cell in the room's space, and the viewer's manager lives in their
+ * Home's space: a computed that reads labeled data from another space is held
+ * to what the room's space admits, which a manager carrying its person's
+ * `PersonalSpace` label does not fit, so a display that read the manager
+ * would be refused. So the control shows while the viewer's `#chatManager`
+ * wish has yet to find a manager, and to a viewer whose Home has none, and a
+ * click then reaches no one. It names the member to the manager by their
+ * profile, bound as the control's `name`, which crosses into the click's
+ * event as the profile's own cell; the manager reads whom it names as the
+ * principal whose own profile it is (`profileOwnerOf()`), and offers the room
+ * through the share inbox the profile points at.
  */
-export const ParticipantChip = pattern<
-  ParticipantChipInput,
-  ParticipantChipOutput
->(({ participant, myProfile, startDirect }) => {
-  const counterpart = computed(() => profileOwnerOf(participant) ?? "");
-  // Who may start a chat differs by viewer, so the control is hidden by a
-  // prop rather than built as a different tree (see `FabriChatMessageRow`),
-  // and the prop is derived once for each user. The binding's name is its
-  // cause, the identity of the document that stores it, so renaming it moves
-  // its data.
-  const chatDisplayForUser = computed((): PerUser<ChatDisplay> =>
-    myProfile?.get() !== undefined && !equals(participant, myProfile) &&
-      counterpart !== ""
-      ? "inline-flex"
-      : "none"
-  );
+export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
+  ({ member, myProfile, startDirect }) => {
+    const profile = member.profiles[0];
+    const shortPrincipal = computed(() => shortDid(member.principal));
+    // Who may start a chat differs by viewer, so the control is hidden by a
+    // prop rather than built as a different tree (see `FabriChatMessageRow`),
+    // and the prop is derived once for each user. The binding's name is its
+    // cause, the identity of the document that stores it, so renaming it
+    // moves its data.
+    const chatDisplayForUser = computed((): PerUser<ChatDisplay> => {
+      const viewer = viewerProfileOf(myProfile);
+      return viewer !== undefined && member.profiles.length > 0 &&
+          profileOwnerOf(viewer) !== member.principal
+        ? "inline-flex"
+        : "none";
+    });
 
-  return {
-    [UI]: (
-      <span style={{ display: "inline-flex", gap: "0.25rem" }}>
-        <cf-profile-badge variant="chip" $profile={participant} />
+    return {
+      [UI]: (
         <span
-          data-ui-pattern={CHAT_START_SURFACE}
-          data-ui-event-integrity={CHAT_START_SURFACE}
-          hidden
-          style={{ display: chatDisplayForUser }}
+          style={{ display: "inline-flex", gap: "0.25rem" }}
+          title={member.principal}
         >
-          <cf-button
-            data-ui-action={CHAT_START_ACTION}
-            $name={participant}
-            size="sm"
-            variant="ghost"
-            onClick={startDirect}
+          <cf-profile-badge
+            variant="chip"
+            $profile={profile}
+            fallbackName={shortPrincipal}
+          />
+          <span
+            data-ui-pattern={CHAT_START_SURFACE}
+            data-ui-event-integrity={CHAT_START_SURFACE}
+            hidden
+            style={{ display: chatDisplayForUser }}
           >
-            Chat
-          </cf-button>
+            <cf-button
+              data-ui-action={CHAT_START_ACTION}
+              $name={profile}
+              size="sm"
+              variant="ghost"
+              onClick={startDirect}
+            >
+              Chat
+            </cf-button>
+          </span>
         </span>
-      </span>
-    ),
-  };
-});
+      ),
+    };
+  },
+);
 
 /**
  * What adding a member asks of a room: the person to admit, by their chat
@@ -1085,12 +1089,12 @@ export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
 /**
  * What the room derives from its messages, in one walk of the list. Each
  * derivation over the whole list — the entries, their places, the main
- * conversation, the authors, and the message facts the view offers — re-runs
- * when the list changes, so they are one computation rather than several that
- * each read the entries again: the list's records are read once, into
- * `entries`, and everything else is derived from those plain values in the
- * same run. A view that needs one of these reads that one, and a row reads its
- * own message's place by key.
+ * conversation, and the message facts the view offers — re-runs when the
+ * list changes, so they are one computation rather than several that each
+ * read the entries again: the list's records are read once, into `entries`,
+ * and everything else is derived from those plain values in the same run. A
+ * view that needs one of these reads that one, and a row reads its own
+ * message's place by key.
  */
 export interface MessageFacts {
   /**
@@ -1112,12 +1116,6 @@ export interface MessageFacts {
    * message outside the main conversation has no row there.
    */
   main: MessageCell[];
-
-  /**
-   * Every author, each once, in the order each first appears, as
-   * `messageEntries()` finds them.
-   */
-  authors: ProfileCell[];
 
   /** What the view offers of the room's messages, besides its windows. */
   list: ChatMessageListFacts;
@@ -1190,9 +1188,7 @@ export const messageFacts = (
   messages: Cell<MessagesValue>,
   titles: Readonly<Record<string, string>> = {},
 ): MessageFacts => {
-  const { entries, authors, records, legacyReplies } = messageEntries(
-    messages,
-  );
+  const { entries, records, legacyReplies } = messageEntries(messages);
   const places = viewPlaces(entries);
   const mainEntries = entries.filter((entry) => entry.inMain);
   const main = mainEntries.map((entry) => entry.cell);
@@ -1212,7 +1208,6 @@ export const messageFacts = (
     entries,
     places,
     main,
-    authors,
     list: {
       count: entries.length,
       ...(first === undefined ? {} : { oldestAt: epochNsec(first.sentAt) }),
@@ -1380,8 +1375,7 @@ export interface ChatRoomView {
   /**
    * The room's participants: for a room that is its space's root, those who
    * joined it; for any other, its space's participants as the space's root
-   * lists them, then those who joined the room itself; and then any author
-   * neither lists.
+   * lists them, then those who joined the room itself.
    */
   participants: ProfileCell[];
 
@@ -1389,21 +1383,21 @@ export interface ChatRoomView {
    * Those who joined the room itself, each added once through
    * `addParticipant`, in the order they were added; absent until someone
    * joins, and in a room nobody can join. Unlike `participants`, it lists no
-   * author it doesn't hold, and no participant of another space: it is a link
-   * to the roster the room stores, so a reader reads what is stored, whether
-   * or not any runtime has derived anything of the room since. Like
-   * `participants`, it is a claim, not proof of access.
+   * participant of another space: it is a link to the roster the room stores,
+   * so a reader reads what is stored, whether or not any runtime has derived
+   * anything of the room since. Like `participants`, it is a claim, not proof
+   * of access.
    */
   roster?: ProfileCell[];
 
   /**
    * The members of the room's space (`memberSet()`): one for each principal
    * its access list names, sorted by DID, with the level the list grants
-   * them, and those of the profiles `participants` lists ahead of the authors
-   * that are their own, in that order. The list's `"*"` entry adds no member,
-   * and a profile that is no one's, or whose owner the list doesn't name,
-   * counts toward no one. So does a profile the reader can't read, so it is
-   * derived for each reader. Absent while the reader can't read the list.
+   * them, and those of the profiles `participants` lists that are their own,
+   * in that order. The list's `"*"` entry adds no member, and a profile that
+   * is no one's, or whose owner the list doesn't name, counts toward no one.
+   * So does a profile the reader can't read, so it is derived for each
+   * reader. Absent while the reader can't read the list.
    */
   members?: PerUser<SpaceMember[]>;
 
@@ -1899,7 +1893,7 @@ export const FabriChatRoomCore = pattern<
   const listed = computed((): ProfileCell[] =>
     ownSpace ? [...joined] : [...(space.result?.participants ?? []), ...joined]
   );
-  const participants = computed(() => participantsOf(listed, facts.authors));
+  const participants = computed(() => participantsOf(listed));
   // Only a member may read the space's access list, and a profile lives in
   // its owner's own space, which may refuse a reader. Both are the reader's
   // principal's, so the members are derived per user: one instance for every
@@ -1908,6 +1902,18 @@ export const FabriChatRoomCore = pattern<
   // it moves its data.
   const membersForUser = computed((): PerUser<SpaceMember[]> | undefined =>
     memberSet(listed, spaceMembers(messages))
+  );
+  // The room shows its members, each by a chip of their own. The members are
+  // the user's own, so the chips, and the view they make, are too; while the
+  // reader can't read the access list, they show none.
+  const chipMembersForUser = computed((): PerUser<SpaceMember[]> =>
+    membersForUser ?? []
+  );
+  const chipsForUser = chipMembersForUser.map((member) =>
+    MemberChip({ member, myProfile, startDirect })
+  );
+  const chipViewsForUser = computed((): PerUser<VNode[]> =>
+    chipsForUser.map((chip) => chip[UI])
   );
   const join = addParticipant({ roster });
   const joinViewer = joinAsViewer({ join, profile: myProfile });
@@ -2381,6 +2387,7 @@ export const FabriChatRoomCore = pattern<
             and would cut off the badges' verified glow. */
         }
         <div
+          id="fabrichat-members"
           style={{
             display: "flex",
             gap: "0.5rem",
@@ -2388,13 +2395,7 @@ export const FabriChatRoomCore = pattern<
             flexWrap: "wrap",
           }}
         >
-          {participants.map((participant) => (
-            <ParticipantChip
-              participant={participant}
-              myProfile={myProfile}
-              startDirect={startDirect}
-            />
-          ))}
+          {chipViewsForUser}
         </div>
         {addMember[UI]}
 
