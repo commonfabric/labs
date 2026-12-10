@@ -38,6 +38,25 @@ describe("compilePattern", () => {
     });
   });
 
+  it("retains exact authoring source and typed checklist form inputs", async () => {
+    const source = new URL(
+      "../../../row-patterns/samples/checklist.ts",
+      import.meta.url,
+    );
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.source, await Deno.readTextFile(source));
+    assertEquals(result.verbInputs, {
+      add: { args: { title: { type: "string", required: true } } },
+      check: {
+        args: {
+          id: { type: "string", required: true },
+          done: { type: "boolean", required: true },
+        },
+      },
+    });
+  });
+
   it("preserves issuer-only scope and conditional writes", () => {
     const source = new URL("./fixtures/private-drafts.ts", import.meta.url);
     const result = compilePattern(fromFileUrl(source));
@@ -76,7 +95,11 @@ describe("compilePattern", () => {
           .replace("pattern<", "compose<")
           .replace("submit({ messages })", "renamed({ messages })");
     }, (path) => {
-      assertEquals(compilePattern(path), baseline);
+      const result = compilePattern(path);
+      assert(result.ok, JSON.stringify(result));
+      assertEquals(result.plan, baseline.plan);
+      assertEquals(result.collections, baseline.collections);
+      assertEquals(result.verbInputs, baseline.verbInputs);
     });
   });
 
@@ -97,7 +120,11 @@ describe("compilePattern", () => {
       ) +
         "\n" + declaration.replace("cleanText", "normalizeText") + "\n";
     }, (path) => {
-      assertEquals(compilePattern(path), baseline);
+      const result = compilePattern(path);
+      assert(result.ok, JSON.stringify(result));
+      assertEquals(result.plan, baseline.plan);
+      assertEquals(result.collections, baseline.collections);
+      assertEquals(result.verbInputs, baseline.verbInputs);
     }, source);
   });
 

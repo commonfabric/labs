@@ -6,6 +6,7 @@ import fcntl
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 
 from effect_restore import reconcile_effects
@@ -27,23 +28,20 @@ def metadata(db):
     return row
 
 
-def verify(db):
-    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-        raise ValueError("Database integrity check failed")
-    if db.execute("PRAGMA foreign_key_check").fetchone():
-        raise ValueError("Broken row store references")
-    return metadata(db)
+def verify(binary, path):
+    subprocess.run([binary, "--verify-database", path], check=True)
 
 
-def backup(database, output):
+def backup(database, output, *, binary):
     # Link a closed, checked snapshot into place atomically, preserving any
     # backup another process completed in the meantime.
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         stage = Path(temp) / "snapshot.sqlite"
         with connect(database, "ro") as src, connect(stage, "rwc") as dst:
             src.backup(dst)
-            verify(dst)
+            metadata(dst)
             dst.execute("PRAGMA journal_mode=DELETE")
+        verify(binary, stage)
         stage.chmod(0o600)
         with stage.open("rb") as snapshot:
             os.fsync(snapshot.fileno())
@@ -55,7 +53,7 @@ def backup(database, output):
             os.close(descriptor)
 
 
-def restore(snapshot, database):
+def restore(snapshot, database, *, binary):
     database = database.resolve(strict=True)
     if os.path.samefile(snapshot, database) or database.stat().st_nlink != 1:
         raise ValueError("Restore requires a separate snapshot and a single target path")
@@ -64,8 +62,10 @@ def restore(snapshot, database):
         with connect(database, "rw") as dst, connect(snapshot, "ro") as src, connect(
             Path(str(database) + ".restore.sqlite"), "ro"
         ) as journal, tempfile.TemporaryDirectory(dir=database.parent) as temp:
-            store, generation, epoch, primary_bound = verify(dst)
-            origin, source_generation, _, snapshot_bound = verify(src)
+            verify(binary, database)
+            verify(binary, snapshot)
+            store, generation, epoch, primary_bound = metadata(dst)
+            origin, source_generation, _, snapshot_bound = metadata(src)
             if store != origin or source_generation > generation:
                 raise ValueError("Snapshot belongs to another host or a later generation")
             row = journal.execute(
@@ -87,7 +87,7 @@ def restore(snapshot, database):
                         "UPDATE writer_meta SET generation=?,epoch=?,reserved=? WHERE singleton=1",
                         (generation + 1, epoch, high),
                     )
-                verify(stage)
+                verify(binary, Path(temp) / "restored.sqlite")
                 dst.execute("PRAGMA synchronous=FULL")
                 dst.execute("PRAGMA fullfsync=ON")
                 dst.execute("PRAGMA checkpoint_fullfsync=ON")
@@ -98,6 +98,7 @@ def restore(snapshot, database):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", type=Path, required=True, help="Path to the matching row server binary")
     commands = parser.add_subparsers(dest="operation", required=True)
     save = commands.add_parser("backup")
     save.add_argument("database", type=Path)
@@ -107,6 +108,6 @@ if __name__ == "__main__":
     load.add_argument("database", type=Path)
     args = parser.parse_args()
     if args.operation == "backup":
-        backup(args.database, args.snapshot)
+        backup(args.database, args.snapshot, binary=args.server.resolve(strict=True))
     else:
-        restore(args.snapshot, args.database)
+        restore(args.snapshot, args.database, binary=args.server.resolve(strict=True))

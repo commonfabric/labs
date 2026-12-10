@@ -83,3 +83,128 @@ assert.equal(roundTrip(JSON.stringify(request)).error.code, "invalid_plan");
 assert.equal(JSON.parse(exchange(install, JSON.stringify(plan))).ok, false);
 assert.equal(runPrepared(turn).error.code, "invalid_plan");
 assert.equal(roundTrip("{broken json").error.code, "invalid_request");
+
+const actor = { $: "actor" };
+const arg = (name) => ({ $: "arg", name });
+const generatedPlan = {
+  tables: {
+    notes: {
+      fields: { issuer: "string", score: "integer", title: "string" },
+      write: "issuer",
+      read: "issuer",
+    },
+  },
+  events: {
+    save: [{
+      op: "put",
+      table: "notes",
+      key: { $: "key", parts: [actor, arg("slot")] },
+      fields: {
+        score: { $: "add", left: arg("score"), right: 1 },
+        title: { $: "trim", value: arg("title") },
+      },
+    }, { op: "require", test: arg("allow") }],
+    remove: [{ op: "delete", table: "notes", key: arg("key") }],
+  },
+  view: {
+    notes: {
+      $: "rows",
+      table: "notes",
+      sort: [{ field: "score", desc: true }],
+      project: ["$key", "title", "score"],
+    },
+  },
+};
+
+assert.equal(
+  JSON.parse(exchange(install, JSON.stringify(generatedPlan))).ok,
+  true,
+);
+const authors = ["ada", "zoë🙂", "__proto__"];
+const scores = [0, -7, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER - 1];
+const titles = ["café", "\u0000escaped", "\u0085trimmed\u0009", "日本語 🧵"];
+const tape = [];
+const observations = [];
+const state = { notes: Object.create(null) };
+
+function record(turn) {
+  const call = { ...turn, snapshot: state };
+  tape.push(JSON.stringify({ ...call, plan: generatedPlan }));
+  const bytes = exchange(evaluate_prepared, JSON.stringify(call));
+  observations.push(bytes);
+  const observation = JSON.parse(bytes);
+  for (const patch of observation.patches ?? []) {
+    if (patch.row === null) delete state[patch.table][patch.key];
+    else state[patch.table][patch.key] = patch.row;
+  }
+  return observation;
+}
+
+for (let index = 0; index < 36; index++) {
+  const id = authors[index % authors.length];
+  const slot = index % 5;
+  const score = scores[index % scores.length];
+  const title = titles[index % titles.length];
+  const allow = index % 4 !== 0;
+  const writer = { id, role: "writer" };
+  const ownerKey = JSON.stringify([id, slot]);
+  const other = authors[(index + 1) % authors.length];
+  const result = record({
+    op: "event",
+    event: "save",
+    actor: writer,
+    args: { slot, score, title, allow },
+  });
+  assert.equal(result.ok, allow);
+  if (!allow) {
+    assert.equal(result.error.code, "refused");
+    assert.equal(result.patches, undefined);
+  } else {
+    assert(
+      result.view.notes.some((row) =>
+        row.$key === ownerKey && row.score === score + 1
+      ),
+    );
+  }
+  const read = record({ op: "read", actor: { id: other, role: "reader" } });
+  assert(
+    Object.values(read.snapshot.notes).every((row) => row.issuer === other),
+  );
+  assert(!read.view.notes.some((row) => row.$key === ownerKey));
+  if (allow && index % 3 === 1) {
+    const crossOwner = record({
+      op: "event",
+      event: "remove",
+      actor: { id: other, role: "writer" },
+      args: { key: ownerKey },
+    });
+    assert.equal(crossOwner.error.code, "refused");
+    assert.equal(crossOwner.patches, undefined);
+    const removed = record({
+      op: "event",
+      event: "remove",
+      actor: writer,
+      args: { key: ownerKey },
+    });
+    assert.deepEqual(removed.patches, [{
+      table: "notes",
+      key: ownerKey,
+      row: null,
+    }]);
+  }
+}
+const overflow = record({
+  op: "event",
+  event: "save",
+  actor: { id: authors[0], role: "writer" },
+  args: { slot: 12, score: Number.MAX_SAFE_INTEGER, title: "", allow: true },
+});
+assert.equal(overflow.error.code, "invalid_value");
+assert.equal(overflow.patches, undefined);
+
+const replay = spawnSync(native, { input: tape.join("\n") + "\n" });
+assert.equal(replay.status, 0, replay.stderr.toString());
+assert.deepEqual(replay.stdout, Buffer.from(observations.join("\n") + "\n"));
+console.log(
+  `Replayed ${tape.length} prepared WebAssembly calls through the native CLI byte for byte.`,
+);

@@ -6,10 +6,19 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
   exit 2
 fi
 
-mkdir -p "$1"
-output=$(cd "$1" && pwd)
+root=$(cd "$(dirname "$0")/../../.." && pwd -P)
+output=$(python3 - "$1" "$root" <<'PY'
+import sys
+from pathlib import Path
+
+output = Path(sys.argv[1]).resolve()
+if output.is_relative_to(Path(sys.argv[2])):
+    sys.exit("Pass an output directory outside the checkout.")
+print(output)
+PY
+)
+mkdir -p "$output"
 samples=${2:-300}
-root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
 
 (

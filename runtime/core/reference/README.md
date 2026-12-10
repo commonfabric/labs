@@ -1,21 +1,23 @@
 # Portable pure-function reference
 
 The function IR supports immutable Boolean, integer, binary64, string, and unit
-values, typed block parameters, implicit single assignment, and a structured
-conditional with a typed yield. Blocks can also return early from the whole
-function or fault with a string reason. The verifier checks both arms before
+values, typed block parameters, single assignment, structured conditionals,
+typed loop back edges and breaks, and indexed calls within a verified module.
+Blocks can return early from the current function or fault with a string reason.
+The verifier checks both conditional arms and all call signatures before
 execution. A constant or incoming argument with noncanonical NaN bits is
 refused.
 
 Build the typed function as data in `commonfabric_core_ir::function`. Call
-`commonfabric_core_verify::verify` and pass its borrowed verified handle to
+`commonfabric_core_verify::verify` for a standalone function, or select an entry
+from `verify_program` for a closed module. Pass the borrowed verified handle to
 `commonfabric_core_reference::interpret`. The reference uses the shared
 operation library for numeric arithmetic and comparison and for UTF-16 string
-length. Each block entry, instruction, and exit costs one fuel unit, in addition
-to the library's input charges. The caller provides a label kernel. The
-interpreter accumulates the branch label across both early returns and yields
-and records result or fault and fuel with their labels. The synthetic label
-kernel in tests is confined to test code.
+length. Each block entry, instruction, exit, call, and loop iteration costs one
+fuel unit, in addition to the library's input charges. The caller provides a
+label kernel. The interpreter accumulates the branch label across both early
+returns and yields and records result or fault and fuel with their labels. The
+synthetic label kernel in tests is confined to test code.
 
 This slice checks typed operands, branch arguments and yields,
 defined-before-use slots, returns, and bounded size and nesting. The limits are

@@ -43,8 +43,8 @@ needs L.3, and L.9 needs L.8.
   pattern, with the source and a `NEEDS.md`. They are here as the
   language's fixtures, outside `patterns/`, because `deno task cfcheck`
   compiles every source file under `patterns/` with today's compiler.
-  [M11.6](m11-lifecycle-and-rewrite.md) gives rewrites a root of their own
-  and moves these four there.
+  The survey shares the [M11.6](m11-lifecycle-and-rewrite.md) rewrite root
+  with the executable workload sources.
 - **Rules.** No key is built from strings. No list is encoded in a string.
   No helper has a name the compiler is expected to recognize. Every
   authorization decision of the original is present: who may act, who may

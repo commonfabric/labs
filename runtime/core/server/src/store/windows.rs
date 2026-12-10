@@ -91,6 +91,35 @@ pub(super) fn load(tx: &Transaction<'_>, scope: &str, windows: &[WindowRead]) ->
     Ok(serde_json::to_value(tables)?)
 }
 
+/// Captures counts from the same statement that loads an exported window.
+pub(super) fn load_export(
+    tx: &Transaction<'_>,
+    scope: &str,
+    window: &WindowRead,
+) -> Result<(Value, usize, i32, i32)> {
+    use rusqlite::StatementStatus;
+    let mut stmt = tx.prepare_cached(&window.select)?;
+    stmt.reset_status(StatementStatus::VmStep);
+    stmt.reset_status(StatementStatus::FullscanStep);
+    let mut rows = Map::new();
+    {
+        let mut cursor = stmt.query([scope])?;
+        while let Some(row) = cursor.next()? {
+            let body: String = row.get(1)?;
+            rows.insert(row.get(0)?, serde_json::from_str(&body)?);
+        }
+    }
+    let loaded = rows.len();
+    let steps = stmt.get_status(StatementStatus::VmStep);
+    let fullscan = stmt.get_status(StatementStatus::FullscanStep);
+    Ok((
+        serde_json::json!({&window.relation: rows}),
+        loaded,
+        steps,
+        fullscan,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

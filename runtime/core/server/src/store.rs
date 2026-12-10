@@ -1,12 +1,16 @@
 //! SQLite-backed turns. The evaluator alone constructs row patches and views.
 
 mod batch_log;
+mod collection_layout;
 #[cfg(test)]
 mod crash_tests;
 mod effects;
 mod event_source;
 mod ingress;
+mod installed;
 mod topics_search;
+pub(crate) use topics_search::TopicSearch;
+pub(crate) mod upgrade;
 mod windows;
 use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity};
 use ingress::Writer;
@@ -42,6 +46,9 @@ pub(crate) struct Program {
     private_space: bool,
     predict: bool,
     windows: Option<Vec<windows::WindowRead>>,
+    layouts: BTreeMap<String, collection_layout::Layout>,
+    layout_source: Value,
+    field_lock: Option<Value>,
 }
 
 impl Program {
@@ -50,6 +57,18 @@ impl Program {
             return None;
         }
         self.compiled.public_export_schema(field)
+    }
+
+    pub(crate) fn with_collection_layouts(
+        mut self,
+        source: &str,
+    ) -> std::result::Result<Self, String> {
+        self.layouts = collection_layout::parse(source, &self.compiled)?;
+        self.layout_source = serde_json::from_str(source).map_err(|error| error.to_string())?;
+        if self.predict && !self.layouts.is_empty() {
+            return Err("Browser prediction needs a complete snapshot".into());
+        }
+        Ok(self)
     }
 
     pub(crate) fn load(
@@ -67,6 +86,9 @@ impl Program {
             private_space,
             predict,
             windows: None,
+            layouts: BTreeMap::new(),
+            layout_source: json!({}),
+            field_lock: None,
         })
     }
 }
@@ -127,22 +149,15 @@ impl Store {
         let lock = Writer::lock(&path)?;
         let mut db = Self::connection(&path)?;
         let writer = Writer::open(lock, &path, &mut db)?;
+        installed::restore(&db, &mut programs)?;
+        upgrade::restore_programs(&db, &mut programs)?;
         if let Some(program) = programs.get("topics") {
             topics_search::install(&mut db, program)?;
         }
 
         for (name, program) in &mut programs {
-            if !program.predict
-                && let Some(windows) = program.compiled.public_windows()
-            {
-                program.windows = windows
-                    .into_iter()
-                    .map(|w| windows::WindowRead::compile(name, w))
-                    .collect();
-                for window in program.windows.iter().flatten() {
-                    window.install(&db)?;
-                }
-            }
+            collection_layout::install(&mut db, name, &program.layouts)?;
+            program.install_windows(name, &db)?;
         }
         Ok(Self {
             db,
@@ -165,6 +180,7 @@ impl Store {
         workload: &str,
         field: &str,
         viewer: &str,
+        measure: bool,
     ) -> Result<(i64, i64, Value)> {
         let program = self
             .programs
@@ -184,13 +200,40 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let inputs = windows::load(&tx, "", std::slice::from_ref(window))?;
+        let inputs = if measure {
+            let (inputs, loaded, steps, fullscan) = windows::load_export(&tx, "", window)?;
+            eprintln!("row-peer-export examined={loaded} steps={steps} fullscan={fullscan}");
+            inputs
+        } else {
+            windows::load(&tx, "", std::slice::from_ref(window))?
+        };
         let rows = program
             .compiled
             .read_public_export(field, viewer, inputs)
             .map_err(Failure::internal)?;
         tx.commit()?;
         Ok((generation, revision, rows))
+    }
+
+    pub(crate) fn topic_detail(&mut self, key: &str) -> Result<Value> {
+        let program = self
+            .programs
+            .get("topics")
+            .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let output = topics_search::detail(&tx, program, key)?;
+        tx.commit()?;
+        Ok(output)
+    }
+
+    pub(crate) fn update_topic_search(&mut self, window: &mut TopicSearch) -> Result<Value> {
+        let program = self
+            .programs
+            .get("topics")
+            .ok_or_else(|| Failure::new(404, "Topics search is unavailable"))?;
+        self.writer.check_epoch(&self.db)?;
+        window.update(&mut self.db, program)
     }
 
     pub(crate) fn search_topics(&mut self, query: &str, prefix: bool) -> Result<Value> {
@@ -280,8 +323,10 @@ impl Store {
             tx.commit()?;
         }
         session_role::install(&db)?;
+        upgrade::install(&db)?;
         commonfabric_core_store::labels::install_schema(&db).map_err(Failure::internal)?;
         commonfabric_core_store::effects::install_schema(&db).map_err(Failure::internal)?;
+        collection_layout::install_schema(&db)?;
         Ok(db)
     }
 
@@ -344,15 +389,19 @@ impl Store {
     ) -> Result<(Change, Turn)> {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
-        let scope = instance_scope(&tx, &self.programs, name, actor, instance)?;
-        let result = read_view(
+        let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
+        let scope = room.as_ref().map(|(scope, _)| scope.as_str());
+        let mut result = read_view(
             &tx,
             &self.programs,
             name,
             actor,
-            scope.as_deref(),
+            scope,
             Some(&mut self.shared_views),
         )?;
+        if let Some((_, title)) = room {
+            result.1.reply["view"]["roomTitle"] = json!(title);
+        }
         if let Err(error) = tx.commit() {
             self.shared_views.remove(name);
             return Err(error.into());
@@ -397,10 +446,10 @@ impl Store {
                     .programs
                     .get(&event.workload)
                     .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
-                let scope =
-                    scope
-                        .as_deref()
-                        .unwrap_or(if program.private_space { &actor.id } else { "" });
+                let scope = scope
+                    .as_ref()
+                    .map(|(scope, _)| scope.as_str())
+                    .unwrap_or(if program.private_space { &actor.id } else { "" });
                 apply_event(
                     &tx,
                     program,
@@ -434,23 +483,21 @@ fn instance_scope(
     name: &str,
     actor: &Session,
     instance: Option<InstanceId>,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     let Some(id) = instance else { return Ok(None) };
     if name != "fabrichat" {
         return Err(Failure::new(404, "Unknown instance"));
     }
     let (_, directory) = read_view(tx, programs, "home", actor, None, None)?;
     let key = id.to_string();
-    let present = directory.reply["view"]["privateRooms"]
+    let title = directory.reply["view"]["privateRooms"]
         .as_array()
-        .is_some_and(|rows| {
-            rows.iter()
-                .any(|row| row["$key"].as_str() == Some(key.as_str()))
-        });
-    if !present {
-        return Err(Failure::new(404, "Unknown instance"));
-    }
-    Ok(Some(format!("{}/{id}", actor.id)))
+        .into_iter()
+        .flatten()
+        .find(|room| room["$key"].as_str() == Some(key.as_str()))
+        .and_then(|room| room["title"].as_str())
+        .ok_or_else(|| Failure::new(404, "Unknown instance"))?;
+    Ok(Some((format!("{}/{id}", actor.id), title.to_owned())))
 }
 
 fn read_view(
@@ -471,9 +518,14 @@ fn read_view(
     let shared = cache.filter(|_| {
         actor.role == Role::Writer && scope.is_empty() && program.compiled.all_rows_visible()
     });
-    let view_inputs = || match &program.windows {
-        Some(windows) => windows::load(tx, scope, windows),
-        None => snapshot(tx, name, scope),
+    let view_inputs = || {
+        if !program.layouts.is_empty() {
+            return collection_layout::load(tx, name, scope, &program.layouts);
+        }
+        match &program.windows {
+            Some(windows) => windows::load(tx, scope, windows),
+            None => snapshot(tx, name, scope),
+        }
     };
     let mut output = if let Some(cache) = shared {
         if let Some((saved, prepared)) = cache.get(name)
@@ -496,8 +548,11 @@ fn read_view(
             .evaluate(json!({"op":"read","snapshot":view_inputs()?,"actor":context}))
     };
     require_success(&output)?;
-    let mut reply =
-        json!({"ok":true,"revision":revision,"view":output["view"].take(),"actor":context});
+    let mut view = output["view"].take();
+    if name == "topics" && scope.is_empty() && topics_search::supported(program) {
+        topics_search::reference_titles(tx, &mut view)?;
+    }
+    let mut reply = json!({"ok":true,"revision":revision,"view":view,"actor":context});
     if predict {
         reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"].take()});
     }
@@ -561,6 +616,7 @@ fn apply_event(
             tx,
             workload: name,
             scope,
+            layouts: &program.layouts,
         },
         &actor.id,
         actor.role.wire(),

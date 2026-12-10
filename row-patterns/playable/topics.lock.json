@@ -1,0 +1,133 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/topics",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "3bc29bb32d1243982d80ff147e1ef38ececacb18b33315399ba46fa292a794f5",
+      "name": "numbers",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "01cb293d792cd11b67854f45c384631f7eb55e242bbef85a98c3a16602f60770",
+          "name": "number",
+          "storage": "number",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "e37079578e624d4e25618f59b67fc19d0fc1da6aa7bd589ee85d6f84ff946407",
+      "name": "references",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "d24cdab3c14c5616125ea9398b2b5df242999658ea1c515ad2eaf1732f151a46",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "a17361f6a22e4b3bd0b737849b6e36f6fd5149368ed218cd00542312b37774d3",
+          "name": "sourceId",
+          "storage": "sourceId",
+          "type": "string"
+        },
+        {
+          "id": "2320a32dfd4ff865330c0b41104dd057cd5b4c1b6bb6e1069edcc189472dd422",
+          "name": "targetId",
+          "storage": "targetId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "af3b7a8656ca57980fa5cebd00b8cd85c5acd20a1ada02776939797640abd427",
+      "name": "topics",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "7637196f3f62ed372170dd786bf6d8d4ea1e6fff3127b573d4d06adfa5f510f3",
+          "name": "body",
+          "storage": "body",
+          "type": "string"
+        },
+        {
+          "id": "29735ca1eafa9f4f210d1f48d275b590001a2597559ea50b7f7f0164c547164d",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "79e02e25b1318f32feddf8a54ebaa34fe6ac7d080fe12e29a718b1e03d202021",
+          "name": "number",
+          "storage": "number",
+          "type": "integer"
+        },
+        {
+          "id": "dc7198fd7f490940f5101b5263fa322b361dccdbf3c8748592e4bd113d363211",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "b4bbc66bbb8197d2d57a85203f8667a4cd1713f3e80938d3807b6f994e2b74d1",
+      "path": [
+        "output",
+        "references"
+      ]
+    },
+    {
+      "id": "f479aa7b64366ff92cbaa96d8b321acdeeae167fb2a4ba39cada3829530c6fc5",
+      "path": [
+        "output",
+        "topics"
+      ]
+    },
+    {
+      "id": "fb48bc2f51ec5c3e673d03f34f7ca21611e3a3273e2a1bf400fd29d72ff16c2b",
+      "path": [
+        "verb",
+        "addReference"
+      ]
+    },
+    {
+      "id": "7340d6e87bc2c4f22a68c6b3e59c901214e6ce3df9b36818a5c31f3742e9efc5",
+      "path": [
+        "verb",
+        "file"
+      ]
+    },
+    {
+      "id": "9725116fc4979bb06462c0e8c7448743727212c394a09d4163114aedf8c9b0d1",
+      "path": [
+        "write",
+        "addReference",
+        "references"
+      ]
+    },
+    {
+      "id": "5d46a8a694e73a8a909fa45779a43e6ea7889d92bfabb99a7077a26f34cde477",
+      "path": [
+        "write",
+        "file",
+        "numbers"
+      ]
+    },
+    {
+      "id": "65890f9e3f0cb38b8f5672e81745ef6a13f0ba632433d0e1feb1b1c640ce0258",
+      "path": [
+        "write",
+        "file",
+        "topics"
+      ]
+    }
+  ]
+}

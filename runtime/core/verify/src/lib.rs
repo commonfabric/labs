@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use commonfabric_core_ir::function::{Arm, Block, Exit, Function, Operation, Type, Value, ValueId};
+use commonfabric_core_ir::function::{
+    Arm, Block, Exit, Function, FunctionId, Operation, Program, Type, Value, ValueId,
+};
 
 const MAX_DEPTH: usize = 32;
+const MAX_FUNCTIONS: usize = 1_024;
 const MAX_SLOTS: usize = 1_024;
 const MAX_ITEMS: usize = 65_536;
 const MAX_CONSTANT_UNITS: usize = 1_048_576;
@@ -24,35 +27,63 @@ pub enum Rejection {
     BranchSignature,
     InvalidExit,
     NonCanonicalNumber,
+    UnresolvedFunction,
+    CallSignature,
+    LoopSignature,
 }
 
-/// A read-only handle whose function passed verification.
-pub struct VerifiedFunction<'a>(&'a Function);
+/// A read-only handle whose function and every reachable call passed verification.
+pub struct VerifiedFunction<'a> {
+    function: &'a Function,
+    functions: &'a [Function],
+}
 
 impl<'a> VerifiedFunction<'a> {
     /// Exposes the verified function to an interpreter.
     pub fn function(&self) -> &'a Function {
-        self.0
+        self.function
+    }
+
+    /// Resolves a function in this same verified function table.
+    pub fn callee(&self, id: FunctionId) -> Option<&'a Function> {
+        self.functions.get(usize::from(id.0))
     }
 }
 
-/// Checks both arms and every operand in a structured function.
+/// A read-only module whose function table and bodies passed verification.
+pub struct VerifiedProgram<'a>(&'a [Function]);
+
+impl<'a> VerifiedProgram<'a> {
+    /// Selects one verified function from this module.
+    pub fn entry(&self, id: FunctionId) -> Option<VerifiedFunction<'a>> {
+        Some(VerifiedFunction {
+            function: self.0.get(usize::from(id.0))?,
+            functions: self.0,
+        })
+    }
+}
+
+/// Checks a standalone function, with no callable function table.
 pub fn verify(function: &Function) -> Result<VerifiedFunction<'_>, Rejection> {
-    if function.parameters.len() > MAX_SLOTS {
+    Verifier::new(&[]).function(function)?;
+    Ok(VerifiedFunction {
+        function,
+        functions: &[],
+    })
+}
+
+/// Checks all function bodies and calls against one closed signature table.
+pub fn verify_program(program: &Program) -> Result<VerifiedProgram<'_>, Rejection> {
+    let functions = program.functions.as_slice();
+    if functions.is_empty() || functions.len() > MAX_FUNCTIONS {
         return Err(Rejection::SizeLimit);
     }
-    if function.parameters != function.body.parameters {
-        return Err(Rejection::ParameterSignature);
+    let mut verifier = Verifier::new(functions);
+    for function in functions {
+        verifier.function(function)?;
     }
-    let mut verifier = Verifier {
-        result: function.result,
-        remaining: MAX_ITEMS,
-        constant_units: MAX_CONSTANT_UNITS,
-    };
-    verifier.block(&function.body, None, 0)?;
-    Ok(VerifiedFunction(function))
+    Ok(VerifiedProgram(functions))
 }
-
 /// Checks a constant or host-provided scalar value before it enters the interpreter.
 pub fn verify_value(value: &Value) -> Result<(), Rejection> {
     match value {
@@ -64,17 +95,53 @@ pub fn verify_value(value: &Value) -> Result<(), Rejection> {
     }
 }
 
-struct Verifier {
+#[derive(Clone, Copy)]
+struct LoopTarget<'a> {
+    parameters: &'a [Type],
+    result: Type,
+}
+
+struct Verifier<'a> {
+    functions: &'a [Function],
     result: Type,
     remaining: usize,
     constant_units: usize,
 }
 
-impl Verifier {
+impl<'a> Verifier<'a> {
+    fn new(functions: &'a [Function]) -> Self {
+        Self {
+            functions,
+            result: Type::Unit,
+            remaining: MAX_ITEMS,
+            constant_units: MAX_CONSTANT_UNITS,
+        }
+    }
+
+    fn function(&mut self, function: &Function) -> Result<(), Rejection> {
+        if function.parameters.len() > MAX_SLOTS {
+            return Err(Rejection::SizeLimit);
+        }
+        if function.parameters != function.body.parameters {
+            return Err(Rejection::ParameterSignature);
+        }
+        self.result = function.result;
+        self.block(&function.body, None, None, 0)
+    }
+
+    fn spend(&mut self, count: usize) -> Result<(), Rejection> {
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or(Rejection::SizeLimit)?;
+        Ok(())
+    }
+
     fn block(
         &mut self,
         block: &Block,
         yielded: Option<Type>,
+        loop_target: Option<LoopTarget<'_>>,
         depth: usize,
     ) -> Result<(), Rejection> {
         if depth > MAX_DEPTH {
@@ -86,10 +153,7 @@ impl Verifier {
         if slots > MAX_SLOTS {
             return Err(Rejection::SizeLimit);
         }
-        self.remaining = self
-            .remaining
-            .checked_sub(slots + 1)
-            .ok_or(Rejection::SizeLimit)?;
+        self.spend(slots + 1)?;
         let mut types = block.parameters.clone();
         for instruction in &block.instructions {
             let result = match &instruction.operation {
@@ -131,10 +195,43 @@ impl Verifier {
                     require(&types, *value, Type::String)?;
                     Type::Int
                 }
+                Operation::Loop { initial, body } => {
+                    self.loop_arguments(&types, initial, &body.parameters)?;
+                    self.block(
+                        body,
+                        None,
+                        Some(LoopTarget {
+                            parameters: &body.parameters,
+                            result: instruction.result,
+                        }),
+                        depth + 1,
+                    )?;
+                    instruction.result
+                }
+                Operation::Call {
+                    function,
+                    arguments,
+                } => {
+                    let callee = self
+                        .functions
+                        .get(usize::from(function.0))
+                        .ok_or(Rejection::UnresolvedFunction)?;
+                    if arguments.len() != callee.parameters.len() {
+                        return Err(Rejection::CallSignature);
+                    }
+                    if arguments.len() > MAX_SLOTS {
+                        return Err(Rejection::SizeLimit);
+                    }
+                    self.spend(arguments.len())?;
+                    for (&value, &parameter) in arguments.iter().zip(&callee.parameters) {
+                        require(&types, value, parameter)?;
+                    }
+                    callee.result
+                }
                 Operation::If { condition, yes, no } => {
                     require(&types, *condition, Type::Bool)?;
-                    self.arm(yes, &types, instruction.result, depth + 1)?;
-                    self.arm(no, &types, instruction.result, depth + 1)?;
+                    self.arm(yes, &types, instruction.result, loop_target, depth + 1)?;
+                    self.arm(no, &types, instruction.result, loop_target, depth + 1)?;
                     instruction.result
                 }
             };
@@ -143,11 +240,40 @@ impl Verifier {
             }
             types.push(result);
         }
-        match block.exit {
-            Exit::Yield(value) => require(&types, value, yielded.ok_or(Rejection::InvalidExit)?),
-            Exit::Return(value) => require(&types, value, self.result),
-            Exit::Fault(reason) => require(&types, reason, Type::String),
+        match &block.exit {
+            Exit::Yield(value) => require(&types, *value, yielded.ok_or(Rejection::InvalidExit)?),
+            Exit::Return(value) => require(&types, *value, self.result),
+            Exit::Fault(reason) => require(&types, *reason, Type::String),
+            Exit::Break(value) => require(
+                &types,
+                *value,
+                loop_target.ok_or(Rejection::InvalidExit)?.result,
+            ),
+            Exit::Continue(arguments) => self.loop_arguments(
+                &types,
+                arguments,
+                loop_target.ok_or(Rejection::InvalidExit)?.parameters,
+            ),
         }
+    }
+
+    fn loop_arguments(
+        &mut self,
+        outer: &[Type],
+        arguments: &[ValueId],
+        parameters: &[Type],
+    ) -> Result<(), Rejection> {
+        if arguments.len() != parameters.len() {
+            return Err(Rejection::LoopSignature);
+        }
+        if arguments.len() > MAX_SLOTS {
+            return Err(Rejection::SizeLimit);
+        }
+        self.spend(arguments.len())?;
+        for (&value, &parameter) in arguments.iter().zip(parameters) {
+            require(outer, value, parameter)?;
+        }
+        Ok(())
     }
 
     fn arm(
@@ -155,6 +281,7 @@ impl Verifier {
         arm: &Arm,
         outer: &[Type],
         yielded: Type,
+        loop_target: Option<LoopTarget<'_>>,
         depth: usize,
     ) -> Result<(), Rejection> {
         if arm.arguments.len() != arm.body.parameters.len() {
@@ -163,6 +290,7 @@ impl Verifier {
         if arm.arguments.len() > MAX_SLOTS {
             return Err(Rejection::SizeLimit);
         }
+        self.spend(arm.arguments.len())?;
         for (&value, &ty) in arm.arguments.iter().zip(&arm.body.parameters) {
             let found = outer
                 .get(usize::from(value.0))
@@ -171,7 +299,7 @@ impl Verifier {
                 return Err(Rejection::BranchSignature);
             }
         }
-        self.block(&arm.body, Some(yielded), depth)
+        self.block(&arm.body, Some(yielded), loop_target, depth)
     }
 }
 
@@ -381,5 +509,132 @@ mod tests {
             verify(&fixture(MAX_DEPTH + 1)).err(),
             Some(Rejection::BlockDepth)
         );
+    }
+}
+
+#[cfg(test)]
+mod call_tests {
+    use super::*;
+    use commonfabric_core_ir::function::Instruction;
+
+    fn module(callee: FunctionId, arguments: Vec<ValueId>, signature: Type) -> Program {
+        Program {
+            functions: vec![
+                Function {
+                    parameters: vec![Type::Int],
+                    result: Type::Int,
+                    body: Block {
+                        parameters: vec![Type::Int],
+                        instructions: vec![Instruction {
+                            result: Type::Int,
+                            operation: Operation::Call {
+                                function: callee,
+                                arguments,
+                            },
+                        }],
+                        exit: Exit::Return(ValueId(1)),
+                    },
+                },
+                Function {
+                    parameters: vec![signature],
+                    result: signature,
+                    body: Block {
+                        parameters: vec![signature],
+                        instructions: vec![],
+                        exit: Exit::Return(ValueId(0)),
+                    },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn resolves_and_checks_static_calls_in_their_own_module() {
+        let program = module(FunctionId(1), vec![ValueId(0)], Type::Int);
+        assert!(verify_program(&program).is_ok());
+        assert_eq!(
+            verify(&program.functions[0]).err(),
+            Some(Rejection::UnresolvedFunction)
+        );
+        for (callee, args, ty, check) in [
+            (
+                FunctionId(2),
+                vec![ValueId(0)],
+                Type::Int,
+                Rejection::UnresolvedFunction,
+            ),
+            (FunctionId(1), vec![], Type::Int, Rejection::CallSignature),
+            (
+                FunctionId(1),
+                vec![ValueId(1)],
+                Type::Int,
+                Rejection::UndefinedValue,
+            ),
+            (
+                FunctionId(1),
+                vec![ValueId(0)],
+                Type::Number,
+                Rejection::OperandType,
+            ),
+        ] {
+            assert_eq!(verify_program(&module(callee, args, ty)).err(), Some(check));
+        }
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use commonfabric_core_ir::function::Instruction;
+
+    fn loop_body(initial: Vec<ValueId>, body_exit: Exit) -> Function {
+        Function {
+            parameters: vec![Type::Int],
+            result: Type::Int,
+            body: Block {
+                parameters: vec![Type::Int],
+                instructions: vec![Instruction {
+                    result: Type::Int,
+                    operation: Operation::Loop {
+                        initial,
+                        body: Box::new(Block {
+                            parameters: vec![Type::Int],
+                            instructions: vec![],
+                            exit: body_exit,
+                        }),
+                    },
+                }],
+                exit: Exit::Return(ValueId(1)),
+            },
+        }
+    }
+
+    #[test]
+    fn checks_loop_entry_back_edge_and_exit() {
+        let good = loop_body(vec![ValueId(0)], Exit::Break(ValueId(0)));
+        assert!(verify(&good).is_ok());
+        assert_eq!(
+            verify(&loop_body(vec![], Exit::Break(ValueId(0)))).err(),
+            Some(Rejection::LoopSignature)
+        );
+        assert_eq!(
+            verify(&loop_body(vec![ValueId(0)], Exit::Continue(vec![]))).err(),
+            Some(Rejection::LoopSignature)
+        );
+        assert_eq!(
+            verify(&loop_body(
+                vec![ValueId(0)],
+                Exit::Continue(vec![ValueId(1)])
+            ))
+            .err(),
+            Some(Rejection::UndefinedValue)
+        );
+        assert_eq!(
+            verify(&loop_body(vec![ValueId(0)], Exit::Yield(ValueId(0)))).err(),
+            Some(Rejection::InvalidExit)
+        );
+        let mut invalid = good;
+        invalid.body.exit = Exit::Continue(vec![ValueId(0)]);
+        assert_eq!(verify(&invalid).err(), Some(Rejection::InvalidExit));
     }
 }

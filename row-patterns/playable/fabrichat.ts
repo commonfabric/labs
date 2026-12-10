@@ -8,13 +8,14 @@ import {
 import {
   compareRowKeys,
   type Integer,
+  type LocalRowLink,
   require,
   rowKey,
 } from "@commonfabric/pattern-language/prototype";
 
 interface Message extends Statement {
   text: string;
-  replyTo: string;
+  replyTo: LocalRowLink;
   sequence: Integer;
 }
 

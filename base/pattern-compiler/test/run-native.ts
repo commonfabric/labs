@@ -4,6 +4,7 @@ import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl } from "@std/path";
 import ts from "typescript";
 import { compilePattern } from "../src/compile.ts";
+import { parseFieldLock } from "../src/field-lock.ts";
 
 const [executable, wasmPath] = Deno.args;
 assert(
@@ -234,7 +235,14 @@ async function plain(fixture: Fixture) {
 }
 
 async function check(fixture: Fixture) {
-  const compiled = compilePattern(fromFileUrl(fixture.source));
+  const lock = fixture.source.pathname.includes("/row-patterns/playable/")
+    ? parseFieldLock(JSON.parse(
+      await Deno.readTextFile(
+        new URL(fixture.source.href.replace(/\.ts$/, ".lock.json")),
+      ),
+    ))
+    : undefined;
+  const compiled = compilePattern(fromFileUrl(fixture.source), lock);
   assert(compiled.ok, JSON.stringify(compiled));
   const plan = compiled.plan;
   const reference = await plain(fixture);

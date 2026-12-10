@@ -142,5 +142,6 @@ fn maintained_nearest_window_rechecks_only_permitted_commits_and_discards_revoke
     assert_eq!(window.rows()[0].key, "secret");
     window.authorize(BTreeSet::new());
     assert!(window.rows().is_empty());
+    assert!(window.update(&mut db, &mut fuel).unwrap());
     assert!(!window.update(&mut db, &mut fuel).unwrap());
 }

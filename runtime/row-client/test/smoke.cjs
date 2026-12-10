@@ -96,14 +96,14 @@ async function verifySharedProfileBootstrap(browser) {
     release = resolve;
   });
   await context.addInitScript(observeScopedFrames);
-  await context.route("**/api/session", async (route) => {
+  await context.route(new RegExp("/api/first[?]"), async (route) => {
     requests++;
     if (requests === 1) await hold;
     return route.continue();
   });
   try {
     await Promise.all([
-      first.waitForRequest("**/api/session"),
+      first.waitForRequest(new RegExp("/api/first[?]")),
       first.goto(url),
     ]);
     await second.goto(url);
@@ -136,9 +136,20 @@ async function verifyReader(browser) {
   const context = await browser.newContext();
   try {
     const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
     page.setDefaultTimeout(8000);
     await page.goto(new URL("?plan=topics&role=reader", url).href);
-    await scoped(page);
+    try {
+      await scoped(page);
+    } catch (error) {
+      const status = await page.locator("#connection").textContent();
+      const notice = await page.locator("#notice").textContent();
+      throw new Error(
+        `Reader did not connect: ${status}, ${notice}, ${errors.join(", ")}`,
+        { cause: error },
+      );
+    }
     assert.equal(await btn(page, "File topic").count(), 0);
     await page.getByLabel("Search topics", { exact: true }).fill("collect sug");
     await btn(page, "Search").click();
@@ -162,6 +173,44 @@ async function verifyReader(browser) {
     assert.equal(await btn(page, "Like Noodles").isDisabled(), true);
     console.log(
       "Reader can search and view each workload with write controls unavailable",
+    );
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyOfflineRoleChange(browser) {
+  const context = await browser.newContext();
+  try {
+    const writer =
+      await (await context.request.get(new URL("api/session", url).href))
+        .json();
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    await page.goto(new URL("?plan=home&role=reader", url).href);
+    await scoped(page);
+    await page.getByLabel("Name", { exact: true }).fill("Offline fixture");
+    await btn(page, "Save profile").click();
+    await page.getByRole("status").filter({ hasText: /^Saved$/ }).waitFor();
+    await context.setOffline(true);
+    await page.getByRole("heading", { name: "Your profile" }).waitFor({
+      state: "hidden",
+    });
+    await context.clearCookies();
+    await context.setOffline(false);
+    await scoped(page);
+    const reader =
+      await (await context.request.get(new URL("api/session", url).href))
+        .json();
+    assert.notEqual(reader.actor.id, writer.actor.id);
+    assert.equal(reader.actor.role, "reader");
+    assert.equal(
+      await page.getByText("Offline fixture", { exact: true }).count(),
+      0,
+    );
+    assert.equal(await btn(page, "Save profile").count(), 0);
+    console.log(
+      "Reconnect reauthorizes the cookie and clears a former private profile",
     );
   } finally {
     await context.close();
@@ -399,6 +448,21 @@ async function verifyReader(browser) {
       true,
     );
     await saladNode.dispose();
+    await a.context().setOffline(true);
+    await source(a, "stale");
+    assert.equal(await btn(a, "Neutral Salad").isDisabled(), true);
+    await btn(b, "Like Noodles").click();
+    await matchesTally(b, "noodles", "1 liked");
+    await matchesTally(a, "noodles", "1 ruled out");
+    await a.context().setOffline(false);
+    await scoped(a);
+    await source(a, "authoritative");
+    await matchesTally(a, "noodles", "1 liked");
+    assert.equal(await btn(a, "Neutral Salad").isEnabled(), true);
+    console.log(
+      "Offline browser shows stale votes with writes disabled and reconnect restores authority",
+    );
+
     console.log(
       "A remote ranking reorder preserves the focused keyed option and its own mark",
     );
@@ -548,14 +612,83 @@ async function verifyReader(browser) {
       "Topics search matches an indexed body prefix and restores the board",
     );
 
+    await a.evaluate(async () => {
+      const submit = async (action, args) => {
+        const response = await fetch("api/event", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: crypto.randomUUID(),
+            workload: "topics",
+            action,
+            args,
+          }),
+        });
+        if (!response.ok) throw new Error("Topic fixture event failed");
+      };
+      for (let number = 3; number <= 52; number++) {
+        await submit("file", { title: "Window fixture " + number, body: "" });
+      }
+      await submit("addReference", { sourceId: "[52]", targetId: "[1]" });
+    });
+    await c.locator(".topic-link").filter({ hasText: "#52 Window fixture 52" })
+      .click();
+    assert.equal(await c.locator(".topic-link").count(), 50);
+    assert.equal(
+      await c.locator(".topic-link").filter({
+        hasText: "#1 Lunch venue shortlist",
+      }).count(),
+      0,
+    );
+    await c.locator(".text-button").filter({
+      hasText: "#1 Lunch venue shortlist",
+    }).click();
+    await c.getByText("Collect suggestions before Friday.", { exact: true })
+      .waitFor();
+    console.log(
+      "Board keeps 50 rows and follows a reference to an older topic by title",
+    );
+
+    const searchPaths = [];
+    c.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (pathname.includes("/api/search")) searchPaths.push(pathname);
+    });
+    await c.getByLabel("Search topics", { exact: true }).fill("picnicnote");
+    await btn(c, "Search").click();
+    await c.getByRole("status").filter({ hasText: /^0 matches$/ }).waitFor();
+    await a.getByLabel("Title", { exact: true }).fill(
+      "Picnicnote for Saturday",
+    );
+    await a.getByLabel("Description").fill("Bring water.");
+    await btn(a, "File topic").click();
+    await c.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
+    assert.deepEqual(await c.locator(".topic-link").allTextContents(), [
+      "#53 Picnicnote for Saturday",
+    ]);
+    assert.equal(searchPaths.length, 1);
+    assert.ok(searchPaths[0].endsWith("/api/search/subscribe"));
+    await btn(c, "Clear search").click();
+    console.log(
+      "An open Topics search updates through its maintained stream with no query refetch",
+    );
+
     await c.route(
       (requestUrl) => requestUrl.pathname.endsWith("/api/subscribe"),
       (route) => route.fulfill({ status: 404, body: "Not found" }),
     );
+    await c.route(
+      (requestUrl) => requestUrl.pathname.endsWith("/api/first"),
+      (route) =>
+        route.fulfill({
+          status: 404,
+          json: { ok: false, error: { message: "Unknown asset" } },
+        }),
+    );
     const beforeLegacy = viewRequests.get(c).length;
     await c.reload();
     await c.locator('#connection[data-transport="legacy"]').waitFor();
-    await c.getByRole("button", { name: /Friday team schedule/ }).waitFor();
+    await c.getByRole("button", { name: /Window fixture 52/ }).waitFor();
     assert.ok(viewRequests.get(c).length > beforeLegacy);
     console.log(
       "Hosts without scoped subscriptions still load via the legacy feed",
@@ -563,6 +696,7 @@ async function verifyReader(browser) {
     assert.deepEqual(failures, []);
     await verifySharedProfileBootstrap(browser);
     await verifyReader(browser);
+    await verifyOfflineRoleChange(browser);
   } finally {
     await browser.close();
   }

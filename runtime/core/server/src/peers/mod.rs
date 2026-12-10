@@ -44,6 +44,8 @@ struct Config {
     key: String,
     ca: String,
     #[serde(default)]
+    measure_exports: bool,
+    #[serde(default)]
     exports: Vec<Export>,
     #[serde(default)]
     imports: Vec<Import>,
@@ -92,6 +94,7 @@ struct Link {
 
 pub(crate) struct Peers {
     did: String,
+    measure_exports: bool,
     connector: TlsConnector,
     exports: BTreeMap<(String, String), Arc<Binding>>,
     imports: BTreeMap<(String, String), Link>,
@@ -109,13 +112,30 @@ fn certificate_did(certs: Option<&[CertificateDer<'_>]>) -> io::Result<String> {
 }
 
 async fn send<T: Serialize>(stream: &mut (impl AsyncWrite + Unpin), value: &T) -> io::Result<()> {
-    let data = serde_json::to_vec(value)?;
+    write_frame(stream, &serde_json::to_vec(value)?).await
+}
+
+async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
     if data.len() > FRAME_LIMIT {
         return Err(io::Error::other("Peer frame exceeds limit"));
     }
     stream.write_u32(data.len() as u32).await?;
-    stream.write_all(&data).await?;
+    stream.write_all(data).await?;
     stream.flush().await
+}
+
+impl Response {
+    fn frame(&self) -> io::Result<Vec<u8>> {
+        let data = serde_json::to_vec(self)?;
+        if data.len() <= FRAME_LIMIT {
+            return Ok(data);
+        }
+        Ok(serde_json::to_vec(&Response {
+            version: 1,
+            status: 413,
+            result: json!({"kind":"too_large"}),
+        })?)
+    }
 }
 
 async fn receive<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
@@ -187,6 +207,7 @@ impl Peers {
         }
         let state = Arc::new(Self {
             did: identity,
+            measure_exports: cfg.measure_exports,
             connector: TlsConnector::from(Arc::new(client)),
             exports,
             imports,
@@ -207,7 +228,15 @@ impl Peers {
 
     async fn serve(self: Arc<Self>, listener: TcpListener, acceptor: TlsAcceptor) {
         let slots = Arc::new(Semaphore::new(32));
-        while let Ok((tcp, _)) = listener.accept().await {
+        loop {
+            let (tcp, _) = match listener.accept().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    eprintln!("Could not accept peer connection: {error}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };
@@ -225,8 +254,11 @@ impl Peers {
                     timeout(Duration::from_secs(60), receive::<Request>(&mut tls)).await
                 {
                     let response = state.answer(&peer, request).await;
+                    let Ok(data) = response.frame() else {
+                        return;
+                    };
                     if !matches!(
-                        timeout(DEADLINE, send(&mut tls, &response)).await,
+                        timeout(DEADLINE, write_frame(&mut tls, &data)).await,
                         Ok(Ok(()))
                     ) {
                         return;
@@ -259,11 +291,12 @@ impl Peers {
         let peer = peer.to_owned();
         let generation = proof.generation;
         let source = self.did.clone();
+        let measure = self.measure_exports;
         let read = tokio::task::spawn_blocking(move || {
             let viewer = proof
                 .verify(&peer, &source, &proof.export)
                 .ok_or_else(|| Failure::new(403, "Expired viewer proof"))?;
-            let rows = binding.read_for(viewer, Some(&peer))?;
+            let rows = binding.read_for(viewer, Some(&peer), proof.select.as_ref(), measure)?;
             // A slow wake must not release a projection past the proof's expiry.
             proof
                 .verify(&peer, &source, &proof.export)
@@ -278,6 +311,7 @@ impl Peers {
                 result: rows,
             },
             Ok(Err(Failure { status, .. })) if status.as_u16() == 403 => fail(403, "refused"),
+            Ok(Err(Failure { status, .. })) if status.as_u16() == 400 => fail(400, "invalid"),
             _ => fail(503, "unavailable"),
         }
     }
@@ -306,28 +340,21 @@ impl Peers {
         let mut cached = link.socket.lock().await;
         let existing = cached.take();
         let result = timeout(DEADLINE, async {
-            let mut socket = if let Some(s) = existing {
-                s
-            } else {
-                let tcp = TcpStream::connect(link.config.address).await?;
-                let tls = self.connector.connect(link.tls_name.clone(), tcp).await?;
-                if certificate_did(tls.get_ref().1.peer_certificates())? != link.config.source_did {
-                    return Err(io::Error::other("Unexpected peer identity"));
-                }
-                tls
+            let request = Request {
+                version: 1,
+                proof: proof.clone(),
             };
-            send(
-                &mut socket,
-                &Request {
-                    version: 1,
-                    proof: proof.clone(),
-                },
-            )
-            .await?;
-            let response: Response = receive(&mut socket).await?;
-            if response.version != 1 {
-                return Err(io::Error::other("Unsupported peer response"));
+            if let Some(mut socket) = existing
+                && let Ok(response) = exchange(&mut socket, &request).await
+            {
+                return Ok((response, socket));
             }
+            let tcp = TcpStream::connect(link.config.address).await?;
+            let mut socket = self.connector.connect(link.tls_name.clone(), tcp).await?;
+            if certificate_did(socket.get_ref().1.peer_certificates())? != link.config.source_did {
+                return Err(io::Error::other("Unexpected peer identity"));
+            }
+            let response = exchange(&mut socket, &request).await?;
             Ok((response, socket))
         })
         .await;
@@ -350,6 +377,15 @@ impl Peers {
     }
 }
 
+async fn exchange(socket: &mut TlsStream<TcpStream>, request: &Request) -> io::Result<Response> {
+    send(socket, request).await?;
+    let response: Response = receive(socket).await?;
+    if response.version != 1 {
+        return Err(io::Error::other("Unsupported peer response"));
+    }
+    Ok(response)
+}
+
 pub(crate) async fn read(
     State(app): State<App>,
     headers: HeaderMap,
@@ -364,7 +400,18 @@ pub(crate) async fn read(
         .peers
         .as_ref()
         .ok_or_else(|| Failure::new(404, "Remote source is unavailable"))?;
-    let reply = peers.read(&app.space_name, &name, &actor.id, proof).await?;
-    let status = axum::http::StatusCode::from_u16(reply.status).map_err(Failure::internal)?;
-    Ok((status, Json(reply.result)))
+    match peers.read(&app.space_name, &name, &actor.id, proof).await {
+        Ok(reply) => {
+            let status =
+                axum::http::StatusCode::from_u16(reply.status).map_err(Failure::internal)?;
+            Ok((status, Json(reply.result)))
+        }
+        Err(error) if error.status.as_u16() == 403 => {
+            Ok((error.status, Json(json!({"kind":"refused"}))))
+        }
+        Err(error) if matches!(error.status.as_u16(), 404 | 503) => {
+            Ok((error.status, Json(json!({"kind":"unavailable"}))))
+        }
+        Err(error) => Err(error),
+    }
 }

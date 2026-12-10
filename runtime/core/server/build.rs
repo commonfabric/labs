@@ -23,12 +23,23 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PATH");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for workload in ["fabrichat", "home", "lunch_poll", "topics"] {
+    for (workload, title) in [
+        ("fabrichat", "FabriChat"),
+        ("home", "Home"),
+        ("lunch_poll", "Lunch Poll"),
+        ("topics", "Topics"),
+    ] {
         let source = format!("row-patterns/playable/{workload}.ts");
+        let lock = format!("row-patterns/playable/{workload}.lock.json");
+        println!(
+            "cargo:rerun-if-changed={}",
+            repository.join(&lock).display()
+        );
         println!(
             "cargo:rerun-if-changed={}",
             repository.join(&source).display()
         );
+        let source_bytes = fs::read(repository.join(&source)).expect("Read the authored workload");
         let output = Command::new("deno")
             .current_dir(&repository)
             .args([
@@ -38,7 +49,10 @@ fn main() {
                 "--allow-read",
                 "--allow-env",
                 "base/pattern-compiler/src/cli.ts",
+                "--artifact",
                 &source,
+                &lock,
+                title,
             ])
             .output()
             .expect("Run the pinned repository Deno to compile workload sources");
@@ -47,7 +61,27 @@ fn main() {
             "{workload} source compilation failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        fs::write(out_dir.join(format!("{workload}.json")), output.stdout)
-            .expect("Write the compiler output to OUT_DIR");
+        assert_eq!(
+            fs::read(repository.join(&source)).expect("Reread compiler input"),
+            source_bytes,
+            "Workload changed during compilation"
+        );
+        fs::write(out_dir.join(format!("{workload}.ts")), source_bytes)
+            .expect("Embed compiler input");
+        let artifact: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("Parse the checked workload artifact");
+        for (key, filename) in [
+            ("plan", format!("{workload}.json")),
+            ("collections", format!("{workload}.collections.json")),
+            ("fieldLock", format!("{workload}.fields.json")),
+            ("display", format!("{workload}.display.json")),
+        ] {
+            let output = artifact
+                .get(key)
+                .filter(|part| part.is_object())
+                .unwrap_or_else(|| panic!("{workload} artifact lacks {key}"));
+            fs::write(out_dir.join(filename), output.to_string())
+                .expect("Write the compiler output to OUT_DIR");
+        }
     }
 }

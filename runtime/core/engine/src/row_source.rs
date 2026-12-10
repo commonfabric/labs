@@ -9,6 +9,16 @@ use super::{CompiledPlan, Context, Result, Row, failure, table};
 pub trait RowSource {
     fn seek(&self, relation: &str, key: &str) -> std::result::Result<Option<Row>, String>;
     fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String>;
+
+    /// Returns a trusted indexed maximum for a public collection, or requests a scan.
+    /// An indexed empty collection returns zero, matching the scalar aggregate.
+    fn max_integer(
+        &self,
+        _relation: &str,
+        _field: &str,
+    ) -> std::result::Result<Option<i64>, String> {
+        Ok(None)
+    }
 }
 
 impl Context<'_> {

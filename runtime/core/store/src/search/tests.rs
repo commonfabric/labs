@@ -168,4 +168,8 @@ fn maintained_search_stays_still_after_denied_changes_and_updates_allowed_parts(
     assert!(window.rows().is_empty());
     assert!(window.update(&mut db).unwrap());
     assert_eq!(window.rows()[0].key, "denied");
+    window.authorize(BTreeSet::new());
+    assert!(window.rows().is_empty());
+    assert!(window.update(&mut db).unwrap());
+    assert!(!window.update(&mut db).unwrap());
 }

@@ -175,10 +175,19 @@ pub(super) fn run(samples: usize, scratch: &Path) -> Result<()> {
 
         let verifier = Connection::open(&path)?;
         ffi::register(&verifier)?;
+        db.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+        assert_eq!(
+            db.pragma_query_value(None, "synchronous", |row| row.get::<_, u32>(0))?,
+            2
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "fullfsync", |row| row.get::<_, u32>(0))?,
+            1
+        );
         measure(
             &format!("F22-{parts}-classes"),
             samples,
-            "Replace 200 tokens in FTS5 and update class statistics in one SQLite transaction with synchronous OFF",
+            "Replace 200 tokens in FTS5 and update class statistics in one SQLite WAL FULL transaction with fullfsync requested",
             |sample| replace(&mut db, sample).unwrap(),
             |sample, ()| {
                 let membership: usize = verifier

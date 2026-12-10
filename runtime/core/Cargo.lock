@@ -143,6 +143,7 @@ dependencies = [
 name = "commonfabric-core-floors"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-engine",
  "rusqlite",
  "serde_json",
  "sha2",

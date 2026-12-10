@@ -86,7 +86,12 @@ def main(binary):
         with server(binary, db) as origin:
             assert search(origin, "cafe")[0] == 401
             host = session(origin)
-            visitor = session(origin, reader=True)
+            status, headers, initial = exchange(origin, "/api/first?workload=topics&role=reader")
+            assert status == 200 and initial["actor"]["role"] == "reader"
+            assert initial["view"]["topics"] == []
+            visitor = headers["Set-Cookie"].split(";", maxsplit=1)[0]
+            again = exchange(origin, "/api/first?workload=topics&role=writer", visitor)
+            assert again[2]["actor"] == initial["actor"] and "Set-Cookie" not in again[1]
             assert file(origin, host, "🧪 Café", "Meeting agenda")[0] == 200
             assert file(origin, host, "Other topic", "Unrelated record")[0] == 200
             status, _, reply = search(origin, "cafe agen", visitor, prefix=True)

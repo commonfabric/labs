@@ -119,8 +119,8 @@ same database and its current journal. The restore replaces the target's rows
 and sessions with those in the snapshot.
 
 ```sh
-python3 runtime/core/server/backup.py backup rows.sqlite snapshot.sqlite
-python3 runtime/core/server/backup.py restore snapshot.sqlite rows.sqlite
+python3 runtime/core/server/backup.py --server runtime/core/target/release/commonfabric-row-server backup rows.sqlite snapshot.sqlite
+python3 runtime/core/server/backup.py --server runtime/core/target/release/commonfabric-row-server restore snapshot.sqlite rows.sqlite
 ```
 
 ## Named spaces and peer reads
@@ -142,3 +142,58 @@ export, generation and expiry. The consumer requires the configured source
 identity, and the source requires the configured consumer identity and current
 export grant. The [peer test](tests/peer_reads.py) starts four hosts with a
 temporary certificate authority and exercises the HTTP and peer protocols.
+
+## Upgrade a stored workload
+
+Use a stopped local server and an existing copy of its database. Compile the
+candidate source with its updated field lock and pass the resulting artifact to
+the same server executable that owns the database:
+
+```sh
+deno run --frozen --no-prompt --allow-read --allow-env base/pattern-compiler/src/cli.ts \
+  --artifact candidate.ts candidate.lock.json > candidate.artifact.json
+runtime/core/target/debug/commonfabric-row-server \
+  --upgrade-workload rehearsal.sqlite fabrichat candidate.artifact.json
+```
+
+The optional final argument is a JSON file mapping new field IDs to typed
+defaults. An authored rename preserves the field ID and storage name. The
+command upgrades all instances of the selected workload in this database in one
+transaction. It records the installed and previous plan versions, the last event
+batch before cutover, and retired field values with the original issuer. The
+next server start loads the installed version from the database.
+
+The command requires exclusive writer ownership of the target database. Separate
+databases can continue accepting writes. Existing views, event contracts,
+allocation sites, collections, and access rules must remain compatible. A field
+rewrite in a database carrying label or grant records is refused. A refusal or
+write failure leaves the installed plan and rows intact.
+
+## Installing an authored pattern while the host runs
+
+A local operator can compile and install a compatible authored pattern in an
+open space. Start the host with a private operator directory. Use a short path
+for the Unix socket. For a directory of spaces, pass the space slug to the
+installer with `--space`. A single-database host uses `default`.
+
+```sh
+runtime/core/target/release/commonfabric-row-server rows.sqlite 17363 --operator-dir ./operator
+```
+
+In another terminal, compile and install the sample.
+
+```sh
+python3 runtime/core/server/install-pattern.py --operator-dir ./operator \
+  --id checklist --title 'Shared checklist' \
+  row-patterns/samples/checklist.ts row-patterns/samples/checklist.lock.json
+```
+
+Open **Installed patterns** in the browser, or open
+[Shared checklist](http://127.0.0.1:17363/#checklist). The form uses the
+compiler's verb argument types. **Pattern source** shows the TypeScript carried
+by the compiler artifact and links to the active plan. The install verifies the
+plan and its field lock. One transaction installs the artifact, initial rows and
+indexes. The same installation can be retried, and the store reloads installed
+patterns on startup. Replacing an installed program goes through the separate
+upgrade command. Installation is available only through the local operator
+socket.

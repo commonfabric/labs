@@ -1,0 +1,141 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/lunch_poll",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "709caf62ca87afb4a3c202e3d2706059c91b3056c23cbdeb6129764b10e38bf7",
+      "name": "options",
+      "write": "owner",
+      "read": "all",
+      "fields": [
+        {
+          "id": "61e11a910b32082046fad4daf862623bb63c9daaff5eca72cd5b7c00e8512016",
+          "name": "ordinal",
+          "storage": "ordinal",
+          "type": "integer"
+        },
+        {
+          "id": "c54eb5cc588b069f1c255965435fc44c95ad70f5c26af47c86213737ef602766",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "c91a95db4f5fa8c9fcf67e82d2f6ae6d75782698f2c7f4ed199f751e3ccaf98e",
+      "name": "roster",
+      "write": "self",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e8161ca94cd6c7e014e2bf8eb6d3b4058b8c6d11ab91b44aec2ef8ddaf759986",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "d7a893232a360c6b2556614de8a066c2d8eeb618f288caa6fea51d7c64493757",
+      "name": "votes",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "2911236c6a9e3448429a9d361d3a70312021795075858c797b6239ef64724303",
+          "name": "color",
+          "storage": "color",
+          "type": "string"
+        },
+        {
+          "id": "5e5f5b350cdc741fdb226e934dbc8ef8d406aec495cb6971fabb33f76398e92a",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "033c5147e6e192d55e4c8ced50f4eaf3374496e42eccf51636e8639c9724cb6d",
+          "name": "optionId",
+          "storage": "optionId",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "a63ecd23904a2070dd804f0abe6231b317307405e36caf44b0b24809b61aba27",
+      "path": [
+        "output",
+        "joined"
+      ]
+    },
+    {
+      "id": "4b89b50fed44c0082e5321e35590b5f79551cd29bbe3d409a39389907d465b3f",
+      "path": [
+        "output",
+        "options"
+      ]
+    },
+    {
+      "id": "0169a05f61dbd796e4152c27f0290f6cbf87533685aeec75365ec8341654b6b6",
+      "path": [
+        "output",
+        "ownVotes"
+      ]
+    },
+    {
+      "id": "c6b899ad33070b1c2616a98ad78ae26c0fe0c8ad6ecd7f382d89933d5538b0b2",
+      "path": [
+        "output",
+        "participants"
+      ]
+    },
+    {
+      "id": "d67d5cc49e86894e26015c29fde7d5a120b9ae8d020fd284becd8807c590efaa",
+      "path": [
+        "output",
+        "ranking"
+      ]
+    },
+    {
+      "id": "b0086f62008b21155b1a553504c3def0c31625cefc7edfdf0e273bf10a38f4d2",
+      "path": [
+        "output",
+        "tallies"
+      ]
+    },
+    {
+      "id": "2a679e0997a8d69059393dc327bd444075ab7df512239b2fde83f2b52c9a3902",
+      "path": [
+        "verb",
+        "cast"
+      ]
+    },
+    {
+      "id": "e2c2e0706504f9927389486d7cc892079454ffe4c6dc8310e670b037728dde69",
+      "path": [
+        "verb",
+        "join"
+      ]
+    },
+    {
+      "id": "9c61d745d7f99bdcc3abbad23e296d16ad2897a143d3ad8eaa82126dacac1870",
+      "path": [
+        "write",
+        "cast",
+        "votes"
+      ]
+    },
+    {
+      "id": "0d473ae349030302d0e4212f5becc20327b4da5f8be314d3a27aae6413ea9a0c",
+      "path": [
+        "write",
+        "join",
+        "roster"
+      ]
+    }
+  ]
+}

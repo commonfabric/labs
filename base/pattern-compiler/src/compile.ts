@@ -2,7 +2,9 @@
 
 import ts from "typescript";
 import { permitted, prototype } from "./authoring-modules.ts";
-import { Lowering, type Plan, Refusal } from "./lower.ts";
+import { type Collections, deriveAppendCollections } from "./collections.ts";
+import { type InputDescriptor, Lowering, type Plan, Refusal } from "./lower.ts";
+import { bindFieldLock, type FieldLock, FieldLockError } from "./field-lock.ts";
 
 export interface Diagnostic {
   file: string;
@@ -13,7 +15,13 @@ export interface Diagnostic {
 }
 
 export type CompileResult =
-  | { ok: true; plan: Plan }
+  | {
+    ok: true;
+    plan: Plan;
+    collections: Collections;
+    verbInputs: Record<string, { args: Record<string, InputDescriptor> }>;
+    source: string;
+  }
   | { ok: false; diagnostics: Diagnostic[] };
 
 function position(
@@ -33,7 +41,7 @@ function position(
 }
 
 /** Checks the source with TypeScript and emits no plan on any diagnostic. */
-export function compilePattern(path: string): CompileResult {
+export function compilePattern(path: string, lock?: FieldLock): CompileResult {
   const options: ts.CompilerOptions = {
     strict: true,
     noEmit: true,
@@ -77,11 +85,29 @@ export function compilePattern(path: string): CompileResult {
     };
   }
   try {
+    const compiler = new Lowering(program);
+    const raw = compiler.module(source);
+    const plan = lock ? bindFieldLock(raw, lock) : raw;
+    const links = new Map([...compiler.rowLinks].map(([table, field]) => [
+      table,
+      lock?.relations.find((relation) => relation.name === table)?.fields
+        .find((candidate) => !candidate.retired && candidate.name === field)
+        ?.storage ?? field,
+    ]));
     return {
       ok: true,
-      plan: new Lowering(program).module(source),
+      plan,
+      collections: deriveAppendCollections(plan, links),
+      verbInputs: compiler.verbInputs,
+      source: source.text,
     };
   } catch (error) {
+    if (error instanceof FieldLockError) {
+      return {
+        ok: false,
+        diagnostics: [position(source, 0, "FieldLock", error.message)],
+      };
+    }
     if (!(error instanceof Refusal)) throw error;
     return {
       ok: false,

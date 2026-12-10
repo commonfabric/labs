@@ -168,6 +168,7 @@ const DIRS = [
   "runtime/shell",
   "base/spec-model",
   "runtime/state-inspector",
+  "runtime/transition",
   "base/static/scripts",
   "base/static/test",
   "base/test-support",

@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::function::{
-    Arithmetic, Arm, Block, Comparison, Exit, Operation, Value, ValueId,
+    Arithmetic, Arm, Block, Comparison, Exit, FunctionId, Operation, Value, ValueId,
 };
 use commonfabric_core_oplib::{Fault, Fuel, numeric, text::Text};
 use commonfabric_core_verify::{VerifiedFunction, verify_value};
@@ -14,6 +14,8 @@ mod confidentiality;
 pub use confidentiality::ConfidentialityKernel;
 
 const MAX_INPUT_UNITS: usize = 1_048_576;
+const MAX_CALL_DEPTH: usize = 16;
+const MAX_ACTIVE_BLOCKS: usize = 64;
 
 /// Supplies the empty label and join from a caller's correspondence-checked kernel.
 pub trait LabelKernel {
@@ -41,6 +43,7 @@ pub struct Observation<L> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum RunFault {
     FuelExhausted,
+    CallDepth,
     IntegerOverflow,
     DivisionByZero,
     FailedAssertion(Vec<u16>),
@@ -88,14 +91,22 @@ pub fn interpret<K: LabelKernel>(
         .collect();
     let mut run = Run {
         kernel,
+        program,
+        call_depth: 0,
+        active_blocks: 0,
         fuel: Fuel::new(budget),
         branch: kernel.empty(),
         read_label: kernel.empty(),
     };
     let result = match run.block(&function.body, arguments)? {
-        Flow::Returned(value) => Ok(value),
+        Flow::Returned(value) => Ok(Labeled {
+            value: value.value.as_ref().clone(),
+            label: value.label,
+        }),
         Flow::Fault(fault) => Err(fault),
-        Flow::Yielded(_) => unreachable!("verification disallows an entry yield"),
+        Flow::Yielded(_) | Flow::Break(_) | Flow::Continue(_) => {
+            unreachable!("verified function exit")
+        }
     };
     let fuel_label = run.join(&run.read_label, &run.branch)?;
     Ok(Observation {
@@ -113,18 +124,23 @@ type Evaluation<L> = Result<Flow<L>, InterpretError>;
 
 enum Flow<L> {
     Yielded(Slot<L>),
-    Returned(Labeled<Value, L>),
+    Returned(Slot<L>),
     Fault(Labeled<RunFault, L>),
+    Break(Slot<L>),
+    Continue(Values<L>),
 }
 
-struct Run<'a, K: LabelKernel> {
+struct Run<'a, 'module, K: LabelKernel> {
+    program: &'a VerifiedFunction<'module>,
+    call_depth: usize,
+    active_blocks: usize,
     kernel: &'a K,
     fuel: Fuel,
     branch: K::Label,
     read_label: K::Label,
 }
 
-impl<K: LabelKernel> Run<'_, K> {
+impl<K: LabelKernel> Run<'_, '_, K> {
     fn join(&self, left: &K::Label, right: &K::Label) -> Result<K::Label, InterpretError> {
         self.kernel
             .join(left, right)
@@ -148,7 +164,17 @@ impl<K: LabelKernel> Run<'_, K> {
         })
     }
 
-    fn block(&mut self, block: &Block, mut values: Values<K::Label>) -> Evaluation<K::Label> {
+    fn block(&mut self, block: &Block, values: Values<K::Label>) -> Evaluation<K::Label> {
+        if self.active_blocks >= MAX_ACTIVE_BLOCKS {
+            return Ok(self.fault(RunFault::CallDepth));
+        }
+        self.active_blocks += 1;
+        let result = self.enter_block(block, values);
+        self.active_blocks -= 1;
+        result
+    }
+
+    fn enter_block(&mut self, block: &Block, mut values: Values<K::Label>) -> Evaluation<K::Label> {
         if self.fuel.charge(1).is_err() {
             return Ok(self.fault(RunFault::FuelExhausted));
         }
@@ -164,20 +190,26 @@ impl<K: LabelKernel> Run<'_, K> {
         if self.fuel.charge(1).is_err() {
             return Ok(self.fault(RunFault::FuelExhausted));
         }
-        let id = match block.exit {
-            Exit::Return(id) | Exit::Yield(id) | Exit::Fault(id) => id,
+        let id = match &block.exit {
+            Exit::Continue(ids) => return Ok(Flow::Continue(self.arguments(&values, ids)?)),
+            Exit::Return(id) | Exit::Yield(id) | Exit::Fault(id) | Exit::Break(id) => *id,
         };
         let value = self.read(&values, id)?;
         let label = self.join(&self.branch, &value.label)?;
         match block.exit {
             Exit::Return(_) => Ok(Flow::Returned(Labeled {
-                value: value.value.as_ref().clone(),
+                value: value.value.clone(),
                 label,
             })),
             Exit::Yield(_) => Ok(Flow::Yielded(Labeled {
                 value: value.value.clone(),
                 label,
             })),
+            Exit::Break(_) => Ok(Flow::Break(Labeled {
+                value: value.value.clone(),
+                label,
+            })),
+            Exit::Continue(_) => unreachable!("continue already returned"),
             Exit::Fault(_) => {
                 let Value::String(reason) = value.value.as_ref() else {
                     unreachable!("verified fault type")
@@ -190,10 +222,12 @@ impl<K: LabelKernel> Run<'_, K> {
         }
     }
 
-    fn arm(&mut self, arm: &Arm, values: &[Slot<K::Label>]) -> Evaluation<K::Label> {
-        let arguments = arm
-            .arguments
-            .iter()
+    fn arguments(
+        &mut self,
+        values: &[Slot<K::Label>],
+        ids: &[ValueId],
+    ) -> Result<Values<K::Label>, InterpretError> {
+        ids.iter()
             .map(|id| {
                 let arg = self.read(values, *id)?;
                 Ok(Labeled {
@@ -201,8 +235,61 @@ impl<K: LabelKernel> Run<'_, K> {
                     label: arg.label.clone(),
                 })
             })
-            .collect::<Result<_, InterpretError>>()?;
+            .collect()
+    }
+
+    fn arm(&mut self, arm: &Arm, values: &[Slot<K::Label>]) -> Evaluation<K::Label> {
+        let arguments = self.arguments(values, &arm.arguments)?;
         self.block(&arm.body, arguments)
+    }
+
+    fn call(
+        &mut self,
+        function: FunctionId,
+        ids: &[ValueId],
+        values: &[Slot<K::Label>],
+    ) -> Evaluation<K::Label> {
+        if self.fuel.charge(1).is_err() {
+            return Ok(self.fault(RunFault::FuelExhausted));
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Ok(self.fault(RunFault::CallDepth));
+        }
+        let callee = self
+            .program
+            .callee(function)
+            .expect("verification resolves every call");
+        let arguments = self.arguments(values, ids)?;
+        self.call_depth += 1;
+        let result = self.block(&callee.body, arguments);
+        self.call_depth -= 1;
+        match result? {
+            Flow::Returned(value) => Ok(Flow::Yielded(value)),
+            Flow::Fault(fault) => Ok(Flow::Fault(fault)),
+            Flow::Yielded(_) | Flow::Break(_) | Flow::Continue(_) => {
+                unreachable!("verified call exit")
+            }
+        }
+    }
+
+    fn run_loop(
+        &mut self,
+        body: &Block,
+        initial: &[ValueId],
+        values: &[Slot<K::Label>],
+    ) -> Evaluation<K::Label> {
+        let mut arguments = self.arguments(values, initial)?;
+        loop {
+            if self.fuel.charge(1).is_err() {
+                return Ok(self.fault(RunFault::FuelExhausted));
+            }
+            match self.block(body, arguments)? {
+                Flow::Continue(next) => arguments = next,
+                Flow::Break(value) => return Ok(Flow::Yielded(value)),
+                Flow::Yielded(_) => unreachable!("verification requires explicit loop exits"),
+                other => return Ok(other),
+            }
+        }
     }
 
     fn operation(&mut self, op: &Operation, values: &[Slot<K::Label>]) -> Evaluation<K::Label> {
@@ -302,6 +389,11 @@ impl<K: LabelKernel> Run<'_, K> {
                     .map_err(fuel_fault);
                 self.result(result, label)
             }
+            Operation::Loop { initial, body } => self.run_loop(body, initial, values),
+            Operation::Call {
+                function,
+                arguments,
+            } => self.call(*function, arguments, values),
             Operation::If { condition, yes, no } => {
                 let condition = self.read(values, *condition)?;
                 let Value::Bool(choice) = condition.value.as_ref() else {

@@ -22,7 +22,11 @@ use tokio::{
 };
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
-use crate::{App, Failure, Result, ViewQuery, authenticated, cookie, store::Change, view_delta};
+use crate::{
+    App, Failure, Result, SearchQuery, ViewQuery, authenticated, cookie,
+    store::{Change, TopicSearch},
+    view_delta,
+};
 
 /// A watch coalesces dirty notifications until this subscriber can read again.
 #[derive(Default)]
@@ -96,10 +100,75 @@ pub(crate) async fn subscribe(
     let mut snapshot = state.clone();
     snapshot["kind"] = json!("snapshot");
     snapshot["revision"] = json!(base);
+    snapshot["actor"] = reply["actor"].clone();
     let (sender, receiver) = mpsc::channel(1);
     sender.try_send(snapshot).map_err(Failure::internal)?;
     tokio::spawn(deliver(app, watch, query, token, base, state, sender));
     let stream = ReceiverStream::new(receiver)
+        .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+/// Maintain a bounded public Topics search until the viewer closes its stream.
+pub(crate) async fn search(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let watches = app.changes.watches.clone();
+    let (reply, window, mut watch, actor, token) = app
+        .with_store(move |db| {
+            let actor = authenticated(db, token.as_deref())?;
+            let mut window = TopicSearch::new(&query.query, query.prefix)?;
+            let reply = db.update_topic_search(&mut window)?;
+            let watch = watches.register(Change {
+                workload: "topics".into(),
+                scope: String::new(),
+            })?;
+            Ok((reply, window, watch, actor, token))
+        })
+        .await?;
+    let (send, receive) = mpsc::channel(1);
+    let mut last = reply["hits"].clone();
+    let mut frame = reply;
+    frame["actor"] = json!(actor);
+    send.try_send(frame).map_err(Failure::internal)?;
+    tokio::spawn(async move {
+        let receiver = watch.receiver.as_mut().expect("registered search receiver");
+        let mut window = window;
+        loop {
+            tokio::select! {
+                _ = send.closed() => return,
+                changed = receiver.changed() => if changed.is_err() { return },
+            }
+            let Ok(permit) = send.reserve().await else {
+                return;
+            };
+            receiver.borrow_and_update();
+            let session = token.clone();
+            let expected = (actor.id.clone(), actor.role);
+            let updated = app
+                .with_store(move |db| {
+                    let active = authenticated(db, session.as_deref())?;
+                    if (active.id, active.role) != expected {
+                        return Err(Failure::new(403, "Search session changed"));
+                    }
+                    let reply = db.update_topic_search(&mut window)?;
+                    Ok((window, reply))
+                })
+                .await;
+            let Ok((next, reply)) = updated else { return };
+            window = next;
+            if last != reply["hits"] {
+                last = reply["hits"].clone();
+                permit.send(reply);
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receive)
         .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())

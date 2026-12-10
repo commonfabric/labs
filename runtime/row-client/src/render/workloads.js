@@ -197,6 +197,7 @@ const topics = [node("div", cls("columns topics"), [
     ]),
   ]),
   node("div", cls("stack"), [
+    text("p", slot("topicNotice"), { class: "meta", role: "status" }),
     each(slot("detail"), topicDetail),
     when(slot("canWrite"), [panel([
       text("h2", "File a topic"),
@@ -326,15 +327,30 @@ function homeModel(view, { saving, canWrite }) {
   };
 }
 
-function topicModel(view, { saving, selectedTopic, canWrite, search }) {
+function topicModel(
+  view,
+  { saving, selectedTopic, canWrite, search, topicDetail },
+) {
   const all = view.topics.toSorted((left, right) => right.number - left.number);
   const matches = search?.hits?.map(({ key, ...hit }) => ({
     ...hit,
     $key: key,
   }));
   const displayed = matches ?? all;
-  const current = displayed.find(({ $key }) => $key === selectedTopic) ??
-    all.find(({ $key }) => $key === selectedTopic) ?? displayed[0];
+  const supplemental = (view.referencedTopics ?? []).map(({ key, ...row }) => ({
+    ...row,
+    $key: key,
+  }));
+  const loaded = topicDetail?.topic;
+  const matchingDetail = loaded?.key === selectedTopic ? loaded : undefined;
+  const waitingForDetail = topicDetail?.key === selectedTopic &&
+    Boolean(topicDetail?.loading || topicDetail?.error);
+  const current = matchingDetail
+    ? { ...matchingDetail, $key: matchingDetail.key }
+    : waitingForDetail
+    ? undefined
+    : displayed.find(({ $key }) => $key === selectedTopic) ??
+      all.find(({ $key }) => $key === selectedTopic) ?? displayed[0];
   const searchNotice = search?.error ??
     (search?.loading
       ? "Searching…"
@@ -347,9 +363,10 @@ function topicModel(view, { saving, selectedTopic, canWrite, search }) {
   });
   const model = {
     file: formModel("file", saving),
-    searchForm: formModel("topic-search", Boolean(search?.loading)),
+    searchForm: formModel("topic-search", saving || Boolean(search?.loading)),
     searching: Boolean(search),
     searchNotice,
+    topicNotice: waitingForDetail ? topicDetail.error ?? "Loading topic…" : "",
     canWrite,
     emptyNotice: search ? "No matching topics." : "No topics have been filed.",
     hasTopics: displayed.length > 0,
@@ -365,7 +382,9 @@ function topicModel(view, { saving, selectedTopic, canWrite, search }) {
       view.references.filter(({ sourceId }) => sourceId === key)
         .map(({ targetId }) => targetId),
     );
-    const references = all.filter(({ $key }) => linked.has($key)).map(item);
+    const references = [...all, ...supplemental].filter(({ $key }) =>
+      linked.has($key)
+    ).map(item);
     const choices = all.filter(({ $key }) => $key !== key && !linked.has($key))
       .map(item);
     model.detail.push({

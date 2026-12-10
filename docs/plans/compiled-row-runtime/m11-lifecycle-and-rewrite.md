@@ -157,8 +157,8 @@ M11.1's parity harness and M11.6's skill exist.
   `patterns/` for today's compiler, so a rewrite cannot sit beside its
   original there. This package chooses a parallel root for rewrites,
   excludes it from today's collection, and adds it to the new checker's.
-  The four application patterns of the language lane's L.1 move there from
-  the language package. The skill gives the loop for one pattern: the
+  The four L.1 survey patterns live under `row-patterns/survey/`, beside the
+  executable rewrites in `row-patterns/playable/`. The skill gives the loop for one pattern: the
   checker, the static flow check, the plain evaluation, and then the
   parity harness against the original's tests. It is written under
   `docs/development/skill-authoring.md`.

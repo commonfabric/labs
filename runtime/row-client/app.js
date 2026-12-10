@@ -21,6 +21,8 @@ const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
 const retryButton = document.querySelector("#notice-retry");
 const connection = document.querySelector("#connection");
+const catalogDetails = document.querySelector("#installed-patterns");
+const catalogNav = document.querySelector("#pattern-catalog");
 const records = new Map();
 const drafts = new Map();
 let workload;
@@ -33,6 +35,53 @@ let worker;
 let rendered;
 let mounted;
 let subscription;
+let routeGeneration = 0;
+let searchStream;
+let installed;
+let catalogRequest;
+
+const builtIn = (name) => Object.hasOwn(pages, name);
+const validPatternId = (id) =>
+  typeof id === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(id);
+
+function catalog() {
+  return catalogRequest ??= request("api/catalog").then(({ patterns }) =>
+    patterns.filter(({ id, title }) =>
+      validPatternId(id) && typeof title === "string"
+    )
+  ).finally(() => {
+    catalogRequest = undefined;
+  });
+}
+
+function highlightRoute() {
+  for (const link of document.querySelectorAll("nav [data-workload]")) {
+    if (link.dataset.workload === workload) {
+      link.setAttribute("aria-current", "page");
+    } else link.removeAttribute("aria-current");
+  }
+}
+
+catalogDetails.addEventListener("toggle", async () => {
+  if (!catalogDetails.open) return;
+  try {
+    const links = (await catalog()).filter(({ id }) => !builtIn(id)).map(
+      ({ id, title }) => {
+        const link = document.createElement("a");
+        link.href = "#" + id;
+        link.dataset.workload = id;
+        link.textContent = title;
+        return link;
+      },
+    );
+    catalogNav.replaceChildren(
+      ...(links.length ? links : ["No additional patterns installed."]),
+    );
+    highlightRoute();
+  } catch {
+    catalogNav.textContent = "The pattern catalog is unavailable.";
+  }
+});
 
 function clearTemplate() {
   mounted?.dispose();
@@ -60,12 +109,13 @@ function isCurrent(name, room) {
 }
 
 async function request(path, init) {
-  const response = await fetch(path, init);
+  const response = await fetch(path, { cache: "no-store", ...init });
   const result = await response.json();
   if (!response.ok || result.ok === false) {
     const error = new Error(
       result.error?.message ?? "The server could not complete this request.",
     );
+    error.status = response.status;
     error.refused = response.status >= 400 && response.status < 500 &&
       result.ok === false;
     throw error;
@@ -79,9 +129,10 @@ function scope(name, room) {
   return params;
 }
 
-function acceptView(name, room, revision, { view, prediction }) {
+function acceptView(name, room, revision, { view, prediction }, fresh = false) {
   const state = record(name, room);
   if (revision >= state.revision) {
+    if (fresh) state.fresh = true;
     state.revision = revision;
     state.view = view;
     state.prediction = prediction;
@@ -92,7 +143,13 @@ function acceptView(name, room, revision, { view, prediction }) {
 async function refresh(name, room, expectedSubscription) {
   const result = await request(`api/view?${scope(name, room)}`);
   if (!expectedSubscription || subscription === expectedSubscription) {
-    acceptView(name, room, result.revision, result);
+    acceptView(
+      name,
+      room,
+      result.revision,
+      result,
+      Boolean(expectedSubscription),
+    );
   }
 }
 
@@ -105,6 +162,7 @@ function scopedError(name, room, error) {
   if (!isCurrent(name, room)) return;
   content.removeAttribute("aria-busy");
   const state = record(name, room);
+  state.fresh = false;
   if (error.refused) {
     state.view = undefined;
     state.prediction = undefined;
@@ -116,6 +174,7 @@ function scopedError(name, room, error) {
   if (!state.view) content.replaceChildren();
   if (state.retry) showRetry(state);
   else showNotice(error.message, true);
+  render();
 }
 
 function status(message, transport) {
@@ -127,6 +186,29 @@ function status(message, transport) {
     delete connection.dataset.live;
     delete connection.dataset.transport;
   }
+}
+
+function disconnected(name, room, message) {
+  if (!isCurrent(name, room)) return;
+  status(message);
+  const state = record(name, room);
+  state.fresh = false;
+  if (state.pending) {
+    state.pending.view = undefined;
+    state.pending.predictionStopped = true;
+  }
+  if (name === "home" || room || !builtIn(name)) {
+    state.view = undefined;
+    state.prediction = undefined;
+    state.revision = -1;
+    clearTemplate();
+    delete content.dataset.viewSource;
+    delete content.dataset.revision;
+    const message = document.createElement("p");
+    message.className = "empty";
+    message.textContent = "Reconnect to see this view.";
+    content.replaceChildren(message);
+  } else render();
 }
 
 function applyDelta(previous, changes) {
@@ -218,7 +300,7 @@ function openLegacy(current) {
     } else if (data === "home" && room) readRoomLabel();
   };
   events.onerror = () => {
-    if (subscription === current) status("Reconnecting…");
+    if (subscription === current) disconnected(name, room, "Reconnecting…");
   };
 }
 
@@ -251,7 +333,7 @@ function subscribe(name, room, recovered = false) {
     baseRevision = undefined;
   };
   events.onmessage = ({ data }) => {
-    if (!active()) return;
+    if (!active() || !navigator.onLine) return;
     let frame;
     try {
       frame = JSON.parse(data);
@@ -262,6 +344,24 @@ function subscribe(name, room, recovered = false) {
         frame.kind === "snapshot" && frame.view &&
         typeof frame.view === "object"
       ) {
+        if (
+          frame.actor &&
+          (frame.actor.id !== actor?.id || frame.actor.role !== actor?.role)
+        ) {
+          events.close();
+          closeTopicSearch();
+          subscription = undefined;
+          actor = undefined;
+          records.clear();
+          drafts.clear();
+          disconnected(name, room, "Reconnecting…");
+          clearTemplate();
+          content.replaceChildren();
+          delete content.dataset.revision;
+          delete content.dataset.viewSource;
+          void boot(name, room, ++routeGeneration);
+          return;
+        }
         base = { view: frame.view };
         if (Object.hasOwn(frame, "prediction")) {
           base.prediction = frame.prediction;
@@ -276,18 +376,21 @@ function subscribe(name, room, recovered = false) {
       }
       baseRevision = frame.revision;
     } catch {
+      disconnected(name, room, "Reconnecting…");
       if (!recovered) subscribe(name, room, true);
       else void fallback();
       return;
     }
-    acceptView(name, room, baseRevision, base);
+    acceptView(name, room, baseRevision, base, true);
     status("Live", "scoped");
     recovered = false;
   };
   events.onerror = () => {
     if (!active()) return;
-    if (events.readyState === EventSource.CLOSED) void fallback();
-    else status("Reconnecting…");
+    disconnected(name, room, navigator.onLine ? "Reconnecting…" : "Offline");
+    if (navigator.onLine && events.readyState === EventSource.CLOSED) {
+      void fallback();
+    }
   };
 }
 
@@ -303,7 +406,8 @@ function predict(id, action, args, state) {
       const lunch = record("lunch_poll");
       if (data.view) content.dataset.wasmEvaluations = ++predictions;
       if (
-        lunch.pending?.id === data.id &&
+        lunch.fresh && lunch.pending?.id === data.id &&
+        !lunch.pending.predictionStopped &&
         lunch.pending.revision === lunch.revision && data.view
       ) {
         lunch.pending.view = data.view;
@@ -320,7 +424,7 @@ function mutate(action, args, key, afterSave) {
   const name = workload;
   const room = instance;
   const state = record(name, room);
-  if (state.pending || state.retry) return;
+  if (!state.fresh || state.pending || state.retry) return;
   const event = {
     id: crypto.randomUUID(),
     workload: name,
@@ -331,6 +435,7 @@ function mutate(action, args, key, afterSave) {
   const submitted = key ? JSON.stringify(drafts.get(key)) : undefined;
 
   async function send() {
+    if (!state.fresh) return;
     const retrying = Boolean(state.retry);
     state.retry = undefined;
     state.pending = { id: event.id, revision: state.revision };
@@ -385,35 +490,102 @@ function showRetry(state) {
   showNotice("The server did not confirm this edit.", true, state.retry);
 }
 
-function roomLabel() {
+function roomLabel(view) {
   return instance
-    ? record("home").view?.privateRooms?.find(({ $key }) => $key === instance)
-      ?.title ?? "Private room"
+    ? view.roomTitle ?? record("home").view?.privateRooms?.find(({ $key }) =>
+      $key === instance
+    )
+      ?.title ??
+      "Private room"
     : "General";
+}
+
+function closeTopicSearch() {
+  searchStream?.close();
+  searchStream = undefined;
 }
 
 function clearTopicSearch() {
   const state = record("topics");
+  closeTopicSearch();
   state.search = undefined;
   drafts.delete("topic-search");
   selectedTopic = undefined;
   if (workload === "topics") render();
 }
 
-async function searchTopics(query) {
+function searchTopics(query, resume = false) {
   const state = record("topics");
-  const pending = { loading: true };
-  state.search = pending;
-  selectedTopic = undefined;
-  render();
+  if (!state.fresh) return;
+  closeTopicSearch();
+  if (!resume) selectedTopic = undefined;
   const params = new URLSearchParams({ query, prefix: "true" });
-  try {
-    const result = await request(`api/search?${params}`);
-    if (state.search === pending) state.search = { hits: result.hits };
-  } catch (error) {
-    if (state.search === pending) state.search = { error: error.message };
+  const stream = new EventSource(`api/search/subscribe?${params}`);
+  searchStream = stream;
+  const active = () => searchStream === stream && workload === "topics";
+  state.search = { query, loading: true };
+  render();
+  stream.onmessage = ({ data }) => {
+    if (!active()) return;
+    try {
+      const result = JSON.parse(data);
+      if (
+        !Array.isArray(result.hits) ||
+        result.actor &&
+          (result.actor.id !== actor?.id || result.actor.role !== actor?.role)
+      ) throw new Error("The search response could not be verified.");
+      state.search = { query, hits: result.hits };
+    } catch (error) {
+      closeTopicSearch();
+      state.search = { query, error: error.message };
+    }
+    render();
+  };
+  stream.onerror = async () => {
+    if (!active()) return;
+    if (stream.readyState !== EventSource.CLOSED) {
+      state.search = { ...state.search, error: "Reconnecting to search…" };
+      render();
+      return;
+    }
+    try {
+      const result = await request(`api/search?${params}`);
+      if (active()) state.search = { query, hits: result.hits };
+    } catch (error) {
+      if (active()) state.search = { query, error: error.message };
+    } finally {
+      if (active()) {
+        closeTopicSearch();
+        render();
+      }
+    }
+  };
+}
+
+async function openTopic(key) {
+  const state = record("topics");
+  selectedTopic = key;
+  state.topicDetail = undefined;
+  const cached = state.view.topics.some((topic) => topic.$key === key) ||
+    state.search?.hits?.some((topic) => topic.key === key);
+  if (cached) {
+    render();
+    return;
   }
-  if (workload === "topics") render();
+  const pending = { key, loading: true };
+  state.topicDetail = pending;
+  render();
+  try {
+    const result = await request(`api/topic?${new URLSearchParams({ key })}`);
+    if (state.topicDetail === pending) {
+      state.topicDetail = { topic: result.topic };
+    }
+  } catch (error) {
+    if (state.topicDetail === pending) {
+      state.topicDetail = { key, error: error.message };
+    }
+  }
+  if (workload === "topics" && selectedTopic === key) render();
 }
 
 const templateHost = {
@@ -426,19 +598,18 @@ const templateHost = {
   },
   saving() {
     const state = record(workload, instance);
-    return Boolean(state.pending || state.retry);
+    return Boolean(state.pending || state.retry || !state.fresh);
   },
   action(verb, args, key) {
     if (verb === "toggleReply") {
       replyRoot = replyRoot === args.row ? undefined : args.row;
       render();
     } else if (verb === "searchTopics") {
-      void searchTopics(args.query);
+      searchTopics(args.query);
     } else if (verb === "clearTopicSearch") {
       clearTopicSearch();
     } else if (verb === "openTopic") {
-      selectedTopic = args.row;
-      render();
+      if (record("topics").fresh) void openTopic(args.row);
     } else {
       mutate(
         verb,
@@ -454,67 +625,94 @@ function render() {
   const state = record(workload, instance);
   if (!state.view) return;
   const pending = state.pending;
-  const view = pending?.revision === state.revision
+  const view = state.fresh && pending?.revision === state.revision
     ? pending.view ?? state.view
     : state.view;
   const saving = templateHost.saving();
-  const room = workload === "fabrichat" ? roomLabel() : undefined;
+  const room = workload === "fabrichat" ? roomLabel(view) : undefined;
   const signature = [
     view,
     saving,
     actor?.role,
     state.search,
+    state.topicDetail,
+    state.fresh,
     room,
     replyRoot,
     selectedTopic,
     view !== state.view,
   ];
   content.dataset.revision = state.revision;
+  retryButton.disabled = !state.fresh;
   if (rendered?.every((part, index) => part === signature[index])) return;
   rendered = signature;
-  const model = models[workload](view, {
+  const context = {
     saving,
     room,
     instance,
     actor: actor?.id,
     canWrite: actor?.role === "writer",
     search: state.search,
+    topicDetail: state.topicDetail,
     replyRoot,
     selectedTopic,
-  });
+  };
   const focused = document.activeElement;
-  if (!mounted) {
+  if (!builtIn(workload)) {
+    if (!installed || installed.descriptor.id !== workload) {
+      rendered = undefined;
+      return;
+    }
+    mounted ??= installed.mount(
+      content,
+      installed.descriptor,
+      (verb, args, reset) => mutate(verb, args, undefined, reset),
+    );
+    mounted.update({ view, canWrite: context.canWrite, saving });
+  } else if (!mounted) {
     content.replaceChildren();
-    mounted = mountTemplate(content, templates[workload], model, templateHost);
-  } else mounted.update(model);
+    mounted = mountTemplate(
+      content,
+      templates[workload],
+      models[workload](view, context),
+      templateHost,
+    );
+  } else mounted.update(models[workload](view, context));
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });
   }
-  content.dataset.viewSource = view === state.view
+  content.dataset.viewSource = !state.fresh
+    ? "stale"
+    : view === state.view
     ? "authoritative"
     : "prediction";
   content.removeAttribute("aria-busy");
+}
+
+function heading(title, description = "") {
+  document.title = `${title} · Common Fabric`;
+  document.querySelector("#title").textContent = title;
+  document.querySelector("#description").textContent = description;
 }
 
 function route() {
   const [hash, search] = location.hash.slice(1).split("?", 2);
   const query = new URLSearchParams(location.search);
   const requested = hash || query.get("plan");
-  workload = Object.hasOwn(pages, requested) ? requested : "lunch_poll";
+  workload = validPatternId(requested) ? requested : "lunch_poll";
+  installed = undefined;
+  document.getElementById("pattern-source").href = "./source/" + workload;
   instance = workload === "fabrichat"
     ? (hash ? new URLSearchParams(search) : query).get("instance") || undefined
     : undefined;
   replyRoot = undefined;
+  closeTopicSearch();
+  subscription?.events?.close();
+  subscription = undefined;
   const state = record(workload, instance);
-  const [title, description] = pages[workload];
-  document.title = `${title} · Common Fabric`;
-  document.querySelector("#title").textContent = title;
-  document.querySelector("#description").textContent = description;
-  for (const link of document.querySelectorAll("nav [data-workload]")) {
-    if (link.dataset.workload === workload) {
-      link.setAttribute("aria-current", "page");
-    } else link.removeAttribute("aria-current");
-  }
+  state.fresh = false;
+  heading(...(builtIn(workload) ? pages[workload] : [workload]));
+  highlightRoute();
   if (state.retry) showRetry(state);
   else showNotice(state.pending ? "Saving…" : undefined);
   delete content.dataset.viewSource;
@@ -525,31 +723,98 @@ function route() {
   loading.className = "empty";
   loading.textContent = "Loading…";
   content.replaceChildren(loading);
-  render();
-  if (actor) {
-    subscribe(workload, instance);
-    if (instance) readRoomLabel();
-  }
+  if (builtIn(workload) && workload !== "home" && !instance) render();
+  const generation = ++routeGeneration;
+  if (navigator.onLine) void boot(workload, instance, generation);
+  else disconnected(workload, instance, "Offline");
 }
 
-function openSession() {
-  const requested = new URLSearchParams(location.search).get("role");
-  const read = () =>
-    request(requested === "reader" ? "api/session?role=reader" : "api/session");
+function sessionLock(read) {
   // First visits in this profile share the session cookie across tabs.
   return navigator.locks
     ? navigator.locks.request("commonfabric-row-session", read)
     : read();
 }
 
-addEventListener("hashchange", route);
-route();
-try {
-  ({ actor } = await openSession());
-  subscribe(workload, instance);
-  if (instance) readRoomLabel();
-} catch (error) {
-  status("Offline");
-  content.removeAttribute("aria-busy");
-  showNotice(error.message, true);
+async function boot(name, room, generation) {
+  status("Connecting…");
+  const current = () => generation === routeGeneration && navigator.onLine;
+  const params = scope(name, room);
+  const role = new URLSearchParams(location.search).get("role");
+  if (role === "reader") params.set("role", role);
+  try {
+    if (!builtIn(name)) {
+      const [patterns, descriptor, { mountInstalled }] = await Promise.all([
+        catalog(),
+        request(`api/descriptor?${scope(name)}`),
+        // deno-lint-ignore cf-imports/no-inline-module-import -- Built-in first screens need no installed-pattern renderer.
+        import("./src/render/installed.js"),
+      ]);
+      if (!current()) return;
+      const pattern = patterns.find(({ id }) => id === name);
+      if (
+        !pattern || descriptor.id !== name || !Array.isArray(descriptor.verbs)
+      ) {
+        throw new Error("This pattern is unavailable.");
+      }
+      heading(pattern.title, pattern.description);
+      installed = { descriptor, mount: mountInstalled };
+    }
+    let initial;
+    try {
+      initial = await sessionLock(() => request(`api/first?${params}`));
+    } catch (error) {
+      if (error.status !== 404 || error.message !== "Unknown asset") {
+        throw error;
+      }
+      const path = role === "reader"
+        ? "api/session?role=reader"
+        : "api/session";
+      const session = await sessionLock(() => request(path));
+      if (!current()) return;
+      actor = session.actor;
+      if (room) readRoomLabel();
+      subscribe(name, room);
+      return;
+    }
+    if (!current()) return;
+    if (
+      actor &&
+      (actor.id !== initial.actor.id || actor.role !== initial.actor.role)
+    ) {
+      records.clear();
+      drafts.clear();
+      clearTemplate();
+      selectedTopic = undefined;
+      replyRoot = undefined;
+    }
+    actor = initial.actor;
+    acceptView(name, room, initial.revision, initial, true);
+    // Paint the authorized first frame before opening the steady-state stream.
+    await new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    );
+    if (current()) {
+      subscribe(name, room);
+      const query = record(name, room).search?.query;
+      if (name === "topics" && query !== undefined) searchTopics(query, true);
+    }
+  } catch (error) {
+    if (!current()) return;
+    disconnected(name, room, "Offline");
+    scopedError(name, room, error);
+  }
 }
+
+addEventListener("hashchange", route);
+addEventListener("offline", () => {
+  routeGeneration++;
+  closeTopicSearch();
+  subscription?.events?.close();
+  subscription = undefined;
+  disconnected(workload, instance, "Offline");
+});
+addEventListener("online", () => {
+  void boot(workload, instance, ++routeGeneration);
+});
+route();

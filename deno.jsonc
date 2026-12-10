@@ -45,6 +45,7 @@
     "./runtime/runtime-client",
     "./runtime/shell",
     "./runtime/state-inspector",
+    "./runtime/transition",
     "./runtime/toolshed",
     "./runtime/ui",
     "./connectors/agents/connector",

@@ -3757,3 +3757,9 @@ Any replacement retirement mechanism needs a runtime-wide update state that
 survives replacement sessions, user guidance for updates and unconfirmed writes,
 and tested behavior through reconnects, repeated reads, and navigation. See
 [client attribution](../../runtime/memory/README.md#client-attribution).
+
+The compiled-row fixture server accepts `measure_exports: true` in its private
+`peers.json` configuration. This logs the selected export statement's loaded
+row count, VM steps, and full-scan steps to local stderr for transport tests.
+The option defaults to false and changes neither the peer response nor export
+authorization.

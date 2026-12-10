@@ -370,3 +370,76 @@ textarea {
   color: #4b3b0b;
   border-color: #aa9252;
 }
+
+#pattern-source {
+  font-size: 0.875rem;
+  color: var(--forest);
+}
+.pattern-file {
+  max-width: 76rem;
+  margin: 0 auto;
+  padding: clamp(1rem, 4vw, 3rem);
+}
+.pattern-file pre {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  padding: 1rem;
+  overflow: auto;
+  tab-size: 2;
+}
+.pattern-file details code {
+  overflow-wrap: anywhere;
+}
+
+#installed-patterns {
+  margin-top: .85rem;
+  padding: 0 .75rem;
+}
+
+#installed-patterns summary {
+  cursor: pointer;
+}
+
+#pattern-catalog {
+  margin: .45rem 0;
+}
+
+.installed-fields {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) minmax(0, 1fr);
+  gap: .4rem 1rem;
+  margin: 0;
+}
+
+.installed-fields dt,
+.installed-verb legend {
+  font-weight: 650;
+}
+
+.installed-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.installed-rows {
+  display: grid;
+  gap: .7rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.installed-rows > li {
+  padding: .65rem .8rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+}
+
+.installed-verb {
+  display: grid;
+  gap: .7rem;
+}
+
+#content [hidden] {
+  display: none;
+}

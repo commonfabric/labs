@@ -468,6 +468,18 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             field,
             kind,
         } => {
+            if matches!(kind, Aggregate::Max)
+                && let Some((base, touched)) = context.base
+                && let Expr::Rows { table: name, .. } = source.as_ref()
+                && scans_collection(source, name)
+                && matches!(table(&context.plan.tables, name)?.read, super::Read::All)
+                && !touched.keys().any(|(relation, _)| relation == name)
+                && let Some(maximum) = base
+                    .max_integer(name, field)
+                    .map_err(|error| failure("store_read_failed", error))?
+            {
+                return integer_result(Some(maximum));
+            }
             let evaluated = evaluate(source)?;
             let values = values(&evaluated)?
                 .iter()
@@ -785,4 +797,86 @@ impl super::CompiledPlan {
         )
         .map_err(|e| e.message)
     }
+}
+
+impl super::CompiledPlan {
+    /// Checks a compiler-proposed append-only physical layout against the
+    /// installed executable operations. An absent limit is a full collection read.
+    pub fn append_collection_window(
+        &self,
+        name: &str,
+        order_field: &str,
+        parent_field: &str,
+    ) -> Option<Option<u32>> {
+        use super::{FieldType, Instruction, Mutation, Read};
+        let table = self.tables.get(name)?;
+        if !matches!(table.read, Read::All)
+            || !matches!(table.fields.get(order_field), Some(FieldType::Integer))
+            || !matches!(table.fields.get(parent_field), Some(FieldType::String))
+            || self.initial.get(name).is_some_and(|rows| !rows.is_empty())
+        {
+            return None;
+        }
+        fn validate(
+            steps: &[Mutation],
+            name: &str,
+            order_field: &str,
+            parent_field: &str,
+            found: &mut bool,
+        ) -> bool {
+            steps.iter().all(|step| match &step.operation {
+                Instruction::Put { table, key, fields } => {
+                    if table != name { return true; }
+                    *found = true;
+                    matches!(key, Expr::Key(parts) if matches!(parts.as_slice(), [Expr::Actor, Expr::EventId]))
+                        && fields.iter().any(|(field, expr)| field == parent_field
+                            && match expr { Expr::Arg(_) => true, Expr::Literal(value) => value.as_str() == Some(""), _ => false })
+                        && fields.iter().any(|(field, expr)| field == order_field && matches!(
+                            expr,
+                            Expr::Add(left, right) if matches!(right.as_ref(), Expr::Literal(value) if value.as_i64() == Some(1))
+                                && matches!(left.as_ref(), Expr::Aggregate {source,field,kind:Aggregate::Max}
+                                    if field == order_field && scans_collection(source, name))
+                        ))
+                }
+                Instruction::Delete { table, .. } => table != name,
+                Instruction::If { then_steps, else_steps, .. } => {
+                    validate(then_steps, name, order_field, parent_field, found)
+                        && validate(else_steps, name, order_field, parent_field, found)
+                }
+                Instruction::Require { .. } => true,
+            })
+        }
+        let mut found = false;
+        if !self
+            .events
+            .values()
+            .all(|steps| validate(steps, name, order_field, parent_field, &mut found))
+            || !found
+        {
+            return None;
+        }
+        let Expr::Object(fields) = &self.view else {
+            return None;
+        };
+        let [(_, Expr::Rows { table, query })] = fields.as_slice() else {
+            return None;
+        };
+        if table != name
+            || !query.filters.is_empty()
+            || !matches!(query.columns.as_slice(), [column] if column.field == order_field && !column.descending)
+        {
+            return None;
+        }
+        Some(
+            (query.limit != usize::MAX)
+                .then(|| u32::try_from(query.limit).ok())
+                .flatten(),
+        )
+    }
+}
+
+fn scans_collection(source: &Expr, name: &str) -> bool {
+    matches!(source, Expr::Rows { table, query }
+        if table == name && query.filters.is_empty() && query.project.is_none()
+            && query.limit == usize::MAX)
 }

@@ -1,0 +1,754 @@
+//! Atomic offline upgrades of compatible local plans in a populated space.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::{Program, Store};
+use crate::{Failure, Result};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lock {
+    format: u32,
+    lineage: String,
+    revision: u64,
+    relations: Vec<Relation>,
+    declarations: Option<Vec<Declaration>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    id: String,
+    path: Vec<String>,
+    #[serde(default)]
+    retired: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Relation {
+    id: String,
+    name: String,
+    read: String,
+    write: String,
+    fields: Vec<Field>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Field {
+    id: String,
+    name: String,
+    storage: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    retired: bool,
+    #[serde(default)]
+    previous_names: Vec<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Artifact {
+    plan: Value,
+    collections: Value,
+    pub(crate) field_lock: Value,
+    pub(crate) source: Option<String>,
+    pub(crate) display: Option<Value>,
+}
+
+struct Change {
+    relation: String,
+    old: BTreeMap<String, Field>,
+    new: BTreeMap<String, Field>,
+}
+
+fn refused(reason: &'static str) -> Failure {
+    Failure::new(409, reason)
+}
+
+fn valid_name(value: &str) -> bool {
+    !value.is_empty() && !matches!(value, "$" | "$key" | "__proto__")
+}
+
+fn valid_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn declared_paths(plan: &Value) -> Result<BTreeSet<Vec<String>>> {
+    fn write_sites(steps: &[Value], verb: &str, paths: &mut BTreeSet<Vec<String>>) -> Result<()> {
+        for action in steps {
+            match action["op"].as_str() {
+                Some("put") => {
+                    let table = action["table"]
+                        .as_str()
+                        .ok_or_else(|| refused("A write site has no table"))?;
+                    if !paths.insert(vec!["write".to_owned(), verb.to_owned(), table.to_owned()]) {
+                        return Err(refused("An event has indistinguishable write sites"));
+                    }
+                }
+                Some("if") => {
+                    for branch in ["then", "else"] {
+                        if let Some(steps) = action[branch].as_array() {
+                            write_sites(steps, verb, paths)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    let mut paths = BTreeSet::new();
+    if let Some(view) = plan["view"].as_object() {
+        for name in view.keys() {
+            paths.insert(vec!["output".to_owned(), name.clone()]);
+        }
+    }
+    for (verb, steps) in plan["events"]
+        .as_object()
+        .ok_or_else(|| refused("The lock has no event interface"))?
+    {
+        paths.insert(vec!["verb".to_owned(), verb.clone()]);
+        write_sites(
+            steps
+                .as_array()
+                .ok_or_else(|| refused("An event has no instruction list"))?,
+            verb,
+            &mut paths,
+        )?;
+    }
+    Ok(paths)
+}
+
+fn check_lock(source: &Value, plan: &Program) -> Result<Lock> {
+    let lock: Lock = serde_json::from_value(source.clone())
+        .map_err(|_| refused("The candidate has an invalid field lock"))?;
+    if lock.format != 1
+        || lock.revision == 0
+        || lock.revision > i64::MAX as u64
+        || !valid_name(&lock.lineage)
+    {
+        return Err(refused("Unsupported field-lock revision or format"));
+    }
+    let tables = plan.plan["tables"]
+        .as_object()
+        .ok_or_else(|| refused("The plan declares no relations"))?;
+    if lock.relations.len() != tables.len() {
+        return Err(refused("The field lock does not cover all relations"));
+    }
+    let mut ids = BTreeSet::new();
+    let mut relations = BTreeSet::new();
+    for relation in &lock.relations {
+        let table = tables
+            .get(&relation.name)
+            .ok_or_else(|| refused("The field lock names an unknown relation"))?;
+        if !valid_name(&relation.name)
+            || !valid_id(&relation.id)
+            || !ids.insert(&relation.id)
+            || !relations.insert(&relation.name)
+            || table["read"].as_str().unwrap_or("all") != relation.read
+            || table["write"] != relation.write
+        {
+            return Err(refused(
+                "The relation identity or access does not match the plan",
+            ));
+        }
+        let mut storage = BTreeSet::new();
+        let mut active = BTreeSet::new();
+        let schema = table["fields"]
+            .as_object()
+            .ok_or_else(|| refused("The plan declares invalid fields"))?;
+        for field in &relation.fields {
+            if !valid_id(&field.id)
+                || !ids.insert(&field.id)
+                || !valid_name(&field.name)
+                || !valid_name(&field.storage)
+                || !storage.insert(&field.storage)
+                || !matches!(field.kind.as_str(), "integer" | "boolean" | "string")
+                || field.previous_names.iter().any(|name| !valid_name(name))
+            {
+                return Err(refused(
+                    "The field lock reuses an identity or has an invalid field",
+                ));
+            }
+            if !field.retired
+                && (!active.insert(&field.name)
+                    || schema.get(&field.storage) != Some(&json!(field.kind)))
+            {
+                return Err(refused("The active field identities do not match the plan"));
+            }
+        }
+        if active.len() != schema.len() {
+            return Err(refused("The field lock does not cover all active fields"));
+        }
+    }
+    if let Some(declarations) = &lock.declarations {
+        let mut active = BTreeSet::new();
+        for item in declarations {
+            let path = item.path.as_slice();
+            if !valid_id(&item.id)
+                || !ids.insert(&item.id)
+                || !path.iter().all(|part| valid_name(part))
+                || !matches!(path, [kind, _] if kind == "output" || kind == "verb")
+                    && !matches!(path, [kind, _, _] if kind == "write")
+                || !item.retired && !active.insert(item.path.clone())
+            {
+                return Err(refused("An export or write-site lock identity is invalid"));
+            }
+        }
+        if active != declared_paths(&plan.plan)? {
+            return Err(refused(
+                "The locked exports and write sites do not match the plan",
+            ));
+        }
+    }
+    Ok(lock)
+}
+
+impl Program {
+    pub(crate) fn with_field_lock(mut self, source: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(source)?;
+        check_lock(&value, &self)?;
+        self.field_lock = Some(value);
+        Ok(self)
+    }
+}
+
+fn active(fields: &[Field]) -> BTreeMap<String, Field> {
+    fields
+        .iter()
+        .filter(|field| !field.retired)
+        .map(|field| (field.storage.clone(), field.clone()))
+        .collect()
+}
+
+fn compare(previous: &Lock, next: &Lock) -> Result<Vec<Change>> {
+    if previous.lineage != next.lineage
+        || next.revision <= previous.revision
+        || next.relations.len() != previous.relations.len()
+    {
+        return Err(refused(
+            "The candidate lock does not extend the installed version",
+        ));
+    }
+    if let Some(old) = &previous.declarations {
+        let Some(new) = &next.declarations else {
+            return Err(refused(
+                "An upgrade cannot drop its export and write-site identities",
+            ));
+        };
+        if old.iter().any(|item| !new.contains(item)) {
+            return Err(refused(
+                "An upgrade changes an existing export or write-site identity",
+            ));
+        }
+    }
+    let mut result = Vec::new();
+    for old in &previous.relations {
+        let new = next
+            .relations
+            .iter()
+            .find(|relation| relation.id == old.id)
+            .ok_or_else(|| refused("A relation lost its existing identity"))?;
+        if old.name != new.name || old.read != new.read || old.write != new.write {
+            return Err(refused(
+                "The upgrade changes a relation name or its authority",
+            ));
+        }
+        for old_field in &old.fields {
+            let new_field = new
+                .fields
+                .iter()
+                .find(|field| field.id == old_field.id)
+                .ok_or_else(|| refused("The candidate removed a historical field identity"))?;
+            if old_field.storage != new_field.storage
+                || old_field.kind != new_field.kind
+                || (old_field.retired && !new_field.retired)
+                || !new_field
+                    .previous_names
+                    .starts_with(&old_field.previous_names)
+                || (old_field.name != new_field.name
+                    && new_field.previous_names.get(old_field.previous_names.len())
+                        != Some(&old_field.name))
+            {
+                return Err(refused(
+                    "A field identity, type, history, or storage name changed",
+                ));
+            }
+            if old_field.storage == "issuer"
+                && (new_field.retired || new_field.name != old_field.name)
+            {
+                return Err(refused("The upgrade changes existing issuer attribution"));
+            }
+        }
+        let old_fields = active(&old.fields);
+        let new_fields = active(&new.fields);
+        if old_fields.keys().ne(new_fields.keys()) {
+            result.push(Change {
+                relation: old.name.clone(),
+                old: old_fields,
+                new: new_fields,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn scalar(value: &Value, field: &Field) -> bool {
+    match field.kind.as_str() {
+        "integer" => value
+            .as_i64()
+            .is_some_and(|value| value.unsigned_abs() <= 9_007_199_254_740_991),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        _ => false,
+    }
+}
+
+fn strip_changed_fields(
+    value: &mut Value,
+    changed: &BTreeMap<&str, BTreeMap<&str, &Field>>,
+) -> Result<()> {
+    if let Some(actions) = value.as_object_mut() {
+        if actions.get("op") == Some(&json!("put"))
+            && let Some(columns) = actions
+                .get("table")
+                .and_then(Value::as_str)
+                .and_then(|table| changed.get(table))
+            && let Some(fields) = actions.get_mut("fields").and_then(Value::as_object_mut)
+        {
+            for (name, field) in columns {
+                if let Some(value) = fields.remove(*name)
+                    && !scalar(&value, field)
+                {
+                    return Err(refused(
+                        "The upgrade changes a handler's argument or computation",
+                    ));
+                }
+            }
+        }
+        for item in actions.values_mut() {
+            strip_changed_fields(item, changed)?;
+        }
+    } else if let Some(items) = value.as_array_mut() {
+        for item in items {
+            strip_changed_fields(item, changed)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_row_shape_dependencies(
+    value: &Value,
+    changes: &[Change],
+    counts_rows: bool,
+) -> Result<()> {
+    match value {
+        Value::Object(nodes) => {
+            let operation = nodes.get("$").and_then(Value::as_str);
+            if operation == Some("rows")
+                && !counts_rows
+                && !nodes.get("project").is_some_and(Value::is_array)
+                && changes.iter().any(|change| {
+                    nodes.get("table").and_then(Value::as_str) == Some(&change.relation)
+                })
+            {
+                return Err(refused(
+                    "An unprojected row would change shape under the upgrade",
+                ));
+            }
+            for (key, child) in nodes {
+                check_row_shape_dependencies(
+                    child,
+                    changes,
+                    operation == Some("count") && key == "rows",
+                )?;
+            }
+        }
+        Value::Array(nodes) => {
+            for node in nodes {
+                check_row_shape_dependencies(node, changes, false)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<()> {
+    if old.plan["view"] != new.plan["view"]
+        || old.predict != new.predict
+        || old.private_space != new.private_space
+        || old.layout_source != new.layout_source
+    {
+        return Err(refused(
+            "The upgrade changes a view, authority, or collection layout",
+        ));
+    }
+    let from: BTreeMap<_, _> = changes
+        .iter()
+        .map(|change| {
+            (
+                change.relation.as_str(),
+                change
+                    .old
+                    .iter()
+                    .filter(|(field, _)| !change.new.contains_key(*field))
+                    .map(|(name, field)| (name.as_str(), field))
+                    .collect(),
+            )
+        })
+        .collect();
+    let to: BTreeMap<_, _> = changes
+        .iter()
+        .map(|change| {
+            (
+                change.relation.as_str(),
+                change
+                    .new
+                    .iter()
+                    .filter(|(field, _)| !change.old.contains_key(*field))
+                    .map(|(name, field)| (name.as_str(), field))
+                    .collect(),
+            )
+        })
+        .collect();
+    if !changes.is_empty() {
+        for program in [old, new] {
+            for field in ["view", "events"] {
+                check_row_shape_dependencies(&program.plan[field], changes, false)?;
+            }
+        }
+    }
+    let mut old_events = old.plan["events"].clone();
+    let mut new_events = new.plan["events"].clone();
+    strip_changed_fields(&mut old_events, &from)?;
+    strip_changed_fields(&mut new_events, &to)?;
+    if old_events != new_events {
+        return Err(refused(
+            "The upgrade changes an exported event or allocation site",
+        ));
+    }
+    if old.plan["initial"] != new.plan["initial"] {
+        return Err(refused("The upgrade changes a fixture seed"));
+    }
+    Ok(())
+}
+
+pub(super) fn install(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS crr_plan_versions (
+           workload TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
+           artifact TEXT NOT NULL, PRIMARY KEY(workload, revision)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS crr_plan_cutovers (
+           workload TEXT NOT NULL, revision INTEGER NOT NULL, through_batch INTEGER NOT NULL,
+           prior_digest TEXT NOT NULL, report TEXT NOT NULL, PRIMARY KEY(workload, revision),
+           FOREIGN KEY(workload, revision) REFERENCES crr_plan_versions(workload, revision)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS crr_retired_columns (
+           workload TEXT NOT NULL, revision INTEGER NOT NULL, scope TEXT NOT NULL,
+           relation TEXT NOT NULL, row_key TEXT NOT NULL, issuer TEXT, values_json TEXT NOT NULL,
+           PRIMARY KEY(workload, revision, scope, relation, row_key),
+           FOREIGN KEY(workload, revision) REFERENCES crr_plan_versions(workload, revision)
+         ) STRICT, WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+
+impl Artifact {
+    pub(crate) fn verified_program(&self, private_space: bool, predict: bool) -> Result<Program> {
+        let program = Program::load(self.plan.clone(), private_space, predict)
+            .and_then(|program| program.with_collection_layouts(&self.collections.to_string()))
+            .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
+            .with_field_lock(&self.field_lock.to_string())?;
+        check_lock(&self.field_lock, &program)?;
+        Ok(program)
+    }
+
+    fn program(&self, installed: &Program) -> Result<Program> {
+        self.verified_program(installed.private_space, installed.predict)
+    }
+}
+
+fn serialized(program: &Program) -> Result<String> {
+    Ok(json!({
+        "plan": program.plan,
+        "collections": program.layout_source,
+        "fieldLock": program.field_lock.as_ref().ok_or_else(|| refused("The installed plan has no field lock"))?,
+    }).to_string())
+}
+
+pub(super) fn restore_programs(
+    db: &Connection,
+    programs: &mut BTreeMap<String, Program>,
+) -> Result<()> {
+    for (workload, program) in programs {
+        let artifact: Option<(String, String)> = db
+            .query_row(
+                "SELECT version.digest,version.artifact FROM crr_plan_cutovers AS cutover
+             JOIN crr_plan_versions AS version USING(workload,revision)
+             WHERE workload=?1 ORDER BY revision DESC LIMIT 1",
+                [workload],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((digest, artifact)) = artifact {
+            let installed: Artifact = serde_json::from_str(&artifact)?;
+            let updated = installed.program(program)?;
+            if digest != updated.digest {
+                return Err(refused(
+                    "The installed plan artifact does not match its digest",
+                ));
+            }
+            let lock = check_lock(&installed.field_lock, &updated)?;
+            if let Some(builtin) = &program.field_lock
+                && check_lock(builtin, program)?.lineage != lock.lineage
+            {
+                return Err(refused(
+                    "The database installed a plan from a foreign lineage",
+                ));
+            }
+            *program = updated;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_relation(
+    tx: &Transaction<'_>,
+    workload: &str,
+    revision: u64,
+    change: &Change,
+    defaults: &Map<String, Value>,
+) -> Result<(u64, u64)> {
+    let added = change
+        .new
+        .iter()
+        .filter(|(name, _)| !change.old.contains_key(*name))
+        .map(|(name, field)| {
+            let value = defaults
+                .get(&field.id)
+                .filter(|value| scalar(value, field))
+                .ok_or_else(|| refused("A new field lacks a typed default"))?;
+            Ok((name, value))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let removed: Vec<_> = change
+        .old
+        .iter()
+        .filter(|(name, _)| !change.new.contains_key(*name))
+        .collect();
+    let scopes = {
+        let mut select = tx.prepare("SELECT scope FROM spaces WHERE workload=?1 ORDER BY scope")?;
+        select
+            .query_map([workload], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut updated = 0;
+    let mut retained = 0;
+    for scope in scopes {
+        let mut cursor = String::new();
+        loop {
+            let rows = {
+                let mut select = tx.prepare(
+                    "SELECT row_key,body FROM rows WHERE workload=?1 AND scope=?2 AND relation=?3
+                 AND row_key>?4 ORDER BY row_key LIMIT 256",
+                )?;
+                select
+                    .query_map(params![workload, scope, change.relation, cursor], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let mut write = tx.prepare(
+            "UPDATE rows SET body=?1 WHERE workload=?2 AND scope=?3 AND relation=?4 AND row_key=?5",
+        )?;
+            let mut archive = tx.prepare(
+            "INSERT INTO crr_retired_columns(workload,revision,scope,relation,row_key,issuer,values_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        )?;
+            for (key, body) in rows {
+                let mut body: Map<String, Value> = serde_json::from_str(&body)?;
+                if body.len() != change.old.len()
+                    || change.old.iter().any(|(name, field)| {
+                        !body.get(name).is_some_and(|value| scalar(value, field))
+                    })
+                {
+                    return Err(refused(
+                        "A stored row does not match its installed field lock",
+                    ));
+                }
+                let mut archived = Map::new();
+                for (name, field) in &removed {
+                    archived.insert(
+                        field.id.clone(),
+                        body.remove(*name).expect("the old row was checked"),
+                    );
+                }
+                if !archived.is_empty() {
+                    retained += archived.len() as u64;
+                    archive.execute(params![
+                        workload,
+                        revision,
+                        scope,
+                        change.relation,
+                        key,
+                        body.get("issuer").and_then(Value::as_str),
+                        Value::Object(archived).to_string(),
+                    ])?;
+                }
+                for (name, value) in &added {
+                    body.insert((*name).clone(), (*value).clone());
+                }
+                write.execute(params![
+                    Value::Object(body).to_string(),
+                    workload,
+                    scope,
+                    change.relation,
+                    key
+                ])?;
+                updated += 1;
+                cursor = key;
+            }
+        }
+    }
+    Ok((updated, retained))
+}
+
+impl Store {
+    /// Upgrades all populated instances of one workload in this locked database.
+    pub(crate) fn upgrade_workload(
+        &mut self,
+        workload: &str,
+        mut artifact: Artifact,
+        defaults: Map<String, Value>,
+    ) -> Result<Value> {
+        let old = self
+            .programs
+            .get(workload)
+            .ok_or_else(|| refused("Unknown installed workload"))?;
+        let previous_artifact = self.pattern_artifact(workload)?;
+        if let Some(previous) = &previous_artifact {
+            if previous.source.is_some() && artifact.source.as_ref().is_none_or(String::is_empty) {
+                return Err(refused(
+                    "An upgrade must include the rewritten authoring source",
+                ));
+            }
+            if artifact.display.is_none() {
+                artifact.display = previous.display.clone();
+            }
+        }
+        let old_lock = check_lock(
+            old.field_lock
+                .as_ref()
+                .ok_or_else(|| refused("The installed plan has no field lock"))?,
+            old,
+        )?;
+        let mut next = artifact.program(old)?;
+        let next_lock = check_lock(&artifact.field_lock, &next)?;
+        let changes = compare(&old_lock, &next_lock)?;
+        check_interfaces(old, &next, &changes)?;
+        next.windows = old.windows.clone();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.writer.check_epoch(&tx)?;
+        let (instances, other): (u64, u64) = tx.query_row(
+            "SELECT count(*), count(CASE WHEN plan_hash<>?2 THEN 1 END) FROM spaces WHERE workload=?1",
+            params![workload, old.digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if instances == 0 || other != 0 {
+            return Err(refused(
+                "The database does not contain one installed plan for this workload",
+            ));
+        }
+        if !changes.is_empty() {
+            let carries_policy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
+                      OR EXISTS(SELECT 1 FROM crr_view_grant)
+                      OR EXISTS(SELECT 1 FROM crr_confidentiality)
+                      OR EXISTS(SELECT 1 FROM crr_integrity)",
+                [],
+                |row| row.get(0),
+            )?;
+            if carries_policy {
+                return Err(refused(
+                    "Field migrations in a labeled database require a verified migration function",
+                ));
+            }
+        }
+        let boundary: i64 = tx.query_row(
+            "SELECT coalesce(max(sequence),0) FROM event_batches",
+            [],
+            |row| row.get(0),
+        )?;
+        let previous_encoded = match previous_artifact {
+            Some(previous) => serde_json::to_string(&previous)?,
+            None => serialized(old)?,
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO crr_plan_versions(workload,revision,digest,artifact) VALUES (?1,?2,?3,?4)",
+            params![workload, old_lock.revision, old.digest, previous_encoded],
+        )?;
+        tx.execute(
+            "INSERT INTO crr_plan_versions(workload,revision,digest,artifact) VALUES (?1,?2,?3,?4)",
+            params![
+                workload,
+                next_lock.revision,
+                next.digest,
+                serde_json::to_string(&artifact)?
+            ],
+        )?;
+        let mut updated = 0;
+        let mut retired = 0;
+        for change in &changes {
+            let (rows, fields) =
+                migrate_relation(&tx, workload, next_lock.revision, change, &defaults)?;
+            updated += rows;
+            retired += fields;
+        }
+        if old.digest != next.digest {
+            tx.execute(
+                "UPDATE spaces SET plan_hash=?2,revision=revision+1 WHERE workload=?1",
+                params![workload, next.digest],
+            )?;
+        }
+        let report = json!({
+            "workload": workload,
+            "from": old.digest,
+            "to": next.digest,
+            "lockRevision": next_lock.revision,
+            "instances": instances,
+            "rewrittenRows": updated,
+            "retainedFields": retired,
+            "throughBatch": boundary,
+        });
+        tx.execute(
+            "INSERT INTO crr_plan_cutovers(workload,revision,through_batch,prior_digest,report) VALUES (?1,?2,?3,?4,?5)",
+            params![workload, next_lock.revision, boundary, old.digest, report.to_string()],
+        )?;
+        tx.commit()?;
+        self.programs.insert(workload.into(), next);
+        self.shared_views.remove(workload);
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+#[path = "upgrade_tests.rs"]
+mod tests;

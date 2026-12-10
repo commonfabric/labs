@@ -91,7 +91,8 @@ class Subscription:
         assert frame["kind"] == "snapshot", frame
         assert type(frame["revision"]) is int and frame["revision"] >= 0, frame
         keys = {"view", "prediction"} if workload == "lunch_poll" else {"view"}
-        assert set(frame) == {"kind", "revision"} | keys, frame
+        assert set(frame) == {"kind", "revision", "actor"} | keys, frame
+        assert frame["actor"] == {"id": actor.id, "role": "writer"}, frame
         self.revision = frame["revision"]
         self.state = {key: frame[key] for key in keys}
         self.assert_fresh()

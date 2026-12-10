@@ -19,6 +19,7 @@ if (!request) {
     grant.export,
     grant.generation,
     grant.expires,
+    ...(grant.select ? [grant.select] : []),
   ]));
   const result = await signer.sign(bytes);
   if (!result.ok) throw new Error("Unable to sign viewer statement");

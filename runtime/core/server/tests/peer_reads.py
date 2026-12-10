@@ -9,13 +9,15 @@ import select
 import socket
 import socketserver
 import sqlite3
+import ssl
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 
-from http_acceptance import call, running_server
+from http_acceptance import call, running_process, running_server
 from many_spaces import session
 
 
@@ -85,9 +87,62 @@ def port():
         return sock.getsockname()[1]
 
 
-def config(path, listen, spaces, *, exports=(), imports=(), bindings=()):
+def config(path, listen, spaces, *, exports=(), imports=(), bindings=(), measure_exports=False):
     (path/"spaces.json").write_text(json.dumps({"spaces":spaces,"bindings":bindings}))
-    (path/"peers.json").write_text(json.dumps({"listen":f"127.0.0.1:{listen}","certificate":"cert.pem","key":"key.pem","ca":"ca.pem","imports":imports,"exports":exports}))
+    (path/"peers.json").write_text(json.dumps({"listen":f"127.0.0.1:{listen}","certificate":"cert.pem","key":"key.pem","ca":"ca.pem","imports":imports,"exports":exports,"measure_exports":measure_exports}))
+
+
+def verify_unsigned_tls(root, source_port, proof):
+    context = ssl.create_default_context(cafile=str(root / "ca.pem"))
+    request = json.dumps({"version": 1, "proof": proof}).encode()
+    with socket.create_connection(("127.0.0.1", source_port), timeout=5) as tcp:
+        try:
+            with context.wrap_socket(tcp, server_hostname="localhost") as tls:
+                tls.sendall(struct.pack(">I", len(request)) + request)
+                assert not tls.recv(1), "Peer without a certificate obtained an application reply"
+        except (ssl.SSLError, ConnectionResetError):
+            pass
+
+
+def measure_pushdown(relay, consumer, key, source_http, prefix, owner, host, measured):
+    call(source_http, prefix + "/event", owner, {
+        "workload": "topics", "action": "file", "id": str(uuid.uuid4()),
+        "args": {"title": "Shared", "body": "Second fixed match"},
+    })
+    query = json.loads(sign(key, {**consumer[3], "select": [7, "Shared", [12]]}))
+    tampered, _ = call(*consumer[:3], {**query, "select": [7, "Changed", [12]]}, status=403)
+    assert tampered == {"kind": "refused"}
+    invalid = json.loads(sign(key, {**query, "select": [7, True, [12]]}))
+    assert call(*consumer[:3], invalid, status=400)[0] == {"kind": "invalid"}
+
+    counts = []
+    old_count = 2
+    connections = relay.opens
+    for source_size in (100, 10_000):
+        # Load older synthetic history directly into the disposable source.
+        # Fixed real matches remain at the same revision and sort positions.
+        with sqlite3.connect(host / "board.sqlite") as db:
+            db.executemany(
+                "INSERT INTO rows(workload,scope,relation,row_key,body) VALUES('topics','','topics',?,?)",
+                ((f"fixture-{i}", json.dumps({
+                    "number": -i, "issuer": "synthetic", "title": f"Unrelated {i}", "body": "Synthetic fixture",
+                })) for i in range(old_count, source_size)),
+            )
+            assert db.execute(
+                "SELECT count(*) FROM rows WHERE workload='topics' AND scope='' AND relation='topics'"
+            ).fetchone() == (source_size,)
+        old_count = source_size
+        offset = relay.bytes_forwarded
+        reply, _ = call(*consumer[:3], query)
+        assert reply["rows"] == [{"12": 2}, {"12": 1}], reply
+        assert reply["position"] == 2
+        last_measure = [line for line in measured.read_text().splitlines() if line.startswith("row-peer-export ")][-1]
+        assert "examined=50" in last_measure and "fullscan=0" in last_measure, last_measure
+        counts.append((last_measure, len(reply["rows"]), relay.bytes_forwarded - offset))
+    assert relay.opens == connections, "Expected one warmed mTLS connection"
+    assert counts[0] == counts[1], counts
+    print(f"100 vs 10000 source rows: {counts[0]} (source metrics, records, encrypted bytes)")
+
 
 
 def check(binary):
@@ -105,15 +160,17 @@ def check(binary):
         stack.callback(relay.server_close)
         stack.callback(relay.shutdown)
         handle = "recent-topics"
-        binding = {"consumer":"bridge","source":"board","name":"latest","workload":"topics","export":"topics","lock":{"title":{"id":3}},"fields":[{"id":7,"name":"title","kind":"string"}]}
+        binding = {"consumer":"bridge","source":"board","name":"latest","workload":"topics","export":"topics","lock":{"title":{"id":3},"number":{"id":4}},"fields":[{"id":7,"name":"title","kind":"string"},{"id":12,"name":"number","kind":"integer"}]}
         exports = [{"consumer_did":d,"handle":handle,"space":"bridge","binding":"latest"} for d in did[1:]]
-        config(hosts[0], source_port, ["board","bridge"], exports=exports, bindings=[binding])
-        source_http = stack.enter_context(running_server(binary,hosts[0]))
+        config(hosts[0], source_port, ["board","bridge"], exports=exports, bindings=[binding], measure_exports=True)
+        measured = root / "source-stderr"
+        stderr = stack.enter_context(measured.open("w"))
+        _, source_http = stack.enter_context(running_process(binary,hosts[0],stderr=stderr))
         prefix, owner, _ = session(source_http,"board")
         call(source_http,prefix+"/event",owner,{"workload":"topics","action":"file","id":str(uuid.uuid4()),"args":{"title":"Shared","body":"Not exported"}})
         with sqlite3.connect(hosts[0]/"board.sqlite") as db:
             digest=db.execute("SELECT plan_hash FROM spaces WHERE workload='topics' AND scope=''").fetchone()[0]
-        grants=[{"peer":d,"consumer":"bridge","binding":"latest","workload":"topics","export":"topics","viewer":viewer,"fields":{"3":"title"},"plan_digest":digest} for d in did[1:]]
+        grants=[{"peer":d,"consumer":"bridge","binding":"latest","workload":"topics","export":"topics","viewer":viewer,"fields":{"3":"title","4":"number"},"plan_digest":digest} for d in did[1:]]
         grant_file=hosts[0]/"board.exports.json"
         grant_file.write_text(json.dumps(grants))
         clients=[]
@@ -126,10 +183,10 @@ def check(binary):
             proof=json.loads(sign(client_key,args))
             clients.append((channel,client+"/remote/recent",cookie,proof))
             data,_=call(*clients[-1])
-            assert data["rows"]==[{"7":"Shared"}] and data["position"]==1
+            assert data["rows"]==[{"7":"Shared","12":1}] and data["position"]==1
         assert relay.opens==3 and relay.bytes_forwarded>0
         one, two, _ = clients
-        assert call(*one)[0]["rows"]==[{"7":"Shared"}]
+        assert call(*one)[0]["rows"]==[{"7":"Shared","12":1}]
         assert relay.opens==3, "expected TLS connection reuse"
         call(*two[:3],one[3],status=403)
         call(*one[:3],{**one[3],"export":"another"},status=403)
@@ -146,7 +203,9 @@ def check(binary):
             finally:
                 relay.release.set()
             assert pending.result()[0]=={"kind":"refused"}
-        assert call(*two)[0]["rows"]==[{"7":"Shared"}]
+        assert call(*two)[0]["rows"]==[{"7":"Shared","12":1}]
+        verify_unsigned_tls(root, source_port, two[3])
+        measure_pushdown(relay, two, client_key, source_http, prefix, owner, hosts[0], measured)
         print(f"Passed four mTLS hosts, three persistent delayed links, signed viewer scope, generation and in-flight source revocation ({relay.bytes_forwarded} encrypted bytes)")
 
 

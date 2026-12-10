@@ -137,6 +137,15 @@ pub(super) fn read(
     };
 
     let hits = search::ranks(connection, &BTreeSet::from([PUBLIC]), &query, false, 20)?;
+    response(connection, &query, revision, &hits)
+}
+
+fn response(
+    connection: &Connection,
+    query: &Query,
+    revision: i64,
+    hits: &[search::Hit],
+) -> Result<Value> {
     let mut select = connection.prepare_cached(
         "SELECT body FROM rows WHERE workload='topics' AND scope='' AND relation='topics' AND row_key=?1",
     )?;
@@ -156,4 +165,96 @@ pub(super) fn read(
         }));
     }
     Ok(json!({"ok":true,"revision":revision,"hits":results}))
+}
+
+pub(crate) struct TopicSearch {
+    query: Query,
+    maintained: search::Window,
+}
+
+impl TopicSearch {
+    pub(crate) fn new(input: &str, prefix: bool) -> Result<Self> {
+        let query = Query::new(input, prefix)
+            .map_err(|_| Failure::new(400, "Search supports at most 32 terms and 2048 bytes"))?;
+        let maintained = search::Window::new(query.clone(), BTreeSet::from([PUBLIC]), false, 20);
+        Ok(Self { query, maintained })
+    }
+
+    pub(super) fn update(
+        &mut self,
+        connection: &mut Connection,
+        program: &Program,
+    ) -> Result<Value> {
+        if !supported(program) {
+            return Err(Failure::new(404, "Topics search is unavailable"));
+        }
+        let revision = installed_revision(connection, program)?.unwrap_or(0);
+        self.maintained.update(connection)?;
+        response(connection, &self.query, revision, self.maintained.rows())
+    }
+}
+
+fn projection(document: Document<'_>, body: bool) -> Value {
+    let mut value = json!({
+        "key": document.key,
+        "number": document.position,
+        "title": document.title,
+    });
+    if body {
+        value["body"] = json!(document.body);
+    }
+    value
+}
+
+pub(super) fn detail(connection: &Connection, program: &Program, key: &str) -> Result<Value> {
+    if !supported(program) || installed_revision(connection, program)?.is_none() {
+        return Err(Failure::new(404, "Unknown topic"));
+    }
+    let source: Option<String> = connection.query_row(
+        "SELECT body FROM rows WHERE workload='topics' AND scope='' AND relation='topics' AND row_key=?1",
+        [key], |row|row.get(0),
+    ).optional()?;
+    let row: Value =
+        serde_json::from_str(&source.ok_or_else(|| Failure::new(404, "Unknown topic"))?)?;
+    Ok(json!({"ok":true,"topic":projection(document(key,&row)?,true)}))
+}
+
+/// Supply off-window reference titles without expanding the board's own window.
+pub(super) fn reference_titles(connection: &Connection, view: &mut Value) -> Result<()> {
+    let displayed = view["topics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|topic| topic["$key"].as_str())
+        .collect::<BTreeSet<_>>();
+    let related = view["references"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|link| {
+            link["sourceId"]
+                .as_str()
+                .is_some_and(|id| displayed.contains(id))
+        })
+        .filter_map(|link| link["targetId"].as_str())
+        .filter(|key| !displayed.contains(key))
+        .collect::<BTreeSet<_>>();
+    if related.is_empty() {
+        return Ok(());
+    }
+    let mut select = connection.prepare_cached(
+        "SELECT body FROM rows WHERE workload='topics' AND scope='' AND relation='topics' AND row_key=?1",
+    )?;
+    let mut summaries = Vec::with_capacity(related.len());
+    for key in related {
+        let source: Option<String> = select.query_row([key], |row| row.get(0)).optional()?;
+        if let Some(source) = source {
+            let row: Value = serde_json::from_str(&source)?;
+            summaries.push(projection(document(key, &row)?, false));
+        }
+    }
+    if !summaries.is_empty() {
+        view["referencedTopics"] = json!(summaries);
+    }
+    Ok(())
 }

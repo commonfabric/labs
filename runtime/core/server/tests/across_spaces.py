@@ -39,7 +39,7 @@ def check(binary):
                      "plan_digest":digest, "fields":{"18":"number","29":"title"}}
             grant_file.write_text(json.dumps([grant]))
             empty, _ = call(port, endpoint, approved)
-            assert empty == {"kind":"rows","source":"board","generation":1,"position":0,"rows":[]}
+            assert empty == {"kind":"rows","source":"board","generation":1,"position":0,"rows":[],"label":{"confidentiality":[],"integrity":[]}}
             event = {"workload":"topics","action":"file","args":{"title":"Visible title","body":"Excluded field"},"id":str(uuid.uuid4())}
             call(port, source+"/event", author, event)
             latest, _ = call(port,endpoint,approved)

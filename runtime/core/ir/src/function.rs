@@ -37,6 +37,16 @@ impl Value {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ValueId(pub u16);
 
+/// An index in the installed module's closed function table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FunctionId(pub u16);
+
+/// A pure module whose calls are resolved in its own function table.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub functions: Vec<Function>,
+}
+
 /// A pure function with explicitly typed parameters and result.
 #[derive(Clone, Debug)]
 pub struct Function {
@@ -77,6 +87,14 @@ pub enum Operation {
     IntCompare(Comparison, ValueId, ValueId),
     NumberCompare(Comparison, ValueId, ValueId),
     StringLength(ValueId),
+    Loop {
+        initial: Vec<ValueId>,
+        body: Box<Block>,
+    },
+    Call {
+        function: FunctionId,
+        arguments: Vec<ValueId>,
+    },
     If {
         condition: ValueId,
         yes: Box<Arm>,
@@ -109,6 +127,8 @@ pub enum Comparison {
 #[derive(Clone, Debug)]
 pub enum Exit {
     Yield(ValueId),
+    Continue(Vec<ValueId>),
+    Break(ValueId),
     Return(ValueId),
     Fault(ValueId),
 }

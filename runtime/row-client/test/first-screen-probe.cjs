@@ -20,9 +20,16 @@ async function firstScreen(browser, [workload, heading]) {
     await session.send("Network.enable");
     await session.send("Network.setCacheDisabled", { cacheDisabled: true });
     const requests = new Map();
-    session.on("Network.requestWillBeSent", ({ requestId, request, type }) => {
-      requests.set(requestId, { path: new URL(request.url).pathname, type });
-    });
+    session.on(
+      "Network.requestWillBeSent",
+      ({ requestId, request, type, wallTime }) => {
+        requests.set(requestId, {
+          path: new URL(request.url).pathname,
+          type,
+          startedAt: wallTime * 1000,
+        });
+      },
+    );
     session.on(
       "Network.loadingFinished",
       ({ requestId, encodedDataLength }) => {
@@ -39,7 +46,10 @@ async function firstScreen(browser, [workload, heading]) {
             observer.disconnect();
             requestAnimationFrame(() => {
               document.querySelector("#content").getBoundingClientRect();
-              resolve(performance.now());
+              resolve({
+                elapsed: performance.now(),
+                epoch: performance.timeOrigin + performance.now(),
+              });
             });
           }
         });
@@ -52,12 +62,12 @@ async function firstScreen(browser, [workload, heading]) {
     });
     await page.goto(origin + "?plan=" + workload);
     await page.getByRole("heading", { name: heading, exact: true }).waitFor();
-    const firstFrameMs = await page.evaluate(() =>
-      globalThis.firstTemplateFrame
-    );
+    const first = await page.evaluate(() => globalThis.firstTemplateFrame);
     const javascript = [];
-    for (const [requestId, { path, type, encodedBytes }] of requests) {
-      if (type !== "Script") continue;
+    for (
+      const [requestId, { path, type, encodedBytes, startedAt }] of requests
+    ) {
+      if (type !== "Script" || startedAt > first.epoch) continue;
       const { body, base64Encoded } = await session.send(
         "Network.getResponseBody",
         { requestId },
@@ -78,14 +88,16 @@ async function firstScreen(browser, [workload, heading]) {
     assert.ok(
       javascript.some(({ path }) => path === "/src/render/workloads.js"),
     );
+    const api = [...requests.values()].filter(({ path, startedAt }) =>
+      path.startsWith("/api/") && startedAt <= first.epoch
+    ).map(({ path }) => path);
+    assert.deepEqual(api, ["/api/first"]);
     return {
       workload,
-      firstFrameMs,
+      firstFrameMs: first.elapsed,
       endpoint:
         "First authoritative template layout inside requestAnimationFrame",
-      api: [...requests.values()].map(({ path }) => path).filter((path) =>
-        path.startsWith("/api/")
-      ),
+      api,
       javascript,
       eligibility:
         "cold local profile, no byte-ceiling approval, no matched RTT, no first-screen Wasm entry",

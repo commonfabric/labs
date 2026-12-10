@@ -33,3 +33,10 @@ consumers remain outside that discovery scope.
 
 The original tests still run in the legacy runtime. A trial must exercise each
 omitted authority or UI contract before it can claim the rewrite is equivalent.
+
+Run the [paired acceptance command](check-parity.sh) to type-check the four
+originals, run their selected tests under the legacy runtime, and verify the
+compiled cases with plain JavaScript, native and WebAssembly evaluation, the
+public HTTP API, and subscriptions. Pass `--browser` after the Playwright setup
+in the [browser README](../runtime/row-client/README.md) to also run the
+compiled controls in Chromium. The command uses disposable stores.

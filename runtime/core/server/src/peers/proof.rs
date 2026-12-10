@@ -14,6 +14,8 @@ pub(crate) struct Proof {
     pub export: String,
     pub generation: u64,
     expires: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) select: Option<crate::binding::Selection>,
     signature: String,
 }
 
@@ -48,18 +50,23 @@ impl Proof {
         let signature =
             Signature::from_slice(&bs58::decode(&self.signature).into_vec().ok()?).ok()?;
         // Both signers encode this ordered tuple as compact UTF-8 JSON.
-        let data = serde_json::to_vec(&(
+        let mut claims = serde_json::json!([
             "cf-row-viewer",
             1,
-            &self.viewer,
-            &self.consumer,
-            &self.recipient,
-            &self.source,
-            &self.export,
+            self.viewer,
+            self.consumer,
+            self.recipient,
+            self.source,
+            self.export,
             self.generation,
-            self.expires,
-        ))
-        .ok()?;
+            self.expires
+        ]);
+        if let Some(selection) = &self.select {
+            claims
+                .as_array_mut()?
+                .push(serde_json::to_value(selection).ok()?);
+        }
+        let data = serde_json::to_vec(&claims).ok()?;
         key.verify_strict(&data, &signature).ok()?;
         Some(&self.viewer)
     }

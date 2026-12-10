@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "lineage": "checklist",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "32511807ee452790ec356209ffa6bc6414d5de238cc01767c43c2d175e989ac0",
+      "name": "items",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "3f4f223fed914a0c5a44aae03bc094f7fa17ab1f5edf77a6e41a7c47c3e01ae6",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "4da3b1f44d349260e8576bd0d39a4f469a0c21c34dd6721deceb45f204c94a84",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "e5a4886b24d5c7feb4a674619db1633e8435a14adf1ae201ed08c077ac28299a",
+      "path": [
+        "output",
+        "items"
+      ]
+    },
+    {
+      "id": "0dd823c1a8c740d07329ae1d46fe817d2df34b4dd7da69c59619951f100fb96f",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "041e28a381e75e02cb83ee0a3615f8add941324ea720c1f499a57569220db1af",
+      "path": [
+        "verb",
+        "check"
+      ]
+    },
+    {
+      "id": "4cc0d849f9ad4fa62cbeab9a44894cc6bd2c9ad5164235e9c36664208447bdb9",
+      "path": [
+        "write",
+        "add",
+        "items"
+      ]
+    },
+    {
+      "id": "df8781c0d5d7ffbbb7d66b136f7507d7079ce38f3cdce56d9b902d4d86b2aa6d",
+      "path": [
+        "write",
+        "check",
+        "items"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,397 @@
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use rusqlite::hooks::Action;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use super::*;
+use crate::{
+    Event,
+    sequencer::Admission,
+    store::{batch_tests::TempDirectory, open_space},
+};
+
+const NAME: &str = "upgrade-fixture";
+
+fn identity(index: usize) -> String {
+    format!("{index:064x}")
+}
+
+fn artifact(old: bool) -> Artifact {
+    let field = |index, name, kind| {
+        json!({
+            "id":identity(index), "name":name, "storage":name, "type":kind
+        })
+    };
+    let mut update = json!({ "title":{"$":"arg","name":"title"} });
+    let mut fields = json!({ "title":"string","issuer":"string" });
+    let mut history = vec![field(2, "title", "string"), field(3, "issuer", "string")];
+    let mut retired = field(4, "oldFlag", "boolean");
+    if old {
+        update["oldFlag"] = json!(true);
+        fields["oldFlag"] = json!("boolean");
+    } else {
+        update["marked"] = json!(true);
+        fields["marked"] = json!("boolean");
+        retired["retired"] = json!(true);
+        history.push(field(5, "marked", "boolean"));
+        history[0]["name"] = json!("heading");
+        history[0]["previousNames"] = json!(["title"]);
+    }
+    history.push(retired);
+    Artifact {
+        plan: json!({
+            "tables":{"entries":{"fields":fields,"write":"issuer","read":"all"}},
+            "initial":{},
+            "events":{"append":[{"op":"put","table":"entries","fields":update,
+                "key":{"$":"key","parts":[{"$":"actor"},{"$":"eventId"}]}}]},
+            "view":{"count":{"$":"count","rows":{"$":"rows","table":"entries"}}},
+        }),
+        collections: json!({}),
+        source: None,
+        display: None,
+        field_lock: json!({
+            "format":1,"lineage":"test lineage","revision": if old {1} else {2},
+            "relations":[{"id":identity(1),"name":"entries","write":"issuer","read":"all","fields":history}]
+        }),
+    }
+}
+
+fn builtins() -> BTreeMap<String, Program> {
+    let old = artifact(true);
+    let fixture = Program::load(old.plan, false, false)
+        .unwrap()
+        .with_field_lock(&old.field_lock.to_string())
+        .unwrap();
+    let poll = Program::load(
+        serde_json::from_str(crate::LUNCH_POLL_PLAN).unwrap(),
+        false,
+        true,
+    )
+    .unwrap();
+    [(NAME.to_owned(), fixture), ("lunch_poll".to_owned(), poll)].into()
+}
+
+fn populate(store: &mut Store, count: usize) {
+    let program = &store.programs[NAME];
+    let tx = store.db.transaction().unwrap();
+    for name in ["", "private-room"] {
+        open_space(&tx, NAME, name, program).unwrap();
+    }
+    {
+        let mut statement = tx.prepare(
+            "INSERT INTO rows(workload,scope,relation,row_key,body) VALUES (?1,?2,'entries',?3,?4)",
+        ).unwrap();
+        for index in 0..count {
+            statement
+                .execute(params![
+                    NAME,
+                    if index % 2 == 0 { "" } else { "private-room" },
+                    format!("{index:06}"),
+                    json!({"title":format!("Note {index}"),"issuer":"ada","oldFlag":true})
+                        .to_string()
+                ])
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+fn state(store: &Store) -> (String, String, u64) {
+    let digest = store
+        .db
+        .query_row(
+            "SELECT plan_hash FROM spaces WHERE workload=?1 LIMIT 1",
+            [NAME],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let rows = store
+        .db
+        .query_row(
+            "SELECT group_concat(body, '
+') FROM (SELECT body FROM rows WHERE workload=?1 ORDER BY scope,row_key)",
+            [NAME],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let history = store
+        .db
+        .query_row("SELECT count(*) FROM crr_plan_versions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    (digest, rows, history)
+}
+
+fn defaults() -> Map<String, Value> {
+    [(identity(5), json!(false))].into_iter().collect()
+}
+
+fn submit(store: &mut Store, token: &str, action: &str, args: Value) -> u16 {
+    let (reply, _) = oneshot::channel();
+    store
+        .submit(&[Admission {
+            token: Some(token.to_owned()),
+            event: Event {
+                id: Uuid::new_v4(),
+                workload: "lunch_poll".into(),
+                action: action.into(),
+                args,
+                instance: None,
+            },
+            reply,
+        }])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap()
+        .status
+}
+
+#[test]
+fn migrates_one_hundred_thousand_rows_in_all_scopes_while_a_peer_votes() {
+    let directory = TempDirectory::new();
+    let path = directory.0.join("target.sqlite");
+    let mut store = Store::open(&path, builtins()).unwrap();
+    populate(&mut store, 100_000);
+
+    let (entered, migrating) = mpsc::channel();
+    let (done, voted) = mpsc::channel();
+    let peer_path = directory.0.join("peer.sqlite");
+    let (ready, peer_ready) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut store = Store::open(&peer_path, builtins()).unwrap();
+        let (_, token) = store.register().unwrap();
+        assert_eq!(
+            submit(&mut store, &token, "join", json!({"name":"Peer"})),
+            200
+        );
+        ready.send(()).unwrap();
+        migrating.recv_timeout(Duration::from_secs(30)).unwrap();
+        let mut latency = Vec::new();
+        for index in 0..12 {
+            let start = Instant::now();
+            let color = if index % 2 == 0 { "green" } else { "yellow" };
+            assert_eq!(
+                submit(
+                    &mut store,
+                    &token,
+                    "cast",
+                    json!({"optionId":"noodles","color":color})
+                ),
+                200
+            );
+            latency.push(start.elapsed());
+        }
+        latency.sort();
+        done.send(latency).unwrap();
+    });
+    peer_ready.recv_timeout(Duration::from_secs(30)).unwrap();
+    let mut observed = false;
+    store.db.update_hook(Some(
+        move |action, _database: &str, table: &str, _row_id| {
+            if !observed && action == Action::SQLITE_UPDATE && table == "rows" {
+                observed = true;
+                entered.send(()).unwrap();
+                let latency = voted.recv_timeout(Duration::from_secs(30)).unwrap();
+                eprintln!(
+                    "12 peer votes committed during target transaction; slowest {:?}",
+                    latency[11]
+                );
+            }
+        },
+    ));
+    let start = Instant::now();
+    let report = store
+        .upgrade_workload(NAME, artifact(false), defaults())
+        .unwrap();
+    eprintln!(
+        "100,000-row local cutover completed in {:?}",
+        start.elapsed()
+    );
+    peer.join().unwrap();
+
+    assert_eq!(report["instances"], 2);
+    assert_eq!(report["rewrittenRows"], 100_000);
+    assert_eq!(report["retainedFields"], 100_000);
+    assert_ne!(report["from"], report["to"]);
+    let active: u64 = store
+        .db
+        .query_row(
+            "SELECT count(*) FROM rows WHERE workload=?1 AND json_type(body,'$.marked')='false'
+         AND json_type(body,'$.oldFlag') IS NULL AND json_extract(body,'$.issuer')='ada'",
+            [NAME],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let archive: u64 = store.db.query_row(
+        "SELECT count(*) FROM crr_retired_columns WHERE workload=?1 AND issuer='ada' AND json_extract(values_json,?2)=1",
+        params![NAME,format!("$.{}",identity(4))], |row| row.get(0),
+    ).unwrap();
+    assert_eq!((active, archive), (100_000, 100_000));
+    let scopes: u64 = store
+        .db
+        .query_row(
+            "SELECT count(*) FROM spaces WHERE workload=?1 AND plan_hash=?2",
+            params![NAME, report["to"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(scopes, 2);
+    drop(store);
+    let mut reopened = Store::open(&path, builtins()).unwrap();
+    assert_eq!(
+        reopened.programs[NAME].digest,
+        report["to"].as_str().unwrap()
+    );
+    let view = reopened.read(NAME, "bea", None).unwrap();
+    assert_eq!(view.reply["view"]["count"], 50_000);
+}
+
+#[test]
+fn changes_to_labeled_data_and_external_contracts_are_refused_without_writes() {
+    let directory = TempDirectory::new();
+    let mut store = Store::open(&directory.0.join("refuse.sqlite"), builtins()).unwrap();
+    populate(&mut store, 4);
+    let before = state(&store);
+    let mut bad = artifact(false);
+    bad.plan["view"] = json!({"count":0});
+    assert!(
+        matches!(store.upgrade_workload(NAME, bad, defaults()), Err(error) if error.status.as_u16() == 409)
+    );
+    assert_eq!(state(&store), before);
+
+    store
+        .db
+        .execute(
+            "INSERT INTO crr_confidentiality(space,id,meaning) VALUES ('protected',1,X'0001')",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.upgrade_workload(NAME, artifact(false), defaults()),
+        Err(error) if error.status.as_u16() == 409
+    ));
+    assert_eq!(state(&store), before);
+}
+
+#[test]
+fn failure_partway_through_cutover_rolls_back_rows_history_archive_and_digest() {
+    let directory = TempDirectory::new();
+    let mut store = Store::open(&directory.0.join("rollback.sqlite"), builtins()).unwrap();
+    populate(&mut store, 6);
+    let before = state(&store);
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER fail_migration BEFORE UPDATE OF body ON rows
+         WHEN NEW.row_key='000004' BEGIN SELECT RAISE(ABORT,'migration fault'); END;",
+        )
+        .unwrap();
+    assert!(
+        store
+            .upgrade_workload(NAME, artifact(false), defaults())
+            .is_err()
+    );
+    assert_eq!(state(&store), before);
+    let archived: usize = store
+        .db
+        .query_row("SELECT count(*) FROM crr_retired_columns", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(archived, 0);
+    store
+        .db
+        .execute_batch("DROP TRIGGER fail_migration")
+        .unwrap();
+    assert_eq!(
+        store
+            .upgrade_workload(NAME, artifact(false), defaults())
+            .unwrap()["rewrittenRows"],
+        6
+    );
+}
+
+#[test]
+fn identical_view_expressions_cannot_expose_new_columns_accidentally() {
+    let full_rows = json!({"entries":{"$":"rows","table":"entries"}});
+    let mut original = artifact(true);
+    original.plan["view"] = full_rows.clone();
+    let old = original.verified_program(false, false).unwrap();
+    let mut candidate = artifact(false);
+    candidate.plan["view"] = full_rows;
+    let next = candidate.verified_program(false, false).unwrap();
+    let old_lock = check_lock(&original.field_lock, &old).unwrap();
+    let new_lock = check_lock(&candidate.field_lock, &next).unwrap();
+    assert!(matches!(
+        check_interfaces(&old, &next, &compare(&old_lock, &new_lock).unwrap()),
+        Err(error) if error.message == "An unprojected row would change shape under the upgrade"
+    ));
+}
+
+#[test]
+fn a_verified_candidate_cannot_renumber_an_existing_site() {
+    let mut original = artifact(true);
+    original.field_lock["declarations"] = json!([
+        {"id":identity(6),"path":["output","count"]},
+        {"id":identity(7),"path":["verb","append"]},
+        {"id":identity(8),"path":["write","append","entries"]},
+    ]);
+    let program = original.verified_program(false, false).unwrap();
+    let old = check_lock(&original.field_lock, &program).unwrap();
+    let mut candidate = artifact(false);
+    candidate.field_lock["declarations"] = original.field_lock["declarations"].clone();
+    candidate.field_lock["declarations"][2]["id"] = json!(identity(9));
+    let program = candidate.verified_program(false, false).unwrap();
+    let next = check_lock(&candidate.field_lock, &program).unwrap();
+    assert!(matches!(
+        compare(&old, &next),
+        Err(error) if error.message == "An upgrade changes an existing export or write-site identity"
+    ));
+}
+
+#[test]
+fn an_installed_pattern_upgrade_keeps_its_catalog_and_archives_its_source() {
+    let directory = TempDirectory::new();
+    let path = directory.0.join("catalog.sqlite");
+    let mut store = Store::open(&path, BTreeMap::new()).unwrap();
+    let mut initial = artifact(true);
+    initial.source = Some("old source".to_owned());
+    initial.display = Some(json!({"title":"My pattern"}));
+    store.install_pattern(NAME, initial).unwrap();
+
+    let mut candidate = artifact(false);
+    assert!(matches!(
+        store.upgrade_workload(NAME, candidate.clone(), defaults()),
+        Err(error) if error.message == "An upgrade must include the rewritten authoring source"
+    ));
+    candidate.source = Some("new source".to_owned());
+    store.upgrade_workload(NAME, candidate, defaults()).unwrap();
+    drop(store);
+
+    let reopened = Store::open(&path, BTreeMap::new()).unwrap();
+    let active = reopened.pattern_artifact(NAME).unwrap().unwrap();
+    assert_eq!(active.source.as_deref(), Some("new source"));
+    assert_eq!(active.display.unwrap()["title"], "My pattern");
+    let previous: String = reopened
+        .db
+        .query_row(
+            "SELECT artifact FROM crr_plan_versions WHERE workload=?1 AND revision=1",
+            [NAME],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Artifact>(&previous)
+            .unwrap()
+            .source
+            .as_deref(),
+        Some("old source")
+    );
+}

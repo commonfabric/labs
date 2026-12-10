@@ -4,7 +4,8 @@
     "typescript": "npm:typescript@6.0.3"
   },
   "exports": {
-    ".": "./src/compile.ts"
+    ".": "./src/compile.ts",
+    "./field-lock": "./src/field-lock.ts"
   },
   "tasks": {
     "compile": "deno run --allow-read --allow-env ./src/cli.ts",

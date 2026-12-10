@@ -66,6 +66,53 @@ the canonical plan digests used by existing SQLite stores.
 
 The local compatibility types describe existing storage keys and indexed row
 surfaces. They preserve the wire contracts and do not specify a production
-capability, portable policy, or language-level identity. Stable declaration
-locks, portable CFC and label derivations, JSX templates, general numeric
-expressions, search, and sub-pattern composition remain open.
+capability, portable policy, or language-level identity. Full relation, export,
+and site history, portable CFC and label derivations, JSX templates, general
+numeric expressions, search, and sub-pattern composition remain open.
+
+## Field identity and evolution
+
+The four local sources have committed `.lock.json` files beside them. The
+checker and Cargo build read those locks. The emitter resolves source field
+names to their physical columns. A change to a declared field requires an
+explicit lock edit. A rename records the previous name and keeps the field
+identifier and physical column.
+
+To review a rename, run the compiler with
+`--rename-field LOCK RELATION FROM TO`. It prints the updated lock to stdout.
+Compile the rewritten source with `--field-lock LOCK` to check it. New lineages
+start with `--create-lock LINEAGE`. Neither command edits an existing file.
+
+The offline field-evolution code checks lineage, revision, type, access, and
+field history before preparing a new snapshot. Additions on populated data
+require a typed default. Retired columns are returned separately from active
+rows, and their IDs stay reserved. The local engine still uses whole-plan
+digests for installation. This code does not authorize live plan upgrades, apply
+policy changes, or claim production field-label migration, historical site
+identity, or concurrent schema rewrites.
+
+For a disposable snapshot, `--migrate-rows OLD_LOCK NEW_LOCK SNAPSHOT DEFAULTS`
+prints the candidate active rows and the retired rows. Defaults are keyed by the
+new stable field ID. For example, a retained physical column can be read by the
+renamed plan without rewriting its value. The command does not open SQLite or
+write any files.
+
+Use `--collections SOURCE.ts FIELD_LOCK` to inspect the separate physical
+membership metadata. The compiler derives append order only when every write to
+the relation follows the same event-keyed sequence rule and the view reads that
+order. A parent field must be declared as a prototype `LocalRowLink`. The
+sidecar leaves executable plan hashes unchanged.
+
+Use `--lock-declarations SOURCE.ts LOCK` to add or update export and write-site
+entries. Existing locks without these entries remain valid. The compiler matches
+a write by bound verb and relation. Multiple writes to one relation within a
+verb are ambiguous and require a language form with explicit site identity.
+Removing an export or write retires its entry. Adding the same declaration again
+allocates a fresh ID. The local evaluator still uses the executable plan's
+existing event identity scheme.
+
+Use `--artifact SOURCE.ts LOCK "Display title"` to produce an installable
+artifact. It carries the exact checked source and a display signature derived
+from handlers' event types. A caller supplies a title when the pattern will be
+listed in the catalog. The [local server](../../runtime/core/server/README.md)
+verifies the emitted plan and its identities before opening it.

@@ -12,6 +12,7 @@ on:
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
       - "row-patterns/**"
+      - "runtime/transition/**"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -27,6 +28,7 @@ on:
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
       - "row-patterns/**"
+      - "runtime/transition/**"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
@@ -63,7 +65,9 @@ jobs:
         run: cargo fmt --all --check
 
       - name: 🔎 Check native lints
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --locked --package commonfabric-core-floors --features sqlite-vec-floor --all-targets -- -D warnings
 
       - name: 🔎 Check WebAssembly lints
         run: cargo clippy --locked --package commonfabric-core-kernel --package commonfabric-core-ir --package commonfabric-core-oplib --package commonfabric-core-reference --package commonfabric-core-verify --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
@@ -98,6 +102,8 @@ jobs:
       - name: 🧪 Verify interactive workloads and restart
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
+          python3 -B ../transition/test/rehearsal.py target/debug/commonfabric-row-server
+          python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/peer_reads.py target/debug/commonfabric-row-server
@@ -108,6 +114,7 @@ jobs:
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_subscription.py target/debug/commonfabric-row-server
           python3 -B server/tests/observer_session.py target/debug/commonfabric-row-server
+          python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
 
       - name: 🧪 Verify interactive workloads in Chromium
         run: |
@@ -130,3 +137,4 @@ jobs:
           done
           curl --fail --silent --show-error http://127.0.0.1:17367/api/session > /dev/null
           ROW_SMOKE_PORT=17367 node ../row-client/test/smoke.cjs
+          ROW_SMOKE_PORT=17367 node ../row-client/test/first-screen-probe.cjs

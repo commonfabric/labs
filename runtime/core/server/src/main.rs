@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod binding;
+mod database_verification;
 mod directory;
 mod effects;
+mod operator;
 mod peers;
 mod sequencer;
 mod session_role;
+mod source;
 mod store;
 mod subscription;
 mod view_delta;
@@ -38,6 +41,8 @@ use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
+const FABRICHAT_COLLECTIONS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/fabrichat.collections.json"));
 const FABRICHAT_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/fabrichat.json"));
 const HOME_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/home.json"));
 const LUNCH_POLL_PLAN: &str = include_str!(concat!(env!("OUT_DIR"), "/lunch_poll.json"));
@@ -199,22 +204,20 @@ struct SessionQuery {
     role: session_role::Role,
 }
 
-async fn session(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Query(query): Query<SessionQuery>,
-) -> Result<Response> {
-    let token = cookie(&headers, &app.cookie_name);
-    let (actor, cookie) = app
-        .with_store(move |db| {
-            if let Some(actor) = db.principal(token.as_deref())? {
-                return Ok((actor, None));
-            }
-            let (actor, cookie) = db.register_session(query.role)?;
-            Ok((actor, Some(cookie)))
-        })
-        .await?;
-    let mut response = Json(json!({"actor": actor})).into_response();
+fn identify(
+    db: &Store,
+    token: Option<&str>,
+    role: session_role::Role,
+) -> Result<(session_role::Session, Option<String>)> {
+    if let Some(actor) = db.principal(token)? {
+        return Ok((actor, None));
+    }
+    let (actor, cookie) = db.register_session(role)?;
+    Ok((actor, Some(cookie)))
+}
+
+fn session_response(app: &App, body: Value, cookie: Option<String>) -> Result<Response> {
+    let mut response = Json(body).into_response();
     if let Some(cookie) = cookie {
         let value = HeaderValue::from_str(&format!(
             "{}={cookie}; Path={}; HttpOnly; SameSite=Strict; Max-Age=31536000",
@@ -223,7 +226,22 @@ async fn session(
         .map_err(Failure::internal)?;
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+async fn session(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<SessionQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let (actor, cookie) = app
+        .with_store(move |db| identify(db, token.as_deref(), query.role))
+        .await?;
+    session_response(&app, json!({"actor":actor}), cookie)
 }
 
 /// Preserves links to rooms from before the host minted allocation identities.
@@ -291,6 +309,60 @@ async fn search_topics(
     app.with_store(move |db| {
         authenticated(db, token.as_deref())?;
         Ok(Json(db.search_topics(&query.query, query.prefix)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirstQuery {
+    workload: String,
+    instance: Option<InstanceId>,
+    #[serde(default)]
+    role: session_role::Role,
+}
+
+async fn first(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<FirstQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let (body, cookie) = app
+        .with_store(move |db| {
+            if !db.programs.contains_key(&query.workload) {
+                return Err(Failure::new(404, "Unknown workload"));
+            }
+            let (actor, cookie) = if query.instance.is_some() {
+                let actor = db
+                    .principal(token.as_deref())?
+                    .ok_or_else(|| Failure::new(404, "Unknown instance"))?;
+                (actor, None)
+            } else {
+                identify(db, token.as_deref(), query.role)?
+            };
+            let turn = db.read_as(&query.workload, &actor, query.instance)?;
+            Ok((turn.reply, cookie))
+        })
+        .await?;
+    session_response(&app, body, cookie)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopicQuery {
+    key: String,
+}
+
+async fn topic_detail(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<TopicQuery>,
+) -> Result<Json<Value>> {
+    let token = cookie(&headers, &app.cookie_name);
+    app.with_store(move |db| {
+        authenticated(db, token.as_deref())?;
+        Ok(Json(db.topic_detail(&query.key)?))
     })
     .await
 }
@@ -390,9 +462,48 @@ async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result
     Ok(response)
 }
 
+fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn std::error::Error>> {
+    let mut programs = BTreeMap::new();
+    for (id, source, private, predict) in WORKLOADS {
+        let plan = serde_json::from_str(source)?;
+        let program = Program::load(plan, private, predict)
+            .and_then(|program| {
+                program.with_collection_layouts(if id == "fabrichat" {
+                    FABRICHAT_COLLECTIONS
+                } else {
+                    "{}"
+                })
+            })
+            .map_err(|e| format!("Invalid {id} plan: {e}"))?;
+        let lock = match id {
+            "fabrichat" => include_str!(concat!(env!("OUT_DIR"), "/fabrichat.fields.json")),
+            "home" => include_str!(concat!(env!("OUT_DIR"), "/home.fields.json")),
+            "lunch_poll" => include_str!(concat!(env!("OUT_DIR"), "/lunch_poll.fields.json")),
+            "topics" => include_str!(concat!(env!("OUT_DIR"), "/topics.fields.json")),
+            _ => return Err("Unknown embedded workload".into()),
+        };
+        programs.insert(
+            id.to_owned(),
+            program
+                .with_field_lock(lock)
+                .map_err(|failure| failure.message)?,
+        );
+    }
+    Ok(programs)
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-database")) {
+        let mut paths = env::args_os().skip(2);
+        let path = paths.next().ok_or("Pass an existing database file")?;
+        if paths.next().is_some() {
+            return Err("Usage: commonfabric-row-server --verify-database DATABASE".into());
+        }
+        database_verification::verify(std::path::Path::new(&path))?;
+        return Ok(());
+    }
     if env::args().nth(1).as_deref() == Some("--print-compiled-plan") {
         args.next();
         let workload = args.next().ok_or("Pass a workload ID")?;
@@ -407,6 +518,30 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if env::args().nth(1).as_deref() == Some("--upgrade-workload") {
+        args.next();
+        let database = PathBuf::from(args.next().ok_or("Pass an existing database file")?);
+        let workload = args.next().ok_or("Pass a workload ID")?;
+        let source = args.next().ok_or("Pass a compiled workload artifact")?;
+        let defaults = args
+            .next()
+            .map(std::fs::read)
+            .transpose()?
+            .map(|source| serde_json::from_slice(&source))
+            .transpose()?
+            .unwrap_or_default();
+        if args.next().is_some() || !database.is_file() {
+            return Err("Usage: commonfabric-row-server --upgrade-workload DATABASE WORKLOAD ARTIFACT [DEFAULTS]".into());
+        }
+        let artifact = serde_json::from_slice(&std::fs::read(source)?)?;
+        let mut store = Store::open(&database, load_workloads()?).map_err(|error| error.message)?;
+        let report = store
+            .upgrade_workload(&workload, artifact, defaults)
+            .map_err(|error| error.message)?;
+        println!("{report}");
+        return Ok(());
+    }
+
     let file = PathBuf::from(
         args.next()
             .ok_or("Usage: commonfabric-row-server DATABASE [PORT]")?,
@@ -416,20 +551,20 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.parse::<u16>())
         .transpose()?
         .unwrap_or(17363);
+    let operator_dir = match args.next().as_deref() {
+        None => None,
+        Some("--operator-dir") => Some(PathBuf::from(
+            args.next().ok_or("Pass a private operator directory")?,
+        )),
+        _ => return Err("Unknown server option".into()),
+    };
     if args.next().is_some() {
         return Err("Unexpected argument".into());
     }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let host = listener.local_addr()?.to_string();
     let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut programs = BTreeMap::new();
-    for (id, source, private, predict) in WORKLOADS {
-        let plan = serde_json::from_str(source)?;
-        programs.insert(
-            id.to_owned(),
-            Program::load(plan, private, predict).map_err(|e| format!("Invalid {id} plan: {e}"))?,
-        );
-    }
+    let programs = load_workloads()?;
     let programs = Arc::new(programs);
     let client = core.join("../row-client");
     let mut assets = BTreeMap::new();
@@ -444,6 +579,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         (
             "/src/render/workloads.js",
             "src/render/workloads.js",
+            "text/javascript",
+        ),
+        (
+            "/src/render/installed.js",
+            "src/render/installed.js",
             "text/javascript",
         ),
         ("/style.css", "style.css", "text/css"),
@@ -534,6 +674,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             app.bindings = Arc::new(consumers.remove(name).unwrap_or_default());
             root = root.nest(&format!("/spaces/{name}/"), routes(app));
         }
+        if let Some(dir) = &operator_dir {
+            operator::start(dir, entries.clone())?;
+        }
         let entries = entries.into_values().collect();
         tokio::spawn(directory::sweep(
             entries,
@@ -543,6 +686,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     } else {
         let db = Arc::new(directory::Space::parked(file, programs));
         db.with(|_| Ok(())).map_err(|e| e.message)?;
+        if let Some(dir) = &operator_dir {
+            operator::start(dir, [("default".to_owned(), db.clone())].into())?;
+        }
         routes(make_app(db, format!("cf_row_session_{port}"), "/".into()))
     };
     println!("Compiled row server listening on http://{host}/");
@@ -552,9 +698,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
 fn routes(app: App) -> Router {
     Router::new()
+        .route(
+            "/api/protocol",
+            get(|| async { Json(json!({"kind":"commonfabric-compiled-row","version":1})) }),
+        )
         .route("/api/session", get(session))
         .route("/api/view", get(view))
+        .route("/api/first", get(first))
+        .route("/api/topic", get(topic_detail))
         .route("/api/search", get(search_topics))
+        .route("/api/search/subscribe", get(subscription::search))
         .route("/api/event", post(commit))
         .route("/api/effects", post(effects::queue))
         .route("/api/effects/{id}", get(effects::status))
@@ -565,6 +718,9 @@ fn routes(app: App) -> Router {
         .route("/api/changes", get(changes))
         .route("/api/subscribe", get(subscription::subscribe))
         .route("/plans/{file}", get(plan))
+        .route("/source/{name}", get(source::show))
+        .route("/api/catalog", get(source::catalog))
+        .route("/api/descriptor", get(source::descriptor))
         .fallback(get(asset))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), same_origin))

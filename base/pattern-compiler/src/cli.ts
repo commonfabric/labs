@@ -1,12 +1,24 @@
-import { compilePattern } from "./compile.ts";
+import { compilePattern, type CompileResult } from "./compile.ts";
+import {
+  createFieldLock,
+  evolveFieldLock,
+  lockDeclarations,
+  migrateLockedRows,
+  parseFieldLock,
+} from "./field-lock.ts";
 
-const [source, ...extra] = Deno.args;
-if (!source || extra.length) {
-  console.error("Usage: deno task compile SOURCE.ts");
-  Deno.exit(2);
+const [source, option, value, ...extra] = Deno.args;
+
+async function readLock(path: string) {
+  return parseFieldLock(JSON.parse(await Deno.readTextFile(path)));
 }
-const result = compilePattern(source);
-if (!result.ok) {
+
+function emit(result: unknown): void {
+  console.log(JSON.stringify(result, null, 2));
+}
+
+function checked(result: CompileResult): Extract<CompileResult, { ok: true }> {
+  if (result.ok) return result;
   for (const diagnostic of result.diagnostics) {
     console.error(
       `${diagnostic.file}:${diagnostic.line}:${diagnostic.column} ${diagnostic.code} ${diagnostic.message}`,
@@ -14,4 +26,79 @@ if (!result.ok) {
   }
   Deno.exit(1);
 }
-console.log(JSON.stringify(result.plan, null, 2));
+
+if (
+  (source === "--collections" || source === "--artifact") && option &&
+  (extra.length === 0 ||
+    (source === "--artifact" && value && extra.length === 1))
+) {
+  const fieldLock = value ? await readLock(value) : undefined;
+  const { plan, collections, source: authoringSource, verbInputs } = checked(
+    compilePattern(option, fieldLock),
+  );
+  const title = extra[0]?.trim();
+  if (extra.length && (!title || title.length > 128)) {
+    throw new Error("Use a display title of 1 to 128 characters");
+  }
+  emit(
+    source === "--collections" ? collections : {
+      plan,
+      collections,
+      fieldLock,
+      source: authoringSource,
+      ...(title ? { display: { title, verbs: verbInputs } } : {}),
+    },
+  );
+} else if (
+  source === "--lock-declarations" && option && value && !extra.length
+) {
+  const lock = await readLock(value);
+  const { plan } = checked(
+    compilePattern(option, { ...lock, declarations: undefined }),
+  );
+  emit(await lockDeclarations(plan, lock));
+} else if (
+  source === "--migrate-rows" && option && value && extra.length === 2
+) {
+  const [snapshot, defaults] = extra;
+  emit(migrateLockedRows(
+    await readLock(option),
+    await readLock(value),
+    JSON.parse(await Deno.readTextFile(snapshot)),
+    JSON.parse(await Deno.readTextFile(defaults)),
+  ));
+} else if (
+  source === "--rename-field" && option && value && extra.length === 2
+) {
+  const [from, to] = extra;
+  emit(
+    await evolveFieldLock(await readLock(option), [{
+      kind: "rename",
+      relation: value,
+      from,
+      to,
+    }]),
+  );
+} else {
+  if (
+    !source || extra.length ||
+    (option !== undefined &&
+      (!value || !["--field-lock", "--create-lock"].includes(option)))
+  ) {
+    console.error(
+      "Usage: compile SOURCE.ts [--field-lock FILE | --create-lock LINEAGE]\n" +
+        "       compile --collections|--artifact SOURCE.ts [FIELD_LOCK [TITLE]]\n" +
+        "       compile --rename-field LOCK RELATION FROM TO\n" +
+        "       compile --lock-declarations SOURCE.ts LOCK\n" +
+        "       compile --migrate-rows OLD_LOCK NEW_LOCK SNAPSHOT DEFAULTS",
+    );
+    Deno.exit(2);
+  }
+  const lock = option === "--field-lock" ? await readLock(value) : undefined;
+  const result = checked(compilePattern(source, lock));
+  emit(
+    option === "--create-lock"
+      ? await createFieldLock(result.plan, value)
+      : result.plan,
+  );
+}

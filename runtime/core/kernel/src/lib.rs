@@ -29,7 +29,7 @@ pub type Confidentiality = Vec<Clause>;
 
 /// Integrity witnesses supported by the current kernel.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntegrityAtom {
     PolicyCertified {
         policy_id: String,

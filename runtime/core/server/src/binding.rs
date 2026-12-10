@@ -50,7 +50,7 @@ pub(crate) struct Binding {
     workload: String,
     export: String,
     // Source lock ID, consumer lock ID and current source projection key.
-    fields: Vec<(u32, u32, String)>,
+    fields: Vec<(u32, u32, String, String)>,
     grants: PathBuf,
     consumer: String,
     name: String,
@@ -112,7 +112,7 @@ impl Spec {
             {
                 return Err("Incompatible consumer field".into());
             }
-            fields.push((*source_id, input.id, (*name).clone()));
+            fields.push((*source_id, input.id, (*name).clone(), input.kind.clone()));
         }
         Ok(Binding {
             source,
@@ -127,6 +127,10 @@ impl Spec {
         })
     }
 }
+
+/// A predicate and projection over consumer field IDs in the installed export.
+#[derive(Clone, serde::Serialize, Deserialize)]
+pub(crate) struct Selection(pub(crate) u32, pub(crate) Value, pub(crate) Vec<u32>);
 
 impl Binding {
     fn allowed(&self, viewer: &str, peer: Option<&str>) -> Result<bool> {
@@ -147,22 +151,60 @@ impl Binding {
                 && self
                     .fields
                     .iter()
-                    .all(|(id, _, name)| g.fields.get(id) == Some(name))
+                    .all(|(id, _, name, _)| g.fields.get(id) == Some(name))
         }))
     }
 
-    pub(super) fn read_for(&self, viewer: &str, peer: Option<&str>) -> Result<Value> {
-        self.source.with(|db|{
-            if !self.allowed(viewer,peer)?{return Err(Failure::new(403,"Source refused the bound read"));}
-            let (generation,position,rows)=db.public_export(&self.workload,&self.export,viewer)?;
-            let mapped=rows.as_array().ok_or_else(||Failure::new(500,"Invalid exported rows"))?.iter().map(|row|{
-                let mut output=serde_json::Map::new();
-                for (_,id,name) in &self.fields {
-                    output.insert(id.to_string(),row.get(name).cloned().ok_or_else(||Failure::new(500,"Missing exported field"))?);
+    pub(super) fn read_for(
+        &self,
+        viewer: &str,
+        peer: Option<&str>,
+        selection: Option<&Selection>,
+        measure: bool,
+    ) -> Result<Value> {
+        self.source.with(|db| {
+            let check_grant = || {
+                if self.allowed(viewer, peer)? { Ok(()) }
+                else { Err(Failure::new(403, "Source refused the bound read")) }
+            };
+            check_grant()?;
+            let mut projected = self.fields.iter().collect::<Vec<_>>();
+            let mut predicate = None;
+            if let Some(Selection(key, value, columns)) = selection {
+                let ids: BTreeSet<_> = columns.iter().copied().collect();
+                let field = self.fields.iter().find(|(_, id, _, _)| id == key);
+                projected.retain(|(_, id, _, _)| ids.contains(id));
+                if ids.is_empty() || ids.len() != columns.len() || projected.len() != ids.len() {
+                    return Err(Failure::new(400, "Invalid bound projection"));
                 }
-                Ok(Value::Object(output))
-            }).collect::<Result<Vec<_>>>()?;
-            Ok(json!({"kind":"rows","source":self.source_name,"generation":generation,"position":position,"rows":mapped}))
+                let (_, _, name, kind) =
+                    field.ok_or_else(|| Failure::new(400, "Invalid bound predicate"))?;
+                let valid = match kind.as_str() {
+                    "integer" => value.as_i64().is_some_and(|n| n.unsigned_abs() < (1_u64 << 53)),
+                    "boolean" => value.is_boolean(),
+                    "string" => value.as_str().is_some_and(|v| v.len() <= 1024),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Failure::new(400, "Invalid bound predicate value"));
+                }
+                predicate = Some((name,value));
+            }
+            let (generation, position, data) = db.public_export(&self.workload,&self.export,viewer,measure)?;
+            let rows = data.as_array().ok_or_else(|| Failure::new(500,"Invalid exported rows"))?;
+            let mut mapped = Vec::new();
+            for row in rows {
+                if predicate.is_some_and(|(name, value)| row.get(name) != Some(value)) { continue; }
+                let mut output = serde_json::Map::new();
+                for (_, id, name, _) in &projected {
+                    let value = row.get(name).ok_or_else(|| Failure::new(500,"Missing exported field"))?;
+                    output.insert(id.to_string(), value.clone());
+                }
+                mapped.push(output);
+            }
+            check_grant()?;
+            Ok(json!({"kind":"rows","source":self.source_name,"generation":generation,"position":position,
+                "rows":mapped,"label":commonfabric_core_kernel::Label::default()}))
         })
     }
 }
@@ -182,7 +224,7 @@ pub(crate) async fn read(
         .cloned()
         .ok_or_else(|| Failure::new(404, "Unavailable binding"))?;
     Ok(Json(
-        tokio::task::spawn_blocking(move || binding.read_for(&viewer.id, None))
+        tokio::task::spawn_blocking(move || binding.read_for(&viewer.id, None, None, false))
             .await
             .map_err(Failure::internal)??,
     ))

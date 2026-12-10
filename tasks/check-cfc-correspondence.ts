@@ -8,7 +8,7 @@
  * what this public repository commits of it is the spec snapshot at
  * `runtime/runner/src/cfc/kernel/spec-snapshot.json`: the specs commit,
  * every section number, and one hash per pseudocode function. Against that
- * snapshot, and against the manifest beside it, this holds four things:
+ * snapshot, and against the manifest beside it, this holds six things:
  *
  * 1. **The manifest matches the snapshot.** Every manifest row names a
  *    function the snapshot defines in the section the row says, and every
@@ -35,6 +35,11 @@
  * 5. **A `missing` row's runtime symbols are there.** Every symbol a row's
  *    `decidedToday` names is declared at the top level of the file it
  *    names, so a function that moves takes its row with it.
+ *
+ * 6. **Rust kernel decisions have pinned headers and confined imports.**
+ *    Public functions under `runtime/core/kernel/src/decisions/` name the
+ *    same functions and digests as the snapshot. Those modules may import
+ *    the kernel's label data types and use the Rust prelude.
  *
  * What it does not check: that a kernel function's body matches its block,
  * which is equivalence the hash makes reviewable and review decides; that a
@@ -515,29 +520,38 @@ function kernelFileFindings(
   return findings;
 }
 
-/**
- * Every finding over `input`. Pure: all reading happens in `gatherInput`.
- */
+/** Check pinned exports and the narrow lexical dependency boundary of Rust decisions. */
 function rustDecisionFindings(
   files: readonly SourceFile[],
   byKey: ReadonlyMap<string, SpecHeader>,
 ): Finding[] {
   const findings: Finding[] = [];
+  const dataType =
+    "(?:Atom|Clause|Confidentiality|IntegrityAtom|Label|Principal)";
+  const dataImport = new RegExp(
+    String
+      .raw`^use super::(?:${dataType}|\{\s*${dataType}(?:,\s*${dataType})*,?\s*\});$`,
+  );
   for (const file of files) {
     const lines = file.text.split("\n");
     let doc: string[] = [];
-    for (const [offset, line] of lines.entries()) {
+    for (const [offset, raw] of lines.entries()) {
+      const line = raw.trimStart();
       if (line.startsWith("///")) {
         doc.push(line.slice(3).trim());
         continue;
       }
+      const code = line.split("//", 1)[0].trimEnd();
       if (
-        line.startsWith("use ") && !/^use (?:std|super|crate|self)::/.test(line)
+        /^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\b/.test(code)
+          ? !dataImport.test(code)
+          : /\b(?:std|crate)\s*::/.test(code)
       ) {
         findings.push({
           file: file.path,
           line: offset + 1,
-          message: "A Rust kernel decision imports outside the kernel",
+          message:
+            "A Rust kernel decision reaches outside its allowed data types",
         });
       }
       const declaration = /^pub(?:\([^)]+\))? (?:const )?fn (\w+)/.exec(line);
@@ -566,6 +580,7 @@ function rustDecisionFindings(
   return findings;
 }
 
+/** Every finding over `input`. Pure: all reading happens in `gatherInput`. */
 export function collectFindings(input: CheckInput): Finding[] {
   const findings: Finding[] = [];
   const byKey = new Map(

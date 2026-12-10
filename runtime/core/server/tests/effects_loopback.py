@@ -241,7 +241,7 @@ def crash_restore(binary, root, idempotent):
         with host(binary, db, server, idempotent=idempotent) as (port, process):
             _, cookie = actor(port)
             retry = str(uuid.uuid4())
-            backup(db, snapshot)
+            backup(db, snapshot, binary=binary)
             queued = enqueue(port, cookie, "held", event_id=retry)["id"]
             with dispatch(port, cookie, queued) as reply:
                 assert b"first" in first_frame(reply)
@@ -250,7 +250,7 @@ def crash_restore(binary, root, idempotent):
                 process.kill()
                 process.wait(timeout=5)
         server.release.set()
-        restore(snapshot, db)
+        restore(snapshot, db, binary=binary)
         with host(binary, db, server, port=port, idempotent=idempotent) as (port, _):
             assert enqueue(port, cookie, "held", event_id=retry)["id"] == queued
             with dispatch(port, cookie, queued) as reply:
@@ -263,7 +263,7 @@ def crash_restore(binary, root, idempotent):
                 assert server.calls.empty()
                 assert action(port, effect_path(queued), cookie) == {"kind":"unknown","text":None}
             assert len(server.received) == 1
-        restore(snapshot, db)
+        restore(snapshot, db, binary=binary)
         with host(binary, db, server, port=port, idempotent=idempotent) as (port, _):
             kind = "text" if idempotent else "unknown"
             assert action(port, effect_path(queued), cookie)["kind"] == kind

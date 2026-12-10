@@ -5,10 +5,10 @@ import type { Principal, Statement } from "./authoring.ts";
 /** Integer validated by the prototype row engine at the storage boundary. */
 export type Integer = number;
 
-/** Reads the existing opaque wire key of a verified local statement. */
+/** Reads the existing opaque wire key of a local relation row. */
 export declare function rowKey(row: object): string;
 
-/** Compares two existing statement keys in the prototype's stable row order. */
+/** Compares the keys of two local relation rows in the prototype's stable row order. */
 export declare function compareRowKeys(
   left: object,
   right: object,
@@ -54,3 +54,6 @@ export declare function countBy<Row extends object, Field extends keyof Row>(
   rows: readonly Row[],
   field: Field,
 ): { key: Row[Field]; count: Integer }[];
+
+/** An existing same-relation wire link. The empty string denotes no parent. */
+export type LocalRowLink = string;

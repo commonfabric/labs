@@ -279,3 +279,20 @@ fn refused_and_missing_rows_have_the_same_observation_without_reading_payload() 
         Disclosure::Visible("visible")
     );
 }
+
+#[test]
+fn decoding_an_integrity_witness_refuses_unknown_fields() {
+    use commonfabric_core_kernel::IntegrityAtom;
+    let missing = r#"{"authored_by":{"sender":"ada"}}"#;
+    assert_eq!(
+        serde_json::from_str::<IntegrityAtom>(missing).unwrap(),
+        IntegrityAtom::AuthoredBy {
+            sender: "ada".into(),
+            message_id: None
+        },
+    );
+    let misspelled = r#"{"authored_by":{"sender":"ada","message_i_d":"wrong"}}"#;
+    assert!(serde_json::from_str::<IntegrityAtom>(misspelled).is_err());
+    let unknown = r#"{"policy_certified":{"policy_id":"local","scope":"wider"}}"#;
+    assert!(serde_json::from_str::<IntegrityAtom>(unknown).is_err());
+}

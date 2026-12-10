@@ -300,8 +300,11 @@ it. The procedure still applies; what changes is who completes which step.
   import rule.
 - A public decision under `runtime/core/kernel/src/decisions/` without a
   matching `@spec` header and pseudocode digest in the same snapshot. The Rust
-  function uses the specification name in snake case. The Rust kernel and
-  persistent label sources count toward the shared marker budget.
+  function uses the specification name in snake case. Those decision modules
+  may import the kernel's label data types and use Rust prelude operations.
+  Standard-library and host imports fail the lexical gate. Body equivalence
+  and purity still rely on review. The Rust kernel and persistent label
+  sources count toward the shared marker budget.
 
 - A row marked `missing` whose `decidedToday` names a symbol the file it
   names does not declare at top level, or a file that does not exist. The

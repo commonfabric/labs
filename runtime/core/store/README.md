@@ -32,3 +32,36 @@ portable IR session compartment has independent in-memory values and revisions.
 The caller authorizes writes before supplying their contents. Cross-scope writes
 involving confidential labels remain subject to the rulings listed in
 [Labels and policy](../../../docs/specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+
+## Collection occurrences and owned state
+
+The native collection store assigns each occurrence a distinct identity and
+keeps its order in an index. Moving an occurrence keeps its identity. Multiple
+occurrences and registered explicit references can keep the same row alive. Row-
+and occurrence-owned state is allocated on first write and collected with its
+respective owner. These operations use the caller's transaction and accept
+identifiers and state scope from the trusted host. Redirected columns,
+source-level derivation of stable stateful element keys, and production label
+checks on references remain open.
+
+The native grouped-read primitive groups authorized instance references by
+installed plan and restores collection order, including repeated occurrences. A
+test sends 50 distinct instances in three batches and 500 distinct instances in
+five batches. Interface binding, late-installed plan selection, and fallback
+display still need host integration.
+
+FabriChat uses compiler-produced collection metadata for append sequencing and
+ordered message reads. Its plan digest remains the same. The server validates
+the descriptor against the executable plan. First open with a new layout
+backfills existing rows in a transaction. Later opens use the stored layout. A
+reply can refer only to a root in the same room. This thread edge does not give
+a reply ownership over its root.
+
+A native test with 120 and 10,000 pre-existing messages measures 16 SQLite VM
+steps to read the indexed append maximum at both sizes. The same SQL read
+returns a 50-message test window in 767 VM steps at each size, with exact
+reference-view parity. The installed room plan serves its full message list.
+Cold-open latency, production parking, durable settlement, detached thread
+delivery, and per-user subpattern state on the installed room remain open. The
+index joins the existing row table for payloads. The row-embedded layout and its
+single-scan gate remain open.

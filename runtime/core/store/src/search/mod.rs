@@ -151,6 +151,7 @@ pub fn remove(transaction: &Transaction<'_>, key: &str) -> rusqlite::Result<()> 
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Query {
     terms: Vec<String>,
     prefix: Option<String>,
@@ -327,6 +328,7 @@ pub struct Window {
     limit: usize,
     revision: Option<BTreeMap<u32, i64>>,
     rows: Vec<Hit>,
+    discarded_output: bool,
 }
 
 impl Window {
@@ -338,6 +340,7 @@ impl Window {
             limit,
             revision: None,
             rows: Vec::new(),
+            discarded_output: false,
         }
     }
 
@@ -346,6 +349,7 @@ impl Window {
         if allowed != self.allowed {
             self.allowed = allowed;
             self.revision = None;
+            self.discarded_output |= !self.rows.is_empty();
             self.rows.clear();
         }
     }
@@ -370,7 +374,7 @@ impl Window {
         }
         let rows = ranks(&tx, &self.allowed, &self.query, self.any, self.limit)?;
         tx.commit()?;
-        let changed = rows != self.rows;
+        let changed = std::mem::take(&mut self.discarded_output) || rows != self.rows;
         self.rows = rows;
         self.revision = Some(revisions);
         Ok(changed)

@@ -31,13 +31,20 @@ function invoke(core, operation, input) {
   }
 }
 
+async function loadCore() {
+  const response = await fetchAsset("./core.wasm");
+  if (response.headers.get("Content-Type") === "application/wasm") {
+    return (await WebAssembly.instantiateStreaming(response)).instance.exports;
+  }
+  return (await WebAssembly.instantiate(await response.arrayBuffer())).instance
+    .exports;
+}
+
 async function loadEngine() {
-  const [wasm, plan] = await Promise.all([
-    fetchAsset("./core.wasm").then((response) => response.arrayBuffer()),
+  const [core, plan] = await Promise.all([
+    loadCore(),
     fetchAsset("./plans/lunch_poll.json").then((response) => response.text()),
   ]);
-  const { instance } = await WebAssembly.instantiate(wasm);
-  const core = instance.exports;
   const installed = invoke(core, core.install, plan);
   if (!installed.ok || installed.allRowsVisible !== true) {
     throw new Error("Lunch Poll plan does not support public prediction");

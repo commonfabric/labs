@@ -29,12 +29,12 @@ def check(binary):
             db.execute("INSERT INTO crr_view_grant VALUES('room','grant','bea','ada',0)")
             db.execute("INSERT INTO crr_label_position VALUES('room',1,1)")
         with running_server(binary, primary):
-            backup(primary, snapshot)
+            backup(primary, snapshot, binary=binary)
         with connect(primary, "rw") as db, db:
             db.execute("UPDATE crr_view_grant SET revoked=1")
             db.execute("UPDATE crr_label_position SET grant=2")
         try:
-            restore(snapshot, primary)
+            restore(snapshot, primary, binary=binary)
             raise AssertionError("restore accepted primary metadata ahead of the journal")
         except ValueError as failure:
             assert "does not match its latest durable checkpoint" in str(failure)
@@ -51,7 +51,7 @@ def check(binary):
 
         with connect(primary, "ro") as before:
             generation = metadata(before)[1]
-        restore(snapshot, primary)
+        restore(snapshot, primary, binary=binary)
         with connect(primary, "ro") as restored:
             assert metadata(restored)[1] == generation + 1
             assert restored.execute("SELECT policy,grant FROM crr_label_position").fetchone() == (1, 2)

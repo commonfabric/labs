@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Installing a fifth authored pattern after startup](development/2026-12-10-compiled-row-live-install.md) — 2026-12-10, hot installation, generated forms, offline schema upgrade and native backup verification.
+- [The first screen, its source and a carry rehearsal](development/2026-12-10-compiled-row-first-screen-and-carry.md) — 2026-12-10, live compiler input, vector results and explicit public carry on copies.
 - [Four authored workloads across independently stored spaces](development/2026-12-10-compiled-row-authored-spaces.md) — 2026-12-10, compiler compatibility, contention, authenticated peer reads and the vector storage choice.
 - [Durable identities and the first indexed Topics window](development/2026-12-10-compiled-row-ingress-and-windows.md) — 2026-12-10, crash boundaries, restore reconciliation and window work at three board sizes.
 - [Sharing the Lunch Poll tally across readers](development/2026-12-10-compiled-row-shared-reads.md) — 2026-12-10, evaluator and SQLite counts, actor boundaries, and matched local browser results.

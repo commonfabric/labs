@@ -9,9 +9,22 @@ pub(super) struct EventSource<'a> {
     pub tx: &'a Transaction<'a>,
     pub workload: &'a str,
     pub scope: &'a str,
+    pub layouts: &'a BTreeMap<String, super::collection_layout::Layout>,
 }
 
 impl RowSource for EventSource<'_> {
+    fn max_integer(&self, relation: &str, field: &str) -> Result<Option<i64>, String> {
+        super::collection_layout::max_integer(
+            self.tx,
+            self.workload,
+            self.scope,
+            relation,
+            field,
+            self.layouts,
+        )
+        .map_err(|error| error.to_string())
+    }
+
     fn seek(&self, relation: &str, key: &str) -> Result<Option<Map<String, Value>>, String> {
         let mut stmt = self
             .tx

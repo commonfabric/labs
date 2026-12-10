@@ -330,3 +330,219 @@ fn two_secret_worlds_have_the_same_public_observations_with_the_pinned_kernel() 
             .all(|world| world.fuel.label == vec![owner.to_vec()])
     );
 }
+
+#[test]
+fn a_callee_cannot_drop_its_branch_at_the_return_boundary() {
+    use commonfabric_core_ir::function::Program;
+    use commonfabric_core_verify::verify_program;
+
+    let dispatch = function(
+        vec![Type::Bool],
+        Type::Int,
+        vec![
+            instruction(
+                Type::Int,
+                Operation::Call {
+                    function: FunctionId(1),
+                    arguments: vec![ValueId(0)],
+                },
+            ),
+            instruction(Type::Int, Operation::Constant(Value::Int(17))),
+        ],
+        Exit::Return(ValueId(2)),
+    );
+    let make_arm = |n| {
+        Box::new(Arm {
+            arguments: vec![],
+            body: Block {
+                parameters: vec![],
+                instructions: vec![instruction(Type::Int, Operation::Constant(Value::Int(n)))],
+                exit: Exit::Return(ValueId(0)),
+            },
+        })
+    };
+    let choose = function(
+        vec![Type::Bool],
+        Type::Int,
+        vec![instruction(
+            Type::Int,
+            Operation::If {
+                condition: ValueId(0),
+                yes: make_arm(1),
+                no: make_arm(2),
+            },
+        )],
+        Exit::Return(ValueId(1)),
+    );
+    let program = Program {
+        functions: vec![dispatch, choose],
+    };
+    let verified = verify_program(&program)
+        .unwrap()
+        .entry(FunctionId(0))
+        .unwrap();
+    for value in [true, false] {
+        let observed = interpret(
+            &verified,
+            &[labeled(Value::Bool(value), 1)],
+            100,
+            &TestLabels,
+        )
+        .unwrap();
+        assert_eq!(observed.result, Ok(labeled(Value::Int(17), 1)));
+        assert_eq!(
+            observed.fuel,
+            Labeled {
+                value: 10,
+                label: 1
+            }
+        );
+    }
+}
+
+#[test]
+fn direct_recursion_faults_by_verified_fuel_and_depth_limits() {
+    use commonfabric_core_ir::function::Program;
+    use commonfabric_core_verify::verify_program;
+
+    let recurse = function(
+        vec![],
+        Type::Unit,
+        vec![instruction(
+            Type::Unit,
+            Operation::Call {
+                function: FunctionId(0),
+                arguments: vec![],
+            },
+        )],
+        Exit::Return(ValueId(0)),
+    );
+    let program = Program {
+        functions: vec![recurse],
+    };
+    let verified = verify_program(&program)
+        .unwrap()
+        .entry(FunctionId(0))
+        .unwrap();
+    let exhausted = interpret(&verified, &[], 4, &TestLabels).unwrap();
+    assert_eq!(
+        exhausted.result,
+        Err(Labeled {
+            value: RunFault::FuelExhausted,
+            label: 0
+        })
+    );
+    assert_eq!(exhausted.fuel.value, 4);
+    let depth = interpret(&verified, &[], 10_000, &TestLabels).unwrap();
+    assert_eq!(
+        depth.result,
+        Err(Labeled {
+            value: RunFault::CallDepth,
+            label: 0
+        })
+    );
+    assert_eq!(depth.fuel.value, ((MAX_CALL_DEPTH + 1) * 3) as u64);
+}
+
+#[test]
+fn loops_rebind_typed_values_and_keep_the_termination_label() {
+    let body = Block {
+        parameters: vec![Type::Int],
+        instructions: vec![
+            instruction(Type::Int, Operation::Constant(Value::Int(0))),
+            instruction(
+                Type::Bool,
+                Operation::IntCompare(Comparison::Greater, ValueId(0), ValueId(1)),
+            ),
+            instruction(
+                Type::Int,
+                Operation::If {
+                    condition: ValueId(2),
+                    yes: Box::new(Arm {
+                        arguments: vec![ValueId(0)],
+                        body: Block {
+                            parameters: vec![Type::Int],
+                            instructions: vec![
+                                instruction(Type::Int, Operation::Constant(Value::Int(1))),
+                                instruction(
+                                    Type::Int,
+                                    Operation::IntArithmetic(
+                                        Arithmetic::Subtract,
+                                        ValueId(0),
+                                        ValueId(1),
+                                    ),
+                                ),
+                            ],
+                            exit: Exit::Continue(vec![ValueId(2)]),
+                        },
+                    }),
+                    no: Box::new(Arm {
+                        arguments: vec![ValueId(0)],
+                        body: Block {
+                            parameters: vec![Type::Int],
+                            instructions: vec![],
+                            exit: Exit::Break(ValueId(0)),
+                        },
+                    }),
+                },
+            ),
+        ],
+        exit: Exit::Break(ValueId(3)),
+    };
+    let body = function(
+        vec![Type::Int],
+        Type::Int,
+        vec![
+            instruction(
+                Type::Int,
+                Operation::Loop {
+                    initial: vec![ValueId(0)],
+                    body: Box::new(body),
+                },
+            ),
+            instruction(Type::Int, Operation::Constant(Value::Int(42))),
+        ],
+        Exit::Return(ValueId(2)),
+    );
+    let early = run(&body, &[labeled(Value::Int(0), 1)], 1000);
+    let late = run(&body, &[labeled(Value::Int(3), 1)], 1000);
+    assert_eq!(early.result, Ok(labeled(Value::Int(42), 1)));
+    assert_eq!(late.result, early.result);
+    assert!(late.fuel.value > early.fuel.value);
+    assert_eq!(late.fuel.label, 1);
+    let exhausted = run(&body, &[labeled(Value::Int(3), 1)], 32);
+    assert_eq!(
+        exhausted.result,
+        Err(Labeled {
+            value: RunFault::FuelExhausted,
+            label: 1
+        })
+    );
+}
+
+#[test]
+fn an_unconditional_loop_still_charges_each_iteration() {
+    let infinite = function(
+        vec![],
+        Type::Unit,
+        vec![instruction(
+            Type::Unit,
+            Operation::Loop {
+                initial: vec![],
+                body: Box::new(Block {
+                    parameters: vec![],
+                    instructions: vec![],
+                    exit: Exit::Continue(vec![]),
+                }),
+            },
+        )],
+        Exit::Return(ValueId(0)),
+    );
+    assert_eq!(
+        run(&infinite, &[], 153).result,
+        Err(Labeled {
+            value: RunFault::FuelExhausted,
+            label: 0
+        })
+    );
+}

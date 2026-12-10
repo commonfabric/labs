@@ -1,0 +1,156 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/home",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "88f860909c5c8953316cec43c7bba96f824deb72775411d4e6d93b9785733d46",
+      "name": "activations",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "94c7ce56de1356d8811963a4a2fa488d0f931feae68097329e4059d233bbeca8",
+          "name": "roomId",
+          "storage": "roomId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "e2ab1c286d8c21f291449b82757be5b05b5e6119778e7dba97bb7a32879a9e10",
+      "name": "privateRooms",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "e61d8d20756e6dd22c0b5672ea8daeccb8db41e8a676771fe067d133cdbdc2aa",
+          "name": "id",
+          "storage": "id",
+          "type": "string"
+        },
+        {
+          "id": "31291b67548c52d8a060e0ec0a27190ce23cc41ba7aa012b61e1bad8b5d27eb7",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "dba5d050d580ef9d692a29faf098a2cf85f5de807135b6f5051d5a0b098e423a",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "7e036390fe8126f15c5e4924d1d9985aa34f7a701c3bafedde23f613c0068199",
+      "name": "profiles",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "eb743389218fa30d59a8752c1fc2aec68f97d1637598084eebe7603c7992cc35",
+          "name": "bio",
+          "storage": "bio",
+          "type": "string"
+        },
+        {
+          "id": "8593c8ff4c3b90dff4e30279aca287089ede04101ad5ba34402bbd9f7060d36a",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "f40090b90066f2801df3ab7a443842f0cee5a46c3fe3ff5808fbda71e7e588ed",
+      "name": "rooms",
+      "write": "owner",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e62a2238cd9ef5b49242f3664756c5fcb0903974c65a05fd8ad9d308cd9d65bc",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "0cf4bd2aa370a9e395ba9d6d7f834399f1585fdb98c5db843003b01d2715d241",
+      "path": [
+        "output",
+        "activeRoom"
+      ]
+    },
+    {
+      "id": "fc8facf91bf29928b1d695307519c35f06f4259216e244564c9e680601a99c8e",
+      "path": [
+        "output",
+        "privateRooms"
+      ]
+    },
+    {
+      "id": "fade68b8d9e46bb96ac82fe89af0ced7fb17e75de1baf6f07b93e2c42245c8b4",
+      "path": [
+        "output",
+        "profile"
+      ]
+    },
+    {
+      "id": "87d954d99d34f7ec93f5d389ca535e1f873180e4271f2edee3d99bd4dfad056d",
+      "path": [
+        "output",
+        "rooms"
+      ]
+    },
+    {
+      "id": "b88db1b906d91a4f710bd17e47fa7024ce278e32921b51fd74894fb84db752f3",
+      "path": [
+        "verb",
+        "activateRoom"
+      ]
+    },
+    {
+      "id": "2b06cf7949c6842c667d9637c6cf1497843ea980b158adc22a143d4623ed3390",
+      "path": [
+        "verb",
+        "addRoom"
+      ]
+    },
+    {
+      "id": "52e7f8469f3538640cd2641ee7edb69d2a604bcca399abfd599d2465549e8db0",
+      "path": [
+        "verb",
+        "editProfile"
+      ]
+    },
+    {
+      "id": "233d2247caa7f5b0a765ba093096e89f3fd48e0b32b39675b2d1e97540b3e736",
+      "path": [
+        "write",
+        "activateRoom",
+        "activations"
+      ]
+    },
+    {
+      "id": "82daeb0a2c6e111c023329228936403beae7d199e133a040d5ea89fd7d9fb4c2",
+      "path": [
+        "write",
+        "addRoom",
+        "privateRooms"
+      ]
+    },
+    {
+      "id": "dd5362aba23590f0ac2ed0fa9b803ca9d0c9403055324428f2377333100385ac",
+      "path": [
+        "write",
+        "editProfile",
+        "profiles"
+      ]
+    }
+  ]
+}

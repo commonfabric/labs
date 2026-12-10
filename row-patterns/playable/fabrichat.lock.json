@@ -1,0 +1,78 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/fabrichat",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "7bc161ed3b1a84915c56f70a9546b0c530e207a5f5cb4ec2c739af96c50f00fb",
+      "name": "messages",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "606c60a97db9a20174ac3dc2800288cbe676ca138936cbc56e9e03ac77cb2272",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "ed509aef8fc17be7dd3c1ef64a6cb75c30b24007dde5f926574eb43e885f0eb6",
+          "name": "replyTo",
+          "storage": "replyTo",
+          "type": "string"
+        },
+        {
+          "id": "3f7d44a14edf033849c029554e31215ea7bcf3dece823a6740acd3eebaa0dba3",
+          "name": "sequence",
+          "storage": "sequence",
+          "type": "integer"
+        },
+        {
+          "id": "4181784e7c7d764bab0ebb8fffaf75d03b8e2813b761164e2e321254b64eed7a",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "2fa185cf0496f1622bc69162e49e297c870eb51c598461fdf1097fcaf57a1c77",
+      "path": [
+        "output",
+        "messages"
+      ]
+    },
+    {
+      "id": "611e85b9e364088da7e4039eb87561c78f116f7bd130c5c1dfbb782d5936dd55",
+      "path": [
+        "verb",
+        "reply"
+      ]
+    },
+    {
+      "id": "b19b3d028b49ed3c577dbbc741e7282b5687f69f52425f1fd46599aea7e765b6",
+      "path": [
+        "verb",
+        "send"
+      ]
+    },
+    {
+      "id": "9a9528caf3b73a09532cf6113f8803e670727d23a7b75ea7c80e5314c03b658b",
+      "path": [
+        "write",
+        "reply",
+        "messages"
+      ]
+    },
+    {
+      "id": "301d55259b3a1fd73f6189274c1526597d078609d2a2543a637d50e550b8d0cf",
+      "path": [
+        "write",
+        "send",
+        "messages"
+      ]
+    }
+  ]
+}

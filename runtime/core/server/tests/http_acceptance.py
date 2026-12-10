@@ -2,10 +2,13 @@
 
 import argparse
 import concurrent.futures
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import hashlib
+import html
 import http.client
 import json
 from pathlib import Path
+import re
 import selectors
 import subprocess
 import tempfile
@@ -14,9 +17,9 @@ import uuid
 
 
 @contextmanager
-def running_process(binary, database, port=0):
+def running_process(binary, database, port=0, *, stderr=None):
     with subprocess.Popen(
-        [binary, database, str(port)], stdout=subprocess.PIPE, text=True
+        [binary, database, str(port)], stdout=subprocess.PIPE, stderr=stderr, text=True
     ) as child:
         try:
             with selectors.DefaultSelector() as ready:
@@ -94,10 +97,29 @@ class Actor:
         return reply.get("view")
 
 
+def check_source(port):
+    root = Path(__file__).resolve().parents[4]
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+        for name in ("lunch_poll", "fabrichat", "topics", "home"):
+            client.request("GET", "/source/" + name)
+            with client.getresponse() as response:
+                assert response.status == 200
+                page = response.read().decode()
+            code = re.search(r'<pre[^>]*><code>(.*?)</code></pre>', page, re.S)
+            source = (root / "row-patterns/playable" / (name + ".ts")).read_text()
+            assert code and html.unescape(code[1]) == source
+            client.request("GET", "/plans/" + name + ".json")
+            with client.getresponse() as response:
+                assert response.status == 200
+                digest = hashlib.sha256(response.read()).hexdigest()
+            assert digest in page
+
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="compiled-row-http-") as scratch:
         database = Path(scratch, "rows.sqlite")
         with running_server(binary, database) as port:
+            check_source(port)
             call(port, "/api/view?workload=home", status=401)
             a, b = Actor(port), Actor(port)
             assert a.id != b.id

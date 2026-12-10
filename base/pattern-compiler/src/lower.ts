@@ -8,12 +8,12 @@ import {
   prototypeImport,
 } from "./authoring-modules.ts";
 
-type Scalar = string | number | boolean | null;
-type Expr = Scalar | Expr[] | { [field: string]: Expr };
+export type Scalar = string | number | boolean | null;
+export type Expr = Scalar | Expr[] | { [field: string]: Expr };
 type RowQuery = { $: "rows"; table: string; where?: Record<string, Expr> };
 type ScalarField = "string" | "boolean" | "integer";
 type Fields = Record<string, ScalarField>;
-type Table = {
+export type Table = {
   fields: Fields;
   write: "owner" | "writer" | "self" | "issuer";
   read: "issuer" | "self" | "all";
@@ -25,7 +25,7 @@ type Put = {
   fields: Record<string, Expr>;
   when?: Expr;
 };
-type Instruction =
+export type Instruction =
   | Put
   | { op: "delete"; table: string; key: Expr; when?: Expr }
   | { op: "require"; test: Expr }
@@ -94,11 +94,21 @@ function callback(node: ts.Expression): ts.ArrowFunction {
   return refuse(node, "Use an inline arrow function");
 }
 
+export interface InputDescriptor {
+  type: "string" | "integer" | "boolean" | "json";
+  required: boolean;
+}
+
 export class Lowering {
   #checker: ts.TypeChecker;
   #program: ts.Program;
   #tables: Record<string, Table> = {};
   #ownedValues = new Set<string>();
+  readonly verbInputs: Record<
+    string,
+    { args: Record<string, InputDescriptor> }
+  > = Object.create(null);
+  readonly rowLinks = new Map<string, string>();
   #helpers = new Map<ts.Symbol, ts.ArrowFunction>();
   #activeHelpers = new Set<ts.Symbol>();
   #usedHelpers = new Set<ts.Symbol>();
@@ -255,6 +265,36 @@ export class Lowering {
         }
         used.add(symbol);
         events.push([name, this.#handler(handler, value, bindings)]);
+        const input = this.#checker.getTypeAtLocation(handler.parameters[0]);
+        this.verbInputs[name] = {
+          args: Object.fromEntries(
+            this.#checker.getPropertiesOfType(input).map((field) => {
+              const required = !(field.flags & ts.SymbolFlags.Optional);
+              const type = this.#checker.getTypeOfSymbolAtLocation(
+                field,
+                handler.parameters[0],
+              );
+              const members = (type.isUnion() ? type.types : [type]).filter(
+                (member) =>
+                  required || !(member.flags & ts.TypeFlags.Undefined),
+              );
+              const all = (flag: ts.TypeFlags) =>
+                members.length > 0 &&
+                members.every((member) => (member.flags & flag) !== 0);
+              const kind: InputDescriptor["type"] = all(ts.TypeFlags.StringLike)
+                ? "string"
+                : all(ts.TypeFlags.BooleanLike)
+                ? "boolean"
+                : all(ts.TypeFlags.NumberLike)
+                ? "integer"
+                : "json";
+              return [field.getName(), {
+                type: kind,
+                required,
+              }];
+            }),
+          ),
+        };
       } else {
         view.push([name, this.#expr(value, bindings)]);
       }
@@ -395,9 +435,21 @@ export class Lowering {
         const kind = declaration.type.kind;
         const integer = ts.isTypeReferenceNode(declaration.type) &&
           this.#intrinsic(declaration.type.typeName, "Integer", prototype);
+        const rowLink = ts.isTypeReferenceNode(declaration.type) &&
+          this.#intrinsic(declaration.type.typeName, "LocalRowLink", prototype);
+        if (rowLink) {
+          const table = propertyName(member.name);
+          if (this.rowLinks.has(table)) {
+            return refuse(
+              declaration,
+              "This local relation supports one parent edge",
+            );
+          }
+          this.rowLinks.set(table, propertyName(declaration.name));
+        }
         if (
           kind !== ts.SyntaxKind.StringKeyword &&
-          kind !== ts.SyntaxKind.BooleanKeyword && !integer
+          kind !== ts.SyntaxKind.BooleanKeyword && !integer && !rowLink
         ) {
           return refuse(
             declaration.type,
@@ -408,7 +460,7 @@ export class Lowering {
           propertyName(declaration.name),
           integer
             ? "integer"
-            : kind === ts.SyntaxKind.StringKeyword
+            : kind === ts.SyntaxKind.StringKeyword || rowLink
             ? "string"
             : "boolean",
         ]);

@@ -1,11 +1,10 @@
 # Compiled row workload fixtures
 
-Cargo compiles the four
-[workload sources](../../../base/pattern-compiler/README.md) and embeds their
-plans in the server. The native evaluator verifies each plan with its existing
-SQLite digest. Initialization applies its embedded public synthetic seed through
-the evaluator. Home profile, room settings, and room chat instances are
-actor-scoped. Use synthetic values throughout this service, including
+Cargo compiles the four [workload sources](../../../row-patterns/playable/) and
+embeds their plans in the server. The native evaluator verifies each plan with
+its existing SQLite digest. Initialization applies its embedded public synthetic
+seed through the evaluator. Home profile, room settings, and room chat instances
+are actor-scoped. Use synthetic values throughout this service, including
 actor-scoped settings. Roles stand for local fixture grants. They do not
 establish real grants, clearance, or profile links.
 
@@ -99,3 +98,31 @@ These fixtures exercise plan execution and user-visible behavior on small
 synthetic stores. Qualification for the reference benchmarks requires the
 documented authorization, durability, sizes and endpoint conditions in
 [Module 01](../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md).
+
+## Matched offline storage comparison
+
+From the repository root, build the server and comparison runner, then pass a
+new output directory outside the checkout.
+
+```sh
+cargo build --locked --release --manifest-path runtime/core/Cargo.toml \
+  -p commonfabric-row-server -p commonfabric-core-floors --example matched-storage --bin commonfabric-row-server
+python3 runtime/core/workloads/run-matched-storage.py \
+  runtime/core/target/release/commonfabric-row-server \
+  runtime/core/target/release/examples/matched-storage /path/to/paired-results
+```
+
+The comparison opens disposable SQLite databases. Both arms replay the same
+compiled handlers with the same actor roles and identical SQLite WAL FULL and
+fullfsync settings. One arm stores rows with relation and key indexes and the
+other stores one encoded document per entity indexed only by ID. The runner
+checks event patches and every timed projection against a full recomputation. It
+also checks the refusal code for a reader's write and the absence of the
+author's private Home profile for observers. The Topics projection keeps its
+50-topic window while the seed grows from 100 to 10,000 topics. Add
+`--topics-pressure-size 50000` for a separate 50,000-topic run.
+
+The script writes paired raw samples, machine and build metadata, and a summary.
+Commit hooks count commits. The report leaves OS sync calls, stable media,
+complete CFC, host admission and journaling, cold parking, browser delivery, and
+the current-runtime control outside this comparison.
