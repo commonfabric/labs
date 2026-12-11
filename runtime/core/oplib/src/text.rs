@@ -32,6 +32,43 @@ pub enum Utf8Match {
     Suffix,
 }
 
+/// Splits well-formed source text without copying slices. An unpaired output
+/// code unit is represented by None so callers can reject a lossy conversion.
+pub fn utf8_split<E>(
+    value: &str,
+    separator: Option<&str>,
+    limit: usize,
+    mut append: impl FnMut(Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    match separator {
+        None if limit != 0 => append(Some(value))?,
+        None => {}
+        Some("") => {
+            let mut remaining = limit;
+            for (offset, scalar) in value.char_indices() {
+                if remaining == 0 {
+                    break;
+                }
+                let end = offset + scalar.len_utf8();
+                for _ in 0..scalar.len_utf16().min(remaining) {
+                    append((scalar.len_utf16() == 1).then_some(&value[offset..end]))?;
+                    remaining -= 1;
+                }
+            }
+        }
+        Some(separator) => {
+            let mut start = 0;
+            for _ in 0..limit {
+                let found = find(value.as_bytes(), separator.as_bytes(), start, false);
+                append(Some(&value[start..found.unwrap_or(value.len())]))?;
+                let Some(end) = found else { break };
+                start = end + separator.len();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Counts JavaScript code units without allocating a UTF-16 copy.
 #[inline(never)]
 pub fn utf8_length(value: &str) -> usize {

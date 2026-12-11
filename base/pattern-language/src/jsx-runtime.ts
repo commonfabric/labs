@@ -10,8 +10,12 @@ type NativeIntrinsic = {
 
 export declare namespace JSX {
   type Element = JSXElement;
-  interface IntrinsicElements extends Omit<NativeIntrinsic, "form"> {
+  interface IntrinsicElements
+    extends Omit<NativeIntrinsic, "form" | "textarea"> {
     form: NativeIntrinsic["form"] & { onSubmit?: () => void };
+    textarea: NativeIntrinsic["textarea"] & {
+      onInput?: (event: Event) => void;
+    };
   }
   type ElementType =
     | keyof IntrinsicElements

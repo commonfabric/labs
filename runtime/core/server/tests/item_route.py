@@ -185,8 +185,10 @@ def run(binary, snapshot):
             if not snapshot:
                 writer.event("topics", "file", {"title": "Captured archive topic", "body": "Archived source"})
                 with sqlite3.connect(database) as db:
-                    metadata = json.dumps({"authorName": "Archived member", "commentCount": 0})
-                    db.execute("INSERT INTO row_item_archive VALUES('topics',?,?,?)", ("[1]", metadata, metadata))
+                    metadata = {"authorName": "Archived member", "commentCount": 0}
+                    unprojected = {**metadata, "sourceOnly": "Unselected archive field"}
+                    db.execute("INSERT INTO row_item_archive VALUES('topics',?,?,?)",
+                               ("[1]", json.dumps(metadata), json.dumps(unprojected)))
                 number = 1
             else:
                 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
@@ -216,6 +218,7 @@ def run(binary, snapshot):
             assert current.pop("actor")["role"] == "reader"
             assert current == {"ok": True, "item": old["topic"], "stamp": old["stamp"]}
             assert "archive" in current["item"] and "canEdit" not in current["item"]
+            assert "sourceOnly" not in current["item"]["archive"]
             assert "authorship" not in current["item"]
             subprocess.run(
                 ["node", ROOT / "runtime/row-client/test/item-route.cjs"],

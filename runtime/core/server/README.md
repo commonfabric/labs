@@ -414,6 +414,12 @@ executable, startup catalog, browser shell, CSS, and JavaScript together.
 ./runtime/core/server/run-local.sh --package-release /srv/compiled/releases/2026-12-10.1
 ```
 
+The launcher uses npm to install the lockfile-pinned Binaryen tool for the eager
+WebAssembly module. Direct source builds can serve Cargo's module during
+development. A standalone release requires the fresh optimized module written by
+`runtime/core/optimize-wasm.sh`. The packager checks its source and output
+hashes before opening the release destination.
+
 Copy the complete directory to the host that will run that native target. Store
 the SQLite database and socket directories outside the release, so the operator
 can keep their paths stable across restarts. Set `CF_ROW_RELEASE` explicitly

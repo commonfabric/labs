@@ -114,6 +114,13 @@ def check(binary, browser=False):
             assert pager.view(NAMES[1])["windowPaging"]["shown"] == 2
             before = verify(viewer, NAMES[0], keys)
             assert before[0]["serviced"] >= before[1]["serviced"]
+            search = "/api/search?" + urlencode({"workload": NAMES[0], "query": "tool"})
+            hits = call(port, search, viewer.cookie)[0]["hits"]
+            assert {hit["key"] for hit in hits} == set(keys)
+            clocks = {key: record(viewer, NAMES[0], key)["serviced"] for key in keys}
+            assert all(hit["maintenance"] == {"lastActivityAt": clocks[hit["key"]]} for hit in hits)
+            other_search = "/api/search?" + urlencode({"workload": NAMES[1], "query": "tool"})
+            assert call(port, other_search, viewer.cookie)[0]["hits"] == []
             other = verify(viewer, NAMES[1], keys[:1])
             assert other[0]["title"] == "Independent"
             event = str(uuid4())

@@ -1419,3 +1419,41 @@ fn local_array_predicates_short_circuit_and_share_callback_fuel() {
         );
     }
 }
+
+#[test]
+fn delimited_text_checks_limits_surrogates_and_array_sources() {
+    let split = json!({"$":"stringSplit","value":{"$":"arg","name":"body"},
+        "separator":{"$":"arg","name":"delim"},"limit":{"$":"arg","name":"limit"}});
+    let join = json!({"$":"arrayJoin","source":split,"separator":"|"});
+    let input = |kind| json!({"shape":{"type":kind},"required":true});
+    let mut plan = json!({
+        "tables":{"rows":{"fields":{"body":"string"},"write":"writer"}},
+        "eventInputs":{"write":{"body":input("string"),"delim":input("string"),
+            "limit":input("integer")}},
+        "events":{"write":[{"op":"put","table":"rows","key":"row","fields":{"body":join}}]},
+        "view":{}
+    });
+    let run = |body: &str, delim, limit| {
+        let mut event = request("event", plan.clone(), json!({}), "ada", "writer");
+        event["event"] = json!("write");
+        event["id"] = json!("parse");
+        event["args"] = json!({"body":body,"delim":delim,"limit":limit});
+        evaluate(event)
+    };
+    assert_eq!(
+        run("🛶a🛶🛶", "🛶", -1)["patches"][0]["row"]["body"],
+        "|a||"
+    );
+    assert_eq!(
+        run("a,b", ",", 4_294_967_297i64)["patches"][0]["row"]["body"],
+        "a"
+    );
+    assert_eq!(run("🛶", "", 0)["patches"][0]["row"]["body"], "");
+    assert_eq!(run("", "", 90)["patches"][0]["row"]["body"], "");
+    for reply in [run("🛶", "", 1), run(&"x,".repeat(128), ",", 129)] {
+        assert_eq!(reply["error"]["code"], "invalid_value");
+        assert!(reply.get("patches").is_none());
+    }
+    plan["events"]["write"][0]["fields"]["body"]["source"] = json!({"$":"actor"});
+    assert!(CompiledPlan::compile(plan).is_err());
+}

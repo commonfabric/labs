@@ -1,0 +1,7 @@
+{
+  "name": "compiled-row-wasm-optimizer",
+  "private": true,
+  "dependencies": {
+    "binaryen": "123.0.0"
+  }
+}

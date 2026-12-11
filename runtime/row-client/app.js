@@ -199,7 +199,6 @@ const catalogNav = document.querySelector("#pattern-catalog");
 const addressSpace = document.querySelector("base[data-row-space]")?.dataset
   .rowSpace;
 const records = new Map();
-const drafts = new Map();
 let workload;
 let shellPath;
 let instance;
@@ -650,7 +649,6 @@ function subscribe(name, room, recovered = false) {
           subscription = undefined;
           actor = undefined;
           records.clear();
-          drafts.clear();
           disconnected(name, room, "Reconnecting…");
           clearTemplate();
           content.replaceChildren();
@@ -764,7 +762,11 @@ function predict(name, room, id, action, args, state) {
   });
 }
 
-function mutate(action, args, key, afterSave, attachmentDraft, afterRefusal) {
+function mutate(
+  action,
+  args,
+  { afterSave, attachmentDraft, afterRefusal, afterInput } = {},
+) {
   if (actor?.role !== "writer") return;
   const name = workload;
   const room = instance;
@@ -777,7 +779,6 @@ function mutate(action, args, key, afterSave, attachmentDraft, afterRefusal) {
     args,
     instance: room,
   };
-  const submitted = key ? JSON.stringify(drafts.get(key)) : undefined;
 
   async function send() {
     if (!state.fresh) return;
@@ -815,16 +816,16 @@ function mutate(action, args, key, afterSave, attachmentDraft, afterRefusal) {
     } catch (error) {
       state.pending = undefined;
       if (!error.refused) state.retry = send;
-      else afterRefusal?.();
+      else {
+        afterRefusal?.();
+        afterInput?.(false);
+      }
       if (isCurrent(name, room)) {
         if (state.retry) showRetry(state);
         else showNotice(error.message, true);
         render();
       }
       return;
-    }
-    if (key && submitted === JSON.stringify(drafts.get(key))) {
-      drafts.delete(key);
     }
     attachmentDraft?.clear();
     afterSave?.(receipt);
@@ -837,6 +838,7 @@ function mutate(action, args, key, afterSave, attachmentDraft, afterRefusal) {
       }
     } finally {
       state.pending = undefined;
+      afterInput?.(true);
       if (isCurrent(name, room)) render();
     }
   }
@@ -1438,7 +1440,10 @@ function sendSessionDraft(state, local, verb, transfer, reset) {
       return;
     }
     if (
-      !mutate(verb, { $session: draft }, undefined, reset, undefined, restore)
+      !mutate(verb, { $session: draft }, {
+        afterSave: reset,
+        afterRefusal: restore,
+      })
     ) {
       restore();
     }
@@ -1569,7 +1574,10 @@ function render() {
   mounted ??= installed.mount(
     content,
     installed.descriptor,
-    (verb, args, reset, attachments) => {
+    (verb, args, reset, attachments, inputSettled) => {
+      if (inputSettled) {
+        return mutate(verb, args, { afterInput: inputSettled });
+      }
       const transfers = installed.descriptor.sessionTransfers ?? {};
       if (Object.hasOwn(transfers, verb)) {
         sendSessionDraft(
@@ -1593,22 +1601,25 @@ function render() {
       const scope = itemScope;
       const selected = items.key;
       const route = routeGeneration;
-      mutate(verb, args, undefined, (receipt) => {
-        reset?.(receipt);
-        if (route !== routeGeneration) return;
-        if (
-          workload === "topics" && verb === "file" &&
-          !installed.descriptor.authoredSearchState
-        ) {
-          clearPublicSearch(); // Retained displays clear this search on filing.
-        }
-        if (
-          scope && itemScope === scope && selected != null &&
-          items.key === selected && !items.watching
-        ) {
-          showItemScreen(selected);
-        }
-      }, attachments);
+      mutate(verb, args, {
+        attachmentDraft: attachments,
+        afterSave(receipt) {
+          reset?.(receipt);
+          if (route !== routeGeneration) return;
+          if (
+            workload === "topics" && verb === "file" &&
+            !installed.descriptor.authoredSearchState
+          ) {
+            clearPublicSearch(); // Retained displays clear this search on filing.
+          }
+          if (
+            scope && itemScope === scope && selected != null &&
+            items.key === selected && !items.watching
+          ) {
+            showItemScreen(selected);
+          }
+        },
+      });
     },
     (message) => showNotice(message, true),
     installed.presentation || installed.descriptor.publicSearch ||
@@ -2021,7 +2032,6 @@ async function boot(name, room, generation) {
     ) {
       clearItems();
       records.clear();
-      drafts.clear();
       clearTemplate();
       replyRoot = undefined;
     }

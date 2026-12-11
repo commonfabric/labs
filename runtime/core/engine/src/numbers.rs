@@ -143,6 +143,16 @@ impl Numeric {
     }
 }
 
+pub(super) fn raw_operand(context: &Context, expr: &Expr) -> Result<f64> {
+    let budget = context
+        .fold_fuel
+        .ok_or_else(|| invalid("Numeric expression requires a handler"))?;
+    let mut fuel = Fuel::new(budget.get());
+    let value = operand(context, expr, &mut fuel);
+    budget.set(fuel.remaining());
+    value
+}
+
 fn operand(context: &Context, expression: &Expr, fuel: &mut Fuel) -> Result<f64> {
     match expression {
         Expr::Numeric(number) => return number.number(context, fuel),

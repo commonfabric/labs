@@ -15,10 +15,11 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
+bash optimize-wasm.sh
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text,callback
-node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
-bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 ```
 
 The WebAssembly test command runs the Cargo test executable in Node's
@@ -31,8 +32,14 @@ the exported entry point directly.
 
 The native host uses Cargo’s standard `--release` profile. The browser’s
 `wasm-release` profile uses size optimization, link-time optimization, and
-symbol stripping across the browser build. `server/run-local.sh` builds both
-profiles and checks the browser artifact before starting the native host.
+symbol stripping across the browser build. After linking, `optimize-wasm.sh`
+uses Binaryen's duplicate and similar function passes on the eager module. It
+installs Binaryen through the adjacent npm lockfile with lifecycle scripts
+disabled. The script leaves Cargo's output usable for development and writes an
+optimized sibling and its build identity. `server/run-local.sh` builds both
+profiles and prepares the optimized artifact before starting the native host.
+Release packaging requires the optimized artifact and its matching build
+identity. It measures the actual gzip asset against the same ceiling.
 
 The workspace keeps Rust's target panic strategies. A native release can unwind
 to the server boundary required by CORE-76. A browser trap ends its WebAssembly

@@ -726,7 +726,9 @@ async function verifyOfflineRoleChange(browser) {
     assert.equal(await message.inputValue(), "Text with another line\n");
     await message.fill("   ");
     const [refusedMessage] = await Promise.all([
-      a.waitForResponse((response) => eventMatches(response.request(), "send")),
+      a.waitForResponse((response) =>
+        eventMatches(response.request(), "sendComposer")
+      ),
       message.press("Enter"),
     ]);
     assert.equal(refusedMessage.status(), 422);

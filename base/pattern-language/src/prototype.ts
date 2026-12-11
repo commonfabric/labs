@@ -648,6 +648,12 @@ export declare function submit<Event>(
   bindings?: Partial<Event>,
 ): () => void;
 
+/** Binds a native textarea to one authored text update verb. */
+export declare function writeText<Event>(
+  verb: (event: Event) => void,
+  field: keyof Event & string,
+): (event: unknown) => void;
+
 type ChildHandler = (state: never) => Verb<never>;
 type ChildVerbs =
   | string

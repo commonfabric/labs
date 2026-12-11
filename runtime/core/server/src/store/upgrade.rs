@@ -814,6 +814,9 @@ fn owned_append_to_new_relation<'a>(event: &'a Value, plan: &Value) -> Option<&'
     .then_some(name)
 }
 
+pub(super) const FABRICHAT_V20: &str =
+    "5d552901c4704eee54e5106ea9d178c76da92a5ea517a9c43b2263c9ded6d35f";
+
 const FABRICHAT_V2: &str = "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b";
 pub(super) const FABRICHAT_V3: &str =
     "83db01490072af8b2bfac683308ea51de1fa7e63da86326bae0a3a05dc66658e";
@@ -866,7 +869,12 @@ fn normalize_option_membership(expression: &mut Value) {
 fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<Vec<String>> {
     let option_removal = old.digest == LUNCH_V4 && new.digest == LUNCH_V5;
     let chat_placement_revision = old.digest == FABRICHAT_V6 && new.digest == FABRICHAT_V8;
+    let composer_draft = old.digest == FABRICHAT_V8 && new.digest == FABRICHAT_V20;
     let mut new_view = new.plan["view"].clone();
+    if composer_draft && let Some(view) = new_view.as_object_mut() {
+        view.remove("composerText");
+        view.remove("composerRevision");
+    }
     if chat_placement_revision && let Some(view) = new_view.as_object_mut() {
         view.remove("mainReplies");
         view.remove("replyPlacement");
@@ -957,6 +965,24 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
         unbound.remove("mainReplies");
         unbound.remove("replyPlacement");
     }
+    if composer_draft {
+        unbound.remove("composerDraft");
+        for (old_verb, new_verb) in [
+            ("send", "sendComposer"),
+            ("sendAttached", "sendComposerAttached"),
+        ] {
+            let steps = new_events[new_verb]
+                .as_array()
+                .ok_or_else(|| refused("Missing draft composer"))?;
+            let (_, core) = super::chat_files::without_owned_draft(new, steps)
+                .ok_or_else(|| refused("Invalid owned draft composer"))?;
+            if old_events[old_verb] != Value::Array(core) {
+                return Err(refused(
+                    "The draft composer changes the existing message operation",
+                ));
+            }
+        }
+    }
     if topic_comment_revision {
         unbound.remove("commentChanges");
     }
@@ -968,8 +994,13 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
             // The approved pair adds two guarded verbs writing one empty issuer relation.
             let topic_comment =
                 topic_comment_revision && matches!(name.as_str(), "editComment" | "retractComment");
-            let reviewed = (topic_edit_revision
-                && matches!(name.as_str(), "renameTopic" | "editTopicBody"))
+            let reviewed = composer_draft
+                && matches!(
+                    name.as_str(),
+                    "keepComposer" | "sendComposer" | "sendComposerAttached"
+                )
+                || (topic_edit_revision
+                    && matches!(name.as_str(), "renameTopic" | "editTopicBody"))
                 || chat_attachment_revision
                     && matches!(name.as_str(), "sendAttached" | "replyAttached")
                 || chat_placement_revision
@@ -2386,6 +2417,7 @@ impl Store {
                 | (FABRICHAT_V4, FABRICHAT_V5)
                 | (FABRICHAT_V5, FABRICHAT_V6)
                 | (FABRICHAT_V6, FABRICHAT_V8)
+                | (FABRICHAT_V8, FABRICHAT_V20)
         ) && (workload != "fabrichat" || !defaults.is_empty())
         {
             return Err(refused(

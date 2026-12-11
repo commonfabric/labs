@@ -1,5 +1,6 @@
 //! Lowers plan expressions to typed operations and evaluates those operations.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -87,6 +88,7 @@ pub(super) enum Expr {
     },
     Key(Vec<Self>),
     TextJoin(Vec<Self>),
+    ArrayJoin(ArrayInput, Option<Box<Self>>),
     Text(Box<Self>, TextOperation),
     Not(Box<Self>),
     If {
@@ -181,15 +183,23 @@ impl ArrayMethod {
 pub(super) enum ArrayInput {
     Event(crate::event_inputs::Access),
     Local(usize),
+    Computed(Box<Expr>),
 }
 
 impl ArrayInput {
-    fn source<'a>(
-        value: &Value,
+    fn source<'a, 'v>(
+        value: &'v Value,
         locals: usize,
         inputs: InputScope<'a>,
+        lower: impl FnOnce(&'v Value) -> Result<Expr>,
     ) -> Result<(Self, &'a crate::event_inputs::Shape)> {
         let object = record(value)?;
+        if matches!(
+            object.get("$").and_then(Value::as_str),
+            Some("stringSplit" | "arrayMap" | "arrayFilter")
+        ) {
+            return Ok((Self::Computed(Box::new(lower(value)?)), &ARRAY_SCALAR));
+        }
         verify_keys(object, &["$", "arg", "callback", "path", "slot"])?;
         let expected = if object.contains_key("slot") {
             "local"
@@ -216,11 +226,7 @@ impl ArrayInput {
                 return Err(invalid("Choose one array source"));
             }
             // Retained arrays are verified to contain scalars before the slot is published.
-            static SCALAR: Shape = Shape::Scalar {
-                kind: FieldType::Json,
-                nullable: true,
-            };
-            return Ok((Self::Local(local_slot(object, locals)?), &SCALAR));
+            return Ok((Self::Local(local_slot(object, locals)?), &ARRAY_SCALAR));
         }
         let access = Access::path(object)?;
         let Some((Shape::Array(element), true)) = access.shape(inputs) else {
@@ -229,17 +235,28 @@ impl ArrayInput {
         Ok((Self::Event(access), element))
     }
 
-    fn read<'a>(&self, context: &Context<'a>) -> Result<&'a [Value]> {
+    fn read<'a>(&self, context: &Context<'a>) -> Result<Cow<'a, [Value]>> {
         let value = match self {
             Self::Event(access) => access.read(context.args, context.item, context.callback),
             Self::Local(slot) => context.locals[*slot].as_json(),
+            Self::Computed(value) => {
+                let Value::Array(items) = eval(context, value)? else {
+                    return Err(invalid("Expected computed array"));
+                };
+                return Ok(Cow::Owned(items));
+            }
         };
         value
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
+            .map(|items| Cow::Borrowed(items.as_slice()))
             .ok_or_else(|| failure("invalid_value", "Expected a checked array"))
     }
 }
+
+static ARRAY_SCALAR: crate::event_inputs::Shape = crate::event_inputs::Shape::Scalar {
+    kind: FieldType::Json,
+    nullable: true,
+};
 
 fn local_slot(object: &Row, locals: usize) -> Result<usize> {
     field(object, "slot")?
@@ -250,6 +267,7 @@ fn local_slot(object: &Row, locals: usize) -> Result<usize> {
 }
 
 pub(super) enum TextOperation {
+    Split(Option<Box<Expr>>, Option<Box<Expr>>),
     Trim(TrimEnds),
     Access {
         method: TextAccess,
@@ -871,7 +889,8 @@ fn lower_scoped(
         "arraySome" | "arrayEvery" | "arrayMap" | "arrayFilter" => {
             use crate::event_inputs::{Callback, MAX_CALLBACK_DEPTH, Shape};
             verify_keys(object, &["$", "source", "predicate"])?;
-            let (source, element) = ArrayInput::source(field(object, "source")?, locals, inputs)?;
+            let (source, element) =
+                ArrayInput::source(field(object, "source")?, locals, inputs, lower)?;
             let method = match operator {
                 "arraySome" => ArrayMethod::Some,
                 "arrayEvery" => ArrayMethod::Every,
@@ -915,7 +934,8 @@ fn lower_scoped(
         "arrayLength" | "arrayIndex" => {
             use crate::event_inputs::Shape;
             verify_keys(object, &["$", "source", "index", "fallback"])?;
-            let (source, element) = ArrayInput::source(field(object, "source")?, locals, inputs)?;
+            let (source, element) =
+                ArrayInput::source(field(object, "source")?, locals, inputs, lower)?;
             let index = if operator == "arrayIndex" && matches!(element, Shape::Scalar { .. }) {
                 Some((member("index")?, member("fallback")?))
             } else if operator == "arrayLength"
@@ -929,6 +949,29 @@ fn lower_scoped(
                 ));
             };
             Expr::ArrayRead { source, index }
+        }
+        "arrayJoin" | "stringSplit" => {
+            if inputs.fields.is_none() {
+                return Err(invalid("Text parsing is only available in a handler"));
+            }
+            let separator = object
+                .get("separator")
+                .map(lower)
+                .transpose()?
+                .map(Box::new);
+            if operator == "arrayJoin" {
+                verify_keys(object, &["$", "source", "separator"])?;
+                let (source, element) =
+                    ArrayInput::source(field(object, "source")?, locals, inputs, lower)?;
+                if !matches!(element, crate::event_inputs::Shape::Scalar { .. }) {
+                    return Err(invalid("Join a checked array of strings"));
+                }
+                Expr::ArrayJoin(source, separator)
+            } else {
+                verify_keys(object, &["$", "value", "separator", "limit"])?;
+                let limit = object.get("limit").map(lower).transpose()?.map(Box::new);
+                Expr::Text(member("value")?, TextOperation::Split(separator, limit))
+            }
         }
         "stringSlice" | "stringSubstring" => {
             verify_keys(object, &["$", "value", "start", "end"])?;
@@ -1148,7 +1191,7 @@ fn array_callback(
     let values = source.read(context)?;
     let all = matches!(method, ArrayMethod::Every);
     let mut output = Vec::new();
-    for value in values {
+    for value in values.iter() {
         spend_callback_fuel(context, 1)?;
         let callback = Callback {
             slot,
@@ -1444,10 +1487,74 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             }
             Ok(Value::String(Value::Array(parts).to_string()))
         }
+        Expr::ArrayJoin(source, separator) => {
+            let values = source.read(context)?;
+            let separator = separator.as_deref().map(evaluate).transpose()?;
+            let separator = separator.as_ref().map(text).transpose()?.unwrap_or(",");
+            let mut size = separator
+                .len()
+                .saturating_mul(values.len().saturating_sub(1));
+            for value in values.iter() {
+                size = size.saturating_add(text(value)?.len());
+            }
+            string_budget(size)?;
+            spend_callback_fuel(context, (size + values.len()) as u64)?;
+            let mut result = String::with_capacity(size);
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    result.push_str(separator);
+                }
+                result.push_str(text(value)?);
+            }
+            Ok(Value::String(result))
+        }
         Expr::Text(value, operation) => {
             let value = evaluate(value)?;
             let value = text(&value)?;
             match operation {
+                TextOperation::Split(separator, limit) => {
+                    let separator = separator.as_deref().map(evaluate).transpose()?;
+                    let separator = separator.as_ref().map(text).transpose()?;
+                    let limit = limit
+                        .as_deref()
+                        .map(|limit| numbers::raw_operand(context, limit))
+                        .transpose()?;
+                    let limit = limit.map_or(u32::MAX, |limit| {
+                        if limit.is_finite() {
+                            limit.trunc().rem_euclid(4294967296.0) as u32
+                        } else {
+                            0
+                        }
+                    }) as usize;
+                    spend_callback_fuel(
+                        context,
+                        (value.len() + separator.map_or(0, str::len)) as u64,
+                    )?;
+                    let mut parts = Vec::new();
+                    commonfabric_core_oplib::text::utf8_split(
+                        value,
+                        separator,
+                        limit,
+                        |segment| {
+                            if parts.len() >= crate::event_inputs::MAX_ARRAY {
+                                return Err(failure(
+                                    "invalid_value",
+                                    "String split exceeds the array bound",
+                                ));
+                            }
+                            spend_callback_fuel(context, 1)?;
+                            let segment = segment.ok_or_else(|| {
+                                failure(
+                                    "invalid_value",
+                                    "String split yields an unpaired UTF-16 surrogate",
+                                )
+                            })?;
+                            parts.push(Value::from(segment));
+                            Ok(())
+                        },
+                    )?;
+                    Ok(Value::Array(parts))
+                }
                 TextOperation::Trim(ends) => {
                     if *ends != TrimEnds::Both {
                         string_budget(value.len())?;
@@ -2405,9 +2512,18 @@ impl super::CompiledPlan {
             });
         let query = selections.next()?;
         if selections.next().is_some()
-            || !fields
-                .iter()
-                .all(|(_, expression)| matches!(expression, Expr::Rows { .. }))
+            || !fields.iter().all(|(_, expression)| match expression {
+                Expr::Rows { .. } => true,
+                Expr::Get { table, key, field } => {
+                    matches!(key.as_ref(), Expr::Actor)
+                        && field.is_some()
+                        && self
+                            .tables
+                            .get(table)
+                            .is_some_and(|relation| matches!(relation.read, Read::SelfOnly))
+                }
+                _ => false,
+            })
             || !query.filters.is_empty()
             || query.require_key.is_some()
             || !matches!(query.columns.as_slice(), [column] if column.field == order_field && !column.descending)

@@ -44,10 +44,18 @@ pub(super) fn verify(program: &Program, inputs: &Inputs) -> Result<()> {
     let tables = &program.plan["tables"];
     let mut remaining = inputs.clone();
     for expr in view.values() {
-        let table = expr["table"]
-            .as_str()
-            .filter(|_| expr["$"] == "rows")
-            .ok_or_else(invalid)?;
+        let table = expr["table"].as_str().ok_or_else(invalid)?;
+        if expr["$"] == "get"
+            && expr["key"] == serde_json::json!({"$":"actor"})
+            && matches!(inputs.get(table), Some(Input::ViewerKey))
+            && tables[table]["read"] == "self"
+        {
+            remaining.remove(table);
+            continue;
+        }
+        if expr["$"] != "rows" {
+            return Err(invalid());
+        }
         if program.layouts.contains_key(table) {
             continue;
         }

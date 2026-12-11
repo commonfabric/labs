@@ -6,6 +6,7 @@ import {
   type Statement,
   UI,
   type Verb,
+  type Writable,
 } from "@commonfabric/pattern-language";
 import {
   attachmentDirectoryAvailable,
@@ -35,6 +36,7 @@ import {
   textExcerpt,
   viewerCanWrite,
   viewerIs,
+  writeText,
 } from "@commonfabric/pattern-language/prototype";
 
 interface Message extends Statement {
@@ -51,7 +53,12 @@ interface MainReply extends Statement {
   rootId: string;
 }
 
+interface ComposerDraft extends Send {
+  revision: string;
+}
+
 interface Room {
+  composerDraft: PerUser<Writable<ComposerDraft | null>>;
   replyPlacement: PerUser<LocalRelation<ReplyPlacement, "self", "self">>;
   mainReplies: PerSpace<LocalRelation<MainReply, "issuer">>;
   messages: PerSpace<LocalRelation<Message, "issuer">>;
@@ -90,6 +97,8 @@ interface Reply extends Send {
 interface PlacedReply extends Reply, ReplyPlacement {}
 
 interface Visible {
+  composerText: string | null;
+  composerRevision: string | null;
   replyPlacement: ReplyPlacement[];
   mainReplies: { $key: string }[];
   messages: {
@@ -107,6 +116,9 @@ interface Visible {
 }
 
 interface Verbs {
+  keepComposer: Verb<Send>;
+  sendComposer: Verb<ComposerDraft>;
+  sendComposerAttached: Verb<ComposerDraft>;
   setReplyPlacement: Verb<ReplyPlacement>;
   postReply: Verb<PlacedReply>;
   postReplyAttached: Verb<PlacedReply>;
@@ -130,6 +142,55 @@ const send = handler<Send, Pick<Room, "messages">>((event, { messages }) => {
       Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
   });
 });
+
+const keepComposer = handler<Send, Pick<Room, "composerDraft">>(
+  (event, { composerDraft }) => {
+    composerDraft.set({ text: event.text, revision: requestId() });
+  },
+);
+
+const sendComposer = handler<
+  ComposerDraft,
+  Pick<Room, "messages" | "composerDraft">
+>(
+  (event, { composerDraft, messages }) => {
+    require(cleanText(event.text) !== "");
+    const draft = composerDraft.get();
+    messages.push({
+      text: event.text,
+      replyTo: "",
+      sequence: messages.reduce((max, row) =>
+        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
+    });
+    if (
+      draft !== null && draft.revision === event.revision &&
+      draft.text === event.text
+    ) {
+      composerDraft.set({ text: "", revision: event.revision });
+    }
+  },
+);
+
+const sendComposerAttached = handler<
+  ComposerDraft,
+  Pick<Room, "messages" | "composerDraft">
+>(
+  (event, { composerDraft, messages }) => {
+    const draft = composerDraft.get();
+    messages.push({
+      text: event.text,
+      replyTo: "",
+      sequence: messages.reduce((max, row) =>
+        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
+    });
+    if (
+      draft !== null && draft.revision === event.revision &&
+      draft.text === event.text
+    ) {
+      composerDraft.set({ text: "", revision: event.revision });
+    }
+  },
+);
 
 const reply = handler<Reply, Pick<Room, "messages">>((event, { messages }) => {
   const root = messages.find((row) => rowKey(row) === event.rootId);
@@ -269,8 +330,20 @@ const editMessage = handler<
 export const reactionIndex = publicTextIndex("reactions", "messageId");
 
 export default pattern<Room, Output>((
-  { messages, reactions, messageEdits, mainReplies, replyPlacement },
+  {
+    messages,
+    reactions,
+    messageEdits,
+    mainReplies,
+    replyPlacement,
+    composerDraft,
+  },
 ) => ({
+  composerText: composerDraft.get()?.text ?? null,
+  composerRevision: composerDraft.get()?.revision ?? null,
+  keepComposer: keepComposer({ composerDraft }),
+  sendComposer: sendComposer({ composerDraft, messages }),
+  sendComposerAttached: sendComposerAttached({ composerDraft, messages }),
   messages: messages.toSorted((a, b) =>
     (a.sequence - b.sequence) || compareRowKeys(a, b)
   )
@@ -528,10 +601,20 @@ export default pattern<Room, Output>((
             </div>
           )
           : <p className="empty chat-empty">No messages yet. Say hello!</p>}
-        <form className="form chat-composer" onSubmit={submit(verbs.send)}>
+        <form
+          className="form chat-composer"
+          onSubmit={submit(verbs.sendComposer, {
+            text: view.composerText ?? "",
+            revision: view.composerRevision ?? "",
+          })}
+        >
           <label className="field">
             <span>{"Message " + scopeLabel("General", "Private room")}</span>
-            <textarea name="text" data-enter-submit="" />
+            <textarea
+              value={view.composerText ?? ""}
+              onInput={writeText(verbs.keepComposer, "text")}
+              data-enter-submit=""
+            />
           </label>
           <div data-chat-compose-files="" />
           <button type="submit" className="primary">Send message</button>

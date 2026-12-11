@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Sending FabriChat drafts and preparing route labels](development/2026-12-11-compiled-row-fabrichat-drafts-and-route-labels.md)
 - [Sharing room drafts, calculating routes and checking independent patterns](development/2026-12-11-compiled-row-room-drafts-and-numeric-expressions.md)
 - [Sending drafts, transforming arrays and protecting archived records](development/2026-12-11-compiled-row-draft-sends-array-transforms-and-archives.md)
 

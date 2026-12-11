@@ -51,7 +51,12 @@ def get(port, path):
 def check_encoding(port, release):
     original = (release / "core.wasm").read_bytes()
     compressed = (release / "core.wasm.gz").read_bytes()
-    assert len(compressed) < len(original) and gzip.decompress(compressed) == original
+    core = ROOT / "runtime/core"
+    qualified = core / "target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm"
+    assert original == qualified.read_bytes()
+    ceiling = int((core / "wasm-size-ceiling.txt").read_text())
+    assert len(compressed) <= ceiling and len(compressed) < len(original)
+    assert gzip.decompress(compressed) == original
     for accept, encoding, status in [
         ("gzip, br", "gzip", 200), ("*", "gzip", 200),
         ("gzip;q=0, *;q=1", None, 200), ("identity;q=0.9, gzip;q=0.1", None, 200),

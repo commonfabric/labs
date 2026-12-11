@@ -30,7 +30,6 @@ async function check(origin, instance, memberCookie, ownerCookie) {
       page.getByRole("listitem").filter({ hasText: value }).waitFor();
     const keep = async (page, value) => {
       await page.getByRole("textbox", { name: "Draft" }).fill(value);
-      await page.getByRole("button", { name: "Keep draft" }).click();
       await draft(page, value);
     };
     const send = (page) =>
@@ -42,7 +41,20 @@ async function check(origin, instance, memberCookie, ownerCookie) {
       await page.locator('#connection[data-transport="scoped"]').waitFor();
     }
 
-    await keep(first, "Earlier saved edit");
+    const editor = first.getByRole("textbox", { name: "Draft" });
+    await editor.dispatchEvent("compositionstart");
+    let draftWrites = 0;
+    first.on("request", (request) => {
+      if (
+        request.url().endsWith("/api/event") &&
+        request.postDataJSON()?.action === "keepDraft"
+      ) draftWrites++;
+    });
+    await editor.fill("Earlier saved edit");
+    await draft(second, "No draft");
+    await editor.dispatchEvent("compositionend");
+    await draft(first, "Earlier saved edit");
+    assert.equal(draftWrites, 1);
     await draft(second, "Earlier saved edit");
     await draft(owner, "No draft");
     const seen = Promise.withResolvers();

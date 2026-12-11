@@ -20,6 +20,7 @@ export const within = (model, item) => ({ model, item });
 
 const factories = new WeakMap();
 const actionForms = new WeakSet();
+const textBindings = new WeakMap();
 let textAdapter;
 let textAdapterAttempts = 0;
 const inputUnavailable =
@@ -411,11 +412,129 @@ function bindProperties(
   }
 }
 
+// Hold unsent edits while the authored verb and its resulting view catch up.
+function bindAuthoredText(element, input, host, readValue) {
+  const token = {};
+  let pending;
+  let generation = 0;
+  let submitAfterWrite;
+  let readySubmit;
+  let timer;
+  let writing = false;
+  let composing = false;
+  let failed = false;
+  let disposed = false;
+
+  function update() {
+    if (disposed) return;
+    const writable = host.canWriteInput();
+    element.disabled = !writable;
+    if (!writable) {
+      clearTimeout(timer);
+      timer = undefined;
+      pending = undefined;
+      submitAfterWrite = undefined;
+      readySubmit = undefined;
+    }
+    if (!composing) {
+      const value = pending ?? readValue();
+      if (value !== element.value) element.value = value;
+    }
+    host.pendingInput(token, writable && (composing || pending !== undefined));
+    if (
+      pending !== undefined && timer === undefined && !writing && !failed &&
+      !composing && host.canCommitInput()
+    ) schedule();
+    if (
+      readySubmit && host.canCommitInput() &&
+      readValue() === readySubmit.value
+    ) {
+      const task = readySubmit;
+      queueMicrotask(() => {
+        if (
+          disposed || task !== readySubmit || !host.canCommitInput() ||
+          readValue() !== task.value
+        ) return;
+        readySubmit = undefined;
+        task.submit();
+      });
+    }
+  }
+
+  function commit() {
+    timer = undefined;
+    if (
+      disposed || writing || composing || failed || pending === undefined ||
+      !host.canCommitInput()
+    ) return;
+    const value = pending;
+    const submitted = generation;
+    writing = true;
+    if (
+      !host.commitInput(input.verb, input.arg, value, (accepted) => {
+        writing = false;
+        if (pending !== undefined && submitted === generation) {
+          if (accepted) {
+            pending = undefined;
+            if (submitAfterWrite) {
+              readySubmit = { value, submit: submitAfterWrite };
+            }
+          } else failed = true;
+          submitAfterWrite = undefined;
+        }
+        update();
+      })
+    ) writing = false;
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(commit, 150);
+  }
+
+  function edit() {
+    if (disposed || composing || !host.canWriteInput()) return;
+    pending = element.value;
+    generation++;
+    submitAfterWrite = undefined;
+    readySubmit = undefined;
+    failed = false;
+    schedule();
+    host.pendingInput(token, true);
+  }
+
+  element.addEventListener("compositionstart", () => {
+    composing = true;
+    update();
+  });
+  element.addEventListener("compositionend", () => {
+    composing = false;
+    edit();
+  });
+  element.addEventListener("input", edit);
+  return {
+    composing: () => composing,
+    requestSubmit(form) {
+      if (pending === undefined || composing) return false;
+      submitAfterWrite = () => form.requestSubmit();
+      if (timer !== undefined) clearTimeout(timer);
+      commit();
+      return true;
+    },
+    update,
+    dispose() {
+      disposed = true;
+      clearTimeout(timer);
+      host.pendingInput(token, false);
+    },
+  };
+}
+
 function compileElement(template) {
   if (!nodes.has(template.tag)) {
     throw new Error(`Unsupported template tag ${template.tag}`);
   }
-  const { children, tag, attrs = {}, action, field } = template;
+  const { children, tag, attrs = {}, action, field, input } = template;
   for (const name of Object.keys(attrs)) {
     if (
       !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|max|role|target|rel)$/
@@ -455,6 +574,12 @@ function compileElement(template) {
       const value = scope.defaults?.[field] ?? read(attrs.value, scope) ?? "";
       return tag === "cf-input" && typeof value !== "string" ? "" : value;
     };
+    const authoredText = input &&
+      bindAuthoredText(element, input, host, defaultValue);
+    if (authoredText) {
+      element.dataset.authoredText = "";
+      textBindings.set(element, authoredText);
+    }
     let composing = false;
     let previousDefault;
     let previousDraft;
@@ -500,7 +625,7 @@ function compileElement(template) {
       element.dataset.textInput = "loading";
       // A disclosure is mounted around its field after the field is created.
       queueMicrotask(activateText);
-    } else if (field) {
+    } else if (field && !authoredText) {
       element.addEventListener("compositionstart", () => {
         composing = true;
         const form = element.form;
@@ -516,18 +641,19 @@ function compileElement(template) {
       element.addEventListener("input", () => {
         host.setDraft(draftKey(), field, element.value);
       });
-      if (tag === "textarea" && attrs["data-enter-submit"] === "") {
-        element.addEventListener("keydown", (event) => {
-          if (
-            event.key !== "Enter" || event.shiftKey || event.altKey ||
-            event.ctrlKey || event.metaKey || event.isComposing || composing
-          ) return;
-          const form = element.form;
-          if (!form || !actionForms.has(form)) return;
-          event.preventDefault();
-          form.requestSubmit();
-        });
-      }
+    }
+    if (tag === "textarea" && attrs["data-enter-submit"] === "") {
+      element.addEventListener("keydown", (event) => {
+        if (
+          event.key !== "Enter" || event.shiftKey || event.altKey ||
+          event.ctrlKey || event.metaKey || event.isComposing || composing ||
+          authoredText?.composing()
+        ) return;
+        const form = element.form;
+        if (!form || !actionForms.has(form)) return;
+        event.preventDefault();
+        if (!authoredText?.requestSubmit(form)) form.requestSubmit();
+      });
     }
     const clearFormDraft = () => {
       for (const field of element.querySelectorAll("[data-draft-key][name]")) {
@@ -557,6 +683,8 @@ function compileElement(template) {
         host.toggleEditor?.(read(attrs["data-editor-toggle"], scope), element);
       });
     }
+    const formText = () =>
+      textBindings.get(element.querySelector("[data-authored-text]"));
     if (action) {
       if (tag === "form") actionForms.add(element);
       if (tag === "form" && host.permitsAction) {
@@ -570,7 +698,10 @@ function compileElement(template) {
         ) return;
         if (tag === "form") {
           event.preventDefault();
-          if (composing || element.dataset.composing) return;
+          if (
+            composing || element.dataset.composing ||
+            formText()?.composing() || formText()?.requestSubmit(element)
+          ) return;
           const pendingInput = element.querySelector(
             "cf-input[data-text-input]",
           );
@@ -756,7 +887,7 @@ function compileElement(template) {
         element,
         scope,
         properties,
-        Boolean(host.permitsAction && composing),
+        Boolean(authoredText || host.permitsAction && composing),
         attrs,
       );
       if (action && host.permitsAction) {
@@ -764,8 +895,9 @@ function compileElement(template) {
         element.hidden = !writable && attrs["data-readonly"] !== "disabled" ||
           attrs["data-activity-page"] !== undefined &&
             !host.canPage?.(attrs["data-activity-page"]);
-        if (tag === "form") element.inert = !writable || host.saving();
-        else {
+        if (tag === "form") {
+          element.inert = !writable || (host.saving() && !formText());
+        } else {
           const busy = host.busy?.() &&
             (tag === "button" || tag === "cf-button");
           element.disabled = !writable ||
@@ -780,8 +912,9 @@ function compileElement(template) {
           }
         }
       }
+      authoredText?.update();
       if (
-        field && !composing &&
+        field && !authoredText && !composing &&
         (draftKey() !== undefined || tag === "cf-input")
       ) {
         const fallback = defaultValue();
@@ -806,6 +939,7 @@ function compileElement(template) {
       last: element,
       update,
       dispose() {
+        authoredText?.dispose();
         disposed = true;
         closedDisclosure?.removeEventListener("toggle", activateText);
         checkboxPort?.dispose();

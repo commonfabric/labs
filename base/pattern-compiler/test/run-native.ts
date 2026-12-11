@@ -775,6 +775,49 @@ const topics: Fixture = {
 
 const fixtures: Fixture[] = [
   {
+    source: new URL("./fixtures/route-labels.tsx", import.meta.url),
+    tables: { rows: "public" },
+    events: [
+      ["alice", "label", {
+        key: "north",
+        text: " Dock A, , Dock B ",
+        separator: ",",
+        limit: 128,
+      }],
+      ["bob", "label", {
+        key: "south",
+        text: "　A🛶 🛶 B　",
+        separator: "🛶",
+        limit: -1,
+      }],
+      ["alice", "label", {
+        key: "zero",
+        text: ",A,",
+        separator: ",",
+        limit: 0,
+      }],
+      ["alice", "label", { key: "empty", text: "", separator: "", limit: 5 }],
+      ["bob", "label", {
+        key: "first",
+        text: " A , B, C",
+        separator: ",",
+        limit: 1,
+      }],
+      ["carol", "label", {
+        key: "北岸",
+        text: "A B C",
+        separator: "",
+        limit: 5,
+      }],
+      ["alice", "label", {
+        key: "wrapped",
+        text: "A,B",
+        separator: ",",
+        limit: 4294967297,
+      }],
+    ],
+  },
+  {
     source: new URL("./fixtures/route-planning.tsx", import.meta.url),
     tables: { routes: "public" },
     events: [
@@ -1216,6 +1259,7 @@ const fixtures: Fixture[] = [
   {
     source: playback("fabrichat"),
     tables: {
+      composerDraft: "self",
       messages: "public-statement",
       reactions: "public-statement",
       messageEdits: "public-statement",
@@ -1273,6 +1317,11 @@ const fixtures: Fixture[] = [
         text: "  Updated thread  ",
       }],
       ["bea", "editMessage", { messageId: firstReply, text: "Updated reply" }],
+      ["ada", "keepComposer", { text: "Same draft" }, "draft-one"],
+      ["ada", "keepComposer", { text: "Same draft" }, "draft-two"],
+      ["bea", "keepComposer", { text: "Other member" }, "draft-other"],
+      ["ada", "sendComposer", { text: "Same draft", revision: "draft-one" }],
+      ["ada", "sendComposer", { text: "Same draft", revision: "draft-two" }],
     ],
   },
   {

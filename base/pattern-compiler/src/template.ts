@@ -77,6 +77,7 @@ export type TemplateNode =
       activation?: "browser";
     };
     field?: string;
+    input?: { verb: string; arg: string };
   }
   | {
     rows:
@@ -1876,6 +1877,7 @@ export function lowerTemplate(
         activation?: "browser";
       }
       | undefined;
+    let input: { verb: string; arg: string } | undefined;
     let key = false;
     let browserActivation = false;
     for (const attribute of opening.attributes.properties) {
@@ -1962,6 +1964,31 @@ export function lowerTemplate(
           args,
           ...(Object.hasOwn(local, name) ? { local: true } : {}),
         };
+      } else if (name === "onInput") {
+        if (
+          input || tag !== "textarea" || scope.current !== model ||
+          scope.child ||
+          !value || !ts.isCallExpression(value) ||
+          !ts.isIdentifier(value.expression) ||
+          !intrinsic(value.expression, "writeText") ||
+          value.arguments.length !== 2 ||
+          !ts.isStringLiteral(value.arguments[1])
+        ) {
+          return refuse(attribute, "Bind a native textarea with writeText");
+        }
+        const name = verb(value.arguments[0], scope);
+        const arg = value.arguments[1].text;
+        const fields = actions[name].args;
+        if (
+          Object.hasOwn(local, name) || Object.keys(fields).length !== 1 ||
+          fields[arg]?.type !== "string" || fields[arg]?.required !== true
+        ) {
+          return refuse(
+            attribute,
+            "Use one required text argument on an ordinary exported verb",
+          );
+        }
+        input = { verb: name, arg };
       } else if (name === "onSubmit") {
         if (
           action || tag !== "form" || !value || !ts.isCallExpression(value) ||
@@ -2766,12 +2793,22 @@ export function lowerTemplate(
     ) {
       return refuse(opening, "Use an empty public search result outlet");
     }
+    if (
+      input &&
+      (attrs.value === undefined || Object.hasOwn(attrs, "data-draft-key"))
+    ) {
+      return refuse(
+        opening,
+        "Bind the authoritative value of the textarea once",
+      );
+    }
     const result: Extract<TemplateNode, { tag: string }> = {
       tag,
       attrs,
       children,
       ...(tag === "cf-input" ? { field: attrs.name as string } : {}),
       ...(action ? { action } : {}),
+      ...(input ? { input } : {}),
     };
     if (tag === "form" && action) {
       const inputs = searchControl === "form"
@@ -2783,6 +2820,7 @@ export function lowerTemplate(
           if (!child || typeof child !== "object" || !("tag" in child)) {
             continue;
           }
+          if (child.input && child.attrs.name === undefined) continue;
           if (
             child.tag === "input" || child.tag === "textarea" ||
             child.tag === "select" || child.tag === "cf-input"

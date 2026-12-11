@@ -1,6 +1,7 @@
 """Exercise authored compare-and-clear in admitted rooms."""
 
 from contextlib import closing
+from copy import deepcopy
 import json
 from pathlib import Path
 import sqlite3
@@ -27,6 +28,17 @@ def keep(actor, instance, value):
     return {"value": value, "revision": view["draftRevision"]}
 
 
+def text_binding(nodes):
+    for node in nodes:
+        if isinstance(node, dict):
+            if "input" in node:
+                return node["input"]
+            binding = text_binding(node.get("children", []))
+            if binding is not None:
+                return binding
+    return None
+
+
 def check(binary, browser):
     source = ROOT / "row-patterns/samples/room-draft.tsx"
     artifact = json.loads(loader.compile_source(source, source.with_suffix(".lock.json"), "Room drafts"))
@@ -39,6 +51,16 @@ def check(binary, browser):
         root = Path(folder)
         database, operator = root / "data.sqlite", root / "op"
         with host(binary, database, operator, 0) as (_, port):
+            forged = deepcopy(artifact)
+            binding = text_binding(forged["display"]["template"])
+            assert binding == {"verb": "keepDraft", "arg": "value"}
+            binding["verb"] = "sendDraft"
+            try:
+                loader.install(operator, "default", "forged-input", json.dumps(forged))
+            except ValueError as refusal:
+                assert "HTTP 409" in str(refusal) and "unsupported or unbounded bindings" in str(refusal)
+            else:
+                raise AssertionError("Installed a send verb as a text input")
             assert loader.install(operator, "default", WORKLOAD, json.dumps(artifact))["installed"]
             owner, member, outsider = [Actor(port) for _ in range(3)]
             key, study = room(owner, "Study room")

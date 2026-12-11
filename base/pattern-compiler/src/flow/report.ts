@@ -344,6 +344,8 @@ export function flowReport(
         case "stringLength":
         case "stringMatch":
         case "arrayIncludes":
+        case "arrayJoin":
+        case "stringSplit":
         case "arrayLength":
         case "arrayIndex":
         case "arraySome":

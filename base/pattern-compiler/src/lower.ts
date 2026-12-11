@@ -266,7 +266,8 @@ function usesInput(node: unknown): boolean {
   return object.$ === "input" || object.$ === "inputPresent" ||
     object.$ === "arrayIncludes" || object.$ === "arraySome" ||
     object.$ === "arrayEvery" || object.$ === "arrayMap" ||
-    object.$ === "arrayFilter" || object.op === "eachInput" ||
+    object.$ === "arrayFilter" || object.$ === "arrayJoin" ||
+    object.$ === "stringSplit" || object.op === "eachInput" ||
     Object.values(object).some(usesInput);
 }
 
@@ -3235,9 +3236,120 @@ export class Lowering {
     }
   }
 
-  #arraySource(node: ts.Expression, bindings: Bindings, event?: ts.Symbol) {
+  #arraySource(
+    node: ts.Expression,
+    bindings: Bindings,
+    event?: ts.Symbol,
+  ): Expr | undefined {
+    node = stripParens(node);
     return this.#localArray(node, bindings) ??
-      this.#inputPath(node, bindings, event);
+      this.#inputPath(node, bindings, event) ??
+      (event && ts.isCallExpression(node)
+        ? this.#arrayTransform(node, bindings, event)
+        : undefined);
+  }
+
+  #arrayTransform(
+    node: ts.CallExpression,
+    bindings: Bindings,
+    event: ts.Symbol,
+  ): Expr | undefined {
+    if (
+      this.#libraryMethod(node, "map") || this.#libraryMethod(node, "filter")
+    ) {
+      return this.#arrayCallback(node, bindings, event);
+    }
+    if (
+      !this.#libraryMethod(node, "split") ||
+      !ts.isPropertyAccessExpression(node.expression)
+    ) {
+      return undefined;
+    }
+    const receiver = node.expression.expression;
+    const [separator, limit] = this.#delimitedArguments(node);
+    if (
+      node.questionDotToken || node.expression.questionDotToken ||
+      !this.#checker.isTypeAssignableTo(
+        this.#checker.getTypeAtLocation(receiver),
+        this.#checker.getStringType(),
+      ) ||
+      node.arguments.length > 2 ||
+      (separator &&
+        !this.#checker.isTypeAssignableTo(
+          this.#checker.getTypeAtLocation(separator),
+          this.#checker.getStringType(),
+        )) ||
+      (limit &&
+        !this.#checker.isTypeAssignableTo(
+          this.#checker.getTypeAtLocation(limit),
+          this.#checker.getNumberType(),
+        ))
+    ) {
+      return refuse(
+        node,
+        "Split a string with a string separator and optional numeric limit",
+      );
+    }
+    return {
+      $: "stringSplit",
+      value: this.#expr(receiver, bindings, event),
+      ...(separator
+        ? { separator: this.#expr(separator, bindings, event) }
+        : {}),
+      ...(limit ? { limit: this.#expr(limit, bindings, event) } : {}),
+    };
+  }
+
+  #delimitedArguments(node: ts.CallExpression) {
+    return node.arguments.map((argument) =>
+      ts.isIdentifier(argument) && argument.text === "undefined" &&
+        !this.#symbol(argument).declarations?.length
+        ? undefined
+        : argument
+    );
+  }
+
+  #arrayJoin(
+    node: ts.CallExpression,
+    bindings: Bindings,
+    event: ts.Symbol,
+  ): Expr | undefined {
+    if (
+      !this.#libraryMethod(node, "join") ||
+      !ts.isPropertyAccessExpression(node.expression)
+    ) {
+      return undefined;
+    }
+    const receiver = node.expression.expression;
+    const source = this.#arraySource(receiver, bindings, event);
+    if (!source) return undefined;
+    const type = this.#checker.getTypeAtLocation(receiver);
+    const item = this.#checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+    const [separator] = this.#delimitedArguments(node);
+    if (
+      node.questionDotToken || node.expression.questionDotToken ||
+      (!this.#checker.isArrayType(type) && !this.#checker.isTupleType(type)) ||
+      !item ||
+      !this.#checker.isTypeAssignableTo(item, this.#checker.getStringType()) ||
+      node.arguments.length > 1 ||
+      (separator &&
+        !this.#checker.isTypeAssignableTo(
+          this.#checker.getTypeAtLocation(separator),
+          this.#checker.getStringType(),
+        ))
+    ) {
+      return refuse(
+        node,
+        "Join a checked string array with an optional string separator",
+      );
+    }
+    return {
+      $: "arrayJoin",
+      source,
+      ...(separator
+        ? { separator: this.#expr(separator, bindings, event) }
+        : {}),
+    };
   }
 
   #arrayCallback(
@@ -5056,7 +5168,8 @@ export class Lowering {
     }
     if (ts.isCallExpression(node)) {
       const result = this.#quantifier(node, bindings, event) ??
-        this.#arrayCallback(node, bindings, event);
+        this.#arrayCallback(node, bindings, event) ??
+        (event ? this.#arrayJoin(node, bindings, event) : undefined);
       if (result) return result;
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
@@ -5236,9 +5349,13 @@ export class Lowering {
               "Search an event array using a scalar needle and optional numeric position",
             );
           }
-          const source = this.#arraySource(receiver, bindings, event);
+          const source = this.#localArray(receiver, bindings) ??
+            this.#inputPath(receiver, bindings, event);
           if (!source) {
-            return refuse(receiver, "Search a declared scalar event array");
+            return refuse(
+              receiver,
+              "Bind the computed scalar array to a local before calling includes",
+            );
           }
           return {
             ...source,
@@ -6328,10 +6445,8 @@ export class Lowering {
               block.set(symbol, { kind: "localArray", slot: alias.slot });
               continue;
             }
-            const transform = ts.isCallExpression(initializer) &&
-                (this.#libraryMethod(initializer, "map") ||
-                  this.#libraryMethod(initializer, "filter"))
-              ? this.#arrayCallback(initializer, block, event)
+            const transform = ts.isCallExpression(initializer)
+              ? this.#arrayTransform(initializer, block, event)
               : undefined;
             if (
               ts.isArrayLiteralExpression(initializer) ||

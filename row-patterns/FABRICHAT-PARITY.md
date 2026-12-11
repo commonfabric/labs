@@ -23,6 +23,21 @@ original renderer and optional reply surface.
 
 ## Drafts and held reads
 
+The main composer persists text and its host-issued revision per authenticated
+actor and room. Tabs for the same actor see the saved draft. The text and
+attachment send verbs clear it in the message transaction only when the
+submitted text and revision still match. A definite refusal leaves the draft
+available. Per-thread drafts and message edit drafts still live in the browser,
+and attachment selections stay with the mounted composer.
+
+The [composer cutover test](../runtime/core/server/tests/fabrichat_draft.py)
+starts from the packaged revision-18 plan with a room, messages, an attachment,
+and a receipt. The stopped upgrade preserves those records and starts with empty
+drafts. The test covers two same-cookie Chromium tabs plus a different room
+member, an attachment-only send, attachment rollback, exact replay after reopen,
+and membership revocation. The older send verbs remain available to retained
+callers.
+
 The [compiled browser smoke](../runtime/row-client/test/smoke.cjs) checks that
 Shift+Enter inserts a newline, a whitespace-only main send preserves the refused
 draft, and Enter retries with a replacement body. It also checks that a remote

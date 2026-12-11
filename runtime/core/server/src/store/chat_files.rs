@@ -197,6 +197,75 @@ fn bridge_retained_template(node: &mut Value, key: Option<&Value>) {
     }
 }
 
+/// Recognize an actor-owned compare-and-clear around an existing admitted write.
+pub(super) fn without_owned_draft(
+    program: &Program,
+    steps: &[Value],
+) -> Option<(String, Vec<Value>)> {
+    let clear = steps.last()?;
+    let writes = clear["then"].as_array()?;
+    let [write] = writes.as_slice() else {
+        return None;
+    };
+    let table = write["table"].as_str()?;
+    let fields = write["fields"].as_object()?;
+    let revision = fields.iter().find(|(_, value)| value["$"] == "arg")?;
+    let text = fields
+        .iter()
+        .find(|(_, value)| value.as_str() == Some(""))?;
+    let revision_arg = revision.1["name"].as_str()?;
+    if program.plan["tables"][table]
+        != json!({
+            "read":"self", "write":"self",
+            "fields":{(revision.0):"string", (text.0):"string"}
+        })
+    {
+        return None;
+    }
+    let key = json!({"$":"actor"});
+    let captures = [
+        json!({"op":"capture","value":{"$":"exists","table":table,"key":key}}),
+        json!({"op":"capture","value":{"$":"get","table":table,"key":key,"field":revision.0}}),
+        json!({"op":"capture","value":{"$":"get","table":table,"key":key,"field":text.0}}),
+    ];
+    let first = steps.windows(3).position(|window| window == captures)?;
+    let text_arg = clear["test"]["then"]["right"]["name"].as_str()?;
+    let expected = json!({
+        "op":"if","test":{"$":"if","test":{"$":"if",
+            "test":{"$":"local","slot":0},
+            "then":{"$":"eq","left":{"$":"local","slot":1},
+                "right":{"$":"arg","name":revision_arg}},
+            "else":false},
+            "then":{"$":"eq","left":{"$":"local","slot":2},
+                "right":{"$":"arg","name":text_arg}},
+            "else":false},
+        "then":[{"op":"put","table":table,"key":key,
+            "fields":{(revision.0):{"$":"arg","name":revision_arg},(text.0):""}}],
+        "else":[]
+    });
+    if *clear != expected {
+        return None;
+    }
+    let remaining: Vec<_> = steps[..first]
+        .iter()
+        .chain(&steps[first + 3..steps.len() - 1])
+        .cloned()
+        .collect();
+    if !remaining.iter().any(|step| {
+        step["op"] == "put"
+            && step["table"] != table
+            && step["fields"].as_object().is_some_and(|fields| {
+                fields
+                    .values()
+                    .any(|value| *value == json!({"$":"arg","name":text_arg}))
+            })
+    }) || remaining.iter().any(|step| step["op"] == "capture")
+    {
+        return None;
+    }
+    Some((table.to_owned(), remaining))
+}
+
 impl Composer {
     fn verify(&self, program: &Program, relation: &str, alias: &str) -> Result<()> {
         let events = &program.plan["events"];
@@ -219,6 +288,8 @@ impl Composer {
             return Err(invalid_composer());
         }
         let key = json!({"$":"key","parts":[{"$":"actor"},{"$":"eventId"}]});
+        let reviewed = without_owned_draft(program, steps);
+        let steps = reviewed.as_ref().map_or(steps, |(_, steps)| steps);
         let mut primary: Option<&Value> = None;
         let mut marker: Option<&Value> = None;
         for step in steps {
@@ -425,6 +496,7 @@ impl Bundle {
         tx: &Transaction<'_>,
         target: &FileTarget<'_>,
         composer: &Composer,
+        program: &Program,
         actor: &Session,
         patches: &'a Value,
     ) -> Result<&'a str> {
@@ -443,22 +515,39 @@ impl Bundle {
         if owner.next().is_some() || row["row"]["issuer"] != actor.id {
             return Err(invalid());
         }
-        match emitted.len() {
-            1 => {}
-            2 => {
-                let spec = composer.marker.as_ref().ok_or_else(invalid)?;
-                let marker = emitted
-                    .iter()
-                    .find(|patch| patch["table"] == spec.relation)
-                    .ok_or_else(invalid)?;
-                if marker["key"] != id
-                    || marker["row"]["issuer"] != actor.id
-                    || marker["row"][&spec.marker_field] != row["row"][&spec.source_field]
+        let draft_relation = program.plan["events"][&composer.verb]
+            .as_array()
+            .and_then(|steps| without_owned_draft(program, steps))
+            .map(|(relation, _)| relation);
+        let mut marker_seen = false;
+        let mut draft_seen = false;
+        for patch in emitted
+            .iter()
+            .filter(|patch| patch["table"] != target.relation)
+        {
+            if let Some(spec) = composer
+                .marker
+                .as_ref()
+                .filter(|spec| patch["table"] == spec.relation)
+            {
+                if marker_seen
+                    || patch["key"] != id
+                    || patch["row"]["issuer"] != actor.id
+                    || patch["row"][&spec.marker_field] != row["row"][&spec.source_field]
                 {
                     return Err(invalid());
                 }
+                marker_seen = true;
+            } else if !draft_seen
+                && draft_relation
+                    .as_ref()
+                    .is_some_and(|draft| patch["table"] == *draft)
+                && patch["key"] == actor.id
+            {
+                draft_seen = true;
+            } else {
+                return Err(invalid());
             }
-            _ => return Err(invalid()),
         }
         if super::row_storage::seek(tx, target.workload, target.scope, target.relation, id)?
             .is_some()

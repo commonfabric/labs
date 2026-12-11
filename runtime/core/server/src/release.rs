@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
 };
 
 use crate::static_asset::Asset;
@@ -66,6 +69,54 @@ struct Manifest {
 
 fn checksum(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn optimized_wasm(raw: &Path) -> Result<Vec<u8>, Error> {
+    const OPTIMIZER_SCRIPT: &[u8] = include_bytes!("../../optimize-wasm.sh");
+    const OPTIMIZER_LOCK: &[u8] = include_bytes!("../../wasm-optimizer/package-lock.json");
+    let optimized = raw.with_extension("optimized.wasm");
+    let stamp = optimized.with_extension("wasm.sha256");
+    let read = || -> Result<Vec<u8>, Error> {
+        let bytes = fs::read(optimized)?;
+        let identity = fs::read_to_string(stamp)?;
+        let source = fs::read(raw)?;
+        if bytes == source {
+            return Err("Release WebAssembly is the raw Cargo module".into());
+        }
+        let hashes = [
+            checksum(OPTIMIZER_SCRIPT),
+            checksum(OPTIMIZER_LOCK),
+            checksum(&source),
+            checksum(&bytes),
+        ];
+        if !identity.lines().eq(hashes.iter()) {
+            return Err("Optimized WebAssembly build identity differs".into());
+        }
+        Ok(bytes)
+    };
+    read().map_err(|error| {
+        format!("Run bash optimize-wasm.sh to qualify WebAssembly: {error}").into()
+    })
+}
+
+fn checked_wasm_gzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut gzip = Command::new("gzip")
+        .args(["-n", "-9", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = gzip.stdin.take().ok_or("Cannot open gzip stream")?;
+    let encoded = thread::scope(|scope| -> std::io::Result<_> {
+        let write = scope.spawn(move || stdin.write_all(bytes));
+        let encoded = gzip.wait_with_output();
+        write.join().expect("gzip input writer")?;
+        encoded
+    })?;
+    let ceiling: usize = include_str!("../../wasm-size-ceiling.txt").trim().parse()?;
+    if !encoded.status.success() || encoded.stdout.len() > ceiling {
+        return Err(format!("Compiled host WebAssembly gzip exceeds the {ceiling}-byte ceiling or failed to compress").into());
+    }
+    Ok(encoded.stdout)
 }
 
 struct Release {
@@ -205,10 +256,17 @@ impl Inputs {
             };
             files.insert((*file).into(), ("text/javascript", bytes));
         }
-        let wasm = self.read_file(WASM, || {
-            Self::core()
-                .join("target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm")
-        })?;
+        let wasm = if self.0.is_some() {
+            self.read_file(WASM, PathBuf::new)?
+        } else {
+            let raw = Self::core()
+                .join("target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm");
+            if packaging {
+                optimized_wasm(&raw)?
+            } else {
+                optimized_wasm(&raw).or_else(|_| fs::read(raw))?
+            }
+        };
         if !wasm.starts_with(b"\0asm\x01\0\0\0") {
             return Err("Invalid compiled host WebAssembly module".into());
         }
@@ -258,6 +316,8 @@ impl Inputs {
             return Err("Package the release from the build checkout".into());
         }
         let payload = self.payload(true)?;
+        let wasm_gzip =
+            checked_wasm_gzip(&payload.get(WASM).ok_or("Missing WebAssembly module")?.1)?;
         let catalog = self.catalog()?;
         let checklist = self.checklist_source()?;
         let tracker = fs::read(self.tracker()?)?;
@@ -286,9 +346,13 @@ impl Inputs {
                 fs::create_dir_all(parent)?;
             }
             fs::write(&path, bytes)?;
-            if file != SHELL && payload.contains_key(file) {
+            if file == WASM {
+                let name = format!("{file}.gz");
+                fs::write(destination.join(&name), &wasm_gzip)?;
+                manifest.files.insert(name, checksum(&wasm_gzip));
+            } else if file != SHELL && payload.contains_key(file) {
                 // Match the compressor and flags used by the Wasm size gate.
-                let encoded = std::process::Command::new("gzip")
+                let encoded = Command::new("gzip")
                     .args(["-n", "-9", "-c", "--"])
                     .arg(&path)
                     .output()?;

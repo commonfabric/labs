@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 55 · Implementation progress</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 56 · Implementation progress</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -517,9 +517,9 @@
             <dd>4 <small>/ 4</small></dd>
           </div>
           <div
-            class="host-count"><dt>Apps needing a named UI adapter</dt><dd>0 <small>/ 4</small></dd><span>All four render authored screens</span></div>
-          <div><dt>Plan packages demonstrated</dt><dd><b data-count="D">23</b> <small>/ <b data-count="total">111</b></small></dd><span><b data-count="P">80</b> partial · <b data-count="O">3</b> open</span></div>
-          <div><dt>Packages at outside gates</dt><dd data-count="X">5</dd><a href="#milestones">See milestones</a></div>
+            class="host-count"><dt>Apps with remaining host code</dt><dd>4 <small>/ 4</small></dd><span>Includes retained revisions · 0 / 4 current screens need a named UI adapter.</span></div>
+          <div><dt>Plan packages demonstrated</dt><dd><b data-count="D">23</b> <small>/ <b data-count="total">111</b></small></dd><span><b data-count="P">80</b> partial · <b data-count="O">2</b> open</span></div>
+          <div><dt>Packages at outside gates</dt><dd data-count="X">6</dd><a href="#milestones">See milestones</a></div>
         </dl>
       </section>
       <section id="host-specialization">
@@ -537,13 +537,13 @@
           <tbody>
             <tr>
               <th scope="row">FabriChat</th>
-              <td><strong>Generic renderer.</strong> The pattern renders the transcript, threads and reactions. The shell opens the room directory from verified admission and still holds the active composer draft. Older displays retain a named reply action.</td>
+              <td><strong>Generic renderer.</strong> The main composer saves each person’s draft in the room through an authored verb. Thread and edit forms still keep their text locally. The shell follows verified room admission. Older displays retain a named reply action.</td>
               <td>Checks retained display authority. Room membership and admission use a shared roster service. File transfer and scoped reply reads use declarations.</td>
             </tr>
             <tr>
               <th scope="row">Topics</th>
               <td><strong>Generic renderer.</strong> The Topics pattern renders board cards, search, discussion, links and related-topic choices. Older displays can still load the named adapter.</td>
-              <td>The snapshot importer, retained indexes and compatibility detail route still use Topics code. The active board declares its activity clock, immutable archives, and accepted Web-link inputs. Document Index uses the same input validator with different field and verb names.</td>
+              <td>The offline snapshot importer and older installed revisions still use Topics code. The current compatibility detail URL reads the same authored projection as the item screen. The active board declares its activity clock, immutable archives, and accepted Web-link inputs. Document Index uses the same input validator with different field and verb names.</td>
             </tr>
             <tr>
               <th scope="row">Home</th>
@@ -571,6 +571,7 @@
           <div><dt>Topics discussion · 50 of 10,000 comments</dt><dd>1.65 <small>ms</small></dd><span>First HTTP page, 16.8 KB · full discussion 51.25 ms and 3.30 MB</span></div>
           <div><dt>Unique order check · 10,000 rows</dt><dd>4.98 <small>ms</small></dd><span>Matched handler request, down from 9.42 ms</span></div>
           <div><dt>Line prices · 4,000 computed rows</dt><dd>18.66 <small>ms</small></dd><span>Prepared Wasm read, down from 30.55 ms</span></div>
+          <div><dt>First Wasm download</dt><dd>242,204 <small>bytes</small></dd><span>Packaged gzip size. Search and extended text operations load separately.</span></div>
           <div><dt>Check 16 pattern modules</dt><dd>3.74 <small>s</small></dd><span>Compiler wall time, down from 15.63 s on the same inputs with identical results</span></div>
           <div><dt>Route Board · match route and service</dt><dd>1.43 <small>ms</small></dd><span>Warm HTTP read with 10,000 unrelated rows per provider · 1.21 ms at 100</span></div>
         </dl>
@@ -585,9 +586,15 @@
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
+        <h3>Build 56</h3>
+        <ul>
+          <li><strong>Finish a FabriChat message in another tab.</strong> Type in the main room composer, then reopen the room with the same login. Enter sends the message, Shift+Enter adds a line, and your newer edit survives a send from an older tab. Files and the matching draft clear commit with the message. <a href="/default/fabrichat">Open FabriChat</a> · <a href="/source/fabrichat">Read its handlers</a>.</li>
+          <li><strong>Clean up a list of route labels.</strong> The Route labels pattern splits text, trims each entry, filters empty labels and joins the result. Choose “Label north route” to see “Dock A / Dock B”. <a href="/default/route-labels">Try Route labels</a>.</li>
+          <li><strong>Search the imported board.</strong> Ranked hits fetch their activity in one indexed query. On a copy of the 4,222-topic board, fetching the activity for 20 hits fell from 61.8 to 22.9 µs median. <a href="/default/topics">Open Topics</a>.</li>
+        </ul>
         <h3>Build 55</h3>
         <ul>
-          <li><strong>Resume a room draft in another tab.</strong> Keep a draft in Room drafts, then open the same room in a second tab with the same login. Both tabs see your text. Sending an older version leaves your newer draft intact. FabriChat still uses its own composer. <a href="/default/room-draft">Open Room drafts</a>.</li>
+          <li><strong>Resume a room draft in another tab.</strong> Keep a draft in Room drafts, then open the same room in a second tab with the same login. Both tabs see your text. Sending an older version leaves your newer draft intact. <a href="/default/room-draft">Open Room drafts</a>.</li>
           <li><strong>Calculate a route’s utilization.</strong> Choose “Plan north route” to see 2 hours, 3 bays and 0.75 utilization. The pattern divides, rounds and clamps its inputs. A second viewer sees the committed plan. <a href="/default/route-planning">Open Route planning</a>.</li>
           <li><strong>Declare which links a verb accepts.</strong> Topics and Document Index name their own URL, label and kind fields. The server checks that declaration against each compiled event before accepting links. <a href="/source/topics">Read the Topics source</a>.</li>
         </ul>
@@ -788,7 +795,7 @@
       <section id="milestones">
         <h2>Milestone progress</h2>
         <p
-          id="package-totals">23 of 111 packages demonstrated. 80 partial, 3 open, 5 at outside gates.</p>
+          id="package-totals">23 of 111 packages demonstrated. 80 partial, 2 open, 6 at outside gates.</p>
         <p>Each block represents one numbered work package in the proposal. Open a milestone to see what runs and what remains. Packages vary in size.</p>
         <ul class="progress-legend" aria-label="Progress key">
           <li><i class="state-D"></i><span><b>Demonstrated</b> Main behavior exercised locally</span></li>
@@ -985,7 +992,7 @@
         </details>
         <details
           id="m7">
-          <summary><span class="milestone-id">M7</span> <b class="milestone-title">Load another pattern</b><span class="package-meter" role="img" aria-label="1 demonstrated, 7 partial, 1 open"><i class="state-D" title="M7.1 · Demonstrated"></i><i class="state-P" title="M7.2 · Partial"></i><i class="state-P" title="M7.3 · Partial"></i><i class="state-P" title="M7.4 · Partial"></i><i class="state-P" title="M7.5 · Partial"></i><i class="state-P" title="M7.6 · Partial"></i><i class="state-O" title="M7.7 · Open"></i><i class="state-P" title="M7.8 · Partial"></i><i class="state-P" title="M7.9 · Partial"></i></span><small class="package-total">1 of 9 demonstrated</small></summary>
+          <summary><span class="milestone-id">M7</span> <b class="milestone-title">Load another pattern</b><span class="package-meter" role="img" aria-label="1 demonstrated, 7 partial, 1 outside gate"><i class="state-D" title="M7.1 · Demonstrated"></i><i class="state-P" title="M7.2 · Partial"></i><i class="state-P" title="M7.3 · Partial"></i><i class="state-P" title="M7.4 · Partial"></i><i class="state-P" title="M7.5 · Partial"></i><i class="state-P" title="M7.6 · Partial"></i><i class="state-X" title="M7.7 · Outside gate"></i><i class="state-P" title="M7.8 · Partial"></i><i class="state-P" title="M7.9 · Partial"></i></span><small class="package-total">1 of 9 demonstrated</small></summary>
           <p
             class="story">I can compile a separate Checklist and add it to a running host without rebuilding the server.</p>
           <p><strong>Verified.</strong> The operator installed a fifth pattern from source and a field lock. Its verified plan, source and data survived restart.</p>
@@ -1001,7 +1008,7 @@
             <li><span class="package-id">M7.4</span><span class="package-copy"><b>Handlers</b> Checked handlers lower to mutations and selected effects. Immutable scalar captures and atomic loops with one current-row write run on native, Wasm and installed SQLite. Whole public relation loops are limited to 1,024 rows. An immutable local can capture a nullable per-user record. Numeric locals retain binary64 intermediate values through division, rounding and clamping.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.5</span><span class="package-copy"><b>Views</b> Authored templates, keyed rows and component bindings lower for the playable patterns.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.6</span><span class="package-copy"><b>Composition</b> Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. A real cf-checkbox uses the same occurrence token through reorder and reopen. The single-action pin keeps its identity. General query and reference inputs remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M7.7</span><span class="package-copy"><b>The complete verifier</b> Full static label-derivation verification remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M7.7</span><span class="package-copy"><b>The complete verifier</b> M7.7 requires a ruling on trusting the verifier for flow precision before it can admit static label derivations. The local runtime keeps those labels dynamic.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
             <li><span class="package-id">M7.8</span><span class="package-copy"><b>Static verdicts in the plan</b> An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.9</span><span class="package-copy"><b>The workloads compiled, and the census</b> All four workloads compile from source. The batch checker reproduces the unchanged census of 477 originals. All 45 authored modules under row-patterns pass their field locks. Original module support and target qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
           </ol>
@@ -1144,6 +1151,7 @@
         <h2>Evidence &amp; decision log</h2>
         <nav
           aria-label="Supporting records">
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-fabrichat-drafts-and-route-labels.md">Build 56 FabriChat drafts, delimited text, Wasm delivery and Topics search</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-room-drafts-and-numeric-expressions.md">Build 55 room drafts, fractional calculations, link admission and compiler timings</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-draft-sends-array-transforms-and-archives.md">Build 54 send recovery, array transformations, archive admission and worker timings</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-filter-and-local-arrays.md">Build 53 per-tab filters, local arrays and first-screen timings</a>

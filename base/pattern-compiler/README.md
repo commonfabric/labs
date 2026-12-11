@@ -341,6 +341,25 @@ Use at most four nested predicates. Invocations and inspected string bytes use
 the shared handler fuel budget. Read any table values into scalar locals before
 invoking the callback; callback bodies are expressions.
 
+## Delimited text in handlers
+
+A handler can split a string with a literal or typed string separator, map or
+filter the result with scalar callbacks, and join the resulting string array.
+Chain the calls or bind intermediate arrays with `const`. For example, the
+[route labels fixture](test/fixtures/route-labels.tsx) splits a list, trims each
+label, drops empty labels, and persists a formatted string. The default join
+separator is a comma. Join accepts string elements, so a mapping can explicitly
+choose the representation of other scalar values.
+
+Split follows JavaScript's unsigned 32-bit limit conversion and preserves
+leading, trailing, and adjacent empty fields until an explicit filter removes
+them. An empty separator addresses UTF-16 code units. The row representation
+rejects an unpaired surrogate rather than changing it to a replacement
+character. A split can yield at most 128 elements. Splits, callback work, and
+join output bytes use the shared handler fuel. The transaction refuses before
+publishing any changed rows if a bound or representation check fails. RegExp
+separators and coercion of arbitrary join elements are outside this lowering.
+
 ## Sibling helper modules
 
 Import scalar helpers with a named import such as

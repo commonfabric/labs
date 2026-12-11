@@ -50,6 +50,13 @@ impl ViewInputs {
         self.relations.insert(name.into(), class);
     }
 
+    fn visit_array(&mut self, tables: &Tables, source: &super::expression::ArrayInput) {
+        self.request = true;
+        if let super::expression::ArrayInput::Computed(expr) = source {
+            self.visit(tables, expr);
+        }
+    }
+
     fn visit(&mut self, tables: &Tables, expr: &Expr) {
         match expr {
             Expr::Actor => self.viewer = true,
@@ -105,14 +112,18 @@ impl ViewInputs {
                     self.visit(tables, operand);
                 }
             }
-            Expr::ArrayRead { index, .. } => {
+            Expr::ArrayRead { index, source } => {
+                self.visit_array(tables, source);
                 self.request = true;
                 if let Some((index, fallback)) = index {
                     self.visit(tables, index);
                     self.visit(tables, fallback);
                 }
             }
-            Expr::ArrayCallback { predicate, .. } => {
+            Expr::ArrayCallback {
+                predicate, source, ..
+            } => {
+                self.visit_array(tables, source);
                 self.request = true;
                 self.visit(tables, predicate);
             }
@@ -126,6 +137,12 @@ impl ViewInputs {
                 }
             }
             Expr::Count(value) | Expr::Not(value) => self.visit(tables, value),
+            Expr::ArrayJoin(source, separator) => {
+                self.visit_array(tables, source);
+                if let Some(separator) = separator {
+                    self.visit(tables, separator);
+                }
+            }
             Expr::Text(value, operation) => {
                 self.visit(tables, value);
                 let (argument, end) = match operation {
@@ -136,6 +153,13 @@ impl ViewInputs {
                     TextOperation::Access {
                         position, fallback, ..
                     } => (position, fallback),
+                    TextOperation::Split(separator, limit) => {
+                        self.request = true;
+                        for expr in separator.iter().chain(limit) {
+                            self.visit(tables, expr);
+                        }
+                        return;
+                    }
                     TextOperation::Length | TextOperation::Trim(_) => return,
                 };
                 self.visit(tables, argument);

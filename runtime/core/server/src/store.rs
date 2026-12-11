@@ -898,6 +898,20 @@ impl Store {
             .programs
             .get("topics")
             .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
+        if program.has_authored_item_context() {
+            let mut reply = self
+                .item_detail_page("topics", key, actor, None)
+                .map_err(|error| {
+                    if error.status.as_u16() == 404 {
+                        Failure::new(404, "Unknown topic")
+                    } else {
+                        error
+                    }
+                })?;
+            return Ok(
+                json!({"ok":true,"topic":reply["item"].take(),"stamp":reply["stamp"].take()}),
+            );
+        }
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let output = topics_search::detail(&tx, program, key, actor)?;
@@ -2331,7 +2345,8 @@ fn apply_event(
                     scope,
                     relation: projection.relation(),
                 };
-                let key = bundle.target_row(tx, &target, composer, actor, &output["patches"])?;
+                let key =
+                    bundle.target_row(tx, &target, composer, program, actor, &output["patches"])?;
                 Ok::<_, Failure>((target, bundle, key.to_owned()))
             })
             .transpose()?;
@@ -2653,7 +2668,7 @@ fn apply(
 #[test]
 fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
-        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V8, false),
+        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V20, false),
         (crate::HOME_PLAN, upgrade::HOME_V5, true),
         (crate::TOPICS_PLAN, topics_activity::TOPICS_V7, false),
         (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V8, false),

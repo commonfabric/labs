@@ -59,6 +59,7 @@
       "output": "files",
       "compose": {
         "send": { "verb": "sendAttached" },
+        "sendComposer": { "verb": "sendComposerAttached" },
         "reply": { "verb": "replyAttached" },
         "postReply": {
           "verb": "postReplyAttached",
@@ -88,13 +89,42 @@
       },
       "replyPlacement": {
         "mode": "viewerKey"
-      }
+      },
+      "composerDraft": { "mode": "viewerKey" }
     },
     "title": "FabriChat",
     "private": false,
     "predict": false,
     "source": "row-patterns/playable/fabrichat.tsx",
     "predecessors": [
+      {
+        "path": "row-patterns/playable/history/fabrichat-v18.json",
+        "digest": "945b8645da7940fcb67f628adac37cc7217316186d80cbeeecf675486ad6c47d",
+        "roomAdmission": "ownerSelectedRoster",
+        "attachmentView": {
+          "relation": "messages",
+          "source": "messages",
+          "output": "files",
+          "compose": {
+            "send": { "verb": "sendAttached" },
+            "reply": { "verb": "replyAttached" },
+            "postReply": {
+              "verb": "postReplyAttached",
+              "marker": {
+                "relation": "mainReplies",
+                "sourceField": "replyTo",
+                "markerField": "rootId"
+              }
+            }
+          }
+        },
+        "collectionInputs": {
+          "reactions": { "mode": "reference", "field": "messageId" },
+          "messageEdits": { "mode": "reference", "field": "messageId" },
+          "mainReplies": { "mode": "selectedKey" },
+          "replyPlacement": { "mode": "viewerKey" }
+        }
+      },
       {
         "path": "row-patterns/playable/history/fabrichat-v7.json",
         "attachmentView": {

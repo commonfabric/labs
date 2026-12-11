@@ -105,13 +105,14 @@ jobs:
           cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
           cargo test --locked --package commonfabric-core-store --target wasm32-unknown-unknown --lib
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
+          bash optimize-wasm.sh
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text,callback
-          node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           cargo build --locked --package commonfabric-core-testgen --example callback_cases
           node testgen/check-callbacks.mjs target/debug/examples/callback_cases target/debug/commonfabric-core-abi target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --features kept-flat-map --target-dir target/flat-map
-          bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           printf "Optional flatMap evaluation profile is %s compressed bytes\n" "$(gzip -n -9 -c target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm | wc -c)"
 
       - name: Check authoring declarations, four survey sources and search references
@@ -133,12 +134,12 @@ jobs:
         run: |
           deno run --frozen --allow-read --allow-env --allow-run=target/debug/commonfabric-core-engine \
             ../../base/pattern-compiler/test/run-native.ts target/debug/commonfabric-core-engine \
-            target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+            target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
 
       - name: 🧪 Check authored flow diagnostics in WebAssembly
         run: |
           deno run --frozen --allow-read --allow-env workloads/check-flow-report.ts \
-            target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+            target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
 
       - name: 🧪 Verify interactive workloads and restart
         run: |
@@ -199,23 +200,23 @@ jobs:
           python3 -B server/tests/actor_private_revision.py target/debug/commonfabric-row-server
           python3 -B server/tests/observer_session.py target/debug/commonfabric-row-server
           python3 -B tests/composition/kept_flat_map.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
-          python3 -B tests/composition/keyed_join.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
-          python3 -B tests/composition/grouped_summary.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
-          python3 -B tests/composition/correlated_count.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/keyed_join.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
+          python3 -B tests/composition/grouped_summary.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
+          python3 -B tests/composition/correlated_count.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
           python3 -B tests/composition/held_row_assignment.py target/debug/commonfabric-row-server
           python3 -B tests/composition/collection_remove.py target/debug/commonfabric-row-server
           python3 -B tests/composition/writing_helpers.py target/debug/commonfabric-row-server
           python3 -B tests/composition/handler_switch.py target/debug/commonfabric-row-server
           python3 -B tests/composition/warehouse_iteration.py target/debug/commonfabric-row-server
-          python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
           python3 -B tests/composition/composite_query.py target/debug/commonfabric-row-server
           python3 -B tests/composition/view_find.py target/debug/commonfabric-row-server
           python3 -B tests/composition/thread_window.py target/debug/commonfabric-row-server
-          python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
-          python3 -B tests/composition/natural_reference.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
+          python3 -B tests/composition/natural_reference.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
           python3 -B tests/composition/indexed_handlers.py target/debug/commonfabric-row-server
-          python3 -B tests/composition/natural_find.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
-          python3 -B tests/composition/double_append.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/natural_find.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
+          python3 -B tests/composition/double_append.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
           python3 -B tests/composition/structured_events.py target/debug/commonfabric-row-server
           python3 -B tests/composition/nullable_events.py target/debug/commonfabric-row-server
           python3 -B tests/composition/tagged_events.py target/debug/commonfabric-row-server
@@ -265,6 +266,7 @@ jobs:
           python3 -B server/tests/row_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/named_room_admission.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/room_draft.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/fabrichat_draft.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
@@ -280,7 +282,7 @@ jobs:
           python3 -B server/tests/row_editor.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
-          python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser
+          python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm --browser
           python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/nested_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/writable_child.py target/debug/commonfabric-row-server --browser

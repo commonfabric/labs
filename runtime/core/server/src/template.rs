@@ -1967,7 +1967,12 @@ impl<'a> Validator<'a> {
         let Some(tag) = node["tag"].as_str() else {
             return self.value(node, depth, row, false);
         };
-        if !TAGS.contains(&tag) || !only(object, &["tag", "attrs", "children", "action", "field"]) {
+        if !TAGS.contains(&tag)
+            || !only(
+                object,
+                &["tag", "attrs", "children", "action", "field", "input"],
+            )
+        {
             return Err(invalid());
         }
         let attrs = node["attrs"].as_object().ok_or_else(invalid)?;
@@ -2014,6 +2019,49 @@ impl<'a> Validator<'a> {
                     || attrs.contains_key("href")
                     || attrs.contains_key("target")
                     || object.contains_key("action"))
+            {
+                return Err(invalid());
+            }
+        }
+        if let Some(input) = node.get("input") {
+            let input = input.as_object().ok_or_else(invalid)?;
+            let verb = input
+                .get("verb")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            let arg = input
+                .get("arg")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            let args = self.display["verbs"][verb]["args"]
+                .as_object()
+                .ok_or_else(invalid)?;
+            let event = self.plan["events"][verb].as_array().ok_or_else(invalid)?;
+            let [write] = event.as_slice() else {
+                return Err(invalid());
+            };
+            let table = write["table"].as_str().ok_or_else(invalid)?;
+            let schema = &self.plan["tables"][table];
+            if !only(input, &["verb", "arg"])
+                || tag != "textarea"
+                || row
+                || object.contains_key("action")
+                || !attrs.contains_key("value")
+                || attrs.contains_key("data-draft-key")
+                || args.len() != 1
+                || !args
+                    .get(arg)
+                    .is_some_and(|arg| arg["required"] == true && arg["type"] == "string")
+                || write["op"] != "put"
+                || write["key"] != serde_json::json!({"$":"actor"})
+                || schema["read"] != "self"
+                || schema["write"] != "self"
+                || !write["fields"].as_object().is_some_and(|fields| {
+                    fields.iter().any(|(field, value)| {
+                        schema["fields"][field] == "string"
+                            && *value == serde_json::json!({"$":"arg","name":arg})
+                    })
+                })
             {
                 return Err(invalid());
             }

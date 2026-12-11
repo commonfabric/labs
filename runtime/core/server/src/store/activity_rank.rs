@@ -215,24 +215,39 @@ impl Window {
         {
             return Ok(());
         }
-        let mut rank = db.prepare_cached(
-            "SELECT stamp,metadata FROM row_activity_rank WHERE workload=?1 AND row_key=?2",
-        )?;
         let hits = reply["hits"]
             .as_array_mut()
             .ok_or_else(|| Failure::internal("Missing public search hits"))?;
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<_> = hits
+            .iter()
+            .map(|hit| {
+                hit["key"]
+                    .as_str()
+                    .ok_or_else(|| Failure::internal("Missing public search key"))
+            })
+            .collect::<Result<_>>()?;
+        let mut rank = db.prepare_cached(
+            "SELECT row_key,stamp,metadata FROM row_activity_rank
+             WHERE workload=?1 AND row_key IN (SELECT value FROM json_each(?2))",
+        )?;
+        let mut rows = rank.query(params![workload, serde_json::to_string(&keys)?])?;
+        let mut by_key = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let stamp: i64 = row.get(1)?;
+            let metadata: Option<String> = row.get(2)?;
+            let projection = match metadata {
+                Some(metadata) => serde_json::from_str(&metadata)?,
+                None => json!({"lastActivityAt":stamp}),
+            };
+            by_key.insert(key, projection);
+        }
         for hit in hits {
-            let key = hit["key"]
-                .as_str()
-                .ok_or_else(|| Failure::internal("Missing public search key"))?;
-            let clock: Option<(i64, Option<String>)> = rank
-                .query_row(params![workload, key], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()?;
-            if let Some((stamp, metadata)) = clock {
-                hit[&self.output] = match metadata {
-                    Some(metadata) => serde_json::from_str(&metadata)?,
-                    None => json!({"lastActivityAt":stamp}),
-                };
+            if let Some(metadata) = hit["key"].as_str().and_then(|key| by_key.remove(key)) {
+                hit[&self.output] = metadata;
             }
         }
         Ok(())

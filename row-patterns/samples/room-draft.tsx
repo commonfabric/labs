@@ -15,8 +15,8 @@ import {
   requestId,
   require,
   rowKey,
-  submit,
   template,
+  writeText,
 } from "@commonfabric/pattern-language/prototype";
 
 interface Draft {
@@ -83,16 +83,13 @@ export default pattern<State, Visible & Verbs & { [UI]: unknown }>(
     [UI]: template((view: Visible, verbs: Verbs) => (
       <section aria-label="Room drafts">
         <h2>Room drafts</h2>
-        <form onSubmit={submit(verbs.keepDraft)}>
-          <label>
-            Draft<textarea
-              name="value"
-              aria-label="Draft"
-              value={view.draftValue ?? ""}
-            />
-          </label>
-          <button type="submit">Keep draft</button>
-        </form>
+        <label>
+          Draft<textarea
+            aria-label="Draft"
+            value={view.draftValue ?? ""}
+            onInput={writeText(verbs.keepDraft, "value")}
+          />
+        </label>
         <p id="current-draft">
           {view.ready ? view.draftValue : "No draft"}
         </p>

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/fabrichat",
-  "revision": 18,
+  "revision": 20,
   "relations": [
     {
       "id": "f722aea28771651ec499c476095a033b205b7f875d0553605af91548c2e3b219",
@@ -118,6 +118,26 @@
           "name": "alsoToMain",
           "storage": "alsoToMain",
           "type": "boolean"
+        }
+      ]
+    },
+    {
+      "id": "f4fadd62bab9586cc6e8b07de20af203a8cf729122701704b945a6c8c34b5cc6",
+      "name": "composerDraft",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "c1ae683d1073a632061031de37f92279c209fdc219d47318abfa1b275ce6626c",
+          "name": "revision",
+          "storage": "revision",
+          "type": "string"
+        },
+        {
+          "id": "c209d7ec3470128cd8cef583111201600df624c2d2b803a0679f7b10f2bc098e",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
         }
       ]
     }
@@ -315,6 +335,81 @@
         "write",
         "setReplyPlacement",
         "replyPlacement"
+      ]
+    },
+    {
+      "id": "0fb6790f4fbbd208096f4501a7a6e55a955ac2c684b8e3eb77f211ab4b009bc3",
+      "path": [
+        "output",
+        "composerRevision"
+      ]
+    },
+    {
+      "id": "ef367e3161d99476b0759a56606ac6d325006b3c61de2194be0cce099a48a148",
+      "path": [
+        "output",
+        "composerText"
+      ]
+    },
+    {
+      "id": "20f4726915a0c3cd931f069db168e31ffaca7596f39da176f3f3f3b428da8366",
+      "path": [
+        "verb",
+        "keepComposer"
+      ]
+    },
+    {
+      "id": "2dc7cc694aee85e2426ddd1fb2b889ed77694f73debb0ee91ebe55fdd21cf3ad",
+      "path": [
+        "verb",
+        "sendComposer"
+      ]
+    },
+    {
+      "id": "ccb52cf0236883030f707fbd6df71e01f8bcee77546dc747075cf27f6b9aed65",
+      "path": [
+        "verb",
+        "sendComposerAttached"
+      ]
+    },
+    {
+      "id": "a2b2cf442b3e390c75fd1ed74347d47bb2ffa82cfd0ffd5a42759535e95e96e3",
+      "path": [
+        "write",
+        "keepComposer",
+        "composerDraft"
+      ]
+    },
+    {
+      "id": "458b3e344f41ec2fe6af3eb924af96111945fbdac2b001fa49158dcfbc4524fa",
+      "path": [
+        "write",
+        "sendComposer",
+        "composerDraft"
+      ]
+    },
+    {
+      "id": "6f0d0866af5d413fd83b2abcbd63b36cf6b104c5beaf54b1bb62a9fc6364745d",
+      "path": [
+        "write",
+        "sendComposer",
+        "messages"
+      ]
+    },
+    {
+      "id": "4cb0ace3b6951315dc0dc20097a2e2219c49a9d09359dab4adad42b2df86a6e1",
+      "path": [
+        "write",
+        "sendComposerAttached",
+        "composerDraft"
+      ]
+    },
+    {
+      "id": "b63c6ad169ad7a24b17cfc4b267749a92efb1057be6f365fea9793ede45cdd7b",
+      "path": [
+        "write",
+        "sendComposerAttached",
+        "messages"
       ]
     }
   ]

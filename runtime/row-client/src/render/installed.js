@@ -304,6 +304,7 @@ function mountAuthored(
   const localForms = new Map();
   const drafts = new Map();
   const effectSlots = new Map();
+  const pendingInputs = new Set();
   const dialogs = new Set();
   let state;
   let mounted;
@@ -505,7 +506,20 @@ function mountAuthored(
     },
     allowAttachments: () => state.allowAttachments,
     reportUnavailable: fail,
-    saving: () => state.saving,
+    canWriteInput: () => state.fresh && state.canWrite,
+    canCommitInput: () => state.fresh && state.canWrite && !state.saving,
+    pendingInput(token, pending) {
+      if (pending === pendingInputs.has(token)) return;
+      if (pending) pendingInputs.add(token);
+      else pendingInputs.delete(token);
+      queueMicrotask(() => {
+        if (visible.isConnected) onLocalUpdate?.();
+      });
+    },
+    commitInput(verb, arg, value, settled) {
+      return send(verb, { [arg]: value }, undefined, undefined, settled);
+    },
+    saving: () => state.saving || pendingInputs.size > 0,
     search: () => state.search,
     clearSearch() {
       if (visible.isConnected) invokeLocal?.("clearPublicSearch");

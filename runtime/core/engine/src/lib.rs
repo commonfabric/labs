@@ -1465,7 +1465,12 @@ fn capture_json(context: &Context, expression: &Expr) -> Result<Value> {
         }
         Ok(())
     };
-    if matches!(expression, Expr::ArrayCallback { method, .. } if method.returns_array()) {
+    if matches!(expression, Expr::ArrayCallback { method, .. } if method.returns_array())
+        || matches!(
+            expression,
+            Expr::Text(_, expression::TextOperation::Split(..))
+        )
+    {
         let value = eval(context, expression)?;
         debit(&value)?;
         return Ok(value);
