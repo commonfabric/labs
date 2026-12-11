@@ -143,6 +143,42 @@ describe("scheduler-event-refused-commit", () => {
     );
   });
 
+  it("reports an `EventCommitRefusedError` for the codec's refusal of the committed data", async () => {
+    await open();
+    refuseNextTransact(server, {
+      name: "UnencodableValueError",
+      message: "record key too long",
+    });
+
+    expect(await send("offer")).toBe("error");
+    await runtime.idle();
+
+    expect(handlerRuns).toBe(1);
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toBeInstanceOf(EventCommitRefusedError);
+    const refused = errors[0] as EventCommitRefusedError;
+    expect(refused.rejection).toBe("terminal");
+    expect((refused.cause as { name?: string }).name).toBe(
+      "UnencodableValueError",
+    );
+  });
+
+  it("reports nothing for a row-label refusal of the committed data", async () => {
+    // A terminal refusal other than the codec's is observable through the
+    // commit telemetry marker, not the error channel.
+    await open();
+    refuseNextTransact(server, {
+      name: "RowLabelCommitError",
+      message: "sqlite commit refused: row label verdict",
+    });
+
+    expect(await send("offer")).toBe("error");
+    await runtime.idle();
+
+    expect(handlerRuns).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
   it("reports nothing for a lost receipt race", async () => {
     // The same invocation already committed, so nothing was lost.
     await open();

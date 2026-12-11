@@ -25,7 +25,7 @@ import {
 } from "./test-records-crypto.ts";
 import {
   DATASET_PREFIXES,
-  GCP_PROJECT,
+  KEY_HOLDER_PROJECT,
   storeBucket,
   storePrefix,
 } from "./test-records-config.ts";
@@ -122,17 +122,17 @@ export async function ensureServiceAccount(
   username: string,
 ): Promise<string> {
   const accountId = await accountIdFor(username);
-  const email = `${accountId}@${GCP_PROJECT}.iam.gserviceaccount.com`;
+  const email = `${accountId}@${KEY_HOLDER_PROJECT}.iam.gserviceaccount.com`;
   const got = await gcp(
     client,
     "GET",
-    `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}`,
+    `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}`,
   );
   if (got.status === 404) {
     const created = await gcp(
       client,
       "POST",
-      `${IAM}/projects/${GCP_PROJECT}/serviceAccounts`,
+      `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts`,
       {
         accountId,
         serviceAccount: { displayName: displayNameFor(username) },
@@ -155,7 +155,7 @@ export async function ensureServiceAccount(
     const enabled = await gcp(
       client,
       "POST",
-      `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}:enable`,
+      `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}:enable`,
       {},
     );
     if (enabled.status !== 200) {
@@ -272,7 +272,8 @@ export async function mintKey(
   email: string,
   username: string,
 ): Promise<string> {
-  const account = `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}`;
+  const account =
+    `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}`;
   const before = await gcp(
     client,
     "GET",

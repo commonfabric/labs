@@ -1868,8 +1868,11 @@ export type SessionDescriptor = {
    * opened with `actingAs: "space-owner"` by a principal in the memory
    * ACL's DELEGATING class (`acl.delegatingDids` and `acl.isDelegatingPeer`
    * — under the flag, the co-hosted process identity and, behind the memory
-   * router, each toolshed identity its directory lists; the LT5 trust
-   * footing of the write plane's carried actors) has its READ-class
+   * router, each toolshed identity its directory lists but for one it lists
+   * `delegating: false`; the LT5 trust
+   * footing of the write plane's carried actors; on a person's toolshed,
+   * the provider identities it is configured with, which only read there)
+   * has its READ-class
    * capability decisions
    * resolved as the space's ACL OWNER — the user whose space it is —
    * which the server resolves itself from the ACL (the ruled
@@ -3114,8 +3117,9 @@ export type V2Error = {
 
   /**
    * Stable name of the reason for a refusal, on an error whose kind
-   * classifies its refusals: a `PatternLifecycleRefusal` or a
-   * `SpaceInviteRefusal`. A client branches on this, never on `message`.
+   * classifies its refusals: a `PatternLifecycleRefusal`, a
+   * `SpaceInviteRefusal`, or an `UnencodableValueError`, whose `code` is the
+   * refusal's `kind`. A client branches on this, never on `message`.
    */
   code?: string;
 

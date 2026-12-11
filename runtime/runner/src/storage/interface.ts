@@ -110,7 +110,7 @@ import type {
 import type { EntityId } from "../create-ref.ts";
 import type { NormalizedFullLink } from "../link-types.ts";
 import { RAW_META_WRITE } from "../meta-seam.ts";
-import type { SpaceHostRegistration } from "../space-host.ts";
+import type { OwnerSpaceHosts, SpaceHostRegistration } from "../space-host.ts";
 import type { BaseMemoryAddress } from "../traverse.ts";
 import type { MergeableOpDelta } from "./mergeable-ops.ts";
 import type {
@@ -708,6 +708,14 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
   spaceAccessError?(space: MemorySpace): Error | undefined;
 
   /**
+   * The spaces this manager's `spaceHostMap` seeds, each with the host it
+   * reads that space at, fixed for the manager's life. A serving manager
+   * reads such a space there in an ordinary session signed by its own key
+   * (serving-loop.md §2, "A space at a host the launch names").
+   */
+  spaceHostSeeds?(): ReadonlyMap<MemorySpace, string>;
+
+  /**
    * Whether the memory server has answered for `space`: `true` once it has
    * admitted this manager's session there or refused it, `false` while it has
    * not, and `undefined` when no memory server answers for the space, as for
@@ -1048,6 +1056,13 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * with the memory server can hold one.
    */
   installForeignScopedReadGrant?(grant: ForeignScopedReadGrant): void;
+
+  /**
+   * Installs the spaces the served space's owner's own toolshed hosts, each
+   * read there from then on (serving-loop.md §2, "A space hosted by the
+   * owner's own toolshed"). Optional: only a serving manager dials one.
+   */
+  installOwnerSpaceHosts?(hosts: OwnerSpaceHosts): void;
 
   /**
    * Generation of the currently in-flight load for an entity key, or

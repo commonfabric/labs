@@ -154,7 +154,7 @@ export async function clickInRow(
 
 /**
  * Whether every name in `names` is the whole text of a profile badge, which
- * is what a participant chip shows once its profile, in a space of its own,
+ * is what a member chip shows once its profile, in a space of its own,
  * has arrived.
  */
 const badgesShow = (probe: ProbeApi, names: readonly string[]): boolean => {

@@ -10,8 +10,8 @@ import {
   TESTS,
   Writable,
 } from "commonfabric";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import Loom from "./main.tsx";
-import { joinAsViewer } from "./participants.tsx";
 import type { ParticipantRoster } from "./schemas.tsx";
 
 type TestProfile = Confidential<

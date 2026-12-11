@@ -491,8 +491,11 @@ previous keys before the new one exists — a person holds one live key,
 never two, and re-requesting is how a lost or compromised key is
 rotated — and a daily
 janitor disables accounts after a month without pull-request activity
-and re-enables them on return. The **compactor** holds create on
-`aggregated/` through a provider pinned to its own daily workflow file,
+in any reporting repository and re-enables them on return. The accounts
+live in a project of their own, `cf-test-record-keys`, which holds
+nothing else, because the workflows' identity that manages them can
+manage every service account in whichever project they are in. The
+**compactor** holds create on `aggregated/` through a provider pinned to its own daily workflow file,
 the relay's arrangement again, and rewrites each closed day of raw
 records — after a seven-day late-arrival lag — as validated rollup shards
 that keep each report's context line ahead of its records; a day with

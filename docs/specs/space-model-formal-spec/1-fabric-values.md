@@ -3910,6 +3910,16 @@ The encoding act's walk processes the `FabricValue` tree:
 
 Circular references are detected via a `Set<object>` tracked during the walk.
 
+Every refusal the walk makes, and every refusal a codec's `encode()` makes of a
+value whose present state the format cannot write down, throws an
+`UnencodableValueError` (`codec-common/`). Its `kind` names what was refused —
+`cycle`, `no-codec`, `reserved-record-key`, `record-key-too-long`, or
+`unwritable-state` — and its `name` is `UnencodableValueError`. The value
+itself is not kept on the error. A refusal is a property of the value and the
+format, so encoding the same value again is refused again, which is what lets a
+caller tell it from a transient failure. Unlike a decode, an encode has no
+lenient setting: the value is a local caller's own, not data off a channel.
+
 #### The decode walk (`decodeValue()`)
 
 The decoding act's walk processes the `JsonCodecValue` tree:

@@ -307,20 +307,22 @@ design, as below.
 - **A room keeps its own participants.** A room in a space of its own keeps
   the space's participants through `addParticipant`, the roster's one writer
   (`patterns/system/loom/participants.tsx`): the manager that creates or
-  accepts the room adds its user, from an event that follows. As a stop-gap, a
-  member whose manager has done neither is not on the roster, and is shown
-  among the participants only once they write, as an author. A room in an
-  existing social space lists that space's participants, then those who
-  joined the room itself.
+  accepts the room adds its user, from an event that follows. A member whose
+  manager has done neither, or who was listed before their profile resolved,
+  is not on the roster until they send the room's `joinAsViewer`
+  (`patterns/system/social-space/join-as-viewer.ts`), which lists the sender's
+  own profile, as every social space's root does. A room in an existing
+  social space lists that space's participants, then those who joined the
+  room itself.
 - **Principals.** A handler learns the principal it acts for
   (`currentPrincipal()`), so the manager refuses a direct room with the user
   themself and leaves them out of a group's other members. The manager takes
-  principals as typed. A room offers a direct chat with each participant
-  whose profile attests a principal (`principalOf()`), except the viewer, by
-  sending that principal to the `openDirect` of the viewer's manager, found
-  with `#chatManager`. `accept` takes a direct room's counterpart from the
-  label on its `about.record`, and refuses one the event names otherwise (see
-  [writers and labels](#writers-and-labels)).
+  principals as typed. A room offers a direct chat with each of its members
+  who has a profile, except the viewer, by naming that profile to the
+  `openDirect` of the viewer's manager, found with `#chatManager`, which reads
+  whose it is (`profileOwnerOf()`). `accept` takes a direct room's
+  counterpart from the label on its `about.record`, and refuses one the event
+  names otherwise (see [writers and labels](#writers-and-labels)).
 - **A direct room is labeled by its counterpart's principal.** The manager's
   rendering labels a direct room with no title `With` and its counterpart's
   principal, shortened by `shortDid()`, rather than by the counterpart's
@@ -420,9 +422,13 @@ design, as below.
   [first contact](FabriChatManager.md#first-contact)), so the manager's
   rendering shows each queued notice with a link to its room, for the room's
   creator to send on, until it is reported delivered or the room's roster
-  lists its recipient. Whoever opens the room's link, and whoever forgot the
-  room, joins it by writing in it: the room sends the writer's manager
-  `joinRoom`, which lists the room, or lists a forgotten one again.
+  lists its recipient. Whoever opens the room's link in the labs shell joins
+  it by the visit, which has Home register and the manager accept a room Home
+  holds no entry for
+  ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
+  Whoever opens it in another host, or forgot the room, joins it by writing in
+  it: the room sends the writer's manager `joinRoom`, which lists the room, or
+  lists a forgotten one again.
 - **The index discovers rooms and keeps individual choices.** The manager
   lists saved standalone rooms from Home's shared-space catalog, and finds
   declared conversations through other saved spaces' root `chatRoom` links.
@@ -433,8 +439,9 @@ design, as below.
   room supplies its container's declaration, and restores an archived room
   unless an acceptance sets `keepArchived`. A successful message or reaction
   sends this declaration to `joinRoom`. The host can also join the declared
-  conversation when the user visits a container
-  ([visiting rooms](../../features/private-inbox.md#joining-a-room-the-user-visits)).
+  conversation when the user visits a container, having Home register a Loom
+  it holds no entry for first
+  ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 - **Request ids.** A rendered control sends no `requestId`, and the manager
   uses the event's own key (`eventKey()`), which is the same on every run of
   that event.

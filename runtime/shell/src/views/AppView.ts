@@ -1097,9 +1097,10 @@ export class XAppView extends BaseView {
       this.#homeBringUp = { rt, done: this.#bringUpHome(rt) };
     }
 
-    // Each space a runtime shows a piece of, in turn, is one whose room the
-    // user may have joined by visiting it. The worker decides whether it is a
-    // room, and the user's chat manager whether that changes anything.
+    // Each space a runtime shows a piece of, in turn, is one the user may
+    // have joined by visiting it. The worker decides whether it is a social
+    // space or declares a room, and Home and the user's chat manager whether
+    // that changes anything.
     const space = this.space;
     if (
       rt !== undefined && space !== undefined &&
@@ -1138,13 +1139,14 @@ export class XAppView extends BaseView {
   }
 
   /**
-   * Helper for `updated()`, which asks `rt`'s worker to have the user join the
-   * room in `space`, a piece of which is on screen, once Home's bring-up has
-   * answered and the view has settled. The worker joins the user only to a
-   * FabriChat room they can write to, and does nothing for a user with no
-   * Home, so every space shown is asked about. Joining a room makes it one of
-   * the user's chats, and lists a forgotten one again: in this shell, visiting
-   * a room is joining it.
+   * Helper for `updated()`, which asks `rt`'s worker to have the user join
+   * `space`, a piece of which is on screen, once Home's bring-up has answered
+   * and the view has settled. The worker joins the user only to a space they
+   * can write to, and does nothing for a user with no Home, so every space
+   * shown is asked about. Joining lists a FabriChat room or a Loom Home does
+   * not list yet, makes the room a space declares one of the user's chats,
+   * and lists a forgotten room again: in this shell, visiting a social space
+   * is joining it.
    *
    * A request the worker answers is done, whatever it decided, a refusal
    * included. One that fails is forgotten, so that the next update showing

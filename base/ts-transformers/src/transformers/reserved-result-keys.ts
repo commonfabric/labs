@@ -15,6 +15,7 @@ const SUGGESTED_TYPE: Readonly<Record<string, string>> = {
   $TILE_UI: "VNode",
   $CHIP_UI: "VNode",
   $SUGGESTIONS: "ReadonlyCell<Suggestion>[]",
+  $ACTIVITY: "Activity[]",
 };
 
 /**

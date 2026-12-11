@@ -510,7 +510,11 @@ service identity, the delegating class, from any process, under the
 grant-scoped read below. The delegating class is the identities of the
 deployment's serving processes: one shared identity, or, where each
 toolshed has its own, every toolshed identity the deployment's directory
-lists (memory-v2 04-protocol.md §4.3.12). A second process of that
+lists, except one it lists `delegating: false`. A person's own toolshed,
+which holds that person's spaces for a deployment it is not part of, takes
+its class from its own configuration instead: its own identity and the
+serving identities of the provider the person chose, which only read there
+(memory-v2 04-protocol.md §4.3.12, §4.3.13). A second process of that
 class is admitted under the grant rather than refused
 on the holder, which is what makes it a peer
 (verification-coverage.md's stage-F read-row entry records the Phase-1
@@ -642,6 +646,10 @@ with the host given a route to each space's owner
 (memory-v2 04-protocol.md §4.3.12), admitted there from the
 delegating-class session under the same carried actor: "co-hosted"
 then means one deployment rather than one process.
+An append, a foreign batch, an access-list change or a watch in a space its
+owner's site table places on their own toolshed is refused as the owner's
+`refused` answer, before it is sent
+([serving-loop.md, "A space hosted by the owner's own toolshed"](serving-loop.md#a-space-hosted-by-the-owners-own-toolshed)).
 Rejection at the target (LT4, RULED 2026-08-03): the outbox's
 at-least-once retry covers TRANSPORT failures only; a
 DETERMINISTIC admission rejection — an invalid capability grant,
@@ -691,9 +699,13 @@ relocated into the wave's commit step:
   which commits it as the host's own sink would have, under this row's
   delegated admission, and reports it to its own server, where the
   warm notice activates the target; the host reports nothing for it.
-- Failure: foreign fails ⇒ home never commits ⇒ the event stays
-  unconsequenced and replays; persistent failure falls to the
-  error-is-the-consequence rule (events.md §5). Through the route, the
+- Failure: foreign fails ⇒ that event's home writes never commit ⇒ the
+  event stays unconsequenced and replays. A refused batch carrying
+  several events' writes is first isolated to the one whose writes the
+  owner refuses (serving-loop.md §3d), and the rest of the wave commits.
+  That event is held to the failed-state budget of events.md §5 until a
+  retry commits it or it is covered for attention, or ends at once for a
+  deterministic refusal naming its operation. Through the route, the
   owner's `refused` answer, `unavailable`, `internal` and a transport
   failure are each this failure. A reply lost after the owner applied
   the batch leaves the state a crash between the halves leaves, and the

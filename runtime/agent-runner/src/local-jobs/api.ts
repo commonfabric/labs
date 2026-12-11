@@ -24,7 +24,8 @@
  *   A follow-up replaces that snapshot, clearing it if the field is omitted.
  *   `hostMounts` selects profile mounts by `{name, mode?}`; `mode` is
  *   `readonly` or `writable` and may only lower the profile's access.
- *   Omission retains every profile mount; `[]` grants none. Mount selection
+ *   Omission retains every profile mount; `[]` grants none. A profile's
+ *   outbox is selected by the name `outbox`, and only as writable. Mount selection
  *   participates in idempotency and is inherited by follow-ups. An ungranted
  *   name or writable access to a readonly grant is `400 beyond_profile`.
  * - `GET /jobs?limit=n` — the newest matching jobs, with optional `caller`

@@ -15,7 +15,7 @@ interface ChatRoomOutput {
   /** The shape of `replyTo` the room reads and stores. */
   replyShape: "thread-quotes";
 
-  /** The room's participants, plus any author it doesn't list. */
+  /** The room's participants, as its space's root lists them. */
   participants: Cell<ChatProfile>[];
 
   /** Those who joined the room itself, in the order they joined. */
@@ -30,6 +30,9 @@ interface ChatRoomOutput {
 
   /** Adds a profile to those who joined the room, once. */
   addParticipant: Stream<{ profile: Cell<ChatProfile> }>;
+
+  /** Adds the sender's own profile to those who joined the room, once. */
+  joinAsViewer: Stream<void>;
 
   /** The room's messages: facts, the newest, and its threads. */
   messages: ChatMessageList;
@@ -210,37 +213,37 @@ space.
 - The room stores no names or avatars. Messages and reactions link people's
   profiles ([`ChatProfile`](ChatProfile.md)) and copy nothing from them.
 - **`participants`** are links to profiles, compared with `equals()`: the
-  profiles its space's root lists, as [membership](#membership) says, plus any
-  author none of them is, each once. They are not proof of access.
+  profiles its space's root lists, as [membership](#membership) says, each
+  once. An author who never joined is not among them. They are not proof of
+  access.
 - **`roster`** holds the profiles of those who joined the room itself, each
-  added once through
-  [`addParticipant`](#addparticipantprofile-cellchatprofile), in the order they
-  were added: for a room in a space of its own, its space's participants. It
-  is absent until someone joins, and in a room nobody can join. It lists no
-  author it doesn't hold: it is a link to the roster the room stores, so it is
-  read without reading the room's messages, and a reader, a handler included,
-  reads what is stored whether or not any runtime has derived anything of the
-  room since. That is how a chat manager reads who is in each of its user's
-  rooms (see [`ChatIndexEntry`](ChatIndexEntry.md#fields)). Like
-  `participants`, it is a claim, not proof of access.
-- **`members`** are the room space's members: one for each principal the
-  space's access list names, sorted by DID, holding the `principal`, the
-  `level` the list grants it, and, as `profiles`, those of the participants'
-  profiles, as [membership](#membership) lists them and without the authors,
-  that are that principal's own (`profileOwnerOf()`), in that order. The
-  list's `"*"` entry names no one, so it adds no member, and a profile that is
-  no one's, as one whose `name` links outside its own documents is, or whose
-  owner the list doesn't name, counts toward no member. A member who has never joined has no profiles. A profile
+  added once through [`addParticipant`](#addparticipantprofile-cellchatprofile),
+  in the order they were added: for a room in a space of its own, its space's
+  participants. It is absent until someone joins, and in a room nobody can join.
+  It is a link to the roster the room stores, so it is read without reading the
+  room's messages, and a reader, a handler included, reads what is stored
+  whether or not any runtime has derived anything of the room since. That is how
+  a chat manager reads who is in each of its user's rooms (see
+  [`ChatIndexEntry`](ChatIndexEntry.md#fields)). Like `participants`, it is a
+  claim, not proof of access.
+- **`members`** are the room space's members: one for each principal the space's
+  access list names, sorted by DID, holding the `principal`, the `level` the
+  list grants it, and, as `profiles`, those of the participants' profiles, as
+  [membership](#membership) lists them, that are that principal's own
+  (`profileOwnerOf()`), in that order. The list's `"*"` entry names no one, so
+  it adds no member, and a profile that is no one's, as one whose `name` links
+  outside its own documents is, or whose owner the list doesn't name, counts
+  toward no member. A member who has never joined has no profiles. A profile
   whose label can't be read where the list is derived, as when the profile's
-  space refuses the reader, counts toward no one either, so two readers can
-  read different profiles for the same member. `members` is absent while the
-  reader can't read the access list: before it arrives, and to a reader the
-  list doesn't admit. A client uses it to name each member, by their first
-  profile, to tell which of them is the reader, whose `principal` is the
-  reader's own, and to leave the members out of its own add control. For a
-  room that is its space's root, `members` is the member set the space offers;
-  a room in an existing social space derives the same set from that space's
-  access list and the participants it lists.
+  space refuses the reader, counts toward no one either, so two readers can read
+  different profiles for the same member. `members` is absent while the reader
+  can't read the access list: before it arrives, and to a reader the list
+  doesn't admit. A client uses it to name each member, by their first profile,
+  to tell which of them is the reader, whose `principal` is the reader's own,
+  and to leave the members out of its own add control. For a room that is its
+  space's root, `members` is the member set the space offers; a room in an
+  existing social space derives the same set from that space's access list and
+  the participants it lists.
 - **`messages`** is a [`ChatMessageList`](ChatMessageList.md): how many messages
   the room holds, the span of their times, `latest`, the newest messages of
   the main conversation, and `threads`, each thread's reply count and latest
@@ -701,12 +704,32 @@ the participants it keeps for its space. Unlike the streams in the table, it
 takes no `requestId`: a profile already listed is not added again, so a repeat
 changes nothing. Like them, and like `addMember`, it is in `[VIEWS]`. Any
 participant may add any profile, so an entry is a claim. A member's chat
-manager adds its user when it creates or accepts the room.
+manager adds its user when it creates or accepts the room, and a host lists its
+user with [`joinAsViewer`](#joinasviewer).
 
 - **Admitted:** without a reviewed gesture.
 - **Effect:** adds the profile to the room's participants, unless it is listed
   already. The profile's document must carry a label, as a profile does; one
   that carries none is refused.
+
+### `joinAsViewer()`
+
+Adds the sender's profile to those who joined the room, through
+[`addParticipant`](#addparticipantprofile-cellchatprofile), as every social
+space's root does with its own roster. The event carries nothing: the profile
+it adds is always the sender's own. A host that admits its user to the room
+sends it when they join, on each open, and again while `members` shows them
+with no profile of theirs, as it does for a member whom the roster misses. Like
+`addParticipant`, it takes no `requestId`, since a repeat changes nothing, and
+it is in `[VIEWS]`.
+
+- **Admitted:** without a reviewed gesture, from anyone who can write in the
+  room's space; the space's access list decides.
+- **Effect:** adds the sender's profile to the room's participants, unless it
+  is listed already. While the sender's profile is unresolved, it adds nothing,
+  and the next send adds it. The entry is a claim, as any other is: it makes no
+  one a member, and counts toward the sender in `members` only while the
+  space's access list names them, at the level the list grants.
 
 ### `setTitle(requestId: string, title: string)`
 

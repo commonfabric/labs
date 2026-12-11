@@ -3315,4 +3315,16 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "a room offers its members only as `members`, so `participantEntries` and `participantPrincipals`, derived from it in other shapes, are gone",
     record: "docs/history/fabrichat-room-participant-outputs-break.md",
   },
+  {
+    // The per-category totals are a list of `{ category, spent }` entries,
+    // where the recorded contract declared a record keyed by category. A
+    // category is free text, and storage refuses a record key past 1,024 code
+    // points.
+    pattern: "apps/budget-tracker/data-view.tsx",
+    baselines: ["20260729T020824Z-vZ6FzGnFLVYnNW-2"],
+    paths: ["result.spentByCategory"],
+    reason:
+      "`spentByCategory` is a list of `{ category, spent }` entries, so a category is a value and never a record key, which storage holds to 1,024 code points",
+    record: "docs/history/budget-tracker-category-entries-break.md",
+  },
 ];

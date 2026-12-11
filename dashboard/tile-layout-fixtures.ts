@@ -10,7 +10,6 @@ import {
 export interface TileLayoutFixture {
   label: string;
   view: TileView;
-  wide?: boolean;
   subSelector?: string;
 }
 
@@ -356,11 +355,6 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
       extra: spendSub("team + visitors") + twoLines(),
       duration: 30 * DAY,
     },
-  },
-  {
-    label: "recent commits",
-    wide: true,
-    view: { status: "good" },
   },
 ] as const;
 

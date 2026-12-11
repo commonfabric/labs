@@ -126,8 +126,10 @@ export {
 } from "./share-intake.ts";
 export {
   joinSocialSpaceOf,
+  joinVisitedSpaceOf,
   type RoomAcceptance,
   type SocialSpaceJoin,
+  type SocialSpaceVisit,
 } from "./join-social-space.ts";
 export { accessRefused, spaceReadFailure } from "./space-access.ts";
 export {

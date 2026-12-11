@@ -512,9 +512,12 @@ describe("v2-operation-client", () => {
           }],
         },
       });
-      expect(response.error?.name).toBe("TransactionError");
-      expect(response.error?.message).toContain(
-        "Cannot encode function",
+      // The boundary codec refuses the payload when the commit is encoded for
+      // the log, and the refusal names the operation that holds it.
+      expect(response.error?.name).toBe("UnencodableValueError");
+      expect(response.error?.code).toBe("no-codec");
+      expect(response.error?.message).toMatch(
+        /^operation 0 of the commit holds a value that cannot be encoded: Cannot encode function/,
       );
     } finally {
       await client.close();

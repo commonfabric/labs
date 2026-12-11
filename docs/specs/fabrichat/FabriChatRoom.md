@@ -39,9 +39,10 @@ The room keeps these `PerSpace` values, shared by everyone the space admits:
   offers one, since its binding to the container's field reads as one whether
   or not it is there.
 
-`participants` is computed from those who joined, the participants the space's
-root lists when the room is not that root (`wish({ query: "#default" })`), and
-the messages' authors, keyed by profile cell. A room with `about`, which only a
+`participants` is computed from those who joined and the participants the
+space's root lists when the room is not that root
+(`wish({ query: "#default" })`), keyed by profile cell; the messages' authors
+are not among them. A room with `about`, which only a
 manager creates, is its space's root, and reads only its own roster: its
 `#default` is itself. `roster` is a link to the roster the room stores.
 `messages` (its `count`, `oldestAt`, `newestAt`, `latest`, and `threads`) is
@@ -83,11 +84,21 @@ again.
 
 `members` is computed by `memberSet()`, in the shared social-space code
 (`patterns/system/social-space/member-set.ts`), from the space's access list,
-which `spaceMembers()` reads, and from the profiles `participants` lists ahead
-of the authors. Only a member can read the list, and a profile lives in its
+which `spaceMembers()` reads, and from the profiles `participants` lists.
+Only a member can read the list, and a profile lives in its
 owner's own space, so a reader that space refuses reads no owner from it. So
 `members` is derived per user: each user reads an instance of their own,
 derived under their own access, which every session of theirs shares.
+
+The room's rendering shows its members in a row of chips, one for each member
+the reader's `members` lists, mapped from a `PerUser` list of them, so each
+reader's chips are their own. A chip shows the member's first profile, or, for
+a member with none, their principal, shortened by `shortDid()`
+(`patterns/system/social-space/short-did.ts`), and offers a direct chat with a
+member other than the reader who has a profile. A participant or an author the
+access list doesn't name has no chip. Drawing the row reads the access list
+and the profiles the room lists, which `members` reads already, and nothing of
+the messages.
 
 The contract's derived `PerUser` value is `members`.
 

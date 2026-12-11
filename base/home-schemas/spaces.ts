@@ -40,8 +40,11 @@ export type SpacesList = Schema<typeof spacesListSchema>;
  * Site table: where each space lives. The home space carries a per-user
  * table of `did → host` facts — the v0 of hint-driven space resolution
  * (2026-06-09 federation session: "the smallest possible slice"). The
- * runtime reads it as its live host lookup; writers include the local
- * daemon (syncing its served sources) and link-receipt flows.
+ * runtime reads it as its live host lookup, and a deployment's serving loop
+ * reads a space at the owner's own toolshed where the table places it there
+ * (server-side-execution/serving-loop.md, "A space hosted by the owner's own
+ * toolshed"); writers include the local daemon (syncing its served sources)
+ * and link-receipt flows.
  *
  * Entries are HINTS: unverified in v0 (the space's own log is the
  * integrity boundary, not the host). The first hint may replace an

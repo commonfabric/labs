@@ -26,6 +26,7 @@ import type {
 import type * as DeclaredApi from "@commonfabric/api";
 import type { Schema } from "@commonfabric/api/schema";
 import {
+  ACTIVITY,
   CHIP_UI,
   FRAMEWORK_RESULT_KEYS,
   FS,
@@ -62,6 +63,7 @@ import { AuthSchema, WebhookConfigSchema } from "./schema-lib.ts";
 // reads the same list. They are re-exported here because this is the builder
 // surface a pattern sees them through.
 export {
+  ACTIVITY,
   CHIP_UI,
   FRAMEWORK_RESULT_KEYS,
   FS,

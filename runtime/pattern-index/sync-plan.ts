@@ -176,6 +176,11 @@ const main = async (): Promise<number> => {
         compileProgram: (program) =>
           compileProgram(runtime, signer.did(), program),
         experimental: runtime.experimental,
+        // A CI log keeps stderr, and with it the failure's stack.
+        reportFailure: (path, error) => {
+          console.error(`sync-plan: ${path} failed:`);
+          console.error(error);
+        },
       },
     );
     await Deno.writeTextFile(out, JSON.stringify(plan));

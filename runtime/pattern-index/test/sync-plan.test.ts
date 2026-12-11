@@ -57,6 +57,22 @@ export default 1;
   }),
 };
 
+/**
+ * The plan entry at `index`, which the test expects compiled. When it did
+ * not, the error carries the entry, with the reason the compile failed, and
+ * what the plan step wrote to stderr: the test's process is the only place
+ * either is seen.
+ */
+const compiledEntry = (plan: RepoSyncPlan, index: number, stderr: string) => {
+  const entry = plan.entries[index];
+  if (entry?.status !== "compiled") {
+    throw new Error(
+      `not compiled: ${JSON.stringify(entry)}\nplan stderr:\n${stderr}`,
+    );
+  }
+  return entry;
+};
+
 /** Runs `git` in `cwd`, failing the test when it fails. */
 const git = async (cwd: string, ...args: string[]) => {
   const { code, stderr } = await new Deno.Command("git", {
@@ -71,13 +87,18 @@ const git = async (cwd: string, ...args: string[]) => {
 describe("sync-plan", () => {
   let repo: string;
 
-  /** Runs the plan step with the grants the action gives it. */
+  /**
+   * Runs the plan step with the grants the action gives it, held to the
+   * repository's lockfile as the action holds it. Without the lockfile, the
+   * dependencies resolve to whatever the registry offers newest within their
+   * ranges, and an unpinned release of a dependency then decides the outcome.
+   */
   const runPlan = async (args: readonly string[]) => {
     const output = await new Deno.Command(Deno.execPath(), {
       cwd: repo,
       args: [
         "run",
-        "--no-lock",
+        "--frozen",
         "--config",
         `${root}/deno.jsonc`,
         "--allow-read",
@@ -145,14 +166,17 @@ describe("sync-plan", () => {
         ["patterns/counter/main.tsx", "compiled"],
         ["patterns/quiet/main.tsx", "undescribed"],
       ]);
-    const counter = plan.entries[1];
-    if (counter.status !== "compiled") throw new Error("not compiled");
+    const counter = compiledEntry(plan, 1, output.stderr);
     expect(counter.request.description).toBe("Counts clicks.");
     expect(counter.request.hashtags).toEqual(["demo"]);
     // No `--moves-table`, so no moves, though the repository keeps a table.
     expect(counter.formerPaths).toBeUndefined();
     expect(await Deno.readTextFile(`${repo}/summary.md`)).toContain(
       "3 entries: 1 compiled, 1 without a description, 1 failed.",
+    );
+    // The plan keeps only the message; stderr keeps the failure's stack.
+    expect(output.stderr).toMatch(
+      /patterns\/broken\/main\.tsx failed:\n[^\n]*\n\s+at /,
     );
   });
 
@@ -173,8 +197,7 @@ describe("sync-plan", () => {
     const plan: RepoSyncPlan = JSON.parse(
       await Deno.readTextFile(`${repo}/moved.json`),
     );
-    const [counter] = plan.entries;
-    if (counter.status !== "compiled") throw new Error("not compiled");
+    const counter = compiledEntry(plan, 0, output.stderr);
     expect(counter.formerPaths).toEqual([
       "patterns/tally/main.tsx",
       "patterns/count.tsx",
@@ -198,8 +221,7 @@ describe("sync-plan", () => {
     const plan: RepoSyncPlan = JSON.parse(
       await Deno.readTextFile(`${repo}/module-moved.json`),
     );
-    const [counter] = plan.entries;
-    if (counter.status !== "compiled") throw new Error("not compiled");
+    const counter = compiledEntry(plan, 0, output.stderr);
     expect(counter.formerPaths).toEqual(["patterns/tally/main.tsx"]);
   });
 
@@ -267,8 +289,7 @@ describe("sync-plan", () => {
       const plan: RepoSyncPlan = JSON.parse(
         await Deno.readTextFile(`${repo}/${out}`),
       );
-      const [counter] = plan.entries;
-      if (counter.status !== "compiled") throw new Error("not compiled");
+      const counter = compiledEntry(plan, 0, output.stderr);
       ids.push([counter.sourceHash, counter.request.patternId]);
     }
     expect(ids[1]).toEqual(ids[0]);

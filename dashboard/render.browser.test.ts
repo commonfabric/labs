@@ -293,8 +293,7 @@ function assertStandardTileLayout(
 }
 
 test("every standard tile shares text baselines and fits under benchmarks", async () => {
-  const standard = TILE_LAYOUT_FIXTURES.filter(({ wide }) => !wide);
-  const tiles = standard.map(({ label, view }) => renderTile(label, view)).join("");
+  const tiles = TILE_LAYOUT_FIXTURES.map(({ label, view }) => renderTile(label, view)).join("");
   const fixture = document.createElement("div");
   fixture.innerHTML = `<style>
     .layout-dashboard{width:1100px;--surface:#111;font-family:-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -320,9 +319,9 @@ test("every standard tile shares text baselines and fits under benchmarks", asyn
     assertExists(dashboard);
     assertExists(intermediate);
     assertExists(minimum);
-    assertStandardTileLayout(dashboard, standard);
-    assertStandardTileLayout(intermediate, standard);
-    assertStandardTileLayout(minimum, standard);
+    assertStandardTileLayout(dashboard, TILE_LAYOUT_FIXTURES);
+    assertStandardTileLayout(intermediate, TILE_LAYOUT_FIXTURES);
+    assertStandardTileLayout(minimum, TILE_LAYOUT_FIXTURES);
     for (const sub of dashboard.querySelectorAll<HTMLElement>(".sub")) {
       assert(
         sub.scrollWidth <= sub.clientWidth,

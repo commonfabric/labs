@@ -5,6 +5,7 @@ import {
   BaseEncodeAct,
   codePointCountOf,
   isWithinCodePointLimit,
+  UnencodableValueError,
 } from "@/codec-common";
 import { CODEC_META_TAGS } from "@/codec-interface/codec-meta-tags.ts";
 import { debugStr } from "@/value-debug";
@@ -314,7 +315,8 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
   /**
    * Refuses a record key longer than this format allows.
    *
-   * @throws If `key` has more than {@link RECORD_KEY_LIMIT} code points.
+   * @throws `UnencodableValueError` if `key` has more than
+   *   {@link RECORD_KEY_LIMIT} code points.
    */
   static #assertKeyWithinLimit(key: string): void {
     if (!isWithinCodePointLimit(key, RECORD_KEY_LIMIT)) {
@@ -323,8 +325,9 @@ export class JsonEncodeAct extends BaseEncodeAct<JsonCodecValue, string> {
   }
 
   /** Returns the error refusing `key`, a record key past the limit. */
-  static #overlongKeyError(key: string): Error {
-    return new Error(
+  static #overlongKeyError(key: string): UnencodableValueError {
+    return new UnencodableValueError(
+      "record-key-too-long",
       `Cannot encode a record key of ${codePointCountOf(key)} code ` +
         debugStr`points, past the limit of ${RECORD_KEY_LIMIT}: $quote${key}`,
     );

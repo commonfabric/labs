@@ -1,6 +1,6 @@
-# Joining a Loom lists you in it
+# Joining a social space lists you in it
 
-**Status:** stopgap plan, narrowed after review. Stage 1 is in progress.
+**Status:** stopgap plan. Stages 1 and 2 are done; stage 3 waits on hosts.
 
 ## Why
 
@@ -41,13 +41,17 @@ on a fresh join, so Web Weaver sends again only on the guest's next visit. If a
 lost first send shows up, Web Weaver re-sends when `participants` changes and
 still lacks the guest, not on a timer.
 
-### 1. The Loom root exports `joinAsViewer`
+### 1. Every social-space root exports `joinAsViewer`
 
-`joinAsViewer: Stream<void>` on the Loom root adds the sender's resolved
-`#profile` to the roster through the root's own `addParticipant`, and does
-nothing while that profile has not resolved. The root already holds the
-viewer's `#profile` wish (`duplicateAsViewer` uses it). Under server execution
-an empty event resolves `#profile` for the event's sender.
+`joinAsViewer: Stream<void>` adds the sender's resolved `#profile` to the
+roster through the root's own `addParticipant`, and does nothing while that
+profile has not resolved. It is one handler,
+`patterns/system/social-space/join-as-viewer.ts`, which the Loom root, the
+default app and the FabriChat room each export, bound to their own roster and
+the viewer's `#profile` wish. Under server execution an empty event resolves
+`#profile` for the event's sender. The roster and its one writer,
+`addParticipant`, stay in `patterns/system/loom/participants.tsx`, since the
+roster's write contract names that writer by its module.
 
 Once hosts are on roots that export it, Web Weaver can send this empty event
 instead of its profile, with the same presence check and re-send.
@@ -60,8 +64,9 @@ instead of its profile, with the same presence check and re-send.
   `joinAsViewer` resolves `#profile`. That is fine while only Web Weaver sends
   it. A later host would follow `duplicateAsViewer`'s rule: the session's
   acting profile, then `#profile`.
-- **Rooms are out.** Chat-room roots and FabriChat's `joinRooms` are
-  unchanged.
+- **FabriChat's own joins stay.** The chat manager's `joinRooms` still adds
+  the person it creates or accepts a room for, and its `joinRoom` for a room
+  the person's chats already list writes no roster entry.
 - **Older roots.** A root runs the pattern version it was created with until a
   runtime that follows its `system:` origin opens it. Until then it exports no
   `joinAsViewer`, and stage 0 covers it.
@@ -73,8 +78,8 @@ instead of its profile, with the same presence check and re-send.
   (`joinSpaceMembers()`), and it stays stored after access is revoked.
 - The name others see is the one on the member's own profile. `joinAsViewer`
   takes no profile; it lists the sender's own.
-- Home's shared-space catalog, invitation redemption, the default app and the
-  pattern docs are untouched.
+- Home's shared-space catalog, invitation redemption and the pattern docs are
+  untouched.
 
 ## Held for later
 
@@ -84,12 +89,18 @@ instead of its profile, with the same presence check and re-send.
   profile today, and a host's preferred profile does not reach a served
   handler.
 - One join for every social space, Looms and chat-only spaces alike.
+- The labs shell sending `joinAsViewer` when it opens a social space whose
+  `members` shows the viewer with no profile of theirs. A host can't make that
+  check by reading one document: `members` is derived for each reader, absent
+  until a runtime has derived it, and deriving it reads the profile document
+  of every roster entry, each in its owner's space. Under server execution the
+  host also can't tell which of several profiles a served `#profile` lists.
 
 ## Stages
 
 1. Web Weaver sends its guest's profile to `addParticipant` (stage 0 above),
    with a browser test in which the owner reads the guest's name.
-2. The Loom root exports `joinAsViewer`, with pattern tests.
+2. Every social-space root exports `joinAsViewer`, with pattern tests.
 3. Once hosts are on roots that export it, Web Weaver sends `joinAsViewer`
    instead.
 4. Archive this plan.
