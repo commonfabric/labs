@@ -42,7 +42,7 @@ import {
 import {
   type CfcConfClause,
   clauseAlternatives,
-  FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES,
+  isForbiddenOrClauseAlternativeType,
   isOrClause,
   parseIfcLabel,
 } from "@commonfabric/runner/cfc";
@@ -745,7 +745,7 @@ const namesPerson = (clause: CfcConfClause, person: string): boolean => {
   ) &&
     alternatives.every((alternative) =>
       isObjectNotArray(alternative) && typeof alternative.type === "string" &&
-      !FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES.has(alternative.type)
+      !isForbiddenOrClauseAlternativeType(alternative.type)
     );
 };
 

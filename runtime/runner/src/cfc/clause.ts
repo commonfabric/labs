@@ -174,3 +174,11 @@ export const FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES: ReadonlySet<string> =
     CFC_ATOM_TYPE.Caveat,
     CFC_ATOM_TYPE.Expires,
   ]);
+
+/**
+ * Whether an atom of type `type` is one that no authored OR-clause may hold as
+ * an alternative (spec §3.1.8): a caveat or an expiry. The package exports
+ * this rather than the set, which an importer could change.
+ */
+export const isForbiddenOrClauseAlternativeType = (type: string): boolean =>
+  FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES.has(type);

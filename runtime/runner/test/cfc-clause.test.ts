@@ -17,6 +17,7 @@ import {
   clauseSubsumes,
   normalizeClause,
 } from "../src/cfc/clause.ts";
+import * as cfc from "../src/cfc/mod.ts";
 import type {
   CfcAddress,
   CfcMetadata,
@@ -56,6 +57,25 @@ describe("CFC clause kernel", () => {
     it("returns the alternatives of an OR-clause", () => {
       expect(clauseAlternatives({ anyOf: [userA, userB] }))
         .toEqual([userA, userB]);
+    });
+  });
+
+  describe("isForbiddenOrClauseAlternativeType", () => {
+    it("returns `true` for a caveat or an expiry and `false` for a principal, and the module exports it in place of the set that decides it", () => {
+      expect(
+        cfc.isForbiddenOrClauseAlternativeType(
+          "https://commonfabric.org/cfc/atom/Caveat",
+        ),
+      ).toBe(true);
+      expect(
+        cfc.isForbiddenOrClauseAlternativeType(
+          "https://commonfabric.org/cfc/atom/Expires",
+        ),
+      ).toBe(true);
+      expect(cfc.isForbiddenOrClauseAlternativeType(userA.type)).toBe(false);
+      expect(Object.hasOwn(cfc, "FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES")).toBe(
+        false,
+      );
     });
   });
 

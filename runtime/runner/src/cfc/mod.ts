@@ -178,7 +178,7 @@ export {
 export {
   clausesEqual,
   clauseSubsumes,
-  FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES,
+  isForbiddenOrClauseAlternativeType,
   normalizeClause,
 } from "./clause.ts";
 export type { AtomPattern, AtomPatternBindings } from "./atom-pattern.ts";
