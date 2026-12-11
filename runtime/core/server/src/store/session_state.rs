@@ -109,9 +109,9 @@ pub(super) fn verify_plan(plan: &Value, host: &Value, inputs: &[String]) -> Resu
                 table["fields"]["value"].as_str(),
                 Some("string" | "boolean" | "integer")
             )
-            || !table["fields"]
+            || table["fields"]
                 .as_object()
-                .is_some_and(|fields| fields.len() == 1)
+                .is_none_or(|fields| fields.len() != 1)
         {
             return Err(invalid());
         }
