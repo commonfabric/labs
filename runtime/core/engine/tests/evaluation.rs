@@ -325,6 +325,7 @@ fn admission_time_is_available_only_to_timed_events_with_a_valid_host_value() {
             commonfabric_core_engine::EventStamp {
                 allocation: "id1",
                 time,
+                random_seed: None,
             },
         )
     };
@@ -688,6 +689,7 @@ fn handler_captures_read_staged_writes_without_reloading_the_prior_value() {
             json!({"units":units}).as_object().unwrap(),
             EventStamp {
                 allocation: "a",
+                random_seed: None,
                 time: None,
             },
         );
@@ -834,6 +836,7 @@ fn iteration_processes_the_entire_bound_or_refuses_with_no_partial_patches() {
         &serde_json::Map::new(),
         commonfabric_core_engine::EventStamp {
             allocation: "loop",
+            random_seed: None,
             time: None,
         },
     );
@@ -1454,6 +1457,46 @@ fn delimited_text_checks_limits_surrogates_and_array_sources() {
         assert_eq!(reply["error"]["code"], "invalid_value");
         assert!(reply.get("patches").is_none());
     }
-    plan["events"]["write"][0]["fields"]["body"]["source"] = json!({"$":"actor"});
+    let pieces = json!({"$":"local","slot":0});
+    let item = json!({"$":"input","callback":0,"path":[]});
+    let text = plan["events"]["write"][0]["fields"]["body"]["source"].clone();
+    plan["events"]["write"] = json!([
+        {"op":"capture","value":text},
+        {"op":"capture","value":{"$":"arrayMap","source":pieces,
+          "predicate":{"$":"trim","value":item}}},
+        {"op":"capture","value":{"$":"arrayFilter","source":{"$":"local","slot":1},
+          "predicate":{"$":"not","value":{"$":"eq","left":item,"right":""}}}},
+        {"op":"capture","value":{"$":"arrayIndex","source":{"$":"local","slot":2},"index":0,"fallback":""}},
+        {"op":"capture","value":{"$":"arrayIndex","source":{"$":"local","slot":2},"index":1,"fallback":""}},
+        {"op":"capture","value":[{"$":"local","slot":3},{"$":"local","slot":4}]},
+        {"op":"put","table":"rows","key":"row","fields":{"body":{
+          "$":"arrayJoin","source":{"$":"local","slot":5},"separator":""
+        }}}
+    ]);
+    plan["tables"]["rows"]["fields"]["unit"] = json!("integer");
+    plan["events"]["write"][6]["fields"]["unit"] = json!({
+        "$":"stringAccess","method":"charCodeAt","value":{"$":"local","slot":3},"position":0
+    });
+    let event = request("event", plan.clone(), json!({}), "ada", "writer");
+    let mut verify = event;
+    verify["event"] = json!("write");
+    verify["id"] = json!("pair");
+    verify["args"] = json!({"body":" 🛶 ","delim":"","limit":4});
+    let accepted = evaluate(verify.clone());
+    assert_eq!(
+        accepted["patches"][0]["row"],
+        json!({"body":"🛶","unit":0xd83d})
+    );
+
+    verify["plan"]["events"]["write"][6]["fields"]["body"]["separator"] = json!("/");
+    let reply = evaluate(verify.clone());
+    assert_eq!(reply["error"]["code"], "invalid_value");
+    assert!(reply.get("patches").is_none());
+    verify["plan"]["events"]["write"][6]["fields"]["body"] = json!({"$":"local","slot":3});
+    let reply = evaluate(verify);
+    assert_eq!(reply["error"]["code"], "invalid_value");
+    assert!(reply.get("patches").is_none());
+
+    plan["events"]["write"][6]["fields"]["body"]["source"] = json!({"$":"actor"});
     assert!(CompiledPlan::compile(plan).is_err());
 }

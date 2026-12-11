@@ -395,6 +395,7 @@ enum Instruction {
         steps: Vec<Mutation>,
     },
     Capture(Expr),
+    Draw,
     Schedule {
         sink: ScheduledSink,
         site: String,
@@ -421,6 +422,18 @@ enum Instruction {
         test: Expr,
         reason: Option<String>,
     },
+}
+
+fn has_random_draw(steps: &[Mutation]) -> bool {
+    steps.iter().any(|step| match &step.operation {
+        Instruction::Draw => true,
+        Instruction::If {
+            then_steps,
+            else_steps,
+            ..
+        } => has_random_draw(then_steps) || has_random_draw(else_steps),
+        _ => false,
+    })
 }
 
 fn compile_steps(
@@ -598,6 +611,20 @@ fn compile_steps(
                 verify_keys(object, &["op", "value"])?;
                 if locals == MAX_HANDLER_LOCALS {
                     return Err(invalid("Too many handler locals"));
+                }
+                if step["value"]["$"] == "random" {
+                    verify_keys(record(&step["value"])?, &["$"])?;
+                    if item.is_some() || inputs.item.is_some() {
+                        return Err(invalid(
+                            "Random draws are unavailable in collection iteration",
+                        ));
+                    }
+                    locals += 1;
+                    compiled.push(Mutation {
+                        condition: None,
+                        operation: Instruction::Draw,
+                    });
+                    continue;
                 }
                 let initial = operand("value")?;
                 if matches!(&initial, Expr::Array(items) if items.len() > event_inputs::MAX_ARRAY) {
@@ -864,10 +891,11 @@ impl ScheduledSink {
     }
 }
 
-/// The trusted host's stable identity and optional wall-clock admission time.
+/// The trusted host's stable event identity and admission context.
 pub struct EventStamp<'a> {
     pub allocation: &'a str,
     pub time: Option<i64>,
+    pub random_seed: Option<u64>,
 }
 
 struct EventInputs<'a> {
@@ -879,6 +907,42 @@ struct EventInputs<'a> {
     source: Option<&'a dyn RowSource>,
     fold_fuel: &'a Cell<u64>,
     allocations: &'a Row,
+    random: Cell<Option<u64>>,
+}
+
+fn next_random(random: &Cell<Option<u64>>) -> Result<f64> {
+    // SplitMix64 with the high 53 bits mapped exactly to binary64 [0, 1).
+    let seed = random.get().ok_or_else(|| {
+        failure(
+            "invalid_request",
+            "A random handler requires an admitted seed",
+        )
+    })?;
+    let state = seed.wrapping_add(0x9e3779b97f4a7c15);
+    random.set(Some(state));
+    let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d049bb133111eb);
+    Ok(((mixed ^ (mixed >> 31)) >> 11) as f64 * (1.0 / 9007199254740992.0))
+}
+
+fn parse_random_seed(seed: String) -> Result<u64> {
+    let invalid = || {
+        failure(
+            "invalid_request",
+            "An admitted seed is 16 lower-case hex digits",
+        )
+    };
+    if seed.len() != 16 {
+        return Err(invalid());
+    }
+    seed.bytes().try_fold(0, |value, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => return Err(invalid()),
+        };
+        Ok((value << 4) | u64::from(digit))
+    })
 }
 
 impl EventInputs<'_> {
@@ -981,6 +1045,10 @@ impl Mutation {
                     }
                     locals.truncate(outer);
                 }
+                return Ok(());
+            }
+            Instruction::Draw => {
+                locals.push(LocalValue::Number(next_random(&inputs.random)?));
                 return Ok(());
             }
             Instruction::Capture(expression) => {
@@ -1151,22 +1219,64 @@ struct Request {
     event: Option<String>,
     id: Option<String>,
     time: Option<i64>,
+    #[serde(rename = "randomSeed")]
+    random_seed: Option<String>,
     #[serde(default)]
     args: Row,
     #[serde(default)]
     allocations: Row,
 }
 
+#[derive(Clone)]
 enum LocalValue {
     Json(Value),
     Number(f64),
+    Text(commonfabric_core_oplib::text::Text),
+    Array(LocalArray),
+}
+
+/// Ordinary arrays retain their compact JSON values. An extended piece
+/// moves the array to storage that also carries unpaired UTF-16.
+#[derive(Clone)]
+enum LocalArray {
+    Json(Vec<Value>),
+    Extended(Vec<LocalValue>),
+}
+
+impl LocalArray {
+    fn new(capacity: usize) -> Self {
+        Self::Json(Vec::with_capacity(capacity))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Json(items) => items.len(),
+            Self::Extended(items) => items.len(),
+        }
+    }
+
+    fn push(&mut self, value: LocalValue) {
+        match (self, value) {
+            (Self::Json(items), LocalValue::Json(value)) => items.push(value),
+            (Self::Extended(items), value) => items.push(value),
+            (array @ Self::Json(_), value) => {
+                let Self::Json(items) = std::mem::replace(array, Self::Json(Vec::new())) else {
+                    unreachable!("ordinary array");
+                };
+                let mut extended = Vec::with_capacity(items.capacity().max(items.len() + 1));
+                extended.extend(items.into_iter().map(LocalValue::Json));
+                extended.push(value);
+                *array = Self::Extended(extended);
+            }
+        }
+    }
 }
 
 impl LocalValue {
     fn as_json(&self) -> Option<&Value> {
         match self {
             Self::Json(value) => Some(value),
-            Self::Number(_) => None,
+            Self::Number(_) | Self::Text(_) | Self::Array(_) => None,
         }
     }
 }
@@ -1179,7 +1289,7 @@ struct Context<'a> {
     id: Option<&'a str>,
     time: Option<i64>,
     item: Option<&'a Value>,
-    callback: Option<&'a event_inputs::Callback<'a, Value>>,
+    callback: Option<&'a event_inputs::Callback<'a, expression::LocalRef<'a>>>,
     base: Option<(&'a dyn RowSource, &'a TouchedRows)>,
     fold_fuel: Option<&'a Cell<u64>>,
     locals: &'a [LocalValue],
@@ -1195,6 +1305,7 @@ impl CompiledPlan {
             args,
             id,
             time,
+            random_seed,
             allocations,
         } = request;
         if actor.id.is_empty() {
@@ -1217,6 +1328,17 @@ impl CompiledPlan {
                 }
             }
             Operation::Event => {
+                let seed = random_seed.map(parse_random_seed).transpose()?;
+                if seed.is_none()
+                    && event
+                        .as_deref()
+                        .is_some_and(|event| self.event_uses_random_seed(event))
+                {
+                    return Err(failure(
+                        "invalid_request",
+                        "A random handler requires an admitted seed",
+                    ));
+                }
                 self.run_steps(
                     &EventInputs {
                         plan: self,
@@ -1226,6 +1348,7 @@ impl CompiledPlan {
                         time,
                         source: None,
                         allocations: &allocations,
+                        random: Cell::new(seed),
                         fold_fuel: &Cell::new(NUMBER_FOLD_FUEL),
                     },
                     event.as_deref(),
@@ -1362,6 +1485,18 @@ impl CompiledPlan {
         self.timed_events.contains(event)
     }
 
+    /// Reports whether any handler reads host-admitted randomness.
+    pub fn needs_random_seed(&self) -> bool {
+        self.events.values().any(|steps| has_random_draw(steps))
+    }
+
+    /// Reports whether this handler reads host-admitted randomness.
+    pub fn event_uses_random_seed(&self, event: &str) -> bool {
+        self.events
+            .get(event)
+            .is_some_and(|steps| has_random_draw(steps))
+    }
+
     /// Runs a handler on one stable host transaction and returns its net writes.
     /// View evaluation is a separate read and cannot change an event's verdict.
     pub fn event_on(
@@ -1394,6 +1529,12 @@ impl CompiledPlan {
             if actor_id.is_empty() || stamp.allocation.is_empty() {
                 return Err(failure("invalid_request", "Missing event identity"));
             }
+            if stamp.random_seed.is_none() && self.event_uses_random_seed(event) {
+                return Err(failure(
+                    "invalid_request",
+                    "A random handler requires an admitted seed",
+                ));
+            }
             let actor = Actor {
                 id: actor_id.to_owned(),
                 role,
@@ -1408,6 +1549,7 @@ impl CompiledPlan {
                     args,
                     id: Some(stamp.allocation),
                     time: stamp.time,
+                    random: Cell::new(stamp.random_seed),
                     source: Some(source),
                     allocations: &Row::new(),
                     fold_fuel: &Cell::new(NUMBER_FOLD_FUEL),
@@ -1434,29 +1576,26 @@ fn with_scheduled(mut reply: Value, scheduled: Option<ScheduledEffect>) -> Value
 }
 
 fn capture(context: &Context, expression: &Expr) -> Result<LocalValue> {
-    if let Expr::Numeric(number) = expression {
-        return number.evaluate(context);
+    if let Expr::If { test, yes, no } = expression {
+        return capture(
+            context,
+            if boolean(&eval(context, test)?)? {
+                yes
+            } else {
+                no
+            },
+        );
     }
-    if let Expr::Local(slot) = expression
-        && let LocalValue::Number(value) = context.locals[*slot]
-    {
-        return Ok(LocalValue::Number(value));
-    }
-    capture_json(context, expression).map(LocalValue::Json)
-}
-
-fn capture_json(context: &Context, expression: &Expr) -> Result<Value> {
     let mut remaining = None;
-    let mut debit = |value: &Value| {
-        let bytes = local_text_bytes(value);
+    let mut debit = |value: &LocalValue| {
+        let bytes = value.retained_text_bytes();
         if bytes > 0 {
             let remaining = remaining.get_or_insert_with(|| {
-                let retained: usize = context
+                let retained = context
                     .locals
                     .iter()
-                    .filter_map(LocalValue::as_json)
-                    .map(local_text_bytes)
-                    .sum();
+                    .map(LocalValue::retained_text_bytes)
+                    .sum::<usize>();
                 commonfabric_core_oplib::collections::MAX_VALUE_BYTES - retained
             });
             *remaining = remaining
@@ -1465,41 +1604,75 @@ fn capture_json(context: &Context, expression: &Expr) -> Result<Value> {
         }
         Ok(())
     };
-    if matches!(expression, Expr::ArrayCallback { method, .. } if method.returns_array())
-        || matches!(
-            expression,
-            Expr::Text(_, expression::TextOperation::Split(..))
-        )
-    {
-        let value = eval(context, expression)?;
-        debit(&value)?;
-        return Ok(value);
-    }
-    let mut evaluate = |expression, scalar_array| {
-        let value = eval(context, expression)?;
-        if scalar_array && !expression::scalar(&value) {
-            return Err(failure(
-                "invalid_value",
-                "Handler arrays require dense scalar values",
-            ));
-        }
-        if value.is_object() || value.is_array() {
-            return Err(failure(
-                "invalid_value",
-                "Handler locals require a scalar value",
-            ));
-        }
-        debit(&value)?;
-        Ok(value)
-    };
     if let Expr::Array(items) = expression {
-        let mut values = Vec::with_capacity(items.len());
+        let mut complete = LocalArray::new(items.len());
         for item in items {
-            values.push(evaluate(item, true)?);
+            let value = expression::number_json(expression::eval_local(context, item)?)?;
+            if !value.is_scalar() {
+                return Err(failure(
+                    "invalid_value",
+                    "Handler arrays require dense scalar values",
+                ));
+            }
+            debit(&value)?;
+            complete.push(value);
         }
-        Ok(Value::Array(values))
-    } else {
-        evaluate(expression, false)
+        return Ok(LocalValue::Array(complete));
+    }
+    let value = expression::eval_local(context, expression)?;
+    if value
+        .as_json()
+        .is_some_and(|value| value.is_object() || value.is_array())
+    {
+        return Err(failure(
+            "invalid_value",
+            "Handler locals require a scalar value",
+        ));
+    }
+    debit(&value)?;
+    Ok(value)
+}
+
+impl LocalValue {
+    fn retained_text_bytes(&self) -> usize {
+        match self {
+            Self::Json(value) => local_text_bytes(value),
+            Self::Number(_) => 0,
+            Self::Text(value) => value.index_key().len(),
+            Self::Array(LocalArray::Json(values)) => values.iter().map(local_text_bytes).sum(),
+            Self::Array(LocalArray::Extended(values)) => {
+                values.iter().map(Self::retained_text_bytes).sum()
+            }
+        }
+    }
+
+    fn is_scalar(&self) -> bool {
+        match self {
+            Self::Json(value) => expression::scalar(value),
+            Self::Number(_) | Self::Text(_) => true,
+            Self::Array(_) => false,
+        }
+    }
+
+    fn into_json(self) -> Result<Value> {
+        match self {
+            Self::Json(value) => Ok(value),
+            Self::Number(value) => numbers::project(value),
+            Self::Text(value) => std::str::from_utf8(value.index_key())
+                .map(Value::from)
+                .map_err(|_| {
+                    failure(
+                        "invalid_value",
+                        "Unpaired UTF-16 surrogate at JSON boundary",
+                    )
+                }),
+            Self::Array(LocalArray::Json(values)) => Ok(Value::Array(values)),
+            Self::Array(LocalArray::Extended(values)) => values
+                .into_iter()
+                .map(Self::into_json)
+                .collect::<Result<_>>()
+                .map(Value::Array),
+        }
     }
 }
 

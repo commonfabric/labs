@@ -265,3 +265,126 @@ fn scheduled_effect_recovers_each_durable_boundary_without_reapplying_handler() 
         assert_eq!(count(&store, "crr_effect_response"), 1);
     }
 }
+
+fn random_fixture(path: &Path) -> super::Store {
+    let plan = serde_json::json!({
+        "tables":{"draws":{"fields":{"value":"integer"},"read":"all","write":"writer"}},
+        "events":{"draw":[
+            {"op":"capture","value":{"$":"random"}},
+            {"op":"put","table":"draws","key":{"$":"arg","name":"key"},"fields":{"value":
+                {"$":"numberMath","method":"floor","args":[{"$":"numberMath","method":"mul","args":[{"$":"local","slot":0},65536]}]}
+            }}
+        ]},
+        "view":{"$":"rows","table":"draws"}
+    });
+    let program = super::Program::load(plan, false, false).unwrap();
+    super::Store::open(path, [("sampling".into(), program)].into()).unwrap()
+}
+
+fn random_admission(token: &str, key: &str) -> crate::sequencer::Admission {
+    let mut admission = scheduled_admission(token);
+    admission.event.workload = "sampling".into();
+    admission.event.action = "draw".into();
+    admission.event.args = serde_json::json!({"key":key});
+    admission
+}
+
+#[test]
+fn child_with_random_seed_fault() {
+    let Some(path) = std::env::var_os("CF_ROW_RANDOM_TEST_FILE") else {
+        return;
+    };
+    let token = std::env::var("CF_ROW_RANDOM_TEST_TOKEN").unwrap();
+    random_fixture(Path::new(&path))
+        .submit(&[random_admission(&token, "first")])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    panic!("the requested seed fault point was not reached");
+}
+
+#[test]
+fn admits_one_seed_even_after_a_crash_before_commit() {
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    let dir = TempDirectory::new();
+    let path = dir.0.join("random.sqlite");
+    let ready = dir.0.join("ready");
+    let (actor, token) = random_fixture(&path).register().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::crash_tests::child_with_random_seed_fault",
+        ])
+        .env("CF_ROW_RANDOM_TEST_FILE", &path)
+        .env("CF_ROW_RANDOM_TEST_TOKEN", &token)
+        .env("CF_ROW_TEST_FAULT", "admitted-random-seed")
+        .env("CF_ROW_TEST_READY", &ready)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(
+        ready.exists(),
+        "the seed durability fault point was not reached"
+    );
+
+    let journal = Connection::open(dir.0.join("random.sqlite.restore.sqlite")).unwrap();
+    let read_seed = || -> [u8; 8] {
+        journal
+            .query_row("SELECT seed FROM admitted_random_seeds", [], |r| r.get(0))
+            .unwrap()
+    };
+    let seed = read_seed();
+    let mut store = random_fixture(&path);
+    let (receipts, rows): (i64, i64) = store
+        .db
+        .query_row(
+            "SELECT (SELECT count(*) FROM receipts),(SELECT count(*) FROM row_values)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((receipts, rows), (0, 0));
+
+    let attempt = |store: &mut super::Store, key| {
+        store
+            .submit(&[random_admission(&token, key)])
+            .unwrap()
+            .remove(0)
+    };
+    assert_eq!(
+        attempt(&mut store, "changed")
+            .err()
+            .unwrap()
+            .status
+            .as_u16(),
+        409
+    );
+    let accepted = attempt(&mut store, "first").unwrap();
+    assert_eq!(accepted.status, 200);
+    assert_eq!(read_seed(), seed);
+    assert_eq!(attempt(&mut store, "first").unwrap().reply, accepted.reply);
+
+    let expected = commonfabric_core_engine::evaluate(json!({
+        "op":"event","plan":store.programs["sampling"].plan,
+        "actor":{"role":"writer","id":actor},"event":"draw","args":{"key":"first"},
+        "randomSeed":format!("{:016x}",u64::from_be_bytes(seed))
+    }));
+    assert_eq!(expected["ok"], true, "{expected}");
+    let actual = store.read("sampling", actor.as_str(), None).unwrap();
+    assert_eq!(actual.reply["view"], expected["view"]);
+    assert_eq!(
+        journal
+            .query_row("SELECT count(*) FROM admitted_random_seeds", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

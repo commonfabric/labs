@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Replayable draws, mutable handler locals and UTF-16 labels](development/2026-12-11-compiled-row-handler-sampling-and-local-values.md)
 - [Moving the shared demo to the authored FabriChat composer](development/2026-12-11-compiled-row-fabrichat-cutover.md)
 - [Sending FabriChat drafts and preparing route labels](development/2026-12-11-compiled-row-fabrichat-drafts-and-route-labels.md)
 - [Sharing room drafts, calculating routes and checking independent patterns](development/2026-12-11-compiled-row-room-drafts-and-numeric-expressions.md)

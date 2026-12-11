@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 56 · Implementation progress</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 57 · Implementation progress</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -571,7 +571,7 @@
           <div><dt>Topics discussion · 50 of 10,000 comments</dt><dd>1.65 <small>ms</small></dd><span>First HTTP page, 16.8 KB · full discussion 51.25 ms and 3.30 MB</span></div>
           <div><dt>Unique order check · 10,000 rows</dt><dd>4.98 <small>ms</small></dd><span>Matched handler request, down from 9.42 ms</span></div>
           <div><dt>Line prices · 4,000 computed rows</dt><dd>18.66 <small>ms</small></dd><span>Prepared Wasm read, down from 30.55 ms</span></div>
-          <div><dt>First Wasm download</dt><dd>242,204 <small>bytes</small></dd><span>Packaged gzip size. Search and extended text operations load separately.</span></div>
+          <div><dt>First Wasm download</dt><dd>249,287 <small>bytes</small></dd><span>Packaged gzip size. Search and extended text operations load separately.</span></div>
           <div><dt>Check 16 pattern modules</dt><dd>3.74 <small>s</small></dd><span>Compiler wall time, down from 15.63 s on the same inputs with identical results</span></div>
           <div><dt>Route Board · match route and service</dt><dd>1.43 <small>ms</small></dd><span>Warm HTTP read with 10,000 unrelated rows per provider · 1.21 ms at 100</span></div>
         </dl>
@@ -579,12 +579,18 @@
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>The row checker accepts <strong>45 / 45 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. 445 originals still report unresolved imports. The checker named 276 excluded constructs across 99 originals. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md">Read the census and its limits</a>.</p>
+        <p>The row checker accepts <strong>47 / 47 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. 445 originals still report unresolved imports. The checker named 276 excluded constructs across 99 originals. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md">Read the census and its limits</a>.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
+        </ul>
+        <h3>Build 57</h3>
+        <ul>
+          <li><strong>Draw a repeatable sample.</strong> Draw two numbers in Quality sampling. A fresh click draws again. Retrying delivery of the same event returns its saved result. <a href="/default/quality-sampling">Try Quality sampling</a>.</li>
+          <li><strong>Estimate a delivery window.</strong> A handler picks a fallback dock, applies a priority adjustment and keeps both ends of the estimate. Choose “Estimate delivery” to see North dock and its range. <a href="/default/delivery-estimate">Try Delivery estimate</a>.</li>
+          <li><strong>Keep emoji intact while editing labels.</strong> Choose “Join code units” to split, trim and rejoin a route label containing 🛶 and 𐐷. The handler preserves each character through intermediate operations. <a href="/default/utf16-labels">Try UTF-16 labels</a>.</li>
         </ul>
         <h3>Build 56</h3>
         <ul>
@@ -1005,12 +1011,12 @@
             <li><span class="package-id">M7.1</span><span class="package-copy"><b>The lowering harness</b> The compiler harness compares trusted TypeScript fixtures with native and Wasm. The plain lane compares the declared item route and archived field selection with the compiled artifact.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M7.2</span><span class="package-copy"><b>Declarations</b> A child application has a permanent lock identity. An explicit rename preserves installed handles and sparse state across restart. Ambiguous sites are refused.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.3</span><span class="package-copy"><b>Expressions and derived values</b> An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M7.4</span><span class="package-copy"><b>Handlers</b> Checked handlers lower to mutations and selected effects. Immutable scalar captures and atomic loops with one current-row write run on native, Wasm and installed SQLite. Whole public relation loops are limited to 1,024 rows. An immutable local can capture a nullable per-user record. Numeric locals retain binary64 intermediate values through division, rounding and clamping.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.4</span><span class="package-copy"><b>Handlers</b> Checked handlers lower to mutations and selected effects. Immutable scalar captures and atomic loops with one current-row write run on native, Wasm and installed SQLite. Whole public relation loops are limited to 1,024 rows. An immutable local can capture a nullable per-user record. Initialized scalar locals support reassignment and nested local-only branches. Numeric locals preserve binary64 values. A handler may draw from its recorded event seed in execution order. Transient UTF-16 units can pass through split, map, filter and join before scalar persistence. Mutation in arbitrary loops remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.5</span><span class="package-copy"><b>Views</b> Authored templates, keyed rows and component bindings lower for the playable patterns.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.6</span><span class="package-copy"><b>Composition</b> Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. A real cf-checkbox uses the same occurrence token through reorder and reopen. The single-action pin keeps its identity. General query and reference inputs remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.7</span><span class="package-copy"><b>The complete verifier</b> M7.7 requires a ruling on trusting the verifier for flow precision before it can admit static label derivations. The local runtime keeps those labels dynamic.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
             <li><span class="package-id">M7.8</span><span class="package-copy"><b>Static verdicts in the plan</b> An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M7.9</span><span class="package-copy"><b>The workloads compiled, and the census</b> All four workloads compile from source. The batch checker reproduces the unchanged census of 477 originals. All 45 authored modules under row-patterns pass their field locks. Original module support and target qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.9</span><span class="package-copy"><b>The workloads compiled, and the census</b> All four workloads compile from source. The batch checker reproduces the unchanged census of 477 originals. All 47 authored modules under row-patterns pass their field locks. Original module support and target qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
           </ol>
           <!-- end assessment -->
         </details>
@@ -1151,6 +1157,7 @@
         <h2>Evidence &amp; decision log</h2>
         <nav
           aria-label="Supporting records">
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-handler-sampling-and-local-values.md">Build 57 replayable draws, mutable handler locals and UTF-16 evaluation</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-fabrichat-drafts-and-route-labels.md">Build 56 FabriChat drafts, delimited text, Wasm delivery and Topics search</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-room-drafts-and-numeric-expressions.md">Build 55 room drafts, fractional calculations, link admission and compiler timings</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-draft-sends-array-transforms-and-archives.md">Build 54 send recovery, array transformations, archive admission and worker timings</a>

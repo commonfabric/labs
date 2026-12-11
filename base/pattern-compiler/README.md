@@ -353,12 +353,14 @@ choose the representation of other scalar values.
 
 Split follows JavaScript's unsigned 32-bit limit conversion and preserves
 leading, trailing, and adjacent empty fields until an explicit filter removes
-them. An empty separator addresses UTF-16 code units. The row representation
-rejects an unpaired surrogate rather than changing it to a replacement
-character. A split can yield at most 128 elements. Splits, callback work, and
-join output bytes use the shared handler fuel. The transaction refuses before
-publishing any changed rows if a bound or representation check fails. RegExp
-separators and coercion of arbitrary join elements are outside this lowering.
+them. An empty separator addresses UTF-16 code units. Handler locals and array
+callbacks preserve those units, so joining adjacent surrogate halves with an
+empty separator reconstructs the Unicode scalar. Exporting or storing a string
+that still holds an unpaired surrogate fails at the row JSON boundary. A split
+can yield at most 128 elements. Splits, callback work, and join output bytes use
+the shared handler fuel. The transaction refuses before publishing any changed
+rows if a bound or representation check fails. RegExp separators and coercion of
+arbitrary join elements are outside this lowering.
 
 ## Sibling helper modules
 
@@ -755,3 +757,31 @@ bytes. The kind must match an allowed literal exactly. The event receives its
 original arguments and decides how to store or display them. A refusal discards
 the event changes and records the event receipt. This admission check requires
 authoritative evaluation.
+
+## Replayable handler draws
+
+Bind each draw to an immutable local with `const value = context.random()`. A
+destructured context callback works the same way. The operation returns a
+binary64 value in `[0, 1)`. Running a handler consumes draws in statement order,
+and evaluates draws in the selected branch only. For example, an integer bucket
+can use `Math.floor(value * 16)`. Avoid using these values as identity tokens.
+The sampler uses SplitMix64 for deterministic numerical sampling.
+
+The host selects and journals one seed before running the handler. Exact retries
+use the recorded seed and outcome. Browser prediction is unavailable for plans
+with seeded handlers. Derived values, inline draws, and collection iteration do
+not support this operation. See
+[Quality sampling](../../row-patterns/samples/quality-sampling.tsx).
+
+## Mutable scalar handler locals
+
+Declare an initialized scalar `let` in the handler body and assign it a new
+value with `=`. A branch that only updates locals may appear before later reads
+and writes. Nested local-only conditionals can read earlier updates. A `const`
+that copies a local still holds the value at the time it was declared.
+
+The compiler keeps each captured value in its own slot and selects branch values
+lazily. Numeric captures retain binary64 intermediates until projection to a
+checked field. The existing limit of 32 captures includes initial values,
+assignments and branch tests. Use only scalar updates in a local conditional.
+See [Delivery estimate](../../row-patterns/samples/delivery-estimate.tsx).

@@ -1,19 +1,21 @@
 //! Lowers plan expressions to typed operations and evaluates those operations.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::function::Arithmetic;
-use commonfabric_core_oplib::text::{
-    TrimEnds, Utf8Match, utf8_code_at, utf8_length, utf8_match, utf8_range, utf8_trim,
-};
+use commonfabric_core_oplib::text::{TrimEnds, Utf8Match};
 use serde_json::{Value, json};
 
 use super::{
     Context, FieldType, LocalValue, Result, Row, Tables, boolean, failure, invalid, numbers,
     safe_integer, table,
 };
+
+mod local;
+
+pub(super) use local::{LocalRef, eval_local, number_json};
+use local::{array_includes, clone_expression_value};
 
 pub(super) enum Expr {
     Literal(Value),
@@ -144,7 +146,19 @@ impl Expr {
                 key.as_ref(), Self::Input { access, presence: false } if access.reads_item()
             ),
             Self::Numeric(number) if relation.is_none() => number.args.iter().all(valid),
-            Self::Text(value, TextOperation::Trim(_)) if relation.is_none() => valid(value),
+            Self::Text(value, TextOperation::Trim(_) | TextOperation::Length)
+                if relation.is_none() =>
+            {
+                valid(value)
+            }
+            Self::Text(
+                value,
+                TextOperation::Access {
+                    position, fallback, ..
+                },
+            ) if relation.is_none() => {
+                valid(value) && valid(position) && fallback.as_deref().is_none_or(valid)
+            }
             Self::Not(value) => valid(value),
             Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
                 valid(left) && valid(right)
@@ -233,23 +247,6 @@ impl ArrayInput {
             return Err(invalid("Use a required event array"));
         };
         Ok((Self::Event(access), element))
-    }
-
-    fn read<'a>(&self, context: &Context<'a>) -> Result<Cow<'a, [Value]>> {
-        let value = match self {
-            Self::Event(access) => access.read(context.args, context.item, context.callback),
-            Self::Local(slot) => context.locals[*slot].as_json(),
-            Self::Computed(value) => {
-                let Value::Array(items) = eval(context, value)? else {
-                    return Err(invalid("Expected computed array"));
-                };
-                return Ok(Cow::Owned(items));
-            }
-        };
-        value
-            .and_then(Value::as_array)
-            .map(|items| Cow::Borrowed(items.as_slice()))
-            .ok_or_else(|| failure("invalid_value", "Expected a checked array"))
     }
 }
 
@@ -1110,133 +1107,6 @@ fn string_position(value: Value) -> Result<f64> {
         .ok_or_else(|| failure("invalid_value", "Expected a numeric string position"))
 }
 
-#[inline(never)]
-fn array_includes(
-    context: &Context,
-    source: &ArrayInput,
-    needle: &Expr,
-    position: Option<&Expr>,
-) -> Result<Value> {
-    let values = source.read(context)?;
-    let owned;
-    let needle = if let Expr::Input {
-        access,
-        presence: false,
-    } = needle
-    {
-        access.read(context.args, context.item, context.callback)
-    } else {
-        owned = eval(context, needle)?;
-        Some(&owned)
-    };
-    let start = if let Some(position) = position {
-        let offset = eval(context, position)?
-            .as_f64()
-            .ok_or_else(|| failure("invalid_value", "Expected a numeric array position"))?;
-        commonfabric_core_oplib::text::relative_index(offset, values.len())
-    } else {
-        0
-    };
-    let Some(needle) = needle else {
-        return Ok(Value::Bool(false));
-    };
-    if needle.is_object() || needle.is_array() {
-        return Err(failure("invalid_value", "Expected a scalar array needle"));
-    }
-    let matched = values[start..].iter().any(|member| {
-        if let (Some(a), Some(b)) = (member.as_f64(), needle.as_f64()) {
-            commonfabric_core_oplib::collections::number_equal(a, b, true)
-        } else {
-            member == needle
-        }
-    });
-    Ok(Value::Bool(matched))
-}
-
-fn spend_callback_fuel(context: &Context, amount: u64) -> Result<()> {
-    let budget = context
-        .fold_fuel
-        .ok_or_else(|| invalid("Event callback outside handler"))?;
-    let remaining = budget.get().checked_sub(amount).ok_or_else(|| {
-        failure(
-            "fuel_exhausted",
-            "Event array callback exceeds its fuel bound",
-        )
-    })?;
-    budget.set(remaining);
-    Ok(())
-}
-
-fn clone_expression_value(context: &Context, value: &Value) -> Result<Value> {
-    if context.callback.is_some() {
-        if !scalar(value) {
-            return Err(failure(
-                "invalid_value",
-                "Expected a scalar array predicate operand",
-            ));
-        }
-        spend_callback_fuel(context, value.as_str().map_or(0, |text| text.len() as u64))?;
-    }
-    Ok(value.clone())
-}
-
-fn array_callback(
-    context: &Context,
-    source: &ArrayInput,
-    predicate: &Expr,
-    slot: u8,
-    method: ArrayMethod,
-) -> Result<Value> {
-    use crate::event_inputs::Callback;
-    let values = source.read(context)?;
-    let all = matches!(method, ArrayMethod::Every);
-    let mut output = Vec::new();
-    for value in values.iter() {
-        spend_callback_fuel(context, 1)?;
-        let callback = Callback {
-            slot,
-            value,
-            outer: context.callback,
-        };
-        let scoped = Context {
-            callback: Some(&callback),
-            ..*context
-        };
-        let result = eval(&scoped, predicate)?;
-        match method {
-            ArrayMethod::Some | ArrayMethod::Every => {
-                if crate::boolean(&result)? != all {
-                    return Ok(Value::Bool(!all));
-                }
-            }
-            ArrayMethod::Map => {
-                charge_array_output(context, &result)?;
-                output.push(result);
-            }
-            ArrayMethod::Filter if crate::boolean(&result)? => {
-                charge_array_output(context, value)?;
-                output.push(value.clone());
-            }
-            ArrayMethod::Filter => {}
-        }
-    }
-    Ok(if method.returns_array() {
-        Value::Array(output)
-    } else {
-        Value::Bool(all)
-    })
-}
-
-fn charge_array_output(context: &Context, value: &Value) -> Result<()> {
-    if !scalar(value) {
-        return Err(failure(
-            "invalid_value",
-            "Array callbacks must retain scalar values",
-        ));
-    }
-    spend_callback_fuel(context, value.as_str().map_or(0, |text| text.len() as u64))
-}
-
 fn eval_array(context: &Context, items: &[Expr]) -> Result<Vec<Value>> {
     let mut values = Vec::with_capacity(items.len());
     for item in items {
@@ -1266,15 +1136,18 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .id
             .map(Value::from)
             .ok_or_else(|| failure("invalid_value", "Event ID is required")),
-        Expr::Local(slot) => match &context.locals[*slot] {
-            LocalValue::Json(value) => clone_expression_value(context, value),
-            LocalValue::Number(value) => numbers::project(*value),
-        },
-        Expr::Numeric(number) => match number.evaluate(context)? {
-            LocalValue::Json(value) => Ok(value),
-            LocalValue::Number(value) => numbers::project(value),
-        },
+        Expr::Local(_) | Expr::Numeric(_) => eval_local(context, expression)?.into_json(),
         Expr::Input { access, presence } => {
+            if access.callback_text(context.callback).is_some() {
+                return if *presence {
+                    Ok(Value::Bool(true))
+                } else {
+                    Err(failure(
+                        "invalid_value",
+                        "Unpaired UTF-16 surrogate at JSON boundary",
+                    ))
+                };
+            }
             let value = access.read(context.args, context.item, context.callback);
             if *presence {
                 Ok(Value::Bool(value.is_some()))
@@ -1487,194 +1360,29 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             }
             Ok(Value::String(Value::Array(parts).to_string()))
         }
-        Expr::ArrayJoin(source, separator) => {
-            let values = source.read(context)?;
-            let separator = separator.as_deref().map(evaluate).transpose()?;
-            let separator = separator.as_ref().map(text).transpose()?.unwrap_or(",");
-            let mut size = separator
-                .len()
-                .saturating_mul(values.len().saturating_sub(1));
-            for value in values.iter() {
-                size = size.saturating_add(text(value)?.len());
-            }
-            string_budget(size)?;
-            spend_callback_fuel(context, (size + values.len()) as u64)?;
-            let mut result = String::with_capacity(size);
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    result.push_str(separator);
-                }
-                result.push_str(text(value)?);
-            }
-            Ok(Value::String(result))
-        }
-        Expr::Text(value, operation) => {
-            let value = evaluate(value)?;
-            let value = text(&value)?;
-            match operation {
-                TextOperation::Split(separator, limit) => {
-                    let separator = separator.as_deref().map(evaluate).transpose()?;
-                    let separator = separator.as_ref().map(text).transpose()?;
-                    let limit = limit
-                        .as_deref()
-                        .map(|limit| numbers::raw_operand(context, limit))
-                        .transpose()?;
-                    let limit = limit.map_or(u32::MAX, |limit| {
-                        if limit.is_finite() {
-                            limit.trunc().rem_euclid(4294967296.0) as u32
-                        } else {
-                            0
-                        }
-                    }) as usize;
-                    spend_callback_fuel(
-                        context,
-                        (value.len() + separator.map_or(0, str::len)) as u64,
-                    )?;
-                    let mut parts = Vec::new();
-                    commonfabric_core_oplib::text::utf8_split(
-                        value,
-                        separator,
-                        limit,
-                        |segment| {
-                            if parts.len() >= crate::event_inputs::MAX_ARRAY {
-                                return Err(failure(
-                                    "invalid_value",
-                                    "String split exceeds the array bound",
-                                ));
-                            }
-                            spend_callback_fuel(context, 1)?;
-                            let segment = segment.ok_or_else(|| {
-                                failure(
-                                    "invalid_value",
-                                    "String split yields an unpaired UTF-16 surrogate",
-                                )
-                            })?;
-                            parts.push(Value::from(segment));
-                            Ok(())
-                        },
-                    )?;
-                    Ok(Value::Array(parts))
-                }
-                TextOperation::Trim(ends) => {
-                    if *ends != TrimEnds::Both {
-                        string_budget(value.len())?;
-                    }
-                    Ok(Value::from(utf8_trim(value, *ends)))
-                }
-                TextOperation::Access {
-                    method,
-                    position,
-                    fallback,
-                } => {
-                    let position = string_position(evaluate(position)?)?;
-                    string_budget(value.len())?;
-                    let point = utf8_code_at(value, position, matches!(method, TextAccess::Point));
-                    match (method, point) {
-                        (TextAccess::UnitMissing, point) => Ok(Value::Bool(point.is_none())),
-                        (TextAccess::Character, None) => Ok(Value::from("")),
-                        (TextAccess::Character, Some(unit)) => {
-                            let character = char::from_u32(unit).ok_or_else(|| {
-                                failure(
-                                    "invalid_value",
-                                    "String access yields an unpaired UTF-16 surrogate",
-                                )
-                            })?;
-                            let mut bytes = [0; 4];
-                            Ok(Value::from(character.encode_utf8(&mut bytes) as &str))
-                        }
-                        (_, Some(point)) => Ok(Value::from(point)),
-                        (_, None) => fallback.as_deref().map_or_else(
-                            || Err(failure("invalid_value", "Missing numeric UTF-16 code unit")),
-                            evaluate,
-                        ),
-                    }
-                }
-                TextOperation::Length => {
-                    string_budget(value.len())?;
-                    Ok(Value::from(utf8_length(value)))
-                }
-                TextOperation::Range { slice, start, end } => {
-                    let start = string_position(evaluate(start)?)?;
-                    let end = end
-                        .as_deref()
-                        .map(|end| string_position(evaluate(end)?))
-                        .transpose()?;
-                    string_budget(value.len())?;
-                    utf8_range(value, start, end, *slice)
-                        .map(Value::from)
-                        .ok_or_else(|| {
-                            failure(
-                                "invalid_value",
-                                "String range splits a UTF-16 surrogate pair",
-                            )
-                        })
-                }
-                TextOperation::Match {
-                    operation,
-                    needle,
-                    position,
-                } => {
-                    let needle = evaluate(needle)?;
-                    let needle = text(&needle)?;
-                    let position = position
-                        .as_deref()
-                        .map(|expr| string_position(evaluate(expr)?))
-                        .transpose()?;
-                    string_budget(value.len().saturating_add(needle.len()))?;
-                    let position = position.map_or_else(
-                        || {
-                            if matches!(operation, Utf8Match::Suffix | Utf8Match::Last) {
-                                usize::MAX
-                            } else {
-                                0
-                            }
-                        },
-                        |at| at as usize,
-                    );
-                    let result = utf8_match(value, needle, position, *operation);
-                    Ok(if matches!(operation, Utf8Match::Find | Utf8Match::Last) {
-                        Value::from(result as i64)
-                    } else {
-                        Value::Bool(result >= 0)
-                    })
-                }
-            }
-        }
+        Expr::ArrayJoin(..) | Expr::Text(..) => eval_local(context, expression)?.into_json(),
         Expr::Not(value) => Ok(Value::Bool(
             commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?),
         )),
-        Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
-        Expr::ArrayRead { source, index } => {
-            let array = source.read(context)?;
-            let Some((index, fallback)) = index else {
-                return Ok(Value::from(array.len()));
-            };
-            let index = evaluate(index)?;
-            let position = index
-                .as_f64()
-                .ok_or_else(|| failure("invalid_value", "Expected a numeric array index"))?;
-            if position >= 0.0
-                && position.fract() == 0.0
-                && let Some(value) = array
-                    .get(position as usize)
-                    .filter(|value| !value.is_null())
-            {
-                return Ok(value.clone());
-            }
-            evaluate(fallback)
+        Expr::If { .. } | Expr::ArrayRead { .. } | Expr::ArrayCallback { .. } => {
+            eval_local(context, expression)?.into_json()
         }
-        Expr::ArrayCallback {
-            source,
-            predicate,
-            slot,
-            method,
-        } => array_callback(context, source, predicate, *slot, *method),
         Expr::ArrayIncludes {
             source,
             needle,
             position,
         } => array_includes(context, source, needle, position.as_deref()),
-        Expr::Eq(left, right) => Ok(Value::Bool(evaluate(left)? == evaluate(right)?)),
+        Expr::Eq(left, right) => {
+            let left = number_json(eval_local(context, left)?)?;
+            let right = number_json(eval_local(context, right)?)?;
+            let equal =
+                if matches!(left, LocalValue::Array(_)) || matches!(right, LocalValue::Array(_)) {
+                    left.into_json()? == right.into_json()?
+                } else {
+                    LocalRef::Local(&left).matches(LocalRef::Local(&right), false)
+                };
+            Ok(Value::Bool(equal))
+        }
         Expr::Less(left, right) => Ok(Value::Bool(
             integer(&evaluate(left)?)? < integer(&evaluate(right)?)?,
         )),
@@ -2489,7 +2197,7 @@ impl super::CompiledPlan {
                         && validate(else_steps, name, order_field, parent_field, found)
                 }
                 Instruction::Require { .. } | Instruction::Capture(_) => true,
-                Instruction::Schedule { .. } | Instruction::Each { .. } | Instruction::EachInput { .. } => false,
+                Instruction::Draw | Instruction::Schedule { .. } | Instruction::Each { .. } | Instruction::EachInput { .. } => false,
             })
         }
         let mut found = false;

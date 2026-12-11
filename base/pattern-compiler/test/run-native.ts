@@ -818,6 +818,56 @@ const fixtures: Fixture[] = [
     ],
   },
   {
+    source: new URL("./fixtures/utf16-labels.tsx", import.meta.url),
+    tables: { rows: "public" },
+    events: [
+      ["alice", "label", {
+        key: "north",
+        text: " Dock A, , Dock B ",
+        separator: ",",
+        limit: 128,
+      }],
+      ["bob", "label", {
+        key: "south",
+        text: "　A🛶 🛶 B　",
+        separator: "🛶",
+        limit: -1,
+      }],
+      ["alice", "label", {
+        key: "zero",
+        text: ",A,",
+        separator: ",",
+        limit: 0,
+      }],
+      ["alice", "label", { key: "empty", text: "", separator: "", limit: 5 }],
+      ["bob", "label", {
+        key: "first",
+        text: " A , B, C",
+        separator: ",",
+        limit: 1,
+      }],
+      ["carol", "label", {
+        key: "北岸",
+        text: "A B C",
+        separator: "",
+        limit: 5,
+      }],
+      ["alice", "label", {
+        key: "wrapped",
+        text: "A,B",
+        separator: ",",
+        limit: 4294967297,
+      }],
+      ["alice", "label", {
+        key: "astral",
+        text: " A 🛶 B 𐐷 ",
+        separator: "",
+        limit: 128,
+      }],
+      ["alice", "label", { key: "pair", text: "🛶", separator: "", limit: 2 }],
+    ],
+  },
+  {
     source: new URL("./fixtures/route-planning.tsx", import.meta.url),
     tables: { routes: "public" },
     events: [

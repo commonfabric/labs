@@ -437,6 +437,7 @@ mod tests {
                 &Row::new(),
                 crate::EventStamp {
                     allocation: "event",
+                    random_seed: None,
                     time: None,
                 },
             );
@@ -486,6 +487,7 @@ mod tests {
                 &Row::new(),
                 crate::EventStamp {
                     allocation: "event",
+                    random_seed: None,
                     time: None,
                 },
             )
@@ -539,6 +541,7 @@ mod tests {
             &Row::new(),
             crate::EventStamp {
                 allocation: "event",
+                random_seed: None,
                 time: None,
             },
         );
@@ -585,6 +588,7 @@ mod tests {
             &Row::new(),
             crate::EventStamp {
                 allocation: "event",
+                random_seed: None,
                 time: None,
             },
         );

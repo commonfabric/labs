@@ -32,16 +32,21 @@ pub enum Utf8Match {
     Suffix,
 }
 
-/// Splits well-formed source text without copying slices. An unpaired output
-/// code unit is represented by None so callers can reject a lossy conversion.
+/// A UTF-8 slice or an individual surrogate produced by code-unit splitting.
+pub enum SplitPart<'a> {
+    Utf8(&'a str),
+    Surrogate(u16),
+}
+
+/// Splits well-formed source text without copying slices or discarding code units.
 pub fn utf8_split<E>(
     value: &str,
     separator: Option<&str>,
     limit: usize,
-    mut append: impl FnMut(Option<&str>) -> Result<(), E>,
+    mut append: impl FnMut(SplitPart<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
     match separator {
-        None if limit != 0 => append(Some(value))?,
+        None if limit != 0 => append(SplitPart::Utf8(value))?,
         None => {}
         Some("") => {
             let mut remaining = limit;
@@ -50,9 +55,14 @@ pub fn utf8_split<E>(
                     break;
                 }
                 let end = offset + scalar.len_utf8();
-                for _ in 0..scalar.len_utf16().min(remaining) {
-                    append((scalar.len_utf16() == 1).then_some(&value[offset..end]))?;
+                if scalar.len_utf16() == 1 {
+                    append(SplitPart::Utf8(&value[offset..end]))?;
                     remaining -= 1;
+                } else {
+                    for &unit in scalar.encode_utf16(&mut [0; 2]).iter().take(remaining) {
+                        append(SplitPart::Surrogate(unit))?;
+                        remaining -= 1;
+                    }
                 }
             }
         }
@@ -60,7 +70,7 @@ pub fn utf8_split<E>(
             let mut start = 0;
             for _ in 0..limit {
                 let found = find(value.as_bytes(), separator.as_bytes(), start, false);
-                append(Some(&value[start..found.unwrap_or(value.len())]))?;
+                append(SplitPart::Utf8(&value[start..found.unwrap_or(value.len())]))?;
                 let Some(end) = found else { break };
                 start = end + separator.len();
             }

@@ -332,7 +332,8 @@ impl Program {
             && compiled.direct_nearest().is_none()
             && compiled.all_rows_visible()
             && !compiled.has_scheduled_effects()
-            && !compiled.needs_host_allocations();
+            && !compiled.needs_host_allocations()
+            && !compiled.needs_random_seed();
         Ok(Self {
             plan,
             compiled: Arc::new(compiled),
@@ -1650,6 +1651,7 @@ fn read_view(
         && program.equality_windows.is_none()
         && !program.has_query_input()
         && program.child_bindings.is_empty()
+        && !program.compiled.needs_random_seed()
         && let Some(held) = program.compiled.held_row_prediction()
         && reply["view"][&held.output]
             .as_array()
@@ -2195,6 +2197,17 @@ fn apply_event(
     } else {
         None
     };
+    let random_seed = if program.compiled.event_uses_random_seed(action) {
+        let seed = writer.admission_random_seed(
+            &json!([name, scope, actor.id, event.action, event.id]).to_string(),
+            &hash(request.as_bytes()),
+        )?;
+        #[cfg(test)]
+        crash_tests::point("admitted-random-seed");
+        Some(seed)
+    } else {
+        None
+    };
     let blocked_link = program.web_link_input.as_ref().map_or_else(
         || {
             name == "topics"
@@ -2240,6 +2253,7 @@ fn apply_event(
             commonfabric_core_engine::EventStamp {
                 allocation: &allocation,
                 time,
+                random_seed,
             },
         )
     };

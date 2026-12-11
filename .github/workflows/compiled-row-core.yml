@@ -207,6 +207,7 @@ jobs:
           python3 -B tests/composition/collection_remove.py target/debug/commonfabric-row-server
           python3 -B tests/composition/writing_helpers.py target/debug/commonfabric-row-server
           python3 -B tests/composition/handler_switch.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/handler_random.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
           python3 -B tests/composition/warehouse_iteration.py target/debug/commonfabric-row-server
           python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm
           python3 -B tests/composition/composite_query.py target/debug/commonfabric-row-server
@@ -267,6 +268,7 @@ jobs:
           python3 -B server/tests/named_room_admission.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/room_draft.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/fabrichat_draft.py target/debug/commonfabric-row-server --browser
+          python3 -B tests/composition/handler_locals.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.optimized.wasm --browser
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser

@@ -1997,7 +1997,7 @@ pub(super) fn restore_programs(
                         .item_archive
                         .as_ref()
                         .zip(program.item_archive.as_ref())
-                        .is_some_and(|(old, current)| old.same_detail(current)))
+                        .is_some_and(|(old, current)| old.can_refresh_detail_from(current)))
                 && updated.digest == program.digest
                 && updated.public_record == program.public_record
                 && let (Some(old_lock), Some(release_lock)) =

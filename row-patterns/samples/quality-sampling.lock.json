@@ -1,0 +1,61 @@
+{
+  "format": 1,
+  "lineage": "sample:quality-sampling",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "879239bc9d601a32450a8c96642ae88a4693af10d7347a06ff9735438c3624db",
+      "name": "samples",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "28166cd64fbb070e8976b6f98c38f24338239d50aae556c6747c2432ee3bfdff",
+          "name": "first",
+          "storage": "first",
+          "type": "integer"
+        },
+        {
+          "id": "a8a0947ef95421ae5b29404f1af7ccf45e7a20efa668122649b2e0cbb59b4db2",
+          "name": "second",
+          "storage": "second",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "052df702e34ed8aeec72c53fbead7c57c11d69dcce921f087a6b20c51d27668e",
+      "path": [
+        "output",
+        "samples"
+      ]
+    },
+    {
+      "id": "e73ab73057ed918d80eac749a227ffa4277355c9101c11db4068954ce51825d6",
+      "path": [
+        "verb",
+        "sample"
+      ]
+    },
+    {
+      "id": "c7b4a257fc2f38448c52e11e47c9516d8fa1a574a2dd819730bc2d229a8fc7f9",
+      "path": [
+        "write",
+        "sample",
+        "samples",
+        "[\"keyed\",null,[\"roles\",[\"current\",[]]]]"
+      ]
+    },
+    {
+      "id": "a801b1dcf3b3d41de4e0c091908682335f56e1a968f8c8ce20a4d59abf6abbca",
+      "path": [
+        "write",
+        "sample",
+        "samples",
+        "[\"keyed\",null,[\"roles\",[\"extra\",[]]]]"
+      ]
+    }
+  ]
+}

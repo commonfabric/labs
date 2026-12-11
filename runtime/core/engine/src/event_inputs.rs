@@ -340,16 +340,26 @@ impl Access {
         self.argument.is_none() && self.callback.is_none()
     }
 
+    pub(super) fn callback_text<'a>(
+        &self,
+        callback: Option<&'a Callback<'a, crate::expression::LocalRef<'a>>>,
+    ) -> Option<&'a commonfabric_core_oplib::text::Text> {
+        if !self.path.is_empty() {
+            return None;
+        }
+        Callback::get(callback, self.callback?)?.as_text()
+    }
+
     pub(super) fn read<'a>(
         &self,
         args: &'a Row,
         item: Option<&'a Value>,
-        callback: Option<&'a Callback<'a, Value>>,
+        callback: Option<&'a Callback<'a, crate::expression::LocalRef<'a>>>,
     ) -> Option<&'a Value> {
         let mut value = if let Some(argument) = &self.argument {
             args.get(argument)?
         } else if let Some(slot) = self.callback {
-            Callback::get(callback, slot)?
+            Callback::get(callback, slot)?.as_json()?
         } else {
             item?
         };

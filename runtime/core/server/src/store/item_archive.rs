@@ -107,6 +107,10 @@ impl Projection {
         self.output == other.output && self.fields == other.fields
     }
 
+    pub(super) fn can_refresh_detail_from(&self, release: &Self) -> bool {
+        self.same_detail(release) && (!self.protects_records() || release.protects_records())
+    }
+
     pub(super) fn present(&self, item: &Value) -> bool {
         item.get(&self.output).is_some()
     }
@@ -398,5 +402,25 @@ impl Store {
             let format: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             Ok(json!({"copied":copied,"format":format}))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_refresh_preserves_archive_protection() {
+        let public: Projection = serde_json::from_value(json!({
+            "output": "archive", "fields": ["title"]
+        }))
+        .unwrap();
+        let immutable = Projection {
+            protection: Some(Protection::Immutable),
+            ..public.clone()
+        };
+        assert!(public.can_refresh_detail_from(&immutable));
+        assert!(immutable.can_refresh_detail_from(&immutable));
+        assert!(!immutable.can_refresh_detail_from(&public));
     }
 }

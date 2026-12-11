@@ -288,6 +288,8 @@ type Bindings = Map<
   | { kind: "table"; name: string }
   | ChildField
   | { kind: "actor" }
+  | { kind: "random" }
+  | { kind: "handlerContext" }
   | { kind: "inputPath"; value: InputPath }
   | { kind: "localArray"; slot: number }
   | {
@@ -298,7 +300,7 @@ type Bindings = Map<
     kind: "expression";
     node: ts.Expression;
   }
-  | { kind: "lowered"; value: Expr; number?: true }
+  | { kind: "lowered"; value: Expr; number?: true; mutable?: true }
   | { kind: "foundRow"; row: FoundRow }
   | { kind: "ownedRow"; present: Expr; fields: Map<string, Expr> }
   | QueryBinding
@@ -3185,10 +3187,15 @@ export class Lowering {
     node = stripParens(node);
     const binding = ts.isIdentifier(node) && this.#binding(node, bindings);
     if (binding && binding.kind === "lowered" && binding.number) return true;
-    return value !== null && typeof value === "object" &&
-      !Array.isArray(value) &&
-      (value.$ === "numberBits" || value.$ === "numberMath" &&
-          !numericPredicates.has(String(value.method)));
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return false;
+    }
+    if (value.$ === "if" && ts.isConditionalExpression(node)) {
+      return this.#usesBinary64(node.whenTrue, value.then, bindings) ||
+        this.#usesBinary64(node.whenFalse, value.else, bindings);
+    }
+    return value.$ === "numberBits" || value.$ === "numberMath" &&
+        !numericPredicates.has(String(value.method));
   }
 
   #stringAccess(
@@ -4698,6 +4705,14 @@ export class Lowering {
     event?: ts.Symbol,
     options?: { allowRows?: boolean; allowActor?: boolean },
   ): Expr {
+    if (
+      ts.isCallExpression(node) && this.#randomCall(node.expression, bindings)
+    ) {
+      return refuse(
+        node,
+        "Capture context.random() in an immutable handler binding before using it",
+      );
+    }
     const value = this.#lowerExpr(node, bindings, event, options);
     if (
       this.reportFlows && value && typeof value === "object" &&
@@ -6156,7 +6171,9 @@ export class Lowering {
       this.#bindEventFields(input, state);
     }
     const context = body.parameters[2];
-    if (context) {
+    if (context && ts.isIdentifier(context.name)) {
+      state.set(this.#symbol(context.name), { kind: "handlerContext" });
+    } else if (context) {
       if (!ts.isObjectBindingPattern(context.name)) {
         return refuse(context, "Destructure handler context");
       }
@@ -6174,8 +6191,10 @@ export class Lowering {
             kind: "lowered",
             value: { $: field },
           });
+        } else if (field === "random") {
+          state.set(this.#symbol(item.name), { kind: "random" });
         } else {
-          return refuse(item, "Use the trusted issuer or admission time");
+          return refuse(item, "Use a trusted handler context field");
         }
       }
     }
@@ -6197,7 +6216,16 @@ export class Lowering {
       }
       return this.#steps(body.body, state, eventSymbol, 0, loops[0]);
     }
-    if (this.#usesWriteHelper(body.body)) {
+    if (
+      body.body.statements.some((statement) =>
+        ts.isVariableStatement(statement) &&
+        !!(statement.declarationList.flags & ts.NodeFlags.Let)
+      ) ||
+      [...state.values()].some(({ kind }) =>
+        kind === "random" || kind === "handlerContext"
+      ) ||
+      this.#usesWriteHelper(body.body)
+    ) {
       return this.#steps(body.body, state, eventSymbol, 0);
     }
     this.#capturesArrayCallbacks = false;
@@ -6366,6 +6394,144 @@ export class Lowering {
     }, statement);
   }
 
+  #randomCall(callee: ts.Expression, bindings: Bindings): boolean {
+    if (ts.isIdentifier(callee)) {
+      return this.#binding(callee, bindings)?.kind === "random";
+    }
+    return ts.isPropertyAccessExpression(callee) &&
+      !callee.questionDotToken && callee.name.text === "random" &&
+      ts.isIdentifier(callee.expression) &&
+      this.#binding(callee.expression, bindings)?.kind === "handlerContext";
+  }
+
+  #localAssignment(
+    statement: ts.Statement,
+    bindings: Bindings,
+  ): ts.BinaryExpression | undefined {
+    if (!ts.isExpressionStatement(statement)) return;
+    const assign = statement.expression;
+    if (
+      ts.isBinaryExpression(assign) && ts.isIdentifier(assign.left) &&
+      (assign.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+        compoundAssignments.has(assign.operatorToken.kind))
+    ) {
+      const binding = this.#binding(assign.left, bindings);
+      if (binding?.kind === "lowered" && binding.mutable) return assign;
+    }
+  }
+
+  #updatesLocal(node: ts.Statement, bindings: Bindings): boolean {
+    if (ts.isBlock(node)) {
+      return node.statements.some((step) => this.#updatesLocal(step, bindings));
+    }
+    if (ts.isIfStatement(node)) {
+      return this.#updatesLocal(node.thenStatement, bindings) ||
+        !!node.elseStatement &&
+          this.#updatesLocal(node.elseStatement, bindings);
+    }
+    return this.#localAssignment(node, bindings) !== undefined;
+  }
+
+  #captureLocal(
+    output: Instruction[],
+    node: ts.Node,
+    value: Expr,
+    slot: number,
+  ): Expr {
+    if (slot >= 32) {
+      return refuse(
+        node,
+        "Use at most 32 scalar captures on this handler path",
+      );
+    }
+    output.push(this.#located({ op: "capture", value }, node));
+    return { $: "local", slot };
+  }
+
+  // Convert local-only branches to lazy captures of successive scalar versions.
+  #updateLocals(
+    statement: ts.Statement,
+    bindings: Bindings,
+    event: ts.Symbol,
+    output: Instruction[],
+    next: number,
+    guard?: Expr,
+  ): number {
+    if (ts.isBlock(statement)) {
+      for (const step of statement.statements) {
+        next = this.#updateLocals(step, bindings, event, output, next, guard);
+      }
+      return next;
+    }
+    if (ts.isIfStatement(statement)) {
+      if (
+        !(this.#checker.getTypeAtLocation(statement.expression).flags &
+          ts.TypeFlags.BooleanLike)
+      ) {
+        return refuse(
+          statement.expression,
+          "Give the condition a Boolean value",
+        );
+      }
+      const condition = this.#expr(statement.expression, bindings, event);
+      const yes = this.#captureLocal(
+        output,
+        statement.expression,
+        guard === undefined
+          ? condition
+          : { $: "if", test: guard, then: condition, else: false },
+        next++,
+      );
+      next = this.#updateLocals(
+        statement.thenStatement,
+        bindings,
+        event,
+        output,
+        next,
+        yes,
+      );
+      if (statement.elseStatement) {
+        const not = { $: "not", value: yes };
+        const no: Expr = guard === undefined
+          ? not
+          : { $: "if", test: guard, then: not, else: false };
+        next = this.#updateLocals(
+          statement.elseStatement,
+          bindings,
+          event,
+          output,
+          next,
+          no,
+        );
+      }
+      return next;
+    }
+    const assign = this.#localAssignment(statement, bindings);
+    if (!assign || assign.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
+      return refuse(
+        statement,
+        "Use plain scalar local assignments in this branch",
+      );
+    }
+    const symbol = this.#symbol(assign.left);
+    const binding = bindings.get(symbol);
+    if (
+      binding?.kind !== "lowered" || !binding.mutable ||
+      !isHandlerScalar(this.#checker.getTypeAtLocation(assign.right))
+    ) {
+      return refuse(assign, "Assign a scalar to its declared handler local");
+    }
+    const right = this.#expr(assign.right, bindings, event);
+    const value: Expr = guard === undefined
+      ? right
+      : { $: "if", test: guard, then: right, else: binding.value };
+    bindings.set(symbol, {
+      ...binding,
+      value: this.#captureLocal(output, assign, value, next++),
+    });
+    return next;
+  }
+
   #steps(
     step: ts.Statement | ts.CaseOrDefaultClause,
     state: Bindings,
@@ -6382,8 +6548,72 @@ export class Lowering {
         : step.statements.length;
       const block = new Map(state);
       const output: Instruction[] = [];
+      let hasMutableLocals = start > 0 && [...state.values()].some(
+        (binding) => binding.kind === "lowered" && binding.mutable,
+      );
       for (let i = start; i < count; ++i) {
         const statement = step.statements[i];
+        if (
+          ts.isVariableStatement(statement) &&
+          statement.declarationList.flags & ts.NodeFlags.Let
+        ) {
+          if (
+            !ts.isBlock(step) || !ts.isArrowFunction(step.parent) ||
+            step.parent.body !== step || loop || nextSlot === undefined
+          ) {
+            return refuse(
+              statement,
+              "Declare mutable scalar locals in the handler body",
+            );
+          }
+          hasMutableLocals = true;
+          for (const local of statement.declarationList.declarations) {
+            if (
+              !local.initializer || !ts.isIdentifier(local.name) ||
+              !isHandlerScalar(this.#checker.getTypeAtLocation(local.name))
+            ) {
+              return refuse(local, "Initialize a named scalar handler local");
+            }
+            const type = this.#checker.getTypeAtLocation(local.name);
+            const number = this.#checker.isTypeAssignableTo(
+              type,
+              this.#checker.getNumberType(),
+            );
+            if (!number && includesType(type, ts.TypeFlags.NumberLike)) {
+              return refuse(
+                local,
+                "Keep a mutable numeric local numeric on every path",
+              );
+            }
+            const value = this.#expr(local.initializer, block, event);
+            block.set(this.#symbol(local.name), {
+              kind: "lowered",
+              mutable: true,
+              value: this.#captureLocal(output, local, value, nextSlot++),
+              ...(number ? { number: true } : {}),
+            });
+          }
+          continue;
+        }
+        if (hasMutableLocals && this.#updatesLocal(statement, block)) {
+          if (
+            loop || !ts.isBlock(step) || !ts.isArrowFunction(step.parent) ||
+            step.parent.body !== step || nextSlot === undefined
+          ) {
+            return refuse(
+              statement,
+              "Assign scalar locals directly in the handler body or its conditional branches",
+            );
+          }
+          nextSlot = this.#updateLocals(
+            statement,
+            block,
+            event,
+            output,
+            nextSlot,
+          );
+          continue;
+        }
         if (
           ts.isIfStatement(statement) && !statement.elseStatement &&
           ts.isBlock(step) && ts.isArrowFunction(step.parent) &&
@@ -6440,6 +6670,29 @@ export class Lowering {
             }
             const symbol = this.#symbol(local.name);
             const initializer = stripParens(local.initializer);
+            if (
+              ts.isCallExpression(initializer) &&
+              this.#randomCall(initializer.expression, block)
+            ) {
+              if (
+                initializer.arguments.length || initializer.questionDotToken ||
+                nextSlot === undefined || nextSlot >= 32
+              ) {
+                return refuse(
+                  initializer,
+                  "Capture a no-argument context.random() draw in a handler const",
+                );
+              }
+              output.push(
+                this.#located({ op: "capture", value: { $: "random" } }, local),
+              );
+              block.set(symbol, {
+                kind: "lowered",
+                value: { $: "local", slot: nextSlot++ },
+                number: true,
+              });
+              continue;
+            }
             const alias = this.#localArray(initializer, block);
             if (alias) {
               block.set(symbol, { kind: "localArray", slot: alias.slot });
@@ -6602,6 +6855,8 @@ export class Lowering {
             : statement;
           if (
             i !== count - 1 && statement !== loop &&
+            !(ts.isIfStatement(statement) &&
+              !containsHandlerReturn(statement)) &&
             !this.#appendCall(statement) &&
             (!ts.isExpressionStatement(call) ||
               !ts.isCallExpression(call.expression) ||
@@ -7046,6 +7301,15 @@ function splitBinary(
   return [node];
 }
 
+function containsHandlerReturn(node: ts.Node): boolean {
+  if (ts.isFunctionLike(node)) return false;
+  return ts.isReturnStatement(node) ||
+    ts.forEachChild(
+        node,
+        (child) => containsHandlerReturn(child) || undefined,
+      ) === true;
+}
+
 function bareReturn(statement: ts.Statement): boolean {
   const body = ts.isBlock(statement) && statement.statements.length === 1
     ? statement.statements[0]
@@ -7177,13 +7441,18 @@ function readsAfterWrite(
         if (instruction.when !== undefined) visit(instruction.when);
         written.add(instruction.table);
         break;
-      case "if":
+      case "if": {
         visit(instruction.test);
+        const thenWrites = new Set(written);
+        const elseWrites = new Set(written);
         if (
-          readsAfterWrite(instruction.then, new Set(written)) ||
-          readsAfterWrite(instruction.else, new Set(written))
+          readsAfterWrite(instruction.then, thenWrites) ||
+          readsAfterWrite(instruction.else, elseWrites)
         ) return true;
+        for (const table of thenWrites) written.add(table);
+        for (const table of elseWrites) written.add(table);
         break;
+      }
     }
     if (overlap) return true;
   }

@@ -31,6 +31,43 @@ describe("analyzePatternFlows", () => {
   const reply = (value: unknown) =>
     new TextEncoder().encode(JSON.stringify(value));
 
+  it("records an event array as an influence when membership controls a write", async () => {
+    await withSource(
+      (source) =>
+        source.replaceAll("{ text: string }", "{ choices: string[] }")
+          .replace(
+            'publicRows.putKey("message", { message: event.text });',
+            'if (event.choices.includes("north")) publicRows.putKey("message", { message: "Matched" });',
+          ),
+      (path) => {
+        const result = analyzePatternFlows(path, (bytes) => {
+          const request = JSON.parse(new TextDecoder().decode(bytes));
+          const verdicts = request.pairs.map((
+            pair: { source: { kind: string }[] },
+          ) =>
+            pair.source.some((term) => term.kind === "dynamic")
+              ? "not_static"
+              : "allowed"
+          );
+          return reply({ ok: true, verdicts });
+        });
+        assert(result.ok, JSON.stringify(result));
+        const site = result.sites.find((site) =>
+          site.event === "supplied" && site.target === "publicRows.message"
+        );
+        assert(site);
+        assertEquals(site.declaredVerdict, "allowed");
+        assertEquals(site.verdict, "not_static");
+        assert(
+          site.influences.some((read) =>
+            read.kind === "control" && read.read === "input"
+          ),
+        );
+      },
+      fixture,
+    );
+  });
+
   it("remaps each batch to its referenced audiences and preserves verdict order when splitting", async () => {
     const fields = Array.from({ length: 135 }, (_, i) => `field${i}`);
     const declarations = fields.map((field) =>
@@ -1125,6 +1162,53 @@ describe("compilePattern", () => {
         ],
       );
     });
+  });
+
+  it("captures the original stock when a conditional write precedes a later read", async () => {
+    const source = new URL("./fixtures/stock-adjustment.ts", import.meta.url);
+    await withSource(
+      (text) =>
+        text.replace(
+          'stock.putKey("notebook", { units: event.units });',
+          'if (event.units > 0) { stock.putKey("notebook", { units: event.units }); }',
+        ),
+      (path) => {
+        const compiled = compilePattern(path);
+        assert(compiled.ok, JSON.stringify(compiled));
+        const steps = compiled.plan.events.restock;
+        assertEquals(steps[0].op, "capture");
+        assertEquals(steps[1].op, "if");
+        assertEquals(steps[2].op, "capture");
+      },
+      source,
+    );
+  });
+
+  it("preserves fractional values selected in nested conditional locals", async () => {
+    const source = new URL("./fixtures/route-planning.tsx", import.meta.url);
+    await withSource(
+      (text) =>
+        text.replace(
+          "const ratio = event.minutes / event.interval;",
+          "const ratio = event.minutes > 0 ? (event.interval > 1 ? event.minutes / event.interval : 0) : 1;",
+        )
+          .replace(
+            "require(Number.isNaN(ratio) === false);",
+            "require(ratio < 3);",
+          ),
+      (path) => {
+        const compiled = compilePattern(path);
+        assert(compiled.ok, JSON.stringify(compiled));
+        const comparison =
+          compiled.plan.events.plan.filter((step) => step.op === "require")[1];
+        assertEquals(comparison.test, {
+          $: "numberMath",
+          method: "lt",
+          args: [{ $: "local", slot: 0 }, 3],
+        });
+      },
+      source,
+    );
   });
 
   it("captures stock before its write and reads the staged row in a later slot", () => {

@@ -312,6 +312,7 @@ impl Verb {
             self.args.as_object().unwrap(),
             commonfabric_core_engine::EventStamp {
                 allocation: &self.id,
+                random_seed: None,
                 time: None,
             },
         )

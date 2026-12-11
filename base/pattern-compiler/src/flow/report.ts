@@ -343,7 +343,23 @@ export function flowReport(
         case "sort":
         case "stringLength":
         case "stringMatch":
-        case "arrayIncludes":
+          break;
+        case "arrayIncludes": {
+          // The membership opcode stores its source inline, without an input or local child.
+          const source: Expr = typeof expr.slot === "number"
+            ? { $: "local", slot: expr.slot }
+            : { $: "input", path: expr.path };
+          inspect(
+            source,
+            kind,
+            fallback,
+            declared,
+            influences,
+            locals,
+            iteration,
+          );
+          break;
+        }
         case "arrayJoin":
         case "stringSplit":
         case "arrayLength":

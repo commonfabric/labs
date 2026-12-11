@@ -43,6 +43,7 @@ trap 'rm -f "$temporary" "$temporary_stamp"' EXIT
 "$optimizer" --enable-bulk-memory --enable-nontrapping-float-to-int \
   --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue \
   --duplicate-function-elimination --merge-similar-functions --vacuum --merge-blocks \
+  --optimize-instructions --remove-unused-brs \
   "$raw" -o "$temporary"
 if [[ "$(sha "$raw")" != "$raw_sha" ]]; then
   echo "Raw WebAssembly changed during optimization" >&2

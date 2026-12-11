@@ -89,6 +89,11 @@ impl Writer {
                 time_millis INTEGER NOT NULL CHECK(time_millis>=0),
                 poll_day INTEGER,
                 PRIMARY KEY(store_id,event_key)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS admitted_random_seeds(
+                store_id TEXT NOT NULL, event_key TEXT NOT NULL, request TEXT NOT NULL,
+                seed BLOB NOT NULL CHECK(length(seed)=8),
+                PRIMARY KEY(store_id,event_key)
             ) STRICT, WITHOUT ROWID;",
         )?;
         let has_poll_day = setup.query_row(
@@ -234,6 +239,38 @@ impl Writer {
         remember_timezone(&tx, &self.id, workload, zone)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub(super) fn admission_random_seed(&mut self, key: &str, fingerprint: &str) -> Result<u64> {
+        let tx = self
+            .journal
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<(String, [u8; 8])> = tx
+            .query_row(
+                "SELECT request,seed FROM admitted_random_seeds WHERE store_id=?1 AND event_key=?2",
+                params![self.id, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((prior, seed)) = previous {
+            if prior != fingerprint {
+                return Err(Failure::new(
+                    409,
+                    "Event ID was already used with different input",
+                ));
+            }
+            return Ok(u64::from_be_bytes(seed));
+        }
+        let entropy = Uuid::new_v4();
+        let bytes = entropy.as_bytes();
+        // The UUID's variant and version bits occupy distinct positions.
+        let seed: [u8; 8] = std::array::from_fn(|i| bytes[i] ^ bytes[i + 8]);
+        tx.execute(
+            "INSERT INTO admitted_random_seeds VALUES (?1,?2,?3,?4)",
+            params![self.id, key, fingerprint, seed],
+        )?;
+        tx.commit()?;
+        Ok(u64::from_be_bytes(seed))
     }
 
     pub(super) fn admission_time(
