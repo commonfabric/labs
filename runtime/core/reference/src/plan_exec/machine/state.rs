@@ -100,8 +100,9 @@ impl Machine<'_, '_, '_> {
         let relation = self.relation_existence(key.relation)?;
         let label = self.labels.join_ids(&relation, &link.label)?;
         // RULING-NEEDED: LABEL-80
-        // The relation supplies the same confidentiality and integrity inputs
-        // for every answer, including when this key has no stored label.
+        // A membership floor checks evidence at admission. The snapshot has
+        // no common witness guaranteed for every present and absent answer.
+        let label = self.labels.join_ids(&label, &self.labels.public())?;
         self.use_read_label(&label)?;
         Ok(self.row(key).is_some())
     }
@@ -263,7 +264,9 @@ impl Machine<'_, '_, '_> {
                     .ok_or(RunFault::PolicyUnavailable)?;
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = self.labels.join_ids(declared, &existence)?;
-                if !self.labels.can_write_ids(&entry.label, &readable_at)? {
+                if !self.labels.can_write_ids(&entry.label, &readable_at)?
+                    || !self.preserves_field_integrity(key, *field, declared, &entry.label)?
+                {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
             }
@@ -296,6 +299,28 @@ impl Machine<'_, '_, '_> {
         }
         self.changes = changes;
         Ok(())
+    }
+
+    /// Checks the evidence that readers of the pre-commit snapshot can require.
+    fn preserves_field_integrity(
+        &self,
+        key: &RowKey,
+        field: FieldId,
+        declared: &TimedLabel,
+        replacement: &TimedLabel,
+    ) -> Step<bool> {
+        let Some(row) = self.environment.world.rows.get(key) else {
+            return Ok(true);
+        };
+        let previous = row
+            .fields
+            .get(&field)
+            .map_or(declared, |value| &value.label);
+        let previous = self.labels.resolve(previous)?.integrity();
+        let replacement = self.labels.resolve(replacement)?.integrity();
+        Ok(previous
+            .iter()
+            .all(|atom| replacement.binary_search(atom).is_ok()))
     }
 
     pub(super) fn storable(value: &Datum) -> Step<()> {

@@ -1,6 +1,6 @@
 //! Deterministic inputs and transactional effects of one full-plan run.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Clearance, TimedLabel};
@@ -29,6 +29,7 @@ pub struct World {
     /// Stored occurrence order where it differs from row-identifier order.
     pub row_order: BTreeMap<RowKey, (u64, TimedLabel)>,
     /// Order positions named by authenticated query cursors.
+    /// The cursor value's label covers the saved order, including upstream keys.
     pub cursors: BTreeMap<Bytes, QueryCursor>,
     /// Authenticated non-caller parameters for queries in this snapshot.
     pub query_parameters: BTreeMap<(QueryId, ParameterId), Datum>,
@@ -39,12 +40,31 @@ pub struct World {
     pub integrity: BTreeMap<PolicyId, Clearance>,
 }
 
-/// The full order key of a cursor, including any stored occurrence position.
+/// The explicit fields and complete upstream order saved at a window cursor.
 #[derive(Clone)]
 pub struct QueryCursor {
     pub fields: BTreeMap<FieldId, Datum>,
-    pub input_order: Option<u64>,
+    pub input_order: Rc<QueryOrder>,
     pub id: Id,
+}
+
+/// The stable order position produced by an upstream query operator.
+#[derive(Clone)]
+pub enum QueryOrder {
+    Scan {
+        occurrence: Option<u64>,
+        id: Id,
+    },
+    Ordinal(u64),
+    Identity(Id),
+    Field {
+        value: Datum,
+        direction: Direction,
+    },
+    Tuple {
+        keys: Vec<Rc<QueryOrder>>,
+        direction: Direction,
+    },
 }
 
 /// The policy checked at a commit boundary for one destination.

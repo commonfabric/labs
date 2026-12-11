@@ -70,24 +70,27 @@ creations, removals, collection edits, instance requests, sent events, and
 effect requests. Every staged source contributes to the label of the atomic
 admission decision. The dictionary checks the batch under that label before
 publishing any change. Replacing a field also requires the admission label to
-fit the field's declared label joined with the relation's existence label.
-Success, refusal, and published values all carry the dependency of admission. A
-fault discards the whole batch. `Run::apply_rows` advances an in-memory snapshot
-for a subsequent event. The host owns transaction delivery, including dispatch
-of staged sent events.
+fit the field's declared label joined with the relation's existence label and
+preserve the existing field's integrity evidence. Success, refusal, and
+published values all carry the dependency of admission. A fault discards the
+whole batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent
+event. The host owns transaction delivery, including dispatch of staged sent
+events.
 
 Direct queries recompute from the snapshot and the overlay. The reference
 evaluates scans, reference lookups, point reads, filters, maps, joins, groups,
 windows, unions, and distinct keys. It preserves field labels separately from
 the labels of membership and order. A mixed-label relation supplies a stable
-existence ceiling in the world or its membership policy. `RowExists` checks the
-relation and reference labels for every result. Query materialization and
-`RowGet` apply the same field integrity requirements. Distinct uses the witness
-with the least row identifier for each key. Windows compare saved cursor keys
-with the current rows' keys. A `SnapshotReader` supplies host-owned reads such
-as bound queries, indexed searches, outputs, and collections. It receives the
-staged batch and supplies the labels of its results and work. Local query graphs
-that require host bindings, indexes, or audited skip reads fail closed.
+existence ceiling in the world or its membership policy. `RowExists` uses the
+same confidentiality label for presence and absence and carries no integrity
+witnesses. Query materialization and `RowGet` apply the same field integrity
+requirements. Distinct projects the fields of its key. A window compares the
+explicit keys, the upstream order, and the row identifier in that order. Its
+cursor saves the whole order position so it can seek after a deleted row. A
+`SnapshotReader` supplies host-owned reads such as bound queries, indexed
+searches, outputs, and collections. It receives the staged batch and supplies
+the labels of its results and work. Local query graphs that require host
+bindings, indexes, or audited skip reads fail closed.
 
 The fixed reference charge is one unit per instruction, exit, block entry, call,
 loop iteration, library entry, and commit check. Constants, collection walks,

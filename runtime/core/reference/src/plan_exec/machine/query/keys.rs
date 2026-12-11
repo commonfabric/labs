@@ -1,10 +1,13 @@
 //! Query comparisons and identities for group, distinct, and sub-key rows.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, btree_map::Entry},
+};
 
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, mint},
-    plan::{FunctionId, SiteId},
+    plan::{FunctionId, SiteId, TypeId},
 };
 
 use super::{Datum, Machine, QueryRow, RunFault, Step, Value, numeric};
@@ -49,42 +52,72 @@ impl Machine<'_, '_, '_> {
         Ok(key.with_key(&mut run))
     }
 
-    /// Uses the least witness identity to preserve the input row type for each key.
+    /// Projects one row per key, using only values returned by the key function.
     pub(super) fn distinct(
         &mut self,
         rows: &[QueryRow],
         function: FunctionId,
-        site: SiteId,
+        (site, row_type): (SiteId, TypeId),
         calls: usize,
     ) -> Step<Vec<QueryRow>> {
-        let mut witnesses: BTreeMap<Id, &QueryRow> = BTreeMap::new();
+        let columns = self.query_fields(row_type)?;
+        let mut keys = BTreeMap::new();
         for row in rows {
             let key = self.query_function(function, vec![row.record.clone()], calls)?;
             let id = self.query_key_id(site, &key, DeriveKey::Distinct)?;
-            match witnesses.entry(id) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    self.reserve_query_values(1, 64)?;
-                    entry.insert(row);
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if row.id < entry.get().id {
-                        entry.insert(row);
-                    }
-                }
+            if let Entry::Vacant(entry) = keys.entry(id) {
+                self.reserve_query_values(1, 128)?;
+                entry.insert(key);
             }
         }
         let mut output = Vec::new();
-        for (id, witness) in witnesses {
-            self.push_query_row(
-                &mut output,
-                QueryRow {
-                    id,
-                    record: witness.record.clone(),
-                    occurrence: None,
-                },
-            )?;
+        for (id, key) in keys {
+            let key = self.canonical_distinct_key(key)?;
+            let record = match &*key.value {
+                Value::Record(fields)
+                    if fields
+                        .keys()
+                        .copied()
+                        .eq(columns.keys().map(|field| field.0)) =>
+                {
+                    key
+                }
+                _ if columns.len() == 1 => {
+                    let field = columns.keys().next().expect("one key column");
+                    self.reserve_query_values(1, 64)?;
+                    Datum::new(
+                        Value::Record(BTreeMap::from([(field.0, key)])),
+                        self.operation_label()?,
+                    )
+                }
+                _ => return Err(RunFault::InvalidPlan.into()),
+            };
+            let order = self.query_order(crate::plan_exec::QueryOrder::Identity(id))?;
+            self.push_query_row(&mut output, QueryRow { id, record, order })?;
         }
         Ok(output)
+    }
+
+    /// Matches the same-value-zero encoding used to mint a distinct identity.
+    fn canonical_distinct_key(&mut self, key: Datum) -> Step<Datum> {
+        // All witnesses have contributed to the branch by the time we emit a key.
+        let key = self.with_branch(key)?;
+        match &*key.value {
+            Value::Number(value) if value.bits() == (-0.0_f64).to_bits() => {
+                self.allocate_value(&key.value)?;
+                Ok(Datum::new(numeric::number(0.0), key.label))
+            }
+            Value::Record(fields) => {
+                self.allocate_value(&key.value)?;
+                let mut normalized = BTreeMap::new();
+                for (&field, value) in fields {
+                    self.charge(1)?;
+                    normalized.insert(field, self.canonical_distinct_key(value.clone())?);
+                }
+                Ok(Datum::new(Value::Record(normalized), key.label))
+            }
+            _ => Ok(key),
+        }
     }
 
     /// Compares like-typed ordered fields, including same-value-zero numeric keys.

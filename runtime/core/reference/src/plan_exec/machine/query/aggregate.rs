@@ -37,6 +37,7 @@ impl Machine<'_, '_, '_> {
 
         let mut output = Vec::new();
         for (id, key, mut members) in groups {
+            let order = members[0].order.clone();
             // Binary64 sums use identifier order (VIEW-25).
             self.charge_sort(members.len())?;
             members.sort_by_key(|row| row.id);
@@ -53,7 +54,7 @@ impl Machine<'_, '_, '_> {
                 QueryRow {
                     id,
                     record: Datum::new(Value::Record(fields), label),
-                    occurrence: None,
+                    order,
                 },
             )?;
         }

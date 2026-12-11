@@ -63,10 +63,13 @@ impl Eq for Datum {}
 
 // The allocation budget is the same on native and WASM.
 const DATUM_ACCOUNTED_BYTES: usize = 64;
-const RECORD_ENTRY_ACCOUNTED_BYTES: usize = 128;
+const OBJECT_ENTRY_ACCOUNTED_BYTES: usize = 128;
 const VALUE_ACCOUNTED_BYTES: usize = 128;
+const BTREE_NODE_ACCOUNTED_BYTES: usize = 11 * (DATUM_ACCOUNTED_BYTES + 8) + 128;
 const _: () = assert!(DATUM_ACCOUNTED_BYTES >= core::mem::size_of::<Datum>());
-const _: () = assert!(RECORD_ENTRY_ACCOUNTED_BYTES >= core::mem::size_of::<(Text, Datum)>());
+const _: () = assert!(8 >= core::mem::size_of::<FieldId>());
+const _: () = assert!(8 >= core::mem::size_of::<InputId>());
+const _: () = assert!(OBJECT_ENTRY_ACCOUNTED_BYTES >= core::mem::size_of::<(Text, Datum)>());
 const _: () = assert!(
     VALUE_ACCOUNTED_BYTES >= core::mem::size_of::<Value>() + 2 * core::mem::size_of::<usize>()
 );
@@ -111,10 +114,10 @@ impl Value {
         let payload = match self {
             Self::Text(text) | Self::Principal(text) => text.index_key().len(),
             Self::Bytes(bytes) | Self::Opaque(bytes) => bytes.0.len(),
-            Self::Record(fields) => fields.len().saturating_mul(RECORD_ENTRY_ACCOUNTED_BYTES),
+            Self::Record(fields) => btree_allocation_bytes(fields.len()),
             Self::Object(fields) => fields.iter().fold(0_usize, |bytes, (name, _)| {
                 bytes
-                    .saturating_add(RECORD_ENTRY_ACCOUNTED_BYTES)
+                    .saturating_add(OBJECT_ENTRY_ACCOUNTED_BYTES)
                     .saturating_add(name.index_key().len())
             }),
             Self::Array(values) | Self::Set(values) => {
@@ -123,7 +126,7 @@ impl Value {
             Self::Map(entries) => entries.len().saturating_mul(2 * DATUM_ACCOUNTED_BYTES),
             Self::Vector { components, .. } => components.len().saturating_mul(4),
             Self::Reference(Reference::Pattern { bindings, .. }) => {
-                bindings.len().saturating_mul(RECORD_ENTRY_ACCOUNTED_BYTES)
+                btree_allocation_bytes(bindings.len())
             }
             _ => 0,
         };
@@ -150,6 +153,13 @@ impl Value {
         self.children()
             .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
     }
+}
+
+/// Bounds a cloned B-tree with 11 slots per node and at least five occupied
+/// slots per non-root node. The root can retain a node even when empty. The
+/// per-node charge includes the child pointers, metadata, and alignment.
+fn btree_allocation_bytes(entries: usize) -> usize {
+    (1 + entries.saturating_sub(1) / 5).saturating_mul(BTREE_NODE_ACCOUNTED_BYTES)
 }
 
 /// Portable function values. An optional carries its shape separately from its payload.

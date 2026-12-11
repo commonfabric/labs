@@ -3,7 +3,7 @@
 mod aggregate;
 mod keys;
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{cmp::Ordering, collections::BTreeMap, rc::Rc};
 
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, mint},
@@ -11,14 +11,14 @@ use commonfabric_core_ir::{
 };
 
 use super::{Datum, MAX_ELEMENTS, Machine, RunFault, Slot, Step, Value};
-use crate::plan_exec::{QueryCursor, Row, RowKey, numeric};
+use crate::plan_exec::{QueryCursor, QueryOrder, Row, RowKey, numeric};
 
 /// A query element keeps its identity separate from its record and field labels.
 #[derive(Clone)]
 struct QueryRow {
     id: Id,
     record: Datum,
-    occurrence: Option<u64>,
+    order: Rc<QueryOrder>,
 }
 
 impl QueryRow {
@@ -158,7 +158,7 @@ impl<'p> Machine<'p, '_, '_> {
                         && let Some(mut target) = self.lookup_row(&link)?
                     {
                         target.id = row.id;
-                        target.occurrence = row.occurrence;
+                        target.order = Rc::clone(&row.order);
                         self.push_query_row(&mut output, target)?;
                     }
                 }
@@ -186,7 +186,7 @@ impl<'p> Machine<'p, '_, '_> {
                         let Value::Array(projected) = &*record.value else {
                             return Err(RunFault::InvalidValue.into());
                         };
-                        for record in projected {
+                        for (index, record) in projected.iter().enumerate() {
                             let key =
                                 self.query_function(sub_key.key, vec![record.clone()], calls)?;
                             let id = self.query_key_id(
@@ -195,14 +195,9 @@ impl<'p> Machine<'p, '_, '_> {
                                 keys::DeriveKey::SubKey(row.id),
                             )?;
                             let record = self.with_branch(record.clone())?;
-                            self.push_query_row(
-                                &mut output,
-                                QueryRow {
-                                    id,
-                                    record,
-                                    occurrence: row.occurrence,
-                                },
-                            )?;
+                            let position = self.query_order(QueryOrder::Ordinal(index as u64))?;
+                            let order = self.order_tuple(vec![Rc::clone(&row.order), position])?;
+                            self.push_query_row(&mut output, QueryRow { id, record, order })?;
                         }
                     } else {
                         self.push_query_row(
@@ -232,15 +227,24 @@ impl<'p> Machine<'p, '_, '_> {
             Operator::Window { from, spec } => self.window(rows(from)?, spec, parameters, calls),
             Operator::Union { sources } => {
                 let mut output = Vec::new();
-                for source in sources {
+                for (index, source) in sources.iter().enumerate() {
+                    let position = self.query_order(QueryOrder::Ordinal(index as u64))?;
                     for row in rows(source)? {
-                        self.push_query_row(&mut output, row.clone())?;
+                        let order =
+                            self.order_tuple(vec![Rc::clone(&position), Rc::clone(&row.order)])?;
+                        self.push_query_row(
+                            &mut output,
+                            QueryRow {
+                                order,
+                                ..row.clone()
+                            },
+                        )?;
                     }
                 }
                 Ok(output)
             }
             Operator::Distinct { from, key, site } => {
-                self.distinct(rows(from)?, *key, *site, calls)
+                self.distinct(rows(from)?, *key, (*site, node.row_type), calls)
             }
             Operator::Input { .. }
             | Operator::PerRow { .. }
@@ -316,6 +320,28 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate(count.saturating_mul(bytes))
     }
 
+    /// Accounts for a shared order key and its component pointers.
+    fn query_order(&mut self, key: QueryOrder) -> Step<Rc<QueryOrder>> {
+        const ORDER_ACCOUNTED_BYTES: usize = 128;
+        const _: () = assert!(
+            ORDER_ACCOUNTED_BYTES
+                >= core::mem::size_of::<QueryOrder>() + 2 * core::mem::size_of::<usize>()
+        );
+        let children = match &key {
+            QueryOrder::Tuple { keys, .. } => keys.capacity(),
+            _ => 0,
+        };
+        self.allocate(ORDER_ACCOUNTED_BYTES.saturating_add(children.saturating_mul(8)))?;
+        Ok(Rc::new(key))
+    }
+
+    fn order_tuple(&mut self, keys: Vec<Rc<QueryOrder>>) -> Step<Rc<QueryOrder>> {
+        self.query_order(QueryOrder::Tuple {
+            keys,
+            direction: Direction::Ascending,
+        })
+    }
+
     fn push_query_row(&mut self, rows: &mut Vec<QueryRow>, row: QueryRow) -> Step<()> {
         if rows.len() >= MAX_ELEMENTS {
             return Err(RunFault::ResourceLimit.into());
@@ -349,8 +375,7 @@ impl<'p> Machine<'p, '_, '_> {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(key).expect("current snapshot row").clone();
                 let occurrence = self.observe_occurrence_order(key)?;
-                let mut row = self.materialize_row(key, &row)?;
-                row.occurrence = occurrence;
+                let row = self.materialize_row(key, &row, occurrence)?;
                 self.push_query_row(&mut rows, row)?;
             }
         }
@@ -371,13 +396,15 @@ impl<'p> Machine<'p, '_, '_> {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(&key).expect("current overlay row").clone();
                 let occurrence = self.observe_occurrence_order(&key)?;
-                let mut row = self.materialize_row(&key, &row)?;
-                row.occurrence = occurrence;
+                let row = self.materialize_row(&key, &row, occurrence)?;
                 self.push_query_row(&mut rows, row)?;
             }
         }
         self.charge_sort(rows.len())?;
-        rows.sort_unstable_by_key(|row| (row.occurrence.is_none(), row.occurrence, row.id));
+        rows.sort_unstable_by_key(|row| match *row.order {
+            QueryOrder::Scan { occurrence, id } => scan_order(occurrence, id),
+            _ => unreachable!("scan order"),
+        });
         Ok(rows)
     }
 
@@ -393,11 +420,16 @@ impl<'p> Machine<'p, '_, '_> {
         let key = Self::row_key(reference)?;
         let row = self.existence(key, reference)?;
         row.as_ref()
-            .map(|row| self.materialize_row(key, row))
+            .map(|row| self.materialize_row(key, row, None))
             .transpose()
     }
 
-    fn materialize_row(&mut self, key: &RowKey, row: &Row) -> Step<QueryRow> {
+    fn materialize_row(
+        &mut self,
+        key: &RowKey,
+        row: &Row,
+        occurrence: Option<u64>,
+    ) -> Step<QueryRow> {
         self.use_read_label(&row.existence)?;
         let definition = self
             .plan
@@ -426,7 +458,10 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(QueryRow {
             id: key.id,
             record: Datum::new(Value::Record(fields), label),
-            occurrence: None,
+            order: self.query_order(QueryOrder::Scan {
+                occurrence,
+                id: key.id,
+            })?,
         })
     }
 
@@ -519,10 +554,14 @@ impl<'p> Machine<'p, '_, '_> {
                 },
             },
         );
+        let mut order = vec![Rc::clone(&left.order)];
+        if let Some(right) = right {
+            order.push(Rc::clone(&right.order));
+        }
         Ok(QueryRow {
             id,
             record: Datum::new(Value::Record(fields), label),
-            occurrence: left.occurrence,
+            order: self.order_tuple(order)?,
         })
     }
 
@@ -571,40 +610,38 @@ impl<'p> Machine<'p, '_, '_> {
                 }
             }
         }
-        self.reserve_query_values(rows.len(), 8)?;
-        let mut order: Vec<usize> = (0..rows.len()).collect();
+        let cursor = cursor
+            .map(|cursor| self.window_order(OrderPosition::Cursor(cursor), spec))
+            .transpose()?;
+        let mut ordered = Vec::new();
+        for row in rows {
+            let order = self.window_order(OrderPosition::Row(row), spec)?;
+            self.push_query_row(
+                &mut ordered,
+                QueryRow {
+                    order,
+                    ..row.clone()
+                },
+            )?;
+        }
         // Insertion sort keeps comparisons fallible.
-        for i in 1..order.len() {
+        for i in 1..ordered.len() {
             let mut j = i;
             while j > 0
                 && self
-                    .compare_query_order(
-                        OrderPosition::Row(&rows[order[j - 1]]),
-                        OrderPosition::Row(&rows[order[j]]),
-                        &spec.order,
-                    )?
+                    .compare_query_order(&ordered[j - 1].order, &ordered[j].order)?
                     .is_gt()
             {
-                order.swap(j - 1, j);
+                ordered.swap(j - 1, j);
                 j -= 1;
             }
         }
 
-        if spec.direction == Direction::Descending {
-            order.reverse();
-        }
-        let start = match (cursor, &spec.anchor, &spec.direction) {
-            (Some(cursor), _, direction) => {
+        let start = match (&cursor, &spec.anchor, &spec.direction) {
+            (Some(cursor), _, _) => {
                 let mut start = 0;
-                for &index in &order {
-                    let relative = self.compare_query_order(
-                        OrderPosition::Row(&rows[index]),
-                        OrderPosition::Cursor(cursor),
-                        &spec.order,
-                    )?;
-                    if (direction == &Direction::Ascending && relative.is_gt())
-                        || (direction == &Direction::Descending && relative.is_lt())
-                    {
+                for row in &ordered {
+                    if self.compare_query_order(&row.order, cursor)?.is_gt() {
                         break;
                     }
                     start += 1;
@@ -612,12 +649,16 @@ impl<'p> Machine<'p, '_, '_> {
                 start
             }
             (None, WindowAnchor::Start, Direction::Descending)
-            | (None, WindowAnchor::End, Direction::Ascending) => order.len().saturating_sub(1),
+            | (None, WindowAnchor::End, Direction::Ascending) => ordered.len().saturating_sub(1),
             _ => 0,
         };
         let mut output = Vec::new();
-        for &index in order.iter().skip(start.saturating_add(offset)).take(count) {
-            self.push_query_row(&mut output, rows[index].clone())?;
+        for row in ordered
+            .into_iter()
+            .skip(start.saturating_add(offset))
+            .take(count)
+        {
+            self.push_query_row(&mut output, row)?;
         }
         Ok(output)
     }
@@ -637,38 +678,142 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(n as usize)
     }
 
-    fn compare_query_order(
-        &mut self,
-        left: OrderPosition<'_>,
-        right: OrderPosition<'_>,
-        keys: &[OrderKey],
-    ) -> Step<Ordering> {
-        for key in keys {
-            self.charge(1)?;
-            let order = match key.column {
-                OrderColumn::Field { field } => {
-                    let l = left.field(field)?;
-                    let r = right.field(field)?;
-                    match (&*l.value, &*r.value) {
-                        (Value::Undefined, Value::Undefined) => Ordering::Equal,
-                        (Value::Undefined, _) => return Ok(Ordering::Greater),
-                        (_, Value::Undefined) => return Ok(Ordering::Less),
-                        (l, r) => self.compare_query_values(l, r)?,
+    /// Saves the window's total sort key for any downstream operator.
+    fn window_order(&mut self, position: OrderPosition<'_>, spec: &Window) -> Step<Rc<QueryOrder>> {
+        let upstream = position.input_order();
+        let mut keys = Vec::with_capacity(spec.order.len().saturating_add(2));
+        for key in &spec.order {
+            let part = match &key.column {
+                OrderColumn::Field { field } => self.query_order(QueryOrder::Field {
+                    value: position.field(*field)?,
+                    direction: key.direction.clone(),
+                })?,
+                column => {
+                    let part = match column {
+                        OrderColumn::InputOrder => Rc::clone(upstream),
+                        OrderColumn::RowIdentity => {
+                            self.query_order(QueryOrder::Identity(position.id()))?
+                        }
+                        OrderColumn::Field { .. } => unreachable!(),
+                    };
+                    if key.direction == Direction::Descending {
+                        self.query_order(QueryOrder::Tuple {
+                            keys: vec![part],
+                            direction: Direction::Descending,
+                        })?
+                    } else {
+                        part
                     }
                 }
-                OrderColumn::InputOrder => left.input_order().cmp(&right.input_order()),
-                OrderColumn::RowIdentity => left.id().cmp(&right.id()),
             };
-            if !order.is_eq() {
-                return Ok(if key.direction == Direction::Ascending {
-                    order
-                } else {
-                    order.reverse()
-                });
+            keys.push(part);
+        }
+        keys.push(Rc::clone(upstream));
+        keys.push(self.query_order(QueryOrder::Identity(position.id()))?);
+        self.query_order(QueryOrder::Tuple {
+            keys,
+            direction: spec.direction.clone(),
+        })
+    }
+
+    fn compare_query_order(
+        &mut self,
+        left: &Rc<QueryOrder>,
+        right: &Rc<QueryOrder>,
+    ) -> Step<Ordering> {
+        let mut pending = vec![(
+            std::slice::from_ref(left),
+            std::slice::from_ref(right),
+            false,
+        )];
+        while let Some((left, right, reversed)) = pending.last_mut() {
+            let reversed = *reversed;
+            let Some(((l, remaining_left), (r, remaining_right))) =
+                left.split_first().zip(right.split_first())
+            else {
+                let relative = reverse_if(left.len().cmp(&right.len()), reversed);
+                if !relative.is_eq() {
+                    return Ok(relative);
+                }
+                pending.pop();
+                continue;
+            };
+            *left = remaining_left;
+            *right = remaining_right;
+            self.charge(1)?;
+            if let (
+                QueryOrder::Tuple {
+                    keys: left,
+                    direction,
+                },
+                QueryOrder::Tuple {
+                    keys: right,
+                    direction: other,
+                },
+            ) = (&**l, &**r)
+            {
+                if direction != other {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                pending.push((
+                    left,
+                    right,
+                    reversed ^ (*direction == Direction::Descending),
+                ));
+                continue;
+            }
+            let relative = self.compare_order_part(l, r)?;
+            if !relative.is_eq() {
+                return Ok(reverse_if(relative, reversed));
             }
         }
-        Ok(left.id().cmp(&right.id()))
+        Ok(Ordering::Equal)
     }
+
+    /// Compares one component of a position. Missing fields sort last.
+    fn compare_order_part(&mut self, left: &QueryOrder, right: &QueryOrder) -> Step<Ordering> {
+        Ok(match (left, right) {
+            (
+                QueryOrder::Scan {
+                    occurrence: a,
+                    id: left,
+                },
+                QueryOrder::Scan {
+                    occurrence: b,
+                    id: right,
+                },
+            ) => scan_order(*a, *left).cmp(&scan_order(*b, *right)),
+            (QueryOrder::Ordinal(left), QueryOrder::Ordinal(right)) => left.cmp(right),
+            (QueryOrder::Identity(left), QueryOrder::Identity(right)) => left.cmp(right),
+            (
+                QueryOrder::Field {
+                    value: left,
+                    direction,
+                },
+                QueryOrder::Field {
+                    value: right,
+                    direction: other,
+                },
+            ) if direction == other => match (&*left.value, &*right.value) {
+                (Value::Undefined, Value::Undefined) => Ordering::Equal,
+                (Value::Undefined, _) => Ordering::Greater,
+                (_, Value::Undefined) => Ordering::Less,
+                (left, right) => reverse_if(
+                    self.compare_query_values(left, right)?,
+                    *direction == Direction::Descending,
+                ),
+            },
+            _ => return Err(RunFault::InvalidValue.into()),
+        })
+    }
+}
+
+fn reverse_if(order: Ordering, reversed: bool) -> Ordering {
+    if reversed { order.reverse() } else { order }
+}
+
+fn scan_order(occurrence: Option<u64>, id: Id) -> (bool, Option<u64>, Id) {
+    (occurrence.is_none(), occurrence, id)
 }
 
 /// An order key taken from the current input or an earlier cursor.
@@ -690,12 +835,11 @@ impl OrderPosition<'_> {
         }
     }
 
-    fn input_order(&self) -> (bool, Option<u64>) {
-        let position = match self {
-            Self::Row(row) => row.occurrence,
-            Self::Cursor(cursor) => cursor.input_order,
-        };
-        (position.is_none(), position)
+    fn input_order(&self) -> &Rc<QueryOrder> {
+        match self {
+            Self::Row(row) => &row.order,
+            Self::Cursor(cursor) => &cursor.input_order,
+        }
     }
 
     fn id(&self) -> Id {

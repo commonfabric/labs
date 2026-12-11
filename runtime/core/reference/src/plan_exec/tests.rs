@@ -1402,6 +1402,140 @@ fn secret_collection_admission_labels_success_refusal_and_the_whole_batch() {
 }
 
 #[test]
+fn uncertified_batch_admission_preserves_a_certified_field_for_later_reads() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let (certified, floor) = policy_certificate(&mut fixture, "field");
+    fixture.world.existence.insert(RELATION, certified.clone());
+    fixture
+        .world
+        .existence_ceilings
+        .insert(RELATION, certified.clone());
+    fixture.world.rows.get_mut(&fixture.row).unwrap().existence = certified.clone();
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .label = certified.clone();
+    fixture
+        .world
+        .field_labels
+        .insert((RELATION, FIELD), certified.clone());
+    fixture.viewer = floor.clone();
+    let accepted = fixture.row.id;
+    let refused = mint(
+        &fixture.identity,
+        &Cause::Created {
+            ingress: 3,
+            site: SiteId([0; 32]),
+            ordinal: 0,
+        },
+    );
+    for (id, integrity) in [(accepted, None), (refused, Some(floor.clone()))] {
+        fixture.world.destinations.insert(
+            Destination::Collection(id),
+            WritePolicy {
+                ceiling: fixture.public.clone(),
+                integrity,
+            },
+        );
+    }
+
+    let mut batch = Body::new(&[OTHER, INT, OTHER, OTHER]);
+    batch.add(
+        Operation::RowSet {
+            row: v(0),
+            field: FIELD,
+            value: v(1),
+        },
+        None,
+    );
+    batch.add(
+        Operation::CollectionRemove {
+            collection: v(2),
+            occurrence: v(3),
+        },
+        None,
+    );
+    let batch = handler(&mut plan, batch.finish(Exit::Return { value: None }), &[]);
+    let mut read = Body::new(&[OTHER]);
+    let field = read.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let read = handler(&mut plan, read.finish(ret(field.0)), &[]);
+    let link = Datum::new(
+        Value::Reference(Reference::Row(fixture.row.clone())),
+        certified.clone(),
+    );
+    let inputs = |id, evidence: &TimedLabel| {
+        vec![
+            link.clone(),
+            Datum::new(Value::Int(17), certified.clone()),
+            Datum::new(Value::Reference(Reference::Handle(id)), evidence.clone()),
+            Datum::new(
+                Value::Reference(Reference::Handle(accepted)),
+                evidence.clone(),
+            ),
+        ]
+    };
+    let control = fixture.run(&plan, batch, inputs(accepted, &certified), 128);
+    assert!(control.result.is_ok());
+    assert_eq!(control.changes.len(), 2);
+
+    let mut views = Vec::new();
+    for id in [accepted, refused] {
+        let run = fixture.run(&plan, batch, inputs(id, &fixture.public), 128);
+        assert!(matches!(
+            run.result.as_ref().unwrap_err().fault,
+            RunFault::WriteRefused(_)
+        ));
+        assert!(run.changes.is_empty());
+        let mut snapshot = fixture.world.clone();
+        run.apply_rows(&mut snapshot);
+        let writer = std::mem::replace(&mut fixture.reader, floor.clone());
+        let later = fixture.run_in(&plan, read, vec![link.clone()], 96, &snapshot, false);
+        fixture.reader = writer;
+        assert_eq!(
+            later.result,
+            Ok(Datum::new(Value::Int(9), certified.clone()))
+        );
+        views.push(fixture.view(&later));
+    }
+    assert_eq!(views[0], views[1]);
+}
+
+/// Creates a witness and the clearance that requires it.
+fn policy_certificate(fixture: &mut Fixture, policy: &str) -> (TimedLabel, Clearance) {
+    let label = fixture
+        .labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: policy.into(),
+                enforcer: None,
+            }],
+            ..Label::default()
+        })
+        .unwrap();
+    let floor = Clearance::new(
+        &make_principal(0, &[]),
+        &[IntegrityPattern::PolicyCertified {
+            policy_id: Some(policy.into()),
+            enforcer: None,
+        }],
+        MemoPosition::default(),
+    );
+    (label, floor)
+}
+
+#[test]
 fn hidden_copy_size_labels_later_public_memory_exhaustion() {
     use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
 
@@ -1488,6 +1622,56 @@ fn copy_charges_a_portable_allocation_for_each_array_slot() {
 }
 
 #[test]
+fn a_one_field_record_accounts_for_the_native_btree_leaf() {
+    let fixture = Fixture::new();
+    let one_field = Value::Record(BTreeMap::from([(FIELD.0, fixture.public(Value::Int(1)))]));
+    assert!(one_field.allocation_bytes() >= 672);
+}
+
+#[test]
+fn an_uncertified_membership_transition_cannot_produce_a_certified_row_exists() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let (certified, floor) = policy_certificate(&mut fixture, "membership");
+    fixture.world.existence.insert(RELATION, certified.clone());
+    fixture
+        .world
+        .existence_ceilings
+        .insert(RELATION, certified.clone());
+    fixture.world.rows.get_mut(&fixture.row).unwrap().existence = certified.clone();
+    let mut remove = Body::new(&[OTHER]);
+    remove.add(Operation::RowRemove { row: v(0) }, None);
+    let remove = handler(&mut plan, remove.finish(Exit::Return { value: None }), &[]);
+    let mut read = Body::new(&[OTHER]);
+    let exists = read.add(Operation::RowExists { row: v(0) }, Some(BOOL));
+    let read = handler(&mut plan, read.finish(ret(exists.0)), &[]);
+    let link = Datum::new(
+        Value::Reference(Reference::Row(fixture.row.clone())),
+        certified,
+    );
+
+    let before = fixture.world.clone();
+    let removal = fixture.run(&plan, remove, vec![fixture.link()], 96);
+    assert!(removal.result.is_ok());
+    assert_eq!(removal.changes.len(), 1);
+    assert_eq!(removal.changes[0].label, fixture.public);
+    let mut after = before.clone();
+    removal.apply_rows(&mut after);
+
+    fixture.viewer = floor.clone();
+    for (snapshot, expected) in [(&before, true), (&after, false)] {
+        let run = fixture.run_in(&plan, read, vec![link.clone()], 96, snapshot, false);
+        assert_eq!(run.result, Ok(fixture.public(Value::Bool(expected))));
+        assert_eq!(fixture.view(&run).outcome, Visible::Refused);
+    }
+    fixture.reader = floor;
+    for snapshot in [&before, &after] {
+        let run = fixture.run_in(&plan, read, vec![link.clone()], 96, snapshot, false);
+        assert_eq!(run.result.unwrap_err().fault, RunFault::ReadRefused);
+    }
+}
+
+#[test]
 fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absence() {
     let mut fixture = Fixture::new();
     let mut plan = plan();
@@ -1528,11 +1712,6 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
         } else {
             certified.clone()
         };
-        fixture.reader = Clearance::new(
-            &make_principal(0, std::slice::from_ref(&owner)),
-            &required,
-            MemoPosition::default(),
-        );
         fixture.viewer =
             Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default());
         let mut world = fixture.world.clone();
@@ -1565,7 +1744,7 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
         for (run, expected) in [(absent, false), (present, true), (tombstoned, false)] {
             let value = run.result.as_ref().unwrap();
             assert_eq!(*value.value, Value::Bool(expected));
-            assert_eq!(value.label, observed);
+            assert_eq!(value.label, fixture.secret);
             assert_eq!(fixture.view(&run), view);
         }
     }

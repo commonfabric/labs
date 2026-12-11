@@ -617,7 +617,11 @@ fn a_window_seeks_from_the_full_cursor_key_after_the_anchor_row_is_removed() {
             cursor.clone(),
             QueryCursor {
                 fields: BTreeMap::from([(FIELD, fixture.public(Value::Int(2)))]),
-                input_order: Some(9),
+                input_order: QueryOrder::Scan {
+                    occurrence: Some(9),
+                    id: anchor.id,
+                }
+                .into(),
                 id: anchor.id,
             },
         );
@@ -641,6 +645,147 @@ fn a_window_seeks_from_the_full_cursor_key_after_the_anchor_row_is_removed() {
             integers(&read(&mut fixture, &plan, handlers[9]), FIELD),
             [2]
         );
+    }
+}
+
+#[test]
+fn a_window_preserves_equal_key_input_order_when_its_high_id_anchor_is_deleted() {
+    let mut fixture = Fixture::new();
+    let (mut plan, handlers) = query_fixture(&mut fixture);
+    let witness_type = add_witness_field(&mut fixture, &mut plan);
+    plan.types[ROW.0 as usize] = plan.types[witness_type.0 as usize].clone();
+    let keys: Vec<_> = fixture
+        .world
+        .rows
+        .iter()
+        .filter(|(key, row)| key.relation == RELATION && *row.fields[&FIELD].value == Value::Int(2))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let [a, b] = &keys[..] else {
+        panic!("expected two equal keys")
+    };
+    assert!(a.id < b.id);
+    fixture.world.rows.retain(|key, _| key == a || key == b);
+    for (key, position, witness) in [(b, 9, 2), (a, 10, 1)] {
+        fixture
+            .world
+            .row_order
+            .insert(key.clone(), (position, fixture.public.clone()));
+        let witness = fixture.public(Value::Int(witness));
+        fixture
+            .world
+            .rows
+            .get_mut(key)
+            .unwrap()
+            .fields
+            .insert(AMOUNT, witness);
+    }
+    let cursor = Bytes(vec![4]);
+    let opaque = add_type(&mut plan, TypeDef::Opaque);
+    let cursor_constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: opaque,
+        value: Literal::Opaque {
+            value: cursor.clone(),
+        },
+    });
+    let count = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 2 },
+    });
+    let Operator::Window { spec, .. } =
+        &mut plan.queries.get_mut(&QueryId(9)).unwrap().nodes[9].operator
+    else {
+        panic!("expected a window")
+    };
+    spec.order.truncate(1);
+    spec.anchor = WindowAnchor::Start;
+    spec.direction = Direction::Ascending;
+    spec.offset = None;
+    spec.count = QueryArgument::Constant { id: count };
+
+    let before = fixture.world.clone();
+    for input_is_sorted_window in [false, true] {
+        fixture.world = before.clone();
+        let mut plan = plan.clone();
+        let query = plan.queries.get_mut(&QueryId(9)).unwrap();
+        let input_order = if input_is_sorted_window {
+            // The upstream window produces [b, a] even though the scan is [a, b].
+            fixture.world.row_order.get_mut(a).unwrap().0 = 9;
+            fixture.world.row_order.get_mut(b).unwrap().0 = 10;
+            query.nodes[8].operator = Operator::Window {
+                from: edge(0, ROW),
+                spec: Window {
+                    order: vec![OrderKey {
+                        column: OrderColumn::Field { field: AMOUNT },
+                        direction: Direction::Descending,
+                    }],
+                    anchor: WindowAnchor::Start,
+                    direction: Direction::Ascending,
+                    offset: None,
+                    count: QueryArgument::Constant { id: count },
+                },
+            };
+            let Operator::Window { from, .. } = &mut query.nodes[9].operator else {
+                unreachable!()
+            };
+            *from = edge(8, ROW);
+            QueryOrder::Tuple {
+                keys: vec![
+                    QueryOrder::Field {
+                        value: fixture.public(Value::Int(2)),
+                        direction: Direction::Descending,
+                    }
+                    .into(),
+                    QueryOrder::Scan {
+                        occurrence: Some(10),
+                        id: b.id,
+                    }
+                    .into(),
+                    QueryOrder::Identity(b.id).into(),
+                ],
+                direction: Direction::Ascending,
+            }
+        } else {
+            QueryOrder::Scan {
+                occurrence: Some(9),
+                id: b.id,
+            }
+        };
+        assert_eq!(
+            integers(&read(&mut fixture, &plan, handlers[9]), AMOUNT),
+            [2, 1]
+        );
+
+        fixture.world.cursors.insert(
+            cursor.clone(),
+            QueryCursor {
+                fields: BTreeMap::from([(FIELD, fixture.public(Value::Int(2)))]),
+                input_order: input_order.into(),
+                id: b.id,
+            },
+        );
+        let Operator::Window { spec, .. } =
+            &mut plan.queries.get_mut(&QueryId(9)).unwrap().nodes[9].operator
+        else {
+            unreachable!()
+        };
+        spec.anchor = WindowAnchor::Cursor {
+            value: QueryArgument::Constant {
+                id: cursor_constant,
+            },
+        };
+        for delete_anchor in [false, true] {
+            if delete_anchor {
+                fixture.world.rows.remove(b);
+                fixture.world.row_order.remove(b);
+            }
+            assert_eq!(
+                integers(&read(&mut fixture, &plan, handlers[9]), AMOUNT),
+                [1]
+            );
+        }
     }
 }
 
@@ -726,13 +871,10 @@ fn materialization_enforces_the_same_field_integrity_as_row_get() {
     }
 }
 
-#[test]
-fn distinct_chooses_the_same_canonical_witness_in_either_input_order() {
-    let mut fixture = Fixture::new();
-    let (mut plan, handlers) = query_fixture(&mut fixture);
+fn add_witness_field(fixture: &mut Fixture, plan: &mut ExecutablePlan) -> TypeId {
     let mut column = plan.relations[&RELATION].fields[&FIELD].clone();
     column.ty.optional = true;
-    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+    let TypeDef::Row { mut fields } = plan.types[ROW.0 as usize].clone() else {
         unreachable!()
     };
     fields.insert(AMOUNT, column.ty.clone());
@@ -742,10 +884,20 @@ fn distinct_chooses_the_same_canonical_witness_in_either_input_order() {
         .world
         .field_labels
         .insert((RELATION, AMOUNT), fixture.public.clone());
-    let key = field_reader(&mut plan, ROW, Some(RELATION), FIELD);
+    add_type(plan, TypeDef::Row { fields })
+}
+
+#[test]
+fn distinct_projects_the_same_key_row_after_a_witness_is_deleted() {
+    let mut fixture = Fixture::new();
+    let (mut plan, handlers) = query_fixture(&mut fixture);
+    let witness_type = add_witness_field(&mut fixture, &mut plan);
+    plan.relations.get_mut(&RELATION).unwrap().row_type = witness_type;
+    let key = field_reader(&mut plan, witness_type, Some(RELATION), FIELD);
     let query = plan.queries.get_mut(&QueryId(7)).unwrap();
+    query.nodes[0].row_type = witness_type;
     query.nodes[7].operator = Operator::Distinct {
-        from: edge(0, ROW),
+        from: edge(0, witness_type),
         key,
         site: SiteId([3; 32]),
     };
@@ -759,27 +911,27 @@ fn distinct_chooses_the_same_canonical_witness_in_either_input_order() {
         }
     }
     let initial = read(&mut fixture, &plan, handlers[7]);
-    let canonical = fixture
+    let former_witness = fixture
         .world
         .rows
         .iter()
         .find_map(|(key, row)| {
             (key.relation == RELATION && *row.fields[&FIELD].value == Value::Int(2))
-                .then_some(&row.fields[&AMOUNT])
+                .then_some(key.clone())
         })
         .unwrap();
     let duplicate = records(&initial)
         .into_iter()
         .find(|row| *row[&FIELD.0].value == Value::Int(2))
         .unwrap();
-    assert_eq!(&duplicate[&AMOUNT.0], canonical);
-    for (row, (position, _)) in &mut fixture.world.row_order {
-        if row.relation == RELATION {
-            *position = 3 - *position;
-        }
-    }
-    let reversed = read(&mut fixture, &plan, handlers[7]);
-    assert_eq!(initial.result, reversed.result);
+    assert_eq!(
+        *duplicate,
+        BTreeMap::from([(FIELD.0, fixture.public(Value::Int(2)))])
+    );
+    fixture.world.rows.remove(&former_witness);
+    fixture.world.row_order.remove(&former_witness);
+    let after = read(&mut fixture, &plan, handlers[7]);
+    assert_eq!(initial.result, after.result);
 }
 
 #[test]
