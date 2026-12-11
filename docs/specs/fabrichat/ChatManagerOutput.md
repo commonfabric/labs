@@ -275,7 +275,8 @@ session that has none is refused.
   with a new room.
 - **`requests`** records each request's outcome under the `requestId` its caller
   chose: `pending`, then `done` or `refused`. `done` carries the entry, except
-  for `forget`, whose entry is no longer in `rooms`. `refused` carries a reason,
+  for `forget`, whose entry is no longer in `rooms`, and for a `joinRoom`
+  marked `ifListed`, which only brings an entry up to date. `refused` carries a reason,
   prose for a person, and a refusal a client can act on carries a `code` as
   well, which stays the same whatever the reason says. An implementation MAY
   discard a `done` or `refused` outcome after a retention period it documents. A
@@ -682,8 +683,9 @@ are marked `ifListed`, and make no room one of the viewer's chats.
   in the same transaction. For any other room it does nothing: it restores no
   forgotten room, records no membership, and writes no mark.
 - **Outcome:** `done` with the entry, or `refused` for the reasons `accept`
-  gives, other than that this user created a direct room, or for an `ifListed`
-  join of a room this user's chats don't list. Without a `requestId`, a join
+  gives, other than that this user created a direct room. An `ifListed` join
+  that names a `requestId` is `done`, with no entry, for a room this user's
+  chats list, and `refused` for any other; it takes no other branch. Without a `requestId`, a join
   of a room this user's chats list already records no outcome, and neither
   does an `ifListed` join of any other room.
 

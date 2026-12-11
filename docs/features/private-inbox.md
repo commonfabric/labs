@@ -1374,8 +1374,8 @@ without a step of their own. Which visits count as joining is the shell's
 choice: another host makes its own, and neither the room pattern nor the Loom
 makes any. Writing in a room lists it nowhere: the `joinRoom` a room sends
 for each message, reaction or retitle is marked `ifListed`, and only brings a
-room the user's chats list up to date, so a room a writer never opened in a
-host that joins on a visit, or forgot, stays out of Home's list.
+room the user's chats list up to date: it adds no unlisted room to Home's list,
+and restores no forgotten one.
 
 ## What it does not protect
 

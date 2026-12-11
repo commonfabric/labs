@@ -308,7 +308,7 @@ export interface ManagerStreamEvent {
    * Whether a `joinRoom` only brings a room this user's chats list up to
    * date, and leaves any other room, unlisted or forgotten, as it is, as the
    * join a write in the room sends does. Such a join that names a request
-   * records it refused for a room the chats don't list.
+   * records it done for a room the chats list, and refused for any other.
    */
   ifListed?: boolean;
 
@@ -1678,8 +1678,9 @@ const performManagerAct = (
   // listed before memberships were recorded is, gets its membership from the
   // first such join not marked `ifListed`, as a visit sends; one marked so
   // leaves it as it is. A join marked `ifListed`, as a write in the room
-  // sends, or `messageAct`, makes no other room one of this user's chats: an
-  // unlisted room stays unlisted, and a forgotten one stays forgotten.
+  // sends, or `messageAct`, only ever brings a listed room up to date, with
+  // or without a request, and makes no other room one of this user's chats:
+  // an unlisted room stays unlisted, and a forgotten one stays forgotten.
   const joinedSpace = spaceOf(room);
   const ifListed = act === "joinRoom" &&
     (event?.ifListed === true || event?.messageAct === true);
@@ -1695,7 +1696,10 @@ const performManagerAct = (
     }
     return;
   }
-  if (act === "joinRoom" && event?.requestId === undefined && listed) {
+  if (
+    act === "joinRoom" && listed &&
+    (ifListed || event?.requestId === undefined)
+  ) {
     // Every message and reaction in the room sends one of these, and none of
     // them changes the room's title, so those leave the room unread: a
     // message's carries where the conversation stands, which the membership
@@ -1724,6 +1728,9 @@ const performManagerAct = (
       noteHeard(state.roomMembership, known, room, {
         activity: event.activity,
       });
+    }
+    if (event?.requestId !== undefined) {
+      recordOutcome(state, requestId, { status: "done" });
     }
     return;
   }

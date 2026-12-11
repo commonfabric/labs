@@ -4,9 +4,10 @@
  * no other room one of their chats. Each viewer's catalog is confidential, so
  * room writes reach the manager through a separate event. Alice opened the
  * room, so her chats list it: her message brings its activity up to date, and
- * her retitle the title it is listed under, with no request recorded. Bob
- * reached the room by its link, so his chats don't list it: his message, his
- * reaction and his retitle each reach his manager and leave the room
+ * her retitle the title it is listed under, with no request recorded, and a
+ * join marked `messageAct` that names a request leaves that title as it is.
+ * Bob reached the room by its link, so his chats don't list it: his message,
+ * his reaction and his retitle each reach his manager and leave the room
  * unlisted, as does a join marked `messageAct` alone. Once he opens the room
  * and then forgets it, each of them leaves it forgotten.
  */
@@ -138,6 +139,17 @@ const askIfListed = handler<unknown, VisitState>((
   joinRoom.send({ room, ifListed: true, requestId: "if-listed" });
 });
 
+/**
+ * Asks the manager, under the request `message-act`, for a join marked
+ * `messageAct`.
+ */
+const askMessageAct = handler<unknown, VisitState>((
+  _event,
+  { joinRoom, room },
+) => {
+  joinRoom.send({ room, messageAct: true, requestId: "message-act" });
+});
+
 /** What `forgetRoom` is bound to. */
 interface ForgetState {
   /** The manager's catalog. */
@@ -223,6 +235,12 @@ interface ViewerOutput {
   /** The status of the viewer's manager's outcome for that request. */
   ifListedStatus?: string;
 
+  /** Asks the viewer's manager for a join marked `messageAct`, as a request. */
+  askMessageAct: Stream<unknown>;
+
+  /** The status of the viewer's manager's outcome for that request. */
+  messageActStatus?: string;
+
   /** How many requests the viewer's manager has recorded. */
   requestCount: number;
 
@@ -304,6 +322,8 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     tellMessage: tellMessage({ joinRoom: manager.joinRoom, room: self }),
     askIfListed: askIfListed({ joinRoom: manager.joinRoom, room: self }),
     ifListedStatus: computed(() => requests.get()?.["if-listed"]?.status),
+    askMessageAct: askMessageAct({ joinRoom: manager.joinRoom, room: self }),
+    messageActStatus: computed(() => requests.get()?.["message-act"]?.status),
     requestCount: computed(() => Object.keys(requests.get() ?? {}).length),
     joinCount: computed(() => joins.get()),
     entryState: computed(() => entry?.state),
@@ -372,6 +392,19 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
       },
       { label: "alice-wrote" },
       { await: "bob-done" },
+      // A join marked `messageAct` that names a request only brings the
+      // listed room up to date too: it is done, and leaves the title her
+      // chats list the room under as it is, though Bob has retitled it since.
+      { action: viewer.askMessageAct, event: {} },
+      {
+        assertion: assert(() =>
+          viewer.messageActStatus === "done" &&
+          viewer.about.title === "Bob's plans, take two" &&
+          viewer.entryTitle === "Weekend plans" &&
+          viewer.listed?.title === "Weekend plans" &&
+          viewer.entryState === "saved"
+        ),
+      },
     ],
   };
 });
