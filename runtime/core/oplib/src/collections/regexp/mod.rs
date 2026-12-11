@@ -2,7 +2,9 @@
 
 use crate::{Fault, Fuel, text::Text, value::ScalarValue};
 
-use super::{Data, Error, Result, UNDEFINED, elements, number, record, text};
+use super::{
+    Data, Error, Result, UNDEFINED, VALUE_HEADER, bytes_add, elements, number, record, text,
+};
 
 mod machine;
 mod parser;
@@ -24,6 +26,8 @@ pub fn validate_regexp(source: &[u16], flags: &[u16]) -> std::result::Result<(),
 }
 
 type Captures = Vec<Option<Vec<u16>>>;
+
+const MATCH_RECORD_KEYS: [&str; 4] = ["match", "index", "input", "groups"];
 
 fn parse(source: &[u16], flags: &[u16]) -> Result<(Node, Flags, Captures)> {
     let flags = Flags::parse(flags)?;
@@ -147,11 +151,19 @@ fn execute(
     let mut cursor = 0;
     let mut found = first;
     let mut values = Vec::new();
+    let mut match_all_bytes = VALUE_HEADER;
     let mut output = Vec::new();
     while let Some(entry) = found {
         match operation {
             "match" => push(&mut values, slice(input, entry.start, entry.end, fuel)?)?,
-            "matchAll" => push(&mut values, match_record(input, &entry, &names, fuel)?)?,
+            "matchAll" => {
+                elements(values.len() + 1)?;
+                match_all_bytes = bytes_add(
+                    match_all_bytes,
+                    match_record_bytes(input.len(), &entry, &names),
+                )?;
+                values.push(match_record(input, &entry, &names, fuel)?);
+            }
             "split" => {
                 if entry.start == input.len() {
                     if input.is_empty() {
@@ -224,6 +236,25 @@ fn captured(input: &[u16], bounds: Option<(usize, usize)>, fuel: &mut Fuel) -> R
     })
 }
 
+/// Measures a match record from its capture bounds before allocating its values.
+fn match_record_bytes(input_len: usize, entry: &Match, names: &[Option<Vec<u16>>]) -> usize {
+    // Count the record, its four fields, and the full match inside the array.
+    let mut bytes = (MATCH_RECORD_KEYS.len() + 2) * VALUE_HEADER
+        + MATCH_RECORD_KEYS
+            .iter()
+            .map(|key| key.len() * 2)
+            .sum::<usize>()
+        + (input_len + entry.end - entry.start) * 2;
+    for (part, name) in entry.captures.iter().zip(names) {
+        let capture_bytes = VALUE_HEADER + part.map_or(0, |(first, last)| (last - first) * 2);
+        bytes += capture_bytes;
+        if let Some(name) = name {
+            bytes += name.len() * 2 + capture_bytes;
+        }
+    }
+    bytes
+}
+
 fn match_record(
     input: &[u16],
     entry: &Match,
@@ -240,12 +271,13 @@ fn match_record(
         }
         captures.push(value);
     }
+    let [match_key, index_key, input_key, groups_key] = MATCH_RECORD_KEYS;
     Ok(record([
-        ("match", Data::Array(captures)),
-        ("index", Data::number(entry.start as f64)),
-        ("input", slice(input, 0, input.len(), fuel)?),
+        (match_key, Data::Array(captures)),
+        (index_key, Data::number(entry.start as f64)),
+        (input_key, slice(input, 0, input.len(), fuel)?),
         (
-            "groups",
+            groups_key,
             if named.is_empty() {
                 UNDEFINED
             } else {

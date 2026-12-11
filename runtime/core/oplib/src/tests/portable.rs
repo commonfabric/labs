@@ -229,6 +229,43 @@ fn regular_expressions_match_reference_vectors() {
 
 #[cfg(feature = "text")]
 #[test]
+fn regexp_match_all_faults_before_copying_an_oversized_result() {
+    const FUEL: u64 = 64 * 1024 * 1024;
+    let input = "a".repeat(4_096);
+    let array_header = Data::Array(Vec::new()).weight().unwrap();
+    for pattern in ["a", "(?<letter>a)(?<missing>c)?(d)?"] {
+        let args = |source: &str| vec![Data::text(pattern), Data::text("g"), Data::text(source)];
+        let record_bytes = collections::run_text("exec", args(&input), &mut Fuel::new(FUEL))
+            .unwrap()
+            .weight()
+            .unwrap();
+        let max_matches = (collections::MAX_VALUE_BYTES - array_header) / record_bytes;
+        let fitting_input = format!(
+            "{}{}",
+            &input[..max_matches],
+            "b".repeat(input.len() - max_matches)
+        );
+
+        let mut fitting_fuel = Fuel::new(FUEL);
+        let fitting = collections::run_text("matchAll", args(&fitting_input), &mut fitting_fuel);
+        assert!(matches!(fitting, Ok(Data::Array(matches)) if matches.len() == max_matches));
+
+        let mut oversized_fuel = Fuel::new(FUEL);
+        assert_eq!(
+            collections::run_text("matchAll", args(&input), &mut oversized_fuel),
+            Err(Error::Fault(Fault::Range)),
+            "{pattern}"
+        );
+        // Scanning the nonmatching suffix costs less than copying one more input.
+        assert!(
+            oversized_fuel.remaining() >= fitting_fuel.remaining(),
+            "oversized result spent fuel copying an additional record for {pattern}"
+        );
+    }
+}
+
+#[cfg(feature = "text")]
+#[test]
 fn regexp_split_stops_when_a_capture_fills_the_limit() {
     let args = vec![
         Data::text("()"),
