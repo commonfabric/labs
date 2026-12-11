@@ -1,12 +1,15 @@
 /**
- * Writing in a FabriChat room joins it, which makes it one of the writer's
- * chats. Each viewer's catalog is confidential, so room writes ask the
- * manager to join through a separate event. Alice's listed room stays saved
- * without a new manager request. Bob reached the room by its link, so his
- * manager doesn't list it: his first message tells his manager he joined the
- * room, which lists it and leaves its roster as it is, and a later join
- * leaves its request history unchanged. Once he forgets the room, a reaction
- * lists it again, and so, once he forgets it again, does a message.
+ * A write in a FabriChat room tells the writer's manager, in a join marked
+ * `ifListed`, which brings a room the writer's chats list up to date and makes
+ * no other room one of their chats. Each viewer's catalog is confidential, so
+ * room writes reach the manager through a separate event. Alice opened the
+ * room, so her chats list it: her message brings its activity up to date, and
+ * her retitle the title it is listed under, with no request recorded, and a
+ * join marked `messageAct` that names a request leaves that title as it is.
+ * Bob reached the room by its link, so his chats don't list it: his message,
+ * his reaction and his retitle each reach his manager and leave the room
+ * unlisted, as does a join marked `messageAct` alone. Once he opens the room
+ * and then forgets it, each of them leaves it forgotten.
  */
 import {
   action,
@@ -28,7 +31,6 @@ import {
 import type { ParticipantRoster } from "../loom/participants.tsx";
 import {
   readSharedSpaceCatalog,
-  registerSharedSpaceIn,
   type SharedSpaceCatalogStorage,
 } from "../shared-space/shared-space-catalog.ts";
 import { FabriChatManagerCore, type ManagerStreamEvent } from "./manager.tsx";
@@ -38,6 +40,7 @@ import {
   type JoinRoomRequest,
   type MessagesValue,
   type RoomStreamEvent,
+  type SetTitleEvent,
 } from "./room-records.tsx";
 import {
   type ChatRoomOutput,
@@ -47,7 +50,8 @@ import {
 import {
   CHAT_REACT_ACTION,
   CHAT_REACT_SURFACE,
-  CHAT_ROOM_OFFER_KIND,
+  CHAT_RETITLE_ACTION,
+  CHAT_RETITLE_SURFACE,
   CHAT_SEND_ACTION,
   CHAT_SEND_SURFACE,
   type ChatIndexEntry,
@@ -55,6 +59,7 @@ import {
   type ChatProfile,
   type ChatRequestOutcome,
   type ChatRoomLink,
+  type TitleRecord,
 } from "./schemas.tsx";
 
 type RoomArg = Parameters<typeof FabriChatRoomCore>[0];
@@ -76,12 +81,17 @@ type TestProfile = AddIntegrity<
 
 const sendGesture = { surface: CHAT_SEND_SURFACE, action: CHAT_SEND_ACTION };
 const reactGesture = { surface: CHAT_REACT_SURFACE, action: CHAT_REACT_ACTION };
+const retitleGesture = {
+  surface: CHAT_RETITLE_SURFACE,
+  action: CHAT_RETITLE_ACTION,
+};
 
 const typed = (text: string) => ({ type: "click", target: { value: text } });
 
 /** A room's records, which every viewer's room over them shares. */
 interface Setup {
   messages: Writable<MessagesValue>;
+  titles: Writable<TitleRecord[]>;
 
   /** Those who joined the room. */
   roster: Writable<ParticipantRoster>;
@@ -89,11 +99,59 @@ interface Setup {
 
 export const setup = pattern(() => ({
   messages: Writable.of<MessagesValue>([] as MessagesValue),
+  titles: Writable.of<TitleRecord[]>([]),
   roster: Writable.of<ParticipantRoster>({}),
 }));
 
-/** What `listRoom` and `forgetRoom` are bound to. */
-interface EntryState {
+/** What `visitRoom` is bound to. */
+interface VisitState {
+  /** The manager's `joinRoom`. */
+  joinRoom: Stream<ManagerStreamEvent>;
+
+  /** The room. */
+  room: Cell<ChatRoomLink>;
+}
+
+/** Tells the manager the user joined the room, as a host does on opening it. */
+const visitRoom = handler<unknown, VisitState>((_event, { joinRoom, room }) => {
+  joinRoom.send({ room });
+});
+
+/**
+ * Tells the manager of a message the user sent in the room, in a join marked
+ * `messageAct` and not `ifListed`, as a client of its own might.
+ */
+const tellMessage = handler<unknown, VisitState>((
+  _event,
+  { joinRoom, room },
+) => {
+  joinRoom.send({ room, messageAct: true });
+});
+
+/**
+ * Asks the manager, under the request `if-listed`, for a join marked
+ * `ifListed`.
+ */
+const askIfListed = handler<unknown, VisitState>((
+  _event,
+  { joinRoom, room },
+) => {
+  joinRoom.send({ room, ifListed: true, requestId: "if-listed" });
+});
+
+/**
+ * Asks the manager, under the request `message-act`, for a join marked
+ * `messageAct`.
+ */
+const askMessageAct = handler<unknown, VisitState>((
+  _event,
+  { joinRoom, room },
+) => {
+  joinRoom.send({ room, messageAct: true, requestId: "message-act" });
+});
+
+/** What `forgetRoom` is bound to. */
+interface ForgetState {
   /** The manager's catalog. */
   catalog: Writable<SharedSpaceCatalogStorage>;
 
@@ -101,24 +159,15 @@ interface EntryState {
   room: Cell<ChatRoomLink>;
 
   /** The manager's `forget`. */
-  forget?: Stream<ManagerStreamEvent>;
+  forget: Stream<ManagerStreamEvent>;
 }
 
-/** Lists the room in the catalog, as creating it does. */
-const listRoom = handler<unknown, EntryState>((_event, { catalog, room }) => {
-  registerSharedSpaceIn(catalog, {
-    space: spaceOf(room) ?? "",
-    host: "http://localhost:8000",
-    kind: CHAT_ROOM_OFFER_KIND,
-  });
-});
-
 /** Forgets the room, at the revision its catalog entry holds. */
-const forgetRoom = handler<unknown, EntryState>((
+const forgetRoom = handler<unknown, ForgetState>((
   _event,
   { catalog, room, forget },
 ) => {
-  forget?.send({
+  forget.send({
     room,
     revision: readSharedSpaceCatalog(catalog).entries[spaceOf(room) ?? ""]
       ?.revision,
@@ -159,11 +208,8 @@ interface ViewerInput {
 
 /** What a viewer of the room does, and what their manager holds. */
 interface ViewerOutput {
-  /** The room's `about`, which the manager reads the room's kind from. */
+  /** The room's `about`, which the manager reads the room's title from. */
   about: ChatRoomOutput["about"];
-
-  /** The room's `addParticipant`, which lists a profile on its roster. */
-  addParticipant: ChatRoomOutput["addParticipant"];
 
   /** Sends a message as the viewer. */
   sendMessage: Stream<RoomStreamEvent>;
@@ -171,14 +217,29 @@ interface ViewerOutput {
   /** Adds the viewer's reaction to the room's first message. */
   reactToFirst: Stream<RoomStreamEvent>;
 
-  /** Lists the room in the viewer's catalog, as creating it does. */
-  list: Stream<unknown>;
+  /** Retitles the room as the viewer. */
+  setTitle: Stream<SetTitleEvent>;
+
+  /** Tells the viewer's manager they joined the room, as opening it does. */
+  visit: Stream<unknown>;
 
   /** Has the viewer's manager forget the room. */
   forget: Stream<unknown>;
 
-  /** How many of the manager's requests are done. */
-  doneCount: number;
+  /** Tells the viewer's manager of a message, marking it `messageAct` alone. */
+  tellMessage: Stream<unknown>;
+
+  /** Asks the viewer's manager for a join marked `ifListed`, as a request. */
+  askIfListed: Stream<unknown>;
+
+  /** The status of the viewer's manager's outcome for that request. */
+  ifListedStatus?: string;
+
+  /** Asks the viewer's manager for a join marked `messageAct`, as a request. */
+  askMessageAct: Stream<unknown>;
+
+  /** The status of the viewer's manager's outcome for that request. */
+  messageActStatus?: string;
 
   /** How many requests the viewer's manager has recorded. */
   requestCount: number;
@@ -188,6 +249,12 @@ interface ViewerOutput {
 
   /** The state of the room's entry in the viewer's catalog. */
   entryState?: string;
+
+  /** The title the room's entry in the viewer's catalog holds. */
+  entryTitle?: string;
+
+  /** The room's entry in the viewer's `rooms`. */
+  listed?: ChatIndexEntry;
 }
 
 /**
@@ -217,6 +284,7 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     myProfile: profile,
     about: { kind: "group" as const, title: "Team" },
     messages: setup.messages,
+    titles: setup.titles,
     roster: setup.roster,
     self,
     manager: {
@@ -240,48 +308,50 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     manager: { joinRoom: counted },
     self,
   } as RowArg);
+  const entry = computed(() =>
+    readSharedSpaceCatalog(catalog).entries[spaceOf(self) ?? ""]
+  );
 
   return {
-    addParticipant: room.addParticipant,
     about: room.about,
     sendMessage: room.sendMessage,
     reactToFirst: first.sendReaction,
-    list: listRoom({ catalog, room: self }),
+    setTitle: room.setTitle,
+    visit: visitRoom({ joinRoom: manager.joinRoom, room: self }),
     forget: forgetRoom({ catalog, room: self, forget: manager.forget }),
-    doneCount: computed(() =>
-      Object.values(requests.get() ?? {}).filter((outcome) =>
-        outcome.status === "done"
-      ).length
-    ),
+    tellMessage: tellMessage({ joinRoom: manager.joinRoom, room: self }),
+    askIfListed: askIfListed({ joinRoom: manager.joinRoom, room: self }),
+    ifListedStatus: computed(() => requests.get()?.["if-listed"]?.status),
+    askMessageAct: askMessageAct({ joinRoom: manager.joinRoom, room: self }),
+    messageActStatus: computed(() => requests.get()?.["message-act"]?.status),
     requestCount: computed(() => Object.keys(requests.get() ?? {}).length),
     joinCount: computed(() => joins.get()),
-    entryState: computed(() =>
-      readSharedSpaceCatalog(catalog).entries[spaceOf(self) ?? ""]?.state
+    entryState: computed(() => entry?.state),
+    entryTitle: computed(() => entry?.title),
+    listed: computed(() =>
+      manager.rooms.find((known) => equals(known.room, self))
     ),
   };
 });
 
-// Is on the room's roster, and writes in a room her manager lists already.
+// Opened the room, so her chats list it, and her writes bring it up to date.
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
-  const profile = Writable.of<TestProfile>({ name: "Alice" });
-  const viewer = Viewer({ setup, profile });
-  const action_list_alice = action(() =>
-    viewer.addParticipant.send({ profile })
-  );
+  const viewer = Viewer({
+    setup,
+    profile: Writable.of<TestProfile>({ name: "Alice" }),
+  });
 
   return {
     [TESTS]: [
-      { action: action_list_alice },
+      { action: viewer.visit, event: {} },
       {
         assertion: assert(() =>
-          (setup.roster.get()?.items ?? []).length === 1 &&
-          (setup.roster.get()?.items ?? []).some((known) =>
-            equals(known, profile)
-          )
+          viewer.entryState === "saved" &&
+          viewer.listed !== undefined &&
+          (viewer.listed.activity?.count ?? 0) === 0 &&
+          viewer.requestCount === 1
         ),
       },
-      { action: viewer.list, event: {} },
-      { assertion: assert(() => viewer.entryState === "saved") },
       {
         action: viewer.sendMessage,
         event: typed("Hello"),
@@ -292,66 +362,82 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
         event: { emoji: "🎉" },
         trustedUi: reactGesture,
       },
-      // Both writes landed; their joins left the listed room unchanged.
+      // The message carried where the conversation stands to her manager,
+      // which recorded no request for either write.
       {
         assertion: assert(() =>
           setup.messages.get().length === 1 &&
           (setup.messages.key(0).get()?.reactions?.get() ?? []).length === 1 &&
-          viewer.requestCount === 0 &&
           viewer.joinCount === 2 &&
+          viewer.listed?.activity?.count === 1 &&
+          viewer.requestCount === 1 &&
+          viewer.entryState === "saved"
+        ),
+      },
+      // Her retitle brings the title her chats list the room under along.
+      {
+        action: viewer.setTitle,
+        event: { requestId: "t-alice", title: "Weekend plans" },
+        trustedUi: retitleGesture,
+      },
+      {
+        assertion: assert(() =>
+          viewer.about.title === "Weekend plans" &&
+          viewer.joinCount === 3 &&
+          viewer.entryTitle === "Weekend plans" &&
+          viewer.listed?.title === "Weekend plans" &&
+          viewer.requestCount === 1 &&
           viewer.entryState === "saved"
         ),
       },
       { label: "alice-wrote" },
       { await: "bob-done" },
+      // A join marked `messageAct` that names a request only brings the
+      // listed room up to date too: it is done, and leaves the title her
+      // chats list the room under as it is, though Bob has retitled it since.
+      { action: viewer.askMessageAct, event: {} },
+      {
+        assertion: assert(() =>
+          viewer.messageActStatus === "done" &&
+          viewer.about.title === "Bob's plans, take two" &&
+          viewer.entryTitle === "Weekend plans" &&
+          viewer.listed?.title === "Weekend plans" &&
+          viewer.entryState === "saved"
+        ),
+      },
     ],
   };
 });
 
-// Reached the room by its link, and writes in it.
+// Reached the room by its link; his writes list it nowhere.
 export const bob = pattern<{ setup: Setup }>(({ setup }) => {
-  const profile = Writable.of<TestProfile>({ name: "Bob" });
-  const viewer = Viewer({ setup, profile });
+  const viewer = Viewer({
+    setup,
+    profile: Writable.of<TestProfile>({ name: "Bob" }),
+  });
+  // How many requests his manager had recorded once he forgot the room.
+  const forgottenRequests = Writable.of<number>(-1);
+  const action_note_requests = action(() =>
+    forgottenRequests.set(viewer.requestCount)
+  );
 
   return {
     [TESTS]: [
       { await: "alice-wrote" },
       { assertion: assert(() => viewer.entryState === undefined) },
-      // His first message has his manager list the room, which leaves the
-      // room's roster as it is: Alice alone.
+      // A join marked `messageAct` alone is one a write sends too.
+      { action: viewer.tellMessage, event: {} },
+      {
+        assertion: assert(() =>
+          viewer.entryState === undefined && viewer.requestCount === 0
+        ),
+      },
+      // A message, a reaction and a retitle each reach his manager, which
+      // leaves the room unlisted and records no request.
       {
         action: viewer.sendMessage,
         event: typed("Hi, I followed the link"),
         trustedUi: sendGesture,
-      },
-      {
-        assertion: assert(() =>
-          viewer.entryState === "saved" &&
-          viewer.requestCount === 1 &&
-          viewer.doneCount === 1 &&
-          (setup.roster.get()?.items ?? []).length === 1 &&
-          !(setup.roster.get()?.items ?? []).some((known) =>
-            equals(known, profile)
-          )
-        ),
-      },
-      // A later join leaves the listed room and its request history unchanged.
-      {
-        action: viewer.sendMessage,
-        event: typed("Still here"),
-        trustedUi: sendGesture,
-      },
-      {
-        assertion: assert(() =>
-          setup.messages.get().length === 3 &&
-          viewer.requestCount === 1 &&
-          viewer.joinCount === 2
-        ),
-      },
-      // A reaction lists a room he forgot again.
-      { action: viewer.forget, event: {} },
-      {
-        assertion: assert(() => viewer.entryState === "archived"),
       },
       {
         action: viewer.reactToFirst,
@@ -359,20 +445,70 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         trustedUi: reactGesture,
       },
       {
-        assertion: assert(() => viewer.entryState === "saved"),
+        action: viewer.setTitle,
+        event: { requestId: "t-bob", title: "Bob's plans" },
+        trustedUi: retitleGesture,
       },
-      // So does a message.
+      {
+        assertion: assert(() =>
+          setup.messages.get().length === 2 &&
+          viewer.about.title === "Bob's plans" &&
+          viewer.joinCount === 3 &&
+          viewer.entryState === undefined &&
+          viewer.listed === undefined &&
+          viewer.requestCount === 0
+        ),
+      },
+      // Once he opens the room and then forgets it, his writes leave it
+      // forgotten, under the title it had when he forgot it.
+      { action: viewer.visit, event: {} },
+      {
+        assertion: assert(() =>
+          viewer.entryState === "saved" &&
+          viewer.entryTitle === "Bob's plans"
+        ),
+      },
       { action: viewer.forget, event: {} },
       {
-        assertion: assert(() => viewer.entryState === "archived"),
+        assertion: assert(() =>
+          viewer.entryState === "archived" && viewer.listed === undefined
+        ),
       },
+      { action: action_note_requests },
       {
         action: viewer.sendMessage,
         event: typed("Back again"),
         trustedUi: sendGesture,
       },
       {
-        assertion: assert(() => viewer.entryState === "saved"),
+        action: viewer.reactToFirst,
+        event: { emoji: "👀" },
+        trustedUi: reactGesture,
+      },
+      {
+        action: viewer.setTitle,
+        event: { requestId: "t-bob-2", title: "Bob's plans, take two" },
+        trustedUi: retitleGesture,
+      },
+      {
+        assertion: assert(() =>
+          setup.messages.get().length === 3 &&
+          viewer.about.title === "Bob's plans, take two" &&
+          viewer.joinCount === 6 &&
+          viewer.entryState === "archived" &&
+          viewer.entryTitle === "Bob's plans" &&
+          viewer.listed === undefined &&
+          forgottenRequests.get() > 0 &&
+          viewer.requestCount === forgottenRequests.get()
+        ),
+      },
+      // Such a join asked for as a request is recorded refused.
+      { action: viewer.askIfListed, event: {} },
+      {
+        assertion: assert(() =>
+          viewer.ifListedStatus === "refused" &&
+          viewer.entryState === "archived"
+        ),
       },
       { label: "bob-done" },
     ],

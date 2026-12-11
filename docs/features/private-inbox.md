@@ -1372,7 +1372,10 @@ list. So a person who opens a joinable group's link, a Loom they were admitted
 to, or a room they were admitted to and offered nothing, finds it in Home
 without a step of their own. Which visits count as joining is the shell's
 choice: another host makes its own, and neither the room pattern nor the Loom
-makes any.
+makes any. Writing in a room lists it nowhere: the `joinRoom` a room sends
+for each message, reaction or retitle is marked `ifListed`, and only brings a
+room the user's chats list up to date: it adds no unlisted room to Home's list,
+and restores no forgotten one.
 
 ## What it does not protect
 

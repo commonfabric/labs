@@ -84,6 +84,7 @@ interface ChatManagerOutput {
     requestId?: string;
     room: Cell<ChatRoomOutput>;
     container?: Cell<{ chatRoom?: Cell<ChatRoomOutput> }>;
+    ifListed?: boolean;
     messageAct?: boolean;
     activity?: { count: number; newestAt?: FabricEpochNsec };
     notice?: { from: string; id: string; sharedAt: number };
@@ -285,8 +286,9 @@ other session's.
   membership's `title` is. A client reads a room's current title from the
   room. Membership checks belong to the manager's Home-space handling. A room
   sends
-  [`joinRoom`](#joinroomrequestid-string-room-cellchatroomoutput) after a
-  successful message or reaction without reading this private catalog.
+  [`joinRoom`](#joinroomrequestid-string-room-cellchatroomoutput), marked
+  `ifListed`, after a successful message, reaction or retitle without reading
+  this private catalog.
 - **`direct`** holds, for each counterpart principal, the entry of the direct
   room this user shares with them. It has at most one entry per counterpart. It
   keeps a direct room's entry even after the room is forgotten, so the
@@ -295,7 +297,8 @@ other session's.
   with a new room.
 - **`requests`** records each request's outcome under the `requestId` its caller
   chose: `pending`, then `done` or `refused`. `done` carries the entry, except
-  for `forget`, whose entry is no longer in `rooms`. `refused` carries a reason,
+  for `forget`, whose entry is no longer in `rooms`, and for a `joinRoom`
+  marked `ifListed`, which only brings an entry up to date. `refused` carries a reason,
   prose for a person, and a refusal a client can act on carries a `code` as
   well, which stays the same whatever the reason says. `at`, where present, is
   when the implementation dated the outcome: when it recorded it, or, for one
@@ -527,9 +530,9 @@ first pair of rooms.
 - `joinableByLink?: boolean` — Whether the room admits anyone who has its
   link. When true, the room's space grants every principal WRITE (the `"*"`
   wildcard) besides its members, so the room's address is all that keeps it
-  private: whoever holds it can read and write the room, and joins it, as one
-  of their chats, by writing in it. Absent or false, the room admits its members
-  alone.
+  private: whoever holds it can read and write the room, and has it as one of
+  their chats once they open it in a host that lists the rooms its user visits.
+  Absent or false, the room admits its members alone.
 
 Creates a group room. This is an outward act: it grants other people access.
 
@@ -664,6 +667,11 @@ matching declaration is refused with `space-own-chat`.
 - `room: Cell<ChatRoomOutput>` — A link to the room this user has joined.
 - `container?: Cell<{ chatRoom?: Cell<ChatRoomOutput> }>` — The root declaring
   a container conversation. Its `chatRoom` must resolve to `room`.
+- `ifListed?: boolean` — Whether the join only brings a room this user's chats
+  list up to date, and makes no other room one of their chats. A room marks
+  the `joinRoom` it sends for each write the user makes in it: a message, a
+  reaction or a retitle. A join marked `messageAct` counts as marked
+  `ifListed`, whether or not it says so.
 - `messageAct?: boolean` — Whether the user joined by sending a message or a
   reaction in the room. A room marks the `joinRoom` it sends with each of
   those; absent, the join came some other way, a retitle or the user opening
@@ -679,10 +687,10 @@ matching declaration is refused with `space-own-chat`.
 
 Makes a room this user has joined one of their chats. The caller says what
 happened, that the user entered the room, and the manager decides what that
-takes. Which act counts as joining a room is the caller's to decide: a room
-counts its viewer writing in it (see
-[`ChatRoomOutput`](ChatRoomOutput.md#streams)), and a host MAY count the user
-opening the room's page.
+takes. Which act counts as joining a room is the caller's to decide: a host
+MAY count the user opening the room's page. A room's own joins, which it sends
+for its viewer's writes (see [`ChatRoomOutput`](ChatRoomOutput.md#streams)),
+are marked `ifListed`, and make no room one of the viewer's chats.
 
 - **Admitted:** without a reviewed gesture, as for `accept`.
 - **Effect:** for a room this user's chats list already, nothing but to bring
@@ -699,8 +707,11 @@ opening the room's page.
   came to, has nothing left to be told, and a notice kept would stay stored
   until a client reports it delivered. A join of a room with no notice reads no
   roster, and the notices are written only when one is dropped.
-  A `messageAct` join of a room the catalog lists with no membership leaves it
-  as it is too; any other join records its membership. Otherwise what
+  An `ifListed` join of a room the catalog lists with no membership leaves it
+  as it is too; any other join records its membership. An `ifListed` join of
+  any other room, one the user's chats don't list or list as forgotten, does
+  nothing: the room stays out of `rooms`, and a forgotten one stays forgotten.
+  Otherwise what
   `accept` does with no `counterpart` and without `keepArchived`: records an
   entry in `rooms`, putting a forgotten room back, and writes nothing in the
   room's space. One case differs: a direct
@@ -714,9 +725,11 @@ opening the room's page.
   in the same transaction. For any other room it does nothing: it restores no
   forgotten room, records no membership, and writes no mark.
 - **Outcome:** `done` with the entry, or `refused` for the reasons `accept`
-  gives, other than that this user created a direct room. Without a
-  `requestId`, a join of a room this user's chats list already records no
-  outcome.
+  gives, other than that this user created a direct room. An `ifListed` join
+  that names a `requestId` is `done`, with no entry, for a room this user's
+  chats list, and `refused` for any other; it takes no other branch. Without a `requestId`, a join
+  of a room this user's chats list already records no outcome, and neither
+  does an `ifListed` join of any other room.
 
 ### `forget(requestId: string, room: Cell<ChatRoomOutput>, revision: string)`
 

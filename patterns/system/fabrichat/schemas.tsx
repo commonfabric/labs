@@ -601,7 +601,10 @@ export type ChatRequestOutcome =
     /** The request finished. */
     status: "done";
 
-    /** The entry it produced; absent for `forget` and `offerRoom`. */
+    /**
+     * The entry it produced; absent for `forget`, `offerRoom` and a `joinRoom`
+     * marked `ifListed`.
+     */
     entry?: ChatIndexEntry;
 
     /** How `offerRoom` told the member of the room; absent for the others. */

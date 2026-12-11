@@ -240,13 +240,15 @@ its writer and refuses it without a trusted gesture from the named surface. The
 room's own composer sends the text the person submitted, which its handler
 reads as `target.value`.
 
-A successful message or reaction sends `joinRoom` to the viewer's manager
-when one is available and the room is either standalone or its space's root
-explicitly declares it through `chatRoom`. A declared container room includes
-that root as `container`; a standalone room needs no container, including when
-another space declares it. The manager's separate event checks private Home
-membership and lists or restores the conversation. Joining an already listed
-room without a `requestId` changes no membership and records nothing. A join
+A successful message, reaction or retitle sends `joinRoom`, marked
+`ifListed`, to the viewer's manager when one is available and the room is
+either standalone or its space's root explicitly declares it through
+`chatRoom`. A declared container room includes that root as `container`; a
+standalone room needs no container, including when another space declares it.
+The manager's separate event checks private Home membership, and brings a
+conversation the viewer's chats list up to date; it lists no other, and
+restores no forgotten one. Such a join changes no membership and records
+nothing. A join
 from a message or a reaction, marked `messageAct`, leaves the title the
 manager's catalog lists the room under as it is, and any other join brings that
 title up to the room's. A message's join carries the message count and the
