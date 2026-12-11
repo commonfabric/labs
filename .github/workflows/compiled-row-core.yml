@@ -155,6 +155,7 @@ jobs:
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/attachment_view.py target/debug/commonfabric-row-server
           python3 -B server/tests/attachment_migration.py target/debug/commonfabric-row-server
+          python3 -B server/tests/item_archive_migration.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_conversion.py target/debug/commonfabric-row-server
@@ -182,6 +183,7 @@ jobs:
           python3 -B server/tests/backup_restore.py target/debug/commonfabric-row-server
           python3 -B server/tests/label_backup_restore.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server
+          python3 -B server/tests/effect_stream_recovery.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_subscription.py target/debug/commonfabric-row-server
           python3 -B server/tests/actor_private_revision.py target/debug/commonfabric-row-server
           python3 -B server/tests/observer_session.py target/debug/commonfabric-row-server
@@ -220,6 +222,7 @@ jobs:
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/atomic_attachment.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/row_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/named_room_admission.py target/debug/commonfabric-row-server
           python3 -B server/tests/room_directory.py target/debug/commonfabric-row-server
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
@@ -231,6 +234,7 @@ jobs:
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser
           python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/nested_occurrences.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/product_idea.py target/debug/commonfabric-row-server
           python3 -B server/tests/local_chatbot.py target/debug/commonfabric-row-server

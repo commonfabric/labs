@@ -47,7 +47,7 @@ def check(binary):
         }
         with sqlite3.connect(database) as connection:
             connection.execute(
-                "INSERT INTO public_topic_archive VALUES(?,?,?)",
+                "INSERT INTO row_item_archive VALUES('topics',?,?,?)",
                 (topic, json.dumps(archive), json.dumps(archive)),
             )
             # Reconstruct the v3 physical index before the new fallback and
@@ -55,9 +55,9 @@ def check(binary):
             connection.execute("ALTER TABLE row_topic_activity DROP COLUMN comment_revision")
             connection.execute("UPDATE row_topic_activity SET archive_at=0")
             for event in ("insert", "update"):
-                connection.execute(f"DROP TRIGGER row_topic_archive_{event}")
-                connection.execute(f"""CREATE TRIGGER row_topic_archive_{event}
-                    AFTER {event} ON public_topic_archive BEGIN
+                connection.execute(f"DROP TRIGGER row_item_archive_topic_{event}")
+                connection.execute(f"""CREATE TRIGGER row_item_archive_topic_{event}
+                    AFTER {event} ON row_item_archive WHEN NEW.workload='topics' BEGIN
                     UPDATE row_topic_activity SET archive_at=coalesce(json_extract(NEW.summary,'$.lastActivityAt'),0)
                     WHERE row_key=NEW.row_key; END""")
 
@@ -81,7 +81,7 @@ def check(binary):
                 assert connection.execute(query, (topic,)).fetchone() == (1764591400123,)
                 changed = {**archive, "lastActivityAt": 0, "createdAt": 1764591400200}
                 connection.execute(
-                    "UPDATE public_topic_archive SET summary=? WHERE row_key=?",
+                    "UPDATE row_item_archive SET summary=? WHERE workload='topics' AND row_key=?",
                     (json.dumps(changed), topic),
                 )
                 assert connection.execute(query, (topic,)).fetchone() == (1764591400200,)

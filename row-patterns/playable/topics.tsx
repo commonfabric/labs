@@ -12,6 +12,7 @@ import {
   compositeKey,
   type Integer,
   type LocalRelation,
+  publicItemArchive,
   publicItemRoute,
   publicRecordLookup,
   publicReferenceLookup,
@@ -284,6 +285,16 @@ const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
 );
 
 export const selectedScreen = publicItemRoute("number");
+export const capturedHistory = publicItemArchive("archive", [
+  "authorName",
+  "createdAt",
+  "lastActivityAt",
+  "commentCount",
+  "comments",
+  "links",
+  "mentions",
+  "backlinks",
+]);
 
 export const selectedTopicRecord = publicRecordLookup("topics", [
   "number",

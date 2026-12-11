@@ -64,6 +64,28 @@ fn invalid_composer() -> Failure {
 }
 
 impl super::Program {
+    pub(crate) fn file_controls(&self) -> Option<Value> {
+        let binding = self.attachment_view.as_deref()?;
+        let upload = self.plan["view"][&binding.source]["project"]
+            .as_array()
+            .is_none_or(|fields| fields.iter().any(|field| field == "issuer"));
+        Some(json!({"source":binding.source,"output":binding.output,"upload":upload}))
+    }
+
+    pub(crate) fn bridge_retained_file_controls(&self, template: &mut Value) {
+        if self.legacy_attachment_authority
+            && self.attachment_view.is_some()
+            && self
+                .field_lock
+                .as_ref()
+                .and_then(|lock| lock["revision"].as_u64())
+                .is_some_and(|revision| revision <= 10)
+            && template[0]["presentation"] == "fabrichat"
+        {
+            bridge_retained_template(template, None);
+        }
+    }
+
     pub(crate) fn is_attachment_composer(&self, verb: &str) -> bool {
         self.attachment_view
             .as_ref()
@@ -137,6 +159,41 @@ impl Projection {
             composer.verify(program, &self.relation, alias)?;
         }
         Ok(())
+    }
+}
+
+// Map the shipped presentation's attachment placeholders to shared bindings
+// without changing its stored descriptor or executable identity.
+fn bridge_retained_template(node: &mut Value, key: Option<&Value>) {
+    if let Some(nodes) = node.as_array_mut() {
+        for node in nodes {
+            bridge_retained_template(node, key);
+        }
+    } else if let Some(parts) = node.as_object_mut() {
+        let div = parts.get("tag").is_some_and(|tag| tag == "div");
+        let details = parts.get("tag").is_some_and(|tag| tag == "details");
+        let mut bound = None;
+        if let Some(attrs) = parts.get_mut("attrs").and_then(Value::as_object_mut) {
+            bound = attrs.get("data-message").cloned();
+            if details && attrs.contains_key("data-chat-file-directory") {
+                attrs.insert("data-row-file-directory".into(), json!(""));
+            }
+            if div {
+                if attrs.contains_key("data-chat-file-list") {
+                    attrs.insert("data-row-file-list".into(), json!(""));
+                }
+                if attrs.get("class") == Some(&json!("chat-files"))
+                    && let Some(key) = key
+                    && !attrs.contains_key("data-row-files")
+                {
+                    attrs.insert("data-row-files".into(), key.clone());
+                    attrs.insert("data-row-file-upload".into(), json!({"slot":"editing"}));
+                }
+            }
+        }
+        for part in parts.values_mut() {
+            bridge_retained_template(part, bound.as_ref().or(key));
+        }
     }
 }
 

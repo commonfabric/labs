@@ -36,7 +36,9 @@ export type TemplateNode =
     field?: string;
   }
   | {
-    rows: { slot: string };
+    rows: { slot: string } | { root: string };
+    parentField?: string;
+    placementField?: string;
     order?: { slot: string };
     textKey?: string;
     key: "$key";
@@ -276,6 +278,7 @@ export function lowerTemplate(
     record?: Readonly<Record<string, "string" | "number" | "boolean">>;
     candidate?: ts.Symbol;
     textForm?: string;
+    collection?: string;
     child?: {
       verbs: ts.Symbol;
       methods: Map<string, string>;
@@ -1324,6 +1327,49 @@ export function lowerTemplate(
           hole.expression.name.text === "map" && hole.arguments.length === 1
         ) {
           const list = hole.expression.expression;
+          const nested = !adapter && !scope.child && scope.collection &&
+            ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
+            intrinsic(list.expression, "keptChildren");
+          let membership:
+            | { parentField: string; placementField: string }
+            | undefined;
+          if (nested) {
+            const [children, parent, parentField, placementField] =
+              list.arguments;
+            const kept = (name: string) =>
+              checker.getPropertyOfType(parameters, name)?.declarations?.some((
+                part,
+              ) =>
+                ts.isPropertySignature(part) && part.type &&
+                ts.isTypeReferenceNode(part.type) &&
+                ts.isIdentifier(part.type.typeName) &&
+                intrinsic(part.type.typeName, "Kept")
+              );
+            if (
+              list.arguments.length !== 4 ||
+              !ts.isPropertyAccessExpression(children) ||
+              !ts.isIdentifier(children.expression) ||
+              symbol(children.expression) !== model ||
+              !ts.isPropertyAccessExpression(parent) ||
+              parent.name.text !== "$key" ||
+              !ts.isIdentifier(parent.expression) ||
+              symbol(parent.expression) !== scope.current ||
+              !ts.isStringLiteral(parentField) ||
+              !ts.isStringLiteral(placementField) ||
+              parentField.text === placementField.text ||
+              !kept(scope.collection!) ||
+              !kept(children.name.text)
+            ) {
+              return refuse(
+                list,
+                "Bind a kept child list to its current kept parent and two placement fields",
+              );
+            }
+            membership = {
+              parentField: parentField.text,
+              placementField: placementField.text,
+            };
+          }
           const ranked = !scope.child && scope.current === model &&
             ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
             intrinsic(list.expression, "rankedRows");
@@ -1342,7 +1388,17 @@ export function lowerTemplate(
           ) {
             return refuse(list, "Bind rows and a literal public text field");
           }
-          const rows = scalar(ranked || text ? list.arguments[0] : list, scope);
+          const rows = scalar(
+            ranked || text || nested ? list.arguments[0] : list,
+            scope,
+          );
+          const collection = rows && typeof rows === "object"
+            ? ("slot" in rows
+              ? rows.slot
+              : nested && "root" in rows
+              ? rows.root
+              : undefined)
+            : undefined;
           const order = ranked ? scalar(list.arguments[1], scope) : undefined;
           if (
             ranked &&
@@ -1352,9 +1408,8 @@ export function lowerTemplate(
           }
           const mapper = hole.arguments[0];
           if (
-            (scope.child || !adapter && scope.current !== model) || !rows ||
-            typeof rows !== "object" ||
-            !("slot" in rows) ||
+            (scope.child || !adapter && !nested && scope.current !== model) ||
+            !collection ||
             !ts.isArrowFunction(mapper) ||
             (mapper.parameters.length !== 1 &&
               mapper.parameters.length !== 2) ||
@@ -1372,12 +1427,13 @@ export function lowerTemplate(
             mapper.body,
             {
               current: symbol(mapper.parameters[0].name),
+              ...(!nested && scope.current === model ? { collection } : {}),
               ...(mapper.parameters[1]
                 ? { index: symbol(mapper.parameters[1].name) }
                 : {}),
             },
             true,
-            rows.slot,
+            collection,
           );
           if (
             text && textField && ts.isStringLiteral(textField) &&
@@ -1388,8 +1444,17 @@ export function lowerTemplate(
               "Render only the keyed public text in a list item",
             );
           }
+          if (
+            nested && (!item || typeof item !== "object" || !("child" in item))
+          ) {
+            return refuse(
+              mapper.body,
+              "Use a bound child component in a nested kept list",
+            );
+          }
           children.push({
-            rows,
+            rows: nested ? { root: collection } : { slot: collection },
+            ...membership,
             ...(textField && ts.isStringLiteral(textField)
               ? { textKey: textField.text }
               : {}),

@@ -142,6 +142,7 @@ export class Lowering {
   template?: TemplateNode[];
   publicReferenceLookup?: PublicReferenceLookup;
   publicItemRoute?: "key" | "number";
+  publicItemArchive?: { output: string; fields: string[] };
   publicRecordLookup?: { window: string; fields: string[] };
   publicSearchLookup?: {
     window: string;
@@ -416,6 +417,28 @@ export class Lowering {
               );
             }
             this.publicItemRoute = key.text;
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "publicItemArchive",
+              prototype,
+              2,
+            )
+          ) {
+            const [output, projection] = declaration.initializer.arguments;
+            if (
+              this.publicItemArchive || !ts.isArrayLiteralExpression(projection)
+            ) {
+              refuse(declaration, "Declare one public item archive projection");
+            }
+            this.publicItemArchive = {
+              output: this.#referenceName(output),
+              fields: projection.elements.map((field) =>
+                this.#referenceName(field)
+              ),
+            };
             continue;
           }
           if (

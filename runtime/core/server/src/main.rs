@@ -837,6 +837,8 @@ fn load_workloads(
         private: bool,
         predict: bool,
         file: String,
+        #[serde(rename = "personalRoomSource")]
+        personal_room_source: Option<store::room_directory::Personal>,
         artifact: store::upgrade::Artifact,
         #[serde(default)]
         predecessors: Vec<Predecessor>,
@@ -846,6 +848,8 @@ fn load_workloads(
         stale_view: Option<StaleView>,
         #[serde(rename = "presentationStyle")]
         presentation_style: Option<String>,
+        #[serde(rename = "itemDetailAddon")]
+        item_detail_addon: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -865,6 +869,19 @@ fn load_workloads(
         successor: Option<String>,
         artifact: store::upgrade::Artifact,
     }
+    // Source-tree overrides can select a retained home artifact predating
+    // personal-room declarations. Recover only its checked catalog binding.
+    let retained_sources: BTreeMap<_, _> = if env::var_os("CF_ROW_CATALOG").is_some() {
+        let original: Vec<Demo> = serde_json::from_slice(&std::fs::read(
+            PathBuf::from(env!("OUT_DIR")).join("demo-catalog.json"),
+        )?)?;
+        original
+            .into_iter()
+            .filter_map(|entry| entry.personal_room_source.map(|source| (entry.id, source)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let catalog: Vec<Demo> = serde_json::from_slice(&inputs.catalog()?)?;
     let mut programs = BTreeMap::new();
     for (position, entry) in catalog.into_iter().enumerate() {
@@ -881,6 +898,26 @@ fn load_workloads(
             .artifact
             .verified_presentation(entry.private, entry.predict, Some(&entry.id))
             .map_err(|failure| failure.message)?;
+        let retained_home = entry.id == "home" && store::upgrade::retained_personal_rooms(&program);
+        let room_source = entry.personal_room_source.as_ref().or_else(|| {
+            retained_home
+                .then(|| retained_sources.get(&entry.id))
+                .flatten()
+        });
+        if let Some(source) = room_source {
+            source.verify(&program).map_err(|failure| failure.message)?;
+        }
+        program.personal_room_source = room_source.cloned();
+        program.retained_personal_room_source = retained_home
+            && room_source.is_some_and(store::room_directory::Personal::is_retained_home_binding);
+        if let Some(addon) = &entry.item_detail_addon {
+            if entry.id != "topics" {
+                return Err("Topics discussion requires the catalog's Topics space".into());
+            }
+            program
+                .bind_item_detail_addon(addon)
+                .map_err(|failure| failure.message)?;
+        }
         if !program.prediction_safe() {
             return Err("Prediction requires a fully visible row snapshot".into());
         }
@@ -903,6 +940,14 @@ fn load_workloads(
                 .artifact
                 .verified_presentation(entry.private, entry.predict, Some(&entry.id))
                 .map_err(|failure| failure.message)?;
+            if let Some(source) = room_source {
+                source
+                    .verify(&historical)
+                    .map_err(|failure| failure.message)?;
+            }
+            historical.personal_room_source = room_source.cloned();
+            historical.retained_personal_room_source = program.retained_personal_room_source
+                && store::upgrade::retained_personal_rooms(&historical);
             if let Some(floor) = &entry.display_floor {
                 historical
                     .bind_display_floor(&floor.lineage, floor.revision)
@@ -1008,6 +1053,19 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             return Err("Usage: commonfabric-row-server --migrate-attachments DATABASE".into());
         }
         let report = Store::migrate_attachments(std::path::Path::new(&path))
+            .map_err(|failure| failure.message)?;
+        println!("{report}");
+        return Ok(());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--migrate-item-archives")) {
+        let mut paths = env::args_os().skip(2);
+        let path = paths
+            .next()
+            .ok_or("Pass an existing stopped SQLite database")?;
+        if paths.next().is_some() {
+            return Err("Usage: commonfabric-row-server --migrate-item-archives DATABASE".into());
+        }
+        let report = Store::migrate_item_archives(std::path::Path::new(&path))
             .map_err(|failure| failure.message)?;
         println!("{report}");
         return Ok(());

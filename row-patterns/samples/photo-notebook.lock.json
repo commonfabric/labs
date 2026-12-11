@@ -1,0 +1,78 @@
+{
+  "format": 1,
+  "lineage": "row-server-test/photo-notebook",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "f64e3d156229deee91b297b68864d321aa8e5487076f49ed8a21f401bf433a65",
+      "name": "specimens",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "ea3621bf171deb629d858eae12f4944c706ed2a4d49a55beaf30754d5afbbc19",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "92e1e35447fc40b85aeb99e82e228bb3ac95b8826936d974a3b8d2e8744957b0",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "63b65ee610a65ad18bace91d264028d9ba68c57a580f816db2c64ff7f0563df3",
+          "name": "ordinal",
+          "storage": "ordinal",
+          "type": "integer"
+        },
+        {
+          "id": "698bbf5f0aab6b8477a94c37c5cc94c9a11f03dcf15a8ff8ae18cb7c4fa2124a",
+          "name": "parent",
+          "storage": "parent",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "da02766e57bc9a6b45e0a865f0f5aef278b2e4d4115731c20f6c5ee80960a1f5",
+      "path": [
+        "output",
+        "entries"
+      ]
+    },
+    {
+      "id": "9d53aa043153c7a5dbd4bd38bcfecae57cfe5ed0c4780d0dacc6d910674087e6",
+      "path": [
+        "verb",
+        "record"
+      ]
+    },
+    {
+      "id": "d4ed7a453e5d82b212455aa208a74136dc783f9d4253be0db53565ba1b935fb8",
+      "path": [
+        "verb",
+        "recordPhotographed"
+      ]
+    },
+    {
+      "id": "6b61a4a96dddc6e75755f08a71888cb2423ddbeafd1c48cec259d5cf350ecb49",
+      "path": [
+        "write",
+        "record",
+        "specimens"
+      ]
+    },
+    {
+      "id": "7de52f040df1c3a9476c0b512ab16043edea4d6f5c11628338d51af8b1add9f9",
+      "path": [
+        "write",
+        "recordPhotographed",
+        "specimens"
+      ]
+    }
+  ]
+}

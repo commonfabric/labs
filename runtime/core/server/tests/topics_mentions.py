@@ -61,11 +61,11 @@ def subscribe(actor, key, seen):
 
 def archive_hash(db):
     digest = hashlib.sha256()
-    for row in db.execute("SELECT * FROM public_topic_archive ORDER BY row_key"):
+    for row in db.execute("SELECT row_key,summary,detail FROM row_item_archive WHERE workload='topics' ORDER BY row_key"):
         digest.update(json.dumps(row).encode())
     for body, in db.execute(
         """SELECT body FROM rows WHERE workload='topics' AND relation='topics'
-           AND row_key IN (SELECT row_key FROM public_topic_archive) ORDER BY row_key"""
+           AND row_key IN (SELECT row_key FROM row_item_archive WHERE workload='topics') ORDER BY row_key"""
     ):
         digest.update(body.encode())
     return digest.hexdigest()
@@ -82,7 +82,7 @@ def check(binary, capture=None, browser=False):
         )
         with sqlite3.connect(database) as db:
             original = archive_hash(db)
-            total = db.execute("SELECT count(*) FROM public_topic_archive").fetchone()[0]
+            total = db.execute("SELECT count(*) FROM row_item_archive WHERE workload='topics'").fetchone()[0]
             assert total == report["topics"]
         source_number = report["maxNumericId"] + 1
         source_key = f"[{source_number}]"
@@ -201,7 +201,7 @@ def crowded_archive(binary):
             assert detail(writer, "[1]") == initial
         with sqlite3.connect(database) as db:
             detail_json, = db.execute(
-                "SELECT detail FROM public_topic_archive WHERE row_key='[1]'"
+                "SELECT detail FROM row_item_archive WHERE workload='topics' AND row_key='[1]'"
             ).fetchone()
             assert len(json.loads(detail_json)["backlinks"]) == 54
 

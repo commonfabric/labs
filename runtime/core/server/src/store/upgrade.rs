@@ -18,6 +18,21 @@ pub(super) const LUNCH_V7: &str =
     "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58";
 pub(super) const LUNCH_V8: &str =
     "f98f9246752684fbbe99a9fae820d98a55d8feeff486b82931a853f8fd0110ba";
+pub(crate) fn retained_personal_rooms(program: &Program) -> bool {
+    matches!(
+        program.digest.as_str(),
+        HOME_V2 | HOME_V3 | HOME_V4 | HOME_V5
+    )
+}
+
+pub(super) fn retained_personal_destination(program: &Program) -> bool {
+    program.legacy_room_authority
+        && matches!(
+            program.digest.as_str(),
+            FABRICHAT_V2 | FABRICHAT_V3 | FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8
+        )
+}
+
 const HOME_V2: &str = "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286";
 const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
 pub(super) const HOME_V4: &str = "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992";
@@ -1019,6 +1034,7 @@ impl Artifact {
                 || self.display.as_ref().is_some_and(|display| {
                     [
                         "publicRecordLookup",
+                        "publicItemArchive",
                         "publicSearchLookup",
                         "publicReferenceLookup",
                     ]
@@ -1075,6 +1091,17 @@ impl Artifact {
                     refused("An item route requires a checked public record lookup")
                 })?;
                 program.item_key = Some(super::ItemKey::verify(item, lookup)?);
+            }
+            if let Some(archive) = display.get("publicItemArchive") {
+                let lookup = program
+                    .public_record
+                    .as_ref()
+                    .filter(|_| program.item_key.is_some())
+                    .ok_or_else(|| {
+                        refused("An item archive requires a checked public item route")
+                    })?;
+                program.item_archive =
+                    Some(super::item_archive::Projection::verify(archive, lookup)?);
             }
             if let Some(lookup) = display.get("publicReferenceLookup") {
                 program.reference_lookup =
@@ -1197,6 +1224,15 @@ impl Artifact {
             installed.predict,
             installed.display["template"][0]["presentation"].as_str(),
         )?;
+        if installed.topics_item_discussion
+            && candidate.digest == installed.digest
+            && candidate.item_archive == installed.item_archive
+            && candidate.public_record == installed.public_record
+            && candidate.item_key.map(super::ItemKey::name)
+                == installed.item_key.map(super::ItemKey::name)
+        {
+            candidate.bind_item_detail_addon("topics-discussion-v1")?;
+        }
         if !candidate.civil_calendar
             && (installed.retains_civil_calendar(&candidate.digest)
                 || installed.civil_calendar && candidate.compiled.view_inputs().time_bucket)
@@ -1239,9 +1275,8 @@ impl Artifact {
             admission.verify(&candidate)?;
             candidate.room_admission = Some(admission);
         }
-        // Restoring a recorded cutover can select a predecessor that predates
-        // the roster binding. An already-pinned workload still cannot remove
-        // its binding when the selected plan is opened.
+        // Retained Home plans predating the room directory can be reopened.
+        // The durable binding still prevents removal once the store has pinned it.
         let retained_predecessor_without_directory = installed.retained_room_directory
             && known.is_some_and(|prior| {
                 prior.digest != installed.digest && prior.room_directory.is_none()
@@ -1266,6 +1301,12 @@ impl Artifact {
             && directory_revision.is_some_and(|revision| revision < 8)
         {
             candidate.room_directory = None;
+        }
+        if let Some(source) = &installed.personal_room_source {
+            source.verify(&candidate)?;
+            candidate.personal_room_source = Some(source.clone());
+            candidate.retained_personal_room_source =
+                installed.retained_personal_room_source && retained_personal_rooms(&candidate);
         }
         if candidate.child_bindings.len() != installed.child_bindings.len()
             || candidate.child_bindings.iter().any(|(verb, binding)| {
@@ -1640,8 +1681,11 @@ pub(super) fn restore_programs(
                 ));
             }
             // A presentation-only rollout can name the already installed public lookup.
-            if updated.item_key.is_none()
-                && program.item_key.is_some()
+            if program.item_key.is_some()
+                && (updated.item_key.is_none()
+                    || updated.item_key.map(super::ItemKey::name)
+                        == program.item_key.map(super::ItemKey::name))
+                && (updated.item_archive.is_none() || updated.item_archive == program.item_archive)
                 && updated.digest == program.digest
                 && updated.public_record == program.public_record
                 && let (Some(old_lock), Some(release_lock)) =
@@ -1651,6 +1695,11 @@ pub(super) fn restore_programs(
                 expected["revision"] = old_lock["revision"].clone();
                 if &expected == old_lock {
                     updated.item_key = program.item_key;
+                    if old_lock["revision"].as_u64() < release_lock["revision"].as_u64() {
+                        updated.item_archive.clone_from(&program.item_archive);
+                    }
+                    updated.topics_item_discussion = program.topics_item_discussion
+                        && updated.item_archive == program.item_archive;
                 }
             }
             // Restore the release grant only for identical checked artifact content.

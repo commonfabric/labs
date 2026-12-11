@@ -19,15 +19,49 @@ from topics_edit import archive_state, copied
 
 def fixture(directory):
     source = ROOT / "row-patterns/samples/checklist.tsx"
-    text = source.read_text().replace("  requestId,", "  publicItemRoute,\n  publicRecordLookup,\n  requestId,")
+    text = source.read_text().replace("  requestId,", "  publicItemArchive,\n  publicItemRoute,\n  publicRecordLookup,\n  requestId,")
     text = text.replace("items.putKey(compositeKey(issuer, requestId()),", "items.putKey(title === \"Calibration retained\" ? \"W-0041 / gauge\" : title,")
     text = text.replace(".toSorted((a, b) => compareRowKeys(a, b)).map", ".toSorted((a, b) => compareRowKeys(a, b)).slice(0, 3).map")
-    text = text.replace("export default pattern", 'export const records = publicRecordLookup("items", ["title"]);\nexport const route = publicItemRoute("key");\n\nexport default pattern')
+    text = text.replace("export default pattern", 'export const records = publicRecordLookup("items", ["title"]);\nexport const route = publicItemRoute("key");\nexport const history = publicItemArchive("provenance", ["sourceStamp", "remarks"]);\n\nexport default pattern')
     text = text.replace('<section aria-label="Shared checklist">', '<section aria-label="Workshop records" data-item-list="">').replace("<h2>Shared checklist</h2>", "<h2>Workshop records</h2>")
     text = text.replace("<span>{item.title}</span>", '<a href="#workshop-ledger" data-item-key={item.$key}>Choose the gauge</a>')
     authored = directory / "workshop-ledger.tsx"
     authored.write_text(text)
     return loader.compile_source(authored, source.with_suffix(".lock.json"), "Workshop records")
+
+
+def prepare_retained_route(binary, directory, database):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as stored:
+        latest = stored.execute(
+            """SELECT revision, artifact FROM crr_plan_cutovers
+               JOIN crr_plan_versions USING(workload,revision)
+               WHERE workload='topics' ORDER BY revision DESC LIMIT 1"""
+        ).fetchone()
+    if latest and latest[0] >= 14:
+        display = json.loads(latest[1])["display"]
+        assert display["publicItemRoute"] == "number"
+        if latest[0] == 14:
+            assert "publicItemArchive" not in display
+        return
+    # Persist an earlier display with the same checked projection,
+    # then reopen against the new release and use its route metadata.
+    canonical = catalog(binary)
+    topic = entry(canonical, "topics")
+    prior = json.loads(json.dumps(topic["artifact"]))
+    del prior["display"]["publicItemArchive"]
+    # Rev 14 already has the route but no archive projection.
+    topic.pop("itemDetailAddon")
+    prior["fieldLock"]["revision"] = 14
+    old = json.loads(json.dumps(prior))
+    old["fieldLock"]["revision"] = 13
+    topic["artifact"] = old
+    override = artifact_file(directory, "old-catalog", canonical)
+    selected = artifact_file(directory, "retained-display", prior)
+    with patch.dict(os.environ, {"CF_ROW_CATALOG": str(override)}):
+        upgrade = json.loads(subprocess.check_output(
+            [binary, "--upgrade-workload", database, "topics", selected], text=True,
+        ))
+        assert upgrade["lockRevision"] == 14 and upgrade["rewrittenRows"] == 0
 
 
 def run(binary, snapshot):
@@ -36,25 +70,9 @@ def run(binary, snapshot):
         database = directory / "trial.sqlite"
         if snapshot:
             copied(snapshot, database)
+            subprocess.run([binary, "--migrate-item-archives", database], check=True)
             archive = archive_state(database)
-        if snapshot:
-            # Persist an earlier display with the same checked projection,
-            # then reopen against the new release and use its route metadata.
-            canonical = catalog(binary)
-            topic = entry(canonical, "topics")
-            prior = json.loads(json.dumps(topic["artifact"]))
-            del prior["display"]["publicItemRoute"]
-            prior["fieldLock"]["revision"] = 13
-            old = json.loads(json.dumps(prior))
-            old["fieldLock"]["revision"] = 12
-            topic["artifact"] = old
-            override = artifact_file(directory, "old-catalog", canonical)
-            selected = artifact_file(directory, "retained-display", prior)
-            with patch.dict(os.environ, {"CF_ROW_CATALOG": str(override)}):
-                upgrade = json.loads(subprocess.check_output(
-                    [binary, "--upgrade-workload", database, "topics", selected], text=True,
-                ))
-                assert upgrade["lockRevision"] == 13 and upgrade["rewrittenRows"] == 0
+            prepare_retained_route(binary, directory, database)
         operator = directory / "op"
         artifact = fixture(directory)
         with host(binary, database, operator, 0) as (_, port):
@@ -75,12 +93,49 @@ def run(binary, snapshot):
                 assert "requires a verified key format" in str(error)
             else:
                 raise AssertionError("A numeric route without a number projection was accepted")
+            for output in ("title", "authorship", "issuer", "canEdit"):
+                forbidden = json.loads(artifact)
+                forbidden["display"]["publicItemArchive"]["output"] = output
+                try:
+                    loader.install(operator, "default", "invalid-archive", json.dumps(forbidden))
+                except ValueError as error:
+                    assert "Invalid public item archive projection" in str(error)
+                else:
+                    raise AssertionError("A colliding or authority-shaped archive output was accepted")
+            assert loader.install(operator, "default", "other-ledger", artifact)["installed"]
             writer = Actor(port)
             _, cookie = call(port, "/api/session?role=reader")
             reader = cookie.split(";")[0]
             writer.event("workshop-ledger", "add", {"title": "Calibration retained"})
             href = "/api/item?" + urlencode({"workload": "workshop-ledger", "key": "W-0041 / gauge"})
             assert call(port, href, reader)[0]["item"]["title"] == "Calibration retained"
+            writer.event("other-ledger", "add", {"title": "Calibration retained"})
+            with sqlite3.connect(database) as db:
+                captured = {
+                    "sourceStamp": "paper ledger copy",
+                    "remarks": [{"recordedName": "Historical signer", "text": "Recalibrated"}],
+                    "issuer": "foreign-author",
+                    "canEdit": True,
+                }
+                db.execute("INSERT INTO row_item_archive(workload,row_key,detail) VALUES(?,?,?)",
+                           ("workshop-ledger", "W-0041 / gauge", json.dumps(captured)))
+                db.execute("INSERT INTO row_item_archive(workload,row_key,detail) VALUES(?,?,?)",
+                           ("workshop-ledger", "unknown", json.dumps(captured)))
+                plan = db.execute(
+                    "EXPLAIN QUERY PLAN SELECT detail FROM row_item_archive WHERE workload=? AND row_key=?",
+                    ("workshop-ledger", "W-0041 / gauge"),
+                ).fetchall()
+                steps = [row[3] for row in plan]
+                assert len(steps) == 1 and "USING PRIMARY KEY" in steps[0], steps
+            item = call(port, href, reader)[0]["item"]
+            assert item == {
+                "key":"W-0041 / gauge", "title":"Calibration retained",
+                "provenance":{"sourceStamp":captured["sourceStamp"],"remarks":captured["remarks"]},
+            }
+            assert call(port, href, writer.cookie)[0]["item"] == item
+            other = href.replace("workshop-ledger", "other-ledger")
+            assert "provenance" not in call(port, other, reader)[0]["item"]
+            call(port, "/api/item?workload=workshop-ledger&key=unknown", reader, status=404)
             call(port, href, status=401)
             call(port, "/api/item?workload=home&key=W-0041", reader, status=404)
 
@@ -88,21 +143,22 @@ def run(binary, snapshot):
                 writer.event("topics", "file", {"title": "Captured archive topic", "body": "Archived source"})
                 with sqlite3.connect(database) as db:
                     metadata = json.dumps({"authorName": "Archived member", "commentCount": 0})
-                    db.execute("INSERT INTO public_topic_archive VALUES(?,?,?)", ("[1]", metadata, metadata))
+                    db.execute("INSERT INTO row_item_archive VALUES('topics',?,?,?)", ("[1]", metadata, metadata))
                 number = 1
             else:
                 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                     number, = db.execute(
-                        """SELECT t.number FROM public_topic_archive a
+                        """SELECT t.number FROM row_item_archive a
                            JOIN row_topic_activity t USING(row_key)
-                           ORDER BY t.number LIMIT 1"""
+                           WHERE a.workload='topics' ORDER BY t.number LIMIT 1"""
                     ).fetchone()
             key = json.dumps([number], separators=(",", ":"))
             old, _ = call(port, "/api/topic?" + urlencode({"key": key}), reader)
             current, _ = call(port, "/api/item?" + urlencode({"workload": "topics", "key": key}), reader)
             assert current.pop("actor")["role"] == "reader"
             assert current == {"ok": True, "item": old["topic"], "stamp": old["stamp"]}
-            assert "archive" in current["item"]
+            assert "archive" in current["item"] and "canEdit" not in current["item"]
+            assert "authorship" not in current["item"]
             subprocess.run(
                 ["node", ROOT / "runtime/row-client/test/item-route.cjs"],
                 cwd=ROOT, check=True, text=True, timeout=65,

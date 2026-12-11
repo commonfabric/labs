@@ -65,9 +65,10 @@ def check(binary, snapshot, browser):
         database = directory / "topics.sqlite"
         if snapshot:
             copy_database(snapshot, database)
+            subprocess.run([binary, "--migrate-item-archives", database], check=True)
             with sqlite3.connect(database) as db:
                 stored = db.execute("SELECT plan_hash FROM spaces WHERE workload='topics'").fetchone()[0]
-                assert db.execute("SELECT count(*) FROM public_topic_archive").fetchone()[0] == 4222
+                assert db.execute("SELECT count(*) FROM row_item_archive WHERE workload='topics'").fetchone()[0] == 4222
             for _ in range(3):
                 if stored == PREVIOUS:
                     break
@@ -87,18 +88,18 @@ def check(binary, snapshot, browser):
             with sqlite3.connect(database) as db:
                 summary = {"authorName": "Captured author", "createdAt": 1}
                 detail_data = {**summary, "links": [{"id": "archived", "url": "https://example.test/previous", "label": "Captured link"}]}
-                db.execute("INSERT INTO public_topic_archive VALUES(?,?,?)", ("[1]", json.dumps(summary), json.dumps(detail_data)))
+                db.execute("INSERT INTO row_item_archive VALUES('topics',?,?,?)", ("[1]", json.dumps(summary), json.dumps(detail_data)))
 
         with sqlite3.connect(database) as db:
             selected = db.execute(
-                """SELECT a.row_key,t.number,a.detail FROM public_topic_archive a
+                """SELECT a.row_key,t.number,a.detail FROM row_item_archive a
                    JOIN row_topic_activity t USING(row_key)
-                   WHERE json_array_length(a.detail,'$.links')>0
+                   WHERE a.workload='topics' AND json_array_length(a.detail,'$.links')>0
                    ORDER BY t.activity,t.number LIMIT 1"""
             ).fetchone()
             topic, number, prior_archive = selected
             archived_link = json.loads(prior_archive)["links"][0]["id"]
-            archive_count = db.execute("SELECT count(*) FROM public_topic_archive").fetchone()[0]
+            archive_count = db.execute("SELECT count(*) FROM row_item_archive WHERE workload='topics'").fetchone()[0]
         with running_server(binary, database) as port:
             writer, peer = Actor(port), Actor(port)
             creation = str(uuid4())
@@ -161,8 +162,8 @@ def check(binary, snapshot, browser):
                     check=True, timeout=55, cwd=ROOT,
                 )
         with sqlite3.connect(database) as db:
-            assert db.execute("SELECT detail FROM public_topic_archive WHERE row_key=?", (topic,)).fetchone() == (prior_archive,)
-            assert db.execute("SELECT count(*) FROM public_topic_archive").fetchone()[0] == archive_count
+            assert db.execute("SELECT detail FROM row_item_archive WHERE workload='topics' AND row_key=?", (topic,)).fetchone() == (prior_archive,)
+            assert db.execute("SELECT count(*) FROM row_item_archive WHERE workload='topics'").fetchone()[0] == archive_count
     print(f"{archive_count} archived topics; keyed link window used {first_window[0]} steps before and {after[0]} after 64 unrelated links")
 
 

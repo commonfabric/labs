@@ -210,8 +210,20 @@ fn private_reads_do_not_reuse_or_replace_the_shared_snapshot() {
     ))
     .unwrap();
     let mut room = Program::load(retained["plan"].clone(), false, false).unwrap();
-    room.legacy_room_authority = true;
+    let admission = super::room_access::Admission::OwnerSelectedRoster;
+    admission.verify(&room).unwrap();
+    room.room_admission = Some(admission);
     plans.insert(CHAT.to_owned(), room);
+    let home = plans.get_mut(HOME).unwrap();
+    let source: super::room_directory::Personal = serde_json::from_value(json!({
+        "destination": CHAT,
+        "relation": "privateRooms",
+        "idField": "id",
+        "titleField": "title",
+    }))
+    .unwrap();
+    source.verify(home).unwrap();
+    home.personal_room_source = Some(source);
     let mut store = Store::open(&directory.0.join("private.sqlite"), plans).unwrap();
     store.db.trace(Some(count_snapshot_load));
     let [ada, bea] = std::array::from_fn(|_| Viewer::register(&store));
@@ -262,14 +274,14 @@ fn private_reads_do_not_reuse_or_replace_the_shared_snapshot() {
         );
         assert_eq!(bea_home["view"]["privateRooms"], json!([]));
 
-        // Opening a room checks the caller's Home snapshot before reading its messages.
-        let private = ada.read(&mut store, CHAT, Some(room), 2).unwrap().reply;
+        // The caller's room is checked by key before the one message snapshot read.
+        let private = ada.read(&mut store, CHAT, Some(room), 1).unwrap().reply;
         assert_eq!(
             private["view"]["messages"][0]["text"],
             "Synthetic private message"
         );
         assert!(private.get("prediction").is_none());
-        let denied = bea.read(&mut store, CHAT, Some(room), 1);
+        let denied = bea.read(&mut store, CHAT, Some(room), 0);
         assert!(matches!(denied, Err(failure) if failure.status.as_u16() == 404));
         assert_eq!(
             ada.read(&mut store, CHAT, None, 0).unwrap().reply["view"],

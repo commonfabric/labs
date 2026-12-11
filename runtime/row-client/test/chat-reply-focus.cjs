@@ -99,7 +99,7 @@ async function checkRoom(browser, test, reader = false) {
     await browser.close();
   }
   console.log(
-    "Trusted Reply focused the visible thread and sent in General and shared rooms",
+    "Reply focused the visible thread and sent in General and shared rooms",
   );
 })().catch((error) => {
   console.error(error);

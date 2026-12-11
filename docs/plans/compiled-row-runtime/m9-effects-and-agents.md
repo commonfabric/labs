@@ -127,6 +127,13 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
   with a partial response visible and observes the text clear. The native
   socket test observes 500 parts with no SQLite changes from chunk delivery.
   A settled response is durable and may be retrieved after restart.
+  The [partial-stream recovery rehearsal](../../../runtime/core/server/tests/effect_stream_recovery.py)
+  kills the server after two delivered parts. An idempotent connector receives
+  the same request key and payload. The new attempt starts with an empty
+  chunk buffer. A dispatched non-idempotent attempt settles as unknown
+  without being sent again. Both outcomes have one durable terminal row.
+  The text ceiling accepts 32,768 decoded UTF-8 bytes and refuses the next
+  byte without storing the partial response.
 - **Open.** General demand-issued requests still depend on the M9.4 ruling.
   This fixture has session-owner checks and connector label checks. Broader
   label classes and shared display grants need separate evidence.
@@ -239,6 +246,11 @@ durable cutover accepts the previous transient artifact and preserves its
 receipt without treating a locally cleared turn as visible. Two same-actor
 browser contexts see the same authorized transcript current after Clear
 and regain its later retained turn after host restart.
+The recovery rehearsal also commits Clear while the first reply is still
+partial, queues a newer turn and kills the server. The authorized dialog
+retains only the newer turn through restart and delivery. The caller can
+still retrieve the earlier terminal effect by its explicit receipt, and
+replaying Clear preserves the newer turn.
 
 In one local synthetic run of the durable slice, the first chunk appeared
 43.1 ms after submit and the error appeared at 64.6 ms. The fixture holds

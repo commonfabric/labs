@@ -183,6 +183,22 @@ labels, handler arguments, context, and other unresolved inputs. The command
 emits diagnostics only. Annotated execution, runtime refusal-site mapping, and
 activation of static derivations require the remaining verifier and policy work.
 
+### Nested kept applications
+
+Use `keptChildren(view.tasks, board.$key, "board", "placement")` as the mapped
+list inside a kept public board row and apply a viewer-owned child component at
+each resulting key. Declare both kept inputs as direct public row projections.
+The leaf's board and placement fields are projected strings. Creation and
+movement set both fields together, using `requestId()` for the placement. A
+parent is created at an actor-and-request key. A parent edit uses a stable
+argument and verifies that the parent still exists.
+
+The browser groups the already-authorized leaf projection by its parent key. A
+move retains viewer state keyed by the leaf while replacing its placement token.
+Removing the parent detaches the leaf. Removing the leaf deletes its sparse
+viewer state. This form supports one parent level and a single nested
+application site per child binding.
+
 ### Locked child applications
 
 A source with keyed child applications records each kept output, resolved child

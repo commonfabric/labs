@@ -128,6 +128,37 @@ Topics declares the numeric tuple variant. The historical `/top/<number>`
 address still opens the archived discussion, with its existing viewer and writer
 controls.
 
+An optional `publicItemArchive(output, fields)` projects named fields from
+captured public metadata under an item output of the author's choice. The host
+reads the archive by workload and exact key after checking the current public
+record. A captured entry cannot make an absent row discoverable or create edit
+authority. The archive is operator-provisioned by the stopped snapshot fixture,
+with no mutation endpoint. The older Topics snapshot remains in its original
+table. The release catalog explicitly attaches the compatibility projection for
+today's Topics discussion and links separately from its authored archive
+mapping.
+
+### Converting historical archive storage
+
+Stop the owner of each database containing historical item archives and keep a
+pre-conversion backup and its matching restore journal. Run the host's stopped
+conversion before reopening the database:
+
+```sh
+commonfabric-row-server --migrate-item-archives /absolute/path/to/space.sqlite
+```
+
+The command takes the writer lock. One transaction preserves summary and detail
+bytes, keyed by workload and row identity, and removes the historical tables.
+The Topics activity index retains its captured timestamps and follows later
+summary updates. A repeated conversion reports zero rows copied. For older
+databases with empty historical archive tables, startup can proceed without
+conversion.
+
+A converted or newly imported archive uses format 6. Older hosts refuse to open
+it. A rollback uses the pre-conversion backup and its matching restore journal
+with the previous host, accounting for writes accepted since backup.
+
 ## Search a declared public projection
 
 An authored pattern can declare
@@ -522,8 +553,14 @@ Listing and handler input use the current actor's roster generation. Revoke and
 regrant clear the affected actor's preferences and send only that actor a
 directory update.
 
-The binding is pinned in the store. Independently installed public room programs
-can receive these references from a private startup catalog entry.
+A separate startup `personalRoomSource` binding names one issuer-owned relation
+per destination. Personal routes seek the `[actor, roomId]` row directly and
+recheck the stored issuer and key on each use, including downloads and events.
+Generic named URLs accept versioned personal room handles and shared room UUIDs.
+Existing personal FabriChat links also support their earlier UUID form.
+
+Both bindings are pinned in the store. Independently installed public room
+programs can receive these references from a private startup catalog entry.
 
 These contracts cover local rosters and user-owned room records. Creation of
 shared roster records still uses the existing room management endpoint. Outside
@@ -577,6 +614,15 @@ The descriptor marks each public composer verb with `acceptsAttachments`. The
 browser offers file selection on each form for that verb when the current view
 permits composing. Each form keeps its own selection until its submission
 succeeds or access ends.
+
+The verified descriptor exposes the projection source and metadata output to the
+shared renderer. Authored templates can place a room archive with
+`data-row-file-directory` and `data-row-file-list`, and per-row attachments with
+`data-row-files` bound to the row key. A row can offer a standalone upload with
+`data-row-file-upload` when its view projects the issuer. The renderer requires
+the authenticated writer to own that row in the latest authorized view. The
+server checks ownership and scope again on upload; preview, download, and
+archive requests also recheck current admission.
 
 FabriChat declares its existing send and reply mappings in the startup catalog.
 Its earlier receipts, membership flow, and attachment bytes carry forward. Local

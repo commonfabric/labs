@@ -16,7 +16,7 @@ const INCOMING: &str = "SELECT m.source_number,r.row_key,json_extract(r.body,'$.
             ON r.workload='topics' AND r.scope='' AND r.relation='topics'
             AND r.row_key=m.source_key
          WHERE m.target_number=?1
-           AND NOT EXISTS(SELECT 1 FROM public_topic_archive WHERE row_key=m.source_key)
+           AND NOT EXISTS(SELECT 1 FROM row_item_archive WHERE workload='topics' AND row_key=m.source_key)
          ORDER BY m.source_number,m.source_key LIMIT ?2";
 
 struct Mention<'a> {
@@ -111,7 +111,7 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     let mut query = tx.prepare(
         "SELECT row_key,body FROM rows
          WHERE workload='topics' AND scope='' AND relation='topics'
-           AND NOT EXISTS(SELECT 1 FROM public_topic_archive WHERE row_key=rows.row_key)",
+           AND NOT EXISTS(SELECT 1 FROM row_item_archive WHERE workload='topics' AND row_key=rows.row_key)",
     )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
@@ -213,7 +213,7 @@ pub(super) fn detail(db: &Connection, topic: &mut Value) -> Result<()> {
              ON r.workload='topics' AND r.scope='' AND r.relation='topics'
              AND r.row_key=printf('[%d]',m.target_number)
           WHERE m.source_key=?1
-            AND NOT EXISTS(SELECT 1 FROM public_topic_archive WHERE row_key=m.source_key)
+            AND NOT EXISTS(SELECT 1 FROM row_item_archive WHERE workload='topics' AND row_key=m.source_key)
           ORDER BY m.target_number LIMIT ?2"
     )?;
     let mut rows = targets.query(params![key, LINK_LIMIT + 1])?;
@@ -301,7 +301,7 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE rows(workload TEXT,scope TEXT,relation TEXT,row_key TEXT,body TEXT,
                                 PRIMARY KEY(workload,scope,relation,row_key));
-             CREATE TABLE public_topic_archive(row_key TEXT PRIMARY KEY);",
+             CREATE TABLE row_item_archive(workload TEXT NOT NULL,row_key TEXT NOT NULL,PRIMARY KEY(workload,row_key));",
         )
         .unwrap();
         let tx = db.transaction().unwrap();

@@ -65,6 +65,12 @@ export declare function publicRecordLookup(
 /** Enables selection and reload of a declared public record. */
 export declare function publicItemRoute(keyFormat: "key" | "number"): void;
 
+/** Selects captured public metadata for a checked point result. */
+export declare function publicItemArchive(
+  output: string,
+  fields: readonly string[],
+): void;
+
 /** Searches two text fields in a bounded public row view. */
 export declare function publicSearchLookup(
   window: string,
@@ -289,6 +295,14 @@ type ForwardedVerbs<Verbs, Owner extends string> = {
     ? Verb<Event & Record<Owner, string>>
     : never;
 };
+
+/** Selects kept public children for the current kept parent in an authored template. */
+export declare function keptChildren<Row>(
+  rows: readonly Row[],
+  parentKey: string,
+  parentField: keyof Row & string,
+  placementField: keyof Row & string,
+): readonly Row[];
 
 /** Applies a row-owned child at a keyed occurrence of a kept projection.
  * Use a local verb name or bind one or more handlers declared in the child module.

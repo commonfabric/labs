@@ -65,6 +65,7 @@ export type CompileResult =
     template?: TemplateNode[];
     publicReferenceLookup?: PublicReferenceLookup;
     publicItemRoute?: Lowering["publicItemRoute"];
+    publicItemArchive?: Lowering["publicItemArchive"];
     publicRecordLookup?: Lowering["publicRecordLookup"];
     publicSearchLookup?: Lowering["publicSearchLookup"];
     publicTextIndex?: Lowering["publicTextIndex"];
@@ -302,6 +303,9 @@ function checkPattern(
             ),
           },
         }
+        : {}),
+      ...(compiler.publicItemArchive
+        ? { publicItemArchive: compiler.publicItemArchive }
         : {}),
       ...(compiler.publicItemRoute
         ? { publicItemRoute: compiler.publicItemRoute }

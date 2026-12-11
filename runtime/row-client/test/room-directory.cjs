@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
-async function check(origin, { owner, outsider, id }) {
+async function check(origin, { owner, outsider, id, personal }) {
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_PATH,
     args: ["--use-mock-keychain", "--password-store=basic"],
@@ -34,6 +34,20 @@ async function check(origin, { owner, outsider, id }) {
       await admitted.getByRole("link", { name: "Shared collection" }).waitFor();
     }
 
+    await admitted.goto(directory);
+    await admitted.getByRole("link", { name: "Personal collection" }).click();
+    await admitted.getByText("Private cabinet data", { exact: true }).waitFor();
+    const privateDestination = new URL(
+      "/default/room-notebook/" + personal.replace(":", "-"),
+      origin,
+    ).href;
+    assert.equal(admitted.url(), privateDestination);
+    await refused.goto(privateDestination);
+    await refused.getByText("Unknown instance", { exact: true }).waitFor();
+    assert.equal(
+      await refused.getByText("Private cabinet data", { exact: true }).count(),
+      0,
+    );
     await refused.goto(directory);
     await refused.getByRole("heading", { name: "Cabinet directory" }).waitFor();
     assert.equal(

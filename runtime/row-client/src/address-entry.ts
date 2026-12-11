@@ -51,10 +51,11 @@ export function resolveAddress(url: URL, space: string): RowDestination {
   const workload = rowWorkloadId(pieceSlug);
   if (rowWorkloadSlug(workload) !== pieceSlug) throw new Error("Unknown view");
   if (!pieceMember) return { workload };
-  if (workload !== "fabrichat" && !isSharedRoom(roomInstance(pieceMember))) {
+  const instance = roomInstance(pieceMember);
+  if (workload !== "fabrichat" && !isDeclaredRoom(instance)) {
     throw new Error("Unknown view");
   }
-  return { workload, instance: roomInstance(pieceMember) };
+  return { workload, instance };
 }
 
 export function topicPath(spaceName: string, number: string): string {
@@ -65,8 +66,8 @@ export function topicBoardPath(spaceName: string): string {
   return appViewToUrlPath({ spaceName, pieceSlug: "topics" });
 }
 
-export function isSharedRoom(value: string): boolean {
-  return /^shared:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+export function isDeclaredRoom(value: string): boolean {
+  return /^(?:cfrow1:[0-9a-f]{64}|shared:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
     .test(value);
 }
 

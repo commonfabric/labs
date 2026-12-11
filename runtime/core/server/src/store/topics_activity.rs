@@ -51,6 +51,23 @@ fn archive_time(alias: &str) -> String {
     )
 }
 
+pub(super) fn install_archive_triggers(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS row_item_archive_topic_insert AFTER INSERT ON row_item_archive
+         WHEN NEW.workload='topics'
+         BEGIN
+           UPDATE row_topic_activity SET archive_at={archive_time} WHERE row_key=NEW.row_key;
+         END;
+         CREATE TRIGGER IF NOT EXISTS row_item_archive_topic_update AFTER UPDATE OF summary ON row_item_archive
+         WHEN NEW.workload='topics'
+         BEGIN
+           UPDATE row_topic_activity SET archive_at={archive_time} WHERE row_key=NEW.row_key;
+         END;",
+        archive_time = archive_time("NEW"),
+    ))?;
+    Ok(())
+}
+
 pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     window_pager::install(tx)?;
     tx.execute_batch(
@@ -100,22 +117,14 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
             "ALTER TABLE row_topic_activity ADD COLUMN comment_revision INTEGER NOT NULL DEFAULT 0;
              DROP TRIGGER IF EXISTS row_topic_archive_insert;
              DROP TRIGGER IF EXISTS row_topic_archive_update;
+             DROP TRIGGER IF EXISTS row_item_archive_topic_insert;
+             DROP TRIGGER IF EXISTS row_item_archive_topic_update;
              UPDATE row_topic_activity SET archive_at={archive_time}
-             FROM public_topic_archive AS a WHERE row_topic_activity.row_key=a.row_key;",
+             FROM row_item_archive AS a WHERE a.workload='topics' AND row_topic_activity.row_key=a.row_key;",
             archive_time = archive_time("a"),
         ))?;
     }
-    tx.execute_batch(&format!(
-        "CREATE TRIGGER IF NOT EXISTS row_topic_archive_insert AFTER INSERT ON public_topic_archive
-         BEGIN
-           UPDATE row_topic_activity SET archive_at={archive_time} WHERE row_key=NEW.row_key;
-         END;
-         CREATE TRIGGER IF NOT EXISTS row_topic_archive_update AFTER UPDATE OF summary ON public_topic_archive
-         BEGIN
-           UPDATE row_topic_activity SET archive_at={archive_time} WHERE row_key=NEW.row_key;
-         END;",
-        archive_time = archive_time("NEW"),
-    ))?;
+    install_archive_triggers(tx)?;
     if tx
         .query_row("SELECT 1 FROM row_topic_activity_init", [], |_| Ok(()))
         .optional()?
@@ -126,7 +135,7 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(&format!(
         "INSERT INTO row_topic_activity(row_key,number,archive_at)
            SELECT r.row_key,json_extract(r.body,'$.number'),{archive_time}
-           FROM rows AS r LEFT JOIN public_topic_archive AS a ON a.row_key=r.row_key
+           FROM rows AS r LEFT JOIN row_item_archive AS a ON a.workload='topics' AND a.row_key=r.row_key
            WHERE r.workload='topics' AND r.scope='' AND r.relation='topics';
          INSERT INTO row_topic_comment_order
            SELECT json_extract(body,'$.topicId'),json_extract(body,'$.postedAt'),row_key

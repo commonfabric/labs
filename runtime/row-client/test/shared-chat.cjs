@@ -112,7 +112,7 @@ async function run(origin) {
       "Thread placement is private, survives reload, and shares a single reply across both room views",
     );
 
-    const roomFiles = (page) => page.locator("[data-chat-file-directory]");
+    const roomFiles = (page) => page.locator("[data-row-file-directory]");
     const directories = [];
     for (const page of [owner, member]) {
       page.on("request", (request) => {

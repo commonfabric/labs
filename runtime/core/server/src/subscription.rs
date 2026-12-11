@@ -211,7 +211,7 @@ pub(crate) async fn subscribe(
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let watches = app.changes.watches.clone();
-    let (reply, watch, preference, consumer) = app
+    let (reply, watch, dependency, consumer) = app
         .db
         .with_view(query.clone(), token.clone(), {
             let query = query.clone();
@@ -225,15 +225,16 @@ pub(crate) async fn subscribe(
                 // The writer cannot change state between this read and registration.
                 let clock = db.uses_day_clock(&query.workload);
                 let watch = watches.register_scoped(scope, clock)?;
-                let preference = has_paging
-                    .then(|| {
-                        watches.register(Change {
-                            workload: query.workload.clone(),
-                            scope: actor.id.clone(),
-                        })
+                let source = if has_paging {
+                    Some(Change {
+                        workload: query.workload.clone(),
+                        scope: actor.id.clone(),
                     })
-                    .transpose()?;
-                Ok((turn.reply, watch, preference, consumer))
+                } else {
+                    db.personal_directory_change(&query.workload, actor, query.instance)?
+                };
+                let dependency = source.map(|source| watches.register(source)).transpose()?;
+                Ok((turn.reply, watch, dependency, consumer))
             }
         })
         .await?;
@@ -247,7 +248,7 @@ pub(crate) async fn subscribe(
     sender.try_send(snapshot).map_err(Failure::internal)?;
     tokio::spawn(async move {
         let _consumer = consumer;
-        deliver(app, watch, preference, query, token, (base, state), sender).await;
+        deliver(app, watch, dependency, query, token, (base, state), sender).await;
     });
     let stream = ReceiverStream::new(receiver)
         .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
@@ -459,25 +460,25 @@ async fn watch_item(
 async fn deliver(
     app: App,
     mut watch: Watch,
-    mut preference: Option<Watch>,
+    mut dependency: Option<Watch>,
     query: ViewQuery,
     token: Option<String>,
     (mut base, mut previous): (u64, Value),
     sender: mpsc::Sender<Value>,
 ) {
     let receiver = watch.receiver.as_mut().expect("registered scoped receiver");
-    let mut preference = preference
+    let mut dependency = dependency
         .as_mut()
         .and_then(|watch| watch.receiver.as_mut());
-    let tracks_preference = preference.is_some();
+    let tracks_dependency = dependency.is_some();
     loop {
-        let mut preference = preference.as_deref_mut();
+        let mut dependency = dependency.as_deref_mut();
         tokio::select! {
             _ = sender.closed() => return,
             changed = receiver.changed() => if changed.is_err() { return },
             changed = async {
-                if let Some(preference) = preference.as_mut() {
-                    preference.changed().await
+                if let Some(dependency) = dependency.as_mut() {
+                    dependency.changed().await
                 } else {
                     std::future::pending().await
                 }
@@ -487,8 +488,8 @@ async fn deliver(
             return;
         };
         receiver.borrow_and_update();
-        if let Some(preference) = preference {
-            preference.borrow_and_update();
+        if let Some(dependency) = dependency {
+            dependency.borrow_and_update();
         }
         let session = token.clone();
         let target = query.clone();
@@ -501,7 +502,7 @@ async fn deliver(
                     .reply)
             })?;
             let current = revision(&reply)?;
-            if current == base && !tracks_preference {
+            if current == base && !tracks_dependency {
                 return Ok((current, previous, Vec::new(), Value::Null));
             }
             let next = view_delta::visible_state(&reply);

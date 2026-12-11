@@ -302,9 +302,9 @@ export default pattern<Room, Output>((
           <h2>{view.room}</h2>
         </div>
         {view.hasFileDirectory && (
-          <details className="chat-file-directory" data-chat-file-directory="">
+          <details className="chat-file-directory" data-row-file-directory="">
             <summary>Files</summary>
-            <div data-chat-file-list="" />
+            <div data-row-file-list="" />
           </details>
         )}
         {view.hasMessages
@@ -373,7 +373,11 @@ export default pattern<Room, Output>((
                             )}
                           </div>
                         )}
-                      <div className="chat-files" />
+                      <div
+                        className="chat-files"
+                        data-row-files={thread.$key}
+                        data-row-file-upload={thread.editing}
+                      />
                       <div className="chat-reactions">
                         <details
                           name="room-reaction-picker"
@@ -529,7 +533,11 @@ export default pattern<Room, Output>((
                         )}
                       </div>
                     )}
-                  <div className="chat-files" />
+                  <div
+                    className="chat-files"
+                    data-row-files={reply.$key}
+                    data-row-file-upload={reply.editing}
+                  />
                   <div className="chat-reactions">
                     <details
                       name="room-reaction-picker"

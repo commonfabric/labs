@@ -231,6 +231,13 @@ def private_views(a, b):
         b_home.assert_fresh()
 
     with subscribe(a, "fabrichat", room) as private, subscribe(b, "fabrichat") as general:
+        a.event("home", "renameRoom", {"roomId": room, "title": "Renamed while open"})
+        label = read_frame(private.response)
+        assert label["kind"] == "snapshot" and label["revision"] == private.revision, label
+        assert label["actor"] == {"id": a.id, "role": "writer"}
+        private.state = {"view": label["view"]}
+        assert private.state["view"]["roomTitle"] == "Renamed while open"
+        private.assert_fresh()
         secret = {"text": "Synthetic private room message"}
         receipt = a.event("fabrichat", "send", secret, instance=room)
         private.delta(receipt["revision"])

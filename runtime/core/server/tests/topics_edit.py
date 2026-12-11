@@ -30,7 +30,7 @@ def archive_state(path):
 
     checksum = hashlib.sha256()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
-        rows = database.execute("SELECT row_key,summary,detail FROM public_topic_archive ORDER BY row_key")
+        rows = database.execute("SELECT row_key,summary,detail FROM row_item_archive WHERE workload='topics' ORDER BY row_key")
         count = 0
         for row in rows:
             checksum.update(json.dumps(row, ensure_ascii=False).encode())
@@ -54,7 +54,7 @@ def seed_archived(binary, database, directory):
             writer.event("topics", "renameTopic", {"topicId": "[1]", "title": "Refused"}, status=422)
     with closing(sqlite3.connect(database)) as connection, connection:
         archive = json.dumps({"authorName": "Archived author", "commentCount": 0})
-        connection.execute("INSERT INTO public_topic_archive VALUES(?,?,?)", ("[1]", archive, archive))
+        connection.execute("INSERT INTO row_item_archive VALUES('topics',?,?,?)", ("[1]", archive, archive))
     return writer, port
 
 
@@ -64,6 +64,7 @@ def check(binary, source=None):
         database = directory / "topics.sqlite"
         if source:
             copied(source, database)
+            subprocess.run([binary, "--migrate-item-archives", database], check=True)
             author, port = None, 0
         else:
             author, port = seed_archived(binary, database, directory)
@@ -85,9 +86,9 @@ def check(binary, source=None):
             with closing(sqlite3.connect(database)) as connection:
                 # Pick a captured row by its durable number, independent of board rank.
                 number, = connection.execute("""SELECT min(json_extract(rows.body,'$.number'))
-                    FROM public_topic_archive AS archive JOIN rows
+                    FROM row_item_archive AS archive JOIN rows
                     ON rows.workload='topics' AND rows.scope='' AND rows.relation='topics'
-                    AND rows.row_key=archive.row_key""").fetchone()
+                    AND rows.row_key=archive.row_key WHERE archive.workload='topics'""").fetchone()
             archived = detail(author, number)
             assert "archive" in archived and archived.get("canEdit") is not True
             author.event("topics", "renameTopic", {"topicId": archived["key"], "title": "Refused"}, status=422)

@@ -120,6 +120,8 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     title: string;
     body: string;
   } | undefined;
+  let itemRoute: "key" | "number" | undefined;
+  let itemArchive: { output: string; fields: string[] } | undefined;
   let recordLookup: { window: string; fields: string[] } | undefined;
   let textIndex: { relation: string; referenceField: string } | undefined;
   let mixedLayout:
@@ -200,6 +202,14 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     ) => {
       assert(searchLookup === undefined);
       searchLookup = { window, position, title, body };
+    },
+    publicItemRoute: (format: "key" | "number") => {
+      assert(itemRoute === undefined);
+      itemRoute = format;
+    },
+    publicItemArchive: (output: string, fields: string[]) => {
+      assert(itemArchive === undefined);
+      itemArchive = { output, fields };
     },
     publicRecordLookup: (window: string, fields: string[]) => {
       assert(recordLookup === undefined);
@@ -334,6 +344,8 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   return {
     referenceLookup,
     recordLookup,
+    itemRoute,
+    itemArchive,
     searchLookup,
     textIndex,
     mixedLayout,
@@ -403,6 +415,8 @@ async function check(fixture: Fixture) {
   assertEquals(reference.referenceLookup, compiled.publicReferenceLookup);
   assertEquals(reference.textIndex, compiled.publicTextIndex);
   assertEquals(reference.recordLookup, compiled.publicRecordLookup);
+  assertEquals(reference.itemRoute, compiled.publicItemRoute);
+  assertEquals(reference.itemArchive, compiled.publicItemArchive);
   assertEquals(reference.searchLookup, compiled.publicSearchLookup);
   assertEquals(reference.mixedLayout, compiled.mixedIssuerStorage);
   const snapshot: Snapshot = {};

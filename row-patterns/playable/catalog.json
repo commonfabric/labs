@@ -164,6 +164,7 @@
   },
   {
     "id": "topics",
+    "itemDetailAddon": "topics-discussion-v1",
     "title": "Topics",
     "private": false,
     "predict": false,
@@ -196,6 +197,12 @@
   },
   {
     "id": "home",
+    "personalRoomSource": {
+      "destination": "fabrichat",
+      "relation": "privateRooms",
+      "idField": "id",
+      "titleField": "title"
+    },
     "roomDirectory": {
       "destination": "fabrichat",
       "relation": "rooms",

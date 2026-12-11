@@ -213,6 +213,7 @@ struct Validator<'a> {
     text_form: Option<&'a str>,
     record: Option<&'a Map<String, Value>>,
     children: BTreeMap<String, ChildBinding>,
+    root_collection: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +226,16 @@ pub(crate) struct ChildBinding {
     pub(crate) owner: String,
     pub(crate) filter: Map<String, Value>,
     pub(crate) state: Option<ChildState>,
+    pub(crate) parent: Option<ChildParent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChildParent {
+    pub(crate) collection: String,
+    pub(crate) table: String,
+    pub(crate) filter: Map<String, Value>,
+    pub(crate) field: String,
+    pub(crate) placement: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +288,7 @@ impl ChildBinding {
             && self.owner == prior.owner
             && self.filter == prior.filter
             && self.state == prior.state
+            && self.parent == prior.parent
     }
 }
 
@@ -357,6 +369,131 @@ fn keyed_projection(value: &Value) -> bool {
     }
 }
 
+fn placement_writes(steps: &Value, table: &str, field: &str, placement: &str) -> bool {
+    steps.as_array().into_iter().flatten().all(|step| {
+        if step["op"] == "if" {
+            return placement_writes(&step["then"], table, field, placement)
+                && placement_writes(&step["else"], table, field, placement);
+        }
+        if step["op"] != "put" || step["table"] != table {
+            return true;
+        }
+        let fields = &step["fields"];
+        match (fields.get(field), fields.get(placement)) {
+            (None, None) => true,
+            (Some(_), Some(site)) => site == &serde_json::json!({"$":"eventId"}),
+            _ => false,
+        }
+    })
+}
+
+// A parent can only be created at a fresh request-derived key. Updates use
+// a stable event argument and must first prove that the parent still exists.
+fn parent_lifetime(steps: &Value, table: &str) -> bool {
+    let mut written = false;
+    let mut existing = Vec::new();
+    for step in steps.as_array().into_iter().flatten() {
+        if step["op"] == "if"
+            && (states_written(&step["then"], table) || states_written(&step["else"], table))
+        {
+            return false;
+        }
+        let key = &step["key"];
+        if step["op"] == "require"
+            && step.get("when").is_none()
+            && step["test"]["$"] == "exists"
+            && step["test"]["table"] == table
+            && step["test"]["key"]["$"] == "arg"
+        {
+            existing.push(&step["test"]["key"]);
+        }
+        if step["table"] == table && matches!(step["op"].as_str(), Some("put" | "delete")) {
+            if written
+                || step["op"] == "put"
+                    && !existing.contains(&key)
+                    && *key
+                        != serde_json::json!({"$":"key","parts":[{"$":"actor"},{"$":"eventId"}]})
+            {
+                return false;
+            }
+            written = true;
+        }
+    }
+    true
+}
+
+fn parent_binding(
+    plan: &Value,
+    parent: &str,
+    collection: &str,
+    node: &Value,
+) -> Result<ChildParent> {
+    let field = node["parentField"]
+        .as_str()
+        .filter(|name| safe_name(name))
+        .ok_or_else(invalid)?;
+    let placement = node["placementField"]
+        .as_str()
+        .filter(|name| safe_name(name) && *name != field)
+        .ok_or_else(invalid)?;
+    let projection = &plan["view"][parent];
+    let table = projection["table"]
+        .as_str()
+        .filter(|name| safe_name(name))
+        .ok_or_else(invalid)?;
+    let leaf = &plan["view"][collection];
+    let leaf_table = leaf["table"]
+        .as_str()
+        .filter(|name| safe_name(name))
+        .ok_or_else(invalid)?;
+    let fields = &plan["tables"][leaf_table]["fields"];
+    if parent == collection
+        || table == leaf_table
+        || projection["$"] != "rows"
+        || !projection
+            .as_object()
+            .is_some_and(|row| only(row, &["$", "table", "project", "sort", "where"]))
+        || !keyed_projection(projection)
+        || plan["tables"][table]["read"] != "all"
+        || fields[field] != "string"
+        || fields[placement] != "string"
+        || !leaf["project"].as_array().is_some_and(|project| {
+            project.iter().any(|column| column == field)
+                && project.iter().any(|column| column == placement)
+        })
+        || plan["initial"].get(leaf_table).is_some()
+        || plan["initial"].get(table).is_some()
+        || !plan["events"].as_object().is_some_and(|verbs| {
+            verbs.values().all(|steps| {
+                parent_lifetime(steps, table)
+                    && placement_writes(steps, leaf_table, field, placement)
+            })
+        })
+    {
+        return Err(invalid());
+    }
+    let filter = match projection.get("where") {
+        None => Map::new(),
+        Some(value) => value
+            .as_object()
+            .filter(|fields| {
+                fields.iter().all(|(name, value)| {
+                    safe_name(name)
+                        && primitive_field(value, &plan["tables"][table]["fields"][name])
+                })
+            })
+            .ok_or_else(invalid)?
+            .clone(),
+    };
+    Ok(ChildParent {
+        collection: parent.into(),
+        table: table.into(),
+        filter,
+        field: field.into(),
+        placement: placement.into(),
+    })
+}
+
 fn child_binding(
     plan: &Value,
     display: &Value,
@@ -364,6 +501,7 @@ fn child_binding(
     child: &Value,
     verb: &str,
     siblings: &[&str],
+    parent: Option<ChildParent>,
 ) -> Result<ChildBinding> {
     let info = child.as_object().ok_or_else(invalid)?;
     let identifier = |key| {
@@ -478,6 +616,9 @@ fn child_binding(
     } else {
         key.clone()
     };
+    if parent.is_some() && (!per_user || site_path.is_none()) {
+        return Err(invalid());
+    }
     let expected_read = if per_user { "all" } else { "issuer" };
     let signature = display["verbs"][verb]["args"]
         .as_object()
@@ -573,6 +714,7 @@ fn child_binding(
         owner: owner.into(),
         filter,
         state,
+        parent,
     })
 }
 
@@ -857,11 +999,35 @@ impl<'a> Validator<'a> {
             return Ok(());
         }
         if let Some(rows) = object.get("rows") {
-            if row_depth >= if self.presentation.is_some() { 3 } else { 1 }
-                || !only(object, &["rows", "order", "textKey", "key", "item"])
-                || node["key"] != "$key"
-                || slot(rows).is_none()
-            {
+            let nested = node.get("parentField").is_some() || node.get("placementField").is_some();
+            let collection = if nested {
+                rows["root"].as_str()
+            } else {
+                slot(rows)
+            }
+            .ok_or_else(invalid)?;
+            let parent = if nested {
+                if row_depth != 1
+                    || self.presentation.is_some()
+                    || !only(
+                        object,
+                        &["rows", "parentField", "placementField", "key", "item"],
+                    )
+                    || node["item"].get("child").is_none()
+                {
+                    return Err(invalid());
+                }
+                let root = self.root_collection.ok_or_else(invalid)?;
+                Some(parent_binding(self.plan, root, collection, node)?)
+            } else {
+                if row_depth >= if self.presentation.is_some() { 3 } else { 1 }
+                    || !only(object, &["rows", "order", "textKey", "key", "item"])
+                {
+                    return Err(invalid());
+                }
+                None
+            };
+            if node["key"] != "$key" {
                 return Err(invalid());
             }
             self.value(rows, depth, row, false)?;
@@ -893,7 +1059,7 @@ impl<'a> Validator<'a> {
                 self.value(order, depth, false, false)?;
             }
             if let Some(child) = node["item"].get("child") {
-                if row
+                if row && !nested
                     || self.presentation.is_some()
                     || !node["item"]
                         .as_object()
@@ -913,10 +1079,11 @@ impl<'a> Validator<'a> {
                     let binding = child_binding(
                         self.plan,
                         self.display,
-                        slot(rows).ok_or_else(invalid)?,
+                        collection,
                         child,
                         verb,
                         &verbs,
+                        parent.clone(),
                     )?;
                     if self.children.insert((*verb).into(), binding).is_some() {
                         return Err(invalid());
@@ -925,7 +1092,13 @@ impl<'a> Validator<'a> {
                 let content = node["item"].get("item").ok_or_else(invalid)?;
                 return self.node(content, depth + 1, row_depth + 1);
             }
-            return self.node(&node["item"], depth + 1, row_depth + 1);
+            let prior = self.root_collection;
+            if !row {
+                self.root_collection = Some(collection);
+            }
+            let result = self.node(&node["item"], depth + 1, row_depth + 1);
+            self.root_collection = prior;
+            return result;
         }
         if let Some(test) = object.get("test") {
             if !only(object, &["test", "yes", "no"]) {
@@ -1169,6 +1342,7 @@ pub(crate) fn check_display(
         text_form: None,
         record: None,
         children: BTreeMap::new(),
+        root_collection: None,
     };
     validator.list(template, 0, 0)?;
     check_child_placement(template, &validator.children, None)?;

@@ -74,10 +74,15 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
             verbs.push(verb);
         }
     }
+    let mut template = program.display["template"].clone();
+    program.bridge_retained_file_controls(&mut template);
     let mut descriptor = json!({
         "id":id,"title":title(id,program),"digest":program.digest,
-        "verbs":verbs,"template":program.display["template"]
+        "verbs":verbs,"template":template
     });
+    if let Some(binding) = program.file_controls() {
+        descriptor["fileControls"] = binding;
+    }
     if let Some(format) = program.item_key {
         descriptor["itemRoute"] = json!(format);
     }

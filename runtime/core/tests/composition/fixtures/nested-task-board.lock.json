@@ -1,0 +1,216 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/nested-task-board",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "05d9cf50a0024dd98e2b4212d083437968f031ad04c40b3d5f1e832489104ce0",
+      "name": "boards",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "92faba29b7f1866ccf8ce4c2a5f9b7d9ab39a954bcdc08888d083a4811d6fd84",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "8c9ff044ad89e2ba2a9cd6a796cc8c62cef1353cc9207be70e911a917e84d8f0",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "689c8c69d215a4ce9b91008712de7c508a21fb18597f6c8c59c64487c0d9d57c",
+      "name": "progress",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "3ac66dfc1d267c45ab0448ed0e76877e553086e7dda98a1450946038ce564ca8",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "4d7c57e11dfb3761d35f1966939ce0a8e40683fdd279597c1e5847324a2087b9",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "bb5401949a9c41db6820b2465022855759f9b6393d3b773eaf62a08d702df7a8",
+          "name": "ownerId",
+          "storage": "ownerId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "2f33da941c442f54409bf7ac38c27622a9a6abbf29cfe1ff912ae1c865bda362",
+      "name": "tasks",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "306c518b114c0cfd5ea40e9ba6b21e5fa515de7a8baeadc01695036371250500",
+          "name": "board",
+          "storage": "board",
+          "type": "string"
+        },
+        {
+          "id": "74b2bc45e660acc4bfba31b4884cb7f1c0cf60c49cd5d379c4bc7625c9183d8a",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "48f43703e8de2f23049e014661dd137cbd7c4afe56c5ab7efdaa277f336b2fee",
+          "name": "placement",
+          "storage": "placement",
+          "type": "string"
+        },
+        {
+          "id": "8297a0a2017b0cf66762d4d004c6a39c0d74d2d06672452260c76baa35169573",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "d6d2ed9cc97e9595ff8843f19229776caa1811defde8cdca75af80ab20851278",
+      "path": [
+        "output",
+        "sections"
+      ]
+    },
+    {
+      "id": "1832dc18def95a7ffb734044b24c2bf9952e15c42b1507bb3e63ddc73003ec9b",
+      "path": [
+        "output",
+        "shown"
+      ]
+    },
+    {
+      "id": "35f54f43bebd91dab586e015a72c6579d3025f71b2f670e2288af4a666094410",
+      "path": [
+        "verb",
+        "addBoard"
+      ]
+    },
+    {
+      "id": "93950600c7372e0c6fcb80696adf9b547533155f6971dcfe7c022147fdf70728",
+      "path": [
+        "verb",
+        "addTask"
+      ]
+    },
+    {
+      "id": "fee9158c38e264f65badd27d84f139126eab845fa6ce19eb37047cafe621fc31",
+      "path": [
+        "verb",
+        "clear"
+      ]
+    },
+    {
+      "id": "614d78c6419b25523c6b157271b26184a835d6794d161c0cfbcef4cd0547b9a8",
+      "path": [
+        "verb",
+        "complete"
+      ]
+    },
+    {
+      "id": "6d024dfd264d5451904cf713a289cc840b016ae1499e2b87fe1b574c21e42732",
+      "path": [
+        "verb",
+        "moveTask"
+      ]
+    },
+    {
+      "id": "fff716812961f867ccfb24c3ccc94c91a6b0ba88d9239a698eccceb41fe03610",
+      "path": [
+        "verb",
+        "removeBoard"
+      ]
+    },
+    {
+      "id": "06d6e5f66058119f88ef108f1bf530bc738687d47695f23340eb7aaca6372bb9",
+      "path": [
+        "verb",
+        "removeTask"
+      ]
+    },
+    {
+      "id": "de3dd41b5c690a6626c41fa5ed267f002f5bf6c77d8217eedbe83c91fd5e8092",
+      "path": [
+        "verb",
+        "renameBoard"
+      ]
+    },
+    {
+      "id": "ef2541f72d184a106a3dcb63169b2e9770b9dd13a70610683cec61b779476659",
+      "path": [
+        "write",
+        "addBoard",
+        "boards"
+      ]
+    },
+    {
+      "id": "e5a49d86dcb0a7cac033436554a47a712bbd2f59aaa5b35f93e8de163e2b595b",
+      "path": [
+        "write",
+        "addTask",
+        "tasks"
+      ]
+    },
+    {
+      "id": "3a4927dc13309aee581df24780ac9edda9462689fc3826bad770726209b7652d",
+      "path": [
+        "write",
+        "clear",
+        "progress"
+      ]
+    },
+    {
+      "id": "a68b8aed398df09c54987424b0da0537f7a5e377c4e57b872cab0ac2ec454b0c",
+      "path": [
+        "write",
+        "complete",
+        "progress"
+      ]
+    },
+    {
+      "id": "59c468501af27b10a40abf90b43e004271ecde1c19eec17c819a20301ef7be25",
+      "path": [
+        "write",
+        "moveTask",
+        "tasks"
+      ]
+    },
+    {
+      "id": "c893954f79d6824af73b199a9c2456506c3a9bb71097a555463471b78bf62836",
+      "path": [
+        "write",
+        "renameBoard",
+        "boards"
+      ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "fd397a6af8cf3615e653851465ea52f03a0b943166bc23763ee308aed1e719bd",
+      "path": [
+        "shown",
+        "nested-task-card.child.tsx",
+        "Card"
+      ],
+      "site": "Card"
+    }
+  ]
+}

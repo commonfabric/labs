@@ -141,7 +141,9 @@ function itemRoutes(active, request, changed) {
     } catch (error) {
       if (current()) {
         pending = undefined;
-        publish({ error: error.message });
+        publish({
+          error: error.status === 404 ? "Unknown item" : error.message,
+        });
       }
     }
   }
@@ -359,7 +361,7 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
       state.retainStale = undefined;
     }
     state.prediction = prediction;
-    if (isCurrent(name, room) || (name === "home" && instance)) render();
+    if (isCurrent(name, room)) render();
   }
 }
 
@@ -378,11 +380,6 @@ async function refresh(name, room, expectedSubscription) {
       Boolean(expectedSubscription),
     );
   }
-}
-
-function readRoomLabel() {
-  // The room read has its own authorization and remains usable without a label.
-  refresh("home").catch(() => {});
 }
 
 function clearView(state) {
@@ -537,9 +534,7 @@ function openLegacy(current) {
   };
   events.onmessage = ({ data }) => {
     if (subscription !== current) return;
-    if (data === "*" || data === name) {
-      void read();
-    } else if (data === "home" && room) readRoomLabel();
+    if (room || data === "*" || data === name) void read();
   };
   events.onerror = () => {
     if (subscription === current) disconnected(name, room, "Reconnecting…");
@@ -793,13 +788,7 @@ function showRetry(state) {
 }
 
 function roomLabel(view) {
-  return instance
-    ? view.roomTitle ?? record("home").view?.privateRooms?.find(({ $key }) =>
-      $key === instance
-    )
-      ?.title ??
-      "Private room"
-    : "General";
+  return instance ? view.roomTitle ?? "Private room" : "General";
 }
 
 const items = itemRoutes(() => itemScope, request, render);
@@ -1138,7 +1127,7 @@ function linkCanonicalDestinations() {
     if (!validPatternId(target)) continue;
     const room = new URLSearchParams(search).get("instance");
     const legacy = workload === "home" && target === "fabrichat";
-    if (!(legacy || room && addressModule.isSharedRoom(room))) continue;
+    if (!(legacy || room && addressModule.isDeclaredRoom(room))) continue;
     link.href = addressModule.roomPath(addressSpace, target, room ?? undefined);
     link.onclick = followPath;
   }
@@ -1182,9 +1171,12 @@ function render() {
     : itemError === "Item unavailable."
     ? "Topic unavailable"
     : itemError;
+  const fileControls = installed?.descriptor.fileControls;
   const context = {
     saving,
     fresh: state.fresh,
+    filesAvailable: fileControls &&
+      Array.isArray(state.view[fileControls.output]),
     room,
     instance,
     actor: actor?.id,
@@ -1254,13 +1246,18 @@ function render() {
       "#" + workload,
     );
   }
-  installed.chatFiles?.(content, view, {
-    instance,
-    editor: chatEditor,
-    actor: actor?.id,
-    canWrite: state.fresh && context.canWrite,
-    fresh: state.fresh,
-  });
+  installed.renderFiles?.(
+    content,
+    state.view,
+    fileControls,
+    {
+      workload,
+      instance,
+      actor: actor?.id,
+      canWrite: state.fresh && context.canWrite,
+      fresh: state.fresh,
+    },
+  );
   linkCanonicalDestinations();
   content.dataset.template = Array.isArray(installed.descriptor.template)
     ? "authored"
@@ -1475,11 +1472,16 @@ async function prepareRenderer(name, display, current) {
   if (installed?.key === rendererKey) return;
   const wrapper = display.template?.[0];
   let presentation;
-  let chatFiles;
+  let renderFiles;
   let bindComposer;
-  if (display.verbs.some((verb) => verb.acceptsAttachments === true)) {
+  if (
+    display.fileControls ||
+    display.verbs.some((verb) => verb.acceptsAttachments === true)
+  ) {
     // deno-lint-ignore cf-imports/no-inline-module-import -- Only checked attachment verbs need file selection.
-    ({ bindComposer } = await import("./src/render/attachments.js"));
+    ({ bindComposer, renderFiles } = await import(
+      "./src/render/attachments.js"
+    ));
     if (!current()) return;
   }
   if (wrapper?.presentation) {
@@ -1494,9 +1496,6 @@ async function prepareRenderer(name, display, current) {
     );
     if (!current()) return;
     presentation = adapters.authoredModels[name];
-    if (name === "fabrichat") {
-      chatFiles = adapters.renderChatFiles;
-    }
   }
   if (display.presentationStyle === name) {
     document.body.dataset.presentationStyle = name;
@@ -1511,7 +1510,7 @@ async function prepareRenderer(name, display, current) {
     renderItemDetail,
     key: rendererKey,
     presentation,
-    chatFiles,
+    renderFiles: display.fileControls ? renderFiles : undefined,
     bindComposer,
   };
   clearTemplate();

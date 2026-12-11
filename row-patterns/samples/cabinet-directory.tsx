@@ -13,6 +13,7 @@ import {
   compareText,
   compositeKey,
   type LocalRelation,
+  requestId,
   require,
   rowKey,
   template,
@@ -30,10 +31,16 @@ interface Pin extends Statement {
   cabinet: string;
 }
 
+interface PersonalCabinet extends Statement {
+  token: string;
+  caption: string;
+}
+
 interface Index {
   admitted: PerSpace<LocalRelation<Cabinet, "owner">>;
   pointer: PerUser<Writable<Link | null>>;
   pins: PerUser<LocalRelation<Pin, "issuer", "issuer">>;
+  owned: PerUser<LocalRelation<PersonalCabinet, "issuer", "issuer">>;
 }
 
 interface Card {
@@ -45,6 +52,10 @@ interface Output {
   supplied: Card[];
   focused: string | null;
   saved: Card[];
+  personal: Card[];
+  establish: Verb<Cabinet>;
+  relabel: Verb<{ cabinet: string; title: string }>;
+  retire: Verb<Link>;
   choose: Verb<Link>;
   remember: Verb<Link>;
   [UI]: unknown;
@@ -66,7 +77,35 @@ const remember = handler<Link, Pick<Index, "admitted" | "pins">>(
   },
 );
 
-export default pattern<Index, Output>(({ admitted, pointer, pins }) => ({
+const establish = handler<Cabinet, Pick<Index, "owned">>(
+  (event, { owned }, { issuer }) => {
+    const caption = event.title.trim();
+    require(caption !== "");
+    owned.putKey(compositeKey(issuer, requestId()), {
+      token: requestId(),
+      caption: caption,
+    });
+  },
+);
+
+const relabel = handler<
+  { cabinet: string; title: string },
+  Pick<Index, "owned">
+>(
+  (event, { owned }, { issuer }) => {
+    const key = compositeKey(issuer, event.cabinet);
+    require(owned.hasKey(key));
+    owned.putKey(key, { token: event.cabinet, caption: event.title });
+  },
+);
+
+const retire = handler<Link, Pick<Index, "owned">>(
+  (event, { owned }, { issuer }) => {
+    owned.deleteKey(compositeKey(issuer, event.cabinet));
+  },
+);
+
+export default pattern<Index, Output>(({ admitted, pointer, pins, owned }) => ({
   supplied: admitted.toSorted(compareRowKeys).map((row) => ({
     $key: rowKey(row),
     title: row.title,
@@ -76,10 +115,17 @@ export default pattern<Index, Output>(({ admitted, pointer, pins }) => ({
     $key: row.cabinet,
     title: admitted.field(row.cabinet, "title")!,
   })).toSorted((left, right) => compareText(left.$key, right.$key)),
+  personal: owned.toSorted(compareRowKeys).map((row) => ({
+    $key: row.token,
+    title: row.caption,
+  })),
+  establish: establish({ owned }),
+  relabel: relabel({ owned }),
+  retire: retire({ owned }),
   choose: choose({ admitted, pointer }),
   remember: remember({ admitted, pins }),
   [UI]: template((
-    view: Pick<Output, "supplied">,
+    view: Pick<Output, "supplied" | "personal">,
     verbs: Pick<Output, "choose" | "remember">,
   ) => (
     <section aria-label="Cabinet directory">
@@ -100,6 +146,13 @@ export default pattern<Index, Output>(({ admitted, pointer, pins }) => ({
             >
               Remember {card.title}
             </button>
+          </article>
+        ))}
+      </div>
+      <div>
+        {view.personal.map((card) => (
+          <article key={card.$key}>
+            <a href={"#room-notebook?instance=" + card.$key}>{card.title}</a>
           </article>
         ))}
       </div>

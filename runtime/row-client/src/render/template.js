@@ -663,6 +663,7 @@ function compileText(template) {
 
 function compileList(template) {
   const mountItem = compile(template.item);
+  const byParent = new WeakMap();
   return (parent, before, initial, host) => {
     const start = parent.ownerDocument.createComment("");
     const end = parent.ownerDocument.createComment("");
@@ -672,6 +673,21 @@ function compileList(template) {
     const identity = (row) => row[template.key ?? "key"];
     function update(scope) {
       let rows = read(template.rows, scope) ?? [];
+      if (template.parentField) {
+        if (!Array.isArray(rows)) rows = [];
+        let groups = byParent.get(rows);
+        if (!groups) {
+          groups = new Map();
+          for (const row of rows) {
+            const key = own(row, template.parentField);
+            if (typeof key !== "string") continue;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(row);
+          }
+          byParent.set(rows, groups);
+        }
+        rows = groups.get(own(scope, "$key")) ?? [];
+      }
       if (template.textKey) {
         const occurrences = new Map();
         rows = (Array.isArray(rows) ? rows : []).flatMap((row) => {

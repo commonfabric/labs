@@ -1,7 +1,7 @@
 //! Topics compatibility projections for the board and archived discussions.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{Failure, Result};
 
@@ -57,11 +57,6 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
         }
     }
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS public_topic_archive(
-           row_key TEXT PRIMARY KEY, summary TEXT NOT NULL, detail TEXT NOT NULL
-         ) WITHOUT ROWID;",
-    )?;
     if topics_activity::supported(program) {
         topics_activity::install(&tx)?;
     }
@@ -157,7 +152,9 @@ fn projection(key: &str, row: &Value) -> Result<Value> {
 
 pub(super) fn is_archived(connection: &Connection, key: &str) -> Result<bool> {
     Ok(connection
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM public_topic_archive WHERE row_key=?1)")?
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM row_item_archive WHERE workload='topics' AND row_key=?1)",
+        )?
         .query_row([key], |row| row.get(0))?)
 }
 
@@ -182,36 +179,63 @@ pub(super) fn detail(
                     error
                 }
             })?;
-        (Value::Object(saved.source), Value::Object(saved.projection))
+        (saved.source, Value::Object(saved.projection))
     } else {
         // Retained artifacts already supported this detail route.
         if installed_revision(connection, program)?.is_none() {
             return Err(Failure::new(404, "Unknown topic"));
         }
         let row = super::row_storage::seek(connection, "topics", "", "topics", key)?
-            .map(Value::Object)
             .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
-        let topic = projection(key, &row)?;
+        let topic = projection(key, &Value::Object(row.clone()))?;
         (row, topic)
     };
     let archived: Option<String> = connection
-        .prepare_cached("SELECT detail FROM public_topic_archive WHERE row_key=?1")?
+        .prepare_cached(
+            "SELECT detail FROM row_item_archive WHERE workload='topics' AND row_key=?1",
+        )?
         .query_row([key], |r| r.get(0))
         .optional()?;
+    let is_archived = archived.is_some();
     if let Some(archived) = archived {
         topic["archive"] = serde_json::from_str(&archived)?;
-    } else if matches!(
-        program.digest.as_str(),
-        topics_activity::TOPICS_V5 | topics_activity::TOPICS_V6
-    ) {
-        let own = row["issuer"].as_str() == Some(actor.id.as_str());
+    }
+    enrich_detail(
+        connection,
+        program,
+        key,
+        actor,
+        &row,
+        is_archived,
+        &mut topic,
+    )?;
+    let stamp = super::hash(topic.to_string().as_bytes());
+    Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
+}
+
+pub(super) fn enrich_detail(
+    connection: &Connection,
+    program: &Program,
+    key: &str,
+    actor: &crate::session_role::Session,
+    row: &Map<String, Value>,
+    is_archived: bool,
+    topic: &mut Value,
+) -> Result<()> {
+    if !is_archived
+        && matches!(
+            program.digest.as_str(),
+            topics_activity::TOPICS_V5 | topics_activity::TOPICS_V6
+        )
+    {
+        let own = row.get("issuer").and_then(Value::as_str) == Some(actor.id.as_str());
         topic["authorship"] = json!(if own { "you" } else { "a local member" });
         topic["canEdit"] = json!(own && actor.role == crate::session_role::Role::Writer);
     }
     if topics_activity::supported(program) {
         topic["discussion"] = topics_activity::discussion(connection, program, key)?;
     }
-    topics_mentions::detail(connection, &mut topic)?;
+    topics_mentions::detail(connection, topic)?;
     if super::topics_links::supported(program) {
         topic["webLinks"] = super::topics_links::detail(
             connection,
@@ -219,8 +243,7 @@ pub(super) fn detail(
             actor.role == crate::session_role::Role::Writer,
         )?;
     }
-    let stamp = super::hash(topic.to_string().as_bytes());
-    Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
+    Ok(())
 }
 
 /// Join captured public metadata only to rows already admitted to this viewer.
@@ -233,7 +256,7 @@ fn archive_summaries(connection: &Connection, topics: &mut [Value], key: &str) -
         return Ok(());
     }
     let mut select = connection.prepare_cached(
-        "SELECT row_key,summary FROM public_topic_archive WHERE row_key IN (SELECT value FROM json_each(?1))"
+        "SELECT row_key,summary FROM row_item_archive WHERE workload='topics' AND summary IS NOT NULL AND row_key IN (SELECT value FROM json_each(?1))"
     )?;
     let mut summaries = std::collections::BTreeMap::new();
     let mut rows = select.query([serde_json::to_string(&keys)?])?;

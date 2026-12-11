@@ -45,7 +45,7 @@ def check(binary):
         }
         with closing(sqlite3.connect(database)) as connection, connection:
             connection.execute(
-                "INSERT INTO public_topic_archive VALUES (?, ?, ?)",
+                "INSERT INTO row_item_archive VALUES ('topics', ?, ?, ?)",
                 ("[1]", json.dumps(summary), json.dumps(detail)),
             )
         with running_server(binary, database, port):

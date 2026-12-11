@@ -38,9 +38,9 @@ D CI builds both engines and compares their serialized results on the ABI corpus
 P Lunch Poll and Library Priorities declare their mixed-type issuer columns. FabriChat and Gallery Labels declare a public text index. An operator can convert one populated public relation while its server is stopped. In a 10,001-row rehearsal, IDs, views and exact receipts survived. Protected layouts and online conversion remain open.
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
-P Bounded reads load images off the writer thread. The 8 MiB pressure gate drains managed readers before the next writer turn. In a paired 10,000-commit local run it reduced the peak from 359 MB to 8.43 MB. With 100,000 unpaced commits and two readers, the measured peak was 8.44 MB and all 100,000 receipts survived. Stable-media qualification remains open.
+P Bounded reads load images off the writer thread. The 8 MiB pressure gate drains managed readers before the next writer turn. In a paired 10,000-commit local run it reduced the peak from 359 MB to 8.43 MB. With 100,000 unpaced commits and two readers, the measured peak was 8.44 MB and all 100,000 receipts survived. A separate exact Build 34 test at 10,000 rows saw live malloc fall from about 40.22 MB to 11.47 MB in both typed and JSON stores after park, while RSS stayed elevated. Per-space arena accounting and stable-media qualification remain open.
 D A real SQLite reopen preserves the dictionary, policy, grant and revocation decisions. A process-exit test verifies a first labeled row and its evidence commit together.
-P Named spaces park and wake. Bounded cold reads cover selected workloads.
+P Named spaces park and wake. In a separate Build 34 run the OS saw descriptors close and the writer lock release after two managed readers disconnected. A standalone indexed query returned 50 rows at 100, 1,000 and 10,000 rows. Exact host wake page counts remain open.
 P Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.
 P Batch, wake and storage measurements cover selected loads.
 """,
@@ -68,14 +68,14 @@ P A served authored nearest query was tested with 100,000 visible and 100,000 hi
 P Kept rows have stable keys and grouped reads; the complete collection contract remains open.
 """,
     "m5": """
-P A child reads its default without allocating a row. Saved state follows the owner through reorder, filter and restart, and is removed on owner deletion.
+P A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.
 P The operator can link a child from a separately compiled, installed provider by digest and field IDs. General input bindings remain open.
 D An item keeps its bound action across reordering and refuses another actor.
 P Two people can give a shared row different private child state. A private write leaves the other viewer’s revision unchanged.
 P Bound row keys and issuer-scoped effects retain provenance in selected rewrites.
 P The child verb can write to an authorized row; general writes through references remain open.
 P FabriChat has indexed roots and bounded reply reads; full performance qualification remains open.
-P Home has compiled profiles and room selection. Home and Cabinet Directory declare how to list, select and favorite admitted rooms. Revocation and leave retire the member’s selection and favorite.
+P Home has compiled profiles and room selection. Home and Cabinet Directory declare how to list, select and favorite admitted rooms. Revocation and leave retire the member’s selection and favorite. A checked personal room binding keeps the existing link and propagates an in-room rename. Retiring the source row closes the stream.
 """,
     "m6": """
 P Multi-space isolation, replay and revocation have local tests.
@@ -86,7 +86,7 @@ P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73�
 P Matched storage trials exist; Gate A still needs the complete figures.
 """,
     "m7": """
-D The compiler harness compares trusted TypeScript fixtures with native and Wasm.
+D The compiler harness compares trusted TypeScript fixtures with native and Wasm. The plain lane compares the declared item route and archived field selection with the compiled artifact.
 P A child application has a permanent lock identity. An explicit rename preserves installed handles and sparse state across restart. Ambiguous sites are refused.
 P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
 P Checked handlers lower to mutations and selected effects.
@@ -99,10 +99,10 @@ P Four workloads compile from source; full census and target qualification remai
     "m8": """
 P Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.
 D The template renderer mounts keyed controls and read-only text rows from authorized views. Duplicate roster names retain separate occurrences without exposing identifiers.
-P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
+P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens. FabriChat and Photo Notebook share checked row-file controls. The notebook fixture covers upload ownership, image preview, downloads and revocation.
 P Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Only a writer on the approved public Lunch display can keep a read-only view after disconnect. Other screens clear. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
-X M8.6 is waiting for CFC rulings on session-key gesture evidence and the browser render boundary. The row spec defines the reviewed-action protocol. Ordinary Chat sends and replies lack the original trusted UI guard. An isolated trial was withheld. Verified message authorship and guest policy remain open.
+P CFC §3.8 defines trusted UI. Module 09 specifies the reviewed-action protocol, including the server’s canonical disclosure snapshot and nonce-bound validation. The implemented browser native-activation guard is narrower. Chat sends and replies still use ordinary admission. Open policy questions concern the assurance of shell session-key signatures, client-side label checks and guest frames. Reviewed-action server admission and verified Chat authorship remain open.
 P A named FabriChat room can fetch its authorized first frame while the shell loads. In a 50 ms relay trial with 120 messages, median time to trusted input fell from 232 to 210 ms. All four screens have byte measurements. Reference hardware and full original content remain open.
 P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input, cf-button and cf-checkbox. Package-wide dependency removal remains open.
 """,
@@ -111,7 +111,7 @@ P A controlled sink exercises dispatch, cancellation and recovery.
 P The local outbox commits typed requests atomically; general sink ceilings remain open.
 P A loopback connector handles retries; production HTTP and model connectors remain open.
 X Derived requests await ruling D14 on the labels and timing of demand-triggered commits.
-P An authored browser text binding renders live loopback chunks before the single durable response. General sink labels and production connectors remain open.
+P An authored browser text binding renders live loopback chunks. A host kill after two observed chunks exercises idempotent retry with a fresh buffer and an unknown outcome for a dispatched non-idempotent attempt. Clear keeps the earlier turn hidden when the newer turn completes after reopen. General sink labels and production connectors remain open.
 P An authored public loopback handler can receive a validated answer and count, including after restart. A current writer can confirm one local proposal bound to a typed verb and replay its receipt. Autonomous model authority and full dialogs remain open.
 P Installed Product idea and local Chatbot patterns exercise typed results, streamed replies and errors in Chromium. The original cases passed 12 and four assertions respectively. Each caller can reopen and clear their own transcript across tabs and host restart. A late reply stays cleared. Stop cancels queued work and preserves an unknown outcome when delivery cannot be determined. Prior-turn model context, attachment tokens and automatic reactive issuance remain open.
 P An explicitly scheduled local embedding request updates a public nearest-neighbor index. The compiled host rejects stale or malformed responses and keeps models separate. Automatic requests on reads and the full search qualification remain open.
@@ -126,7 +126,7 @@ P A delayed four-host trial exists; the complete cross-server target table remai
 """,
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
-P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. Catalogs select verified intermediate upgrades by digest. General transforms, undo and retention decisions remain open.
+P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. Catalogs select verified intermediate upgrades by digest. A stopped move to the indexed format 6 archive preserves all 4,222 captured summaries and details. Rollback uses the earlier database and restore journal with the earlier host. General transforms, undo and retention decisions remain open.
 P An operator can select an installed public workload to checkpoint, fork and compare. Checklist and Tool Library preserve the exact source artifact and row keys, with fresh fork credentials. Checklist and Equipment Inventory can declare a conditional inverse for one public boolean column. The original writer can undo a retained update in a shared batch. An intervening change blocks undo. The history window is 257 batches per partition. Labeled undo, merge and general branches remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.

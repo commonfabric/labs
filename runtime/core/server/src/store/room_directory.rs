@@ -284,5 +284,144 @@ pub(super) fn pin(tx: &Transaction<'_>, workload: &str, program: &Program) -> Re
             params![workload, next],
         )?;
     }
+    let source: Option<String> = tx
+        .query_row(
+            "SELECT descriptor FROM crr_personal_room_source WHERE workload=?1",
+            [workload],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let next = program
+        .personal_room_source
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    if source
+        .as_ref()
+        .is_some_and(|held| Some(held) != next.as_ref())
+    {
+        return Err(Failure::new(
+            409,
+            "The stored personal room source has a different binding",
+        ));
+    }
+    if let (None, Some(next), Some(binding)) = (source, next, &program.personal_room_source) {
+        tx.execute(
+            "INSERT INTO crr_personal_room_source VALUES (?1,?2,?3)",
+            params![binding.destination, workload, next],
+        )?;
+    }
     Ok(())
+}
+
+/// A destination may use a single actor-owned source for its personal handles.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Personal {
+    destination: String,
+    relation: String,
+    id_field: String,
+    title_field: String,
+}
+
+impl Personal {
+    pub(crate) fn is_retained_home_binding(&self) -> bool {
+        self.destination == "fabrichat"
+            && self.relation == "privateRooms"
+            && self.id_field == "id"
+            && self.title_field == "title"
+    }
+
+    pub(crate) fn verify(&self, program: &Program) -> Result<()> {
+        let relation = &program.plan["tables"][&self.relation];
+        if !crate::directory::valid_name(&self.destination)
+            || !program.private_space
+            || program.predict
+            || relation["read"] != "issuer"
+            || relation["write"] != "issuer"
+            || relation["fields"][&self.id_field] != "string"
+            || relation["fields"][&self.title_field] != "string"
+            || relation["fields"]["issuer"] != "string"
+            || self.id_field == self.title_field
+            || self.id_field == "issuer"
+            || self.title_field == "issuer"
+        {
+            return Err(Failure::new(409, "Invalid checked personal room source"));
+        }
+        Ok(())
+    }
+}
+
+fn personal_source(db: &rusqlite::Connection, destination: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT workload FROM crr_personal_room_source WHERE destination=?1",
+            [destination],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+impl super::Store {
+    pub(crate) fn personal_directory_change(
+        &self,
+        destination: &str,
+        actor: &Session,
+        instance: Option<crate::InstanceId>,
+    ) -> Result<Option<Change>> {
+        if !matches!(
+            instance,
+            Some(crate::InstanceId::Row(_) | crate::InstanceId::Legacy(_))
+        ) {
+            return Ok(None);
+        }
+        Ok(
+            personal_source(&self.db, destination)?.map(|workload| Change {
+                workload,
+                scope: actor.id.clone(),
+            }),
+        )
+    }
+}
+
+pub(super) fn personal_title(
+    tx: &Transaction<'_>,
+    programs: &std::collections::BTreeMap<String, Program>,
+    destination: &str,
+    target: &Program,
+    actor: &Session,
+    id: &str,
+) -> Result<Option<String>> {
+    if target.room_admission.is_none() {
+        return Ok(None);
+    }
+    let source = personal_source(tx, destination)?;
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let Some((directory, binding)) = programs.get(&source).and_then(|directory| {
+        let binding = directory.personal_room_source.as_ref()?;
+        (binding.destination == destination).then_some((directory, binding))
+    }) else {
+        return Ok(None);
+    };
+    if super::has_cfc_metadata(tx)?
+        && !(super::upgrade::retained_personal_destination(target)
+            && directory.retained_personal_room_source)
+    {
+        return Ok(None);
+    }
+    let key = json!([actor.id, id]).to_string();
+    Ok(
+        row_storage::seek(tx, &source, &actor.id, &binding.relation, &key)?
+            .filter(|row| {
+                row.get("issuer").and_then(Value::as_str) == Some(&actor.id)
+                    && row.get(&binding.id_field).and_then(Value::as_str) == Some(id)
+            })
+            .and_then(|row| {
+                row.get(&binding.title_field)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
+    )
 }

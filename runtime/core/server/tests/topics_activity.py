@@ -51,12 +51,12 @@ def check(binary):
         }
         with sqlite3.connect(database) as connection:
             connection.execute(
-                "INSERT INTO public_topic_archive VALUES(?,?,?)",
+                "INSERT INTO row_item_archive VALUES('topics',?,?,?)",
                 (older, json.dumps(archived), json.dumps(archived)),
             )
             second = {"lastActivityAt": 0, "createdAt": 1764591399999, "commentCount": 0}
             connection.execute(
-                "INSERT INTO public_topic_archive VALUES(?,?,?)",
+                "INSERT INTO row_item_archive VALUES('topics',?,?,?)",
                 ("[2]", json.dumps(second), json.dumps(second)),
             )
         args = {"topicId": older, "body": "  A durable comment  ", "time": 1}

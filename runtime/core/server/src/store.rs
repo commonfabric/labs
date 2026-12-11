@@ -24,11 +24,13 @@ pub(crate) mod boolean_undo;
 pub(crate) mod civil_calendar;
 mod ingress;
 mod installed;
+mod item_archive;
 mod kept_rows;
 pub(crate) mod lifecycle;
 mod locked_primitive;
 mod locked_text;
 pub(crate) mod lunch_period;
+mod maintenance;
 mod mixed_rows;
 mod nearest;
 mod peer_generation;
@@ -38,7 +40,7 @@ mod public_rules;
 mod public_search;
 mod reference_lookup;
 pub(crate) mod room_access;
-mod room_directory;
+pub(crate) mod room_directory;
 mod row_storage;
 mod scalar_observation;
 mod source_debug;
@@ -106,6 +108,8 @@ pub(crate) struct Program {
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
     pub(crate) item_key: Option<ItemKey>,
+    item_archive: Option<item_archive::Projection>,
+    topics_item_discussion: bool,
     public_search: Option<Box<public_search::Binding>>,
     pub(crate) startup_description: String,
     pub(crate) startup_default: bool,
@@ -124,6 +128,8 @@ pub(crate) struct Program {
     room_admission: Option<room_access::Admission>,
     room_directory: Option<Box<room_directory::Directory>>,
     retained_room_directory: bool,
+    pub(crate) personal_room_source: Option<room_directory::Personal>,
+    pub(crate) retained_personal_room_source: bool,
     legacy_room_authority: bool,
     layout_source: Value,
     text_layout: Option<(String, locked_text::Layout)>,
@@ -139,6 +145,25 @@ pub(crate) struct Program {
 }
 
 impl Program {
+    pub(crate) fn bind_item_detail_addon(&mut self, name: &str) -> Result<()> {
+        if name != "topics-discussion-v1"
+            || !topics_search::supported(self)
+            || !matches!(self.item_key, Some(ItemKey::Number))
+            || !self
+                .public_record
+                .as_ref()
+                .is_some_and(|lookup| lookup.projects("topics", &["number", "title", "body"]))
+            || !self
+                .item_archive
+                .as_ref()
+                .is_some_and(|archive| archive.outputs("archive"))
+        {
+            return Err(Failure::new(409, "Invalid catalog item detail add-on"));
+        }
+        self.topics_item_discussion = true;
+        Ok(())
+    }
+
     pub(crate) fn supports_local_tool(&self, action: &str) -> bool {
         self.source.is_some()
             && !self.private_space
@@ -198,6 +223,8 @@ impl Program {
             room_admission: None,
             room_directory: None,
             retained_room_directory: false,
+            personal_room_source: None,
+            retained_personal_room_source: false,
             legacy_room_authority: false,
             layout_source: json!({}),
             text_layout: None,
@@ -216,6 +243,8 @@ impl Program {
             reference_lookup: None,
             public_record: None,
             item_key: None,
+            item_archive: None,
+            topics_item_discussion: false,
             public_search: None,
             startup_description: String::new(),
             startup_default: false,
@@ -587,25 +616,34 @@ impl Store {
         if !format.valid(key) {
             return Err(public_record::unknown());
         }
-        if workload == "topics" && program.display["template"][0]["presentation"] == "topics" {
-            let mut reply = self.topic_detail(key, actor)?;
-            reply["item"] = reply["topic"].take();
-            reply
-                .as_object_mut()
-                .expect("item reply object")
-                .remove("topic");
-            reply["actor"] = json!(actor);
-            return Ok(reply);
+        let lookup = program
+            .public_record
+            .as_ref()
+            .ok_or_else(public_record::unknown)?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let mut saved = lookup.read(&tx, workload, program, key)?;
+        let archived = program
+            .item_archive
+            .as_ref()
+            .map_or(Ok(false), |projection| {
+                projection.attach(&tx, workload, key, &mut saved.projection)
+            })?;
+        let mut item = Value::Object(saved.projection);
+        if program.topics_item_discussion {
+            topics_search::enrich_detail(
+                &tx,
+                program,
+                key,
+                actor,
+                &saved.source,
+                archived,
+                &mut item,
+            )?;
         }
-        let mut reply = self.public_record(workload, key)?;
-        reply["item"] = reply["record"].take();
-        reply
-            .as_object_mut()
-            .expect("item reply object")
-            .remove("record");
-        reply["stamp"] = json!(hash(reply["item"].to_string().as_bytes()));
-        reply["actor"] = json!(actor);
-        Ok(reply)
+        tx.commit()?;
+        let stamp = hash(item.to_string().as_bytes());
+        Ok(json!({"ok":true,"item":item,"actor":actor,"stamp":stamp}))
     }
 
     pub(crate) fn topic_detail(&mut self, key: &str, actor: &Session) -> Result<Value> {
@@ -691,10 +729,11 @@ impl Store {
              FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
             [], |r| Ok((r.get(0)?,r.get(1)?))
         )?;
-        if version > row_storage::ATTACHMENTS_SCHEMA_VERSION || (tables > 0 && known != 4) {
+        if version > row_storage::ITEM_ARCHIVE_SCHEMA_VERSION || (tables > 0 && known != 4) {
             return Err(Failure::new(500, "Unsupported row database format"));
         }
         attachment_migration::require_unified(&db)?;
+        item_archive::require_canonical(&db)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -769,6 +808,7 @@ impl Store {
         civil_calendar::install(&tx)?;
         view_clock::install(&tx)?;
         room_access::install(&tx)?;
+        item_archive::install(&tx)?;
         chat_files::install(&tx)?;
         upgrade::install(&tx)?;
         transform::install(&tx)?;
@@ -1125,19 +1165,10 @@ fn instance_scope(
     if let InstanceId::Shared(room) = id {
         return room_access::admitted(tx, name, program, actor, room).map(Some);
     }
-    if !program.legacy_room_authority {
-        return Err(Failure::new(404, "Unknown instance"));
-    }
-    let (_, directory) = read_view(tx, programs, "home", actor, None, None)?;
     let key = id.to_string();
-    let title = directory.reply["view"]["privateRooms"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|room| room["$key"].as_str() == Some(key.as_str()))
-        .and_then(|room| room["title"].as_str())
+    let title = room_directory::personal_title(tx, programs, name, program, actor, &key)?
         .ok_or_else(|| Failure::new(404, "Unknown instance"))?;
-    Ok(Some((format!("{}/{id}", actor.id), title.to_owned())))
+    Ok(Some((format!("{}/{id}", actor.id), title)))
 }
 
 fn read_time(
@@ -1340,8 +1371,22 @@ struct CommitResources<'a> {
     input: Option<&'a crate::sequencer::HostInput>,
 }
 
-fn child_cause_key(actor: &Session, key: &str) -> Vec<u16> {
-    child_viewers::key(&actor.id, key).encode_utf16().collect()
+fn child_cause_key(actor: &Session, key: &str, placement: Option<(&str, &str)>) -> Vec<u16> {
+    let cause = match placement {
+        None => child_viewers::key(&actor.id, key),
+        Some((parent, placement)) => json!([actor.id, key, parent, placement]).to_string(),
+    };
+    cause.encode_utf16().collect()
+}
+
+fn child_placement<'a>(
+    binding: &crate::template::ChildParent,
+    row: &'a Map<String, Value>,
+) -> Option<(&'a str, &'a str)> {
+    let parent = row.get(&binding.field)?.as_str()?;
+    let placement = row.get(&binding.placement)?.as_str()?;
+    (!parent.is_empty() && parent.len() <= 512 && !placement.is_empty() && placement.len() <= 512)
+        .then_some((parent, placement))
 }
 
 fn attach_child_bindings(
@@ -1363,6 +1408,14 @@ fn attach_child_bindings(
     let mint = secret.as_ref().map(SpaceIdentity::new);
     for binding in crate::template::child_occurrences(&program.child_bindings) {
         let site = SiteId(binding.site_id);
+        let parent_keys = binding.parent.as_ref().map(|parent| {
+            view[&parent.collection]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["$key"].as_str().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>()
+        });
         let Some(rows) = view[&binding.collection].as_array_mut() else {
             continue;
         };
@@ -1407,6 +1460,17 @@ fn attach_child_bindings(
             }
         }
         for row in rows {
+            let placement = if let Some(parent) = &binding.parent {
+                let position = row.as_object().and_then(|row| child_placement(parent, row));
+                let Some((key, placement)) = position.filter(|(key, _)| {
+                    parent_keys.as_ref().is_some_and(|keys| keys.contains(*key))
+                }) else {
+                    continue;
+                };
+                Some((key, placement))
+            } else {
+                None
+            };
             let key = row["$key"]
                 .as_str()
                 .ok_or_else(|| Failure::internal("Missing child row key"))?;
@@ -1416,7 +1480,7 @@ fn attach_child_bindings(
                 values.remove(key)
             };
             let token = if let Some(mint) = &mint {
-                let cause_key = child_cause_key(actor, key);
+                let cause_key = child_cause_key(actor, key, placement);
                 Some(mint.mint(&Cause::Derived {
                     site,
                     from: Derivation::Group(IdentityKey::String(&cause_key)),
@@ -1521,27 +1585,48 @@ fn bind_child_args<'a>(
         .and_then(|token| token.parse().ok())
         .ok_or_else(refused)?;
     let secret = stored_space_secret(tx, name, scope)?.ok_or_else(refused)?;
-    let cause_key = child_cause_key(actor, key);
-    if !SpaceIdentity::new(&secret).verifies(
-        &Cause::Derived {
-            site: SiteId(binding.site_id),
-            from: Derivation::Group(IdentityKey::String(&cause_key)),
-        },
-        &token,
-    ) {
+    let verifies = |placement| {
+        SpaceIdentity::new(&secret).verifies(
+            &Cause::Derived {
+                site: SiteId(binding.site_id),
+                from: Derivation::Group(IdentityKey::String(&child_cause_key(
+                    actor, key, placement,
+                ))),
+            },
+            &token,
+        )
+    };
+    if binding.parent.is_none() && !verifies(None) {
         return Err(refused());
     }
-    let permitted = row_storage::seek(tx, name, scope, &binding.table, key)?.is_some_and(|row| {
-        (binding.state.as_ref().is_some_and(|state| state.per_user)
-            || row
-                .get("issuer")
-                .is_some_and(|issuer| issuer == actor.id.as_str()))
-            && binding
+    let row = row_storage::seek(tx, name, scope, &binding.table, key)?.ok_or_else(refused)?;
+    let permitted = (binding.state.as_ref().is_some_and(|state| state.per_user)
+        || row
+            .get("issuer")
+            .is_some_and(|issuer| issuer == actor.id.as_str()))
+        && binding
+            .filter
+            .iter()
+            .all(|(field, value)| row.get(field) == Some(value));
+    if !permitted {
+        return Err(refused());
+    }
+    let placement = if let Some(parent) = &binding.parent {
+        let (parent_key, placement) = child_placement(parent, &row).ok_or_else(refused)?;
+        let parent_row = row_storage::seek(tx, name, scope, &parent.table, parent_key)?;
+        if !parent_row.is_some_and(|row| {
+            parent
                 .filter
                 .iter()
                 .all(|(field, value)| row.get(field) == Some(value))
-    });
-    if !permitted {
+        }) {
+            return Err(refused());
+        }
+        Some((parent_key, placement))
+    } else {
+        None
+    };
+    if placement.is_some() && !verifies(placement) {
         return Err(refused());
     }
     let mut bound = args.clone();

@@ -31,6 +31,12 @@ async function profile(browser, cookie) {
     await selected.press("Enter");
     const detail = page.getByRole("region", { name: "Record detail" });
     await detail.getByText("Calibration retained", { exact: true }).waitFor();
+    await detail.getByText("paper ledger copy", { exact: true }).waitFor();
+    await detail.getByText("Historical signer", { exact: true }).waitFor();
+    assert.equal(
+      await detail.getByText("foreign-author", { exact: true }).count(),
+      0,
+    );
     assert.equal(await board.isVisible(), false);
     assert.equal(
       new URL(page.url()).searchParams.get("item"),
@@ -99,6 +105,14 @@ async function profile(browser, cookie) {
     reconnect();
     await oldRecord.waitFor();
     assert.equal(new URL(standalone.url()).searchParams.get("item"), key);
+    await standalone.unroute("**/api/subscribe?**");
+    const missing = origin + "/default/workshop-ledger?item=unknown";
+    await standalone.goto(missing);
+    await standalone.getByText("Unknown item", { exact: true }).waitFor();
+    assert.equal(
+      await standalone.getByText("paper ledger copy", { exact: true }).count(),
+      0,
+    );
     await standalone.close();
     await context.setOffline(true);
     await page.getByText("Reconnect to see this view.").waitFor();

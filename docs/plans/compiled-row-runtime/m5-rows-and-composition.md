@@ -149,6 +149,18 @@ the same number of rows to open as a room with 120.
   owner deletion. A view's position counts public and that actor's private
   changes, so another viewer's write generates no visible change or position
   increment. Deletion visits child states by their indexed owner field.
+- **Local nested evidence.** The
+  [nested occurrence acceptance](../../../runtime/core/tests/composition/nested_occurrences.py)
+  imports a two-verb card and applies it under a kept public parent projection.
+  The compiler checks the immediate parent key and the installer checks direct
+  public projections, request-minted parent identities, and request-minted
+  placement changes. Reorder and reopen preserve existing tokens. Reparenting
+  gives the same leaf a fresh placement token and preserves its sparse per-user
+  state. Returning to a former parent still requires the new token. A removed
+  parent hides its tasks from the nested screen and stops their child
+  actions. A leaf retains its state when it is detached or reparented.
+  Removing the leaf retires its state. Chromium covers two viewers and both
+  scoped card verbs.
 - **Open.** Independent value, query, and reference bindings, joins and groups
   as owners, dynamic instance collections, and D6-governed reference writes
   still need executable evidence. The local public input requires neither

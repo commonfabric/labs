@@ -63,6 +63,7 @@ if (source === "--array-kernel" && option && value === undefined) {
     debugSites,
     publicReferenceLookup,
     publicItemRoute,
+    publicItemArchive,
     publicRecordLookup,
     publicSearchLookup,
     publicTextIndex,
@@ -93,7 +94,8 @@ if (source === "--array-kernel" && option && value === undefined) {
       fieldLock,
       source: authoringSource,
       ...(title || template || debugSection || publicReferenceLookup ||
-          publicItemRoute || publicRecordLookup || publicSearchLookup ||
+          publicItemRoute || publicItemArchive || publicRecordLookup ||
+          publicSearchLookup ||
           publicTextIndex ||
           mixedIssuerStorage
         ? {
@@ -105,6 +107,7 @@ if (source === "--array-kernel" && option && value === undefined) {
             debug: debugSection,
             publicReferenceLookup,
             publicItemRoute,
+            publicItemArchive,
             publicRecordLookup,
             publicSearchLookup,
             publicTextIndex,

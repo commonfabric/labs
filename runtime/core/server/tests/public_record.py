@@ -89,6 +89,7 @@ def checked_fixture(binary, directory):
 def archived_board(binary, directory, snapshot, previous):
     database = directory / "copied-topics.sqlite"
     copied(snapshot, database)
+    subprocess.run([binary, "--migrate-item-archives", database], check=True)
     baseline = archive_state(database)
     assert baseline[0] >= 4000
     selected_catalog = catalog(binary)
@@ -107,7 +108,7 @@ def archived_board(binary, directory, snapshot, previous):
             visible = {row["$key"] for row in writer.view(BOARD)["topics"]}
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                 archived = next(key for key, in
-                                db.execute("SELECT row_key FROM public_topic_archive ORDER BY row_key")
+                                db.execute("SELECT row_key FROM row_item_archive WHERE workload='topics' ORDER BY row_key")
                                 if key not in visible)
             prior = topic(port, archived, writer.cookie)
             assert prior["topic"]["archive"] is not None

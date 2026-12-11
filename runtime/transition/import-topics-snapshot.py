@@ -88,6 +88,15 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
         }
         if digest != baseline and digest not in activity_plans:
             raise ValueError("The startup catalog does not contain a supported public Topics layout")
+        canonical = db.execute(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='row_item_archive')"
+        ).fetchone()[0]
+        # A caller can still prepare a fresh board against an older package.
+        if canonical:
+            archive_insert = """INSERT INTO row_item_archive(workload,row_key,summary,detail)
+                                VALUES('topics',?,?,?)"""
+        else:
+            archive_insert = "INSERT INTO public_topic_archive VALUES(?,?,?)"
         for n, topic in topics.items():
             key = f"[{n}]"
             comments = [
@@ -107,7 +116,7 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
             # Historical authors cannot log in as local demo actors. New topics retain normal ownership.
             row = {"number": n, "title": topic["title"], "body": topic["body"], "issuer": "snapshot:" + topic["id"]}
             db.execute("INSERT INTO rows VALUES('topics','','topics',?,?)",(key, encode(row)))
-            db.execute("INSERT INTO public_topic_archive VALUES(?,?,?)",(key, encode(summary), encode(detail)))
+            db.execute(archive_insert, (key, encode(summary), encode(detail)))
             totals["comments"] += len(comments)
             totals["links"] += len(links)
             totals["mentions"] += len(mentions[n])
@@ -133,6 +142,8 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
                 db.execute("DELETE FROM row_public_search_bindings WHERE workload='topics'")
         if digest in activity_plans:
             db.execute("DELETE FROM row_topic_activity_init")
+        if canonical and db.execute("PRAGMA user_version").fetchone()[0] < 6:
+            db.execute("PRAGMA user_version=6")
     return {**totals, "nestedClassification": "topic" if inherit_topic_classification else "explicit", "maxNumericId": max(topics), "capturedAt": snapshot["capturedAt"],
             "sha256": hashlib.sha256(source_bytes).hexdigest()}
 

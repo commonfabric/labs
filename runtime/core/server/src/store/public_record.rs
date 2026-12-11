@@ -137,6 +137,10 @@ impl Lookup {
         })
     }
 
+    pub(super) fn includes(&self, name: &str) -> bool {
+        self.fields.iter().any(|column| column.name == name)
+    }
+
     pub(super) fn projects(&self, relation: &str, fields: &[&str]) -> bool {
         self.relation == relation
             && fields.len() == self.fields.len()

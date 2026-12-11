@@ -29,6 +29,9 @@ pub(super) fn install(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS crr_room_directory(
            workload TEXT PRIMARY KEY, descriptor TEXT NOT NULL
          ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS crr_personal_room_source(
+           destination TEXT PRIMARY KEY, workload TEXT UNIQUE NOT NULL, descriptor TEXT NOT NULL
+         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS shared_room_adoption(
            singleton INTEGER PRIMARY KEY CHECK(singleton=1)
          ) STRICT;

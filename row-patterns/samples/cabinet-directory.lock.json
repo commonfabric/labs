@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "row-server-test/cabinet-directory",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "13cef50e725b593ed32ac6ce8068f11c93baaf1a282966eca6439d895104779c",
@@ -13,6 +13,32 @@
           "id": "2646be4e2c7dee025c083fec85db826f1c2bedc99b6b7e8ea9bb7c719a08c2b7",
           "name": "title",
           "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "ccd467d8033d17b45da9b0c561ac744c952ace3f5b59b3c3f1881c580daa54f5",
+      "name": "owned",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "0aa4789f262a15bd98e9d2e018ac9f62cb49a36220efdf9889d64a0af379d133",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "75eb057fbf24bc483d5fde3d5149710c2048370b86b4e149e1a6eb75cedb0642",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "84313fdf51fe80eafe66a69122ef824f0ca8d4e2027c06b027a03b805f3c8913",
+          "name": "token",
+          "storage": "token",
           "type": "string"
         }
       ]
@@ -61,6 +87,13 @@
       ]
     },
     {
+      "id": "5d2d776ffd705b67065cfd1a5abb58af64144c3d92f3babf1cc96968ee7646b7",
+      "path": [
+        "output",
+        "personal"
+      ]
+    },
+    {
       "id": "f75a9c5e4d62b6b0bb1a04f61623c9857b932a3457fdd582018f96c6ae7ea606",
       "path": [
         "output",
@@ -82,6 +115,13 @@
       ]
     },
     {
+      "id": "638ffb9bd71c108979cc12f412a2c26aed917bd2ecfe1ced69767de3922ff9e7",
+      "path": [
+        "verb",
+        "establish"
+      ]
+    },
+    {
       "id": "9ea5da5ccecf4964df78390f2d60520a7c39570f4203de4c7062ddf93c112f8f",
       "path": [
         "verb",
@@ -97,11 +137,41 @@
       ]
     },
     {
+      "id": "2491216c54c3fc579fc0c246ea0e4ec7be0fa3c206643a0f3e1b3a69368d5819",
+      "path": [
+        "write",
+        "establish",
+        "owned"
+      ]
+    },
+    {
       "id": "ec7a965d157c0eda664e4e11dbd20f75539e6438872c6f7d4520d918caad7f15",
       "path": [
         "write",
         "remember",
         "pins"
+      ]
+    },
+    {
+      "id": "6548706f136b54eb4f9db4783b600ed636096c779c0e21905456df1ae7954749",
+      "path": [
+        "verb",
+        "relabel"
+      ]
+    },
+    {
+      "id": "4bb01f3dd6d0147965b7c83c62e719b8c64c95d139a9e6a67a3c34c1c7438ce1",
+      "path": [
+        "verb",
+        "retire"
+      ]
+    },
+    {
+      "id": "6057a546ea95ebb65ac11cbc1c9616ab0f7aedfc2d7b896163cb609345dfddd2",
+      "path": [
+        "write",
+        "relabel",
+        "owned"
       ]
     }
   ]
