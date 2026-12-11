@@ -363,6 +363,9 @@ impl Schema {
             if value.is_some_and(|value| !field.accepts(value)) {
                 return Err("Row value differs from its stored semantic type");
             }
+            if value.is_none() && field.path.is_none() && !field.shape.optional {
+                return Err("Row is missing a required top-level field");
+            }
         }
         Ok(())
     }
@@ -453,15 +456,6 @@ impl Schema {
         order.join(", ")
     }
 
-    pub(crate) fn indexed_field(&self, field: u32) -> bool {
-        self.indexes.values().any(|access| {
-            access
-                .keys
-                .iter()
-                .any(|(column, _)| *column == Column::Field(field))
-        })
-    }
-
     pub(crate) fn column(&self, column: Column) -> (String, String, Kind) {
         let (name, kind) = match column {
             Column::Field(id) => (format!("f_{id}"), self.fields[&id].kind),
@@ -471,9 +465,6 @@ impl Schema {
         };
         let key = match column {
             Column::Field(_) if kind == Kind::Number => format!("substr({name}, 1, 8)"),
-            Column::Field(_) if kind.external_column() => {
-                format!("CAST({name} AS TEXT) COLLATE cf_value")
-            }
             _ => name.clone(),
         };
         (name, key, kind)

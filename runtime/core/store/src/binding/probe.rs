@@ -1,4 +1,4 @@
-//! Installs the store's SQLite collation, WAL guard, and native I/O counters.
+//! Installs the store's SQLite WAL guard and native I/O counters.
 
 #![allow(unsafe_code)]
 
@@ -9,8 +9,6 @@ use rusqlite::{Connection, ffi};
 unsafe extern "C" {
     fn cf_store_install_probe() -> i32;
     fn cf_store_probe_counts(counts: *mut u64);
-    fn cf_store_install_collation(db: *mut ffi::sqlite3) -> i32;
-    fn cf_store_take_comparison_error() -> i32;
     fn cf_store_budget_begin(db: *mut ffi::sqlite3, page_size: i32, frames: i32) -> i32;
     fn cf_store_budget_end(db: *mut ffi::sqlite3) -> i32;
 }
@@ -23,21 +21,25 @@ pub(super) fn register() -> rusqlite::Result<()> {
     check(*RESULT.get_or_init(|| unsafe { cf_store_install_probe() }))
 }
 
-pub(super) fn install_collation(connection: &Connection) -> rusqlite::Result<()> {
-    // The callback and its context live only on this SQLite connection.
-    check(unsafe { cf_store_install_collation(connection.handle()) })
-}
-
-pub(super) fn take_comparison_error() -> bool {
-    // The callback records failure only on the current SQLite thread.
-    unsafe { cf_store_take_comparison_error() != 0 }
-}
-
-pub(super) fn io_counts() -> [u64; 6] {
-    let mut counts = [0; 6];
-    // C writes exactly six uint64_t values into this stack array.
+pub(super) fn io_counts() -> [u64; 4] {
+    let mut counts = [0; 4];
+    // C writes exactly four uint64_t values into this stack array.
     unsafe { cf_store_probe_counts(counts.as_mut_ptr()) };
     counts
+}
+
+/// Directly verifies the WAL's full flush during a macOS durability test.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn verify_fullfsync<T>(write: impl FnOnce() -> T) -> (T, u64) {
+    unsafe extern "C" {
+        fn cf_store_begin_fullfsync_verification();
+        fn cf_store_end_fullfsync_verification() -> u64;
+    }
+    // Both functions only access counters on the thread performing the write.
+    unsafe { cf_store_begin_fullfsync_verification() };
+    let result = write();
+    let successes = unsafe { cf_store_end_fullfsync_verification() };
+    (result, successes)
 }
 
 pub(super) struct WalBudget<'a> {

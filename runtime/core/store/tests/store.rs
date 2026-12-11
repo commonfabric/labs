@@ -719,7 +719,7 @@ fn t_store_7_full_durability_settings_and_observed_sync_survive_restart() {
         let work = store.take_work();
         assert!(work.syncs >= 1 && work.bytes_written > 0, "{work:?}");
         #[cfg(target_os = "macos")]
-        assert!(work.full_syncs >= 1, "{work:?}");
+        assert!(work.full_syncs > 0, "{work:?}");
         drop(store);
         store = Store::open(&path).unwrap();
     }
@@ -1021,6 +1021,92 @@ fn semantic_types_survive_reopen_and_reject_incompatible_changes() {
 }
 
 #[test]
+fn full_row_upsert_requires_every_nonoptional_top_level_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("required-fields")).unwrap();
+    let mut plan = plan();
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(2))
+        .unwrap()
+        .ty
+        .optional = false;
+    store.install_plan(&plan).unwrap();
+    let original = row(1, GRANTED);
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
+    let mut incomplete = original.clone();
+    incomplete.fields.remove(&2);
+    assert!(matches!(
+        store.write(|tx| tx.upsert(RELATION, &incomplete)),
+        Err(Error::Format("Row is missing a required top-level field"))
+    ));
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original]
+    );
+}
+
+#[test]
+fn reinstall_after_reopen_rejects_a_changed_field_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("field-path");
+    let mut plan = plan();
+    let TypeDef::Record { fields } = &mut plan.types[7] else {
+        unreachable!("test record")
+    };
+    fields.insert(83, field_type(4));
+    let mut selected = field(4, StorageClass::Column);
+    selected.nested_path = Some(NestedPath {
+        root: FieldId(32),
+        members: vec![NestedMember::RecordField { slot: 82 }],
+    });
+    let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+    fields.insert(FieldId(32), field(7, StorageClass::Packed));
+    fields.insert(FieldId(45), selected);
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan).unwrap();
+    let mut original = row(1, GRANTED);
+    original.fields.insert(32, Value::Record(BTreeMap::new()));
+    original
+        .fields
+        .insert(45, Value::text(&Text::from("original")));
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
+    store.park().unwrap();
+
+    let mut store = Store::open(&path).unwrap();
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(45))
+        .unwrap()
+        .nested_path
+        .as_mut()
+        .unwrap()
+        .members = vec![NestedMember::RecordField { slot: 83 }];
+    assert!(matches!(
+        store.install_plan(&plan),
+        Err(Error::Format(
+            "Changing an existing field path requires a lifecycle migration"
+        ))
+    ));
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original]
+    );
+}
+
+#[test]
 fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("column-blobs");
@@ -1044,24 +1130,50 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
             },
         );
     }
+    let composite = Index::Declared(84);
+    relation.indexes.insert(
+        SearchIndexId(84),
+        IndexDef::Ordered {
+            keys: [
+                (2, Direction::Ascending),
+                (80, Direction::Descending),
+                (81, Direction::Ascending),
+            ]
+            .map(|(id, direction)| OrderKey {
+                column: OrderColumn::Field { field: FieldId(id) },
+                direction,
+            })
+            .into(),
+        },
+    );
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan).unwrap();
-    let text_prefix = "x".repeat(512);
     let mut rows = BTreeMap::new();
-    for (number, tail, byte) in [(1, "🧵", 255), (2, "", 0), (3, "\0", 1), (4, "🧵", 255)] {
+    for (number, length, last) in [
+        (1, 701, b'}'),
+        (2, 512, b'x'),
+        (3, 513, b'\0'),
+        (4, 701, b'}'),
+        (5, 701, b'A'),
+    ] {
         let mut row = row(number, GRANTED);
         row.visibility.insert(text_index, GRANTED);
         row.visibility.insert(bytes_index, GRANTED);
+        row.visibility.insert(composite, GRANTED);
+        row.fields
+            .insert(2, Value::number(if number == 1 { -0.0 } else { 0.0 }));
+        let mut key = vec![b'x'; length];
+        key[length - 1] = last;
         row.fields.insert(
             80,
-            Value::text(&Text::from(format!("{text_prefix}{tail}").as_str())),
+            Value::text(&Text::from(std::str::from_utf8(&key).unwrap())),
         );
-        let mut ordered_bytes = vec![0x80; 512];
-        if number != 2 {
-            ordered_bytes.push(byte);
-            ordered_bytes.resize(16 * 1024, byte);
+        // Keep the byte hashes distinct from the text hashes.
+        key[0] = 0x80;
+        if number == 4 {
+            key[length - 1] = b'A';
         }
-        row.fields.insert(81, Value::Bytes(ordered_bytes));
+        row.fields.insert(81, Value::Bytes(key));
         row.fields.insert(
             82,
             Value::text(&Text::from("unordered".repeat(2000).as_str())),
@@ -1081,36 +1193,92 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
         [id(1)],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).unwrap();
-    assert_eq!(widths, (545, 545, 33, 33));
-    assert_eq!(blob_count(&inspect), 5);
+    assert_eq!(widths, (546, 546, 546, 546));
+    for (field, name) in [(80, "x80"), (81, "x81")] {
+        let physical = format!("{table}_{name}");
+        let (storage, tag, key): (String, Vec<u8>, Vec<u8>) = inspect
+            .query_row(
+                &format!(
+                    "SELECT typeof(f_{field}), substr(f_{field}, 514, 1), f_{field}
+                     FROM {table} WHERE id = ?"
+                ),
+                [id(1)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(storage, "blob");
+        assert_eq!(tag, [1]);
+        let plan: String = inspect
+            .query_row(
+                &format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM {table} INDEXED BY {physical}
+                     WHERE v_{name} = ? AND (f_{field} IS NULL) = 0 AND f_{field} = ?
+                     ORDER BY id"
+                ),
+                rusqlite::params![GRANTED, key],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains(&format!("USING COVERING INDEX {physical}"))
+                && plan.contains(&format!("f_{field}=?")),
+            "{plan}"
+        );
+    }
+    assert_eq!(blob_count(&inspect), 7);
     assert_eq!(
         inspect
             .query_row("SELECT sum(refs) FROM blobs", [], |row| row
                 .get::<_, u64>(0))
             .unwrap(),
-        10
+        13
     );
     let mut reader = store.reader().unwrap();
-    for (index, field) in [(text_index, 80), (bytes_index, 81)] {
-        for (reverse, order) in [(false, [2, 3, 1, 4]), (true, [1, 4, 3, 2])] {
-            let read = |prefix: &[Option<Value>]| {
-                reader.read(|snapshot| {
-                    snapshot.window(
-                        RELATION,
-                        Window {
-                            prefix,
-                            reverse,
-                            ..window(index)
-                        },
-                    )
-                })
-            };
-            let mut read = read;
-            assert_eq!(read(&[]).unwrap(), order.map(|n| rows[&n].clone()));
-            let prefix = [Some(rows[&1].fields[&field].clone())];
-            assert_eq!(read(&prefix).unwrap(), [rows[&1].clone(), rows[&4].clone()]);
+    let mut read = |index, reverse, prefix: &[Option<Value>], limit| {
+        reader
+            .read(|snapshot| {
+                snapshot.window(
+                    RELATION,
+                    Window {
+                        prefix,
+                        reverse,
+                        limit,
+                        ..window(index)
+                    },
+                )
+            })
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id[31])
+            .collect::<Vec<_>>()
+    };
+    for (index, asc, desc) in [
+        (text_index, [2, 3, 5, 1, 4], [1, 4, 5, 3, 2]),
+        (bytes_index, [2, 3, 4, 5, 1], [1, 4, 5, 3, 2]),
+        (composite, [4, 1, 5, 3, 2], [2, 3, 5, 1, 4]),
+    ] {
+        for (reverse, order) in [(false, asc), (true, desc)] {
+            assert_eq!(read(index, reverse, &[], 50), order);
+            assert_eq!(read(index, reverse, &[], 2), order[..2]);
         }
     }
+    for reverse in [false, true] {
+        for (index, field, number, matches) in
+            [(text_index, 80, 1, [1, 4]), (bytes_index, 81, 5, [4, 5])]
+        {
+            assert_eq!(
+                read(
+                    index,
+                    reverse,
+                    &[Some(rows[&number].fields[&field].clone())],
+                    50
+                ),
+                matches,
+            );
+        }
+    }
+    let prefix = [Some(Value::number(0.0)), Some(rows[&1].fields[&80].clone())];
+    assert_eq!(read(composite, false, &prefix, 50), [4, 1]);
     let mut replacement = rows[&1].clone();
     replacement.fields.insert(80, rows[&3].fields[&80].clone());
     replacement.fields.insert(81, rows[&3].fields[&81].clone());

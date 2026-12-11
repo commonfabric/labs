@@ -4,16 +4,17 @@
 
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
 };
 
-use rusqlite::{Params, params, params_from_iter, types::Value as Sql};
+use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
 use sha2::{Digest, Sha256};
 
 use crate::{
     LabelClassId,
     schema::{
-        Index, RelationKey, Schema, Value, index_id, index_name, key,
+        Column, Index, RelationKey, Schema, Value, index_id, index_name, key,
         packed::{Layout, Slot},
         physical_index, table,
     },
@@ -22,6 +23,10 @@ use crate::{
 use super::{Catalog, Error, Result, Snapshot, Writer, connection::Database};
 
 const BLOB_THRESHOLD: usize = 512;
+const PRESENT: u8 = 0;
+const EXTERNAL: u8 = 1;
+const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
+const EXTERNAL_KEY_LEN: usize = EXTERNAL_PREFIX_LEN + 32;
 
 /// Labels that apply to a row as a whole.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -74,12 +79,27 @@ impl Snapshot<'_> {
     /// Returns up to the requested number of rows in one class and key range.
     pub fn window(&self, relation: RelationKey, window: Window<'_>) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((sql, parameters)) = window_query(relation, schema, &window)? else {
+        let Some((sql, mut parameters)) = window_query(relation, schema, &window)? else {
             return Ok(Vec::new());
         };
+        if window.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let access = &schema.indexes[&index_name(window.index)];
+        let keys = &access.keys[window.prefix.len()..];
+        let has_external_keys = keys.iter().any(|&(column, _)| {
+            matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())
+        });
+        let rows = if has_external_keys {
+            // The scan may need to finish the prefix group at the limit.
+            parameters.push(integer(i64::MAX));
+            select_prefix_groups(self.db, &sql, parameters, schema, keys, &window)?
+        } else {
+            parameters.push(integer(window.limit));
+            select_rows(self.db, &sql, params_from_iter(parameters), schema)?
+        };
         let table = table(relation);
-        select_rows(self.db, &sql, params_from_iter(parameters), schema)?
-            .into_iter()
+        rows.into_iter()
             .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
             .collect()
     }
@@ -101,7 +121,6 @@ fn window_query(
     let mut parameters = vec![integer(window.class)];
     let mut filters = vec![format!("v_{name} = ?")];
     for (&(column, _), value) in access.keys.iter().zip(window.prefix) {
-        use crate::schema::Column;
         let (name, order, kind) = schema.column(column);
         if matches!(column, Column::Field(_) | Column::Occurrence) {
             filters.push(format!("({name} IS NULL) = ?"));
@@ -115,19 +134,18 @@ fn window_query(
             }
             let stored = kind.store(value)?;
             if matches!(column, Column::Field(_)) && kind.external_column() {
-                parameters.push(Sql::Blob(inline_column(&stored)));
-                filters.push(format!("{order} = CAST(? AS TEXT)"));
+                let hash = (stored.len() > BLOB_THRESHOLD).then(|| Sha256::digest(&stored).into());
+                parameters.push(Sql::Blob(column_key(&stored, hash)));
             } else {
                 parameters.push(Sql::Blob(kind.order_bytes(&stored).to_vec()));
-                filters.push(format!("{order} = ?"));
             }
+            filters.push(format!("{order} = ?"));
         } else if matches!(column, Column::Owner | Column::Id) {
             return Ok(None);
         } else {
             filters.push(format!("{order} IS NULL"));
         }
     }
-    parameters.push(integer(window.limit));
     let physical = physical_index(&table, &name, window.reverse);
     let order = schema.order(access, window.reverse, window.prefix.len());
     let order = if order.is_empty() {
@@ -141,6 +159,88 @@ fn window_query(
         filters.join(" AND "),
     );
     Ok(Some((sql, parameters)))
+}
+
+/// Extends the SQLite scan through its final prefix group and resolves the
+/// order of each group before applying the window limit.
+fn select_prefix_groups(
+    db: &Database,
+    sql: &str,
+    parameters: Vec<Sql>,
+    schema: &Schema,
+    keys: &[(Column, bool)],
+    window: &Window<'_>,
+) -> Result<Vec<RawRow>> {
+    let limit = window.limit as usize;
+    let mut rows: Vec<RawRow> = Vec::new();
+    let mut groups = Vec::new();
+    let mut active: Option<(usize, usize)> = None;
+    db.scan(sql, params_from_iter(parameters), |raw| {
+        let row = read_row(raw, schema)?;
+        if let Some((start, key)) = active.take() {
+            if rows[start].shares_prefix(&row, schema, &keys[..=key]) {
+                active = Some((start, key));
+                rows.push(row);
+                return Ok(true);
+            }
+            if rows.len() - start > 1 {
+                groups.push((start..rows.len(), key));
+            }
+        }
+        if rows.len() >= limit {
+            return Ok(false);
+        }
+        active = row
+            .first_external_key(schema, keys)
+            .map(|key| (rows.len(), key));
+        rows.push(row);
+        Ok(rows.len() < limit || active.is_some())
+    })?;
+    if let Some((start, key)) = active
+        && rows.len() - start > 1
+    {
+        groups.push((start..rows.len(), key));
+    }
+
+    let mut ordered = Vec::with_capacity(rows.len().min(limit));
+    let mut rows = rows.into_iter();
+    for (range, key) in groups {
+        ordered.extend(rows.by_ref().take(range.start - ordered.len()));
+        let suffix = &keys[key..];
+        let mut group = rows
+            .by_ref()
+            .take(range.len())
+            .map(|row| {
+                let values = suffix
+                    .iter()
+                    .map(|&(column, _)| row.logical_key(db, schema, column))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((values, row))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        group.sort_unstable_by(|(left, left_row), (right, right_row)| {
+            suffix
+                .iter()
+                .zip(left.iter().zip(right))
+                .map(|(&(_, descending), (left, right))| match (left, right) {
+                    (Some(left), Some(right)) if descending ^ window.reverse => right.cmp(left),
+                    (Some(left), Some(right)) => left.cmp(right),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                })
+                .find(|order| *order != Ordering::Equal)
+                .unwrap_or_else(|| left_row.row.id.cmp(&right_row.row.id))
+        });
+        ordered.extend(
+            group
+                .into_iter()
+                .take(limit - ordered.len())
+                .map(|(_, row)| row),
+        );
+    }
+    ordered.extend(rows.take(limit - ordered.len()));
+    Ok(ordered)
 }
 
 impl Writer<'_> {
@@ -195,6 +295,56 @@ pub(super) struct RawRow {
 }
 
 impl RawRow {
+    /// Returns the bytes compared by the SQLite index, including any digest.
+    fn index_key(&self, schema: &Schema, column: Column) -> Option<&[u8]> {
+        match column {
+            Column::Field(id) => self
+                .columns
+                .get(&id)
+                .map(|value| schema.fields[&id].kind.order_bytes(value)),
+            Column::Owner => Some(&self.row.owner),
+            Column::Occurrence => self.row.occurrence.as_deref(),
+            Column::Id => Some(&self.row.id),
+        }
+    }
+
+    /// Returns the first key position whose suffix may affect language order.
+    fn first_external_key(&self, schema: &Schema, keys: &[(Column, bool)]) -> Option<usize> {
+        keys.iter().position(|&(column, _)| {
+            matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())
+                && self
+                    .index_key(schema, column)
+                    .and_then(external_prefix)
+                    .is_some()
+        })
+    }
+
+    /// Checks the exact leading keys and the first external key's prefix.
+    fn shares_prefix(&self, other: &Self, schema: &Schema, keys: &[(Column, bool)]) -> bool {
+        let (last, leading) = keys.split_last().expect("external key position");
+        leading
+            .iter()
+            .all(|&(column, _)| self.index_key(schema, column) == other.index_key(schema, column))
+            && self.index_key(schema, last.0).and_then(external_prefix)
+                == other.index_key(schema, last.0).and_then(external_prefix)
+    }
+
+    /// Resolves a complete index key for comparison in a prefix group.
+    fn logical_key(
+        &self,
+        db: &Database,
+        schema: &Schema,
+        column: Column,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(value) = self.index_key(schema, column) else {
+            return Ok(None);
+        };
+        if matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column()) {
+            return Ok(Some(load_column(db, value)?.into_owned()));
+        }
+        Ok(Some(value.to_vec()))
+    }
+
     pub(super) fn decode(
         &self,
         db: &Database,
@@ -220,21 +370,7 @@ impl RawRow {
         for (&field, value) in &self.columns {
             let kind = schema.fields[&field].kind;
             let stored = if kind.external_column() {
-                match column_slot(value, schema.indexed_field(field))? {
-                    Slot::Inline(bytes) => Cow::Borrowed(bytes),
-                    Slot::External(hash) => {
-                        let bytes = fetch_blob(db, hash)?.ok_or(Error::Format(
-                            "A column references an invalid or unknown large value",
-                        ))?;
-                        let prefix = &value[1..value.len() - hash.len()];
-                        if bytes.len() <= BLOB_THRESHOLD || !bytes.starts_with(prefix) {
-                            return Err(Error::Format(
-                                "External column bytes differ from their key",
-                            ));
-                        }
-                        Cow::Owned(bytes)
-                    }
-                }
+                load_column(db, value)?
             } else {
                 Cow::Borrowed(value.as_slice())
             };
@@ -271,7 +407,7 @@ impl RawRow {
         })?;
         for (&field, bytes) in &self.columns {
             if schema.fields[&field].kind.external_column()
-                && let Slot::External(hash) = column_slot(bytes, schema.indexed_field(field))?
+                && let Slot::External(hash) = column_slot(bytes)?
             {
                 hashes.insert(*hash);
             }
@@ -286,67 +422,67 @@ pub(super) fn select_rows(
     parameters: impl Params,
     schema: &Schema,
 ) -> Result<Vec<RawRow>> {
-    db.query(sql, parameters, |raw| {
-        let mut row = Row {
-            id: raw.get(0)?,
-            partition: raw.get(1)?,
-            owner: raw.get(2)?,
-            issuer: raw.get(3)?,
-            labels: RowLabels {
-                declared: raw.get(4)?,
-                derived: raw.get(5)?,
-                integrity: raw.get(6)?,
-                existence: raw.get(7)?,
-                link: raw.get(8)?,
-            },
-            expiry: raw.get(9)?,
-            version: raw.get(10)?,
-            occurrence: raw.get(11)?,
-            fields: BTreeMap::new(),
-            field_labels: BTreeMap::new(),
-            reference_labels: BTreeMap::new(),
-            visibility: BTreeMap::new(),
-        };
-        let mut columns = BTreeMap::new();
-        let mut slot = crate::schema::HEADER.len();
-        for (&id, def) in &schema.fields {
-            if def.column {
-                if let Some(value) = raw.get(slot)? {
-                    columns.insert(id, value);
-                }
-                slot += 1;
-            }
-            if let Some(label) = raw.get(slot)? {
-                row.field_labels.insert(id, label);
+    db.query(sql, parameters, |raw| read_row(raw, schema))
+}
+
+fn read_row(raw: &SqlRow<'_>, schema: &Schema) -> rusqlite::Result<RawRow> {
+    let mut row = Row {
+        id: raw.get(0)?,
+        partition: raw.get(1)?,
+        owner: raw.get(2)?,
+        issuer: raw.get(3)?,
+        labels: RowLabels {
+            declared: raw.get(4)?,
+            derived: raw.get(5)?,
+            integrity: raw.get(6)?,
+            existence: raw.get(7)?,
+            link: raw.get(8)?,
+        },
+        expiry: raw.get(9)?,
+        version: raw.get(10)?,
+        occurrence: raw.get(11)?,
+        fields: BTreeMap::new(),
+        field_labels: BTreeMap::new(),
+        reference_labels: BTreeMap::new(),
+        visibility: BTreeMap::new(),
+    };
+    let mut columns = BTreeMap::new();
+    let mut slot = crate::schema::HEADER.len();
+    for (&id, def) in &schema.fields {
+        if def.column {
+            if let Some(value) = raw.get(slot)? {
+                columns.insert(id, value);
             }
             slot += 1;
-            if def.reference {
-                if let Some(bytes) = raw.get::<_, Option<[u8; 12]>>(slot)? {
-                    row.reference_labels.insert(
-                        id,
-                        ReferenceLabels {
-                            link: u32::from_be_bytes(bytes[0..4].try_into().expect("four bytes")),
-                            supplier: u32::from_be_bytes(
-                                bytes[4..8].try_into().expect("four bytes"),
-                            ),
-                            requirement: u32::from_be_bytes(
-                                bytes[8..12].try_into().expect("four bytes"),
-                            ),
-                        },
-                    );
-                }
-                slot += 1;
-            }
         }
-        for name in schema.indexes.keys() {
-            row.visibility.insert(index_id(name), raw.get(slot)?);
+        if let Some(label) = raw.get(slot)? {
+            row.field_labels.insert(id, label);
+        }
+        slot += 1;
+        if def.reference {
+            if let Some(bytes) = raw.get::<_, Option<[u8; 12]>>(slot)? {
+                row.reference_labels.insert(
+                    id,
+                    ReferenceLabels {
+                        link: u32::from_be_bytes(bytes[0..4].try_into().expect("four bytes")),
+                        supplier: u32::from_be_bytes(bytes[4..8].try_into().expect("four bytes")),
+                        requirement: u32::from_be_bytes(
+                            bytes[8..12].try_into().expect("four bytes"),
+                        ),
+                    },
+                );
+            }
             slot += 1;
         }
-        Ok(RawRow {
-            row,
-            payload: raw.get(12)?,
-            columns,
-        })
+    }
+    for name in schema.indexes.keys() {
+        row.visibility.insert(index_id(name), raw.get(slot)?);
+        slot += 1;
+    }
+    Ok(RawRow {
+        row,
+        payload: raw.get(12)?,
+        columns,
     })
 }
 
@@ -422,17 +558,7 @@ pub(super) fn upsert(
                 if !field.kind.external_column() {
                     return Sql::Blob(bytes);
                 }
-                let Some(hash) = externalize(&bytes) else {
-                    return Sql::Blob(inline_column(&bytes));
-                };
-                // Ordered columns retain a bounded prefix. The index collation
-                // resolves ties against the same snapshot's immutable blob bytes.
-                let mut key = vec![1];
-                if schema.indexed_field(id) {
-                    key.extend(&bytes[..BLOB_THRESHOLD]);
-                }
-                key.extend(hash);
-                Sql::Blob(key)
+                Sql::Blob(column_key(&bytes, externalize(&bytes)))
             }));
         }
         values.push(
@@ -498,31 +624,58 @@ pub(super) fn upsert(
         ),
         params_from_iter(values),
     )?;
-    // The index must still be able to compare the old key during replacement.
     for hash in old {
         release(db, &hash)?;
     }
     Ok(())
 }
 
-fn inline_column(bytes: &[u8]) -> Vec<u8> {
-    let mut inline = Vec::with_capacity(1 + bytes.len());
-    inline.push(0);
-    inline.extend(bytes);
-    inline
+/// Encodes the bytes SQLite compares and the reference used to load large values.
+fn column_key(bytes: &[u8], hash: Option<[u8; 32]>) -> Vec<u8> {
+    let mut key = Vec::with_capacity(hash.map_or(1 + bytes.len(), |_| EXTERNAL_KEY_LEN));
+    key.push(PRESENT);
+    if let Some(hash) = hash {
+        key.extend(&bytes[..BLOB_THRESHOLD]);
+        key.push(EXTERNAL);
+        key.extend(hash);
+    } else {
+        key.extend(bytes);
+    }
+    key
 }
 
-fn column_slot(value: &[u8], indexed: bool) -> Result<Slot<'_>> {
+fn external_prefix(value: &[u8]) -> Option<&[u8]> {
+    (value.len() == EXTERNAL_KEY_LEN
+        && value[0] == PRESENT
+        && value[EXTERNAL_PREFIX_LEN - 1] == EXTERNAL)
+        .then(|| &value[1..1 + BLOB_THRESHOLD])
+}
+
+fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
     match value.split_first() {
-        Some((&0, bytes)) if bytes.len() <= BLOB_THRESHOLD => Ok(Slot::Inline(bytes)),
-        Some((&1, bytes)) => {
-            let offset = if indexed { BLOB_THRESHOLD } else { 0 };
-            if let Some(hash) = bytes.get(offset..).and_then(|bytes| bytes.try_into().ok()) {
-                return Ok(Slot::External(hash));
-            }
-            Err(Error::Format("Invalid external column reference"))
-        }
+        Some((&PRESENT, bytes)) if bytes.len() <= BLOB_THRESHOLD => Ok(Slot::Inline(bytes)),
+        _ if external_prefix(value).is_some() => Ok(Slot::External(
+            value[EXTERNAL_PREFIX_LEN..]
+                .try_into()
+                .expect("digest length"),
+        )),
         _ => Err(Error::Format("Invalid column value tag or length")),
+    }
+}
+
+fn load_column<'a>(db: &Database, value: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    match column_slot(value)? {
+        Slot::Inline(bytes) => Ok(Cow::Borrowed(bytes)),
+        Slot::External(hash) => {
+            let bytes = fetch_blob(db, hash)?.ok_or(Error::Format(
+                "A column references an invalid or unknown large value",
+            ))?;
+            let prefix = &value[1..1 + BLOB_THRESHOLD];
+            if bytes.len() <= BLOB_THRESHOLD || !bytes.starts_with(prefix) {
+                return Err(Error::Format("External column bytes differ from their key"));
+            }
+            Ok(Cow::Owned(bytes))
+        }
     }
 }
 
@@ -602,6 +755,13 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
         .unwrap();
+        let collations = db
+            .query("PRAGMA collation_list", [], |row| row.get::<_, String>(1))
+            .unwrap();
+        assert_eq!(
+            collations.into_iter().collect::<BTreeSet<_>>(),
+            ["BINARY", "NOCASE", "RTRIM"].map(str::to_owned).into(),
+        );
         let table = table(relation);
         db.batch(&schema.create_table(&table)).unwrap();
         for ddl in schema.create_indexes(&table) {
@@ -609,7 +769,7 @@ mod tests {
         }
         for prefix in [None, Some(Value::Bytes(vec![1, 2, 3]))] {
             for reverse in [false, true] {
-                let (sql, params) = window_query(
+                let (sql, mut params) = window_query(
                     relation,
                     &schema,
                     &Window {
@@ -622,6 +782,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
+                params.push(integer(50));
                 let details = db
                     .query(
                         &format!("EXPLAIN QUERY PLAN {sql}"),

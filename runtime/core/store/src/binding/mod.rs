@@ -35,8 +35,8 @@ pub use rows::{ReferenceLabels, Row, RowLabels, Window};
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
 const WAL_BATCH_FRAMES: i32 = 512;
-// The format includes semantic type descriptors and tagged column values.
-const FORMAT: &[u8] = b"2";
+// This format stores bounded byte-order keys for large column values.
+const FORMAT: &[u8] = b"3";
 
 /// Maximum WAL pages for request-length readers and batches of up to 512 WAL
 /// frames. The writer applies backpressure before beginning at 512 frames.
@@ -190,12 +190,6 @@ impl Store {
             return Err(Error::Format("Missing SQLite page size"));
         };
         let page_size = *page_size;
-        let encoding = db.query("PRAGMA encoding", [], |row| row.get::<_, String>(0))?;
-        if encoding.as_slice() != ["UTF-8"] {
-            return Err(Error::Format(
-                "Indexed values require a UTF-8 SQLite database",
-            ));
-        }
         db.db.pragma_update(None, "cache_spill", false)?;
         db.db
             .pragma_update(None, "journal_size_limit", wal_bound_bytes(page_size))?;
@@ -512,6 +506,15 @@ fn migrate(
             "Removing fields or changing their semantic type requires a lifecycle migration",
         ));
     }
+    if previous
+        .fields
+        .iter()
+        .any(|(id, field)| schema.fields[id].path != field.path)
+    {
+        return Err(Error::Format(
+            "Changing an existing field path requires a lifecycle migration",
+        ));
+    }
     let add_only = previous
         .fields
         .iter()
@@ -602,7 +605,7 @@ mod tests {
         let path = dir.path().join("settings");
         for version in [1_u8, 2] {
             let mut store = Store::open(&path).unwrap();
-            let reader = store.reader().unwrap();
+            let mut reader = store.reader().unwrap();
             // Open another connection through exactly the same path as the worker.
             let checkpoint = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
             for db in [&store.db, &reader.db, &checkpoint] {
@@ -627,17 +630,40 @@ mod tests {
                     );
                 }
             }
+            if version == 2 {
+                let prior = reader
+                    .read(|snapshot| {
+                        snapshot
+                            .db
+                            .query("SELECT v FROM meta WHERE k = 'durability'", [], |row| {
+                                row.get::<_, [u8; 1]>(0)
+                            })
+                    })
+                    .unwrap();
+                assert_eq!(prior, [[1]]);
+            }
             drop(reader);
             drop(checkpoint);
-            store
-                .transact(|db, _| {
+            let write = || {
+                store.transact(|db, _| {
                     db.execute(
                         "INSERT OR REPLACE INTO meta VALUES ('durability', ?)",
                         [[version]],
                     )?;
                     Ok(())
                 })
-                .unwrap();
+            };
+            #[cfg(target_os = "macos")]
+            {
+                let (result, fullfsync_success) = probe::verify_fullfsync(write);
+                result.unwrap();
+                assert!(fullfsync_success > 0);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut write = write;
+                write().unwrap();
+            }
             store.reset_wal().unwrap();
             let checkpoint_work = store.take_checkpoint_work().unwrap();
             assert!(checkpoint_work.syncs > 0, "{checkpoint_work:?}");
@@ -645,6 +671,58 @@ mod tests {
             assert!(checkpoint_work.full_syncs > 0, "{checkpoint_work:?}");
             store.park().unwrap();
         }
+    }
+
+    #[test]
+    fn t_store_8_commits_511_pages_and_one_padding_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("padding");
+        // SQLite's unix VFS configures powersafe overwrite from the URI.
+        let uri = format!("file:{}?psow=0", path.display());
+        let db = Database::open(
+            Path::new(&uri),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        db.batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA powersafe_overwrite = 0;
+             PRAGMA cache_spill = OFF;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE payload (bytes BLOB);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        let length = 509 * (4096 - 4) + 1000;
+        transaction(&db, 4096, |db| {
+            // The insertion dirties 509 overflow pages, the table leaf, and
+            // the database header. The final frame is repeated for padding.
+            db.execute("INSERT INTO payload VALUES (zeroblob(?))", [length])?;
+            Ok(())
+        })
+        .unwrap();
+        let wal = std::fs::read(dir.path().join("padding-wal")).unwrap();
+        let frame = 4096 + WAL_FRAME_HEADER as usize;
+        let header = WAL_HEADER as usize;
+        assert_eq!(wal.len(), header + 512 * frame);
+        let commit = header + 510 * frame;
+        let padding = commit + frame;
+        assert_ne!(&wal[commit + 4..commit + 8], &[0; 4]);
+        assert_eq!(&wal[commit..commit + 8], &wal[padding..padding + 8]);
+        assert_eq!(
+            &wal[commit + WAL_FRAME_HEADER as usize..padding],
+            &wal[padding + WAL_FRAME_HEADER as usize..],
+        );
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            reader
+                .query_row("SELECT length(bytes) FROM payload", [], |row| row
+                    .get::<_, i32>(0))
+                .unwrap(),
+            length
+        );
     }
 
     fn write_position(store: &mut Store, position: u64) -> Result<()> {

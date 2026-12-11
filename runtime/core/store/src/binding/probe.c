@@ -1,9 +1,14 @@
-/* Observe SQLite I/O, bound WAL writes, and resolve ties between indexed blob prefixes. */
+/* Observe SQLite I/O and bound WAL writes. */
 
 #include <sqlite3.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 typedef struct {
     sqlite3_file file;
@@ -13,6 +18,10 @@ typedef struct {
     sqlite3_int64 wal_first_frame;
     int wal_limit_hit;
     int wal_pad_commit;
+    int wal_commit_reserved;
+#ifdef __APPLE__
+    const char *wal_path;
+#endif
 } ObservedFile;
 
 static sqlite3_vfs vfs;
@@ -21,6 +30,20 @@ static _Thread_local uint64_t bytes_read;
 static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
 static _Thread_local uint64_t full_syncs;
+#ifdef __APPLE__
+static _Thread_local int verify_fullfsync;
+static _Thread_local uint64_t fullfsync_success;
+
+void cf_store_begin_fullfsync_verification(void) {
+    fullfsync_success = 0;
+    verify_fullfsync = 1;
+}
+
+uint64_t cf_store_end_fullfsync_verification(void) {
+    verify_fullfsync = 0;
+    return fullfsync_success;
+}
+#endif
 
 static sqlite3_file *underlying(sqlite3_file *file) {
     return (sqlite3_file *)((ObservedFile *)file + 1);
@@ -72,8 +95,8 @@ static int exceeds_wal_budget(ObservedFile *file, const unsigned char *buffer,
     // With cache spill off, SQLite writes consecutive frames. A nonzero
     // database size in the frame header marks the commit. Reserve any sector
     // padding before publishing that header, so rejection can only leave
-    // uncommitted frames in the WAL.
-    if (size == WAL_FRAME_HEADER_SIZE &&
+    // uncommitted frames in the WAL. Padding repeats the commit mark.
+    if (!file->wal_commit_reserved && size == WAL_FRAME_HEADER_SIZE &&
         (offset - WAL_HEADER_SIZE) % file->wal_frame_size == 0 &&
         (buffer[4] || buffer[5] || buffer[6] || buffer[7])) {
         end = offset + file->wal_frame_size;
@@ -86,6 +109,7 @@ static int exceeds_wal_budget(ObservedFile *file, const unsigned char *buffer,
             end += (boundary - end + file->wal_frame_size - 1) /
                    file->wal_frame_size * file->wal_frame_size;
         }
+        file->wal_commit_reserved = 1;
     }
     return end - file->wal_first_frame > file->wal_limit_bytes;
 }
@@ -101,12 +125,25 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
     return result;
 }
 
-// On macOS the bundled unixSync passes SQLITE_SYNC_FULL to full_fsync,
-// which attempts fcntl(F_FULLFSYNC) and falls back to fsync on failure.
 static int Sync(sqlite3_file *file, int flags) {
+    ObservedFile *observed = (ObservedFile *)file;
     syncs++;
-    if ((flags & 0x0f) == SQLITE_SYNC_FULL) full_syncs++;
-    return ((ObservedFile *)file)->methods->xSync(underlying(file), flags);
+    int result = observed->methods->xSync(underlying(file), flags);
+    if (result == SQLITE_OK && (flags & 0x0f) == SQLITE_SYNC_FULL) {
+        full_syncs++;
+#ifdef __APPLE__
+        // Verify the WAL can complete a full flush even when SQLite's sync
+        // reports success after falling back to fsync. WAL locks live in shm.
+        if (verify_fullfsync && observed->wal_path != NULL) {
+            int fd = open(observed->wal_path, O_RDWR | O_CLOEXEC);
+            if (fd >= 0) {
+                if (fcntl(fd, F_FULLFSYNC, 0) == 0) fullfsync_success++;
+                close(fd);
+            }
+        }
+#endif
+    }
+    return result;
 }
 
 static const sqlite3_io_methods methods_v1 = {
@@ -135,6 +172,10 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
     if (inner->pMethods != NULL) {
         ((ObservedFile *)file)->methods = inner->pMethods;
         file->pMethods = inner->pMethods->iVersion >= 2 ? &methods_v2 : &methods_v1;
+#ifdef __APPLE__
+        // SQLite keeps the xOpen filename alive until xClose.
+        if (flags & SQLITE_OPEN_WAL) ((ObservedFile *)file)->wal_path = path;
+#endif
     }
     return result;
 }
@@ -150,17 +191,11 @@ int cf_store_install_probe(void) {
     return sqlite3_vfs_register(&vfs, 0);
 }
 
-static _Thread_local uint64_t comparison_rows;
-static _Thread_local uint64_t comparison_steps;
-static _Thread_local int comparison_failed;
-
-void cf_store_probe_counts(uint64_t counts[6]) {
+void cf_store_probe_counts(uint64_t counts[4]) {
     counts[0] = bytes_read;
     counts[1] = bytes_written;
     counts[2] = syncs;
     counts[3] = full_syncs;
-    counts[4] = comparison_rows;
-    counts[5] = comparison_steps;
 }
 
 int cf_store_budget_begin(sqlite3 *db, int page_size, int frames) {
@@ -176,6 +211,7 @@ int cf_store_budget_begin(sqlite3 *db, int page_size, int frames) {
     file->wal_limit_bytes = (sqlite3_int64)frames * file->wal_frame_size;
     file->wal_first_frame = 0;
     file->wal_limit_hit = 0;
+    file->wal_commit_reserved = 0;
     // SQLite takes the padding policy from the main file and the sector size
     // from the WAL file.
     file->wal_pad_commit = !(main->pMethods->xDeviceCharacteristics(main) &
@@ -190,95 +226,6 @@ int cf_store_budget_end(sqlite3 *db) {
     ObservedFile *file = (ObservedFile *)wal;
     file->wal_frame_size = 0;
     return file->wal_limit_hit;
-}
-
-enum { DIGEST_SIZE = 32, INDEX_PREFIX_SIZE = 512 };
-
-typedef struct {
-    const unsigned char *bytes;
-    int len;
-    const unsigned char *hash;
-} ValueKey;
-
-static int value_key(ValueKey *key, int len, const void *data) {
-    const unsigned char *bytes = data;
-    if (len < 1) return 0;
-    key->bytes = bytes + 1;
-    if (bytes[0] == 0) {
-        key->len = len - 1;
-        key->hash = NULL;
-        return 1;
-    }
-    if (bytes[0] == 1 && len == 1 + INDEX_PREFIX_SIZE + DIGEST_SIZE) {
-        key->len = INDEX_PREFIX_SIZE;
-        key->hash = bytes + 1 + INDEX_PREFIX_SIZE;
-        return 1;
-    }
-    return 0;
-}
-
-static int compare_bytes(const void *a, int na, const void *b, int nb) {
-    int order = memcmp(a, b, na < nb ? na : nb);
-    return order ? order : (na > nb) - (na < nb);
-}
-
-static int resolve_key(sqlite3 *db, ValueKey *key, sqlite3_stmt **stmt) {
-    if (key->hash == NULL) return 1;
-    int rc = sqlite3_prepare_v2(db, "SELECT bytes FROM blobs WHERE hash = ?",
-                               -1, stmt, NULL);
-    if (rc != SQLITE_OK) return 0;
-    rc = sqlite3_bind_blob(*stmt, 1, key->hash, DIGEST_SIZE, SQLITE_STATIC);
-    if (rc != SQLITE_OK) return 0;
-    rc = sqlite3_step(*stmt);
-    comparison_steps += sqlite3_stmt_status(*stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
-    if (rc != SQLITE_ROW) return 0;
-    comparison_rows++;
-    int len = sqlite3_column_bytes(*stmt, 0);
-    const void *bytes = sqlite3_column_blob(*stmt, 0);
-    if (len <= key->len || bytes == NULL || memcmp(bytes, key->bytes, key->len)) return 0;
-    key->bytes = bytes;
-    key->len = len;
-    return 1;
-}
-
-static int CompareValue(void *context, int na, const void *a, int nb, const void *b) {
-    sqlite3 *db = context;
-    ValueKey x, y;
-    if (value_key(&x, na, a) && value_key(&y, nb, b)) {
-        int order = memcmp(x.bytes, y.bytes, x.len < y.len ? x.len : y.len);
-        if (order) return order;
-        if (x.len <= y.len && x.hash == NULL) {
-            return x.len < y.len || y.hash != NULL ? -1 : 0;
-        }
-        if (y.len <= x.len && y.hash == NULL) return 1;
-        if (x.hash != NULL && y.hash != NULL && !memcmp(x.hash, y.hash, DIGEST_SIZE)) return 0;
-
-        // The nested statements share the caller's snapshot and only read
-        // the hash-keyed blob table. The index stores at most 512 key bytes
-        // and a digest, even when a tie requires comparing the full values.
-        sqlite3_stmt *xs = NULL;
-        sqlite3_stmt *ys = NULL;
-        int ok = resolve_key(db, &x, &xs) && resolve_key(db, &y, &ys);
-        if (ok) order = compare_bytes(x.bytes, x.len, y.bytes, y.len);
-        sqlite3_finalize(xs);
-        sqlite3_finalize(ys);
-        if (ok) return order;
-    }
-    // Collations lack an error return. Interrupt the enclosing statement
-    // and report the specific error at the Rust binding boundary.
-    comparison_failed = 1;
-    sqlite3_interrupt(db);
-    return compare_bytes(a, na, b, nb);
-}
-
-int cf_store_install_collation(sqlite3 *db) {
-    return sqlite3_create_collation(db, "cf_value", SQLITE_UTF8, db, CompareValue);
-}
-
-int cf_store_take_comparison_error(void) {
-    int failed = comparison_failed;
-    comparison_failed = 0;
-    return failed;
 }
 
 static _Thread_local int wal_frames;
