@@ -92,7 +92,7 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
 
 ### References
 
-A _reference_ is a value that names something. There are six kinds:
+A _reference_ is a value that names something. There are seven kinds:
 
 | Kind | Names | Written by an author as |
 | --- | --- | --- |
@@ -102,6 +102,7 @@ A _reference_ is a value that names something. There are six kinds:
 | Output | One exported output of one instance | The result of applying a pattern |
 | Query | An exported view that takes parameters, with the values it captured | A function from parameters to rows, passed as an input |
 | Pattern | A pattern, with the inputs bound so far | A pattern's name, or the result of `bind` |
+| Verb | One verb of one instance, or one handler with its state bound | A handler applied to its state, or a verb of an instance, passed as an input |
 
 - **DATA-8.** A reference cannot be made from a string, a number, or a hash.
   The function representation has no operation that produces one from data,
@@ -254,13 +255,15 @@ that holds its plan's hash and its owner.
 - **DATA-32.** Creating an instance writes its row, its bindings, and the
   rows of state its inputs supply. It compiles nothing and evaluates nothing.
 - **DATA-33.** Each input of an instance has one _binding_: a stored value,
-  or a reference of one of the six kinds. A binding is a row, and changing
+  or a reference of one of the seven kinds. A binding is a row, and changing
   it is an event that is admitted like any other write.
 - **DATA-34.** When a binding is made or changed, the core checks the
   source's exported shape against the shape the reader's plan states. A
   field is matched by its exported name, or by a former name that the
   source's lock records for it, and then by its type, by whether it may
-  hold no value, and by whether a row-set read may skip withheld rows. A
+  hold no value, and by whether a row-set read may skip withheld rows. An
+  input or an export of a function type, such as a query or a verb, is
+  matched by the types of its parameters and of its result. A
   source may export fields the reader does not ask for. No registry of
   field identifiers is shared between patterns. The binding stores the map
   from each of the reader's field identifiers to the source's, and from
@@ -390,6 +393,19 @@ name.
   upgrade it makes instances of the new version. An upgrade that removes or
   changes the type of an input some stored pattern reference binds is
   refused, as LIFE-12 refuses any upgrade that would break stored state.
+
+- **DATA-79.** A verb reference names a verb of an instance, or a handler
+  with its state bound. It can be bound as an input of an instance and of
+  a pattern reference, as a `publish` that a host hands to a kind it does
+  not name. Calling it in a handler sends its event (CORE-102), and binding
+  it to an event attribute sends the gesture's event to it (LANG-56). It
+  grants nothing: the event it sends is admitted or refused like any
+  other.
+- **DATA-80.** An instance is removed as a row is. A handler removes it
+  through a reference to it, admitted as DATA-55 says against the
+  instance's owner, and its state rows and bindings go with it (DATA-53).
+  An instance that a handler made and placed only in a collection its
+  maker owns is removed with its last occurrence there (DATA-29).
 
 ### Where a value comes from
 

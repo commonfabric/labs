@@ -368,6 +368,19 @@ branch label, and what the callee adds stays after it returns.
   [Labels and policy](08-labels-and-policy.md#where-checks-run) receives
   that label, the entity, and the position, and never a label that omits the
   branch label.
+- **CORE-102.** A sent event runs after the handler that sent it, in the
+  same batch and the same transaction when its target is in the same
+  space. Its acting principal is the acting principal of the event that
+  caused it (LABEL-24), and the sender's plan is counted in its integrity
+  as the supplier of a reference is (LABEL-46). If it is refused or
+  faults, the event that caused it is refused with it and nothing of
+  either is committed, and the refusal names the sent event's site
+  (LABEL-88). Sent events that send again run the same way, within the
+  originating event's fuel. A sent event whose target is in another space
+  is a separate event there
+  ([Across spaces and servers](12-across-spaces-and-servers.md)). This
+  requirement is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **CORE-58.** A fault ends the run. It carries the branch label joined with
   the labels of the operands that caused it. Everything the run staged is
   discarded: writes, creations with the identifiers and order keys they

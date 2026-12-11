@@ -306,7 +306,10 @@ declares one only where the author asks.
   what a member supplies for one of these fields writes the member's row
   in the same transaction, by running that member's plan for that member
   alone (VIEW-20). Indexes, text indexes, and vector indexes are declared
-  over it as over a stored collection (STORE-6, SEARCH-14).
+  over it as over a stored collection (STORE-6, SEARCH-14). Each row
+  carries its member's labels and the `skip` permission its member's plan
+  declares (DATA-69), so a read of the relation is strict or `skip` row by
+  row as a read of that member's own relation would be (LABEL-40).
 - **VIEW-78.** A window, a filter, an order, a search, or an aggregate over
   fields the interface relation holds reads that relation and nothing of
   any member. It loads and evaluates no member plan, and its work is that
