@@ -1,18 +1,13 @@
 /**
- * Putting an environment variable into the shell profiles a person's
- * terminals actually read. The key tool uses it to finish the opt-in:
- * installing a key file does nothing on its own, because recording turns
- * on when CF_TEST_RECORDS_KEY_FILE names it in the environment every
- * later shell inherits.
- *
- * The lines carry a marker comment, so a second run recognizes its own
- * work and appends nothing. A line that sets the variable to something
- * else, or sets it without exporting it, is reported and left alone: a
- * profile is a person's file, and the tool's job there is to say what it
- * found.
+ * Repointing and removing the export of an environment variable that
+ * earlier versions of the key tool wrote into a person's shell profiles.
+ * Those lines carry a marker comment, which is how a line this tool
+ * wrote is told from a person's own: only a marked line, word for word
+ * as the tool writes it, is ever changed, and any other line setting the
+ * variable is reported and left alone.
  */
 
-import { dirname, join } from "@std/path";
+import { join } from "@std/path";
 import { replaceFile } from "./test-records-atomic-write.ts";
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
 
@@ -21,47 +16,6 @@ export const MARKER = "# common-fabric test-records reporting key";
 
 /** Shell families with their own profile paths and assignment syntax. */
 export type ShellKind = "zsh" | "bash" | "fish" | "posix";
-
-/** What one profile file's update did. */
-export type ProfileOutcome =
-
-  /** The line was appended. */
-  | "added"
-  /** The variable is already exported with this value. */
-  | "present"
-  /** The variable is already set to something else; nothing was written. */
-  | "conflict"
-  /**
-   * The variable is set to this value but never exported, so the
-   * programs the shell starts do not see it; nothing was written.
-   */
-  | "unexported"
-  /**
-   * A login shell reads this file first and it does not exist. Creating
-   * it would stop the shell reading the file it falls back to, so the
-   * person is told rather than the file written.
-   */
-  | "absent";
-
-export interface ProfileUpdate {
-  path: string;
-  outcome: ProfileOutcome;
-
-  /** The line already in the file, for a conflict or an unexported set. */
-  existing?: string;
-}
-
-/** An assignment of one variable found in a profile. */
-export interface ProfileSetting {
-  /** The line, as the profile carries it. */
-  line: string;
-
-  /** Whether the assignment reaches the programs the shell starts. */
-  exported: boolean;
-
-  /** The path it names, read the way the shell reads it. */
-  value: string;
-}
 
 /** The login shell's family, read from SHELL. */
 export function shellKind(env: Environment = Deno.env.get): ShellKind {
@@ -74,17 +28,10 @@ export function shellKind(env: Environment = Deno.env.get): ShellKind {
 }
 
 /**
- * The profile files to hold the export, the one a login shell reads
- * first at the head. Every one of these that exists is updated, because
- * bash splits its startup between two files differently on macOS than on
- * Linux and a person whose terminal reads only one of them would
- * otherwise get a line that never runs.
- *
- * For zsh this is .zshenv rather than .zshrc. A test run started by
- * something other than a person typing — an agent's shell, a script, an
- * editor's task runner — is not an interactive shell, and .zshrc is
- * only read by interactive ones. Recording has to survive that, so the
- * export goes in the file every zsh reads.
+ * The profile files the key tool wrote its export to, the one a login
+ * shell reads first at the head: both of bash's, since bash splits its
+ * startup between them differently on macOS than on Linux, and for zsh
+ * .zshenv, the file every zsh reads.
  */
 export function profileCandidates(
   env: Environment = Deno.env.get,
@@ -117,10 +64,8 @@ function zshDir(env: Environment, home: string): string {
 }
 
 /**
- * Profiles that are not written but are read for a setting already
- * there, because a shell reads them after the one written and what they
- * say would win. A zsh reads .zshenv first and then, depending on how
- * the shell was started, .zprofile, .zshrc, and .zlogin.
+ * The other profiles a zsh reads, after .zshenv and depending on how the
+ * shell was started, where a setting of the variable can also be.
  */
 export function profilesToInspect(
   env: Environment = Deno.env.get,
@@ -148,12 +93,6 @@ function splitHome(
   return normalized.startsWith(`${normalizedRoot}/`)
     ? { underHome: true, rest: path.slice(root.length) }
     : { underHome: false, rest: path };
-}
-
-/** A path under the home directory written through $HOME. */
-export function homeRelative(path: string, home: string | undefined): string {
-  const split = splitHome(path, home);
-  return split.underHome ? `$HOME${split.rest}` : split.rest;
 }
 
 /**
@@ -187,222 +126,32 @@ export function exportLine(
     : `export ${name}=${quoted}`;
 }
 
-/** A value with any comment that follows it on the line taken off. */
-function stripComment(text: string): string {
-  let quote: string | undefined;
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index];
-    if (character === "\\" && quote !== "'") {
-      index += 1;
-      continue;
-    }
-    if (quote !== undefined) {
-      if (character === quote) quote = undefined;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      quote = character;
-      continue;
-    }
-    const preceding = text[index - 1];
-    if (
-      character === "#" &&
-      (index === 0 || preceding === undefined || /\s/.test(preceding))
-    ) {
-      return text.slice(0, index);
-    }
-  }
-  return text;
-}
-
 /**
- * The path an assignment names, read the way the shell reads it: single
- * quotes hold their contents literally, double quotes and bare text
- * expand $HOME and act on backslashes, and an escaped dollar sign is a
- * dollar sign.
+ * The line of a profile that sets a variable, in any of the shells'
+ * syntaxes, if one does.
  */
-export function effectiveValue(
-  text: string,
-  home: string | undefined,
-): string {
-  const trimmed = stripComment(text).trim();
-  if (
-    trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  const body = trimmed.length >= 2 && trimmed.startsWith('"') &&
-      trimmed.endsWith('"')
-    ? trimmed.slice(1, -1)
-    : trimmed;
-  const root = home === undefined || home.length === 0
-    ? undefined
-    : home.replace(/[\\/]+$/, "");
-  let value = "";
-  for (let index = 0; index < body.length; index += 1) {
-    const character = body[index]!;
-    if (character === "\\") {
-      value += body[index + 1] ?? "";
-      index += 1;
-      continue;
-    }
-    // A name only ends at $HOME when what follows cannot continue it,
-    // which is what keeps $HOMEBREW from reading as $HOME plus BREW.
-    const home$ = body.slice(index).match(
-      /^\$(?:\{HOME\}|HOME(?![A-Za-z0-9_]))/,
-    );
-    if (home$ !== null && root !== undefined) {
-      value += root;
-      index += home$[0].length - 1;
-      continue;
-    }
-    value += character;
-  }
-  return value;
+export function settingLine(text: string, name: string): string | undefined {
+  const assignment = new RegExp(`^(?:export\\s+)?${name}=`);
+  const set = new RegExp(`^set\\s+(?:-\\S+\\s+)*${name}\\s`);
+  return text.split("\n").map((line) => line.trim()).find((line) =>
+    assignment.test(line) || set.test(line)
+  );
 }
 
-/** Whether the flags of a fish `set` export the variable. */
-function fishExports(flags: string): boolean {
-  let exported = false;
-  for (const flag of flags.trim().split(/\s+/)) {
-    if (flag.startsWith("--")) {
-      if (flag === "--export") exported = true;
-      if (flag === "--unexport") exported = false;
-      continue;
-    }
-    if (!flag.startsWith("-")) continue;
-    const letters = flag.slice(1);
-    if (letters.includes("x")) exported = true;
-    if (letters.includes("u")) exported = false;
-  }
-  return exported;
-}
+/** What a profile holds, if it exists and can be read. */
+type ProfileRead =
+  | { kind: "missing" }
+  | { kind: "unreadable" }
+  | { kind: "text"; text: string };
 
-/** The assignment of a variable a profile already carries, if any. */
-export function parseSetting(
-  text: string,
-  name: string,
-  home?: string,
-): ProfileSetting | undefined {
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("#")) continue;
-    const assignment = line.match(new RegExp(`^(export\\s+)?${name}=(.*)$`));
-    if (assignment !== null) {
-      return {
-        line,
-        exported: assignment[1] !== undefined,
-        value: effectiveValue(assignment[2] ?? "", home),
-      };
-    }
-    const set = line.match(
-      new RegExp(`^set\\s+((?:-\\S+\\s+)*)${name}\\s+(.*)$`),
-    );
-    if (set !== null) {
-      return {
-        line,
-        exported: fishExports(set[1] ?? ""),
-        value: effectiveValue(set[2] ?? "", home),
-      };
-    }
-  }
-  return undefined;
-}
-
-async function readIfPresent(path: string): Promise<string | undefined> {
+async function readProfile(path: string): Promise<ProfileRead> {
   try {
-    return await Deno.readTextFile(path);
+    return { kind: "text", text: await Deno.readTextFile(path) };
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return undefined;
-    throw error;
+    return error instanceof Deno.errors.NotFound
+      ? { kind: "missing" }
+      : { kind: "unreadable" };
   }
-}
-
-/** What a profile that already sets the variable amounts to. */
-function verdict(
-  path: string,
-  existing: ProfileSetting,
-  value: string,
-): ProfileUpdate {
-  if (existing.value !== value) {
-    return { path, outcome: "conflict", existing: existing.line };
-  }
-  return existing.exported
-    ? { path, outcome: "present" }
-    : { path, outcome: "unexported", existing: existing.line };
-}
-
-async function updateOne(
-  path: string,
-  name: string,
-  line: string,
-  value: string,
-  home: string | undefined,
-  create: boolean,
-): Promise<ProfileUpdate | undefined> {
-  const text = await readIfPresent(path);
-  if (text === undefined && !create) return undefined;
-  const existing = parseSetting(text ?? "", name, home);
-  if (existing !== undefined) return verdict(path, existing, value);
-  const separator = text === undefined || text.length === 0
-    ? ""
-    : text.endsWith("\n")
-    ? "\n"
-    : "\n\n";
-  await Deno.mkdir(dirname(path), { recursive: true });
-  await Deno.writeTextFile(path, `${separator}${MARKER}\n${line}\n`, {
-    append: true,
-  });
-  return { path, outcome: "added" };
-}
-
-/**
- * Exports one variable from the login shell's profiles, returning what
- * each file's update did. Every profile that exists is written; when
- * none does, the one a login shell reads first is created. A first
- * profile that is missing while a later one exists is reported and not
- * created, since creating it is what stops a login shell reading the
- * file it falls back to.
- */
-export async function exportFromProfiles(
-  name: string,
-  value: string,
-  env: Environment = Deno.env.get,
-  os: string = Deno.build.os,
-): Promise<ProfileUpdate[]> {
-  const candidates = profileCandidates(env, os);
-  if (candidates.length === 0) return [];
-  const home = readEnv("HOME", env) ?? readEnv("USERPROFILE", env);
-  const line = exportLine(shellKind(env), name, value, home);
-  const updates: ProfileUpdate[] = [];
-  for (const path of profilesToInspect(env)) {
-    const text = await readIfPresent(path);
-    if (text === undefined) continue;
-    const existing = parseSetting(text, name, home);
-    if (existing === undefined) continue;
-    updates.push(verdict(path, existing, value));
-  }
-  for (const path of candidates) {
-    const update = await updateOne(path, name, line, value, home, false);
-    if (update !== undefined) updates.push(update);
-  }
-  if (!updates.some((update) => candidates.includes(update.path))) {
-    const created = await updateOne(
-      candidates[0]!,
-      name,
-      line,
-      value,
-      home,
-      true,
-    );
-    if (created !== undefined) updates.push(created);
-    return updates;
-  }
-  const first = candidates[0]!;
-  if (!updates.some((update) => update.path === first)) {
-    updates.unshift({ path: first, outcome: "absent" });
-  }
-  return updates;
 }
 
 /** What one profile file's removal did. */
@@ -411,7 +160,9 @@ export type RemovalOutcome =
   /** The line this tool wrote was taken out. */
   | "removed"
   /** The variable is set by a line this tool did not write. */
-  | "kept";
+  | "kept"
+  /** The file cannot be read or rewritten, so it was left as it is. */
+  | "inaccessible";
 
 export interface ProfileRemoval {
   path: string;
@@ -460,26 +211,39 @@ export function stripMarkedBlock(
  */
 export async function unexportFromProfiles(
   name: string,
-  value: string,
+  values: readonly string[],
   env: Environment = Deno.env.get,
   os: string = Deno.build.os,
 ): Promise<ProfileRemoval[]> {
   const removals: ProfileRemoval[] = [];
   const home = readEnv("HOME", env) ?? readEnv("USERPROFILE", env);
-  const written = exportLine(shellKind(env), name, value, home);
+  const kind = shellKind(env);
+  const lines = values.map((value) => exportLine(kind, name, value, home));
   const paths = [...profileCandidates(env, os), ...profilesToInspect(env)];
   for (const path of paths) {
-    const text = await readIfPresent(path);
-    if (text === undefined) continue;
-    const stripped = stripMarkedBlock(text, written);
-    if (stripped.removed) {
-      await replaceFile(path, stripped.text);
-      removals.push({ path, outcome: "removed" });
+    const read = await readProfile(path);
+    if (read.kind === "missing") continue;
+    if (read.kind === "unreadable") {
+      removals.push({ path, outcome: "inaccessible" });
       continue;
     }
-    const existing = parseSetting(text, name);
+    const { text } = read;
+    let stripped = { text, removed: false };
+    for (const written of lines) {
+      const next = stripMarkedBlock(stripped.text, written);
+      stripped = { text: next.text, removed: stripped.removed || next.removed };
+    }
+    if (stripped.removed) {
+      const replaced = await replaceFile(path, stripped.text).then(
+        () => true,
+        () => false,
+      );
+      removals.push({ path, outcome: replaced ? "removed" : "inaccessible" });
+      continue;
+    }
+    const existing = settingLine(text, name);
     if (existing !== undefined) {
-      removals.push({ path, outcome: "kept", existing: existing.line });
+      removals.push({ path, outcome: "kept", existing });
     }
   }
   return removals;
@@ -487,9 +251,11 @@ export async function unexportFromProfiles(
 
 /**
  * Points this tool's export of a variable at a new value in every
- * profile it writes or reads, returning the profiles it changed. Only a
- * marked line that is word for word the one this tool writes for the
- * old value changes; any other line is a person's own.
+ * profile it writes or reads, saying which profiles it changed and which
+ * hold the old line but could not be rewritten. Only a marked line that
+ * is word for word the one this tool writes for the old value changes;
+ * any other line is a person's own. A profile that cannot be read is
+ * passed over here and named by uninstall.
  */
 export async function reexportFromProfiles(
   name: string,
@@ -497,18 +263,21 @@ export async function reexportFromProfiles(
   to: string,
   env: Environment = Deno.env.get,
   os: string = Deno.build.os,
-): Promise<string[]> {
+): Promise<{ repointed: string[]; stuck: string[] }> {
   const home = readEnv("HOME", env) ?? readEnv("USERPROFILE", env);
   const kind = shellKind(env);
   const written = exportLine(kind, name, from, home);
   const replacement = exportLine(kind, name, to, home);
-  const changed: string[] = [];
+  const result: { repointed: string[]; stuck: string[] } = {
+    repointed: [],
+    stuck: [],
+  };
   for (
     const path of [...profileCandidates(env, os), ...profilesToInspect(env)]
   ) {
-    const text = await readIfPresent(path);
-    if (text === undefined) continue;
-    const lines = text.split("\n");
+    const read = await readProfile(path);
+    if (read.kind !== "text") continue;
+    const lines = read.text.split("\n");
     let found = false;
     for (let index = 1; index < lines.length; index += 1) {
       if (
@@ -519,13 +288,11 @@ export async function reexportFromProfiles(
       }
     }
     if (!found) continue;
-    await replaceFile(path, lines.join("\n"));
-    changed.push(path);
+    const replaced = await replaceFile(path, lines.join("\n")).then(
+      () => true,
+      () => false,
+    );
+    (replaced ? result.repointed : result.stuck).push(path);
   }
-  return changed;
-}
-
-/** The command that loads a profile into the shell already running. */
-export function reloadHint(path: string, kind: ShellKind): string {
-  return kind === "fish" ? `source ${path}` : `. ${path}`;
+  return result;
 }

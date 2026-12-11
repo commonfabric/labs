@@ -7,8 +7,8 @@
  *   deno task test-records-key setup
  *     Generates a delivery identity, dispatches the minting workflow —
  *     or prints the page to run it in a browser, which is the supported
- *     minimum of a read-only token — then watches until the run delivers,
- *     installs the key, and exports it from the login shell's profiles.
+ *     minimum of a read-only token — then watches until the run delivers
+ *     and installs the key where test runs look for it.
  *     It waits as long as the run takes and stops on Ctrl-C; running it
  *     again resumes from wherever it got to. Pass --rotate to mint a
  *     replacement for a key that is already installed.
@@ -21,7 +21,8 @@
  *
  *   deno task test-records-key uninstall
  *     Takes back everything setup put on the workstation: the key, the
- *     delivery identity, and the export it added to the profiles.
+ *     delivery identity, and any export of the key an earlier version of
+ *     this tool added to the shell profiles and agent harnesses.
  *
  * With commit access every part is self-service. Without it, a team member
  * dispatches the minting workflow with the requester's recipient and login,
@@ -51,8 +52,10 @@ import {
   configDir as sharedConfigDir,
   IDENTITY_FILE_NAME,
   KEY_FILE_NAME,
+  keyFilePath as sharedKeyFilePath,
   legacyConfigDir,
   MINT_WORKFLOW_FILE,
+  movedKeyPath,
   parsePersonalKeyFile,
   type PersonalKeyFile,
   REPO,
@@ -61,17 +64,11 @@ import { readZip } from "./test-records-zip.ts";
 import {
   type AgentConfigRemoval,
   type AgentConfigUpdate,
-  exportFromAgentConfigs,
   reexportFromAgentConfigs,
   unexportFromAgentConfigs,
 } from "./test-records-agent-config.ts";
 import {
-  exportFromProfiles,
-  exportLine,
-  type ProfileUpdate,
   reexportFromProfiles,
-  reloadHint,
-  shellKind,
   unexportFromProfiles,
 } from "./test-records-shell-config.ts";
 
@@ -101,12 +98,21 @@ export class KeyToolError extends Error {
   override name = "KeyToolError";
 }
 
+/** A GitHub token, and where it was found. */
+export interface GithubToken {
+  /** What a person would look at to find it, such as `GH_TOKEN`. */
+  source: string;
+  token: string;
+}
+
 /** What the two commands reach outside the process through, injectable so
  * tests run them against stubs. */
 export interface KeyToolDeps {
   env: Environment;
   fetchImpl: typeof fetch;
-  githubToken: () => Promise<string | undefined>;
+
+  /** Every GitHub token this workstation offers, in the order to try them. */
+  githubTokens: () => Promise<GithubToken[]>;
 
   /** Waits out one polling interval. */
   pause: () => Promise<void>;
@@ -116,37 +122,56 @@ export interface KeyToolDeps {
 export type CommandRunner = (
   command: string,
   args: string[],
+  env?: Record<string, string>,
 ) => Promise<{ code: number; stdout: Uint8Array }>;
 
 /**
- * Runs a command, collecting its exit code and standard output and
- * discarding its standard error.
+ * Runs a command with `env` added to its environment, collecting its
+ * exit code and standard output and discarding its standard error.
  */
-export const runCommand: CommandRunner = (command, args) =>
-  new Deno.Command(command, { args, stdout: "piped", stderr: "null" })
-    .output();
+export const runCommand: CommandRunner = (command, args, env) =>
+  new Deno.Command(command, {
+    args,
+    stdout: "piped",
+    stderr: "null",
+    ...(env !== undefined ? { env } : {}),
+  }).output();
+
+/** The variables that hold a GitHub token, in the order `gh` reads them. */
+const TOKEN_VARIABLES = ["GH_TOKEN", "GITHUB_TOKEN"];
 
 /**
- * The GitHub token to work with: the environment's, and otherwise
- * whatever the `gh` command line is signed in as. A machine with
- * neither has no token, which each command reports in its own terms.
+ * The GitHub tokens to try: each variable's, then the one the `gh`
+ * command line stores for github.com. `gh` is asked with those variables
+ * emptied, because it answers with a variable's token whenever one is
+ * set, and a stale token left in a variable would otherwise hide the
+ * stored one. A token found twice is listed once.
  */
-export function defaultGithubToken(
+export async function defaultGithubTokens(
   env: Environment = Deno.env.get,
   run: CommandRunner = runCommand,
-): Promise<string | undefined> {
-  return (async () => {
-    const fromEnv = readEnv("GH_TOKEN", env) ?? readEnv("GITHUB_TOKEN", env);
-    if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
-    try {
-      const { code, stdout } = await run("gh", ["auth", "token"]);
-      if (code !== 0) return undefined;
-      const token = new TextDecoder().decode(stdout).trim();
-      return token.length > 0 ? token : undefined;
-    } catch {
-      return undefined;
+): Promise<GithubToken[]> {
+  const tokens: GithubToken[] = [];
+  const add = (source: string, token: string | undefined) => {
+    const trimmed = token?.trim() ?? "";
+    if (trimmed.length === 0) return;
+    if (tokens.some((found) => found.token === trimmed)) return;
+    tokens.push({ source, token: trimmed });
+  };
+  for (const name of TOKEN_VARIABLES) add(name, readEnv(name, env));
+  try {
+    const { code, stdout } = await run(
+      "gh",
+      ["auth", "token", "--hostname", "github.com"],
+      Object.fromEntries(TOKEN_VARIABLES.map((name) => [name, ""])),
+    );
+    if (code === 0) {
+      add("`gh auth token`", new TextDecoder().decode(stdout));
     }
-  })();
+  } catch {
+    // A workstation without `gh` offers only what the variables hold.
+  }
+  return tokens;
 }
 
 /**
@@ -159,7 +184,7 @@ export function defaultDeps(
   return {
     env: Deno.env.get,
     fetchImpl: fetch,
-    githubToken: () => defaultGithubToken(),
+    githubTokens: () => defaultGithubTokens(),
     pause: () => wait(POLL_INTERVAL_MS),
   };
 }
@@ -172,39 +197,60 @@ function configDir(env: Environment): string {
   return dir;
 }
 
-function home(env: Environment): string | undefined {
-  return readEnv("HOME", env) ?? readEnv("USERPROFILE", env);
-}
-
 function identityPath(env: Environment): string {
   return join(configDir(env), IDENTITY_FILE_NAME);
 }
 
 function keyFilePath(env: Environment): string {
-  return join(configDir(env), KEY_FILE_NAME);
+  const path = sharedKeyFilePath(env);
+  if (path === undefined) {
+    throw new KeyToolError("Neither XDG_CONFIG_HOME nor HOME is set.");
+  }
+  return path;
 }
 
+/**
+ * The statuses GitHub answers a token with that may not do what was
+ * asked: one that has expired, one that may only read, and one that
+ * cannot see the repository.
+ */
+const REFUSALS = [401, 403, 404];
+
+/**
+ * Makes a GitHub API request with each of a person's tokens in turn,
+ * going on to the next while GitHub refuses one, and answers with the
+ * first response that is not a refusal, or with the last refusal. A
+ * refused request did nothing, so asking again with another token cannot
+ * do anything twice.
+ */
 async function github(
   deps: KeyToolDeps,
-  token: string,
+  tokens: readonly [string, ...string[]],
   method: string,
   path: string,
   body?: unknown,
 ): Promise<Response> {
-  try {
-    return await deps.fetchImpl(`${API}${path}`, {
-      method,
-      headers: {
-        accept: "application/vnd.github+json",
-        authorization: `Bearer ${token}`,
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-  } catch (error) {
-    throw new KeyToolError(
-      `Cannot reach ${API}: ${describeFailure(error)}`,
-    );
+  for (let index = 0;; index += 1) {
+    let response: Response;
+    try {
+      response = await deps.fetchImpl(`${API}${path}`, {
+        method,
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${tokens[index]}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch (error) {
+      throw new KeyToolError(
+        `Cannot reach ${API}: ${describeFailure(error)}`,
+      );
+    }
+    if (index === tokens.length - 1 || !REFUSALS.includes(response.status)) {
+      return response;
+    }
+    await response.text();
   }
 }
 
@@ -240,17 +286,72 @@ async function ensureIdentity(
   return identity;
 }
 
-/** The GitHub login a token belongs to. */
-async function githubLogin(
-  deps: KeyToolDeps,
-  token: string,
-): Promise<string | undefined> {
-  const who = await github(deps, token, "GET", "/user");
-  if (!who.ok) {
-    await who.text();
-    return undefined;
+/**
+ * The GitHub login of the first token GitHub accepts, and every token
+ * here that belongs to that login, in the order found; or, when there is
+ * none, what to tell the person.
+ */
+type SignIn =
+  | { signedIn: true; login: string; tokens: [string, ...string[]] }
+  | { signedIn: false; problem: string };
+
+/**
+ * Who this person is on GitHub. A token GitHub refuses, answering 401 or
+ * a 403 that is not a rate limit, is passed over, being expired,
+ * revoked, or unable to read a profile. Any other failure ends the
+ * search while no login is known, since the next token could belong to
+ * someone else; a token of another login is left out, so every token
+ * kept acts for the same person.
+ */
+async function signIn(deps: KeyToolDeps): Promise<SignIn> {
+  const refusals: string[] = [];
+  let signedIn: { login: string; tokens: [string, ...string[]] } | undefined;
+  for (const { source, token } of await deps.githubTokens()) {
+    const who = await github(deps, [token], "GET", "/user");
+    if (!who.ok) {
+      await who.text();
+      const limited = who.status === 429 ||
+        who.headers.get("x-ratelimit-remaining") === "0";
+      if (who.status === 401 || (who.status === 403 && !limited)) {
+        refusals.push(`${source}: HTTP ${who.status}`);
+      } else if (signedIn === undefined) {
+        return {
+          signedIn: false,
+          problem: `Asking GitHub whose ${source} is failed: HTTP ` +
+            `${who.status}${limited ? " (rate limited)" : ""}`,
+        };
+      }
+      continue;
+    }
+    const { login: owner } = await who.json() as { login?: string };
+    if (owner === undefined || owner.length === 0) {
+      refusals.push(`${source}: no login in GitHub's answer`);
+      continue;
+    }
+    if (signedIn === undefined) {
+      signedIn = { login: owner, tokens: [token] };
+    } else if (owner.toLowerCase() === signedIn.login.toLowerCase()) {
+      signedIn.tokens.push(token);
+    }
   }
-  return (await who.json() as { login?: string }).login;
+  if (signedIn !== undefined) return { signedIn: true, ...signedIn };
+  if (refusals.length === 0) {
+    return {
+      signedIn: false,
+      problem: "No GitHub token was found. Sign in with `gh auth login`, " +
+        "or set GH_TOKEN.",
+    };
+  }
+  return {
+    signedIn: false,
+    problem: `GitHub would not say who you are with any token found here:
+
+${refusals.map((refusal) => `    ${refusal}`).join("\n")}
+
+HTTP 401 means the token has expired or been revoked; HTTP 403 means it
+may not read your profile. Sign in again with \`gh auth login\`, and
+unset GH_TOKEN or GITHUB_TOKEN if it holds such a token.`,
+  };
 }
 
 /** The name the workflow gives this recipient's sealed delivery. */
@@ -264,7 +365,7 @@ function mintWorkflowUrl(): string {
 }
 
 interface DispatchResult {
-  /** The run GitHub started, when the token could dispatch. */
+  /** The run GitHub started, when a token could dispatch. */
   runId?: number;
 
   /**
@@ -275,20 +376,20 @@ interface DispatchResult {
 }
 
 /**
- * Asks GitHub to run the minting workflow. Dispatching takes repository
- * write access — that call is the authorization check — so a token that
- * can only read comes back refused and the caller falls back to the
- * browser.
+ * Asks GitHub to run the minting workflow, with each of the person's
+ * tokens until one may. Dispatching takes repository write access —
+ * that call is the authorization check — so when every token can only
+ * read, the caller falls back to the browser.
  */
 async function dispatchMint(
   deps: KeyToolDeps,
-  token: string,
+  tokens: readonly [string, ...string[]],
   recipient: string,
   username: string,
 ): Promise<DispatchResult> {
   const dispatched = await github(
     deps,
-    token,
+    tokens,
     "POST",
     `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/dispatches`,
     { ref: "main", inputs: { recipient, username }, return_run_details: true },
@@ -305,17 +406,16 @@ async function dispatchMint(
     return { runId: workflow_run_id };
   }
   const body = await dispatched.text();
-  // A token that may only read is answered 401, 403, or — on a
-  // repository it cannot see — 404. Anything else is the workflow or
-  // GitHub failing, which no amount of clicking in a browser fixes.
-  if (![401, 403, 404].includes(dispatched.status)) {
+  // Anything but a refusal is the workflow or GitHub failing, which no
+  // amount of clicking in a browser fixes.
+  if (!REFUSALS.includes(dispatched.status)) {
     throw new KeyToolError(
       `Dispatching the minting workflow failed: HTTP ${dispatched.status} ` +
         `${body.slice(0, 200)}`,
     );
   }
   console.log(
-    `This token cannot dispatch the workflow (HTTP ${dispatched.status}).`,
+    `No token here can dispatch the workflow (HTTP ${dispatched.status}).`,
   );
   const at = Date.parse(dispatched.headers.get("date") ?? "");
   return Number.isNaN(at) ? {} : { refusedAt: at };
@@ -357,7 +457,7 @@ interface RunMatch {
 
 /** What a search for the requester's own minting run works from. */
 interface RunSearch {
-  token: string;
+  tokens: readonly [string, ...string[]];
   recipient: string;
   artifactName: string;
   login: string;
@@ -392,7 +492,7 @@ async function listCandidateRuns(
   if (search.runId !== undefined) {
     const res = await github(
       deps,
-      search.token,
+      search.tokens,
       "GET",
       `/repos/${REPO}/actions/runs/${search.runId}`,
     );
@@ -416,7 +516,7 @@ async function listCandidateRuns(
   for (let page = 1;; page += 1) {
     const res = await github(
       deps,
-      search.token,
+      search.tokens,
       "GET",
       `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/runs` +
         `?per_page=${RUNS_PER_PAGE}&page=${page}` +
@@ -481,7 +581,7 @@ async function findMintRun(
     if (run.status === "completed" && run.conclusion === "success") {
       const artifact = await deliveryArtifact(
         deps,
-        search.token,
+        search.tokens,
         run.id,
         search.artifactName,
       );
@@ -510,13 +610,13 @@ async function findMintRun(
 /** The id of a run's sealed delivery, when it published an unexpired one. */
 async function deliveryArtifact(
   deps: KeyToolDeps,
-  token: string,
+  tokens: readonly [string, ...string[]],
   runId: number,
   artifactName: string,
 ): Promise<number | undefined> {
   const res = await github(
     deps,
-    token,
+    tokens,
     "GET",
     `/repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100`,
   );
@@ -544,14 +644,14 @@ async function deliveryArtifact(
  */
 async function installDelivery(
   deps: KeyToolDeps,
-  token: string,
+  tokens: readonly [string, ...string[]],
   identity: KeyDeliveryIdentity,
   login: string,
   artifactId: number,
 ): Promise<string> {
   const download = await github(
     deps,
-    token,
+    tokens,
     "GET",
     `/repos/${REPO}/actions/artifacts/${artifactId}/zip`,
   );
@@ -601,88 +701,38 @@ async function installDelivery(
 }
 
 /**
- * Exports the key file from the login shell's profiles and says what
- * each file's update did.
+ * Says whether test runs here will report with the key at `path`. A run
+ * uses the file CF_TEST_RECORDS_KEY_FILE names whenever that variable is
+ * set, and the installed key only when it is not, so a variable naming
+ * another file decides instead, and an empty one turns recording off.
  */
-async function exportKeyFile(
-  deps: KeyToolDeps,
-  path: string,
-): Promise<ProfileUpdate[]> {
-  const updates = await exportFromProfiles(
-    RECORDS_KEY_FILE_VARIABLE,
-    path,
-    deps.env,
-  );
-  if (updates.length === 0) {
+function reportKeyInUse(deps: KeyToolDeps, path: string): void {
+  const named = readEnv(RECORDS_KEY_FILE_VARIABLE, deps.env);
+  if (named === undefined || (movedKeyPath(named) ?? named) === path) {
+    console.log("Test runs started from here report with this key.");
+    return;
+  }
+  if (named.length === 0) {
     console.log(`
-No shell profile to update. Export the key file yourself:
-
-    ${RECORDS_KEY_FILE_VARIABLE}=${path}`);
-    // A workstation with no profile to write can still be running an
-    // agent, whose harness carries the variable instead.
-    await exportAgentConfigs(deps, path);
-    return updates;
+${RECORDS_KEY_FILE_VARIABLE} is empty here, which turns recording off.
+Unset it, wherever it is set, for test runs to report with this key.`);
+    return;
   }
-  const kind = shellKind(deps.env);
-  for (const update of updates) {
-    if (update.outcome === "added") {
-      console.log(`${RECORDS_KEY_FILE_VARIABLE} exported from ${update.path}`);
-    } else if (update.outcome === "present") {
-      console.log(`${update.path} already exports the key file.`);
-    } else if (update.outcome === "unexported") {
-      console.log(`
-${update.path} sets ${RECORDS_KEY_FILE_VARIABLE} without exporting it:
-
-    ${update.existing}
-
-Left alone. A test run is a program the shell starts, and it sees only
-what the shell exports.`);
-    } else if (update.outcome === "absent") {
-      console.log(`
-${update.path} does not exist, and a login shell here reads it before the
-profile just written. Create it and it will be read instead of the file
-your login shells fall back to, so that one is yours to make; the line
-to put in it is:
-
-    ${exportLine(kind, RECORDS_KEY_FILE_VARIABLE, path, home(deps.env))}`);
-    } else {
-      console.log(`
-${update.path} already sets ${RECORDS_KEY_FILE_VARIABLE} elsewhere:
-
-    ${update.existing}
-
-Left alone. Point it at ${path} to record from this key.`);
-    }
-  }
-  const added = updates.filter((update) => update.outcome === "added");
-  if (added.length > 0) {
-    console.log(`
-Every new shell records its test runs. For the one you are in:
-
-    ${reloadHint(added[0]!.path, kind)}`);
-  }
-  await exportAgentConfigs(deps, path);
-  return updates;
+  console.log(`
+${RECORDS_KEY_FILE_VARIABLE} is set to "${named}" here, and test runs
+use what it names instead of ${path}. Unset it, or point it at that
+file, wherever it is set.`);
 }
 
-/** What one harness configuration's update says to a person. */
+/** What one harness configuration's repointing says to a person. */
 export function agentConfigReport(
   update: AgentConfigUpdate,
   path: string,
 ): string {
   switch (update.outcome) {
-    case "added":
-      return `${update.harness} passes ${RECORDS_KEY_FILE_VARIABLE} to what ` +
-        `it runs (${update.path})`;
-    case "present":
-      return `${update.harness} already passes the key file on.`;
-    case "conflict":
-      return `
-${update.path} gives ${RECORDS_KEY_FILE_VARIABLE} to ${update.harness} as
-
-    ${update.existing}
-
-Left alone. Point it at ${path} to record from this key.`;
+    case "repointed":
+      return `${update.harness} now passes ${RECORDS_KEY_FILE_VARIABLE}=` +
+        `${path} to what it runs (${update.path})`;
     case "changed":
       return `
 ${update.path} changed while this was writing, so ${update.harness} was
@@ -690,9 +740,8 @@ left as it stands. Run the command again.`;
     case "unreadable":
       return `
 ${update.path} does not parse as JSON, so ${update.harness} was left
-alone. Add this to its "env" once the file is readable again:
-
-    "${RECORDS_KEY_FILE_VARIABLE}": "${path}"`;
+alone. If its "env" sets ${RECORDS_KEY_FILE_VARIABLE}, point it at
+${path} once the file is readable again.`;
   }
 }
 
@@ -718,24 +767,6 @@ left as it stands. Run the command again.`;
 ${removal.path} does not parse as JSON, so ${removal.harness} was left
 alone. Take ${RECORDS_KEY_FILE_VARIABLE} out of its "env" by hand.`;
   }
-}
-
-/**
- * Carries the key file into the configuration of every agent harness
- * installed here. A shell profile covers an agent whose commands go
- * through that shell; this covers the rest.
- */
-async function exportAgentConfigs(
-  deps: KeyToolDeps,
-  path: string,
-): Promise<AgentConfigUpdate[]> {
-  const updates = await exportFromAgentConfigs(
-    RECORDS_KEY_FILE_VARIABLE,
-    path,
-    deps.env,
-  );
-  for (const update of updates) console.log(agentConfigReport(update, path));
-  return updates;
 }
 
 /** The key already installed on this workstation, when there is one. */
@@ -809,27 +840,19 @@ export async function requestCommand(
   const identity = await ensureIdentity(deps);
   console.log(`Recipient: ${identity.recipient}`);
 
-  const token = await deps.githubToken();
-  const username = token === undefined
-    ? undefined
-    : await githubLogin(deps, token);
-  if (token === undefined) {
-    console.log(
-      "No GitHub token was found; set GH_TOKEN or sign in with " +
-        "`gh auth login` to dispatch from here.",
-    );
-  } else if (username === undefined) {
-    console.log("This token cannot read your GitHub login.");
+  const auth = await signIn(deps);
+  if (!auth.signedIn) {
+    console.log(auth.problem);
   } else {
     const dispatch = await dispatchMint(
       deps,
-      token,
+      auth.tokens,
       identity.recipient,
-      username,
+      auth.login,
     );
     if (dispatch.runId !== undefined) {
       console.log(
-        `Minting workflow dispatched for ${username}; ` +
+        `Minting workflow dispatched for ${auth.login}; ` +
           "run `deno task test-records-key collect` once it finishes.",
       );
       return;
@@ -902,7 +925,7 @@ function runUrl(run: MintRun): string {
 }
 
 /**
- * The whole opt-in: identity, dispatch, watch, install, export. Rerunning
+ * The whole opt-in: identity, dispatch, watch, install. Rerunning
  * it resumes — the identity is reused, and a run already under way is the
  * one it watches.
  */
@@ -911,33 +934,30 @@ export async function setupCommand(
   options: { rotate?: boolean } = {},
 ): Promise<number> {
   await migrateLegacyInstall(deps);
-  const token = await deps.githubToken();
-  const login = token === undefined
-    ? undefined
-    : await githubLogin(deps, token);
+  const auth = await signIn(deps);
   const stored = await loadIdentity(deps.env);
 
   // What this recipient already has going, asked before anything else,
   // because a run still minting is this person's own earlier attempt —
   // a watch they stopped, or a dispatch from a browser — and taking it
-  // up is what rerunning the command is for. Rotating deliberately is
-  // the one case that wants a new run whatever is already going.
+  // up is what rerunning the command is for. That holds for a rotation
+  // too: the key a run still minting delivers revokes every key before
+  // it. A delivery already made is what a rotation replaces, so a
+  // rotation sets aside anything but a run still minting.
   let search: RunSearch | undefined;
   let found: RunMatch | undefined;
-  if (
-    options.rotate !== true && token !== undefined && login !== undefined &&
-    stored !== undefined
-  ) {
+  if (auth.signedIn && stored !== undefined) {
     search = {
-      token,
+      tokens: auth.tokens,
       recipient: stored.recipient,
       artifactName: await deliveryName(stored.recipient),
-      login,
+      login: auth.login,
     };
     found = (await findMintRun(deps, search)).match;
   }
   const running = found !== undefined && found.artifact === undefined &&
     found.run.status !== "completed";
+  if (options.rotate === true && !running) found = undefined;
 
   // A key installed here settles the matter only when nothing is being
   // minted to replace it. The key that run delivers is the one this
@@ -963,7 +983,7 @@ behind. Minting a replacement; there is nothing live to revoke.`);
             "just now.",
         );
       }
-      await exportKeyFile(deps, existing.path);
+      reportKeyInUse(deps, existing.path);
       console.log(`
 Minting another key revokes this one, on every machine holding a copy.
 To rotate deliberately:
@@ -974,22 +994,13 @@ To rotate deliberately:
     }
   }
 
-  if (token === undefined) {
-    throw new KeyToolError(
-      "A GitHub token is needed to mint and collect a key; set GH_TOKEN " +
-        "or sign in with `gh auth login`",
-    );
-  }
-  if (login === undefined) {
-    throw new KeyToolError(
-      "Cannot read your GitHub login; use a token that can GET /user.",
-    );
-  }
+  if (!auth.signedIn) throw new KeyToolError(auth.problem);
+  const { tokens, login } = auth;
 
   const identity = await ensureIdentity(deps);
   console.log(`Recipient: ${identity.recipient}`);
   const watching: RunSearch = search ?? {
-    token,
+    tokens,
     recipient: identity.recipient,
     artifactName: await deliveryName(identity.recipient),
     login,
@@ -1010,7 +1021,7 @@ To rotate deliberately:
     } else {
       const dispatch = await dispatchMint(
         deps,
-        token,
+        tokens,
         identity.recipient,
         login,
       );
@@ -1030,9 +1041,9 @@ finishes. Ctrl-C stops watching; rerunning picks up where it left off.
     }
     artifact = await awaitDelivery(deps, watching);
   }
-  const path = await installDelivery(deps, token, identity, login, artifact);
+  const path = await installDelivery(deps, tokens, identity, login, artifact);
   console.log(`Key installed: ${path}`);
-  await exportKeyFile(deps, path);
+  reportKeyInUse(deps, path);
   return 0;
 }
 
@@ -1047,24 +1058,13 @@ export async function collectCommand(
         "run `deno task test-records-key setup` first",
     );
   }
-  const token = await deps.githubToken();
-  if (token === undefined) {
-    throw new KeyToolError(
-      "A GitHub token is needed to download the delivery artifact; " +
-        "set GH_TOKEN or sign in with `gh auth login`",
-    );
-  }
   // The collector's login is read first: the delivered key must be for
   // whoever collects it.
-  const login = await githubLogin(deps, token);
-  if (login === undefined) {
-    throw new KeyToolError(
-      "Cannot read your GitHub login to confirm the key is yours; " +
-        "use a token that can GET /user",
-    );
-  }
+  const auth = await signIn(deps);
+  if (!auth.signedIn) throw new KeyToolError(auth.problem);
+  const { tokens, login } = auth;
   const { match } = await findMintRun(deps, {
-    token,
+    tokens,
     recipient: identity.recipient,
     artifactName: await deliveryName(identity.recipient),
     login,
@@ -1102,9 +1102,9 @@ export async function collectCommand(
     );
   }
   const artifact = match.artifact;
-  const path = await installDelivery(deps, token, identity, login, artifact);
+  const path = await installDelivery(deps, tokens, identity, login, artifact);
   console.log(`Key installed: ${path}`);
-  await exportKeyFile(deps, path);
+  reportKeyInUse(deps, path);
   return 0;
 }
 
@@ -1193,8 +1193,16 @@ async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
     key,
     deps.env,
   );
-  for (const path of profiles) {
+  for (const path of profiles.repointed) {
     console.log(`${path} now exports ${RECORDS_KEY_FILE_VARIABLE}=${key}`);
+  }
+  for (const path of profiles.stuck) {
+    // A test run follows the old path to the key, so this costs nothing
+    // until the key is removed, when uninstall names the file again.
+    console.log(
+      `${path} exports ${RECORDS_KEY_FILE_VARIABLE} at the key's old place ` +
+        "and cannot be rewritten; test runs still find the key through it.",
+    );
   }
   const configs = await reexportFromAgentConfigs(
     RECORDS_KEY_FILE_VARIABLE,
@@ -1220,15 +1228,25 @@ export async function uninstallCommand(
   // What names the key comes apart before the key itself. A removal
   // that fails part way then leaves a workstation that still records,
   // rather than one pointing every shell at a file that is gone.
+  // A profile the legacy move could not rewrite still names the key's
+  // old place, so that line comes out too.
+  const legacy = legacyConfigDir(deps.env);
   const removals = await unexportFromProfiles(
     RECORDS_KEY_FILE_VARIABLE,
-    key,
+    legacy === undefined ? [key] : [key, join(legacy, KEY_FILE_NAME)],
     deps.env,
   );
   for (const removal of removals) {
     if (removal.outcome === "removed") {
       console.log(
         `${RECORDS_KEY_FILE_VARIABLE} no longer exported from ${removal.path}`,
+      );
+    } else if (removal.outcome === "inaccessible") {
+      // It may still export the key, and would then name a file that is
+      // gone, so the key stays until the profile can be changed.
+      throw new KeyToolError(
+        `${removal.path} cannot be read or rewritten, so the key was ` +
+          "kept. Make it writable and run the command again.",
       );
     } else {
       console.log(`
@@ -1250,7 +1268,6 @@ Left alone. Recording continues from whatever key that names.`);
 
   // What the legacy directory still holds is what could not move
   // beside a file already in the shared one.
-  const legacy = legacyConfigDir(deps.env);
   const files = [key, identity];
   if (legacy !== undefined) {
     files.push(join(legacy, KEY_FILE_NAME), join(legacy, IDENTITY_FILE_NAME));
@@ -1294,7 +1311,7 @@ A later key ships them; remove that directory to throw them away.`);
 ${
     kept
       ? "What this tool could take back is gone."
-      : "Every new shell records nothing."
+      : "Test runs here record nothing."
   } Two things this does not do.
 
 The key still exists. This stops the machine using it, and the service

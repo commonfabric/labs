@@ -8,7 +8,7 @@ import {
   agentRemovalReport,
   collectCommand,
   defaultDeps,
-  defaultGithubToken,
+  defaultGithubTokens,
   INTERRUPT_NOTICE,
   type KeyToolDeps,
   requestCommand,
@@ -212,7 +212,7 @@ describe("test-records-key", () => {
         urls.push(`${init?.method ?? "GET"} ${String(input)}`);
         return fetchImpl(input, init);
       }) as typeof fetch,
-      githubToken: () => Promise.resolve(token),
+      githubTokens: () => Promise.resolve([{ source: "GH_TOKEN", token }]),
       pause: () => Promise.resolve(),
     };
   }
@@ -368,7 +368,7 @@ describe("test-records-key", () => {
           throw new Error("no request expected");
         }) as unknown as typeof fetch,
       );
-      deps.githubToken = () => Promise.resolve(undefined);
+      deps.githubTokens = () => Promise.resolve([]);
 
       await requestCommand(deps);
 
@@ -544,51 +544,10 @@ describe("test-records-key", () => {
     it("throws without any usable token", async () => {
       await storeIdentity();
       withStub({});
-      deps.githubToken = () => Promise.resolve(undefined);
+      deps.githubTokens = () => Promise.resolve([]);
       await expect(collectCommand(deps)).rejects.toThrow(
-        "A GitHub token is needed",
+        "No GitHub token was found",
       );
-    });
-
-    it("reports a profile that points somewhere else", async () => {
-      const identity = await storeIdentity();
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
-      const inner = deps.env;
-      deps.env = (name) => {
-        if (name === "HOME") return home;
-        if (name === "SHELL") return "/bin/zsh";
-        return inner(name);
-      };
-      await Deno.writeTextFile(
-        join(home, ".zshenv"),
-        'export CF_TEST_RECORDS_KEY_FILE="/somewhere/else.json"\n',
-      );
-
-      expect(await collectCommand(deps)).toBe(0);
-
-      // The profile is a person's file: the line that disagrees stays.
-      expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
-        'export CF_TEST_RECORDS_KEY_FILE="/somewhere/else.json"\n',
-      );
-    });
-
-    it("leaves a profile that already exports the key file alone", async () => {
-      const identity = await storeIdentity();
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
-      const inner = deps.env;
-      deps.env = (name) => {
-        if (name === "HOME") return home;
-        if (name === "SHELL") return "/bin/zsh";
-        return inner(name);
-      };
-      const line = `export CF_TEST_RECORDS_KEY_FILE="$HOME/commonfabric/` +
-        `test-records-key.json"\n`;
-      await Deno.writeTextFile(join(home, ".zshenv"), line);
-
-      expect(await collectCommand(deps)).toBe(0);
-      expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(line);
     });
 
     it("keeps the key beside the identity under a plain home", async () => {
@@ -612,25 +571,9 @@ describe("test-records-key", () => {
       ).toBe(KEY_TEXT);
     });
 
-    it("reports a profile that sets the variable without exporting it", async () => {
-      const identity = await storeIdentity();
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
-      const inner = deps.env;
-      deps.env = (name) => {
-        if (name === "HOME") return home;
-        if (name === "SHELL") return "/bin/zsh";
-        return inner(name);
-      };
-      const line = `CF_TEST_RECORDS_KEY_FILE="$HOME/commonfabric/` +
-        `test-records-key.json"\n`;
-      await Deno.writeTextFile(join(home, ".zshenv"), line);
-
-      expect(await collectCommand(deps)).toBe(0);
-      expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(line);
-    });
-
-    it("reports the login profile a shell reads and does not have", async () => {
+    it("installs the key leaving profiles and harness settings as they were", async () => {
+      // A profile may be kept read-only or minimal on purpose, and a
+      // harness may already carry the variable.
       const identity = await storeIdentity();
       const published = await delivery(identity);
       withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
@@ -640,30 +583,71 @@ describe("test-records-key", () => {
         if (name === "SHELL") return "/bin/bash";
         return inner(name);
       };
-      // A login bash reads `.bash_profile` first on macOS and `.bashrc`
-      // first elsewhere; the profile written is the one it reads second.
-      const [first, second] = Deno.build.os === "darwin"
-        ? [".bash_profile", ".bashrc"]
-        : [".bashrc", ".bash_profile"];
-      await Deno.writeTextFile(join(home, second), "");
+      const bashrc = join(home, ".bashrc");
+      await Deno.writeTextFile(bashrc, "alias l=ls\n");
+      await Deno.chmod(bashrc, 0o444);
+      const settings = join(home, ".claude", "settings.json");
+      await Deno.mkdir(join(home, ".claude"));
+      await Deno.writeTextFile(settings, '{"theme":"auto"}');
 
-      const printed: string[] = [];
-      const log = console.log;
-      console.log = (line: string) => printed.push(line);
-      try {
-        expect(await collectCommand(deps)).toBe(0);
-      } finally {
-        console.log = log;
+      expect(await collectCommand(deps)).toBe(0);
+
+      expect(await Deno.readTextFile(bashrc)).toBe("alias l=ls\n");
+      await expect(Deno.stat(join(home, ".bash_profile"))).rejects.toThrow(
+        Deno.errors.NotFound,
+      );
+      expect(await Deno.readTextFile(settings)).toBe('{"theme":"auto"}');
+      expect(
+        await Deno.readTextFile(
+          join(home, "commonfabric", "test-records-key.json"),
+        ),
+      ).toBe(KEY_TEXT);
+    });
+
+    describe("what it says about the key test runs use", () => {
+      /** What collecting prints, with the variable set to `named`. */
+      async function collected(named: string | undefined): Promise<string> {
+        const identity = await storeIdentity();
+        const published = await delivery(identity);
+        withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+        const inner = deps.env;
+        deps.env = (name) =>
+          name === "CF_TEST_RECORDS_KEY_FILE" ? named : inner(name);
+        const printed: string[] = [];
+        const log = console.log;
+        console.log = (line: string) => printed.push(line);
+        try {
+          expect(await collectCommand(deps)).toBe(0);
+        } finally {
+          console.log = log;
+        }
+        return printed.join("\n");
       }
-      expect(await Deno.readTextFile(join(home, second))).toContain(
-        "CF_TEST_RECORDS_KEY_FILE",
-      );
-      expect(await Deno.stat(join(home, first)).catch(() => undefined))
-        .toBeUndefined();
-      expect(printed.join("\n")).toContain(
-        `${join(home, first)} does not exist, and a login shell here reads ` +
-          "it before the\nprofile just written.",
-      );
+
+      it("says test runs report with it when nothing names another", async () => {
+        const said = await collected(undefined);
+        expect(said).toContain("report with this key");
+        expect(said).not.toContain("is set to");
+      });
+
+      it("says test runs report with it through the legacy path", async () => {
+        const legacy = join(home, "common-fabric", "test-records-key.json");
+        expect(await collected(legacy)).toContain("report with this key");
+      });
+
+      it("says recording is off when the variable is empty", async () => {
+        const said = await collected("");
+        expect(said).toContain("is empty here, which turns recording off");
+        expect(said).not.toContain("Test runs started from here report");
+      });
+
+      it("says so when the variable names another key file", async () => {
+        const said = await collected("/elsewhere.json");
+        expect(said).toContain(
+          'CF_TEST_RECORDS_KEY_FILE is set to "/elsewhere.json" here',
+        );
+        expect(said).not.toContain("Test runs started from here report");
+      });
     });
 
     it("throws with nowhere to keep the identity", async () => {
@@ -675,82 +659,12 @@ describe("test-records-key", () => {
       );
     });
 
-    /** A workstation with an agent harness, holding this settings text. */
-    async function withHarness(settings?: string): Promise<string> {
-      const inner = deps.env;
-      deps.env = (name) => name === "HOME" ? home : inner(name);
-      await Deno.mkdir(join(home, ".claude"), { recursive: true });
-      const path = join(home, ".claude", "settings.json");
-      if (settings !== undefined) await Deno.writeTextFile(path, settings);
-      return path;
-    }
-
-    /** Where the key lands for these tests. */
-    function keyPath(): string {
-      return join(home, "commonfabric", "test-records-key.json");
-    }
-
-    it("passes the key file to an agent harness installed here", async () => {
-      const identity = await storeIdentity();
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
-      const inner = deps.env;
-      deps.env = (name) => name === "HOME" ? home : inner(name);
-      await Deno.mkdir(join(home, ".claude"), { recursive: true });
-
-      expect(await collectCommand(deps)).toBe(0);
-
-      const settings = JSON.parse(
-        await Deno.readTextFile(join(home, ".claude", "settings.json")),
-      );
-      expect(settings.env.CF_TEST_RECORDS_KEY_FILE).toBe(
-        join(home, "commonfabric", "test-records-key.json"),
-      );
-    });
-
-    it("says a harness already passes the key file on", async () => {
-      const identity = await storeIdentity();
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
-      const settings = await withHarness(
-        JSON.stringify({ env: { CF_TEST_RECORDS_KEY_FILE: keyPath() } }),
-      );
-
-      expect(await collectCommand(deps)).toBe(0);
-      expect(JSON.parse(await Deno.readTextFile(settings))).toEqual({
-        env: { CF_TEST_RECORDS_KEY_FILE: keyPath() },
-      });
-    });
-
-    it("leaves a harness pointed at another key alone", async () => {
-      const identity = await storeIdentity();
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
-      const text = JSON.stringify({
-        env: { CF_TEST_RECORDS_KEY_FILE: "/elsewhere.json" },
-      });
-      const settings = await withHarness(text);
-
-      expect(await collectCommand(deps)).toBe(0);
-      expect(await Deno.readTextFile(settings)).toBe(text);
-    });
-
-    it("leaves a harness configuration that does not parse alone", async () => {
-      const identity = await storeIdentity();
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
-      const settings = await withHarness("{ not json");
-
-      expect(await collectCommand(deps)).toBe(0);
-      expect(await Deno.readTextFile(settings)).toBe("{ not json");
-    });
-
     it("throws when the token cannot read the collector's login", async () => {
       await storeIdentity();
       withStub({ loginStatus: 403 });
 
       await expect(collectCommand(deps)).rejects.toThrow(
-        "Cannot read your GitHub login",
+        "GitHub would not say who you are",
       );
     });
 
@@ -842,6 +756,275 @@ describe("test-records-key", () => {
     });
   });
 
+  describe("signing in with several GitHub tokens", () => {
+    /** The token each request carried, in order, by what it asked for. */
+    let carried: { url: string; token: string | undefined }[];
+
+    /**
+     * Answers each request made with `token` as `answer` says, leaving
+     * whatever it returns nothing for to the stub.
+     */
+    function withToken(
+      token: string,
+      answer: (url: string) => Response | undefined,
+    ): void {
+      const inner = deps.fetchImpl;
+      deps.fetchImpl = ((input: URL | RequestInfo, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get("authorization");
+        const answered = auth === `Bearer ${token}`
+          ? answer(String(input))
+          : undefined;
+        return answered !== undefined
+          ? Promise.resolve(answered)
+          : inner(input, init);
+      }) as typeof fetch;
+    }
+
+    /** A token GitHub refuses everything to, with this status. */
+    function refused(token: string, status: number): void {
+      withToken(token, () => new Response("{}", { status }));
+    }
+
+    /** Offers these tokens, recording which each request carries. */
+    function offering(...tokens: { source: string; token: string }[]): void {
+      carried = [];
+      deps.githubTokens = () => Promise.resolve(tokens);
+      const inner = deps.fetchImpl;
+      deps.fetchImpl = ((input: URL | RequestInfo, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get("authorization");
+        carried.push({
+          url: String(input),
+          token: auth?.replace(/^Bearer /, ""),
+        });
+        return inner(input, init);
+      }) as typeof fetch;
+    }
+
+    it("collects with the first token GitHub accepts", async () => {
+      const identity = await storeIdentity();
+      const published = await delivery(identity);
+      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      refused("stale", 401);
+      offering(
+        { source: "GH_TOKEN", token: "stale" },
+        { source: "`gh auth token`", token: "gh-token" },
+      );
+
+      expect(await collectCommand(deps)).toBe(0);
+      expect(
+        await Deno.readTextFile(
+          join(home, "commonfabric", "test-records-key.json"),
+        ),
+      ).toBe(KEY_TEXT);
+      // Only the question of whose it is went out with the refused one.
+      expect(
+        carried.filter(({ token }) => token === "stale").map(({ url }) => url),
+      ).toEqual(["https://api.github.com/user"]);
+    });
+
+    it("names each token GitHub refused, and why", async () => {
+      await storeIdentity();
+      withStub({});
+      refused("expired", 401);
+      refused("limited", 403);
+      offering(
+        { source: "GH_TOKEN", token: "expired" },
+        { source: "`gh auth token`", token: "limited" },
+      );
+
+      const failure = collectCommand(deps);
+      await expect(failure).rejects.toThrow("GH_TOKEN: HTTP 401");
+      await expect(failure).rejects.toThrow("`gh auth token`: HTTP 403");
+    });
+
+    it("stops, rather than trying another token, when GitHub fails", async () => {
+      // The next token could belong to someone else.
+      await storeIdentity();
+      withStub({});
+      refused("unlucky", 502);
+      offering(
+        { source: "GH_TOKEN", token: "unlucky" },
+        { source: "`gh auth token`", token: "gh-token" },
+      );
+
+      await expect(collectCommand(deps)).rejects.toThrow(
+        "Asking GitHub whose GH_TOKEN is failed: HTTP 502",
+      );
+      expect(carried.some(({ token }) => token === "gh-token")).toBe(false);
+    });
+
+    it("goes on with the tokens it has when a later one fails", async () => {
+      const identity = await storeIdentity();
+      const published = await delivery(identity);
+      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      refused("flaky", 502);
+      offering(
+        { source: "GH_TOKEN", token: "gh-token" },
+        { source: "`gh auth token`", token: "flaky" },
+      );
+
+      expect(await collectCommand(deps)).toBe(0);
+    });
+
+    describe("stops at a token that is rate limited rather than refused", () => {
+      for (
+        const [status, headers] of [
+          [403, { "x-ratelimit-remaining": "0" }],
+          [429, {}],
+        ] as const
+      ) {
+        it(`with HTTP ${status}`, async () => {
+          await storeIdentity();
+          withStub({});
+          withToken(
+            "limited",
+            () => new Response("{}", { status, headers }),
+          );
+          offering(
+            { source: "GH_TOKEN", token: "limited" },
+            { source: "`gh auth token`", token: "gh-token" },
+          );
+
+          await expect(collectCommand(deps)).rejects.toThrow(
+            `Asking GitHub whose GH_TOKEN is failed: HTTP ${status} ` +
+              "(rate limited)",
+          );
+          expect(carried.some(({ token }) => token === "gh-token")).toBe(
+            false,
+          );
+        });
+      }
+    });
+
+    it("passes over a token whose owner GitHub does not name", async () => {
+      const identity = await storeIdentity();
+      const published = await delivery(identity);
+      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      withToken(
+        "nameless",
+        (url) => url.endsWith("/user") ? new Response("{}") : undefined,
+      );
+      offering(
+        { source: "GH_TOKEN", token: "nameless" },
+        { source: "`gh auth token`", token: "gh-token" },
+      );
+
+      expect(await collectCommand(deps)).toBe(0);
+      expect(
+        carried.filter(({ token }) => token === "nameless").map(({ url }) =>
+          url
+        ),
+      ).toEqual(["https://api.github.com/user"]);
+    });
+
+    it("leaves out a token of another login", async () => {
+      const identity = await storeIdentity();
+      const published = await delivery(identity);
+      withStub({
+        dispatchStatus: 403,
+        runPages: [[], [mintRun(identity.recipient)]],
+        ...published,
+      });
+      withToken(
+        "theirs",
+        (url) =>
+          url.endsWith("/user")
+            ? new Response(JSON.stringify({ login: "someone-else" }))
+            : new Response("{}", { status: 500 }),
+      );
+      offering(
+        { source: "GH_TOKEN", token: "gh-token" },
+        { source: "GITHUB_TOKEN", token: "theirs" },
+      );
+
+      expect(await setupCommand(deps)).toBe(0);
+      expect(
+        carried.filter(({ token }) => token === "theirs").map(({ url }) => url),
+      ).toEqual(["https://api.github.com/user"]);
+    });
+
+    it("dispatches with a later token when the first may only read", async () => {
+      const identity = await storeIdentity();
+      const published = await delivery(identity);
+      withStub({ runPages: [[], [mintRun(identity.recipient)]], ...published });
+      withToken(
+        "read-only",
+        (url) =>
+          url.endsWith("/dispatches")
+            ? new Response("{}", { status: 403 })
+            : undefined,
+      );
+      // GitHub logins are the same login however they are capitalized.
+      withToken(
+        "gh-token",
+        (url) =>
+          url.endsWith("/user")
+            ? new Response(JSON.stringify({ login: "OctoCat" }))
+            : undefined,
+      );
+      offering(
+        { source: "GH_TOKEN", token: "read-only" },
+        { source: "`gh auth token`", token: "gh-token" },
+      );
+
+      expect(await setupCommand(deps)).toBe(0);
+      const dispatches = carried.filter(({ url }) =>
+        url.endsWith("/dispatches")
+      );
+      expect(dispatches.map(({ token }) => token)).toEqual([
+        "read-only",
+        "gh-token",
+      ]);
+    });
+
+    it("collects with a later token when the first cannot see the runs", async () => {
+      const identity = await storeIdentity();
+      const published = await delivery(identity);
+      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      // A token that can name its owner but may not read this repository.
+      withToken(
+        "unscoped",
+        (url) =>
+          url.endsWith("/user") ? undefined : new Response("{}", {
+            status: 404,
+          }),
+      );
+      offering(
+        { source: "GH_TOKEN", token: "unscoped" },
+        { source: "`gh auth token`", token: "gh-token" },
+      );
+
+      expect(await collectCommand(deps)).toBe(0);
+      expect(
+        carried.filter(({ url }) => url.endsWith("/zip")).map(({ token }) =>
+          token
+        ),
+      ).toEqual(["unscoped", "gh-token"]);
+    });
+
+    it("reports the last refusal when no token may do what was asked", async () => {
+      await storeIdentity();
+      withStub({});
+      for (const token of ["unscoped", "also-unscoped"]) {
+        withToken(
+          token,
+          (url) =>
+            url.endsWith("/user") ? undefined : new Response("{}", {
+              status: 404,
+            }),
+        );
+      }
+      offering(
+        { source: "GH_TOKEN", token: "unscoped" },
+        { source: "`gh auth token`", token: "also-unscoped" },
+      );
+
+      await expect(collectCommand(deps)).rejects.toThrow(
+        "Listing minting runs failed: HTTP 404",
+      );
+    });
+  });
+
   describe("setupCommand()", () => {
     /** A workstation whose login shell is zsh, profile and all. */
     function withShell(): string {
@@ -854,7 +1037,7 @@ describe("test-records-key", () => {
       return join(home, ".zshenv");
     }
 
-    it("dispatches, waits for the run, installs, and exports the key", async () => {
+    it("dispatches, waits for the run, and installs the key", async () => {
       const identity = await storeIdentity();
       const published = await delivery(identity);
       withStub({
@@ -872,10 +1055,9 @@ describe("test-records-key", () => {
 
       const installed = join(home, "commonfabric", "test-records-key.json");
       expect(await Deno.readTextFile(installed)).toBe(KEY_TEXT);
-      expect(await Deno.readTextFile(profile)).toContain(
-        'export CF_TEST_RECORDS_KEY_FILE="$HOME/commonfabric/' +
-          'test-records-key.json"',
-      );
+      // A test run finds the key where it was installed, so no profile
+      // needs to name it.
+      await expect(Deno.stat(profile)).rejects.toThrow(Deno.errors.NotFound);
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(true);
     });
 
@@ -1119,7 +1301,7 @@ describe("test-records-key", () => {
       await expect(setupCommand(deps)).rejects.toThrow("finished as failure");
     });
 
-    it("exports the installed key rather than minting a second one", async () => {
+    it("keeps the installed key rather than minting a second one", async () => {
       await Deno.mkdir(join(home, "commonfabric"), { recursive: true });
       await Deno.writeTextFile(
         join(home, "commonfabric", "test-records-key.json"),
@@ -1130,9 +1312,7 @@ describe("test-records-key", () => {
 
       expect(await setupCommand(deps)).toBe(0);
 
-      expect(await Deno.readTextFile(profile)).toContain(
-        "CF_TEST_RECORDS_KEY_FILE",
-      );
+      await expect(Deno.stat(profile)).rejects.toThrow(Deno.errors.NotFound);
       // It asks what is going and whether the key still works, and
       // starts nothing.
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(false);
@@ -1238,6 +1418,18 @@ describe("test-records-key", () => {
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(false);
     });
 
+    it("keeps a working key while GitHub cannot say who this is", async () => {
+      await Deno.mkdir(join(home, "commonfabric"), { recursive: true });
+      await Deno.writeTextFile(
+        join(home, "commonfabric", "test-records-key.json"),
+        KEY_TEXT,
+      );
+      withStub({ loginStatus: 502 });
+
+      expect(await setupCommand(deps)).toBe(0);
+      expect(urls.some((line) => line.includes("/dispatches"))).toBe(false);
+    });
+
     it("keeps a key it could not ask about", async () => {
       await Deno.mkdir(join(home, "commonfabric"), { recursive: true });
       await Deno.writeTextFile(
@@ -1259,15 +1451,45 @@ describe("test-records-key", () => {
       const published = await delivery(identity);
       withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
 
+      // The delivery an earlier run left waiting is the key being
+      // replaced, so it is not collected in place of a new mint.
       expect(await setupCommand(deps, { rotate: true })).toBe(0);
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(true);
     });
 
+    it("takes up a run already going when asked to rotate", async () => {
+      // The run a stopped rotation started mints a key that revokes
+      // every key before it, so a second mint would only revoke that one.
+      const identity = await storeIdentity();
+      await Deno.writeTextFile(
+        join(home, "commonfabric", "test-records-key.json"),
+        KEY_TEXT,
+      );
+      const published = await delivery(identity, OTHER_KEY_TEXT);
+      const going = mintRun(identity.recipient, {
+        id: 12,
+        status: "in_progress",
+        conclusion: undefined,
+      });
+      withStub({
+        runPages: [[going], [mintRun(identity.recipient, { id: 12 })]],
+        ...published,
+      });
+
+      expect(await setupCommand(deps, { rotate: true })).toBe(0);
+      expect(urls.some((line) => line.includes("/dispatches"))).toBe(false);
+      expect(
+        await Deno.readTextFile(
+          join(home, "commonfabric", "test-records-key.json"),
+        ),
+      ).toBe(OTHER_KEY_TEXT);
+    });
+
     it("throws without any usable token", async () => {
       withStub({});
-      deps.githubToken = () => Promise.resolve(undefined);
+      deps.githubTokens = () => Promise.resolve([]);
       await expect(setupCommand(deps)).rejects.toThrow(
-        "A GitHub token is needed",
+        "No GitHub token was found",
       );
     });
 
@@ -1275,7 +1497,7 @@ describe("test-records-key", () => {
       withStub({ loginStatus: 403 });
 
       await expect(setupCommand(deps)).rejects.toThrow(
-        "Cannot read your GitHub login",
+        "GitHub would not say who you are",
       );
     });
 
@@ -1677,6 +1899,34 @@ describe("test-records-key", () => {
       );
     });
 
+    it("names a profile it cannot point at the moved key", async () => {
+      await legacyInstall();
+      // A profile linked into a directory that cannot be written, as a
+      // read-only dotfiles checkout is.
+      const store = join(home, "store");
+      await Deno.mkdir(store);
+      await Deno.rename(join(home, ".zshenv"), join(store, "zshenv"));
+      await Deno.symlink(join(store, "zshenv"), join(home, ".zshenv"));
+      await Deno.chmod(store, 0o500);
+      const said: string[] = [];
+      const log = console.log;
+      console.log = (line: string) => said.push(line);
+      try {
+        await requestCommand(deps);
+      } finally {
+        console.log = log;
+        await Deno.chmod(store, 0o700);
+      }
+
+      expect(said.join("\n")).toContain(
+        `${join(home, ".zshenv")} exports CF_TEST_RECORDS_KEY_FILE at the ` +
+          "key's old place and cannot be rewritten",
+      );
+      expect(await Deno.readTextFile(join(store, "zshenv"))).toBe(
+        `alias l=ls\n\n${MARKER}\n${legacyLine}\n`,
+      );
+    });
+
     it("leaves a workstation with nothing in it alone", async () => {
       withStub({});
       deps.env = (name) => {
@@ -1696,66 +1946,78 @@ describe("test-records-key", () => {
     });
   });
 
-  describe("defaultGithubToken()", () => {
-    const noCommand = () => {
-      throw new Error("no command expected");
-    };
+  describe("defaultGithubTokens()", () => {
+    /** A `gh` that is signed in with `token`, recording how it was asked. */
+    function gh(token: string, asked: unknown[] = []) {
+      return (
+        command: string,
+        args: string[],
+        env?: Record<string, string>,
+      ) => {
+        asked.push({ command, args, env });
+        return Promise.resolve({
+          code: 0,
+          stdout: new TextEncoder().encode(`${token}\n`),
+        });
+      };
+    }
 
-    it("returns the token the environment carries", async () => {
+    it("returns each variable's token, then the one gh stores", async () => {
       expect(
-        await defaultGithubToken(
-          (name) => name === "GH_TOKEN" ? "from-gh-token" : undefined,
-          noCommand,
+        await defaultGithubTokens(
+          (name) =>
+            name === "GH_TOKEN"
+              ? "from-gh-token"
+              : name === "GITHUB_TOKEN"
+              ? "from-github-token"
+              : undefined,
+          gh("from-gh"),
         ),
-      ).toBe("from-gh-token");
-      expect(
-        await defaultGithubToken(
-          (name) => name === "GITHUB_TOKEN" ? "from-github-token" : undefined,
-          noCommand,
-        ),
-      ).toBe("from-github-token");
+      ).toEqual([
+        { source: "GH_TOKEN", token: "from-gh-token" },
+        { source: "GITHUB_TOKEN", token: "from-github-token" },
+        { source: "`gh auth token`", token: "from-gh" },
+      ]);
     });
 
-    it("returns what the signed-in command line holds", async () => {
-      expect(
-        await defaultGithubToken(
-          () => undefined,
-          (command, args) => {
-            expect(command).toBe("gh");
-            expect(args).toEqual(["auth", "token"]);
-            return Promise.resolve({
-              code: 0,
-              stdout: new TextEncoder().encode("from-gh\n"),
-            });
-          },
-        ),
-      ).toBe("from-gh");
+    it("asks gh for github.com's token with the variables emptied", async () => {
+      // `gh` answers with a variable's token whenever one is set.
+      const asked: unknown[] = [];
+      await defaultGithubTokens(() => undefined, gh("from-gh", asked));
+      expect(asked).toEqual([{
+        command: "gh",
+        args: ["auth", "token", "--hostname", "github.com"],
+        env: { GH_TOKEN: "", GITHUB_TOKEN: "" },
+      }]);
     });
 
-    it("returns undefined when no source holds one", async () => {
+    it("lists a token found twice once", async () => {
+      expect(
+        await defaultGithubTokens(
+          (name) => name === "GH_TOKEN" ? "same" : undefined,
+          gh("same"),
+        ),
+      ).toEqual([{ source: "GH_TOKEN", token: "same" }]);
+    });
+
+    it("returns nothing when no source holds one", async () => {
       const empty = () => undefined;
       expect(
-        await defaultGithubToken(
+        await defaultGithubTokens(
           empty,
           () => Promise.resolve({ code: 1, stdout: new Uint8Array() }),
         ),
-      ).toBeUndefined();
+      ).toEqual([]);
+      expect(await defaultGithubTokens(empty, gh(" "))).toEqual([]);
       expect(
-        await defaultGithubToken(
-          empty,
-          () =>
-            Promise.resolve({ code: 0, stdout: new TextEncoder().encode(" ") }),
-        ),
-      ).toBeUndefined();
+        await defaultGithubTokens(empty, () => Promise.reject(new Error("no"))),
+      ).toEqual([]);
       expect(
-        await defaultGithubToken(empty, () => Promise.reject(new Error("no"))),
-      ).toBeUndefined();
-      expect(
-        await defaultGithubToken(
+        await defaultGithubTokens(
           (name) => name === "GH_TOKEN" ? "" : undefined,
           () => Promise.resolve({ code: 1, stdout: new Uint8Array() }),
         ),
-      ).toBeUndefined();
+      ).toEqual([]);
     });
   });
 
@@ -1764,7 +2026,7 @@ describe("test-records-key", () => {
       const wiring = defaultDeps();
       expect(wiring.env).toBe(Deno.env.get);
       expect(wiring.fetchImpl).toBe(fetch);
-      expect(typeof wiring.githubToken).toBe("function");
+      expect(typeof wiring.githubTokens).toBe("function");
       expect(typeof wiring.pause).toBe("function");
     });
 
@@ -1789,6 +2051,17 @@ describe("test-records-key", () => {
       ]);
       expect(code).toBe(3);
       expect(new TextDecoder().decode(stdout)).toBe("out\n");
+    });
+
+    it("adds the variables it is given to the command's environment", async () => {
+      const read = "console.log(Deno.env.get('CF_RUN_COMMAND_PROBE'))";
+      const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+      const given = await runCommand(Deno.execPath(), ["eval", read], {
+        CF_RUN_COMMAND_PROBE: "given",
+      });
+      const plain = await runCommand(Deno.execPath(), ["eval", read]);
+      expect(decode(given.stdout)).toBe("given\n");
+      expect(decode(plain.stdout)).toBe("undefined\n");
     });
   });
 
@@ -1860,7 +2133,10 @@ describe("test-records-key", () => {
   });
 
   describe("uninstallCommand()", () => {
-    /** A workstation that setup has been through. */
+    /**
+     * A workstation an earlier version of setup has been through, which
+     * exported the key from the profile.
+     */
     async function installed(): Promise<string> {
       const identity = await storeIdentity();
       await Deno.writeTextFile(
@@ -1875,15 +2151,28 @@ describe("test-records-key", () => {
         if (name === "SHELL") return "/bin/zsh";
         return inner(name);
       };
-      await Deno.writeTextFile(join(home, ".zshenv"), "alias l=ls\n");
       await collectCommand(deps);
+      await Deno.writeTextFile(
+        join(home, ".zshenv"),
+        "alias l=ls\n\n# common-fabric test-records reporting key\n" +
+          'export CF_TEST_RECORDS_KEY_FILE="$HOME/commonfabric/' +
+          'test-records-key.json"\n',
+      );
       return join(home, ".zshenv");
     }
 
     it("removes the key, the identity, and the export", async () => {
       const profile = await installed();
 
-      expect(await uninstallCommand(deps)).toBe(0);
+      const said: string[] = [];
+      const log = console.log;
+      console.log = (line: string) => said.push(line);
+      try {
+        expect(await uninstallCommand(deps)).toBe(0);
+      } finally {
+        console.log = log;
+      }
+      expect(said.join("\n")).toContain("Test runs here record nothing.");
 
       await expect(
         Deno.stat(join(home, "commonfabric", "test-records-key.json")),
@@ -1973,12 +2262,14 @@ describe("test-records-key", () => {
       await installed();
       const inner = deps.env;
       deps.env = (name) => name === "HOME" ? home : inner(name);
-      // A profile that cannot be replaced: the removal fails, and the
-      // key it names must still be there afterwards.
+      // A profile that cannot be read may still name the key, which must
+      // then still be there afterwards.
       await Deno.remove(join(home, ".zshenv"));
       await Deno.mkdir(join(home, ".zshenv", "inside"), { recursive: true });
 
-      await expect(uninstallCommand(deps)).rejects.toThrow();
+      await expect(uninstallCommand(deps)).rejects.toThrow(
+        `${join(home, ".zshenv")} cannot be read or rewritten, so the key`,
+      );
 
       expect(
         (await Deno.stat(join(home, "commonfabric", "test-records-key.json")))
@@ -2022,7 +2313,7 @@ describe("test-records-key", () => {
 
       const report = said.join("\n");
       expect(report).toContain("What this tool could take back is gone.");
-      expect(report).not.toContain("Every new shell records nothing.");
+      expect(report).not.toContain("Test runs here record nothing.");
     });
 
     it("keeps an export the tool did not write", async () => {
@@ -2054,29 +2345,16 @@ describe("test-records-key", () => {
   });
 
   describe("agentConfigReport()", () => {
-    const update = (
-      outcome: "added" | "present" | "conflict" | "changed" | "unreadable",
-      existing?: string,
-    ) => ({
+    const update = (outcome: "repointed" | "changed" | "unreadable") => ({
       harness: "Claude Code",
       path: "/h/.claude/settings.json",
       outcome,
-      ...(existing !== undefined ? { existing } : {}),
     });
 
-    it("says the harness carries the key file", () => {
-      expect(agentConfigReport(update("added"), "/k.json")).toContain(
-        "Claude Code passes CF_TEST_RECORDS_KEY_FILE",
+    it("says the harness now passes the moved key file on", () => {
+      expect(agentConfigReport(update("repointed"), "/k.json")).toContain(
+        "Claude Code now passes CF_TEST_RECORDS_KEY_FILE=/k.json",
       );
-      expect(agentConfigReport(update("present"), "/k.json")).toContain(
-        "already passes the key file on",
-      );
-    });
-
-    it("quotes back a value it would not write over", () => {
-      const report = agentConfigReport(update("conflict", "/other"), "/k.json");
-      expect(report).toContain("/other");
-      expect(report).toContain("Left alone.");
     });
 
     it("says nothing was written when the file moved under it", () => {
@@ -2085,9 +2363,9 @@ describe("test-records-key", () => {
       );
     });
 
-    it("hands back the line to add when the file does not parse", () => {
+    it("names the file to point at when the configuration does not parse", () => {
       expect(agentConfigReport(update("unreadable"), "/k.json")).toContain(
-        '"CF_TEST_RECORDS_KEY_FILE": "/k.json"',
+        "point it at\n/k.json",
       );
     });
   });
@@ -2165,7 +2443,7 @@ describe("test-records-key", () => {
     it("lets a fault in the tool keep its stack", async () => {
       await storeIdentity();
       withStub({});
-      deps.githubToken = () => Promise.reject(new RangeError("bug"));
+      deps.githubTokens = () => Promise.reject(new RangeError("bug"));
 
       await expect(runCli(["collect"], deps)).rejects.toThrow(RangeError);
     });

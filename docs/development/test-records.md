@@ -85,20 +85,21 @@ that is when none is named. The same rename applies to every variant.
   each batch execution a spool of its own in the lane's working directory; local
   entry points set it themselves when they own a run. Never point two concurrent
   runs at one directory by hand — each run owns its own spool.
-- `CF_TEST_RECORDS_KEY_FILE` — a personal reporting key (see below), put in
-  the shell's profile and in each agent harness's configuration by `deno
-  task test-records-key setup`. Its presence is the local opt-in: with it,
-  `deno task test`, `deno task integration`, and `deno task run-recorded`
-  stamp a spool, ship it when the run ends, and sweep any orphaned spools a
-  killed run left behind. It has to reach shells nobody is typing into,
-  since that is what an agent's run is, so the export goes in `.zshenv`
-  rather than `.zshrc`. A harness that runs its commands through no shell at
-  all is covered by its own configuration instead, which the setup command
-  writes; the harnesses it knows are listed in
-  `tasks/test-records-agent-config.ts`, and one whose directory is not
-  there is left alone. Anything else — a bash workstation whose agents run
-  non-interactive shells, a harness nothing here knows — puts the variable
-  in whatever starts the agent.
+- `CF_TEST_RECORDS_KEY_FILE` — the path of a personal reporting key (see
+  below). Unset, it defaults to the key `deno task test-records-key setup`
+  installs, `~/.config/commonfabric/test-records-key.json` (or under
+  `$XDG_CONFIG_HOME/commonfabric/` when that variable is set), so nothing
+  needs to set it. Set, it replaces that default: a run uses the file it
+  names, and records nothing, with a warning, when that file is missing.
+  The key a run finds is the local opt-in: with one, `deno task test`,
+  `deno task integration`, and `deno task run-recorded` stamp a spool,
+  ship it when the run ends, and sweep any orphaned spools a killed run
+  left behind. Because the
+  default is a file rather than a variable, it reaches every run on the
+  workstation, an agent's included, however the run was started, as long
+  as the run sees the same `XDG_CONFIG_HOME` that setup did. Set the
+  variable to the empty string to turn recording off while a key is
+  installed.
 - `CF_TEST_SKIP_LIST` — a file naming the tests this invocation is not to run,
   keyed by test file and by name. The test module,
   `@commonfabric/test-support/test`, reads it as each test file loads and
@@ -176,19 +177,22 @@ deno task test-records-key setup
 ```
 
 generates a delivery identity, dispatches the minting workflow, watches
-until the run delivers, installs the key file with owner-only
-permissions, and puts `CF_TEST_RECORDS_KEY_FILE` where the things that
-run tests will find it: the shell's profile, and the configuration of
-every agent harness installed here, since an agent that runs its
-commands without a shell is reached only by telling its harness to
-carry the variable. Every shell opened after that records, and so does
-every agent. A profile that
-already sets the variable is reported and left alone, whether it points
-somewhere else or sets it without exporting it, and so is a login
-profile that does not exist yet, since creating one is what stops a
-login shell reading the file it falls back to. Rerun the command and it
-takes up whatever run is already minting for you rather than starting a
-second one, which is what makes an interrupted setup resume.
+until the run delivers, and installs the key file with owner-only
+permissions where test runs look for it. Every test run started after
+that records, an agent's included. The command writes no shell profile
+or agent configuration, beyond keeping pointed at the key the lines an
+earlier version of it wrote there. When `CF_TEST_RECORDS_KEY_FILE` is set in the
+environment the command runs in and names another file, the command
+says so, since test runs use what the variable names. Rerun the command,
+with `--rotate` or without, and it takes up whatever run is already
+minting for you rather than starting a second one, which is what makes
+an interrupted setup resume.
+
+The command signs in to GitHub with the first token that works of
+those in `GH_TOKEN`, in `GITHUB_TOKEN`, and stored by the `gh` command
+line for github.com, so a stale token left in a variable does not hide
+a working `gh` sign-in. When none works, it names each token GitHub
+refused and the status it answered with.
 
 The dispatch is the authorization check, which is why it takes
 repository write access.
@@ -197,7 +201,7 @@ open in a browser and the recipient string to paste into it, then keeps
 watching for the run that click starts. The wait has no bound, since a
 run takes as long as it takes; Ctrl-C stops watching and running the
 command again picks up where it left off. Run it on a workstation that
-already holds a key and it re-checks the shell profile rather than
+already holds a key and it says which key test runs use rather than
 minting a second one — unless a run is already minting for you, which it
 takes up, because the key that run delivers is the one replacing what is
 installed.
@@ -283,20 +287,24 @@ leaves the key alone.
 deno task test-records-key uninstall
 ```
 
-removes what setup put there — the key file, the delivery identity, the
-export it added, and the entry in each harness's configuration —
-leaving any line or value a person set themselves alone.
+removes what setup put there: the key file and the delivery identity.
+Earlier versions of setup also exported the key from the shell's
+profiles and from each agent harness's configuration; uninstall takes
+out those lines and entries too. A profile line a person wrote is left
+alone; a harness entry naming the key file comes out whoever wrote it,
+since the key file it names goes with it. Whichever key tool command
+runs first on such a workstation keeps them pointing at the key's
+current place, as the legacy-directory move above describes.
 
-Both commands write a profile the way a profile should be written. A
-profile that is a symbolic link, which is what a dotfiles repository
-leaves behind, is followed: the link stays a link and the file it points
-at is what changes. A file's permissions carry over, so one kept
-readable only by its owner comes back that way, and a file either of
-them creates is readable only by its owner. Each replacement happens in
-one step, because a shell startup file left half written is a shell that
-will not start. And a file whose state cannot be read — permissions
-withdrawn, a directory closed off — is reported and left alone rather
-than guessed at.
+Changing those lines writes a profile the way a profile should be
+written. A profile that is a symbolic link, which is what a dotfiles
+repository leaves behind, is followed: the link stays a link and the
+file it points at is what changes. A file's permissions carry over, so
+one kept readable only by its owner comes back that way. Each
+replacement happens in one step, because a shell startup file left half
+written is a shell that will not start. And a profile that cannot be
+read or rewritten is left alone; uninstall names it and keeps the key,
+which that profile may still export.
 Records that were spooled and never shipped stay where they are, since a
 later key ships them; the command says where they sit and what removing
 them would throw away.
