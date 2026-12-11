@@ -158,7 +158,8 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
   returns fixed vectors in `runtime/core/workloads/search/`.
 - **Rules.** The embedding sink is repeatable. A text whose label does not
   flow to the sink's ceiling is never sent. No vector from one model is
-  compared with one from another.
+  compared with one from another: each vector holds its origin
+  (SEARCH-6), a stored one included.
 - **Tests.** T-SEARCH-8 and T-SEARCH-9.
 - **Done when.** The search workload runs with its vectors from the test
   connector, and its figures are taken again.

@@ -147,7 +147,8 @@ State is declared by TypeScript types, and by nothing else.
   `handler<Event, State>(fn)`, and the function's parameters are not
   described a second time.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
-  `string`, a decimal, bytes, `Principal`, a literal union, a record of
+  `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
+  literal union, a record of
   fields, an array
   of values, a tagged union of records, another row type, an array of a row
   type, or one of these wrapped in a scope, a default, or a policy type. A
