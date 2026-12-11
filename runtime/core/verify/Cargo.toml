@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 commonfabric-core-ir = { path = "../ir" }
+commonfabric-core-oplib = { path = "../oplib" }

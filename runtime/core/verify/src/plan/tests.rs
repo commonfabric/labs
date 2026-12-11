@@ -1,0 +1,1565 @@
+use std::{cell::RefCell, collections::BTreeSet};
+
+use super::{PlanRejection::*, *};
+
+const UNIT: TypeId = TypeId(0);
+const BOOL: TypeId = TypeId(1);
+const INT: TypeId = TypeId(2);
+const ROW: TypeId = TypeId(3);
+const ROW_REF: TypeId = TypeId(4);
+const WRITABLE: TypeId = TypeId(5);
+const HANDLER_SIG: TypeId = TypeId(6);
+const EVENT_SIG: TypeId = TypeId(7);
+const NO_ARGS: TypeId = TypeId(8);
+const TIME: TypeId = TypeId(9);
+const NUMBER: TypeId = TypeId(10);
+const STRING: TypeId = TypeId(11);
+const NULL: TypeId = TypeId(12);
+const RELATION: RelationId = RelationId(0);
+const FIELD: FieldId = FieldId(0);
+const REF_PARAM: ParameterId = ParameterId(1);
+const FIELD_PARAM: ParameterId = ParameterId(2);
+const HANDLE: HandlerId = HandlerId(0);
+const RECEIVE: HandlerId = HandlerId(1);
+const EFFECT: EffectId = EffectId(0);
+const QUERY: QueryId = QueryId(0);
+const VIEW: ViewId = ViewId(0);
+const TEMPLATE: TemplateId = TemplateId(0);
+const POLICY: PolicyId = PolicyId(0);
+const SITE: SiteId = SiteId([1; 32]);
+
+fn field(ty: TypeId) -> FieldType {
+    FieldType {
+        ty,
+        optional: false,
+        requires_integrity: None,
+    }
+}
+
+fn instruction(result: Option<TypeId>, operation: Operation) -> Instruction {
+    Instruction { result, operation }
+}
+
+fn function(signature: TypeId, parameters: Vec<TypeId>, kind: FunctionKind) -> Function {
+    Function {
+        signature,
+        kind,
+        locals: vec![],
+        effects: EffectSummary::default(),
+        calls: BTreeSet::new(),
+        result_label: LabelExpr::Dynamic,
+        body: Block {
+            parameters,
+            result: None,
+            instructions: vec![],
+            exit: Exit::Return { value: None },
+        },
+    }
+}
+
+fn fixture() -> ExecutablePlan {
+    let types = vec![
+        TypeDef::Unit,
+        TypeDef::Bool,
+        TypeDef::Int,
+        TypeDef::Row {
+            fields: BTreeMap::from([(FIELD, field(INT))]),
+        },
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field: FIELD,
+            },
+        },
+        TypeDef::Signature {
+            parameters: vec![ROW, ROW_REF, WRITABLE],
+            result: UNIT,
+        },
+        TypeDef::Signature {
+            parameters: vec![ROW],
+            result: UNIT,
+        },
+        TypeDef::Signature {
+            parameters: vec![],
+            result: UNIT,
+        },
+        TypeDef::Time,
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::FunctionLocal {
+            ty: FunctionType::Null,
+        },
+    ];
+    let relation = RelationDef {
+        row_type: ROW,
+        kind: RowKind::Record,
+        scope: Scope::PerSpace,
+        source: RelationSource::Stored,
+        fields: BTreeMap::from([(
+            FIELD,
+            FieldDef {
+                ty: field(INT),
+                nested_path: None,
+                storage: StorageClass::Packed,
+                default: Some(ConstantId(0)),
+                floor: None,
+                write_ceiling: None,
+            },
+        )]),
+        owner_column: None,
+        policies: RelationPolicies::default(),
+        allow_skip: false,
+        indexes: BTreeMap::new(),
+    };
+    let input = |ty| InputDef {
+        ty,
+        default: None,
+        requires_integrity: None,
+        kind: InputKind::Reference {
+            reads: BTreeSet::from([FIELD]),
+            writes: BTreeSet::from([FIELD]),
+        },
+    };
+    let handler = |function, state| HandlerDef {
+        function,
+        argument_row_type: ROW,
+        result: UNIT,
+        state,
+        exported_verb: None,
+        effects: EffectSummary::default(),
+    };
+    ExecutablePlan {
+        header: Header {
+            format_version: 1,
+            language_version: 1,
+            execution_profile: ProfileHash([0; 32]),
+            lineage: LineageId([0; 32]),
+        },
+        types,
+        relations: BTreeMap::from([(RELATION, relation)]),
+        inputs: BTreeMap::from([(InputId(0), input(ROW_REF)), (InputId(1), input(WRITABLE))]),
+        queries: BTreeMap::new(),
+        views: BTreeMap::new(),
+        constants: vec![
+            Constant::Value {
+                ty: INT,
+                value: Literal::Int { value: 1 },
+            },
+            Constant::Regex {
+                source: "a+".into(),
+                global: true,
+                ignore_case: true,
+                multiline: true,
+                dot_all: true,
+                unicode: true,
+            },
+            Constant::Value {
+                ty: UNIT,
+                value: Literal::Unit,
+            },
+        ],
+        functions: vec![
+            function(
+                HANDLER_SIG,
+                vec![ROW, ROW_REF, WRITABLE],
+                FunctionKind::Handler,
+            ),
+            function(EVENT_SIG, vec![ROW], FunctionKind::Handler),
+            function(NO_ARGS, vec![], FunctionKind::Pure),
+        ],
+        handlers: BTreeMap::from([
+            (
+                HANDLE,
+                handler(
+                    FunctionId(0),
+                    BTreeMap::from([(REF_PARAM, InputId(0)), (FIELD_PARAM, InputId(1))]),
+                ),
+            ),
+            (RECEIVE, handler(FunctionId(1), BTreeMap::new())),
+        ]),
+        rules: BTreeMap::new(),
+        effects: BTreeMap::from([(
+            EFFECT,
+            EffectDef {
+                sink: "sink".into(),
+                request: FunctionId(2),
+                response: ROW,
+                repeatable: false,
+                receiver: RECEIVE,
+                request_label: LabelExpr::Dynamic,
+            },
+        )]),
+        templates: BTreeMap::new(),
+        sub_plans: BTreeMap::new(),
+        policies: BTreeMap::from([(
+            POLICY,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: BTreeSet::new(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        )]),
+        labels: BTreeMap::new(),
+        interface: InterfaceDef::default(),
+    }
+}
+
+fn mutation(
+    plan: &ExecutablePlan,
+    expected: PlanRejection,
+    change: impl FnOnce(&mut ExecutablePlan),
+) {
+    verify_plan(plan).expect("baseline passes verification");
+    let mut changed = plan.clone();
+    change(&mut changed);
+    assert_rejection(verify_plan(&changed).unwrap_err(), expected);
+}
+
+fn add_read(plan: &mut ExecutablePlan) {
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![ROW],
+        result: BOOL,
+    });
+    let mut predicate = function(signature, vec![ROW], FunctionKind::Pure);
+    predicate.effects.reads.relations.insert(RELATION);
+    predicate.effects.reads.fields.insert(FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    });
+    predicate.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(0),
+                field: FIELD,
+            },
+        ),
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(1),
+                right: ValueId(1),
+            },
+        ),
+    ];
+    predicate.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    plan.functions.push(predicate);
+}
+
+fn query_fixture() -> ExecutablePlan {
+    let mut plan = fixture();
+    add_read(&mut plan);
+    let edge = |index| QueryEdge {
+        node: NodeId(index),
+        row_type: ROW,
+    };
+    let inputs = BTreeSet::from([ViewInput::Relation { relation: RELATION }]);
+    plan.queries.insert(
+        QUERY,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: RELATION },
+                },
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Filter {
+                        from: edge(0),
+                        predicate: FunctionId(3),
+                    },
+                },
+            ],
+            output: edge(1),
+            viewer_dependent: false,
+            inputs: inputs.clone(),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Incremental,
+            guards: vec![],
+        },
+    );
+    plan.views.insert(
+        VIEW,
+        ViewDef {
+            query: QUERY,
+            row_type: ROW,
+            demand: Demand::Maintained,
+            inputs,
+            kept: None,
+            template: Some(TEMPLATE),
+            label: LabelExpr::Declared { policy: POLICY },
+        },
+    );
+    plan.interface.outputs.insert(
+        VIEW,
+        ExportOutput {
+            name: ExportName {
+                current: "view".into(),
+                former: BTreeSet::new(),
+            },
+            row_type: ROW,
+            fields: BTreeMap::new(),
+            label: LabelExpr::Dynamic,
+        },
+    );
+    plan.templates.insert(
+        TEMPLATE,
+        TemplateDef {
+            view: VIEW,
+            holes: BTreeMap::new(),
+            root: TemplateNode::Element {
+                tag: "button".into(),
+                attributes: BTreeMap::new(),
+                children: vec![],
+                events: BTreeMap::from([(
+                    "click".into(),
+                    EventBinding {
+                        target: EventBindingTarget::Handler { handler: RECEIVE },
+                        argument_row_type: ROW,
+                        arguments: BTreeMap::from([(
+                            FIELD,
+                            EventArgument::Column { field: FIELD },
+                        )]),
+                        lookups: vec![],
+                        session_reads: BTreeSet::new(),
+                        prediction: Prediction::ConfirmedOnly,
+                    },
+                )]),
+            },
+        },
+    );
+    plan
+}
+
+#[test]
+fn installation_recomputes_the_canonical_hash() {
+    let plan = fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let bytes = encode_executable(&plan).unwrap();
+    let installed = InstalledPlan::install(&bytes, hash).unwrap();
+    assert_eq!(installed.verified().hash(), hash);
+    assert_eq!(installed.verified().executable(), &plan);
+    let mut changed = plan;
+    changed.header.lineage.0[0] ^= 1;
+    let changed = encode_executable(&changed).unwrap();
+    assert_rejection(
+        InstalledPlan::install(&changed, hash).unwrap_err(),
+        HashMismatch,
+    );
+}
+
+#[test]
+fn encoding_bounds_and_noncanonical_numbers() {
+    let mut plan = fixture();
+    let long = Text::from_utf16(&vec![b'a' as u16; crate::MAX_STRING_UNITS + 1]);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "".into() },
+    });
+    mutation(&plan, SizeLimit, |plan| {
+        plan.constants[3] = Constant::Value {
+            ty: STRING,
+            value: Literal::String { value: long },
+        };
+    });
+    let number = Constant::Value {
+        ty: NUMBER,
+        value: Literal::Number {
+            value: Number::new(f64::NAN),
+        },
+    };
+    plan.constants.push(number);
+    let hash = executable_hash(&plan).unwrap();
+    let mut bytes = encode_executable(&plan).unwrap();
+    let nan = Number::new(f64::NAN).bits().to_be_bytes();
+    let offset = bytes
+        .windows(nan.len())
+        .position(|window| window == nan)
+        .unwrap();
+    bytes[offset + 7] ^= 1;
+    assert_rejection(
+        InstalledPlan::install(&bytes, hash).unwrap_err(),
+        NonCanonicalFloat,
+    );
+    mutation(&plan, Encoding(CodecError::UnsupportedFormat), |plan| {
+        plan.header.format_version += 1
+    });
+}
+
+#[test]
+fn regexp_literals_use_the_same_subset_and_limits_as_oplib() {
+    let plan = fixture();
+    for pattern in [r"(?=a)", r"(a)\1", r"a{99999999}", r"\p{Bogus}"] {
+        let source: Text = pattern.into();
+        let reason = commonfabric_core_oplib::validate_regexp(
+            &source.to_utf16(),
+            &"gimsu".encode_utf16().collect::<Vec<_>>(),
+        )
+        .unwrap_err();
+        mutation(&plan, InvalidRegExp(ConstantId(1), reason), |plan| {
+            let Constant::Regex {
+                source: original, ..
+            } = &mut plan.constants[1]
+            else {
+                unreachable!()
+            };
+            *original = source;
+        });
+    }
+}
+
+#[test]
+fn null_is_confined_to_transient_values() {
+    let mut plan = query_fixture();
+    plan.functions[2]
+        .body
+        .instructions
+        .push(instruction(Some(NULL), Operation::Null));
+    mutation(&plan, StoredNull(NULL), |plan| {
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.get_mut(&FIELD).unwrap().ty = NULL;
+    });
+    mutation(&plan, StoredNull(NULL), |plan| {
+        plan.inputs.get_mut(&InputId(0)).unwrap().ty = NULL;
+    });
+    mutation(&plan, StoredNull(NULL), |plan| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .parameters
+            .push(Parameter {
+                id: ParameterId(0),
+                ty: NULL,
+                source: ParameterSource::Caller,
+            });
+    });
+    mutation(&plan, StoredNull(NULL), |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().output.row_type = NULL;
+    });
+    mutation(&plan, StoredNull(NULL), |plan| {
+        plan.handlers.get_mut(&RECEIVE).unwrap().argument_row_type = NULL;
+    });
+    mutation(&plan, StoredNull(NULL), |plan| {
+        plan.interface.outputs.get_mut(&VIEW).unwrap().row_type = NULL;
+    });
+    mutation(&plan, StoredNull(NULL), |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().nodes[1].row_type = NULL;
+    });
+}
+
+#[test]
+fn schema_and_reference_mutations() {
+    let mut plan = fixture();
+    mutation(&plan, InvalidFieldLayout, |plan| {
+        plan.relations
+            .get_mut(&RELATION)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .ty
+            .optional = true;
+    });
+    mutation(&plan, UnknownField(FieldId(900)), |plan| {
+        plan.types[WRITABLE.0 as usize] = TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field: FieldId(900),
+            },
+        };
+    });
+    mutation(&plan, InvalidReferenceKind, |plan| {
+        plan.types[ROW_REF.0 as usize] = TypeDef::Reference {
+            kind: RefKind::FieldRef {
+                row_type: ROW,
+                field: FIELD,
+            },
+        };
+    });
+    mutation(&plan, InvalidReferenceOrigin, |plan| {
+        let Constant::Value { ty, .. } = &mut plan.constants[0] else {
+            unreachable!()
+        };
+        *ty = ROW_REF;
+    });
+    mutation(&plan, UnknownInterface(InterfaceId(3)), |plan| {
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Members {
+                interface: InterfaceId(3),
+            },
+        });
+    });
+    mutation(&plan, RecursiveValueType, |plan| {
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Array { element: ty });
+    });
+    mutation(&plan, TypeDepth, |plan| {
+        let mut ty = INT;
+        for _ in 0..50 {
+            plan.types.push(TypeDef::Array { element: ty });
+            ty = TypeId(plan.types.len() as u32 - 1);
+        }
+    });
+    mutation(&plan, InvalidAvailability, |plan| {
+        let available = TypeId(plan.types.len() as u32);
+        plan.types.extend([
+            TypeDef::Available { value: INT },
+            TypeDef::Available { value: available },
+        ]);
+    });
+    let record = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: BTreeMap::from([(4, field(INT))]),
+    });
+    let root = FieldId(4);
+    let leaf = FieldId(5);
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(root, field(record));
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    for (id, ty, nested_path) in [
+        (root, field(record), None),
+        (
+            leaf,
+            field(INT),
+            Some(NestedPath {
+                root,
+                members: vec![NestedMember::RecordField { slot: 4 }],
+            }),
+        ),
+    ] {
+        relation.fields.insert(
+            id,
+            FieldDef {
+                ty,
+                nested_path,
+                storage: StorageClass::Column,
+                default: None,
+                floor: None,
+                write_ceiling: None,
+            },
+        );
+    }
+    mutation(&plan, InvalidNestedPath, |plan| {
+        let slot = plan
+            .relations
+            .get_mut(&RELATION)
+            .unwrap()
+            .fields
+            .get_mut(&leaf)
+            .unwrap();
+        slot.nested_path.as_mut().unwrap().members[0] = NestedMember::RecordField { slot: 100 };
+    });
+}
+
+#[test]
+fn query_export_and_template_mutations() {
+    let plan = query_fixture();
+    mutation(&plan, UnknownRelation(RelationId(7)), |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().nodes[0].operator = Operator::Scan {
+            relation: RelationId(7),
+        };
+    });
+    mutation(&plan, UnknownInput(InputId(9)), |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().nodes[0].operator = Operator::Input {
+            input: InputId(9),
+            arguments: BTreeMap::new(),
+        };
+    });
+    mutation(&plan, UnknownQuery(QueryId(9)), |plan| {
+        plan.views.get_mut(&VIEW).unwrap().query = QueryId(9)
+    });
+    mutation(&plan, UnknownView(ViewId(9)), |plan| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().view = ViewId(9)
+    });
+    mutation(&plan, UnknownTemplate(TemplateId(9)), |plan| {
+        plan.views.get_mut(&VIEW).unwrap().template = Some(TemplateId(9))
+    });
+    mutation(&plan, QueryDependencyOrder, |plan| {
+        let Operator::Filter { from, .. } =
+            &mut plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator
+        else {
+            unreachable!()
+        };
+        from.node = NodeId(1);
+    });
+    mutation(&plan, QueryEdgeType, |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().output.row_type = INT
+    });
+    mutation(&plan, QueryOperatorType, |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().nodes[0].row_type = INT
+    });
+    mutation(&plan, ViewType, |plan| {
+        plan.interface.outputs.get_mut(&VIEW).unwrap().row_type = INT
+    });
+    mutation(&plan, QueryIdentity, |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().identity = ElementIdentity::Input { from: NodeId(9) }
+    });
+    mutation(&plan, QueryRowSetMode, |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Skip
+    });
+    mutation(&plan, QueryViewerDependency, |plan| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .inputs
+            .insert(ViewInput::Viewer);
+    });
+    mutation(&plan, UndeclaredQueryInput, |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().inputs.clear()
+    });
+    mutation(&plan, UnknownField(FieldId(9)), |plan| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            HoleId(9),
+            Hole {
+                field: FieldId(9),
+                ty: INT,
+                sink: SinkClass::Text,
+            },
+        );
+    });
+    mutation(&plan, UnknownHole(HoleId(9)), |plan| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
+    });
+    mutation(&plan, InvalidEventBinding, |plan| {
+        event_mut(plan).arguments.clear()
+    });
+    mutation(&plan, UnknownHandler(HandlerId(9)), |plan| {
+        event_mut(plan).target = EventBindingTarget::Handler {
+            handler: HandlerId(9),
+        };
+    });
+}
+
+fn event_mut(plan: &mut ExecutablePlan) -> &mut EventBinding {
+    let TemplateNode::Element { events, .. } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+    else {
+        unreachable!()
+    };
+    events.values_mut().next().unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum Observation {
+    Read,
+    Write,
+    ReferenceWrite,
+    Create,
+    Remove,
+    Send,
+    Effect,
+    Context,
+}
+
+impl Observation {
+    fn fixture(self, depth: usize) -> (ExecutablePlan, PlanRejection) {
+        let mut plan = fixture();
+        let mut summary = EffectSummary::default();
+        let field = FieldUse {
+            relation: RELATION,
+            field: FIELD,
+        };
+        let mut instructions = vec![];
+        let rejection = match self {
+            Self::Read => {
+                summary.reads.relations.insert(RELATION);
+                instructions.push(instruction(
+                    Some(BOOL),
+                    Operation::RowExists { row: ValueId(1) },
+                ));
+                UndeclaredRead
+            }
+            Self::Write | Self::ReferenceWrite => {
+                summary.writes.insert(field);
+                summary
+                    .writes_through_parameters
+                    .insert(FIELD_PARAM, BTreeSet::from([FIELD]));
+                instructions.push(instruction(
+                    Some(INT),
+                    Operation::Constant {
+                        constant: ConstantId(0),
+                    },
+                ));
+                instructions.push(instruction(
+                    None,
+                    Operation::FieldSet {
+                        reference: ValueId(2),
+                        value: ValueId(3),
+                    },
+                ));
+                if matches!(self, Self::Write) {
+                    UndeclaredWrite
+                } else {
+                    UndeclaredReferenceWrite
+                }
+            }
+            Self::Create => {
+                summary.creates.insert(RELATION);
+                instructions.push(instruction(
+                    Some(ROW_REF),
+                    Operation::RowCreate {
+                        relation: RELATION,
+                        site: SITE,
+                        record: ValueId(0),
+                    },
+                ));
+                UndeclaredCreation
+            }
+            Self::Remove => {
+                summary.removes.insert(RELATION);
+                instructions.push(instruction(None, Operation::RowRemove { row: ValueId(1) }));
+                UndeclaredRemoval
+            }
+            Self::Send => {
+                summary
+                    .sends
+                    .insert(EventTarget::Handler { handler: RECEIVE });
+                instructions.push(instruction(
+                    None,
+                    Operation::Send {
+                        handler: RECEIVE,
+                        event: ValueId(0),
+                    },
+                ));
+                UndeclaredSend
+            }
+            Self::Effect => {
+                summary.effects.insert(EFFECT);
+                instructions.push(instruction(
+                    Some(UNIT),
+                    Operation::Constant {
+                        constant: ConstantId(2),
+                    },
+                ));
+                instructions.push(instruction(
+                    None,
+                    Operation::Enqueue {
+                        effect: EFFECT,
+                        request: ValueId(3),
+                    },
+                ));
+                UndeclaredEffect
+            }
+            Self::Context => {
+                summary.context.insert(ContextValue::Time);
+                instructions.push(instruction(
+                    Some(TIME),
+                    Operation::Context {
+                        value: ContextValue::Time,
+                    },
+                ));
+                UndeclaredContext
+            }
+        };
+        plan.functions[0].effects = summary.clone();
+        plan.handlers.get_mut(&HANDLE).unwrap().effects = summary.clone();
+        let mut parent = 0;
+        for _ in 0..depth {
+            let child = FunctionId(plan.functions.len() as u32);
+            let mut callee = function(
+                HANDLER_SIG,
+                vec![ROW, ROW_REF, WRITABLE],
+                FunctionKind::Handler,
+            );
+            callee.effects = summary.clone();
+            plan.functions[parent].calls.insert(child);
+            plan.functions[parent].body.instructions = vec![instruction(
+                None,
+                Operation::Call {
+                    function: child,
+                    arguments: vec![ValueId(0), ValueId(1), ValueId(2)],
+                },
+            )];
+            plan.functions.push(callee);
+            parent = child.0 as usize;
+        }
+        plan.functions[parent].body.instructions = instructions;
+        (plan, rejection)
+    }
+
+    fn remove(self, summary: &mut EffectSummary) {
+        match self {
+            Self::Read => summary.reads.relations.clear(),
+            Self::Write => summary.writes.clear(),
+            Self::ReferenceWrite => summary.writes_through_parameters.clear(),
+            Self::Create => summary.creates.clear(),
+            Self::Remove => summary.removes.clear(),
+            Self::Send => summary.sends.clear(),
+            Self::Effect => summary.effects.clear(),
+            Self::Context => summary.context.clear(),
+        }
+    }
+}
+
+#[test]
+fn all_handler_observations_are_required_directly_and_two_calls_down() {
+    for observation in [
+        Observation::Read,
+        Observation::Write,
+        Observation::ReferenceWrite,
+        Observation::Create,
+        Observation::Remove,
+        Observation::Send,
+        Observation::Effect,
+        Observation::Context,
+    ] {
+        for depth in [0, 2] {
+            let (plan, expected) = observation.fixture(depth);
+            mutation(&plan, expected, |plan| {
+                observation.remove(&mut plan.functions[0].effects)
+            });
+            mutation(&plan, expected, |plan| {
+                observation.remove(&mut plan.handlers.get_mut(&HANDLE).unwrap().effects)
+            });
+            if depth == 2 {
+                mutation(&plan, expected, |plan| {
+                    observation.remove(&mut plan.functions.last_mut().unwrap().effects);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn recursive_calls_use_declared_contracts_and_check_argument_mapping() {
+    let (mut plan, _) = Observation::ReferenceWrite.fixture(2);
+    plan.functions[4].calls.insert(FunctionId(3));
+    plan.functions[4].body.instructions.push(instruction(
+        None,
+        Operation::Call {
+            function: FunctionId(3),
+            arguments: vec![ValueId(0), ValueId(1), ValueId(2)],
+        },
+    ));
+    mutation(&plan, UndeclaredCall(FunctionId(3)), |plan| {
+        plan.functions[4].calls.clear()
+    });
+    mutation(&plan, UnknownFunction(FunctionId(99)), |plan| {
+        let Operation::Call { function, .. } =
+            &mut plan.functions[0].body.instructions[0].operation
+        else {
+            unreachable!()
+        };
+        *function = FunctionId(99);
+    });
+    mutation(&plan, FunctionSignature, |plan| {
+        let Operation::Call { arguments, .. } =
+            &mut plan.functions[0].body.instructions[0].operation
+        else {
+            unreachable!()
+        };
+        arguments.swap(1, 2);
+    });
+    mutation(&plan, UndefinedValue(ValueId(3)), |plan| {
+        let Operation::Call { arguments, .. } =
+            &mut plan.functions[0].body.instructions[0].operation
+        else {
+            unreachable!()
+        };
+        arguments[0] = ValueId(3);
+    });
+}
+
+#[test]
+fn pure_functions_expose_transitive_reads_to_queries() {
+    let mut plan = query_fixture();
+    let primitive = plan.functions[3].clone();
+    plan.functions[3].calls.insert(FunctionId(4));
+    plan.functions[3].body.instructions = vec![instruction(
+        Some(BOOL),
+        Operation::Call {
+            function: FunctionId(4),
+            arguments: vec![ValueId(0)],
+        },
+    )];
+    plan.functions[3].body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    plan.functions.push(primitive);
+    mutation(&plan, UndeclaredRead, |plan| {
+        plan.functions[3].effects.reads.fields.clear()
+    });
+    mutation(&plan, UndeclaredRead, |plan| {
+        plan.functions[4].effects.reads.fields.clear()
+    });
+    mutation(&plan, PureEffects, |plan| {
+        plan.functions[3].effects.context.insert(ContextValue::Time);
+    });
+    let mut other = plan.relations[&RELATION].clone();
+    let extra = RelationId(1);
+    // A declared read can reach a relation other than the one scanned by the query.
+    other.allow_skip = true;
+    plan.relations.insert(extra, other);
+    for f in &mut plan.functions[3..] {
+        f.effects.reads.relations.insert(extra);
+        f.effects.reads.fields.insert(FieldUse {
+            relation: extra,
+            field: FIELD,
+        });
+    }
+    plan.queries
+        .get_mut(&QUERY)
+        .unwrap()
+        .inputs
+        .insert(ViewInput::Relation { relation: extra });
+    plan.views
+        .get_mut(&VIEW)
+        .unwrap()
+        .inputs
+        .insert(ViewInput::Relation { relation: extra });
+    mutation(&plan, UndeclaredQueryInput, |plan| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .inputs
+            .remove(&ViewInput::Relation { relation: extra });
+    });
+}
+
+#[test]
+fn label_references_are_checked_and_classified_dynamic() {
+    let mut plan = query_fixture();
+    let site = LabelTarget::OperatorColumn {
+        query: QUERY,
+        node: NodeId(1),
+        field: FIELD,
+    };
+    let expression = LabelExpr::Declared { policy: POLICY };
+    plan.labels.insert(site.clone(), expression.clone());
+    plan.functions[0].result_label = expression;
+    let verified = verify_plan(&plan).unwrap();
+    assert_eq!(
+        verified.function_labels(FunctionId(0)),
+        Some(LabelExpr::Dynamic)
+    );
+    assert_eq!(verified.site_label(&site), Some(LabelExpr::Dynamic));
+    assert_eq!(verified.view_label(VIEW), Some(LabelExpr::Dynamic));
+    mutation(&plan, UnknownPolicy(PolicyId(7)), |plan| {
+        plan.labels.insert(
+            site.clone(),
+            LabelExpr::Declared {
+                policy: PolicyId(7),
+            },
+        );
+    });
+    mutation(&plan, InvalidLabelParameter(ParameterId(50)), |plan| {
+        plan.functions[0].result_label = LabelExpr::Param {
+            parameter: ParameterId(50),
+        };
+    });
+    mutation(&plan, InvalidLabelTarget, |plan| {
+        plan.labels.insert(
+            LabelTarget::OperatorColumn {
+                query: QUERY,
+                node: NodeId(7),
+                field: FIELD,
+            },
+            LabelExpr::Dynamic,
+        );
+    });
+}
+
+#[test]
+fn local_and_structured_instruction_mutations() {
+    let mut plan = fixture();
+    plan.functions[2].locals = vec![INT, INT];
+    plan.functions[2].body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            None,
+            Operation::LocalSet {
+                local: LocalId(0),
+                value: ValueId(0),
+            },
+        ),
+        instruction(Some(INT), Operation::LocalGet { local: LocalId(0) }),
+    ];
+    mutation(&plan, UnknownLocal(LocalId(2)), |plan| {
+        plan.functions[2].body.instructions[2].operation =
+            Operation::LocalGet { local: LocalId(2) };
+    });
+    mutation(&plan, UninitializedLocal(LocalId(1)), |plan| {
+        plan.functions[2].body.instructions[2].operation =
+            Operation::LocalGet { local: LocalId(1) };
+    });
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[2].body.instructions[0].result = Some(BOOL)
+    });
+    mutation(&plan, InvalidExit, |plan| {
+        plan.functions[2].body.exit = Exit::Yield { value: None }
+    });
+    let block = Block {
+        parameters: vec![INT],
+        result: None,
+        instructions: vec![],
+        exit: Exit::Branch {
+            target: Branch {
+                depth: 0,
+                kind: BranchKind::Continue,
+                arguments: vec![ValueId(0)],
+            },
+        },
+    };
+    plan.functions[2].body.instructions.push(instruction(
+        None,
+        Operation::Loop {
+            initial: vec![ValueId(0)],
+            body: Box::new(block),
+        },
+    ));
+    mutation(&plan, LoopSignature, |plan| {
+        let Operation::Loop { initial, .. } = &mut plan.functions[2].body.instructions[3].operation
+        else {
+            unreachable!()
+        };
+        initial.clear();
+    });
+    mutation(&plan, BranchSignature, |plan| {
+        let Operation::Loop { body, .. } = &mut plan.functions[2].body.instructions[3].operation
+        else {
+            unreachable!()
+        };
+        let Exit::Branch { target } = &mut body.exit else {
+            unreachable!()
+        };
+        target.depth = 7;
+    });
+}
+
+#[test]
+fn rejects_invalid_declaration_types_and_links() {
+    let plan = fixture();
+    mutation(&plan, UnknownType(TypeId(99)), |plan| {
+        plan.functions[2].locals.push(TypeId(99));
+    });
+    mutation(&plan, UnknownConstant(ConstantId(99)), |plan| {
+        plan.relations
+            .get_mut(&RELATION)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .default = Some(ConstantId(99));
+    });
+    mutation(&plan, InvalidConstant, |plan| {
+        plan.relations
+            .get_mut(&RELATION)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .default = Some(ConstantId(2));
+    });
+    mutation(&plan, UnknownEffect(EffectId(99)), |plan| {
+        plan.functions[0].effects.effects.insert(EffectId(99));
+    });
+    mutation(&plan, UnknownSubPlan(SubPlanUseId(99)), |plan| {
+        plan.functions[0]
+            .effects
+            .creates_instances
+            .insert(SubPlanUseId(99));
+    });
+    mutation(&plan, UnknownVerb(VerbId(99)), |plan| {
+        plan.handlers.get_mut(&HANDLE).unwrap().exported_verb = Some(VerbId(99));
+    });
+    mutation(&plan, UnknownParameter(ParameterId(9)), |plan| {
+        plan.functions[0]
+            .effects
+            .reads
+            .through_parameters
+            .insert(ParameterId(9), BTreeSet::from([FIELD]));
+    });
+    mutation(&plan, InvalidInputKind, |plan| {
+        plan.inputs.get_mut(&InputId(0)).unwrap().kind = InputKind::Value
+    });
+    mutation(&plan, InvalidRelationShape, |plan| {
+        plan.relations.get_mut(&RELATION).unwrap().row_type = INT;
+    });
+    mutation(&plan, InvalidFunctionKind, |plan| {
+        plan.functions[1].kind = FunctionKind::Pure
+    });
+    mutation(&plan, InvalidPolicy, |plan| {
+        plan.policies.get_mut(&POLICY).unwrap().integrity = IntegrityExpr::Any { terms: vec![] };
+    });
+
+    let mut plan = query_fixture();
+    plan.rules.insert(
+        RuleId(0),
+        RuleDef {
+            query: QUERY,
+            trigger: RuleTrigger::Change,
+            handler: RECEIVE,
+            principal: RulePrincipal::InstalledBy,
+            mode: RuleMode::EveryOccurrence,
+            budget: RuleBudget {
+                fuel: 100,
+                effects: 0,
+                interval_seconds: 30,
+            },
+        },
+    );
+    mutation(&plan, InvalidRule, |plan| {
+        plan.rules.get_mut(&RuleId(0)).unwrap().trigger = RuleTrigger::Freshness { seconds: 0 };
+    });
+    mutation(&plan, InvalidParameter, |plan| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .parameters
+            .push(Parameter {
+                id: ParameterId(0),
+                ty: INT,
+                source: ParameterSource::Viewer,
+            });
+    });
+    let second = ViewId(1);
+    let mut view = plan.views[&VIEW].clone();
+    view.template = None;
+    plan.views.insert(second, view);
+    mutation(&plan, InvalidTemplate, |plan| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().view = second;
+    });
+    plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+        HoleId(0),
+        Hole {
+            field: FIELD,
+            ty: INT,
+            sink: SinkClass::Text,
+        },
+    );
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.templates
+            .get_mut(&TEMPLATE)
+            .unwrap()
+            .holes
+            .get_mut(&HoleId(0))
+            .unwrap()
+            .ty = BOOL;
+    });
+}
+
+#[test]
+fn rejects_unknown_search_index_and_non_total_window_order() {
+    let mut plan = query_fixture();
+    let mut row = BTreeMap::from([(FIELD, field(INT))]);
+    let name = FieldId(1);
+    row.insert(name, field(STRING));
+    plan.types[ROW.0 as usize] = TypeDef::Row { fields: row };
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.insert(
+        name,
+        FieldDef {
+            ty: field(STRING),
+            nested_path: None,
+            storage: StorageClass::Column,
+            default: None,
+            floor: None,
+            write_ceiling: None,
+        },
+    );
+    relation.indexes.insert(
+        SearchIndexId(0),
+        IndexDef::Text {
+            site: SITE,
+            fields: vec![TextSearchField {
+                column: name,
+                weight: Number::new(1.0),
+            }],
+            filter: None,
+        },
+    );
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String {
+            value: "term".into(),
+        },
+    });
+    event_mut(&mut plan)
+        .arguments
+        .insert(name, EventArgument::Column { field: name });
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.nodes[1].operator = Operator::TextSearch {
+        from: QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        },
+        index: SearchIndexId(0),
+        text: QueryArgument::Constant { id: ConstantId(3) },
+        mode: TextMatch::All,
+        prefix: false,
+    };
+    mutation(&plan, UnknownIndex(SearchIndexId(99)), |plan| {
+        let Operator::TextSearch { index, .. } =
+            &mut plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator
+        else {
+            unreachable!()
+        };
+        *index = SearchIndexId(99);
+    });
+    plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator = Operator::Window {
+        from: QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        },
+        spec: Window {
+            order: vec![OrderKey {
+                column: OrderColumn::RowIdentity,
+                direction: Direction::Ascending,
+            }],
+            anchor: WindowAnchor::Start,
+            direction: Direction::Ascending,
+            offset: None,
+            count: QueryArgument::Constant { id: ConstantId(0) },
+        },
+    };
+    mutation(&plan, QueryOrder, |plan| {
+        let Operator::Window { spec, .. } =
+            &mut plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator
+        else {
+            unreachable!()
+        };
+        spec.order.clear();
+    });
+}
+
+#[test]
+fn applies_recompute_only_when_declared() {
+    let mut plan = query_fixture();
+    let array = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Array { element: ROW });
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![array],
+        result: array,
+    });
+    let mut apply = function(signature, vec![array], FunctionKind::Pure);
+    apply.body.exit = Exit::Return {
+        value: Some(ValueId(0)),
+    };
+    plan.functions.push(apply);
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.evaluation = Evaluation::Recompute;
+    query.nodes[1].operator = Operator::Apply {
+        sources: vec![QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        }],
+        function: FunctionId(4),
+    };
+    mutation(&plan, QueryIncremental, |plan| {
+        plan.queries.get_mut(&QUERY).unwrap().evaluation = Evaluation::Incremental
+    });
+}
+
+#[test]
+fn verifies_event_lookups_session_reads_and_prediction() {
+    let mut plan = query_fixture();
+    plan.relations.get_mut(&RELATION).unwrap().scope = Scope::PerSession;
+    let array = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Array { element: ROW });
+    let reader = &mut plan.functions[1];
+    reader.body.instructions = vec![
+        instruction(
+            Some(array),
+            Operation::Query {
+                query: QUERY,
+                arguments: vec![],
+                cardinality: Cardinality::Many,
+            },
+        ),
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(0),
+                field: FIELD,
+            },
+        ),
+    ];
+    reader.effects.reads.queries.insert(QUERY);
+    reader.effects.reads.relations.insert(RELATION);
+    let field = FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    };
+    reader.effects.reads.fields.insert(field.clone());
+    plan.handlers.get_mut(&RECEIVE).unwrap().effects = reader.effects.clone();
+    let event = event_mut(&mut plan);
+    event.lookups.push(EventLookup {
+        query: QUERY,
+        parameters: BTreeMap::new(),
+    });
+    event.session_reads.insert(field);
+    event.prediction = Prediction::SessionLocal;
+    mutation(&plan, EventLookups, |plan| event_mut(plan).lookups.clear());
+    mutation(&plan, EventSessionReads, |plan| {
+        event_mut(plan).session_reads.clear()
+    });
+    plan.functions[1].effects.context.insert(ContextValue::Time);
+    plan.functions[1].body.instructions.push(instruction(
+        Some(TIME),
+        Operation::Context {
+            value: ContextValue::Time,
+        },
+    ));
+    plan.handlers
+        .get_mut(&RECEIVE)
+        .unwrap()
+        .effects
+        .context
+        .insert(ContextValue::Time);
+    mutation(&plan, EventPrediction, |plan| {
+        event_mut(plan).prediction = Prediction::Predict {
+            holes: BTreeSet::new(),
+        }
+    });
+}
+
+#[test]
+fn rejects_operand_changes_and_unproven_optional_projections() {
+    let mut plan = fixture();
+    let optional = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    plan.functions[2].body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            Some(optional),
+            Operation::OptionalSome { value: ValueId(0) },
+        ),
+        instruction(Some(INT), Operation::OptionalGet { value: ValueId(1) }),
+        instruction(
+            Some(INT),
+            Operation::IntArithmetic {
+                op: Arithmetic::Add,
+                left: ValueId(0),
+                right: ValueId(2),
+            },
+        ),
+    ];
+    mutation(&plan, InvalidNumericOperation, |plan| {
+        let Operation::IntArithmetic { op, .. } =
+            &mut plan.functions[2].body.instructions[3].operation
+        else {
+            unreachable!()
+        };
+        *op = Arithmetic::Power;
+    });
+    mutation(&plan, UnprovenProjection, |plan| {
+        plan.functions[2].body.instructions[1].operation = Operation::OptionalNone;
+    });
+    mutation(&plan, OperandType, |plan| {
+        let Operation::IntArithmetic { right, .. } =
+            &mut plan.functions[2].body.instructions[3].operation
+        else {
+            unreachable!()
+        };
+        *right = ValueId(1);
+    });
+    let case = || Arm {
+        arguments: vec![ValueId(1)],
+        body: Block {
+            parameters: vec![optional],
+            result: None,
+            instructions: vec![],
+            exit: Exit::Yield { value: None },
+        },
+    };
+    let mut present = case();
+    present.body.instructions.push(instruction(
+        Some(INT),
+        Operation::OptionalGet { value: ValueId(0) },
+    ));
+    plan.functions[2].body.instructions.push(instruction(
+        None,
+        Operation::Switch {
+            value: ValueId(1),
+            arms: BTreeMap::from([(0, case()), (1, present)]),
+            default: None,
+        },
+    ));
+    mutation(&plan, NonExhaustiveSwitch, |plan| {
+        let Operation::Switch { arms, .. } = &mut plan.functions[2].body.instructions[4].operation
+        else {
+            unreachable!()
+        };
+        arms.remove(&0);
+    });
+}
+
+#[test]
+fn rejects_unknown_profile_operation_after_checking_its_regex_reference() {
+    let plan = fixture();
+    mutation(&plan, UnknownLibraryOperation(LibraryOpId(9)), |plan| {
+        plan.functions[2].body.instructions.push(instruction(
+            Some(STRING),
+            Operation::Library {
+                op: LibraryOpId(9),
+                arguments: vec![],
+                regex: Some(ConstantId(1)),
+            },
+        ));
+    });
+}
+
+#[test]
+fn rejects_oversized_structured_depth() {
+    let plan = fixture();
+    mutation(&plan, BlockDepth, |plan| {
+        let mut operation = Operation::Block {
+            arm: Box::new(Arm {
+                arguments: vec![],
+                body: Block {
+                    parameters: vec![],
+                    result: None,
+                    instructions: vec![],
+                    exit: Exit::Yield { value: None },
+                },
+            }),
+        };
+        for _ in 0..12 {
+            operation = Operation::Block {
+                arm: Box::new(Arm {
+                    arguments: vec![],
+                    body: Block {
+                        parameters: vec![],
+                        result: None,
+                        instructions: vec![instruction(None, operation)],
+                        exit: Exit::Yield { value: None },
+                    },
+                }),
+            };
+        }
+        plan.functions[2]
+            .body
+            .instructions
+            .push(instruction(None, operation));
+    });
+}
+
+thread_local! {
+    static COVERED_RULES: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+fn assert_rejection(actual: PlanRejection, expected: PlanRejection) {
+    assert_eq!(actual, expected);
+    COVERED_RULES.with_borrow_mut(|rules| {
+        rules.insert(actual.rule());
+    });
+}
+
+#[test]
+fn every_rejection_rule_has_a_mutation() {
+    for run in [
+        installation_recomputes_the_canonical_hash,
+        encoding_bounds_and_noncanonical_numbers,
+        regexp_literals_use_the_same_subset_and_limits_as_oplib,
+        null_is_confined_to_transient_values,
+        schema_and_reference_mutations,
+        query_export_and_template_mutations,
+        all_handler_observations_are_required_directly_and_two_calls_down,
+        recursive_calls_use_declared_contracts_and_check_argument_mapping,
+        pure_functions_expose_transitive_reads_to_queries,
+        label_references_are_checked_and_classified_dynamic,
+        local_and_structured_instruction_mutations,
+        rejects_invalid_declaration_types_and_links,
+        rejects_unknown_search_index_and_non_total_window_order,
+        applies_recompute_only_when_declared,
+        verifies_event_lookups_session_reads_and_prediction,
+        rejects_operand_changes_and_unproven_optional_projections,
+        rejects_unknown_profile_operation_after_checking_its_regex_reference,
+        rejects_oversized_structured_depth,
+        named_imports_resolve_against_verified_hashes_and_compare_type_shapes,
+    ] {
+        run();
+    }
+    COVERED_RULES.with_borrow(|seen| {
+        let missing: Vec<_> = PlanRejection::RULES
+            .iter()
+            .filter(|rule| !seen.contains(*rule))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "Missing verifier mutations: {missing:?}"
+        );
+    });
+}
+
+#[test]
+fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
+    let mut remote = fixture();
+    let input = InputId(3);
+    remote.inputs.insert(
+        input,
+        InputDef {
+            ty: NUMBER,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let hash = executable_hash(&remote).unwrap();
+    let remote = InstalledPlan::from_executable(remote, hash).unwrap();
+    let mut plan = fixture();
+    let site = SubPlanUseId(0);
+    let number = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Number);
+    plan.constants.push(Constant::Value {
+        ty: number,
+        value: Literal::Number {
+            value: Number::new(1.0),
+        },
+    });
+    plan.sub_plans.insert(
+        site,
+        SubPlanUse {
+            site: SITE,
+            target: SubPlanTarget::Plan { hash },
+            mode: SubPlanMode::Once,
+            bindings: BTreeMap::from([(
+                input,
+                Binding::Constant {
+                    constant: ConstantId(3),
+                },
+            )]),
+        },
+    );
+    let verified = verify_plan_with_imports(&plan, &[&remote]).unwrap();
+    let bytes = encode_executable(&plan).unwrap();
+    InstalledPlan::install_with_imports(&bytes, verified.hash(), &[&remote]).unwrap();
+    assert_rejection(verify_plan(&plan).unwrap_err(), UnknownPlan(hash));
+    plan.sub_plans.get_mut(&site).unwrap().bindings.insert(
+        input,
+        Binding::Constant {
+            constant: ConstantId(0),
+        },
+    );
+    assert_rejection(
+        verify_plan_with_imports(&plan, &[&remote]).unwrap_err(),
+        InvalidBinding,
+    );
+}

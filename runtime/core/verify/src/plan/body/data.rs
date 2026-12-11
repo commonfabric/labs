@@ -1,0 +1,552 @@
+//! Local data and numeric operations.
+
+use std::collections::BTreeSet;
+
+use super::*;
+
+impl InstructionCheck<'_, '_, '_> {
+    pub(super) fn data_or_state(&self, operation: &Operation) -> Check<u128> {
+        let s = self.schema();
+        let origins = match operation {
+            Operation::Constant { constant } => {
+                self.exact_result(Some(s.value_constant(*constant)?))?;
+                0
+            }
+            Operation::Copy { value } => {
+                let value = self.value(*value)?;
+                self.exact_result(Some(value.ty))?;
+                value.origins
+            }
+            Operation::Null => {
+                self.result(&TypeDef::FunctionLocal {
+                    ty: FunctionType::Null,
+                })?;
+                0
+            }
+            Operation::Not { value } => {
+                self.operand(*value, &TypeDef::Bool)?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            Operation::BoolEq { left, right } => {
+                self.binary(*left, *right, &TypeDef::Bool, &TypeDef::Bool)?
+            }
+            Operation::NumberArithmetic { left, right, .. } => {
+                self.binary(*left, *right, &TypeDef::Number, &TypeDef::Number)?
+            }
+            Operation::NumberCompare { left, right, .. } => {
+                self.binary(*left, *right, &TypeDef::Number, &TypeDef::Bool)?
+            }
+            Operation::IntArithmetic { op, left, right } => {
+                require(!matches!(op, Arithmetic::Power), InvalidNumericOperation)?;
+                self.binary(*left, *right, &TypeDef::Int, &TypeDef::Int)?
+            }
+            Operation::IntCompare { left, right, .. } => {
+                self.binary(*left, *right, &TypeDef::Int, &TypeDef::Bool)?
+            }
+            Operation::DecimalArithmetic {
+                op,
+                left,
+                right,
+                scale,
+                rounding,
+            } => {
+                let (left, right) = (self.decimal(*left)?, self.decimal(*right)?);
+                let valid = match op {
+                    Arithmetic::Add | Arithmetic::Subtract => {
+                        rounding.is_none() && *scale == left.max(right)
+                    }
+                    Arithmetic::Multiply => {
+                        rounding.is_none() && left.checked_add(right) == Some(*scale)
+                    }
+                    Arithmetic::Divide => rounding.is_some(),
+                    Arithmetic::Remainder | Arithmetic::Power => false,
+                };
+                require(valid, InvalidNumericOperation)?;
+                self.result(&TypeDef::Decimal { scale: *scale })?;
+                0
+            }
+            Operation::DecimalCompare { left, right, .. } => {
+                self.decimal(*left)?;
+                self.decimal(*right)?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            Operation::NumberNegate { value } => self.unary_numeric(*value, &TypeDef::Number)?,
+            Operation::IntNegate { value } => self.unary_numeric(*value, &TypeDef::Int)?,
+            Operation::DecimalNegate { value } => self.unary_numeric(
+                *value,
+                &TypeDef::Decimal {
+                    scale: self.decimal(*value)?,
+                },
+            )?,
+            Operation::Convert {
+                from,
+                to,
+                value,
+                loss,
+            } => {
+                self.operand(*value, &numeric(from))?;
+                require(
+                    !matches!(loss, ConversionLoss::Saturate),
+                    InvalidNumericOperation,
+                )?;
+                self.result(&numeric(to))?;
+                0
+            }
+            Operation::Library {
+                op,
+                arguments,
+                regex,
+            } => {
+                for &arg in arguments {
+                    self.value(arg)?;
+                }
+                if let Some(regex) = regex {
+                    require(
+                        matches!(s.constant(*regex)?, Constant::Regex { .. }),
+                        InvalidConstant,
+                    )?;
+                }
+                // The plan format carries an operation ID but no profile operation table.
+                return Err(UnknownLibraryOperation(*op));
+            }
+            Operation::RecordNew { fields } => self.record_fields(self.outcome()?, fields, true)?,
+            Operation::RecordGet { record, field } => {
+                let value = self.value(*record)?;
+                let TypeDef::Record { fields } = s.ty(value.ty)? else {
+                    return Err(OperandType);
+                };
+                self.field_result(lookup(fields, *field, UnknownField(FieldId(*field)))?)?;
+                value.origins
+            }
+            Operation::RecordWith { record, fields } => {
+                let value = self.value(*record)?;
+                self.exact_result(Some(value.ty))?;
+                value.origins | self.record_fields(s.ty(value.ty)?, fields, false)?
+            }
+            Operation::OptionalNone => {
+                require(
+                    matches!(self.outcome()?, TypeDef::Optional { .. }),
+                    ResultType,
+                )?;
+                0
+            }
+            Operation::OptionalSome { value } => {
+                let value = self.value(*value)?;
+                self.result(&TypeDef::Optional { value: value.ty })?;
+                value.origins
+            }
+            Operation::OptionalIsSome { value } => {
+                require(
+                    matches!(self.ty(*value)?, TypeDef::Optional { .. }),
+                    OperandType,
+                )?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            Operation::OptionalGet { value } => {
+                let TypeDef::Optional { value: ty } = self.ty(*value)? else {
+                    return Err(OperandType);
+                };
+                let value = self.value(*value)?;
+                require(value.tag == Tag::Case(1), UnprovenProjection)?;
+                self.exact_result(Some(*ty))?;
+                value.origins
+            }
+            Operation::UnionNew { tag, value } => {
+                let TypeDef::Union { cases } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                self.typed(*value, *cases.get(tag).ok_or(OperandType)?)?
+                    .origins
+            }
+            Operation::UnionTag { value } => {
+                require(
+                    matches!(self.ty(*value)?, TypeDef::Union { .. }),
+                    OperandType,
+                )?;
+                self.result(&TypeDef::Int)?;
+                0
+            }
+            Operation::UnionGet { union, tag } => {
+                let TypeDef::Union { cases } = self.ty(*union)? else {
+                    return Err(OperandType);
+                };
+                let union = self.value(*union)?;
+                require(union.tag == Tag::Case(*tag), UnprovenProjection)?;
+                self.exact_result(Some(*cases.get(tag).ok_or(OperandType)?))?;
+                union.origins
+            }
+            Operation::EnumEq { left, right } => {
+                let value = self.value(*left)?;
+                require(matches!(s.ty(value.ty)?, TypeDef::Enum { .. }), OperandType)?;
+                self.typed(*right, value.ty)?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            Operation::ArrayNew { elements } => {
+                let TypeDef::Array { element } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                self.elements(elements, *element)?
+            }
+            Operation::ArrayLen { array } => {
+                self.array(*array)?;
+                self.result(&TypeDef::Int)?;
+                0
+            }
+            Operation::ArrayGet {
+                array,
+                index,
+                out_of_range,
+            } => {
+                let (array, element) = self.array(*array)?;
+                self.index(*index)?;
+                match out_of_range {
+                    OutOfRange::Fault => self.exact_result(Some(element))?,
+                    OutOfRange::Absent => self.result(&TypeDef::Optional { value: element })?,
+                }
+                array.origins
+            }
+            Operation::ArrayPush { array, value }
+            | Operation::ArraySet { array, value, .. }
+            | Operation::ArrayFill { array, value, .. } => {
+                let (array, element) = self.array(*array)?;
+                let value = self.typed(*value, element)?;
+                match operation {
+                    Operation::ArraySet { index, .. } => self.index(*index)?,
+                    Operation::ArrayFill { start, end, .. } => self.slice(*start, *end)?,
+                    _ => {}
+                }
+                self.exact_result(Some(array.ty))?;
+                array.origins | value.origins
+            }
+            Operation::ArraySlice { array, start, end } => {
+                self.slice(*start, *end)?;
+                self.same_array(*array)?
+            }
+            Operation::ArrayConcat { arrays } => {
+                require(matches!(self.outcome()?, TypeDef::Array { .. }), ResultType)?;
+                self.elements(arrays, self.result.ok_or(ResultType)?)?
+            }
+            Operation::ArrayPop { array } | Operation::ArrayShift { array } => {
+                let (value, _) = self.array(*array)?;
+                self.exact_result(Some(value.ty))?;
+                value.origins
+            }
+            Operation::ArraySplice {
+                array,
+                start,
+                delete,
+                insert,
+            } => {
+                let (_, element) = self.array(*array)?;
+                self.index(*start)?;
+                self.index(*delete)?;
+                self.same_array(*array)? | self.elements(insert, element)?
+            }
+            Operation::ArrayReverse { array } => self.same_array(*array)?,
+            Operation::ArraySort {
+                array,
+                compare,
+                captures,
+            } => {
+                let (array, element) = self.array(*array)?;
+                let (params, result) = s.pure(*compare)?;
+                require(params.starts_with(&[element, element]), FunctionSignature)?;
+                let mut values = self.arguments(captures, &params[2..], FunctionSignature)?;
+                let item = Value::new(element, array.origins);
+                values.splice(..0, [item, item]);
+                require(
+                    matches!(s.ty(result)?, TypeDef::Number | TypeDef::Int),
+                    FunctionSignature,
+                )?;
+                require(
+                    self.body.function.calls.contains(compare),
+                    UndeclaredCall(*compare),
+                )?;
+                cover(
+                    s,
+                    &self.body.function.effects,
+                    &s.function(*compare)?.effects,
+                    |parameter| {
+                        values
+                            .get(parameter.0 as usize)
+                            .map(|value| value.origins)
+                            .ok_or(UnknownParameter(parameter))
+                    },
+                )?;
+                self.exact_result(Some(array.ty))?;
+                array.origins
+            }
+            Operation::MapNew { entries } => {
+                let TypeDef::Map { key, value } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                let mut bits = 0;
+                for entry in entries {
+                    bits |= self.typed(entry.key, *key)?.origins
+                        | self.typed(entry.value, *value)?.origins;
+                }
+                bits
+            }
+            Operation::MapGet { map, key }
+            | Operation::MapSet { map, key, .. }
+            | Operation::MapHas { map, key }
+            | Operation::MapDelete { map, key } => {
+                let map = self.value(*map)?;
+                let TypeDef::Map {
+                    key: key_type,
+                    value,
+                } = s.ty(map.ty)?
+                else {
+                    return Err(OperandType);
+                };
+                let key = self.typed(*key, *key_type)?;
+                match operation {
+                    Operation::MapGet { .. } => {
+                        self.result(&TypeDef::Optional { value: *value })?;
+                        map.origins
+                    }
+                    Operation::MapSet { value: id, .. } => {
+                        self.exact_result(Some(map.ty))?;
+                        map.origins | key.origins | self.typed(*id, *value)?.origins
+                    }
+                    Operation::MapHas { .. } => {
+                        self.result(&TypeDef::Bool)?;
+                        0
+                    }
+                    _ => {
+                        self.exact_result(Some(map.ty))?;
+                        map.origins
+                    }
+                }
+            }
+            Operation::MapSize { map }
+            | Operation::MapClear { map }
+            | Operation::MapEntries { map } => {
+                let map = self.value(*map)?;
+                let TypeDef::Map { key, value } = s.ty(map.ty)? else {
+                    return Err(OperandType);
+                };
+                match operation {
+                    Operation::MapSize { .. } => self.result(&TypeDef::Int)?,
+                    Operation::MapClear { .. } => self.exact_result(Some(map.ty))?,
+                    _ => {
+                        let TypeDef::Array { element } = self.outcome()? else {
+                            return Err(ResultType);
+                        };
+                        let TypeDef::Record { fields } = s.ty(*element)? else {
+                            return Err(ResultType);
+                        };
+                        require(
+                            fields.len() == 2
+                                && fields
+                                    .get(&0)
+                                    .is_some_and(|field| !field.optional && field.ty == *key)
+                                && fields
+                                    .get(&1)
+                                    .is_some_and(|field| !field.optional && field.ty == *value),
+                            ResultType,
+                        )?;
+                    }
+                }
+                map.origins
+            }
+            Operation::SetNew { values } => {
+                let TypeDef::Set { element } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                self.elements(values, *element)?
+            }
+            Operation::SetAdd { set, value }
+            | Operation::SetDelete { set, value }
+            | Operation::SetHas { set, value } => {
+                let set = self.value(*set)?;
+                let TypeDef::Set { element } = s.ty(set.ty)? else {
+                    return Err(OperandType);
+                };
+                let value = self.typed(*value, *element)?;
+                if matches!(operation, Operation::SetHas { .. }) {
+                    self.result(&TypeDef::Bool)?;
+                    0
+                } else {
+                    self.exact_result(Some(set.ty))?;
+                    set.origins | value.origins
+                }
+            }
+            Operation::SetSize { set }
+            | Operation::SetClear { set }
+            | Operation::SetValues { set } => {
+                let set = self.value(*set)?;
+                let TypeDef::Set { element } = s.ty(set.ty)? else {
+                    return Err(OperandType);
+                };
+                match operation {
+                    Operation::SetSize { .. } => self.result(&TypeDef::Int)?,
+                    Operation::SetClear { .. } => self.exact_result(Some(set.ty))?,
+                    _ => self.result(&TypeDef::Array { element: *element })?,
+                }
+                set.origins
+            }
+            Operation::RefEq { left, right } => {
+                let left = self.value(*left)?;
+                self.schema().reference(left.ty)?;
+                self.typed(*right, left.ty)?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            Operation::ToVector { numbers } => {
+                let (_, element) = self.array(*numbers)?;
+                require(matches!(s.ty(element)?, TypeDef::Number), OperandType)?;
+                self.result(&TypeDef::Vector {
+                    source: VectorSource::Numbers,
+                })?;
+                0
+            }
+            Operation::Distance { left, right, .. } => {
+                let left = self.value(*left)?;
+                require(
+                    matches!(s.ty(left.ty)?, TypeDef::Vector { .. })
+                        && matches!(self.ty(*right)?, TypeDef::Vector { .. }),
+                    OperandType,
+                )?;
+                self.result(&TypeDef::Number)?;
+                0
+            }
+            Operation::ReasonIs { value, .. } => {
+                self.operand(*value, &TypeDef::UnavailableReason)?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            _ => return self.state(operation),
+        };
+        Ok(origins)
+    }
+
+    fn binary(
+        &self,
+        left: ValueId,
+        right: ValueId,
+        operand: &TypeDef,
+        result: &TypeDef,
+    ) -> Check<u128> {
+        self.operand(left, operand)?;
+        self.operand(right, operand)?;
+        self.result(result)?;
+        Ok(0)
+    }
+
+    fn unary_numeric(&self, id: ValueId, ty: &TypeDef) -> Check<u128> {
+        self.operand(id, ty)?;
+        self.result(ty)?;
+        Ok(0)
+    }
+
+    fn decimal(&self, id: ValueId) -> Check<u32> {
+        let TypeDef::Decimal { scale } = self.ty(id)? else {
+            return Err(OperandType);
+        };
+        Ok(*scale)
+    }
+
+    fn record_fields(&self, ty: &TypeDef, entries: &[RecordEntry], complete: bool) -> Check<u128> {
+        let (count, field, required): (usize, _, Vec<_>) = match ty {
+            TypeDef::Record { fields } => (
+                fields.len(),
+                RecordFields::Record(fields),
+                fields
+                    .iter()
+                    .filter_map(|(&id, field)| (!field.optional).then_some(id))
+                    .collect(),
+            ),
+            TypeDef::Row { fields } if complete => (
+                fields.len(),
+                RecordFields::Row(fields),
+                fields
+                    .iter()
+                    .filter_map(|(&id, field)| (!field.optional).then_some(id.0))
+                    .collect(),
+            ),
+            TypeDef::Reference { .. } => return Err(InvalidReferenceOrigin),
+            _ => return Err(ResultType),
+        };
+        require(entries.len() <= count, OperandType)?;
+        let mut seen = BTreeSet::new();
+        let mut origins = 0;
+        for entry in entries {
+            let field = field
+                .get(entry.field)
+                .ok_or(UnknownField(FieldId(entry.field)))?;
+            require(seen.insert(entry.field), OperandType)?;
+            let value = self.value(entry.value)?;
+            require(
+                value.ty == field.ty
+                    || (field.optional
+                        && matches!(self.schema().ty(value.ty)?, TypeDef::Optional { value } if *value == field.ty)),
+                OperandType,
+            )?;
+            origins |= value.origins;
+        }
+        require(
+            !complete || required.iter().all(|slot| seen.contains(slot)),
+            OperandType,
+        )?;
+        Ok(origins)
+    }
+
+    fn array(&self, id: ValueId) -> Check<(Value, TypeId)> {
+        let value = self.value(id)?;
+        let TypeDef::Array { element } = self.schema().ty(value.ty)? else {
+            return Err(OperandType);
+        };
+        Ok((value, *element))
+    }
+
+    fn same_array(&self, id: ValueId) -> Check<u128> {
+        let (array, _) = self.array(id)?;
+        self.exact_result(Some(array.ty))?;
+        Ok(array.origins)
+    }
+
+    fn elements(&self, elements: &[ValueId], ty: TypeId) -> Check<u128> {
+        elements
+            .iter()
+            .try_fold(0, |bits, &id| Ok(bits | self.typed(id, ty)?.origins))
+    }
+
+    fn index(&self, index: ValueId) -> Check {
+        require(
+            matches!(self.ty(index)?, TypeDef::Int | TypeDef::Number),
+            OperandType,
+        )
+    }
+
+    fn slice(&self, start: ValueId, end: Option<ValueId>) -> Check {
+        self.index(start)?;
+        end.map_or(Ok(()), |end| self.index(end))
+    }
+}
+
+fn numeric(ty: &NumericType) -> TypeDef {
+    match *ty {
+        NumericType::Number => TypeDef::Number,
+        NumericType::Int => TypeDef::Int,
+        NumericType::Decimal { scale } => TypeDef::Decimal { scale },
+    }
+}
+
+enum RecordFields<'a> {
+    Record(&'a BTreeMap<u32, FieldType>),
+    Row(&'a super::super::schema::Fields),
+}
+
+impl RecordFields<'_> {
+    fn get(&self, id: u32) -> Option<&FieldType> {
+        match self {
+            Self::Record(fields) => fields.get(&id),
+            Self::Row(fields) => fields.get(&FieldId(id)),
+        }
+    }
+}

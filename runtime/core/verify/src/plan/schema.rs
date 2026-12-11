@@ -1,0 +1,761 @@
+//! Type graph, row layout, and constant checks.
+
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use commonfabric_core_oplib::validate_regexp;
+
+use super::{PlanRejection::*, *};
+
+pub(super) type Fields = BTreeMap<FieldId, FieldType>;
+
+pub(super) struct Schema<'a> {
+    work_left: Cell<usize>,
+    pub imports: BTreeMap<PlanHash, &'a ExecutablePlan>,
+    pub plan: &'a ExecutablePlan,
+    relations_by_row: BTreeMap<TypeId, Vec<RelationId>>,
+    null_types: Vec<Option<TypeId>>,
+    reference_types: Vec<bool>,
+    nested_fields: BTreeMap<(TypeId, FieldId), &'a FieldType>,
+    grouped: BTreeSet<QueryId>,
+    states: BTreeMap<FunctionId, Vec<&'a BTreeMap<ParameterId, InputId>>>,
+}
+
+impl<'a> Schema<'a> {
+    pub fn new(plan: &'a ExecutablePlan, imports: &[&'a InstalledPlan]) -> Check<Self> {
+        let mut schema = Self {
+            work_left: Cell::new(1_048_576),
+            imports: imports.iter().map(|plan| (plan.hash, &plan.plan)).collect(),
+            plan,
+            relations_by_row: BTreeMap::new(),
+            null_types: vec![None; plan.types.len()],
+            reference_types: vec![false; plan.types.len()],
+            nested_fields: BTreeMap::new(),
+            grouped: BTreeSet::new(),
+            states: BTreeMap::new(),
+        };
+        for (&id, relation) in &plan.relations {
+            schema
+                .relations_by_row
+                .entry(relation.row_type)
+                .or_default()
+                .push(id);
+            if let RelationSource::Derived {
+                query,
+                kind: DerivedKind::Grouped,
+                ..
+            } = relation.source
+            {
+                schema.grouped.insert(query);
+            }
+            for (&field, slot) in &relation.fields {
+                if slot.nested_path.is_some()
+                    && let Some(previous) = schema
+                        .nested_fields
+                        .insert((relation.row_type, field), &slot.ty)
+                {
+                    require(*previous == slot.ty, InvalidFieldLayout)?;
+                }
+            }
+        }
+        for handler in plan.handlers.values() {
+            schema
+                .states
+                .entry(handler.function)
+                .or_default()
+                .push(&handler.state);
+        }
+        let mut heights = vec![None; plan.types.len()];
+        let mut ordered = Vec::with_capacity(plan.types.len());
+        for (index, ty) in plan.types.iter().enumerate() {
+            schema.type_height(TypeId(index as u32), 0, &mut heights, &mut ordered)?;
+            match ty {
+                TypeDef::Record { fields } => {
+                    for field in fields.values() {
+                        schema.field_type(field)?;
+                    }
+                }
+                TypeDef::Row { fields } => {
+                    for field in fields.values() {
+                        schema.field_type(field)?;
+                    }
+                }
+                TypeDef::Reference { kind } => schema.reference_kind(kind)?,
+                TypeDef::Vector {
+                    source: VectorSource::Effect { sink },
+                } => {
+                    schema.effect(*sink)?;
+                }
+                TypeDef::Available { value } => {
+                    require(
+                        !matches!(
+                            schema.ty(*value)?,
+                            TypeDef::Available { .. } | TypeDef::Signature { .. }
+                        ),
+                        InvalidAvailability,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        for id in ordered {
+            let ty = schema.ty(id)?;
+            let mut null = matches!(ty, TypeDef::FunctionLocal { .. }).then_some(id);
+            let mut reference = matches!(ty, TypeDef::Reference { .. });
+            visit_types(ty, |id| {
+                null = null.or(schema.null_types[id.0 as usize]);
+                reference |= schema.reference_types[id.0 as usize];
+                Ok(())
+            })?;
+            schema.null_types[id.0 as usize] = null;
+            schema.reference_types[id.0 as usize] = reference;
+        }
+        Ok(schema)
+    }
+
+    fn type_height(
+        &self,
+        id: TypeId,
+        depth: u8,
+        heights: &mut [Option<u8>],
+        ordered: &mut Vec<TypeId>,
+    ) -> Check<u8> {
+        const VISITING: u8 = u8::MAX;
+        const MAX_DEPTH: u8 = 48;
+        require(depth <= MAX_DEPTH, TypeDepth)?;
+        let ty = self.ty(id)?;
+        let index = id.0 as usize;
+        if let Some(height) = heights[index] {
+            require(height != VISITING, RecursiveValueType)?;
+            require(depth + height <= MAX_DEPTH, TypeDepth)?;
+            return Ok(height);
+        }
+        heights[index] = Some(VISITING);
+        let mut height = 0;
+        visit_types(ty, |child| {
+            height = height.max(1 + self.type_height(child, depth + 1, heights, ordered)?);
+            Ok(())
+        })?;
+        heights[index] = Some(height);
+        ordered.push(id);
+        Ok(height)
+    }
+
+    /// Charges dereferenced entries before following a shared declaration.
+    pub fn charge(&self, entries: usize) -> Check {
+        let remaining = self.work_left.get().checked_sub(entries).ok_or(SizeLimit)?;
+        self.work_left.set(remaining);
+        Ok(())
+    }
+
+    pub fn has_grouped_relation(&self, query: QueryId) -> bool {
+        self.grouped.contains(&query)
+    }
+
+    pub fn states_for(&self, function: FunctionId) -> &[&'a BTreeMap<ParameterId, InputId>] {
+        self.states.get(&function).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn contains_reference(&self, ty: TypeId) -> Check<bool> {
+        self.ty(ty)?;
+        Ok(self.reference_types[ty.0 as usize])
+    }
+
+    pub fn storable(&self, id: TypeId) -> Check {
+        self.ty(id)?;
+        self.null_types[id.0 as usize].map_or(Ok(()), |id| Err(StoredNull(id)))
+    }
+
+    pub fn ty(&self, id: TypeId) -> Check<&'a TypeDef> {
+        self.plan.types.get(id.0 as usize).ok_or(UnknownType(id))
+    }
+
+    pub fn row(&self, id: TypeId) -> Check<&'a Fields> {
+        match self.ty(id)? {
+            TypeDef::Row { fields } => Ok(fields),
+            _ => Err(InvalidRelationShape),
+        }
+    }
+
+    pub fn row_field(&self, row: TypeId, field: FieldId) -> Check<&'a FieldType> {
+        self.row(row)?
+            .get(&field)
+            .or_else(|| self.nested_fields.get(&(row, field)).copied())
+            .ok_or(UnknownField(field))
+    }
+
+    pub fn reference(&self, id: TypeId) -> Check<&'a RefKind> {
+        match self.ty(id)? {
+            TypeDef::Reference { kind } => Ok(kind),
+            _ => Err(InvalidReferenceKind),
+        }
+    }
+
+    pub fn signature(&self, id: TypeId) -> Check<(&'a [TypeId], TypeId)> {
+        match self.ty(id)? {
+            TypeDef::Signature { parameters, result } => Ok((parameters, *result)),
+            _ => Err(FunctionSignature),
+        }
+    }
+
+    pub fn function_signature(&self, id: FunctionId) -> Check<(&'a [TypeId], TypeId)> {
+        self.signature(self.function(id)?.signature)
+    }
+
+    pub fn pure(&self, id: FunctionId) -> Check<(&'a [TypeId], TypeId)> {
+        require(
+            self.function(id)?.kind == FunctionKind::Pure,
+            InvalidFunctionKind,
+        )?;
+        self.function_signature(id)
+    }
+
+    pub fn relation(&self, id: RelationId) -> Check<&'a RelationDef> {
+        lookup(&self.plan.relations, id, UnknownRelation(id))
+    }
+
+    pub fn relations_for(&self, row: TypeId) -> &[RelationId] {
+        self.relations_by_row.get(&row).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn field_use(&self, field: &FieldUse) -> Check<&'a FieldType> {
+        let slot = lookup(
+            &self.relation(field.relation)?.fields,
+            field.field,
+            UnknownField(field.field),
+        )?;
+        Ok(&slot.ty)
+    }
+
+    pub fn input(&self, id: InputId) -> Check<&'a InputDef> {
+        lookup(&self.plan.inputs, id, UnknownInput(id))
+    }
+
+    pub fn query(&self, id: QueryId) -> Check<&'a QueryDef> {
+        lookup(&self.plan.queries, id, UnknownQuery(id))
+    }
+
+    pub fn view(&self, id: ViewId) -> Check<&'a ViewDef> {
+        lookup(&self.plan.views, id, UnknownView(id))
+    }
+
+    pub fn function(&self, id: FunctionId) -> Check<&'a Function> {
+        self.plan
+            .functions
+            .get(id.0 as usize)
+            .ok_or(UnknownFunction(id))
+    }
+
+    pub fn handler(&self, id: HandlerId) -> Check<&'a HandlerDef> {
+        lookup(&self.plan.handlers, id, UnknownHandler(id))
+    }
+
+    pub fn effect(&self, id: EffectId) -> Check<&'a EffectDef> {
+        lookup(&self.plan.effects, id, UnknownEffect(id))
+    }
+
+    pub fn template(&self, id: TemplateId) -> Check<&'a TemplateDef> {
+        lookup(&self.plan.templates, id, UnknownTemplate(id))
+    }
+
+    pub fn sub_plan(&self, id: SubPlanUseId) -> Check<&'a SubPlanUse> {
+        lookup(&self.plan.sub_plans, id, UnknownSubPlan(id))
+    }
+
+    pub fn interface(&self, id: InterfaceId) -> Check<&'a MinimumInterface> {
+        self.plan
+            .interface
+            .requires
+            .get(&id)
+            .or_else(|| self.plan.interface.provides.get(&id))
+            .ok_or(UnknownInterface(id))
+    }
+
+    pub fn verb(&self, interface: InterfaceId, verb: VerbId) -> Check<&'a ContractVerb> {
+        lookup(&self.interface(interface)?.verbs, verb, UnknownVerb(verb))
+    }
+
+    pub fn policy(&self, id: PolicyId) -> Check {
+        require(self.plan.policies.contains_key(&id), UnknownPolicy(id))
+    }
+
+    pub fn optional_policy(&self, id: Option<PolicyId>) -> Check {
+        id.map_or(Ok(()), |id| self.policy(id))
+    }
+
+    pub fn constant(&self, id: ConstantId) -> Check<&'a Constant> {
+        self.plan
+            .constants
+            .get(id.0 as usize)
+            .ok_or(UnknownConstant(id))
+    }
+
+    pub fn value_constant(&self, id: ConstantId) -> Check<TypeId> {
+        match self.constant(id)? {
+            Constant::Value { ty, .. } => Ok(*ty),
+            Constant::Regex { .. } => Err(InvalidConstant),
+        }
+    }
+
+    pub fn field_type(&self, field: &FieldType) -> Check {
+        require(
+            !matches!(self.ty(field.ty)?, TypeDef::Signature { .. }),
+            InvalidFieldLayout,
+        )?;
+        self.optional_policy(field.requires_integrity)
+    }
+
+    fn reference_kind(&self, kind: &RefKind) -> Check {
+        match *kind {
+            RefKind::RowRef { row_type } => {
+                self.row(row_type)?;
+            }
+            RefKind::Collection { row_type } | RefKind::Output { row_type } => {
+                self.ty(row_type)?;
+            }
+            RefKind::FieldRef { row_type, field } | RefKind::Writable { row_type, field } => {
+                self.row_field(row_type, field)?;
+            }
+            RefKind::Query { signature } => {
+                self.signature(signature)?;
+            }
+            RefKind::Verb { signature } => {
+                let (params, _) = self.signature(signature)?;
+                require(params.len() == 1, InvalidReferenceKind)?;
+                self.row(params[0])?;
+            }
+            RefKind::Members { interface }
+            | RefKind::PatternRef { interface }
+            | RefKind::Instance { interface } => {
+                self.interface(interface)?;
+            }
+            RefKind::PerRowRef { interface, owner } => {
+                self.interface(interface)?;
+                require(
+                    matches!(self.reference(owner)?, RefKind::RowRef { .. }),
+                    InvalidReferenceKind,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn constants(&self) -> Check {
+        for (index, constant) in self.plan.constants.iter().enumerate() {
+            match constant {
+                Constant::Value { ty, value } => self.literal(*ty, value)?,
+                Constant::Regex {
+                    source,
+                    global,
+                    ignore_case,
+                    multiline,
+                    dot_all,
+                    unicode,
+                } => {
+                    let flags = [
+                        ('g', global),
+                        ('i', ignore_case),
+                        ('m', multiline),
+                        ('s', dot_all),
+                        ('u', unicode),
+                    ]
+                    .into_iter()
+                    .filter_map(|(flag, enabled)| enabled.then_some(flag as u16))
+                    .collect::<Vec<_>>();
+                    validate_regexp(&source.to_utf16(), &flags)
+                        .map_err(|fault| InvalidRegExp(ConstantId(index as u32), fault))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn literal(&self, id: TypeId, literal: &Literal) -> Check {
+        match (self.ty(id)?, literal) {
+            (TypeDef::Unit, Literal::Unit)
+            | (TypeDef::Bool, Literal::Bool { .. })
+            | (TypeDef::Int, Literal::Int { .. })
+            | (TypeDef::Time, Literal::Time { .. })
+            | (TypeDef::Date, Literal::Date { .. }) => Ok(()),
+            (TypeDef::Number, Literal::Number { value }) => require(
+                Number::new(f64::from_bits(value.bits())) == *value,
+                NonCanonicalFloat,
+            ),
+            (TypeDef::String, Literal::String { value }) => {
+                require(value.to_utf16().len() <= crate::MAX_STRING_UNITS, SizeLimit)
+            }
+            (TypeDef::Bytes, Literal::Bytes { .. }) | (TypeDef::Opaque, Literal::Opaque { .. }) => {
+                Ok(())
+            }
+            (TypeDef::Decimal { scale }, Literal::Decimal { scale: actual, .. }) => {
+                require(scale == actual, InvalidConstant)
+            }
+            (TypeDef::Enum { cases }, Literal::Enum { tag }) => {
+                require(cases.contains_key(tag), InvalidConstant)
+            }
+            (TypeDef::Record { fields }, Literal::Record { fields: entries }) => self
+                .literal_fields(
+                    entries,
+                    fields.len(),
+                    |slot| fields.get(&slot),
+                    fields
+                        .iter()
+                        .filter(|(_, ty)| !ty.optional)
+                        .map(|(slot, _)| *slot),
+                ),
+            (TypeDef::Row { fields }, Literal::Record { fields: entries }) => self.literal_fields(
+                entries,
+                fields.len(),
+                |slot| fields.get(&FieldId(slot)),
+                fields
+                    .iter()
+                    .filter(|(_, ty)| !ty.optional)
+                    .map(|(id, _)| id.0),
+            ),
+            (TypeDef::Union { cases }, Literal::Union { tag, payload }) => {
+                self.literal(*cases.get(tag).ok_or(InvalidConstant)?, payload)
+            }
+            (TypeDef::Array { element }, Literal::Array { elements }) => {
+                for item in elements {
+                    self.literal(*element, item)?;
+                }
+                Ok(())
+            }
+            (TypeDef::Optional { .. }, Literal::None) => Ok(()),
+            (TypeDef::Optional { value }, Literal::Some { value: inner }) => {
+                self.literal(*value, inner)
+            }
+            (
+                TypeDef::Vector {
+                    source: VectorSource::Numbers,
+                },
+                Literal::Vector {
+                    origin: VectorOrigin::Numbers,
+                    components,
+                },
+            ) => require(!components.is_empty(), InvalidConstant),
+            (TypeDef::Reference { .. }, _) => Err(InvalidReferenceOrigin),
+            _ => Err(InvalidConstant),
+        }
+    }
+
+    fn literal_fields<'f>(
+        &self,
+        entries: &[LiteralField],
+        count: usize,
+        field: impl Fn(u32) -> Option<&'f FieldType>,
+        required: impl Iterator<Item = u32>,
+    ) -> Check {
+        require(entries.len() <= count, InvalidConstant)?;
+        let mut seen = BTreeSet::new();
+        for entry in entries {
+            let field = field(entry.field).ok_or(UnknownField(FieldId(entry.field)))?;
+            seen.insert(entry.field);
+            self.literal(field.ty, &entry.value)?;
+        }
+        require(
+            required.into_iter().all(|slot| seen.contains(&slot)),
+            InvalidConstant,
+        )
+    }
+
+    pub fn relations_and_inputs(&self) -> Check {
+        for relation in self.plan.relations.values() {
+            self.layout(relation)?;
+        }
+        for input in self.plan.inputs.values() {
+            self.optional_policy(input.requires_integrity)?;
+            if let Some(default) = input.default {
+                require(self.value_constant(default)? == input.ty, InvalidConstant)?;
+            }
+            match &input.kind {
+                InputKind::Value => {
+                    require(
+                        !matches!(
+                            self.ty(input.ty)?,
+                            TypeDef::Reference { .. } | TypeDef::Signature { .. }
+                        ),
+                        InvalidInputKind,
+                    )?;
+                }
+                InputKind::Reference { reads, writes } => {
+                    let kind = self.reference(input.ty)?;
+                    for &field in reads {
+                        self.reference_field(kind, field, false)?;
+                    }
+                    for &field in writes {
+                        self.reference_field(kind, field, true)?;
+                    }
+                }
+                InputKind::Query { parameters } => {
+                    self.parameters(parameters)?;
+                    let RefKind::Query { signature } = self.reference(input.ty)? else {
+                        return Err(InvalidInputKind);
+                    };
+                    let (types, _) = self.signature(*signature)?;
+                    require(
+                        types.iter().copied().eq(parameters
+                            .iter()
+                            .filter(|p| p.source == ParameterSource::Caller)
+                            .map(|p| p.ty)),
+                        InvalidInputKind,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reference_field(
+        &self,
+        reference: &RefKind,
+        field: FieldId,
+        writing: bool,
+    ) -> Check<&'a FieldType> {
+        match *reference {
+            RefKind::RowRef { row_type } => self.row_field(row_type, field),
+            RefKind::FieldRef {
+                row_type,
+                field: declared,
+            } if !writing && field == declared => self.row_field(row_type, field),
+            RefKind::Writable {
+                row_type,
+                field: declared,
+            } if field == declared => self.row_field(row_type, field),
+            _ => Err(InvalidReferenceKind),
+        }
+    }
+
+    fn layout(&self, relation: &RelationDef) -> Check {
+        let row = self.row(relation.row_type)?;
+        for (&id, ty) in row {
+            let slot = lookup(&relation.fields, id, InvalidFieldLayout)?;
+            require(slot.ty == *ty, InvalidFieldLayout)?;
+        }
+        let mut paths = BTreeSet::new();
+        for (&id, slot) in &relation.fields {
+            self.field_type(&slot.ty)?;
+            self.optional_policy(slot.floor)?;
+            self.optional_policy(slot.write_ceiling)?;
+            if let Some(default) = slot.default {
+                require(self.value_constant(default)? == slot.ty.ty, InvalidConstant)?;
+            }
+            if let Some(path) = &slot.nested_path {
+                require(
+                    id != path.root && !path.members.is_empty(),
+                    InvalidNestedPath,
+                )?;
+                let root = lookup(&relation.fields, path.root, UnknownField(path.root))?;
+                require(root.nested_path.is_none(), InvalidNestedPath)?;
+                let mut ty = root.ty.ty;
+                let mut optional = root.ty.optional;
+                let mut key = Vec::new();
+                for member in &path.members {
+                    match (member, self.ty(ty)?) {
+                        (NestedMember::RecordField { slot }, TypeDef::Record { fields }) => {
+                            let field = fields.get(slot).ok_or(InvalidNestedPath)?;
+                            ty = field.ty;
+                            optional |= field.optional;
+                            key.push((0, *slot));
+                        }
+                        (NestedMember::UnionCase { tag }, TypeDef::Union { cases }) => {
+                            ty = *cases.get(tag).ok_or(InvalidNestedPath)?;
+                            optional = true;
+                            key.push((1, *tag));
+                        }
+                        _ => return Err(InvalidNestedPath),
+                    }
+                }
+                require(
+                    ty == slot.ty.ty
+                        && optional == slot.ty.optional
+                        && paths.insert((path.root, key)),
+                    InvalidNestedPath,
+                )?;
+            } else {
+                require(row.contains_key(&id), InvalidFieldLayout)?;
+            }
+        }
+        if let RowKind::Statement { subject } = relation.kind {
+            let field = self.row_field(relation.row_type, subject)?;
+            require(
+                !field.optional && matches!(self.reference(field.ty)?, RefKind::RowRef { .. }),
+                InvalidRelationShape,
+            )?;
+        }
+        if let Some(owner) = relation.owner_column {
+            let field = self.row_field(relation.row_type, owner)?;
+            require(
+                !field.optional && matches!(self.reference(field.ty)?, RefKind::RowRef { .. }),
+                InvalidRelationShape,
+            )?;
+        }
+        let p = &relation.policies;
+        for policy in [
+            p.existence,
+            p.declared_floor,
+            p.write_ceiling,
+            p.authorship,
+            p.represented_principal,
+            p.authorized_writers,
+        ] {
+            self.optional_policy(policy)?;
+        }
+        match &relation.source {
+            RelationSource::Stored => {}
+            RelationSource::Derived { query, key, .. } => {
+                require(
+                    self.query(*query)?.output.row_type == relation.row_type,
+                    QueryEdgeType,
+                )?;
+                for &id in key {
+                    self.row_field(relation.row_type, id)?;
+                }
+            }
+            RelationSource::Interface {
+                collection,
+                interface,
+                fields,
+            } => {
+                self.collection_type(collection)?;
+                let contract = self.interface(*interface)?;
+                for (&field, export) in fields {
+                    let ty = self.row_field(relation.row_type, field)?;
+                    require(
+                        contract
+                            .outputs
+                            .get(export)
+                            .is_some_and(|entry| entry.ty == *ty),
+                        InvalidRelationShape,
+                    )?;
+                }
+                require(fields.len() == row.len(), InvalidRelationShape)?;
+            }
+            RelationSource::Occurrences { member, order } => {
+                let member_ty = self.row_field(relation.row_type, *member)?;
+                let order_ty = self.row_field(relation.row_type, *order)?;
+                require(
+                    member != order
+                        && matches!(self.ty(order_ty.ty)?, TypeDef::Int | TypeDef::Opaque)
+                        && matches!(
+                            self.reference(member_ty.ty)?,
+                            RefKind::RowRef { .. } | RefKind::Instance { .. }
+                        ),
+                    InvalidRelationShape,
+                )?;
+            }
+        }
+        for index in relation.indexes.values() {
+            match index {
+                IndexDef::Ordered { keys } => self.order(relation.row_type, keys)?,
+                IndexDef::Text { fields, filter, .. } => {
+                    for field in fields {
+                        require(
+                            matches!(
+                                self.ty(self.row_field(relation.row_type, field.column)?.ty)?,
+                                TypeDef::String
+                            ) && f64::from_bits(field.weight.bits()).is_finite(),
+                            InvalidRelationShape,
+                        )?;
+                    }
+                    self.index_filter(*filter, relation.row_type)?;
+                }
+                IndexDef::Vector { key, filter, .. } => {
+                    require(
+                        matches!(
+                            self.ty(self.row_field(relation.row_type, *key)?.ty)?,
+                            TypeDef::Vector { .. }
+                        ),
+                        InvalidRelationShape,
+                    )?;
+                    self.index_filter(*filter, relation.row_type)?;
+                }
+                IndexDef::Inverse { reference } => {
+                    require(
+                        matches!(
+                            self.reference(self.row_field(relation.row_type, *reference)?.ty)?,
+                            RefKind::RowRef { .. }
+                        ),
+                        InvalidRelationShape,
+                    )?;
+                }
+                IndexDef::Owner => require(relation.owner_column.is_some(), InvalidRelationShape)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn index_filter(&self, id: Option<FunctionId>, row: TypeId) -> Check {
+        if let Some(id) = id {
+            let (params, result) = self.pure(id)?;
+            require(
+                params == [row] && matches!(self.ty(result)?, TypeDef::Bool),
+                FunctionSignature,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn parameters(&self, parameters: &[Parameter]) -> Check {
+        let mut seen = BTreeSet::new();
+        for parameter in parameters {
+            let ty = self.ty(parameter.ty)?;
+            require(seen.insert(parameter.id), InvalidParameter)?;
+            let valid = match parameter.source {
+                ParameterSource::Caller => !matches!(ty, TypeDef::Signature { .. }),
+                ParameterSource::Viewer => matches!(ty, TypeDef::Principal),
+                ParameterSource::CurrentDate => matches!(ty, TypeDef::Date),
+                ParameterSource::TimeBucket { seconds } => {
+                    seconds > 0 && matches!(ty, TypeDef::Time)
+                }
+                ParameterSource::Owner => matches!(
+                    ty,
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                ),
+                ParameterSource::Locale | ParameterSource::TimeZone => {
+                    matches!(ty, TypeDef::String)
+                }
+            };
+            require(valid, InvalidParameter)?;
+        }
+        Ok(())
+    }
+}
+
+fn visit_types(ty: &TypeDef, mut visit: impl FnMut(TypeId) -> Check) -> Check {
+    match ty {
+        TypeDef::Row { fields } => {
+            for field in fields.values() {
+                visit(field.ty)?;
+            }
+        }
+        TypeDef::Record { fields } => {
+            for field in fields.values() {
+                visit(field.ty)?;
+            }
+        }
+        TypeDef::Union { cases } => {
+            for &ty in cases.values() {
+                visit(ty)?;
+            }
+        }
+        TypeDef::Signature { parameters, result } => {
+            for &ty in parameters {
+                visit(ty)?;
+            }
+            visit(*result)?;
+        }
+        TypeDef::Array { element } | TypeDef::Set { element } => visit(*element)?,
+        TypeDef::Optional { value } | TypeDef::Available { value } => visit(*value)?,
+        TypeDef::Map { key, value } => {
+            visit(*key)?;
+            visit(*value)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}

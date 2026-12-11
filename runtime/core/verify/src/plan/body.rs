@@ -1,0 +1,500 @@
+//! Structured SSA, definite assignment, and instruction verification.
+
+use super::{PlanRejection::*, effects::*, *};
+
+mod data;
+mod state;
+
+#[derive(Clone, Copy)]
+struct Value {
+    ty: TypeId,
+    origins: u128,
+    tag: Tag,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tag {
+    #[default]
+    Unknown,
+    Case(u32),
+    IsSome(ValueId),
+}
+
+impl Value {
+    fn new(ty: TypeId, origins: u128) -> Self {
+        Self {
+            ty,
+            origins,
+            tag: Tag::Unknown,
+        }
+    }
+}
+
+type Locals = Vec<Option<u128>>;
+
+struct Frame<'a> {
+    body: &'a Block,
+    looping: bool,
+    exit_locals: Option<Locals>,
+    exit_origins: u128,
+}
+
+struct Body<'s, 'p> {
+    schema: &'s Schema<'p>,
+    function: &'p Function,
+    id: FunctionId,
+    return_type: TypeId,
+    parameter_origins: u128,
+}
+
+struct InstructionCheck<'a, 's, 'p> {
+    body: &'a Body<'s, 'p>,
+    slots: &'a [Option<Value>],
+    result: Option<TypeId>,
+}
+
+impl Schema<'_> {
+    pub fn function_bodies(&self) -> Check {
+        for (index, function) in self.plan.functions.iter().enumerate() {
+            let (parameters, result) = self.signature(function.signature)?;
+            require(
+                function.body.parameters == parameters && function.body.result.is_none(),
+                FunctionSignature,
+            )?;
+            for &ty in function.locals.iter().chain(parameters).chain([&result]) {
+                require(
+                    !matches!(self.ty(ty)?, TypeDef::Signature { .. }),
+                    FunctionSignature,
+                )?;
+            }
+            let mut parameter_origins = 0;
+            let mut arguments = Vec::new();
+            for (index, &ty) in parameters.iter().enumerate() {
+                let origins = if matches!(self.ty(ty)?, TypeDef::Reference { .. }) {
+                    1_u128 << index
+                } else if self.contains_reference(ty)? {
+                    UNBOUND
+                } else {
+                    0
+                };
+                arguments.push(Value::new(ty, origins));
+                parameter_origins |= origins;
+            }
+            let body = Body {
+                schema: self,
+                function,
+                id: FunctionId(index as u32),
+                return_type: result,
+                parameter_origins,
+            };
+            body.block(
+                &function.body,
+                &arguments,
+                vec![None; function.locals.len()],
+                false,
+                &mut Vec::new(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Joins all paths that can leave a block, retaining only definitely assigned locals.
+fn merge(exit: &mut Option<Locals>, locals: &[Option<u128>]) {
+    if let Some(prior) = exit {
+        for (left, right) in prior.iter_mut().zip(locals) {
+            *left = left.zip(*right).map(|(a, b)| a | b);
+        }
+    } else {
+        *exit = Some(locals.to_vec());
+    }
+}
+
+impl<'p> Body<'_, 'p> {
+    fn block(
+        &self,
+        block: &'p Block,
+        arguments: &[Value],
+        mut locals: Locals,
+        looping: bool,
+        frames: &mut Vec<Frame<'p>>,
+    ) -> Check<(Option<Locals>, u128)> {
+        require(frames.len() <= 12, BlockDepth)?;
+        require(
+            block.parameters.len() + block.instructions.len() <= 4096 && locals.len() <= 256,
+            SizeLimit,
+        )?;
+        require(
+            arguments
+                .iter()
+                .map(|value| value.ty)
+                .eq(block.parameters.iter().copied()),
+            BranchSignature,
+        )?;
+        if let Some(ty) = block.result {
+            self.schema.ty(ty)?;
+        }
+        frames.push(Frame {
+            body: block,
+            looping,
+            exit_locals: None,
+            exit_origins: 0,
+        });
+        let mut slots: Vec<_> = arguments.iter().copied().map(Some).collect();
+        for instruction in &block.instructions {
+            if let Some(ty) = instruction.result {
+                self.schema.ty(ty)?;
+            }
+            let check = InstructionCheck {
+                body: self,
+                slots: &slots,
+                result: instruction.result,
+            };
+            let origins = self.instruction(&check, &instruction.operation, &mut locals, frames)?;
+            let origins = if let Some(ty) = instruction.result
+                && self.schema.contains_reference(ty)?
+            {
+                if origins == 0 || matches!(instruction.operation, Operation::Call { .. }) {
+                    origins | UNBOUND
+                } else {
+                    origins
+                }
+            } else {
+                0
+            };
+            slots.push(instruction.result.map(|ty| {
+                let tag = match instruction.operation {
+                    Operation::OptionalSome { .. } => Tag::Case(1),
+                    Operation::OptionalNone => Tag::Case(0),
+                    Operation::UnionNew { tag, .. } => Tag::Case(tag),
+                    Operation::OptionalIsSome { value } => Tag::IsSome(value),
+                    Operation::Copy { value } => {
+                        check.value(value).map_or(Tag::Unknown, |value| value.tag)
+                    }
+                    _ => Tag::Unknown,
+                };
+                Value { ty, origins, tag }
+            }));
+        }
+        let check = InstructionCheck {
+            body: self,
+            slots: &slots,
+            result: block.result,
+        };
+        match &block.exit {
+            Exit::Yield { value } => {
+                require(frames.len() > 1, InvalidExit)?;
+                let bits = check.exit_value(*value, block.result, BranchSignature)?;
+                let frame = frames.last_mut().ok_or(InvalidExit)?;
+                frame.exit_origins |= bits;
+                merge(&mut frame.exit_locals, &locals);
+            }
+            Exit::Branch { target } => self.branch(&check, target, &locals, frames)?,
+            Exit::BranchIf { condition, yes, no } => {
+                check.operand(*condition, &TypeDef::Bool)?;
+                self.branch(&check, yes, &locals, frames)?;
+                self.branch(&check, no, &locals, frames)?;
+            }
+            Exit::Return { value } => {
+                let expected = (!matches!(self.schema.ty(self.return_type)?, TypeDef::Unit))
+                    .then_some(self.return_type);
+                let expected = if value.is_some() {
+                    Some(self.return_type)
+                } else {
+                    expected
+                };
+                check.exit_value(*value, expected, InvalidExit)?;
+            }
+            Exit::Fault { reason } => {
+                check.operand(*reason, &TypeDef::String)?;
+            }
+        }
+        let frame = frames.pop().ok_or(InvalidExit)?;
+        Ok((frame.exit_locals, frame.exit_origins))
+    }
+
+    fn branch(
+        &self,
+        check: &InstructionCheck<'_, '_, 'p>,
+        branch: &Branch,
+        locals: &[Option<u128>],
+        frames: &mut [Frame<'p>],
+    ) -> Check {
+        let index = frames
+            .len()
+            .checked_sub(branch.depth as usize)
+            .and_then(|index| index.checked_sub(1))
+            .ok_or(BranchSignature)?;
+        require(index > 0, InvalidExit)?;
+        let frame = &mut frames[index];
+        match branch.kind {
+            BranchKind::Leave => {
+                let value = match branch.arguments.as_slice() {
+                    [] => None,
+                    [value] => Some(*value),
+                    _ => return Err(BranchSignature),
+                };
+                frame.exit_origins |=
+                    check.exit_value(value, frame.body.result, BranchSignature)?;
+                merge(&mut frame.exit_locals, locals);
+            }
+            BranchKind::Continue => {
+                require(frame.looping, LoopSignature)?;
+                check.arguments(&branch.arguments, &frame.body.parameters, LoopSignature)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn instruction(
+        &self,
+        check: &InstructionCheck<'_, '_, 'p>,
+        operation: &'p Operation,
+        locals: &mut Locals,
+        frames: &mut Vec<Frame<'p>>,
+    ) -> Check<u128> {
+        let origins = match operation {
+            Operation::LocalGet { local } => {
+                let ty = self
+                    .function
+                    .locals
+                    .get(local.0 as usize)
+                    .ok_or(UnknownLocal(*local))?;
+                check.exact_result(Some(*ty))?;
+                locals[local.0 as usize].ok_or(UninitializedLocal(*local))?
+            }
+            Operation::LocalSet { local, value } => {
+                let ty = self
+                    .function
+                    .locals
+                    .get(local.0 as usize)
+                    .ok_or(UnknownLocal(*local))?;
+                let value = check.typed(*value, *ty)?;
+                check.exact_result(None)?;
+                locals[local.0 as usize] = Some(value.origins);
+                0
+            }
+            Operation::Block { arm } => {
+                self.arms(check, [(arm.as_ref(), None)].into_iter(), locals, frames)?
+            }
+            Operation::If { condition, yes, no } => {
+                check.operand(*condition, &TypeDef::Bool)?;
+                let refinements = match check.value(*condition)?.tag {
+                    Tag::IsSome(value) => [Some((value, 1)), Some((value, 0))],
+                    _ => [None, None],
+                };
+                self.arms(
+                    check,
+                    [yes.as_ref(), no.as_ref()].into_iter().zip(refinements),
+                    locals,
+                    frames,
+                )?
+            }
+            Operation::Switch {
+                value,
+                arms,
+                default,
+            } => {
+                let selector = check.value(*value)?;
+                match self.schema.ty(selector.ty)? {
+                    TypeDef::Enum { cases } => {
+                        require(
+                            arms.keys().all(|key| cases.contains_key(key))
+                                && (default.is_some() || cases.len() == arms.len()),
+                            NonExhaustiveSwitch,
+                        )?;
+                    }
+                    TypeDef::Union { cases } => {
+                        require(
+                            arms.keys().all(|key| cases.contains_key(key))
+                                && (default.is_some() || cases.len() == arms.len()),
+                            NonExhaustiveSwitch,
+                        )?;
+                    }
+                    TypeDef::Optional { .. } | TypeDef::Available { .. } => {
+                        require(
+                            arms.keys().all(|tag| *tag < 2)
+                                && (default.is_some() || arms.len() == 2),
+                            NonExhaustiveSwitch,
+                        )?;
+                    }
+                    _ => return Err(OperandType),
+                }
+                self.arms(
+                    check,
+                    arms.iter()
+                        .map(|(&tag, arm)| (arm, Some((*value, tag))))
+                        .chain(default.as_deref().map(|arm| (arm, None))),
+                    locals,
+                    frames,
+                )?
+            }
+            Operation::Loop { initial, body } => {
+                require(body.result == check.result, LoopSignature)?;
+                let mut values = check.arguments(initial, &body.parameters, LoopSignature)?;
+                // A continue can carry any reference argument into the next iteration.
+                for value in &mut values {
+                    value.origins |= self.parameter_origins;
+                    value.tag = Tag::Unknown;
+                }
+                for assigned in locals.iter_mut().flatten() {
+                    *assigned |= self.parameter_origins;
+                }
+                let (after, origins) = self.block(body, &values, locals.clone(), true, frames)?;
+                if let Some(after) = after {
+                    *locals = after;
+                }
+                origins
+            }
+            Operation::Call {
+                function,
+                arguments,
+            } => check.call(*function, arguments)?,
+            _ => return check.data_or_state(operation),
+        };
+        Ok(origins)
+    }
+
+    fn arms(
+        &self,
+        check: &InstructionCheck<'_, '_, 'p>,
+        arms: impl Iterator<Item = (&'p Arm, Option<(ValueId, u32)>)>,
+        locals: &mut Locals,
+        frames: &mut Vec<Frame<'p>>,
+    ) -> Check<u128> {
+        let mut after = None;
+        let mut origins = 0;
+        for (arm, refinement) in arms {
+            require(arm.body.result == check.result, BranchSignature)?;
+            let mut args =
+                check.arguments(&arm.arguments, &arm.body.parameters, BranchSignature)?;
+            for (&id, arg) in arm.arguments.iter().zip(&mut args) {
+                if let Some((source, tag)) = refinement
+                    && id == source
+                {
+                    arg.tag = Tag::Case(tag);
+                } else if matches!(arg.tag, Tag::IsSome(_)) {
+                    // Predicate slots are relative to their defining block.
+                    arg.tag = Tag::Unknown;
+                }
+            }
+            let (flow, bits) = self.block(&arm.body, &args, locals.clone(), false, frames)?;
+            if let Some(flow) = flow {
+                merge(&mut after, &flow);
+            }
+            origins |= bits;
+        }
+        if let Some(after) = after {
+            *locals = after;
+        }
+        Ok(origins)
+    }
+}
+
+impl<'p> InstructionCheck<'_, '_, 'p> {
+    fn schema(&self) -> &Schema<'p> {
+        self.body.schema
+    }
+
+    fn value(&self, id: ValueId) -> Check<Value> {
+        self.slots
+            .get(id.0 as usize)
+            .and_then(|slot| *slot)
+            .ok_or(UndefinedValue(id))
+    }
+
+    fn ty(&self, id: ValueId) -> Check<&'p TypeDef> {
+        self.schema().ty(self.value(id)?.ty)
+    }
+
+    fn typed(&self, id: ValueId, ty: TypeId) -> Check<Value> {
+        let value = self.value(id)?;
+        require(value.ty == ty, OperandType)?;
+        Ok(value)
+    }
+
+    fn operand(&self, id: ValueId, ty: &TypeDef) -> Check {
+        require(self.ty(id)? == ty, OperandType)
+    }
+
+    fn outcome(&self) -> Check<&'p TypeDef> {
+        self.schema().ty(self.result.ok_or(ResultType)?)
+    }
+
+    fn result(&self, expected: &TypeDef) -> Check {
+        require(self.outcome()? == expected, ResultType)
+    }
+
+    fn exact_result(&self, ty: Option<TypeId>) -> Check {
+        require(self.result == ty, ResultType)
+    }
+
+    fn field_result(&self, field: &FieldType) -> Check {
+        if field.optional {
+            self.result(&TypeDef::Optional { value: field.ty })
+        } else {
+            self.exact_result(Some(field.ty))
+        }
+    }
+
+    fn exit_value(
+        &self,
+        id: Option<ValueId>,
+        expected: Option<TypeId>,
+        rejection: PlanRejection,
+    ) -> Check<u128> {
+        let value = id.map(|id| self.value(id)).transpose()?;
+        require(value.map(|value| value.ty) == expected, rejection)?;
+        Ok(value.map_or(0, |value| value.origins))
+    }
+
+    fn arguments(
+        &self,
+        ids: &[ValueId],
+        types: &[TypeId],
+        rejection: PlanRejection,
+    ) -> Check<Vec<Value>> {
+        require(ids.len() == types.len(), rejection)?;
+        ids.iter()
+            .zip(types)
+            .map(|(&id, &ty)| {
+                let value = self.value(id)?;
+                require(value.ty == ty, rejection)?;
+                Ok(value)
+            })
+            .collect()
+    }
+
+    fn call_arguments(
+        &self,
+        function: FunctionId,
+        arguments: &[ValueId],
+    ) -> Check<(TypeId, Vec<Value>)> {
+        let s = self.schema();
+        let target = s.function(function)?;
+        let (types, result) = s.signature(target.signature)?;
+        let values = self.arguments(arguments, types, FunctionSignature)?;
+        require(
+            self.body.function.calls.contains(&function),
+            UndeclaredCall(function),
+        )?;
+        if self.body.function.kind == FunctionKind::Pure {
+            require(target.kind == FunctionKind::Pure, PureEffects)?;
+        }
+        cover(s, &self.body.function.effects, &target.effects, |param| {
+            values
+                .get(param.0 as usize)
+                .map(|value| value.origins)
+                .ok_or(UnknownParameter(param))
+        })?;
+        Ok((result, values))
+    }
+
+    fn call(&self, id: FunctionId, arguments: &[ValueId]) -> Check<u128> {
+        let (result, values) = self.call_arguments(id, arguments)?;
+        if self.result.is_some() || !matches!(self.schema().ty(result)?, TypeDef::Unit) {
+            self.exact_result(Some(result))?;
+        }
+        Ok(values.iter().fold(0, |bits, value| bits | value.origins))
+    }
+}

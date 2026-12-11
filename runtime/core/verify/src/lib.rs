@@ -1,6 +1,10 @@
-//! Checks the typed scalar function subset before reference execution.
+//! Verifies executable plans and bootstrap scalar programs.
 
 #![forbid(unsafe_code)]
+
+mod plan;
+
+pub use plan::{InstalledPlan, PlanRejection, VerifiedPlan, verify_plan, verify_plan_with_imports};
 
 use commonfabric_core_ir::function::{
     Arm, Block, Exit, Function, FunctionId, Operation, Program, Type, Value, ValueId,
