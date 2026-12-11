@@ -104,7 +104,8 @@ counts a compiled plan has to match.
   `instance.create_ref`, and one applied as an element to `PerRowRef`
   (LANG-86 to LANG-89). The guards of LANG-92 lower to guarded inputs
   (VIEW-81). Lowering a read that requires integrity, and
-  `hasIntegrity`, to `label.meets` (LANG-91) waits for the ruling on an integrity a reader requires, as
+  `hasIntegrity`, to `label.meets` (LANG-91) waits for the ruling on an
+  integrity a reader requires, as
   [M5.12](m5-rows-and-composition.md) does: until it is in, the compiler
   refuses both with a diagnostic, and nothing in this milestone's gate
   depends on them.
