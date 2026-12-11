@@ -254,7 +254,7 @@ an `Apply`.
 | --- | --- |
 | `rows.filter(p)` | `Filter`. Where `p` compares a field with a parameter or a captured value, the core can serve it from an index. |
 | `rows.map(f)` | `Map` |
-| `rows.find((r) => r === ref)`, `rows.find((r) => r.id === id)`, where the predicate compares the row or its identifier and nothing else | A point read (CORE-103). No `Filter` and no `Window` |
+| `rows.find((r) => r === ref)`, where the predicate compares the row with a reference and nothing else | A point read (CORE-103). No `Filter` and no `Window` |
 | `rows.find(p)` | `Filter`, then a `Window` of one in the collection's order. The result may be absent. |
 | `rows.some(p)`, `rows.every(p)`, `rows.includes(x)` | `Group` with an existence aggregate |
 | `rows.length`, `rows.filter(p).length` | `Group` with a count |

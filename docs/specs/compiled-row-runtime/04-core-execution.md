@@ -362,16 +362,18 @@ branch label, and what the callee adds stays after it returns.
   order carry the join of the existence labels of the rows considered and
   the labels of the fields that the predicate and the order read
   (LABEL-36).
-- **CORE-103.** A lookup of one row by its identifier in a collection is a
-  _point read_, not a query. It gives an optional whose presence carries
-  that row's existence label, the label of that row's occurrence in the
-  collection, and the label of the identifier it was given. No other
+- **CORE-103.** A lookup of one row in a collection by a reference to it
+  is a _point read_, not a query. It gives an optional whose presence
+  carries that row's existence label, the label of that row's occurrence
+  in the collection, and the reference's link-carried label. No other
   member's existence, fields, or occurrence is read, and none contributes
   to the result's label, to the branch label, or to the labels of what the
-  handler then writes. A row's identifier never changes and belongs to one
-  row, so the answer cannot depend on another row. A lookup by any other
-  field, including one declared unique, is a query under CORE-56, because
-  which row holds a value depends on every row's field.
+  handler then writes. A reference names one row and a row's identifier
+  never changes, so the answer cannot depend on another row. A row has no
+  identifier field (DATA-1), so a reference is the one value that names
+  it. A lookup by any field, including one declared unique, is a query
+  under CORE-56, because which row holds a value depends on every row's
+  field.
 - **CORE-104.** A handler that reaches rows of a collection only through
   references and point reads has those rows as its read set and its write
   set, and the collection is not among its inputs for the flow analysis
@@ -789,9 +791,9 @@ which CORE-20, CORE-21, and CORE-61 remove.
   minute apart. No code in the core reads a clock.
 - **T-CORE-17. One item of a list.** A list holds a public item and an
   item whose existence and fields are confidential. A handler that sets a
-  box on the public item, given the row's reference, given its identifier
-  and the list, and written as one verb for the list, in each case writes
-  a public value, has one row in its read set and its write set, and does
+  box on the public item, given the row's reference, given the reference
+  and the list to find it in, and written as one verb for the list, in
+  each case writes a public value, has one row in its read set and its write set, and does
   not conflict with a concurrent write to the other item. Two worlds that
   differ only in the confidential item give the same outcome, label, and
   fuel. The same handler written with a lookup by a title field carries

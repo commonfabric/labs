@@ -36,7 +36,9 @@ An implementer never reviews or measures its own work package.
 2. Check that the gate of the milestone before it is recorded as holding.
 3. Check each work package's open questions against the modules' "Open
    questions" and "Rulings needed". A work package that depends on an
-   open question does not start, and it is reported to the owner. One that
+   open question that states a default builds the default. One that
+   depends on an open question with no default does not start, and it is
+   reported to the owner. One that
    depends on a row of "Rulings needed" starts, builds what the row's
    requirement proposes, and marks the site.
 4. Create the milestone's integration branch from `main`.
@@ -218,7 +220,8 @@ Stop, report, and wait when any of these happens. Do not choose and go on.
 
 - A gate does not hold.
 - A work package needs something that a module lists under "Open
-  questions". A row of "Rulings needed" is not a reason to stop.
+  questions" with no default. A row of "Rulings needed" is not a reason
+  to stop.
 - Two modules contradict each other.
 - A requirement cannot be met as written.
 - A figure is more than five times its floor and the cause is not found

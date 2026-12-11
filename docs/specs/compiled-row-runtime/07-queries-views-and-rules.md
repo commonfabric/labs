@@ -310,6 +310,28 @@ declares one only where the author asks.
   carries its member's labels and the `skip` permission its member's plan
   declares (DATA-69), so a read of the relation is strict or `skip` row by
   row as a read of that member's own relation would be (LABEL-40).
+- **VIEW-85.** A member has its row in the interface relation for as long
+  as it is in the collection, whatever its fields hold. Each field of the
+  row holds a value or a mark that it has none. VIEW-84's rule that a
+  derived relation stores no row for an unavailable result is for a
+  relation whose rows are results, and here a row is a member. A field
+  with the mark reads as unavailable, with the reason the member gives
+  when asked (VIEW-79): a terminal reason is stored beside the mark, and a
+  transient one is not stored, so after a wake the field reads as syncing
+  until the member answers. An index over the field holds the marked rows
+  in one place, after every value.
+- **VIEW-86.** The interface relation holds only fields that are the same
+  for every viewer. A field that a member computes from the viewer, or
+  holds in user scope or session scope, is not in it. A view that selects
+  such a field reads it by the grouped read of DATA-44 for the rows of its
+  window. A view that orders, filters, or searches on one reads every
+  member for each viewer, and the compiler reports that cost at the site
+  (VIEW-11). A field that a member binds from another space is in the
+  relation, and its row is written when the change arrives from that
+  space, in the transaction that applies the arrival
+  ([Across spaces and servers](12-across-spaces-and-servers.md)), and not
+  in the transaction of the source's commit. Until the first arrival the
+  field has the mark and reads as syncing.
 - **VIEW-78.** A window, a filter, an order, a search, or an aggregate over
   fields the interface relation holds reads that relation and nothing of
   any member. It loads and evaluates no member plan, and its work is that
@@ -519,7 +541,8 @@ computation never receives an unavailable value as if it were data.
 - **VIEW-84.** A handler whose event or state input is unavailable is not
   run. Its event is refused, with the reason and the input named as
   LABEL-50 allows. A derived relation stores no row for an unavailable
-  result and keeps the reason beside the view, so a transient reason
+  result, except as VIEW-85 says for an interface relation, and keeps the
+  reason beside the view, so a transient reason
   writes nothing durable.
 
 ### Queries that take parameters

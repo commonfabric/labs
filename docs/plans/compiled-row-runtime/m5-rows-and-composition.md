@@ -38,7 +38,7 @@ the same number of rows to open as a room with 120.
 2. M5.2 to M5.5 run at the same time.
 3. M5.6 runs with them. Its ruling is in.
 4. M5.9 needs M5.4 and M5.5. M5.11 needs M5.2 to M5.4 and M5.6. M5.12
-   needs M5.6.
+   needs M5.6, M5.11, and [M4.12](m4-views-and-demand.md).
 5. M5.7, M5.8, and M5.10 take the figures.
 
 ## Work packages
@@ -296,3 +296,5 @@ the same number of rows to open as a room with 120.
 - The server rows of the mixed-kind targets hold at each number of plans,
   and a listing of 10,000 members of 10,000 plans loads no member plan.
 - M5.6 is merged.
+- M5.11 is merged with T-DATA-22 passing, and M5.12 with T-LABEL-29 and
+  T-LABEL-30 passing.

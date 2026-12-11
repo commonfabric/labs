@@ -82,7 +82,14 @@ label, fault, and count is identical byte for byte.
 ordinary JavaScript over arrays of the rows a viewer may read, and compared
 with what the compiled plan returns to that viewer. The harness supplies
 the comparison of strings, by code point (LANG-75), because a JavaScript
-engine's own `<` orders a few pairs differently.
+engine's own `<` orders a few pairs differently. The harness also supplies
+what a plain array cannot hold. Each row comes with a table of the labels
+of its fields, and the harness's `hasIntegrity` and the row modes of a
+read that requires integrity are answered from that table by the kernel's
+comparison. An input that is unavailable is a wrapper object with its
+reason: the harness's guards read it, and the harness skips a derived
+value whose unguarded input is a wrapper and gives it the reason VIEW-80
+ranks first. Nothing else of the engine is used.
 
 - **VERIFY-11.** Before the compiler exists, the test holds the hand-written
   plans to the source. After, it holds the compiler.

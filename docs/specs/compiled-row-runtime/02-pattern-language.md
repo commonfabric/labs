@@ -409,12 +409,14 @@ ends.
   attribute's argument is the row, as in `onCheck={toggle({ item })}`,
   which the compiler passes as a reference (DATA-10). The handler then
   takes no list, cannot test membership, and reads and writes that row
-  alone. A handler that is given an identifier and the list instead, and
-  finds the row by `list.find((r) => r.id === id)`, is treated the same
-  way for labels and conflicts (CORE-103, CORE-104), and differs only in
-  that its answer also carries the label of the row's membership in that
-  list. One verb for a whole list that takes the item as an argument is
-  therefore as narrow as a handler made per item.
+  alone. The reference is the item's opaque identifier: a row has no `id`
+  field (LANG-3), and an event from a client names a row by a reference.
+  A handler that is given the reference and the list, and finds the row by
+  `list.find((r) => r === item)`, is treated the same way for labels and
+  conflicts (CORE-103, CORE-104), and differs only in that its answer also
+  carries the label of the row's membership in that list. One verb for a
+  whole list that takes the item as an argument is therefore as narrow as
+  a handler made per item.
 - **LANG-57.** View state, such as a draft or an expanded flag, is a field
   with a scope type, usually `PerSession`. There is no second kind of state
   for views.

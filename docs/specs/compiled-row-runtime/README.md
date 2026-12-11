@@ -30,8 +30,9 @@ The Contextual Flow Control (CFC) specification stays the authority on what is
 allowed. This specification changes where label work happens and how much of
 it there is. Each place where it needs a ruling is listed in
 [Labels and policy](08-labels-and-policy.md#rulings-needed) with its state:
-ruled by the owner, parked for a later milestone, or open. Nothing that
-depends on a parked or an open ruling is built before the ruling exists.
+ruled by the owner, parked for a later milestone, or open. A parked or an
+open row does not hold up the build: what depends on it is built as
+proposed and marked, and the owner rules on it after the build.
 
 ## What is replaced and what is kept
 

@@ -505,12 +505,18 @@ supplier's integrity counted.
   snapshot through an interface that enforces labels, and never the store's
   file. No such interface is designed here.
 - **The write a read causes.** A viewer's demand produces a commit in the
-  space. Whether that commit is in the space's partition or the viewer's, and
-  what label it carries, is not decided.
+  space. The default is that the response row is written in the partition
+  its request's label class is kept in (EFFECT-22), the space's for a
+  class the audience shares and the viewer's for a request confidential to
+  one person, and carries the request's label. Whether that is right is
+  looked at again once the workloads run.
 - **What the sink learns.** A sink sees that a request was made and when.
   For a request per viewer it may also learn who looked. Issuing on demand
-  is permitted only for a sink whose binding allows it (EFFECT-21). What a
-  binding has to state for that is not decided.
+  is permitted only for a sink whose binding allows it (EFFECT-21). The
+  default is that a binding states two things, both off unless set: that
+  requests triggered by demand may be sent, and that a request made for
+  one viewer may be sent. What more a binding has to state is looked at
+  again once connectors exist.
 - **The freshness bucket.** Whether buckets are aligned across call sites or
   offset per call site changes how many requests leave at a boundary, and
   what their timing reveals.

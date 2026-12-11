@@ -332,8 +332,13 @@ pieces.
 - **DATA-69.** A plan joins a collection of instances when its first
   member is added. The core then checks the plan's exported shape against
   the interface the collection's type states, as DATA-34 checks a binding,
-  including whether a row-set read may skip withheld rows, and stores the
-  field map for that plan. An add of a member whose plan fails the check
+  and stores the field map for that plan with the `skip` permission the
+  plan's schema declares. Members that permit `skip` and members that do
+  not can be in one collection: under a read that asks for `skip`, a
+  withheld row of the first kind is dropped and a withheld row of the
+  second kind refuses the read (LABEL-40). A collection whose interface
+  type states that its members permit `skip` refuses, at this check, a
+  plan that does not. An add of a member whose plan fails the check
   is refused. Later members of the plan use the stored map. The reader's
   plan is not compiled again and does not change.
 - **DATA-70.** Such a collection is read in two steps. Which members there
@@ -633,13 +638,15 @@ pattern that owns it, or kept somewhere else and referred to.
   [Across spaces and servers](12-across-spaces-and-servers.md).
 - **Bound references that go stale.** A pattern reference can hold a
   reference to a row that is later removed. Making an instance from it
-  gives an instance whose input reads as absent (DATA-15). Whether making
-  it should be refused is not decided.
+  gives an instance whose input reads as absent (DATA-15). That is the
+  default. Whether making it should be refused is looked at again after
+  the build.
 - **An interface field stored twice.** A member that stores a field of the
   interface holds it in its own relation, and the interface relation holds
-  a copy (VIEW-77). Whether such a field can live only in the interface
-  relation, as a column the member's plan reads and writes there, is not
-  decided.
+  a copy (VIEW-77). The default is to keep the copy, as M5.9 builds it.
+  Whether such a field can live only in the interface relation, as a column the member's
+  plan reads and writes there, is looked at if the copy's cost shows in
+  M5.10's figures.
 - **Many plans in one process.** A board with a plan per topic can touch
   thousands of plans over a day. The process keeps verified plans by hash
   in a cache bounded in bytes, and what a first use of a plan costs after
