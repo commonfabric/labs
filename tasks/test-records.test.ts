@@ -192,6 +192,70 @@ describe("test-records", () => {
       ).toBeUndefined();
     });
 
+    /** Whatever `read` warned of, with `console.warn` taken back after. */
+    function warnings(read: () => void): string[] {
+      const warned: string[] = [];
+      const warn = console.warn;
+      console.warn = (line: string) => warned.push(line);
+      try {
+        read();
+      } finally {
+        console.warn = warn;
+      }
+      return warned;
+    }
+
+    describe("with the variable unset", () => {
+      const env = (name: string) =>
+        name === "XDG_CONFIG_HOME" ? root : undefined;
+
+      it("reads the key the key tool installs", async () => {
+        await Deno.mkdir(join(root, "commonfabric"), { recursive: true });
+        await Deno.writeTextFile(
+          join(root, "commonfabric", "test-records-key.json"),
+          JSON.stringify(KEY),
+        );
+        expect(readPersonalKey(env)).toEqual(KEY);
+      });
+
+      it("returns undefined, warning of nothing, with no key installed", () => {
+        // A workstation that never opted in says nothing on every run.
+        let key: unknown = KEY;
+        expect(warnings(() => key = readPersonalKey(env))).toEqual([]);
+        expect(key).toBeUndefined();
+      });
+    });
+
+    it("returns undefined with the variable empty and a key installed", async () => {
+      await Deno.mkdir(join(root, "commonfabric"), { recursive: true });
+      await Deno.writeTextFile(
+        join(root, "commonfabric", "test-records-key.json"),
+        JSON.stringify(KEY),
+      );
+      expect(
+        readPersonalKey((name) =>
+          name === "XDG_CONFIG_HOME"
+            ? root
+            : name === "CF_TEST_RECORDS_KEY_FILE"
+            ? ""
+            : undefined
+        ),
+      ).toBeUndefined();
+    });
+
+    it("warns of a key file the variable names and that is missing", () => {
+      const path = join(root, "absent.json");
+      const warned = warnings(() =>
+        readPersonalKey((name) =>
+          name === "CF_TEST_RECORDS_KEY_FILE" ? path : undefined
+        )
+      );
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toContain(
+        `test records: cannot read the reporting key at ${path}`,
+      );
+    });
+
     it("follows a key moved out of the legacy directory", async () => {
       const env = (name: string) =>
         name === "CF_TEST_RECORDS_KEY_FILE"

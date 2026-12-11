@@ -122,7 +122,8 @@ and leans on everything shared.
    surface](test-records.md#covering-a-new-test-surface)). An adopting
    repository without such a topology uses the ship step's own inputs.
 7. **Local ownership.** The task entry points that people actually run
-   stamp a spool when `CF_TEST_RECORDS_KEY_FILE` is present, ship it at
+   stamp a spool when a personal key is installed (or named by
+   `CF_TEST_RECORDS_KEY_FILE`), ship it at
    the end, and sweep the spool root for orphans; see
    `tasks/test-records.ts` here for the exact lifecycle, including why
    the exit call must come after the shipping step.

@@ -65,6 +65,18 @@ export function configDir(
 }
 
 /**
+ * Where the key tool installs the personal key, and where a test run
+ * looks for it when CF_TEST_RECORDS_KEY_FILE is unset. Undefined when
+ * neither XDG_CONFIG_HOME nor HOME is set.
+ */
+export function keyFilePath(
+  env: Environment = Deno.env.get,
+): string | undefined {
+  const dir = configDir(env);
+  return dir === undefined ? undefined : join(dir, KEY_FILE_NAME);
+}
+
+/**
  * The legacy configuration directory, where a workstation's key and
  * delivery identity can still be. The key tool moves what it finds there
  * into `configDir`.

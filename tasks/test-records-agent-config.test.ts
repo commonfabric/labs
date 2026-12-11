@@ -10,7 +10,6 @@ import {
 
 import {
   type AgentHarness,
-  exportFromAgentConfigs,
   installedHarnesses,
   reexportFromAgentConfigs,
   unexportFromAgentConfigs,
@@ -63,120 +62,17 @@ describe("test-records-agent-config", () => {
     });
   });
 
-  describe("exportFromAgentConfigs()", () => {
-    it("writes the variable into a configuration that has none", async () => {
+  describe("writeConfig()", () => {
+    it("creates a configuration, leaving no temporary file beside it", async () => {
       await install();
-      await Deno.writeTextFile(config, '{\n  "theme": "auto"\n}\n');
 
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
+      expect(await writeConfig(config, { theme: "auto" }, undefined)).toBe(
+        true,
       );
 
-      expect(updates).toEqual([
-        { harness: "Test Harness", path: config, outcome: "added" },
-      ]);
       expect(JSON.parse(await Deno.readTextFile(config))).toEqual({
         theme: "auto",
-        env: { [VARIABLE]: KEY },
       });
-    });
-
-    it("keeps everything else in the env block", async () => {
-      await install();
-      await Deno.writeTextFile(
-        config,
-        JSON.stringify({ env: { DEBUG: "true" } }),
-      );
-
-      await exportFromAgentConfigs(VARIABLE, KEY, env, harnesses);
-
-      expect(JSON.parse(await Deno.readTextFile(config))).toEqual({
-        env: { DEBUG: "true", [VARIABLE]: KEY },
-      });
-    });
-
-    it("creates the configuration when the harness has none yet", async () => {
-      await install();
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates[0]?.outcome).toBe("added");
-      expect(JSON.parse(await Deno.readTextFile(config))).toEqual({
-        env: { [VARIABLE]: KEY },
-      });
-    });
-
-    it("reports a value already there and writes nothing", async () => {
-      await install();
-      await Deno.writeTextFile(
-        config,
-        JSON.stringify({ env: { [VARIABLE]: KEY } }),
-      );
-      const before = await Deno.readTextFile(config);
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates[0]?.outcome).toBe("present");
-      expect(await Deno.readTextFile(config)).toBe(before);
-    });
-
-    it("reports another value as a conflict and writes nothing", async () => {
-      await install();
-      await Deno.writeTextFile(
-        config,
-        JSON.stringify({ env: { [VARIABLE]: "/elsewhere.json" } }),
-      );
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates).toEqual([{
-        harness: "Test Harness",
-        path: config,
-        outcome: "conflict",
-        existing: "/elsewhere.json",
-      }]);
-    });
-
-    it("writes into a configuration file that is empty", async () => {
-      await install();
-      await Deno.writeTextFile(config, "");
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates[0]?.outcome).toBe("added");
-      expect(JSON.parse(await Deno.readTextFile(config))).toEqual({
-        env: { [VARIABLE]: KEY },
-      });
-    });
-
-    it("leaves no temporary file beside the one it wrote", async () => {
-      await install();
-
-      await exportFromAgentConfigs(VARIABLE, KEY, env, harnesses);
-
       const names: string[] = [];
       for await (const entry of Deno.readDir(join(home, ".harness"))) {
         names.push(entry.name);
@@ -184,53 +80,13 @@ describe("test-records-agent-config", () => {
       expect(names).toEqual(["settings.json"]);
     });
 
-    it("refuses a configuration that does not parse", async () => {
-      await install();
-      await Deno.writeTextFile(config, "{ not json");
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates[0]?.outcome).toBe("unreadable");
-      // The file a harness reads is left exactly as it was.
-      expect(await Deno.readTextFile(config)).toBe("{ not json");
-    });
-
-    it("reports a value of any other type as a conflict", async () => {
-      await install();
-      await Deno.writeTextFile(
-        config,
-        JSON.stringify({ env: { [VARIABLE]: null } }),
-      );
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates).toEqual([{
-        harness: "Test Harness",
-        path: config,
-        outcome: "conflict",
-        existing: "null",
-      }]);
-      expect(JSON.parse(await Deno.readTextFile(config))).toEqual({
-        env: { [VARIABLE]: null },
-      });
-    });
-
     it("keeps the permissions the configuration already had", async () => {
       await install();
-      await Deno.writeTextFile(config, JSON.stringify({ theme: "auto" }));
+      const text = JSON.stringify({ theme: "auto" });
+      await Deno.writeTextFile(config, text);
       await Deno.chmod(config, 0o600);
 
-      await exportFromAgentConfigs(VARIABLE, KEY, env, harnesses);
+      expect(await writeConfig(config, { theme: "dark" }, text)).toBe(true);
 
       expect((await Deno.stat(config)).mode! & 0o777).toBe(0o600);
     });
@@ -249,62 +105,15 @@ describe("test-records-agent-config", () => {
         theme: "dark",
       });
     });
-
-    it("reports a write that stood down as changed", async () => {
-      await install();
-      await Deno.writeTextFile(config, JSON.stringify({ theme: "auto" }));
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-        declines,
-      );
-
-      expect(updates[0]?.outcome).toBe("changed");
-    });
-
-    it("refuses a configuration that cannot be read at all", async () => {
-      await install();
-      await Deno.mkdir(config);
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates[0]?.outcome).toBe("unreadable");
-    });
-
-    it("refuses a configuration whose env is not a block", async () => {
-      await install();
-      await Deno.writeTextFile(config, JSON.stringify({ env: "nonsense" }));
-
-      const updates = await exportFromAgentConfigs(
-        VARIABLE,
-        KEY,
-        env,
-        harnesses,
-      );
-
-      expect(updates[0]?.outcome).toBe("unreadable");
-    });
-
-    it("leaves a harness that is not installed alone", async () => {
-      expect(await exportFromAgentConfigs(VARIABLE, KEY, env, harnesses))
-        .toEqual([]);
-      await expect(Deno.stat(config)).rejects.toThrow();
-    });
   });
 
   describe("unexportFromAgentConfigs()", () => {
     it("takes the variable out and the empty env block with it", async () => {
       await install();
-      await Deno.writeTextFile(config, JSON.stringify({ theme: "auto" }));
-      await exportFromAgentConfigs(VARIABLE, KEY, env, harnesses);
+      await Deno.writeTextFile(
+        config,
+        JSON.stringify({ theme: "auto", env: { [VARIABLE]: KEY } }),
+      );
 
       const removals = await unexportFromAgentConfigs(
         VARIABLE,
@@ -420,7 +229,9 @@ describe("test-records-agent-config", () => {
 
       expect(
         await reexportFromAgentConfigs(VARIABLE, KEY, MOVED, env, harnesses),
-      ).toEqual([{ harness: "Test Harness", path: config, outcome: "added" }]);
+      ).toEqual([
+        { harness: "Test Harness", path: config, outcome: "repointed" },
+      ]);
       expect(JSON.parse(await Deno.readTextFile(config))).toEqual({
         theme: "auto",
         env: { [VARIABLE]: MOVED, A: "b" },
@@ -445,6 +256,17 @@ describe("test-records-agent-config", () => {
       expect(await Deno.readTextFile(config)).toBe("{ not json");
 
       await Deno.writeTextFile(config, JSON.stringify({ env: [] }));
+      expect(
+        await reexportFromAgentConfigs(VARIABLE, KEY, MOVED, env, harnesses),
+      ).toEqual([
+        { harness: "Test Harness", path: config, outcome: "unreadable" },
+      ]);
+    });
+
+    it("reports a configuration that cannot be read at all", async () => {
+      await install();
+      await Deno.mkdir(config);
+
       expect(
         await reexportFromAgentConfigs(VARIABLE, KEY, MOVED, env, harnesses),
       ).toEqual([
