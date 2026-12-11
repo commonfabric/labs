@@ -177,9 +177,24 @@ the view's declared inputs, a parked commit, revalidation, and SQLite reopen.
 This slice covers unparameterized local public views. Protected, scoped,
 and specialized reader paths retain their existing authorization and demand
 behavior. Rule and downstream view consumers, range-bound edges, single
-row-image ownership across viewer classes, and post-trim history-floor
-handling remain open. The operator counts track preparation of shared view
+row-image ownership across viewer classes, and incremental change-index
+catch-up remain open. The operator counts track preparation of shared view
 fields. Per-viewer reads and process memory require separate measurements.
+
+The indexed public Topics board stamps its shared preparation with the
+committed batch head. On a returning demand, a parked preparation whose head
+is below the durable history floor is freed before reuse. The host rebuilds
+from the normal indexed inputs and applies each session's own page selection.
+An unrelated commit alone still permits a grace-period restore.
+
+The HTTP rehearsal trims disposable batch history, without changing the
+Topics revision, then checks one floor discard and one preparation on the
+returning subscription. The local debug run trimmed 60 batches at floor 61
+and returned the cold snapshot in 4.52 ms. The rehearsal compares the writer's
+60-card expanded page with the second writer's and read-only session's 50-card
+default pages and checks them again after reopen.
+Background retention, below-floor recovery for other plans, and measurements
+of pages and process memory remain open.
 
 ### M4.6 Parking with views
 

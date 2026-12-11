@@ -117,15 +117,38 @@ export function mountEffectDialog(region, durable) {
   clearButton.type = "button";
   clearButton.textContent = "Clear";
   const turns = new Map();
+  const stopButton = durable?.stop ? doc.createElement("button") : undefined;
+  let stoppingRequest;
+  function currentTurn() {
+    return [...turns.entries()].findLast(([, turn]) => turn.pending);
+  }
+  if (stopButton) {
+    stopButton.type = "button";
+    stopButton.textContent = "Stop";
+    stopButton.dataset.writerOnly = "";
+    stopButton.hidden = true;
+    stopButton.addEventListener("click", () => {
+      const [id, turn] = currentTurn() ?? [];
+      if (!id || turn.stopping || stoppingRequest) return;
+      stoppingRequest = id;
+      refresh();
+      void durable.stop(id).finally(() => {
+        if (stoppingRequest === id) stoppingRequest = undefined;
+        refresh();
+      });
+    });
+  }
   function clear() {
     for (const turn of turns.values()) turn.close();
     turns.clear();
     transcript.replaceChildren();
-    pending.textContent = "Ready";
+    stoppingRequest = undefined;
+    refresh();
   }
   if (durable) clearButton.dataset.writerOnly = "";
   clearButton.addEventListener("click", durable ? durable.clear : clear);
   region.append(transcript, pending, clearButton);
+  if (stopButton) region.append(stopButton);
 
   function message(speaker) {
     const node = doc.createElement("li");
@@ -138,9 +161,16 @@ export function mountEffectDialog(region, durable) {
   }
 
   function refresh() {
-    pending.textContent = [...turns.values()].some((item) => item.pending)
-      ? "Generating..."
-      : "Ready";
+    const current = currentTurn();
+    pending.textContent = !current
+      ? "Ready"
+      : current[1].stopping
+      ? "Stopping..."
+      : "Generating...";
+    if (stopButton) {
+      stopButton.hidden = !current;
+      stopButton.disabled = !!current?.[1].stopping || Boolean(stoppingRequest);
+    }
   }
 
   function append(id, prompt, response = { kind: "pending" }) {
@@ -163,14 +193,21 @@ export function mountEffectDialog(region, durable) {
       user: user.node,
       assistant: assistant.node,
       pending: true,
+      stopping: false,
       close() {},
+      markStopping() {
+        turn.stopping = true;
+        turn.close();
+        assistant.node.hidden = true;
+        refresh();
+      },
       settle(kind, text = assistant.text.data) {
         assistant.node.hidden = false;
         if (kind === "text") assistant.text.data = text;
         else if (kind === "error") {
           assistant.text.data = "The assistant is unavailable.";
         } else if (kind === "cancelled") {
-          assistant.text.data = "Request cancelled.";
+          assistant.text.data = "Stopped waiting for the reply.";
         } else assistant.text.data = "No confirmed response.";
         turn.pending = false;
         refresh();
@@ -182,10 +219,14 @@ export function mountEffectDialog(region, durable) {
         chunk() {
           assistant.node.hidden = false;
         },
-        settled: (kind) => turn.settle(kind),
+        settled: (kind) => {
+          if (!durable || kind !== "cancelled") turn.settle(kind);
+        },
         disconnected: durable ? () => {} : clear,
       });
       refresh();
+    } else if (response.kind === "stopping") {
+      turn.markStopping();
     } else {
       turn.settle(response.kind, response.text);
     }
@@ -207,6 +248,7 @@ export function mountEffectDialog(region, durable) {
       if (!/^cfrow1:[a-f0-9]{64}$/.test(id) || !response?.kind) continue;
       const turn = turns.get(id);
       if (!turn) append(id, prompt, response);
+      else if (response.kind === "stopping") turn.markStopping();
       else if (response.kind !== "pending") {
         turn.close();
         turn.settle(response.kind, response.text);

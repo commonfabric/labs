@@ -37,8 +37,6 @@ pub(super) fn apply(
     let mut clear = tx.prepare_cached(
         "DELETE FROM row_kept_flat_map WHERE workload=?1 AND scope=?2 AND output=?3 AND owner_key=?4",
     )?;
-    let mut put =
-        tx.prepare_cached("INSERT INTO row_kept_flat_map VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
     for patch in patches
         .as_array()
         .into_iter()
@@ -50,32 +48,83 @@ pub(super) fn apply(
             .ok_or_else(|| Failure::internal("Invalid kept source key"))?;
         clear.execute(params![workload, scope, spec.output, key])?;
         if let Some(source) = patch["row"].as_object() {
-            let issuer = if spec.issuer_scoped {
-                source
-                    .get("issuer")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| Failure::internal("Kept source row has no issuer"))?
-            } else {
-                ""
-            };
-            let emissions = program
-                .compiled
-                .kept_flat_map_row(key, source)
-                .map_err(Failure::internal)?;
-            for (order, element) in emissions.iter().enumerate() {
-                put.execute(params![
-                    workload,
-                    scope,
-                    spec.output,
-                    key,
-                    order as i64,
-                    issuer,
-                    element.to_string()
-                ])?;
-            }
+            insert_source(tx, program, workload, scope, key, source)?;
         }
     }
     Ok(())
+}
+
+fn insert_source(
+    tx: &Transaction<'_>,
+    program: &Program,
+    workload: &str,
+    scope: &str,
+    key: &str,
+    source: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    let spec = program
+        .compiled
+        .kept_flat_map()
+        .expect("verified kept projection");
+    let mut put =
+        tx.prepare_cached("INSERT INTO row_kept_flat_map VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+    let issuer = if spec.issuer_scoped {
+        source
+            .get("issuer")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Failure::internal("Kept source row has no issuer"))?
+    } else {
+        ""
+    };
+    let emissions = program
+        .compiled
+        .kept_flat_map_row(key, source)
+        .map_err(Failure::internal)?;
+    for (order, element) in emissions.iter().enumerate() {
+        put.execute(params![
+            workload,
+            scope,
+            spec.output,
+            key,
+            order as i64,
+            issuer,
+            element.to_string()
+        ])?;
+    }
+    Ok(())
+}
+
+/// Recomputes a verified projection under the same writer epoch as its plan cutover.
+pub(super) fn rebuild(tx: &Transaction<'_>, workload: &str, program: &Program) -> Result<u64> {
+    let spec = program
+        .compiled
+        .kept_flat_map()
+        .expect("verified kept projection");
+    tx.execute(
+        "DELETE FROM row_kept_flat_map WHERE workload=?1",
+        [workload],
+    )?;
+    let mut select =
+        tx.prepare("SELECT scope,row_key,body FROM row_values WHERE workload=?1 AND relation=?2")?;
+    let mut sources = select.query(params![workload, spec.relation])?;
+    let mut count = 0;
+    while let Some(row) = sources.next()? {
+        let scope = super::row_storage::text(row, 0)?;
+        let key = super::row_storage::text(row, 1)?;
+        let source = serde_json::from_str(super::row_storage::text(row, 2)?)?;
+        insert_source(tx, program, workload, scope, key, &source)?;
+        count += 1;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO row_kept_revisions
+         SELECT DISTINCT workload,scope,issuer,0 FROM row_kept_flat_map WHERE workload=?1",
+        [workload],
+    )?;
+    tx.execute(
+        "UPDATE row_kept_revisions SET revision=revision+1 WHERE workload=?1",
+        [workload],
+    )?;
+    Ok(count)
 }
 
 pub(super) fn advance(

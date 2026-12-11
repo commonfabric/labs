@@ -495,7 +495,7 @@ function compileEffectText(verb) {
   };
 }
 
-function compileEffectDialog({ effectDialog, prompt, clear }) {
+function compileEffectDialog({ effectDialog, prompt, clear, stop }) {
   return (parent, before, _initial, host) => {
     const region = parent.ownerDocument.createElement("section");
     region.setAttribute("aria-label", "Dialog");
@@ -505,6 +505,7 @@ function compileEffectDialog({ effectDialog, prompt, clear }) {
       prompt,
       region,
       clear,
+      stop,
     );
     return {
       first: region,

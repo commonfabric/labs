@@ -31,6 +31,9 @@ def check(binary):
         output = location / "board"
         a, b = topic(7), topic(12)
         a["mentions"] = ["top/12"]
+        a["links"] = [{"id": "snapshot-link", "kind": "pr", "url": "https://example.test/review",
+                       "label": "Review", "addedAt": a["createdAt"], "addedBy": a["author"],
+                       "confidentiality": "public"}]
         comment = {"id": "c", "body": "Please check this", "createdAt": a["createdAt"], "author": a["author"]}
         a["comments"] = [comment, {**comment, "id": "removed", "removedAt": a["lastActivityAt"]}]
         snapshot = {"topics": [a,b], "maxNumericId": 12, "topicCount": 2, "capturedAt": a["createdAt"]}
@@ -55,6 +58,8 @@ def check(binary):
                 actor = Actor(port)
                 data = call(port,"/api/topic?key=%5B7%5D",actor.cookie)[0]["topic"]["archive"]
                 assert [v["body"] for v in data["comments"]] == [comment["body"]]
+                assert [link["id"] for link in data["links"]] == ["snapshot-link"]
+                actor.event("topics", "retractLink", {"topicId": "[7]", "linkId": "snapshot-link"}, status=422)
                 assert data["mentions"] == [{"key":"[12]", "number":12,"title":"Filing 12"}]
                 assert call(port,"/api/topic?key=%5B12%5D",actor.cookie)[0]["topic"]["archive"]["backlinks"][0]["number"] == 7
                 actor.event("topics","addReference",{"sourceId":"[7]", "targetId":"[12]"},status=422)

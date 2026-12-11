@@ -11,6 +11,7 @@ import {
   compositeKey,
   type LocalRelation,
   requestId,
+  rowKey,
   subRowKey,
 } from "@commonfabric/pattern-language/prototype";
 
@@ -36,6 +37,7 @@ interface Edit extends Input {
 
 interface Item {
   $key: string;
+  noticeId: string;
   label: string;
 }
 
@@ -75,11 +77,23 @@ export default pattern<Notices, View>(({ notices }) => {
       const label = row.title.trim();
       if (row.expanded && row.told) {
         return [
-          { $key: subRowKey(row, "summary"), label: label },
-          { $key: subRowKey(row, "details"), label: label },
+          {
+            $key: subRowKey(row, "summary"),
+            noticeId: rowKey(row),
+            label: label,
+          },
+          {
+            $key: subRowKey(row, "details"),
+            noticeId: rowKey(row),
+            label: label,
+          },
         ];
       }
-      return [{ $key: subRowKey(row, "summary"), label: label }];
+      return [{
+        $key: subRowKey(row, "summary"),
+        noticeId: rowKey(row),
+        label: label,
+      }];
     },
   ).slice(0, 32);
   return {

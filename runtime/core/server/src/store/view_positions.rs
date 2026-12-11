@@ -11,13 +11,38 @@ use crate::Result;
 #[derive(PartialEq, Eq)]
 pub(super) enum Stamp {
     WholeSpace(i64, Option<i64>),
-    Inputs { digest: String, positions: Vec<i64> },
+    IndexedTopics {
+        revision: i64,
+        head: i64,
+        floor: i64,
+    },
+    Inputs {
+        digest: String,
+        positions: Vec<i64>,
+    },
 }
 
 impl Stamp {
+    pub(super) fn same_inputs(&self, current: &Self) -> bool {
+        match (self, current) {
+            (
+                Self::IndexedTopics { revision, .. },
+                Self::IndexedTopics {
+                    revision: other, ..
+                },
+            ) => revision == other,
+            _ => self == current,
+        }
+    }
+
+    pub(super) fn below_history_floor(&self, current: &Self) -> bool {
+        matches!((self, current),
+            (Self::IndexedTopics { head, .. }, Self::IndexedTopics { floor, .. }) if head < floor)
+    }
+
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::WholeSpace(..) => 0,
+            Self::WholeSpace(..) | Self::IndexedTopics { .. } => 0,
             Self::Inputs { digest, positions } => digest.len() + positions.len() * size_of::<i64>(),
         }
     }
@@ -58,6 +83,24 @@ pub(super) fn current(
     revision: i64,
     time: Option<i64>,
 ) -> Result<Stamp> {
+    if workload == "topics"
+        && scope.is_empty()
+        && program.windows.is_some()
+        && super::topics_activity::supported(program)
+    {
+        let (head, floor): (i64, i64) = db.query_row(
+            "SELECT coalesce((SELECT max(sequence) FROM event_batches),0),
+                    coalesce((SELECT floor FROM crr_history_floor WHERE singleton=1),0)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // Both coordinates belong to the same database snapshot as the view inputs.
+        return Ok(Stamp::IndexedTopics {
+            revision,
+            head: head.max(floor),
+            floor,
+        });
+    }
     if !selective(program, scope) {
         let bucket = if program.compiled.view_inputs().time_bucket {
             time.map(|day_start| day_start / MILLIS_PER_DAY)

@@ -59,7 +59,7 @@ export type TemplateNode =
   | { test: Value; yes: TemplateNode[]; no: TemplateNode[] }
   | { effectText: string }
   | { effectRecord: string; children: TemplateNode[] }
-  | { effectDialog: string; prompt: string; clear?: string };
+  | { effectDialog: string; prompt: string; clear?: string; stop?: true };
 
 function localLink(value: Value): boolean {
   if (typeof value === "string") return value.startsWith("#");
@@ -1033,10 +1033,10 @@ export function lowerTemplate(
           ts.isCallExpression(hole) && ts.isIdentifier(hole.expression) &&
           intrinsic(hole.expression, "effectDialog")
         ) {
-          const [target, field, clear] = hole.arguments;
+          const [target, field, clear, options] = hole.arguments;
           if (
             presentation || scope.current !== model ||
-            (hole.arguments.length !== 2 && hole.arguments.length !== 3) ||
+            (hole.arguments.length < 2 || hole.arguments.length > 4) ||
             !ts.isStringLiteral(field)
           ) {
             return refuse(
@@ -1063,12 +1063,31 @@ export function lowerTemplate(
           ) {
             return refuse(clear, "Bind durable Clear to one empty caller verb");
           }
+          if (options) {
+            const member = ts.isObjectLiteralExpression(options) &&
+                options.properties.length === 1
+              ? options.properties[0]
+              : undefined;
+            if (
+              !clearing || !member || !ts.isPropertyAssignment(member) ||
+              (!ts.isIdentifier(member.name) &&
+                !ts.isStringLiteral(member.name)) ||
+              member.name.text !== "stop" ||
+              member.initializer.kind !== ts.SyntaxKind.TrueKeyword
+            ) {
+              return refuse(
+                options,
+                "Enable Stop only on a durable caller dialog",
+              );
+            }
+          }
           streamBindings.add(name);
           if (clearing) streamBindings.add(clearing);
           children.push({
             effectDialog: name,
             prompt: field.text,
             ...(clearing ? { clear: clearing } : {}),
+            ...(options ? { stop: true as const } : {}),
           });
           continue;
         }

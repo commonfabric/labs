@@ -193,7 +193,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
         (display, id) => display.displayEffectRecord(update, id),
       );
     },
-    bindEffectDialog(verb, prompt, region, clear) {
+    bindEffectDialog(verb, prompt, region, clear, stop) {
       if (clear) {
         let disposed = false;
         let dialog;
@@ -212,6 +212,32 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
             clear: () => {
               if (state.canWrite && !state.saving) send(clear, {}, () => {});
             },
+            ...(stop
+              ? {
+                stop: async (id) => {
+                  if (!state.canWrite || !state.fresh) return;
+                  try {
+                    const response = await fetch(
+                      new URL("api/dialog/stop", region.ownerDocument.baseURI),
+                      {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          workload: descriptor.id,
+                          verb,
+                          id,
+                        }),
+                      },
+                    );
+                    // A Clear can remove the turn before this request arrives.
+                    if (response.ok || response.status === 404) return;
+                  } catch {
+                    // The transcript remains authoritative after transport failure.
+                  }
+                  if (!disposed) fail("Could not request Stop for this turn.");
+                },
+              }
+              : {}),
           });
           refresh();
         }).catch(() => {

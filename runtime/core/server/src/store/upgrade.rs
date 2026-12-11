@@ -1045,9 +1045,32 @@ fn classify_upgrade(
     if before.digest != after.digest
         && (before.compiled.kept_flat_map().is_some() || after.compiled.kept_flat_map().is_some())
     {
-        return Err(refused(
-            "Kept flatMap upgrades require a derived relation rebuild",
-        ));
+        let prior = before.compiled.kept_flat_map();
+        let candidate = after.compiled.kept_flat_map();
+        let (Some(prior), Some(candidate)) = (prior, candidate) else {
+            return Err(refused("A kept rebuild needs an existing kept output"));
+        };
+        let mut plan = after.plan.clone();
+        plan["view"] = before.plan["view"].clone();
+        let mut lock = after.field_lock.clone();
+        if let Some(lock) = &mut lock {
+            lock["revision"] = json!(old.revision);
+        }
+        if prior.output != candidate.output
+            || prior.relation != candidate.relation
+            || prior.issuer_scoped != candidate.issuer_scoped
+            || plan != before.plan
+            || lock != before.field_lock
+            || next.revision.checked_sub(1) != Some(old.revision)
+            || before.layout_source != after.layout_source
+            || before.private_space != after.private_space
+            || before.predict != after.predict
+        {
+            return Err(refused(
+                "A kept rebuild must preserve the source, audience, lock and events",
+            ));
+        }
+        return Ok((Vec::new(), Vec::new()));
     }
     if before.compiled.direct_nearest().is_some() || after.compiled.direct_nearest().is_some() {
         return Err(refused("Nearest plan upgrades require an index migration"));
@@ -1581,6 +1604,12 @@ impl Store {
         }
         let next_lock = check_lock(&artifact.field_lock, &next)?;
         let (changes, added_events) = classify_upgrade(old, &next, &old_lock, &next_lock)?;
+        let rebuild = old.digest != next.digest && next.compiled.kept_flat_map().is_some();
+        if rebuild && (expected.is_some() || !defaults.is_empty()) {
+            return Err(refused(
+                "Rebuild the kept output on a stopped host without defaults",
+            ));
+        }
         if expected.is_some() {
             // An online presentation change can reuse the live occurrence handles
             // when the provider, executable and complete lock still match.
@@ -1694,6 +1723,9 @@ impl Store {
                 ));
             }
         }
+        if rebuild && super::has_cfc_metadata(&tx)? {
+            return Err(refused("A kept rebuild requires an unlabeled store"));
+        }
         let primitive = super::locked_primitive::cutover(&tx, workload, old, &next)?;
         super::locked_text::install_program(&tx, workload, &next)?;
         let boundary: i64 = tx.query_row(
@@ -1755,6 +1787,9 @@ impl Store {
                 super::topics_links::install(&tx)?;
             }
         }
+        let rebuilt = rebuild
+            .then(|| super::kept_rows::rebuild(&tx, workload, &next))
+            .transpose()?;
         let mut report = json!({
             "workload": workload,
             "from": old.digest,
@@ -1766,6 +1801,9 @@ impl Store {
             "retainedFields": retired,
             "throughBatch": boundary,
         });
+        if let Some(count) = rebuilt {
+            report["rebuiltSourceRows"] = json!(count);
+        }
         if let Some(progress) = transformed {
             report["transformation"] = progress;
         }
@@ -1776,7 +1814,7 @@ impl Store {
             "INSERT INTO crr_plan_cutovers(workload,revision,through_batch,prior_digest,report) VALUES (?1,?2,?3,?4,?5)",
             params![workload, next_lock.revision, boundary, old.digest, report.to_string()],
         )?;
-        if expected.is_some() {
+        if expected.is_some() || rebuild {
             tx.execute(
                 "UPDATE crr_installed_patterns SET digest=?2,artifact=?3 WHERE name=?1",
                 params![workload, next.digest, serde_json::to_string(&artifact)?],

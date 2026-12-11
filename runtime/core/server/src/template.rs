@@ -743,7 +743,10 @@ impl<'a> Validator<'a> {
                         && step["payload"]["name"] == prompt
                 })
             });
-            if !only(object, &["effectDialog", "prompt", "clear"])
+            if !only(object, &["effectDialog", "prompt", "clear", "stop"])
+                || object
+                    .get("stop")
+                    .is_some_and(|flag| *flag != true || !object.contains_key("clear"))
                 || row
                 || self.presentation.is_some()
                 || self.display["verbs"][verb]["args"][prompt]["type"] != "string"

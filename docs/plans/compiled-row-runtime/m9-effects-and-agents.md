@@ -247,6 +247,14 @@ commits for terminal recording and publication. The figures include test
 coordination. Clear adds one ordinary event commit. The terminal response
 remains durable even when Clear hides its turn.
 
+The authored Stop control requests cancellation of the caller's current
+turn. Chromium verifies the resulting state in both same-actor tabs and a
+stale Stop from a tab that lost the turn to Clear. The host refuses a foreign
+caller or an unrelated verb. The loopback check also stops a queued turn
+before dispatch, exercises a dispatched non-idempotent turn that settles as
+unknown, and verifies both through restart. Stop does not attest to what
+an external connector did after dispatch.
+
 The local text box sends plain text directly. It does not resolve attachment
 tokens. The model list, provider-generated title, pinning, tools, and prior
 conversation context remain open. The connector receives only the

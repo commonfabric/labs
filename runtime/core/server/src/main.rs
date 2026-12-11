@@ -1245,6 +1245,7 @@ fn routes(app: App) -> Router {
         .route("/api/bindings/{name}", get(binding::read))
         .route("/api/changes", get(changes))
         .route("/api/dialog", get(subscription::dialog))
+        .route("/api/dialog/stop", post(effects::stop_dialog))
         .route("/api/dialog/subscribe", get(subscription::dialog_stream))
         .route("/api/subscribe", get(subscription::subscribe))
         .route("/plans/{file}", get(plan))

@@ -140,9 +140,11 @@ jobs:
           python3 -B server/tests/trusted_day.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_parking.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_demand.py target/debug/commonfabric-row-server
+          python3 -B server/tests/topics_history_floor.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_votes.py target/debug/commonfabric-row-server
           python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/checklist_lifecycle.py target/debug/commonfabric-row-server
+          python3 -B server/tests/checklist_batch_undo.py target/debug/commonfabric-row-server
           python3 -B server/tests/labeled_vote.py target/debug/commonfabric-row-server
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server

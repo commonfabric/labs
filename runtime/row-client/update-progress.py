@@ -26,7 +26,7 @@ P The report maps the on-disk nearest target to the selected ordinary-table scan
     "m1": """
 P The IR crate provides a checked subset for portable functions and plans.
 D Typed causes, keyed minting and text identities run against shared vectors.
-P All 787 checked-in operation vectors pass in both builds. An installed pattern can sum an ordered Integer column. One installed row-local flatMap also has native, Wasm, JavaScript and SQLite agreement. General callbacks remain open.
+P All 787 checked-in operation vectors pass in both builds. An installed pattern can sum an ordered Integer column. One installed row-local flatMap has native, Wasm, JavaScript and SQLite agreement. Two rendered occurrences can target the same source row for editing. A stopped upgrade rebuilt every stored occurrence and preserved receipts. General callbacks remain open.
 D The reference crate evaluates checked functions in native and Wasm tests.
 P The verifier checks supported instructions and rejects invalid programs.
 D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
@@ -60,7 +60,7 @@ P Indexed reads bound the topic list and thread windows. The 50-card SQL window 
 P Topic activity and comment counts stay current once all writers run the compiled module. Same-board prose backlinks update on edits.
 P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
 P Readers of an installed public view share one preparation. Writers have their own. When its last subscriber leaves, each class parks independently and checks its input positions on return. Rule and downstream demand remain open.
-P Spaces can park and reopen indexed views; full history-size qualification remains open.
+P A parked Topics list rebuilds on return if its saved batch predates retained history. Each reader keeps their own page size. General parked-view recovery and history-size qualification remain open.
 P Topic search and activity updates have incremental paths.
 P A populated board and scale trials exercise the indexed path; the complete figures remain open.
 P FTS5, scoped results and subscribed updates run on the board.
@@ -113,7 +113,7 @@ P A loopback connector handles retries; production HTTP and model connectors rem
 X Derived requests await ruling D14 on the labels and timing of demand-triggered commits.
 P An authored browser text binding renders live loopback chunks before the single durable response. General sink labels and production connectors remain open.
 P An authored public loopback handler can receive a validated answer and count, including after restart. A current writer can confirm one local proposal bound to a typed verb and replay its receipt. Autonomous model authority and full dialogs remain open.
-P Installed Product idea and local Chatbot patterns exercise typed results, streamed replies and errors in Chromium. The original cases passed 12 and four assertions respectively. Each caller can reopen and clear their own transcript across tabs and host restart. A late reply stays cleared. Prior-turn model context, attachment tokens and automatic reactive issuance remain open.
+P Installed Product idea and local Chatbot patterns exercise typed results, streamed replies and errors in Chromium. The original cases passed 12 and four assertions respectively. Each caller can reopen and clear their own transcript across tabs and host restart. A late reply stays cleared. Stop cancels queued work and preserves an unknown outcome when delivery cannot be determined. Prior-turn model context, attachment tokens and automatic reactive issuance remain open.
 P An explicitly scheduled local embedding request updates a public nearest-neighbor index. The compiled host rejects stale or malformed responses and keeps models separate. Automatic requests on reads and the full search qualification remain open.
 """,
     "m10": """
@@ -127,7 +127,7 @@ P A delayed four-host trial exists; the complete cross-server target table remai
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
 P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. General transforms, undo and retention decisions remain open.
-P An operator can checkpoint, fork and compare a public Checklist. Its current writer can undo their own retained check through the host API. The history window is 257 Checklist batches. Labeled undo, merge and general branches remain open.
+P An operator can checkpoint, fork and compare a public Checklist. Its current writer can undo their own retained check even when several users wrote in the same batch. A later change to that row prevents undo. The history window is 257 Checklist batches. Labeled undo, merge and general branches remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.
 P Rewrites and the pattern-rewrite skill exist. Broader author trials remain open.

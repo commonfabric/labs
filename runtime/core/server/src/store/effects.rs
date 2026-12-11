@@ -154,15 +154,30 @@ impl Store {
         &mut self,
         token: Option<&str>,
         id: &str,
-    ) -> Result<(String, bool)> {
+        dialog: Option<(&str, &str)>,
+    ) -> Result<(String, bool, Option<super::Change>)> {
         let session = authenticated(self, token)?;
         session.require_writer()?;
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
+        let change = if let Some((workload, verb)) = dialog {
+            let binding = self
+                .programs
+                .get(workload)
+                .and_then(|program| program.dialogs.get(verb))
+                .filter(|entry| entry.stop)
+                .ok_or_else(|| Failure::new(404, "Dialog turn unavailable"))?;
+            super::dialog::authorize_stop(&tx, binding, workload, &session.id, id)?;
+            db_effects::status(&tx, id, &session.id, crate::effects::now() as u64)
+                .map_err(failure)?;
+            Some(super::dialog::scope(workload, &session.id, &binding.site))
+        } else {
+            None
+        };
         let cancelled = db_effects::cancel(&tx, id, &session.id).map_err(failure)?;
         tx.commit()?;
         self.writer.sync_effects(&self.db, Some(id))?;
-        Ok((session.id, cancelled))
+        Ok((session.id, cancelled, change.filter(|_| cancelled)))
     }
 
     pub(crate) fn effect_status(

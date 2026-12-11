@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{Program, Result};
+use crate::{Failure, Program, Result};
 
 use super::{lifecycle, row_storage};
 
@@ -39,6 +39,56 @@ pub(super) fn allowed(tx: &Transaction<'_>, program: &Program, workload: &str) -
         && lifecycle::unlabeled_checklist(tx)?)
 }
 
+pub(super) fn record(
+    tx: &Transaction<'_>,
+    ingress: u64,
+    patches: &Value,
+    direct_check: bool,
+) -> Result<()> {
+    let invalid = || Failure::new(500, "Invalid Checklist event patch");
+    match patches.as_array().map(Vec::as_slice) {
+        Some([]) => Ok(()),
+        Some([patch]) if patch["table"] == "items" => {
+            let key = patch["key"].as_str().ok_or_else(invalid)?;
+            let after = patch["row"]["done"].as_bool().ok_or_else(invalid)?;
+            let before = row_storage::seek(tx, "checklist", "", "items", key)?
+                .map(|row| row["done"].as_bool().ok_or_else(invalid))
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO crr_checklist_event_changes VALUES(?,?,?,?,?)",
+                params![ingress.to_be_bytes(), key, before, after, direct_check],
+            )?;
+            Ok(())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+struct EventChange {
+    key: String,
+    before: Option<bool>,
+    after: bool,
+    direct_check: bool,
+}
+
+fn event_change(tx: &Transaction<'_>, ingress: &[u8; 8]) -> Result<Option<EventChange>> {
+    Ok(tx
+        .query_row(
+            "SELECT row_key,before_done,after_done,direct_check FROM crr_checklist_event_changes
+         WHERE ingress=?",
+            [ingress],
+            |row| {
+                Ok(EventChange {
+                    key: row.get(0)?,
+                    before: row.get(1)?,
+                    after: row.get(2)?,
+                    direct_check: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 pub(super) fn prepare(tx: &Transaction<'_>, actor: &str, undo: &Request) -> Result<Outcome> {
     let receipt: Option<(String, [u8; 8])> = tx
         .query_row(
@@ -68,14 +118,35 @@ pub(super) fn prepare(tx: &Transaction<'_>, actor: &str, undo: &Request) -> Resu
         let events: Vec<String> = serde_json::from_str(&row.get::<_, String>(0)?)?;
         let prior: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
         let previous = prior["items"].get(&check.id);
-        if events.contains(&original) {
-            if events.len() != 1
-                || row.get::<_, Option<String>>(2)?.as_deref() != Some(lifecycle::PLAN)
-            {
+        if let Some(index) = events.iter().position(|event| event == &original) {
+            if row.get::<_, Option<String>>(2)?.as_deref() != Some(lifecycle::PLAN) {
                 return Ok(Outcome::Unavailable);
             }
-            let Some(before) = previous.and_then(|row| row["done"].as_bool()) else {
-                return Ok(Outcome::Unavailable);
+            let before = match event_change(tx, &ingress)? {
+                Some(EventChange {
+                    key,
+                    before: Some(before),
+                    after,
+                    direct_check: true,
+                }) if key == check.id && after == check.done => {
+                    for later in &events[index + 1..] {
+                        let Ok(later) = later.parse::<u64>() else {
+                            return Ok(Outcome::Unavailable);
+                        };
+                        touched_later |= event_change(tx, &later.to_be_bytes())?
+                            .is_some_and(|change| change.key == check.id);
+                    }
+                    before
+                }
+                // Before per-event evidence, only an unambiguous singleton
+                // could be reconstructed from the batch's prior-row image.
+                None if events.len() == 1 => {
+                    let Some(before) = previous.and_then(|row| row["done"].as_bool()) else {
+                        return Ok(Outcome::Unavailable);
+                    };
+                    before
+                }
+                _ => return Ok(Outcome::Unavailable),
             };
             let current = row_storage::seek(tx, "checklist", "", "items", &check.id)?;
             if touched_later
@@ -101,6 +172,12 @@ pub(super) fn install(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS crr_checklist_batch_history ON event_batches(sequence)
          WHERE workload='checklist' AND scope='';
+         CREATE TABLE IF NOT EXISTS crr_checklist_event_changes(
+             ingress BLOB PRIMARY KEY CHECK(length(ingress)=8),
+             row_key TEXT NOT NULL, before_done INTEGER CHECK(before_done IN (0,1)),
+             after_done INTEGER NOT NULL CHECK(after_done IN (0,1)),
+             direct_check INTEGER NOT NULL CHECK(direct_check IN (0,1))
+         ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS crr_checklist_undo_receipts(
              actor TEXT NOT NULL, event_id TEXT NOT NULL, request TEXT NOT NULL,
              status INTEGER NOT NULL, response TEXT NOT NULL, ingress BLOB NOT NULL CHECK(length(ingress)=8),
@@ -108,4 +185,95 @@ pub(super) fn install(db: &rusqlite::Connection) -> Result<()> {
          ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::store::{Store, batch_tests::TempDirectory};
+
+    #[test]
+    fn same_batch_aba_skips_earlier_check_and_restores_latest_prior_value() {
+        let folder = TempDirectory::new();
+        let mut store = Store::open(&folder.0.join("undo.db"), Default::default()).unwrap();
+        let tx = store.db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO spaces VALUES('checklist','',?,0)",
+            [lifecycle::PLAN],
+        )
+        .unwrap();
+        let update = |done: bool| {
+            let row = Map::from_iter([
+                ("done".into(), json!(done)),
+                ("title".into(), json!("Item")),
+            ]);
+            row_storage::write(&tx, "checklist", "", "items", "key", Some(&row)).unwrap();
+        };
+        update(false);
+        let mut inputs = Vec::new();
+        for (position, actor, done) in [
+            (1u64, "first", true),
+            (2, "second", false),
+            (3, "second", true),
+        ] {
+            let event = uuid::Uuid::from_u128(position.into());
+            record(
+                &tx,
+                position,
+                &json!([{"table":"items","key":"key","row":{"title":"Item","done":done}}]),
+                true,
+            )
+            .unwrap();
+            update(done);
+            tx.execute(
+                "INSERT INTO receipts(workload,scope,actor,action,event_id,request,status,response,ingress)
+                 VALUES('checklist','',?,'check',?,?,200,'{}',?)",
+                params![actor, event.to_string(), json!(["check", {"id":"key","done":done}]).to_string(), position.to_be_bytes()],
+            ).unwrap();
+            inputs.push(Request {
+                id: uuid::Uuid::new_v4(),
+                original_event_id: event,
+            });
+        }
+        tx.execute(
+            "INSERT INTO event_batches(sequence,workload,scope,events,prior_rows)
+             VALUES(1,'checklist','','[\"1\",\"2\",\"3\"]',?)",
+            [json!({"items":{"key":{"title":"Item","done":false}}}).to_string()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO crr_batch_plan(sequence,digest) VALUES(1,?)",
+            [lifecycle::PLAN],
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare(&tx, "first", &inputs[0]).unwrap(),
+            Outcome::Changed
+        ));
+        assert!(matches!(
+            prepare(&tx, "first", &inputs[2]).unwrap(),
+            Outcome::Unavailable
+        ));
+        let Outcome::Restore(args) = prepare(&tx, "second", &inputs[2]).unwrap() else {
+            panic!("latest check should use its own before value");
+        };
+        assert_eq!(args["done"], false);
+        tx.execute("DELETE FROM crr_checklist_event_changes", [])
+            .unwrap();
+        assert!(matches!(
+            prepare(&tx, "first", &inputs[0]).unwrap(),
+            Outcome::Unavailable
+        ));
+        tx.execute(
+            "UPDATE event_batches SET events=? WHERE sequence=1",
+            [r#"["1"]"#],
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare(&tx, "first", &inputs[0]).unwrap(),
+            Outcome::Restore(_)
+        ));
+    }
 }

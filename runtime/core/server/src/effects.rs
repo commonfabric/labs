@@ -220,11 +220,50 @@ pub(crate) async fn cancel(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    let fixture = configured(&app)?;
-    let token = cookie(&headers, &app.cookie_name);
+    cancel_owned(&app, &headers, id, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopDialog {
+    workload: String,
+    verb: String,
+    id: String,
+}
+
+pub(crate) async fn stop_dialog(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<StopDialog>,
+) -> Result<Json<Value>> {
+    cancel_owned(
+        &app,
+        &headers,
+        request.id,
+        Some((request.workload, request.verb)),
+    )
+    .await
+}
+
+async fn cancel_owned(
+    app: &App,
+    headers: &HeaderMap,
+    id: String,
+    dialog: Option<(String, String)>,
+) -> Result<Json<Value>> {
+    let fixture = configured(app)?;
+    let token = cookie(headers, &app.cookie_name);
     let current = id.clone();
-    let (actor, cancelled) = app
-        .with_store(move |store| store.cancel_effect(token.as_deref(), &current))
+    let (actor, cancelled, change) = app
+        .with_store(move |store| {
+            store.cancel_effect(
+                token.as_deref(),
+                &current,
+                dialog
+                    .as_ref()
+                    .map(|(workload, verb)| (workload.as_str(), verb.as_str())),
+            )
+        })
         .await?;
     if cancelled {
         let active = fixture
@@ -237,6 +276,9 @@ pub(crate) async fn cancel(
         {
             attempt.cancel.send_replace(true);
         }
+    }
+    if let Some(change) = change {
+        app.changes.publish(change);
     }
     Ok(Json(json!({"cancelled":cancelled})))
 }

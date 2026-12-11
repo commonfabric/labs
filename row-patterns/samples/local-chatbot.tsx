@@ -40,7 +40,7 @@ export default pattern<Record<never, never>, Output>(() => ({
   ) => (
     <section>
       <h2>Untitled Chat</h2>
-      {effectDialog(verbs.send, "text", verbs.clear)}
+      {effectDialog(verbs.send, "text", verbs.clear, { stop: true })}
       <form onSubmit={submit(verbs.send)}>
         <label>
           Ask the local test assistant

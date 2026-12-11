@@ -307,6 +307,7 @@ export declare function effectDialog<Event extends object>(
   verb: (event: Event) => void,
   field: keyof Event & string,
   clear?: (event: Record<never, never>) => void,
+  options?: { readonly stop: true },
 ): string;
 
 export { nearest, type NearestResult, toVector } from "./search.ts";

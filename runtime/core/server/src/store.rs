@@ -1630,6 +1630,18 @@ fn apply_event(
         if program.embedding.is_some() {
             embedding::remove_deleted(tx, name, &output["patches"])?;
         }
+        if name == "checklist" && scope.is_empty() && program.digest == lifecycle::PLAN {
+            checklist_undo::record(
+                tx,
+                ingress,
+                &output["patches"],
+                input.is_none()
+                    && admission.incoming.is_none()
+                    && admission.fence.is_none()
+                    && rules.is_empty()
+                    && event.action == "check",
+            )?;
+        }
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
         if changed {
             kept_rows::apply(tx, program, name, scope, &output["patches"])?;

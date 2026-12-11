@@ -53,6 +53,7 @@ for (const [index, { snapshot, actor, stored }] of cases.entries()) {
             subkey,
           ) => ({
             $key: JSON.stringify([key, subkey]),
+            noticeId: key,
             label: row.title.trim(),
           }),
         )

@@ -45,6 +45,7 @@ async function run(origin) {
     });
     const send = page.getByRole("button", { name: "Send" });
     const clear = dialog.getByRole("button", { name: "Clear" });
+    const stop = dialog.getByRole("button", { name: "Stop" });
     const assistant = dialog.locator('[data-speaker="assistant"]');
     const user = dialog.locator('[data-speaker="user"]');
     const observerMessages = independent.getByRole("list", {
@@ -59,7 +60,7 @@ async function run(origin) {
     };
     report("ready");
     for (let step; !(step = await controls.next()).done;) {
-      const { name, prompt, reopen } = JSON.parse(step.value);
+      const { name, prompt, reopen, stopText } = JSON.parse(step.value);
       if (reopen) {
         for (const list of [messages, mirrorMessages]) {
           await list.getByText("After Clear", { exact: false }).waitFor();
@@ -153,13 +154,48 @@ async function run(origin) {
           settled: true,
         });
         report("verified");
+      } else if (name === "stop") {
+        assert.deepEqual(JSON.parse((await controls.next()).value), {
+          allowStop: true,
+        });
+        const [response] = await Promise.all([
+          page.waitForResponse((reply) =>
+            new URL(reply.url()).pathname.endsWith("/api/dialog/stop")
+          ),
+          stop.click(),
+        ]);
+        assert.equal(response.status(), 200);
+        report("stopped", { status: response.status() });
+        assert.deepEqual(JSON.parse((await controls.next()).value), {
+          settled: true,
+        });
+        const text = stopText ?? "Stopped waiting for the reply.";
+        await assistant.getByText(text, { exact: false }).waitFor();
+        await mirrorMessages.getByText(text, { exact: false }).waitFor();
+        await status.getByText("Ready", { exact: true }).waitFor();
+        assert.equal(await stop.count(), 0);
+        report("verified");
       } else {
         await mirrorMessages.getByText(prompt, { exact: false }).waitFor();
+        let releaseStop;
+        const holdStop = new Promise((resolve) => releaseStop = resolve);
+        let stopStarted;
+        const started = new Promise((resolve) => stopStarted = resolve);
+        await page.route("**/api/dialog/stop", async (route) => {
+          stopStarted();
+          await holdStop;
+          await route.continue();
+        });
+        const staleStop = page.waitForResponse((reply) =>
+          new URL(reply.url()).pathname.endsWith("/api/dialog/stop")
+        );
+        await stop.click();
+        await started;
         const [cleared] = await Promise.all([
-          page.waitForResponse((reply) =>
+          mirror.waitForResponse((reply) =>
             new URL(reply.url()).pathname.endsWith("/api/event")
           ),
-          clear.click(),
+          mirror.getByRole("button", { name: "Clear" }).click(),
         ]);
         assert.equal(cleared.status(), 200);
         await assertEmpty();
@@ -167,6 +203,12 @@ async function run(origin) {
           receipt: await cleared.json(),
           event: cleared.request().postDataJSON(),
         });
+        assert.deepEqual(JSON.parse((await controls.next()).value), {
+          resumeStop: true,
+        });
+        releaseStop();
+        report("stale-stop", { status: (await staleStop).status() });
+        await page.unroute("**/api/dialog/stop");
         assert.deepEqual(JSON.parse((await controls.next()).value), {
           settled: true,
         });

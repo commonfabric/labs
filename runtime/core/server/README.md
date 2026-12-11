@@ -509,6 +509,13 @@ updates other tabs of the same caller and reattaches when the page reopens.
 Clear records an ingress cursor. A reply admitted before Clear cannot reappear
 when it settles.
 
+The optional `{ stop: true }` binding shows Stop for the pending turn.
+`POST /api/dialog/stop` checks the caller, workload, verb and indexed turn in
+the cancellation transaction. Clear can remove the turn first, in which case
+Stop returns 404. Stop records a request to cancel. A connector without
+idempotency that had already received the request can settle as unknown. A
+queued turn cancelled before dispatch reaches no sink.
+
 The stopped `--upgrade-workload` command can add the durable Clear binding to
 the prior transient sample. The existing send receipts still replay and their
 terminal effects retain ordinary access. Earlier browser-local transcripts have

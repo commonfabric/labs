@@ -44,6 +44,7 @@ struct State {
     grace: Duration,
     preparations: u64,
     parked_restores: u64,
+    history_floor_drops: u64,
 }
 
 impl State {
@@ -85,13 +86,21 @@ impl State {
         self.release_empty_maps();
     }
 
-    fn expire_key(&mut self, name: &ViewKey, now: Instant) {
-        if self.views.get(name).is_some_and(|entry| {
-            matches!(&entry.saved,
-                Saved::Parked { since, .. } if now.duration_since(*since) >= self.grace
-            )
-        }) {
+    fn expire_key(&mut self, name: &ViewKey, now: Instant, current: &Stamp) {
+        let Some(Entry {
+            stamp,
+            saved: Saved::Parked { since, .. },
+            ..
+        }) = self.views.get(name)
+        else {
+            return;
+        };
+        let trimmed = stamp.below_history_floor(current);
+        if trimmed || now.duration_since(*since) >= self.grace {
             self.views.remove(name);
+            if trimmed {
+                self.history_floor_drops = self.history_floor_drops.saturating_add(1);
+            }
             self.release_empty_maps();
         }
     }
@@ -147,6 +156,7 @@ impl SharedViews {
             grace,
             preparations: 0,
             parked_restores: 0,
+            history_floor_drops: 0,
         })))
     }
 
@@ -222,27 +232,28 @@ impl SharedViews {
         serde_json::json!({"consumers": state.consumers.values().sum::<usize>(),
             "activeViews": active, "parkedViews": parked, "parkedBytes": bytes,
             "byteBudget": state.budget, "graceSeconds": state.grace.as_secs(),
-            "preparations": state.preparations, "parkedRestores": state.parked_restores})
+            "preparations": state.preparations, "parkedRestores": state.parked_restores,
+            "historyFloorDrops": state.history_floor_drops})
     }
 
     pub(super) fn covers(&self, name: &str, role: Role, stamp: &Stamp) -> bool {
         let key = ViewKey::new(name, role);
         let mut state = self.state();
-        state.expire_key(&key, Instant::now());
+        state.expire_key(&key, Instant::now(), stamp);
         state
             .views
             .get(&key)
-            .is_some_and(|entry| &entry.stamp == stamp)
+            .is_some_and(|entry| entry.stamp.same_inputs(stamp))
     }
 
     pub(super) fn get(&self, name: &str, role: Role, stamp: &Stamp) -> Option<Arc<PreparedView>> {
         let key = ViewKey::new(name, role);
         let now = Instant::now();
         let mut state = self.state();
-        state.expire_key(&key, now);
+        state.expire_key(&key, now, stamp);
         let active = state.consumers.contains_key(&key);
         let entry = state.views.get_mut(&key)?;
-        if &entry.stamp != stamp {
+        if !entry.stamp.same_inputs(stamp) {
             return None;
         }
         entry.read_at = now;

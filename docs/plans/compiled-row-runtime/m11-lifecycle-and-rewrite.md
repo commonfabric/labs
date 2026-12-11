@@ -202,10 +202,25 @@ with the undo caller's current writer authorization and its own durable
 receipt. A newer patch to the row produces a retained skipped outcome,
 even if a later writer put the same value back. The original receipt and
 any other rows remain intact. The guard reads at most 257 recent batch
-records from the indexed Checklist history and requires an original check attributable to a single-event
-batch. Labeled stores, rules, remote and fenced admissions, and other
-plans are outside this fixture. General undo across retained history,
-redo, branch overlays, merge replay, and owner recovery remain open.
+records from the indexed Checklist history. New committed Checklist changes
+record their actual before and after Boolean by admission ingress in that
+same transaction. The guard uses that record to undo one direct caller event
+from a shared batch, including after restart. Any later same-batch change
+to its row causes a skip even if the Boolean has returned to the original
+result. Older batches without these records remain eligible only for the
+prior singleton rule.
+
+The disposable two-writer HTTP fixture committed 64 distinct updates with
+16 concurrent requests. Across two debug-host runs the largest batch had
+14–15 updates, the burst took 100–352 ms, and the retained undo took 11–30 ms.
+The fixture restarts before and after undo and checks that the undone mark
+and its exact receipt survive. A native case exercises same-batch changes away
+from and back to the original value.
+
+Labeled stores, rules, remote and fenced admissions, and other plans are
+outside this fixture. Physical compaction of retained per-event evidence,
+general undo, redo, branch overlays, merge replay, and owner recovery remain
+open.
 
 ### M11.4 The transition tool
 

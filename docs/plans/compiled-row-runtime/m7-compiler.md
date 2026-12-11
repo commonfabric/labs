@@ -123,7 +123,9 @@ can use checked scalar expressions, immutable locals and returning branches.
 It emits at most eight rows per source row with explicit distinct
 `subRowKey(row, literal)` keys. The window holds at most 256 emitted rows.
 Two equal values can remain different occurrences. Formatting, edits to a
-source value, and conditional removal and return keep the logical key.
+source value, and conditional removal and return keep the logical key. A rendered notice
+exposes its source row ID as a separate field for edit and remove. Two
+occurrences of an expanded notice can target that same stored row.
 
 A public kept view and a separate issuer-only relation may share a pattern.
 The kept view revision advances only on changes to its source relation, using a
@@ -144,9 +146,12 @@ transaction failure, and an unchanged indexed lookup with unrelated rows.
 The optional evaluation profile is built with `--features kept-flat-map`.
 Default browser routes and installed kept reads use their usual assets.
 This slice leaves general calculated subkeys, joins, multiple kept outputs,
-coalescing repeated writes to one source row across events, CFC label
-derivations, and an upgrade that needs a populated derived relation rebuilt
-open. An offline upgrade that changes the executable kept query is refused.
+coalescing repeated writes to one source row across events and CFC label
+derivations open. On a stopped host an operator can change the verified
+callback or window of an existing kept output in an unlabeled database.
+The source relation, audience, events, lock identities and collection layout
+must match. The upgrade rebuilds every emission atomically and preserves
+source rows and receipt bytes. Online rebuilds remain open.
 
 ### M7.4 Handlers
 

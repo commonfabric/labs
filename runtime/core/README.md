@@ -228,16 +228,14 @@ declared Integer field in row-key order. The source is
 `rows.toSorted(compareRowKeys).map(row => row.value).reduce((total, value) => total + value, 0)`.
 It folds only rows already admitted by the relation read policy. The shared
 numeric interpreter spends one fuel budget over at most 4,096 visible rows. The
-ordinary store still constructs the query image and orders matching rows.
-General authored loops and flatMap are detached-only.
+ordinary store still constructs the query image and orders matching rows. The
+installed row-local flatMap subset is described below. General loops over
+detached arrays run through the structured kernel.
 
-The local gzip build measured 248,308 bytes for the default module, 106,809 for
-search, and 176,871 for text with callbacks and structured kernels, totaling
-531,988 bytes. In the split comparison before the search projection accounting
-change, separate text and callback assets measured 130,454 and 84,773 bytes,
-respectively, yielding 568,840 bytes in total. The default module remains
-subject to the 250,000-byte guard. These measurements exclude JavaScript and
-headers.
+The packaged local build measures 234,990 gzip bytes for the default module,
+105,848 for search and 175,183 for text with callbacks and structured kernels,
+totaling 516,021 bytes. The default module has a 250,000-byte provisional guard.
+These measurements exclude JavaScript and headers.
 
 ## Kept row-local flatMap
 
@@ -245,7 +243,10 @@ The compiled local host materializes supported row-local flatMap projections
 when the author marks the result `Kept`. Changes to a source row replace that
 row's emissions with the same stable subkeys in the event transaction. The host
 reads the bounded output from SQLite and filters issuer-owned rows before
-returning them. A local source that uses this projection is
+returning them. Each rendered notice exposes a stable occurrence key and the
+source row ID accepted by its edit and remove verbs. A stopped upgrade can
+rebuild the kept output from all source rows in the cutover transaction. A local
+source that uses this projection is
 [`notice-items.ts`](../../row-patterns/samples/notice-items.ts).
 
 The portable differential builds the same evaluator with the Wasm feature

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/notice-items",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "368fd8dc42bd29a6b62ec84f9388bfe352abc5973fb790aa69bf63c572c64322",

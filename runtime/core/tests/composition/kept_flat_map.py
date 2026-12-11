@@ -1,6 +1,7 @@
 """Exercise persisted flatMap rows against plain evaluation and scoped HTTP reads."""
 
 import argparse
+from contextlib import closing
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server/tests"))
@@ -102,6 +104,80 @@ def public_audience(binary):
         print(f"Public kept read used {baseline[0]} VM steps after 128 issuer-only drafts")
 
 
+def stopped_rebuild(binary):
+    source = ROOT / "row-patterns/samples/notice-items.ts"
+    candidate = loader.compile_source(source, source.with_suffix(".lock.json"), "Notice items")
+    legacy_source = Path(__file__).parent / "fixtures/notice-items-v1.ts"
+    with tempfile.TemporaryDirectory(prefix="row-kept-upgrade-") as folder, \
+         tempfile.TemporaryDirectory(dir="/tmp", prefix="row-kept-op-") as short:
+        root = Path(folder)
+        database, operator = root / "rows.sqlite", Path(short)
+        lock = json.loads(source.with_suffix(".lock.json").read_bytes())
+        lock["revision"] = 1
+        legacy_lock = root / "v1.lock.json"
+        legacy_lock.write_text(json.dumps(lock))
+        legacy = loader.compile_source(legacy_source, legacy_lock, "Notice items")
+        candidate_path = root / "v2.json"
+        candidate_path.write_bytes(candidate)
+        command = [binary, "--upgrade-workload", database, NAME, candidate_path]
+        with host(binary, database, operator, 0) as (_, port):
+            loader.install(operator, "default", NAME, legacy.decode())
+            owner, peer, newcomer = Actor(port), Actor(port), Actor(port)
+            args = {"title": "same label", "told": True, "expanded": True}
+            token = str(uuid.uuid4())
+            receipt = owner.event(NAME, "add", args, event_id=token)
+            peer.event(NAME, "add", args)
+            for index in range(32):
+                owner.event(NAME, "add", {**args, "title": str(index)})
+            try:
+                loader.upgrade(operator, "default", NAME, candidate, loader.digest(json.loads(legacy)["plan"]), 1)
+            except ValueError as error:
+                assert "stopped host" in str(error), error
+            else:
+                raise AssertionError("A live rebuild must respect the online bound")
+            original = [actor.view(NAME)["items"] for actor in (owner, peer, newcomer)]
+            assert len(original[0]) == 32 and all("noticeId" not in item for item in original[0])
+        labeled = root / "labeled.sqlite"
+        for suffix in ("", ".restore.sqlite"):
+            with closing(sqlite3.connect(str(database) + suffix)) as src, \
+                 closing(sqlite3.connect(str(labeled) + suffix)) as dst:
+                src.backup(dst)
+        with sqlite3.connect(labeled) as db:
+            db.execute("INSERT INTO crr_label_position VALUES('protected-fixture',1,0)")
+        refused = subprocess.run([binary, "--upgrade-workload", labeled, NAME, candidate_path],
+                                capture_output=True, text=True)
+        assert refused.returncode and "unlabeled store" in refused.stderr, refused
+        with sqlite3.connect(database) as db:
+            db.execute("""CREATE TRIGGER fail_rebuild BEFORE INSERT ON row_kept_flat_map
+                       BEGIN SELECT RAISE(ABORT,'rebuild rollback'); END""")
+        kept, sources = derived(database), snapshot(database)
+        fail = subprocess.run(command, capture_output=True, text=True)
+        assert fail.returncode and "rebuild rollback" in fail.stderr, fail
+        assert kept == derived(database) and sources == snapshot(database)
+        with host(binary, database, operator, port):
+            assert [actor.view(NAME)["items"] for actor in (owner, peer, newcomer)] == original
+            assert owner.event(NAME, "add", args, event_id=token) == receipt
+        with sqlite3.connect(database) as db:
+            db.execute("DROP TRIGGER fail_rebuild")
+        start = monotonic()
+        report = json.loads(subprocess.check_output(command))
+        elapsed = (monotonic() - start) * 1000
+        assert report["rebuiltSourceRows"] == 34 and report["rewrittenRows"] == 0
+        assert report["to"] == loader.digest(json.loads(candidate)["plan"]) and report["lockRevision"] == 2
+        assert snapshot(database) == sources and len(derived(database)) == len(kept) == 68
+        with host(binary, database, operator, port):
+            for actor, prior in zip((owner, peer, newcomer), original):
+                items = actor.view(NAME)["items"]
+                assert [{k: v for k, v in item.items() if k != "noticeId"} for item in items] == prior
+                assert all(sources["notices"][item["noticeId"]]["issuer"] == actor.id for item in items)
+            assert owner.event(NAME, "add", args, event_id=token) == receipt
+            target = peer.view(NAME)["items"][1]["noticeId"]
+            owner.event(NAME, "remove", {"id": target}, status=422)
+            peer.event(NAME, "remove", {"id": target})
+            assert peer.view(NAME)["items"] == [] and len(owner.view(NAME)["items"]) == 32
+        print(f"Rebuilt 68 stored emissions from 34 source rows in {elapsed:.1f} ms including process startup")
+
+
 def check(binary, native, wasm):
     source = ROOT / "row-patterns/samples/notice-items.ts"
     lock = source.with_suffix(".lock.json")
@@ -147,8 +223,8 @@ def check(binary, native, wasm):
             assert left["label"] == right["label"] == "同じ\x85"
             assert left["$key"] != right["$key"]
             original = read(owner)
-            key, branch = json.loads(left["$key"])
-            assert branch == "summary"
+            key = right["noticeId"]
+            assert key == left["noticeId"] and key not in (left["$key"], right["$key"])
             baseline = work(database, owner.id)
             for index in range(128):
                 peer.event(NAME, "add", {**args, "title": str(index)})
@@ -162,7 +238,7 @@ def check(binary, native, wasm):
             record(owner, peer)
 
             owner.event(NAME, "edit", {**args, "id": key, "title": "changed", "expanded": False})
-            assert read(owner)["view"]["items"] == [{"$key": left["$key"], "label": "changed"}]
+            assert read(owner)["view"]["items"] == [{**left, "label": "changed"}]
             record(owner, peer)
             owner.event(NAME, "edit", {**args, "id": key, "title": "  "})
             assert read(owner)["view"]["items"] == []
@@ -190,7 +266,7 @@ def check(binary, native, wasm):
             assert owner.event(NAME, "add", args, event_id=first) == receipt
             record(owner, peer)
             rows_before = derived(database)
-            owner.event(NAME, "remove", {"id": key})
+            owner.event(NAME, "remove", {"id": read(owner)["view"]["items"][0]["noticeId"]})
             assert len(derived(database)) == len(rows_before) - 2
             assert all(row[0] != key for row in derived(database))
             record(owner, peer)
@@ -209,3 +285,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     check(args.server.resolve(), args.native.resolve(), args.wasm.resolve())
     public_audience(args.server.resolve())
+    stopped_rebuild(args.server.resolve())
