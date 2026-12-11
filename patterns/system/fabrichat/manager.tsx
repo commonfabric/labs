@@ -25,7 +25,10 @@
  * someone from the room's own rendering, and the manager never changes it.
  *
  * The room keeps its space's participants itself, and the manager adds its
- * user to them when it creates, accepts, or joins a room.
+ * user to them when it creates, accepts, or joins a room. A room's roster, as
+ * the manager reads it, is what the room's `participants` links to: the roster
+ * the room stores, or, for a room that isn't its space's root, the one that
+ * root stores.
  *
  * A new room is offered to each other member whose profile the request names,
  * through each share inbox their profiles point at, once per inbox, in the
@@ -710,7 +713,7 @@ const dropJoinedNotices = (
   const notices = (state.outgoingNotices.get() ?? []) as ChatManagerNotice[];
   if (!notices.some((notice) => sameRoom(notice.room, room))) return;
   const joined = new Set(
-    (room.key("roster").get() ?? []).flatMap((profile) => {
+    (room.key("participants").get() ?? []).flatMap((profile) => {
       const principal = profileOwnerOf(profile);
       return isPrincipalDID(principal) ? [principal] : [];
     }),
@@ -891,7 +894,7 @@ const offerRooms = handler<OfferRoomEvent, OfferRoomsState>(
     const from = currentPrincipal();
     if (!isWellFormedDID(space) || from === undefined) return;
     const roster = event.noticeWaiting === true
-      ? event.room.key("roster").get() ?? []
+      ? event.room.key("participants").get() ?? []
       : [];
     const profiles: Cell<ChatManagerProfile>[] = [];
     // The members a re-offer finds on the room's roster, whose notices of the
@@ -1007,9 +1010,9 @@ const memberProfilesIn = (
   rooms: readonly Cell<ChatRoomLink>[],
   member: string,
 ): Cell<ChatManagerProfile>[] =>
-  rooms.flatMap((room) => room.key("roster").get() ?? []).filter((profile) =>
-    profileOwnerOf(profile) === member
-  );
+  rooms.flatMap((room) => room.key("participants").get() ?? []).filter((
+    profile,
+  ) => profileOwnerOf(profile) === member);
 
 /**
  * Offers the room an add admitted a member to, for `offerRoom`, which has
@@ -2346,7 +2349,7 @@ const rosterProfileOf = (
   room: Cell<ChatRoomLink>,
   principal: string,
 ): Cell<unknown> | undefined =>
-  (room.key("roster").get() ?? []).find((profile) =>
+  (room.key("participants").get() ?? []).find((profile) =>
     profileOwnerOf(profile) === principal
   );
 
@@ -2513,7 +2516,7 @@ const RoomRoster = pattern<RoomRosterInput, RoomRosterOutput>(({ room }) => {
   const linked = linkedRoom(room);
   return {
     roster: computed((): ManagerProfileCell[] | undefined => {
-      const roster = linked.key("roster").get();
+      const roster = linked.key("participants").get();
       return roster === undefined ? undefined : [...roster];
     }),
   };
@@ -2589,7 +2592,7 @@ const NoticeTold = pattern<NoticeToldInput, NoticeToldOutput>(
       id,
       told: computed((): boolean =>
         spaceDeleted(linked) === true ||
-        (linked.key("roster").get() ?? []).some((member) =>
+        (linked.key("participants").get() ?? []).some((member) =>
           profileOwnerOf(member) === recipient
         )
       ),

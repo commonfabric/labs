@@ -243,19 +243,22 @@ A private loom shown in a social loom is a private panel whose piece is that
 loom's root, so several social looms can each show one private loom.
 
 `participants` lists the Fabric profiles of the Loom's participants, each as the
-live profile cell in its own space. It records no DID and no name: a profile
-names its principal in its label, and its name and avatar are read from it when
-shown. `participants.tsx` holds the roster and `addParticipant({profile})`, the
-only writer its write contract admits; a write from any other action, or from
-another pattern holding the roster cell, is refused. Adding is a mergeable set
-add, so concurrent additions all land and a listed profile is not added twice.
-Any participant may add any document, a bare one that names no principal
-included, so the stored list is a set of claims: a consumer that needs the
-actual participants keeps only profiles whose principal currently holds access
-to the Loom's space, which hides an entry for anyone else and drops a removed
-member without deleting their entry. The root does not render the list: it holds
-claims, and only a consumer that can read the access list can say which are
-participants.
+live profile cell in its own space, and is absent until someone joins. It is a
+link to the roster the root stores (`participantsLink()`, in
+`../social-space/participants.ts`, which a FabriChat room uses too), so a reader
+reads what is stored, whether or not any runtime has derived anything of the
+Loom since. It records no DID and no name: a profile names its principal in its
+label, and its name and avatar are read from it when shown. `participants.tsx`
+holds the roster and `addParticipant({profile})`, the only writer its write
+contract admits; a write from any other action, or from another pattern holding
+the roster cell, is refused. Adding is a mergeable set add, so concurrent
+additions all land and a listed profile is not added twice. Any participant may
+add any document, a bare one that names no principal included, so the stored
+list is a set of claims: a consumer that needs the actual participants keeps
+only profiles whose principal currently holds access to the Loom's space, which
+hides an entry for anyone else and drops a removed member without deleting their
+entry. The root does not render the list: it holds claims, and only a consumer
+that can read the access list can say which are participants.
 
 `members` is that reading, the Loom's space's member set, joined by
 `memberSet()` (`../social-space/member-set.ts`) from the space's access list and
@@ -283,20 +286,21 @@ space's own chat: a `FabriChatRoom` with no `about`, in the Loom's space, which
 is not the space's root and is added neither as a panel nor to `pieceRegistry`,
 so it never appears as a panel. A FabriChat room's members are the principals
 its space's access list admits, so a room in the Loom's space has the Loom's
-members. The participants it shows are the profiles its space's default pattern
-lists, which in the Loom's space is this root's `participants`, a set of claims
-as described above, plus the author profile of any of its messages that records
-one the list leaves out. Whoever may change the Loom's panels may change
-`chatRoom`, with either stream: the space's access list decides both, and
-refuses a member who holds only READ. Of the root's handlers, only `setChatRoom`
-and `ensureChatRoom` change it, and `ensureChatRoom` only while it names none.
-The designation is a fact about the Loom, not about its layout, so it persists
-through every panel change: removing the room's panels leaves it named, and
-adding one back changes nothing. A reader that needs to know whether the room is
-shown looks for a piece panel whose piece `equals()` the room. A deleted room
-stays named until `setChatRoom` clears it, as any link does. The input holds the
-link in a record, `{ room? }`, because a handler's cell for a field holding a
-link writes through it, so replacing the link there would write into the room.
+members. Its participants are the profiles its space's default pattern lists,
+which in the Loom's space is this root's `participants`, a set of claims as
+described above: the room keeps no roster of its own, and joining it, through
+its `addParticipant` or `joinAsViewer`, adds to the Loom's. Whoever may change
+the Loom's panels may change `chatRoom`, with either stream: the space's access
+list decides both, and refuses a member who holds only READ. Of the root's
+handlers, only `setChatRoom` and `ensureChatRoom` change it, and
+`ensureChatRoom` only while it names none. The designation is a fact about the
+Loom, not about its layout, so it persists through every panel change: removing
+the room's panels leaves it named, and adding one back changes nothing. A reader
+that needs to know whether the room is shown looks for a piece panel whose piece
+`equals()` the room. A deleted room stays named until `setChatRoom` clears it,
+as any link does. The input holds the link in a record, `{ room? }`, because a
+handler's cell for a field holding a link writes through it, so replacing the
+link there would write into the room.
 
 `fileStore` is where the Loom keeps its space's file store
 ([`FileStore`](../../../docs/specs/fabrifile/FileStore.md#where-it-lives)): a

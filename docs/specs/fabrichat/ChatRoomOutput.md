@@ -15,11 +15,8 @@ interface ChatRoomOutput {
   /** The shape of `replyTo` the room reads and stores. */
   replyShape: "thread-quotes";
 
-  /** The room's participants, as its space's root lists them. */
-  participants: Cell<ChatProfile>[];
-
-  /** Those who joined the room itself, in the order they joined. */
-  roster?: Cell<ChatProfile>[];
+  /** The room's space's participants, as its space's root keeps them. */
+  participants?: Cell<ChatProfile>[];
 
   /** The members of the room's space, with their own profiles. */
   members?: PerUser<{
@@ -170,9 +167,9 @@ which any OWNER admits someone else as OWNER. Its root lists its
 participants' profiles, claims each member contributes by joining the space: a
 room in a space of its own is that root, and keeps them itself, each added
 through [`addParticipant`](#addparticipantprofile-cellchatprofile); a room in
-an existing social space reads them from that space's root
-(`wish({ query: "#default" })`), then lists those who joined the room itself.
-The two can disagree:
+an existing social space keeps none, and its participants are those that
+space's root keeps (`wish({ query: "#default" })`), which joining the room adds
+to. The two can disagree:
 a member who has never joined has no entry, and an entry whose principal has
 lost access stays until it's cleaned up. A consumer MUST NOT treat an entry as
 proof of access, and reads `members` to learn who the members are.
@@ -213,19 +210,16 @@ space.
 - The room stores no names or avatars. Messages and reactions link people's
   profiles ([`ChatProfile`](ChatProfile.md)) and copy nothing from them.
 - **`participants`** are links to profiles, compared with `equals()`: the
-  profiles its space's root lists, as [membership](#membership) says, each
-  once. An author who never joined is not among them. They are not proof of
-  access.
-- **`roster`** holds the profiles of those who joined the room itself, each
+  profiles its space's root keeps, as [membership](#membership) says, each
   added once through [`addParticipant`](#addparticipantprofile-cellchatprofile),
-  in the order they were added: for a room in a space of its own, its space's
-  participants. It is absent until someone joins, and in a room nobody can join.
-  It is a link to the roster the room stores, so it is read without reading the
+  in the order they were added. An author who never joined is not among them.
+  It is absent until someone joins, and in a room nobody can join. It is a link
+  to the roster the space's root stores, so it is read without reading the
   room's messages, and a reader, a handler included, reads what is stored
   whether or not any runtime has derived anything of the room since. That is how
   a chat manager reads who is in each of its user's rooms (see
-  [`ChatIndexEntry`](ChatIndexEntry.md#fields)). Like `participants`, it is a
-  claim, not proof of access.
+  [`ChatIndexEntry`](ChatIndexEntry.md#fields)). The participants are claims,
+  not proof of access.
 - **`members`** are the room space's members: one for each principal the space's
   access list names, sorted by DID, holding the `principal`, the `level` the
   list grants it, and, as `profiles`, those of the participants' profiles, as
@@ -313,7 +307,7 @@ and the difference matters to a client:
 
 - **`PerSpace`**: one instance for the whole room, the same for everyone the
   room's space admits. That is nearly everything: `about`, the messages,
-  `participants` and `roster`, and the streams. These are the room: a link to the room names them,
+  `participants`, and the streams. These are the room: a link to the room names them,
   and passing the link around, to another component or another person, passes
   the room.
 - **`PerUser`**: one instance per user, which follows them across sessions.
@@ -339,9 +333,8 @@ and the difference matters to a client:
   session in the same way.
 
 Some values are derived when they're read, and stored nowhere, so reading them
-needs no instance of anything: `participants`, and everything in `messages`.
-`roster` is a link to what the room stores, so reading it needs no instance
-either.
+needs no instance of anything: everything in `messages`. `participants` is a
+link to what the space's root stores, so reading it needs no instance either.
 
 ## Streams
 
@@ -699,8 +692,10 @@ with them.
 - `profile: Cell<ChatProfile>` — A person's profile, as the live cell in its
   own space.
 
-Adds a profile to those who joined the room: for a room in a space of its own,
-the participants it keeps for its space. Unlike the streams in the table, it
+Adds a profile to the participants of the room's space: for a room in a space
+of its own, to those it keeps itself, and for a room in an existing social
+space, through that space's root's own `addParticipant`, which a root that keeps
+no participants doesn't offer, and then the profile is added to nothing. Unlike the streams in the table, it
 takes no `requestId`: a profile already listed is not added again, so a repeat
 changes nothing. Like them, and like `addMember`, it is in `[VIEWS]`. Any
 participant may add any profile, so an entry is a claim. A member's chat
@@ -714,7 +709,7 @@ user with [`joinAsViewer`](#joinasviewer).
 
 ### `joinAsViewer()`
 
-Adds the sender's profile to those who joined the room, through
+Adds the sender's profile to the participants of the room's space, through
 [`addParticipant`](#addparticipantprofile-cellchatprofile), as every social
 space's root does with its own roster. The event carries nothing: the profile
 it adds is always the sender's own. A host that admits its user to the room

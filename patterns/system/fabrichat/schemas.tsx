@@ -19,6 +19,7 @@ import {
   FabricDurationNsec,
   FabricEpochNsec,
   isWellFormedDID,
+  type Stream,
 } from "commonfabric";
 import type { FileEntry } from "../fabrifile/schemas.tsx";
 import type { FileStoreRecord } from "../fabrifile/store.tsx";
@@ -488,19 +489,31 @@ export interface ChatRoomLink {
   messages?: ChatRoomActivity;
 
   /**
-   * The profiles of those who joined the room, in the order they joined, as a
-   * manager reads them: each a link, whose profile is read only through it.
+   * The room's space's participants, in the order they joined, as a manager
+   * reads them: each a link, whose profile is read only through it.
    */
+  participants?: ManagerProfileCell[];
+
+  /**
+   * Declared and never read: a room offers no `roster`. It is kept only for
+   * the compatibility of the manager's stream schemas: the streams take events
+   * whose rooms this types, so removing it changes the event shapes the
+   * manager's contract, and Home's through it, accept.
+   */
+  // TODO(chat-room-link-roster): Remove once the manager's and Home's
+  // contracts take a declared break at these event paths, which for Home, a
+  // required pattern, needs a named override.
   roster?: ManagerProfileCell[];
 }
 
 /**
- * A container's explicit declaration of the conversation it holds, and where
- * it keeps the store of its space's files, which a room in its space that
- * isn't its root uses as its own. It offers the record rather than a stream
- * to create the store with: a stream declared here reads as present whether or
- * not the container has one, and an event sent to one it lacks is dropped, so
- * only a value can say whether the container keeps a store.
+ * A container's explicit declaration of the conversation it holds, where it
+ * keeps the store of its space's files, and its space's participants, which a
+ * room in its space that isn't its root uses as its own. It offers the store's
+ * record rather than a stream to create the store with: a stream declared here
+ * reads as present whether or not the container has one, and an event sent to
+ * one it lacks is dropped, so only a value can say whether the container
+ * keeps a store.
  */
 export interface ChatContainer {
   /** The declared conversation, wherever its room lives. */
@@ -508,6 +521,15 @@ export interface ChatContainer {
 
   /** Where the container keeps its space's file store. */
   fileStoreRecord?: FileStoreRecord;
+
+  /** The space's participants, as the space's root offers them. */
+  participants?: ProfileCell[];
+
+  /**
+   * Adds a profile to the space's participants, once; an event sent where the
+   * container offers none is dropped.
+   */
+  addParticipant?: Stream<{ profile: ProfileCell }>;
 }
 
 /**

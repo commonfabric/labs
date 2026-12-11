@@ -263,7 +263,7 @@ interface ManagedRoomOutput {
   addMember: ChatRoomOutput["addMember"];
   addRequests: ChatRoomOutput["addRequests"];
   members: ChatRoomOutput["members"];
-  roster: ChatRoomOutput["roster"];
+  participants: ChatRoomOutput["participants"];
 }
 
 /**
@@ -288,7 +288,7 @@ const ManagedRoom = pattern<ManagedRoomInput, ManagedRoomOutput>(
       addMember: room.addMember,
       addRequests: room.addRequests,
       members: room.members,
-      roster: room.roster,
+      participants: room.participants,
     };
   },
 );
@@ -763,7 +763,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       { action: action_hold },
       {
         assertion: assert(() => {
-          const roster = held.key("room").get()?.get()?.roster ?? [];
+          const roster = held.key("room").get()?.get()?.participants ?? [];
           return requests.get()["g-two"]?.status === "done" &&
             roster.length === 2 &&
             roster.some((known) => equals(known, aliceProfile)) &&
@@ -808,7 +808,8 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       { action: action_hold_shared },
       {
         assertion: assert(() => {
-          const roster = heldShared.key("room").get()?.get()?.roster ?? [];
+          const roster = heldShared.key("room").get()?.get()?.participants ??
+            [];
           return requests.get()["g-shared"]?.status === "done" &&
             requests.get()["g-shared-own"]?.status === "done" &&
             manager.rooms.length === 5 &&
@@ -876,7 +877,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       {
         assertion: assert(() => {
           const outcome = requests.get()["o-alice-rosters"];
-          const roster = held.key("room").get()?.get()?.roster ?? [];
+          const roster = held.key("room").get()?.get()?.participants ?? [];
           return outcome?.status === "done" &&
             outcome.delivery === "offered" &&
             setup.shared.received.filter((id) => id === "o-alice-rosters")

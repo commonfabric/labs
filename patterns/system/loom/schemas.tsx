@@ -317,7 +317,17 @@ export interface LoomOutput {
   movePanel: Stream<PanelPosition>;
   duplicatePanel: Stream<PanelAdmission>;
   setPresentation: Stream<Presentation>;
-  participants: ParticipantProfile[];
+
+  /**
+   * Fabric profiles of the Loom's participants, each the live profile cell in
+   * its own space, in the order they were added; absent until someone joins.
+   * It is a link to the roster the Loom stores (`participantsLink()`), so a
+   * reader reads what is stored, whether or not any runtime has derived
+   * anything of the Loom since. Any participant may add any profile, so an
+   * entry is a claim: it does not say that the profile's principal holds
+   * access to the Loom.
+   */
+  participants?: ParticipantProfile[];
 
   /**
    * The members of the Loom's space (`memberSet()`): one for each principal

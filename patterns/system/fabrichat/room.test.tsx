@@ -229,7 +229,7 @@ export default pattern(() => {
       // not one for having sent.
       {
         assertion: assert(() =>
-          alice.messages.count === 3 && alice.participants.length === 0
+          alice.messages.count === 3 && (alice.participants ?? []).length === 0
         ),
       },
 

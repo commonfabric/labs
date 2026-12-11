@@ -43,20 +43,20 @@ export default pattern(() => {
   return {
     [TESTS]: [
       { action: joinUnresolved },
-      { assertion: assert(() => loom.participants.length === 0) },
+      { assertion: assert(() => (loom.participants ?? []).length === 0) },
       { action: joinNobody },
-      { assertion: assert(() => loom.participants.length === 0) },
+      { assertion: assert(() => (loom.participants ?? []).length === 0) },
       { action: joinGuest },
       {
         assertion: assert(() =>
-          loom.participants.length === 1 &&
-          loom.participants[0].equals(guest)
+          (loom.participants ?? []).length === 1 &&
+          (loom.participants ?? [])[0].equals(guest)
         ),
       },
       // A guest who opens the Loom again joins again: the roster lists them
       // once.
       { action: joinGuest },
-      { assertion: assert(() => loom.participants.length === 1) },
+      { assertion: assert(() => (loom.participants ?? []).length === 1) },
     ],
   };
 });

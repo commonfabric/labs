@@ -749,14 +749,16 @@ export async function seedFabrichatRoom(
       const joined = acted.size + 1;
       await visitor.waits.until(
         `${memberName(index)}'s join by visit`,
-        visitor.room!.key("roster") as Cell<unknown[] | undefined>,
+        visitor.room!.key("participants") as Cell<unknown[] | undefined>,
         (list) => (list ?? []).length >= joined,
       );
       await record(visitor);
       await release(visitor);
     }
 
-    const roster = helper.room!.key("roster") as Cell<unknown[] | undefined>;
+    const roster = helper.room!.key("participants") as Cell<
+      unknown[] | undefined
+    >;
     await helper.waits.until(
       `${memberName(helper.index)}'s view of the full roster`,
       roster,

@@ -212,7 +212,11 @@ offers two halves of that:
   pattern in the space reads through `wish({ query: "#default" })`), name
   people, but each entry is a claim: any participant can add any profile, by
   joining the space ([shared-profile rosters](../shared-profile-rosters.md)). A
-  room in a space of its own is that root, and keeps them itself.
+  room in a space of its own is that root, and keeps them itself. The Loom
+  root and such a room offer them the same way, as a link to the roster each
+  stores (`participantsLink()`, in
+  `patterns/system/social-space/participants.ts`), so a reader reads what is
+  stored without deriving the root.
 
 A **member set**, each principal the access list names with the participants
 whose profile is that principal's own (`profileOwnerOf()`), and with none for a
@@ -312,8 +316,8 @@ design, as below.
   is not on the roster until they send the room's `joinAsViewer`
   (`patterns/system/social-space/join-as-viewer.ts`), which lists the sender's
   own profile, as every social space's root does. A room in an existing
-  social space lists that space's participants, then those who joined the
-  room itself.
+  social space keeps none: it lists that space's participants, and joining it
+  joins the space, through the root's own `addParticipant`.
 - **Principals.** A handler learns the principal it acts for
   (`currentPrincipal()`), so the manager refuses a direct room with the user
   themself and leaves them out of a group's other members. The manager takes

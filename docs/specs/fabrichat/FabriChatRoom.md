@@ -39,12 +39,14 @@ The room keeps these `PerSpace` values, shared by everyone the space admits:
   offers one, since its binding to the container's field reads as one whether
   or not it is there.
 
-`participants` is computed from those who joined and the participants the
-space's root lists when the room is not that root
-(`wish({ query: "#default" })`), keyed by profile cell; the messages' authors
-are not among them. A room with `about`, which only a
-manager creates, is its space's root, and reads only its own roster: its
-`#default` is itself. `roster` is a link to the roster the room stores.
+`participants` is a link to the roster the space's root stores
+(`participantsLink()`, in `patterns/system/social-space/participants.ts`); the
+messages' authors are not among them. A room with `about`, which only a manager
+creates, is its space's root, and offers its own roster: its `#default` is
+itself. A room without `about` keeps no roster: it offers the participants its
+container, the space's root as `wish({ query: "#default" })` finds it, offers,
+and its `addParticipant` sends that root's own, so joining it joins the space.
+The roster such a room stored before is neither read nor written.
 `messages` (its `count`, `oldestAt`, `newestAt`, `latest`, and `threads`) is
 computed from the messages when it's read, and isn't stored.
 
