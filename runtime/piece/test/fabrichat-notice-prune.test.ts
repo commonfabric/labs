@@ -248,7 +248,7 @@ describe("fabrichat-notice-prune", () => {
     const room = await createGroup("joined", [recipient.did()]);
     const roster = senders.runtime.getCellFromLink(
       room.getAsNormalizedFullLink(),
-    ).key("roster").asSchema(rosterSchema);
+    ).key("participants").asSchema(rosterSchema);
     const before = (await roster.pull() ?? []).length;
     // The sender's runtime hears of the recipient's join from the server, in
     // its own time.
@@ -370,7 +370,8 @@ describe("fabrichat-notice-prune", () => {
     /** The id of `room`'s roster document, as the sender's runtime links it. */
     const rosterIdOf = (room: Cell<unknown>): URI =>
       senders.runtime.getCellFromLink(room.getAsNormalizedFullLink())
-        .key("roster").resolveAsCell().getAsNormalizedFullLink().id as URI;
+        .key("participants").resolveAsCell().getAsNormalizedFullLink()
+        .id as URI;
 
     /**
      * Whether a handler's transaction on the client read `room`'s roster
@@ -481,7 +482,7 @@ describe("fabrichat-notice-prune", () => {
     ): Promise<string[]> => {
       const roster = await runtime.getCellFromLink(
         room.getAsNormalizedFullLink(),
-      ).key("roster").asSchema(rosterSchema).pull() as Cell<unknown>[];
+      ).key("participants").asSchema(rosterSchema).pull() as Cell<unknown>[];
       return (roster ?? []).map((profile) =>
         profile.getAsNormalizedFullLink().id
       );

@@ -983,7 +983,8 @@ const rehearse = (
       // takes the write, since the group room's members are held to the
       // owner's one profile.
       const roster = () =>
-        directRoom.key("roster").asSchema<Cell<unknown>[]>(asCells).pull();
+        directRoom.key("participants").asSchema<Cell<unknown>[]>(asCells)
+          .pull();
       expect(await roster()).toHaveLength(1);
       await send(
         home,

@@ -158,7 +158,7 @@ user, so `PerSpace` there means one instance for that user, which is why nothing
 it stores needs to be `PerUser` or `PerSession`.
 
 `outgoingNotices`, which leaves out a notice whose room's roster attests its
-recipient, is `PerUser` all the same, though each room's `roster` is shared by
+recipient, is `PerUser` all the same, though each room's `participants` is shared by
 everyone the room's space admits: a profile lives in its owner's own space, and
 attests no principal to a reader that space refuses, so two readers can key the
 same roster differently. Stored once for every reader, a value readers derive

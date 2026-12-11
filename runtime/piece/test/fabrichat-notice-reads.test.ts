@@ -205,7 +205,9 @@ describe("fabrichat-notice-reads", () => {
     });
     home = await bringUpHome(runtime);
     rosters = listed.map((room) =>
-      runtime.getCellFromLink(room.getAsNormalizedFullLink()).key("roster")
+      runtime.getCellFromLink(room.getAsNormalizedFullLink()).key(
+        "participants",
+      )
     );
     for (const roster of rosters) await roster.pull();
     cancelNotices = home.key("chatManager").key("outgoingNotices").sink(

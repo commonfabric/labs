@@ -43,7 +43,8 @@ loads a room when one of its reads reaches the room. The
 derivations that read rooms, `people` from the listed rooms' rosters, for a
 session that has sent `askForPeople`, and the notices with nothing left to
 tell from each notice's room's roster, first
-re-type the links to `ChatRoomLink`, which declares the rosters; nothing else
+re-type the links to `ChatRoomLink`, which declares each room's `participants`,
+a link to its roster; nothing else
 reads them. `outgoingNotices` leaves those notices out in a derivation of its
 own, which also leaves out a notice of a room the catalog says is deleted, and
 which reads no room, so that a change to the catalog, such as a new room,
