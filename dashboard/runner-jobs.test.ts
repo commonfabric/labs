@@ -574,6 +574,18 @@ describe("runner-jobs", () => {
           expect(tracker.recent().map((kind) => kind.at)).toEqual([NOW]);
         });
 
+        it("keeps no runner group from a kind whose day is over when a job of the kind that knows none leaves", () => {
+          let now = 10_000;
+          const tracker = new JobTracker(() => now);
+          tracker.take(runningNews(1, { labels: ["big"], runnerGroup: "cf-hosted" }));
+          tracker.forget();
+          now += JobTracker.recently;
+          tracker.take(jobNews(2, { labels: ["big"] }));
+          tracker.forget();
+
+          expect(tracker.recent().map((kind) => kind.runnerGroup)).toEqual([null]);
+        });
+
         it("reads the time from the clock it is given", () => {
           let now = 5_000;
           const tracker = new JobTracker(() => now);

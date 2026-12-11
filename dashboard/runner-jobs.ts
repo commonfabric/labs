@@ -349,7 +349,9 @@ export class JobTracker {
   #note(job: Pick<RecentKind, "owner" | "labels" | "runnerGroup">): void {
     const at = this.#now();
     const key = JobTracker.#kindOf(job);
-    const runnerGroup = job.runnerGroup || (this.#recent.get(key)?.runnerGroup ?? null);
+    const known = this.#recent.get(key);
+    const runnerGroup = job.runnerGroup ||
+      (known !== undefined && at - known.at < JobTracker.recently ? known.runnerGroup : null);
     this.#recent.set(key, { owner: job.owner, labels: job.labels, runnerGroup, at });
   }
 
