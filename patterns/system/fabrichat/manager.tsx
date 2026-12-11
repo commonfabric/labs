@@ -657,7 +657,7 @@ const showStartOutcome = (
   outcome: ChatRequestOutcome,
   shown?: string,
 ): void => {
-  state.listStartOutcome.send({ requestId, outcome: copyOutcome(outcome) });
+  state.listStartOutcome.send({ requestId, outcome });
   state.startRefusal.set(
     outcome.status === "refused" ? shown ?? outcome.reason : "",
   );

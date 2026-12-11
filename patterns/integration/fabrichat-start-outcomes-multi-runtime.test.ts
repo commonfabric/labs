@@ -100,9 +100,12 @@ describe("fabrichat start outcomes across sessions", () => {
     expect(
       await second.read([...VIEW, "startOutcomes", 0, "outcome", "status"]),
     ).toBe("done");
+    // The outcome is stored in the session's own list, not as a link to
+    // where `requests` holds it.
+    const listed = await second.link([...VIEW, "startOutcomes", 0]);
     expect(
       await second.link([...VIEW, "startOutcomes", 0, "outcome", "entry"]),
-    ).not.toEqual(await second.link([...VIEW, "requests", "g-1", "entry"]));
+    ).toEqual({ ...listed, path: [...listed.path, "outcome", "entry"] });
     expect(await second.read([...VIEW, "rooms", "length"])).toBe(rooms);
   });
 });
