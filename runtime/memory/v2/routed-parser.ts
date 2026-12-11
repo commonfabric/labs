@@ -24,33 +24,59 @@ export {
   ROUTED_QUEUE_LIMIT,
 };
 
-/** Maximum raw public-stage frame bytes. */
+/**
+ * Maximum raw bytes of a message the router parses itself: a control message
+ * or a whole public frame. The router's `RAW_LIMIT`.
+ */
 export const ROUTED_RAW_LIMIT = 8 * 1024 * 1024;
-/** Maximum expanded public-stage frame bytes. */
+/**
+ * Maximum expanded bytes of a message the router parses itself. The router's
+ * `EXPANDED_LIMIT`.
+ */
 export const ROUTED_EXPANDED_LIMIT = 16 * 1024 * 1024;
 /** Maximum JSON nesting in any routed input; the router's `DEPTH_LIMIT`. */
 export const ROUTED_DEPTH_LIMIT = 64;
+
+/** The byte bounds a routed message is checked against. */
+export interface RoutedBounds {
+  /** Most bytes the message may take on the wire. */
+  readonly raw: number;
+  /** Most UTF-8 bytes the message may take once expanded. */
+  readonly expanded: number;
+}
+
+/**
+ * The bounds of a message the router parses itself: a control message, a
+ * whole public frame, or a message the router composes. A streamed body,
+ * which only its endpoints read, has the larger `ROUTED_BODY_BOUNDS` of
+ * `router-protocol.ts`.
+ */
+export const ROUTED_FRAME_BOUNDS: RoutedBounds = Object.freeze({
+  raw: ROUTED_RAW_LIMIT,
+  expanded: ROUTED_EXPANDED_LIMIT,
+});
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 /**
  * Parses bounded JSON after rejecting duplicate decoded keys, lone surrogates,
- * nesting past {@link ROUTED_DEPTH_LIMIT} and more than `maxSlots` values.
- * A `null` slot cap disables value counting; other checks remain active.
- * Slots count as the router counts them: one per value, whether scalar,
- * object or array, with keys free; the root is the first. Escaped names have
- * the same duplicate-key rule.
+ * nesting past {@link ROUTED_DEPTH_LIMIT}, more than `maxSlots` values and
+ * more than `maxLength` UTF-16 code units. A `null` slot cap disables value
+ * counting; other checks remain active. Slots count as the router counts
+ * them: one per value, whether scalar, object or array, with keys free; the
+ * root is the first. Escaped names have the same duplicate-key rule.
  */
 export function parseRoutedJson(
   source: string,
   maxSlots: number | null,
+  maxLength: number = ROUTED_EXPANDED_LIMIT,
 ): unknown {
   // A caller's error, not a hostile input: it must not read as a denial.
   if (maxSlots !== null && (!Number.isSafeInteger(maxSlots) || maxSlots <= 0)) {
     throw new TypeError(`invalid routed slot cap: ${maxSlots}`);
   }
-  requireRouted(source.length <= ROUTED_EXPANDED_LIMIT);
+  requireRouted(source.length <= maxLength);
   let at = 0;
   let slots = 0;
   const whitespace = () => {
@@ -199,21 +225,25 @@ export interface RoutedFrame {
 }
 
 /**
- * Checks a text frame against `maxSlots` JSON values and compares an optional
- * binary routing hint. `maxHoldings` bounds declared holdings. Either cap
- * accepts `null` to disable its count while retaining the other checks.
+ * Checks a text frame against `maxSlots` JSON values and the expanded bound
+ * of `bounds`, and compares an optional binary routing hint. `maxHoldings`
+ * bounds declared holdings. Either cap accepts `null` to disable its count
+ * while retaining the other checks.
  */
 export function parseRoutedText(
   payload: string,
   maxSlots: number | null,
   hint?: string,
   maxHoldings: number | null = ROUTED_HOLDINGS_LIMIT,
+  bounds: RoutedBounds = ROUTED_FRAME_BOUNDS,
 ): RoutedFrame {
   requireRouted(
     payload.startsWith("fvj1:") &&
-      encoder.encode(payload).length <= ROUTED_EXPANDED_LIMIT,
+      encoder.encode(payload).length <= bounds.expanded,
   );
-  const body = routedObject(parseRoutedJson(payload.slice(5), maxSlots));
+  const body = routedObject(
+    parseRoutedJson(payload.slice(5), maxSlots, bounds.expanded),
+  );
   requireRouted(
     typeof body.type === "string" && /^[A-Za-z0-9./_:-]{1,64}$/.test(body.type),
   );
@@ -267,16 +297,17 @@ interface RoutedEnvelope {
 
 /**
  * Helper for both decoders, which checks a binary frame's `mcmp` version 2
- * header: compression negotiated, the raw bound, the hint, a minimal gzip
- * header, and a declared expansion within {@link ROUTED_EXPANDED_LIMIT} and 32
- * times the compressed size.
+ * header: compression negotiated, the raw bound of `bounds`, the hint, a
+ * minimal gzip header, and a declared expansion within the expanded bound of
+ * `bounds` and 32 times the compressed size.
  */
 function routedEnvelope(
   frame: Uint8Array,
   compression: boolean,
+  bounds: RoutedBounds,
 ): RoutedEnvelope {
   requireRouted(
-    compression && frame.length <= ROUTED_RAW_LIMIT && frame.length >= 12 &&
+    compression && frame.length <= bounds.raw && frame.length >= 12 &&
       decoder.decode(frame.subarray(0, 5)) === "mcmp\x02",
   );
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
@@ -293,21 +324,22 @@ function routedEnvelope(
       compressed[1] === 0x8b && compressed[2] === 8 && compressed[3] === 0,
   );
   requireRouted(
-    expanded <= ROUTED_EXPANDED_LIMIT && expanded <= compressed.length * 32,
+    expanded <= bounds.expanded && expanded <= compressed.length * 32,
   );
   return { expanded, hint, compressed };
 }
 
 /**
  * The UTF-8 size a compressed routed frame declares it expands to, checked as
- * its decoders check it, so a receiver can charge the expansion before it
- * spends the work and memory of decoding.
+ * its decoders check it against `bounds`, so a receiver can charge the
+ * expansion before it spends the work and memory of decoding.
  */
 export function routedDeclaredExpansion(
   frame: Uint8Array,
   compression: boolean,
+  bounds: RoutedBounds = ROUTED_FRAME_BOUNDS,
 ): number {
-  return routedEnvelope(frame, compression).expanded;
+  return routedEnvelope(frame, compression, bounds).expanded;
 }
 
 /**
@@ -315,6 +347,8 @@ export function routedDeclaredExpansion(
  * `maxSlots` is the receiver's frame cap: the toolshed's `limits.frameSlots`
  * or the SDK's cap learned from the public hello; `null` disables counting.
  * `maxHoldings` is the receiver's holdings quota, or `null` to disable it.
+ * `bounds` are the byte bounds: {@link ROUTED_FRAME_BOUNDS} for a message the
+ * router parses, the larger body bounds for a streamed body.
  * {@link decodeRoutedFrameAsync} applies the same rules with the platform's
  * gzip, several times faster for a large frame.
  */
@@ -323,12 +357,17 @@ export function decodeRoutedFrame(
   compression: boolean,
   maxSlots: number | null,
   maxHoldings: number | null = ROUTED_HOLDINGS_LIMIT,
+  bounds: RoutedBounds = ROUTED_FRAME_BOUNDS,
 ): RoutedFrame {
   if (typeof frame === "string") {
-    requireRouted(encoder.encode(frame).length <= ROUTED_RAW_LIMIT);
-    return parseRoutedText(frame, maxSlots, undefined, maxHoldings);
+    requireRouted(encoder.encode(frame).length <= bounds.raw);
+    return parseRoutedText(frame, maxSlots, undefined, maxHoldings, bounds);
   }
-  const { expanded, hint, compressed } = routedEnvelope(frame, compression);
+  const { expanded, hint, compressed } = routedEnvelope(
+    frame,
+    compression,
+    bounds,
+  );
   // fflate bounds expansion; CRC32 verifies the gzip trailer.
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -362,7 +401,13 @@ export function decodeRoutedFrame(
     trailer.getUint32(4, true) === bytes.length &&
       trailer.getUint32(0, true) === gzipCrc32(bytes),
   );
-  return parseRoutedText(decoder.decode(bytes), maxSlots, hint, maxHoldings);
+  return parseRoutedText(
+    decoder.decode(bytes),
+    maxSlots,
+    hint,
+    maxHoldings,
+    bounds,
+  );
 }
 
 /** Compressed bytes handed to the platform decoder at a time. */
@@ -382,11 +427,16 @@ export async function decodeRoutedFrameAsync(
   compression: boolean,
   maxSlots: number | null,
   maxHoldings: number | null = ROUTED_HOLDINGS_LIMIT,
+  bounds: RoutedBounds = ROUTED_FRAME_BOUNDS,
 ): Promise<RoutedFrame> {
   if (typeof frame === "string") {
-    return decodeRoutedFrame(frame, compression, maxSlots, maxHoldings);
+    return decodeRoutedFrame(frame, compression, maxSlots, maxHoldings, bounds);
   }
-  const { expanded, hint, compressed } = routedEnvelope(frame, compression);
+  const { expanded, hint, compressed } = routedEnvelope(
+    frame,
+    compression,
+    bounds,
+  );
   let offset = 0;
   const source = new ReadableStream<BufferSource>({
     pull(controller) {
@@ -423,7 +473,13 @@ export async function decodeRoutedFrameAsync(
     4,
   );
   requireRouted(total === expanded && trailer.getUint32(0, true) === total);
-  return parseRoutedText(decoder.decode(bytes), maxSlots, hint, maxHoldings);
+  return parseRoutedText(
+    decoder.decode(bytes),
+    maxSlots,
+    hint,
+    maxHoldings,
+    bounds,
+  );
 }
 
 /** Below this UTF-8 size a routed message stays text, as on the direct path. */
@@ -437,22 +493,24 @@ const fastGzip = (bytes: Uint8Array): Uint8Array =>
  * The wire form of a routed message for a peer that negotiated
  * `messageCompressionV1` and `routedCompressionV1`: the `mcmp` version 2
  * envelope (the frame's own space as the cleartext hint and one gzip member
- * from `compress`, by default {@link fastGzip}), or the text
- * itself when it is under 1 KiB, over the {@link ROUTED_EXPANDED_LIMIT}
- * expanded bound, when gzip would not make it smaller, or when the expansion
- * would pass the receiver's 32× ratio bound. `bytes` is `payload`'s UTF-8
- * encoding. The raw bound on the result is the caller's to apply. It does not
- * parse the payload: the caller has already, and knows its space.
+ * from `compress`, by default {@link fastGzip}), or the text itself when it
+ * is under 1 KiB, over `maxExpanded` (the receiver's expanded bound, by
+ * default {@link ROUTED_EXPANDED_LIMIT}), when gzip would not make it smaller,
+ * or when the expansion would pass the receiver's 32× ratio bound. `bytes` is
+ * `payload`'s UTF-8 encoding. The raw bound on the result is the caller's to
+ * apply. It does not parse the payload: the caller has already, and knows its
+ * space.
  */
 export function compressRoutedPayload(
   payload: string,
   bytes: Uint8Array,
   space: string | undefined,
   compress: (bytes: Uint8Array) => Uint8Array = fastGzip,
+  maxExpanded: number = ROUTED_EXPANDED_LIMIT,
 ): string | Uint8Array<ArrayBuffer> {
   if (
     bytes.length < ROUTED_COMPRESSION_THRESHOLD ||
-    bytes.length > ROUTED_EXPANDED_LIMIT
+    bytes.length > maxExpanded
   ) return payload;
   const gzip = compress(bytes);
   if (bytes.length > gzip.length * 32) return payload;

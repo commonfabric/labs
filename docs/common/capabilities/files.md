@@ -77,20 +77,14 @@ changes, so the space then holds the bytes under both names. The new blob's
 record is stored when the handler's transaction commits, and its bytes travel
 with the commit: the handler loads them first, and is run again once they
 arrive. The commit carries the bytes base64-encoded, beside whatever else the
-handler writes, so under the routed transport, which takes at most 4 MiB in one
-request ([routed Mode A](../../specs/memory-v2/routed-mode-a.md)), a file of
-about 3 MB can be too large to rename, and the memory client refuses the
-handler's commit, unsent.
+handler writes.
 
 ## What the store provides
 
-- How large a file uploads depends on the space's memory connection. Over a
-  direct connection, a blob's record takes at most 10 MiB in its JSON
-  encoding, which carries the bytes as base64url: a file of about 7.86 MB with
-  a short name. Over a routed connection, which takes at most 4 MiB in one
-  request, the record takes at most that: a file of about 3 MB. An upload past
-  either is refused before anything is sent, and the store's upload route
-  answers one past 10 MiB with 413.
+- A blob's record takes at most 80 MiB in its JSON encoding, which carries the
+  bytes as base64url: a file of just under 60 MiB with a short name. An upload
+  past that is refused before anything is sent, and the store's upload route
+  answers one past 80 MiB with 413.
 - An upload made while its space's connection is down waits for the
   connection, and is sent and settles once it is back. It fails instead when
   its session closes or is replaced meanwhile, or when its own write fails on

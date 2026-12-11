@@ -43,7 +43,6 @@ import { listenRoutedMemory } from "../v2/routed-listener.ts";
 import {
   decodeRoutedFrame,
   encodeRoutedFrame,
-  ROUTED_EXPANDED_LIMIT,
   ROUTED_QUEUE_LIMIT,
   ROUTED_RAW_LIMIT,
   routedFlags,
@@ -67,6 +66,9 @@ import {
   decodeRouterRequestCredit,
   encodeRouterHeader,
   isRouterRequestCredit,
+  ROUTED_BODY_BOUNDS,
+  ROUTER_BODY_BYTES,
+  ROUTER_CHUNK_BYTES,
   ROUTER_REQUEST_WINDOW,
   ROUTER_SEND_WINDOW_BYTES,
   RouterAssembler,
@@ -192,7 +194,14 @@ class FramedSocket extends EventTarget {
     }
     if (this.dataProtocol) {
       try {
-        const decoded = decodeRoutedFrame(bytes, true, FRAME_SLOTS, null);
+        // A body the router forwards unread: it has the bounds of one.
+        const decoded = decodeRoutedFrame(
+          bytes,
+          true,
+          FRAME_SLOTS,
+          null,
+          ROUTED_BODY_BOUNDS,
+        );
         const completed = Promise.withResolvers<void>();
         this.uploads.push({
           bytes: typeof bytes === "string"
@@ -1397,9 +1406,9 @@ test("routed host limits are config over defaults, and must nest", () => {
   // one message may occupy alone, which `null` leaves in force.
   assertEquals(routedHostLimits().outputBytesPerSocket, 4 * 1024 * 1024);
   assertEquals(
-    routedHostLimits({ outputBytesPerSocket: ROUTED_RAW_LIMIT })
+    routedHostLimits({ outputBytesPerSocket: ROUTER_BODY_BYTES })
       .outputBytesPerSocket,
-    ROUTED_RAW_LIMIT,
+    ROUTER_BODY_BYTES,
   );
   assertEquals(
     routedHostLimits({ outputBytesPerSocket: null }).outputBytesPerSocket,
@@ -1431,7 +1440,7 @@ test("routed host limits are config over defaults, and must nest", () => {
       // A context with no ticket to open its first space with.
       { tickets: 511 },
       // A queue bound above what one message may occupy alone.
-      { outputBytesPerSocket: ROUTED_RAW_LIMIT + 1 },
+      { outputBytesPerSocket: ROUTER_BODY_BYTES + 1 },
     ]
   ) {
     let refused = false;
@@ -1450,7 +1459,7 @@ test("routed host limits are config over defaults, and must nest", () => {
       [{ sessionsPerRouter: 20000 }, "sessionsPerRouter"],
       [{ watchesPerSession: 40961 }, "watchesPerSession"],
       [{ watchesPerContext: 2047 }, "watchesPerSession"],
-      [{ outputBytesPerSocket: ROUTED_RAW_LIMIT + 1 }, "outputBytesPerSocket"],
+      [{ outputBytesPerSocket: ROUTER_BODY_BYTES + 1 }, "outputBytesPerSocket"],
       [{ unknownLimit: 1 }, "unknownLimit"],
     ] as [Partial<RoutedHostLimits>, string][]
   ) {
@@ -3637,7 +3646,13 @@ async function routedRequestFixture(
       const backend = connect(send, ...args);
       const receive = backend.receive.bind(backend);
       disposables.use(stub(backend, "receive", async (payload) => {
-        const body = decodeRoutedFrame(payload, true, FRAME_SLOTS).body;
+        const body = decodeRoutedFrame(
+          payload,
+          true,
+          FRAME_SLOTS,
+          undefined,
+          ROUTED_BODY_BOUNDS,
+        ).body;
         if (body.type === "hello") {
           await receive(payload);
           return;
@@ -4488,16 +4503,38 @@ describe("private request credits", () => {
     }
   };
 
-  /** Hex digits, which gzip compresses about twice: inside the ratio bound. */
-  const hex = (length: number, seed: number) => {
-    const words: string[] = [];
-    for (let i = 0; i < length; i += 8) {
-      seed ^= seed << 13;
-      seed ^= seed >>> 17;
-      seed ^= seed << 5;
-      words.push((seed >>> 0).toString(16).padStart(8, "0"));
+  /**
+   * A routed compression envelope that declares `expanded` bytes, within the
+   * 32× ratio bound, and holds a gzip header and no member a decoder could
+   * read. The host charges a body's expansion from this declaration before
+   * it decodes the body, so a test can reach the expansion budget without
+   * building a body of that size.
+   */
+  const declaredEnvelope = (expanded: number): Uint8Array => {
+    const frame = new Uint8Array(11 + Math.ceil(expanded / 32));
+    frame.set(new TextEncoder().encode("mcmp\x02"));
+    new DataView(frame.buffer).setUint32(5, expanded);
+    frame.set([0x1f, 0x8b, 8, 0], 11);
+    return frame;
+  };
+
+  /** Sends `frame` as one request body, header first, within the credit. */
+  const sendBody = async (
+    socket: FramedSocket,
+    requestId: string,
+    frame: Uint8Array,
+  ) => {
+    await socket.header({
+      route: { type: "transact", requestId },
+      bytes: frame.length,
+      binary: true,
+    });
+    for (let at = 0; at < frame.length; at += ROUTER_CHUNK_BYTES) {
+      socket.deliver(
+        routerRecord(1, frame.subarray(at, at + ROUTER_CHUNK_BYTES)),
+      );
     }
-    return words.join("").slice(0, length);
+    socket.deliver(routerRecord(2));
   };
 
   it("expands a compressed body only while the expanded bodies in their turns fit the input budget", async () => {
@@ -4510,51 +4547,26 @@ describe("private request credits", () => {
         f.socket as unknown as WebSocket,
       )!;
       await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
-      const payloads = Array.from(
-        { length: 10 },
-        (_, i) =>
-          encodeMemoryBoundary({
-            type: "session.open",
-            requestId: `expanded-${i}`,
-            space: f.space.did(),
-            principal: f.principal.did(),
-            session: {},
-            padding: hex(500 * 1024, i + 1),
-          }),
-      );
-      const sizes = payloads.map((payload) =>
-        new TextEncoder().encode(payload).length
-      );
-      // The bodies that fit the budget expanded, in order.
-      let fits = 0;
-      for (let total = sizes[0]; total <= ROUTER_REQUEST_WINDOW;) {
-        total += sizes[++fits] ?? Infinity;
-      }
-      expect(fits).toBe(8);
-      let sent = 0;
-      for (const payload of payloads) {
-        const frame = encodeRoutedFrame(payload, FRAME_SLOTS);
-        assert(frame instanceof Uint8Array);
-        sent += frame.length;
-        f.socket.receive(frame);
-      }
-      // All ten fit the credit as sent.
-      expect(sent).toBeLessThan(ROUTER_REQUEST_WINDOW);
-      for (let i = 0; i < 1000 && f.handled.length < fits; i++) {
+      const first = f.request("first");
+      const firstBytes = new TextEncoder().encode(first).length;
+      f.socket.receive(first);
+      for (let i = 0; i < 1000 && f.handled.length < 1; i++) {
         await new Promise((resolve) => setTimeout(resolve, 1));
       }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(f.handled.length).toBe(fits);
-      expect(state.expandedBytes).toBe(
-        sizes.slice(0, fits).reduce((a, b) => a + b),
+      expect(f.handled).toEqual(["first"]);
+      expect(state.expandedBytes).toBe(firstBytes);
+      // The second fits the credit as sent, but not the expansion budget
+      // beside the first, whose turn holds its share.
+      const second = declaredEnvelope(
+        ROUTED_BODY_BOUNDS.expanded - firstBytes + 1,
       );
-      expect(state.pendingBytes).toBe(sent);
-      release.resolve();
-      await state.settled;
-      expect(f.handled.length).toBe(10);
-      expect(state.expandedBytes).toBe(0);
-      expect(state.pendingBytes).toBe(0);
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      expect(firstBytes + second.length).toBeLessThan(ROUTER_REQUEST_WINDOW);
+      await sendBody(f.socket, "second", second);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // It waits, undecoded, for room in the budget.
+      expect(f.handled).toEqual(["first"]);
+      expect(state.expandedBytes).toBe(firstBytes);
+      expect(state.pendingBytes).toBe(firstBytes + second.length);
       expect(f.socket.readyState).toBe(WebSocket.OPEN);
     } finally {
       release.resolve();
@@ -4565,20 +4577,10 @@ describe("private request credits", () => {
   it("refuses a compressed body that alone expands past the input budget", async () => {
     const f = await routedRequestFixture("credit-expanded-over", () => {});
     try {
-      const frame = encodeRoutedFrame(
-        encodeMemoryBoundary({
-          type: "session.open",
-          requestId: "over",
-          space: f.space.did(),
-          principal: f.principal.did(),
-          session: {},
-          padding: hex(ROUTER_REQUEST_WINDOW, 7),
-        }),
-        FRAME_SLOTS,
-      );
-      assert(frame instanceof Uint8Array);
+      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      const frame = declaredEnvelope(ROUTED_BODY_BOUNDS.expanded + 1);
       expect(frame.length).toBeLessThan(ROUTER_REQUEST_WINDOW);
-      f.socket.receive(frame);
+      await sendBody(f.socket, "over", frame);
       await closes(f.socket);
       expect(f.handled).toEqual([]);
       expect(f.link.readyState).toBe(WebSocket.OPEN);
@@ -4660,11 +4662,11 @@ describe("private request credits", () => {
       )!;
       const body = {
         ...decodeRoutedFrame(f.request("first"), true, FRAME_SLOTS).body,
-        padding: "x".repeat(3 * 1024 * 1024),
+        padding: "x".repeat(ROUTER_REQUEST_WINDOW - 1024 * 1024),
       };
       f.socket.receive(encodeMemoryBoundary(body));
       await entered.promise;
-      // A router that ignores its credit: two more MiB pass the 4 MiB budget.
+      // A router that ignores its credit: two more MiB pass the budget.
       f.socket.deliver(encodeRouterHeader({
         route: { type: "transact", requestId: "over" },
         bytes: 2 * 1024 * 1024,
@@ -5705,22 +5707,22 @@ describe("routed close diagnostics", () => {
         const socket = await f.dataSocket(await f.issueTicket());
         await socket.take();
         assert(send);
-        // A message is refused alone only past the 8 MiB ceiling; behind
+        // A message is refused alone only past the 64 MiB ceiling; behind
         // retained output the 4 MiB queue bound applies.
         const limitBytes = classification === "single-message"
-          ? ROUTED_RAW_LIMIT
+          ? ROUTER_BODY_BYTES
           : ROUTED_QUEUE_LIMIT;
         const secret = "private-output-payload";
         const message: ServerMessage = {
           type: "response",
           requestId: "diagnostic-request",
           ok: secret + "é".repeat(
-            classification === "single-message" ? ROUTED_RAW_LIMIT / 2 : 8,
+            classification === "single-message" ? ROUTER_BODY_BYTES / 2 : 8,
           ),
         };
         const encoded = encodeMemoryBoundary(message);
         const frameBytes = new TextEncoder().encode(encoded).length;
-        expect(frameBytes > ROUTED_RAW_LIMIT).toBe(
+        expect(frameBytes > ROUTER_BODY_BYTES).toBe(
           classification === "single-message",
         );
         const bufferedBytes = classification === "single-message"
@@ -5827,7 +5829,7 @@ describe("routed close diagnostics", () => {
     };
   }
 
-  it("delivers a lone 5 MiB response as records and refuses one over 8 MiB as a single message", async () => {
+  it("delivers a lone 5 MiB response as records and refuses one over 64 MiB as a single message", async () => {
     const o = await outputFixture("output-lone-large");
     try {
       // Nothing is queued on the socket, so the response is admitted past
@@ -5842,9 +5844,9 @@ describe("routed close diagnostics", () => {
         message,
       );
       expect(o.socket.readyState).toBe(WebSocket.OPEN);
-      // The 8 MiB ceiling is the router's and the SDK's frame limit: no
+      // The 64 MiB ceiling is the largest body the router forwards: no
       // message past it is sent, queued or alone.
-      const oversized = o.response(ROUTED_RAW_LIMIT);
+      const oversized = o.response(ROUTER_BODY_BYTES);
       expect(() => o.send(oversized)).toThrow("Routed memory output limit");
       await o.socket.closed.promise;
       o.f.host.close();
@@ -5854,7 +5856,7 @@ describe("routed close diagnostics", () => {
         frameBytes: new TextEncoder().encode(encodeMemoryBoundary(oversized))
           .length,
         bufferedBytes: 0,
-        limitBytes: ROUTED_RAW_LIMIT,
+        limitBytes: ROUTER_BODY_BYTES,
         classification: "single-message",
       });
     } finally {
@@ -5887,11 +5889,11 @@ describe("routed close diagnostics", () => {
     },
   } as ServerMessage);
 
-  it("splits a sync only past what one message may take: 16 MiB compressed, 8 MiB as text", async () => {
+  it("splits a sync only past what one message may take: 256 MiB compressed, 64 MiB as text", async () => {
     for (
       const [name, whole, options] of [
-        ["compressed", ROUTED_EXPANDED_LIMIT, {}],
-        ["text", ROUTED_RAW_LIMIT, {
+        ["compressed", ROUTED_BODY_BOUNDS.expanded, {}],
+        ["text", ROUTED_BODY_BOUNDS.raw, {
           negotiatedFlags: { messageCompressionV1: false },
         }],
       ] as const
@@ -6019,7 +6021,7 @@ describe("routed close diagnostics", () => {
     }
   });
 
-  it("admits queued output of any size under a null bound and still refuses one message over 8 MiB", async () => {
+  it("admits queued output of any size under a null bound and still refuses one message over 64 MiB", async () => {
     const o = await outputFixture("output-null-bound", {
       outputBytesPerSocket: null,
     });
@@ -6029,13 +6031,13 @@ describe("routed close diagnostics", () => {
       o.send(message);
       expect(await o.socket.take()).toBe(encodeMemoryBoundary(message));
       expect(o.socket.readyState).toBe(WebSocket.OPEN);
-      expect(() => o.send(o.response(ROUTED_RAW_LIMIT))).toThrow(
+      expect(() => o.send(o.response(ROUTER_BODY_BYTES))).toThrow(
         "Routed memory output limit",
       );
       await o.socket.closed.promise;
       o.f.host.close();
       expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
-        limitBytes: ROUTED_RAW_LIMIT,
+        limitBytes: ROUTER_BODY_BYTES,
         classification: "single-message",
       });
     } finally {
@@ -6404,7 +6406,16 @@ describe("routed close diagnostics", () => {
     ] as const
   ) {
     it(`audits \`${reason}\` once without payload or error text`, async () => {
-      const f = await fixture(`close-${reason}`);
+      // For `data-queue-limit`, a request whose turn holds its credit.
+      const held = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const routed = reason === "data-queue-limit"
+        ? await routedRequestFixture(`close-${reason}`, async () => {
+          entered.resolve();
+          await held.promise;
+        })
+        : undefined;
+      const f = routed ?? await fixture(`close-${reason}`);
       const lines: string[] = [];
       using _info = stub(console, "info", (line: unknown) => {
         lines.push(String(line));
@@ -6422,16 +6433,22 @@ describe("routed close diagnostics", () => {
             );
             f.host.close();
             break;
-          case "data-queue-limit":
+          case "data-queue-limit": {
+            // A header past the credit the held request leaves.
+            const request = routed!.request("held");
+            f.socket.receive(request);
+            await entered.promise;
             f.socket.deliver(
               encodeRouterHeader({
                 route: { type: "transact", requestId: "overflow" },
-                bytes: 4 * 1024 * 1024 + 1,
+                bytes: ROUTER_REQUEST_WINDOW -
+                  new TextEncoder().encode(request).length + 1,
                 binary: false,
                 requestOrdinal: ++f.socket.requestOrdinal,
               }),
             );
             break;
+          }
           case "data-protocol":
             f.socket.receive(secret);
             break;
@@ -6481,6 +6498,7 @@ describe("routed close diagnostics", () => {
         expect(closed[0].reason).toBe(reason);
         expect(lines.join("\n")).not.toContain(secret);
       } finally {
+        held.resolve();
         await f.close();
       }
     });

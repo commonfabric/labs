@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 
-import { ROUTED_QUEUE_LIMIT, ROUTED_RAW_LIMIT } from "../v2/routed-parser.ts";
+import { ROUTED_RAW_LIMIT } from "../v2/routed-parser.ts";
 import {
   decodeRouterHeader,
   decodeRouterRecord,
@@ -9,6 +9,7 @@ import {
   encodeRouterRequestCredit,
   isRouterControl,
   isRouterRequestCredit,
+  ROUTER_BODY_BYTES,
   ROUTER_CHUNK_BYTES,
   ROUTER_CHUNK_COUNT,
   ROUTER_HELLO_FRAME_SLOTS_POLICY,
@@ -162,8 +163,9 @@ describe("router-protocol", () => {
     // The infra router's `tests/protocol.rs` decodes the same vector.
     expect([...encodeRouterRequestCredit(0x010203)])
       .toEqual([109, 114, 105, 2, 0, 1, 2, 3]);
-    // The window is the host's whole input budget.
-    expect(ROUTER_REQUEST_WINDOW).toBe(ROUTED_QUEUE_LIMIT);
+    // The window is the host's whole input budget: room for one body of the
+    // largest size.
+    expect(ROUTER_REQUEST_WINDOW).toBe(ROUTER_BODY_BYTES);
     for (const bytes of [1, ROUTER_REQUEST_WINDOW]) {
       expect(decodeRouterRequestCredit(encodeRouterRequestCredit(bytes)))
         .toBe(bytes);
@@ -507,7 +509,7 @@ describe("router-protocol", () => {
     expect(errors).toHaveLength(0);
   });
 
-  it("admits a lone body up to the raw limit under any queue bound and never one past it", () => {
+  it("admits a lone body up to the body bound under any queue bound and never one past it", () => {
     for (const limit of [5, null]) {
       const errors: Error[] = [];
       const sender = new RouterSender(
@@ -515,9 +517,9 @@ describe("router-protocol", () => {
         (error) => errors.push(error),
         limit,
       );
-      // Alone, a body is bounded only by what the router and SDK accept.
-      sender.send(route, new Uint8Array(ROUTED_RAW_LIMIT));
-      expect(sender.bufferedBytes).toBe(ROUTED_RAW_LIMIT);
+      // Alone, a body is bounded only by what the router forwards.
+      sender.send(route, new Uint8Array(ROUTER_BODY_BYTES));
+      expect(sender.bufferedBytes).toBe(ROUTER_BODY_BYTES);
       // Behind it, the queue bound applies when enabled.
       if (limit === null) sender.send(route, "x");
       else expect(() => sender.send(route, "x")).toThrow();
@@ -526,7 +528,22 @@ describe("router-protocol", () => {
         (error) => errors.push(error),
         limit,
       );
-      expect(() => fresh.send(route, new Uint8Array(ROUTED_RAW_LIMIT + 1)))
+      expect(() => fresh.send(route, new Uint8Array(ROUTER_BODY_BYTES + 1)))
+        .toThrow();
+    }
+  });
+
+  it("bounds a header's declared bytes by the body bound, which its records cover", () => {
+    // The largest body fits the records a body may take.
+    expect(ROUTER_CHUNK_COUNT * ROUTER_CHUNK_BYTES).toBe(ROUTER_BODY_BYTES);
+    for (const bytes of [1, ROUTER_BODY_BYTES]) {
+      expect(
+        decodeRouterHeader(encodeRouterHeader({ route, bytes, binary: true }))
+          .bytes,
+      ).toBe(bytes);
+    }
+    for (const bytes of [0, ROUTER_BODY_BYTES + 1]) {
+      expect(() => encodeRouterHeader({ route, bytes, binary: true }))
         .toThrow();
     }
   });

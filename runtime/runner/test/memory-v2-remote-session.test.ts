@@ -14,6 +14,7 @@ import {
   encodeRoutedFrame,
 } from "@commonfabric/memory/v2/routed-parser";
 import {
+  ROUTER_BODY_BYTES,
   ROUTER_CHUNK_BYTES,
   RouterAssembler,
 } from "@commonfabric/memory/v2/router-protocol";
@@ -1585,6 +1586,48 @@ describe("WebSocketTransport failure signaling", () => {
           ),
         ).rejects.toThrow("Router socket output limit");
         expect(socket().readyState).toBe(DrivableWebSocket.CLOSED);
+      } finally {
+        await transport.close();
+      }
+    });
+  });
+
+  it("streams a body past what the router parses itself, and refuses one past the body bound unsent", async () => {
+    const space = (await Identity.fromPassphrase("streaming-body-bound"))
+      .did();
+    await withTransport(async (transport, socket) => {
+      try {
+        const opening = transport.send('fvj1:{"type":"hello"}');
+        socket().openConnection();
+        await opening;
+        transport.setRoutedMessagesEnabled(true, 1);
+        await socket().whenSent(2);
+        const transact = (bytes: number) =>
+          `fvj1:${
+            JSON.stringify({
+              type: "transact",
+              requestId: "r",
+              space,
+              sessionId: "s",
+              value: "x".repeat(bytes),
+            })
+          }`;
+        // Past the 8 MiB of a message the router parses, the router forwards
+        // a body unread.
+        const large = transact(9 * 1024 * 1024);
+        await transport.send(large);
+        const receiver = new RouterAssembler();
+        let result;
+        for (const record of socket().sent.slice(2)) {
+          result = receiver.receive(record as Uint8Array);
+        }
+        expect(result?.payload).toBe(large);
+        // A body past the bound is refused before a record of it is written.
+        const written = socket().sent.length;
+        await expect(transport.send(transact(ROUTER_BODY_BYTES))).rejects
+          .toThrow("A routed message takes at most");
+        expect(socket().sent).toHaveLength(written);
+        expect(socket().readyState).toBe(DrivableWebSocket.OPEN);
       } finally {
         await transport.close();
       }
