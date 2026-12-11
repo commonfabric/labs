@@ -9727,6 +9727,19 @@ export class SpaceServer implements TransactionSealDestination {
     const settledStart = performance.now();
     await closing.settled();
     timing.time(settledStart, "executor", "wave", "settled");
+    // The stream entries whose `needs-attention` notice this wave carried,
+    // taken before the reconciliation forgets them.
+    const noticedEntries = new Set<string>();
+    for (const [eventId, pending] of this.#pendingAttentionNotices) {
+      if (pending.wave !== closing) continue;
+      noticedEntries.add(
+        runEventKey({
+          sidecarId: pending.sidecarId,
+          seq: pending.seq,
+          eventId,
+        }),
+      );
+    }
     this.#reconcileDeliveryWritesAfterWave(closing);
     // A normal handler consequence clears `deliveryDeferral` in the same
     // accepted contribution that marks the entry. Retire the lease-local
@@ -9821,7 +9834,17 @@ export class SpaceServer implements TransactionSealDestination {
     // `needs-attention` notice is not such a run: its write failure holds
     // the event already, until a later input.
     for (const { eventId, streamEntry } of outcome.isolatedRejections) {
-      if (this.#attentionSealWriteBlocked.has(eventId)) continue;
+      if (
+        noticedEntries.has(
+          runEventKey({
+            sidecarId: streamEntry.sidecarId,
+            seq: streamEntry.seq,
+            eventId,
+          }),
+        )
+      ) {
+        continue;
+      }
       const entry = this.#storedStreamEntry(
         streamEntry.sidecarId,
         eventId,
