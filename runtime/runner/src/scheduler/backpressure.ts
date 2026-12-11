@@ -230,11 +230,11 @@ export class EventDroppedError extends Error {
  * Terminal failure raised when a client event handler's commit is refused in a
  * way re-running cannot change, and the write is dropped: a non-stale-basis
  * rejection (an authorization denial, a malformed store operation, a transport
- * failure), a permanent precondition failure, or a terminal refusal of the
- * committed data itself (`isTerminalRejection()`, such as a value the boundary
- * codec cannot encode). Surfaced through the scheduler error channel, so a
- * send made from inside a handler, which has no commit callback to settle, is
- * still an error somebody sees.
+ * failure), a permanent precondition failure, or the boundary codec's refusal
+ * of a value the committed data holds (`UnencodableValueError`, the one
+ * terminal rejection reported here). Surfaced through the scheduler error
+ * channel, so a send made from inside a handler, which has no commit callback
+ * to settle, is still an error somebody sees.
  */
 export class EventCommitRefusedError extends Error {
   readonly rejection: "non-retryable" | "permanent" | "terminal";

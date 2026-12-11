@@ -130,20 +130,21 @@ The event-handler commit path classifies each commit result and acts on it
 - **`retries: false` opt-out** — dropped without retry as well; see below.
 
 With server execution off, a client event's write dropped by a permanent
-rejection, by a non-stale-basis one, or by a terminal one (the terminal arm,
-for every `isTerminalRejection()` class: a row-label or CFC verdict, a value
-the boundary codec cannot encode, a commit too large to send, or a read basis
-on a speculative overlay layer) is also surfaced through the scheduler error
-channel, as an `EventCommitRefusedError` carrying the rejection as its `cause`
-and its class as `rejection`: a send made from inside a handler has no commit
-callback, so the log would otherwise be its only trace. Three such drops are not
-reported, because none loses a write: a handler's own `tx.abort()`, a
-`receipt-exists` precondition (the same invocation already committed), and an
-`origin-committed` refusal of a follow-up whose origin runs again and sends its
-own. A stale-basis rejection of an event sent with `retries: false`, which
-gives up rather than entering the window, falls outside this report. A CFC
-refusal is also reported through `reportDroppedCfcRejectedWrite`, as described
-below.
+rejection, by a non-stale-basis one, or by the boundary codec's refusal of a
+value it holds (`UnencodableValueError`, which takes the terminal arm) is also
+surfaced through the scheduler error channel, as an `EventCommitRefusedError`
+carrying the rejection as its `cause` and its class as `rejection`: a send made
+from inside a handler has no commit callback, so the log would otherwise be its
+only trace. Three such drops are not reported, because none loses a write: a
+handler's own `tx.abort()`, a `receipt-exists` precondition (the same invocation
+already committed), and an `origin-committed` refusal of a follow-up whose
+origin runs again and sends its own. Two drops fall outside this report: a
+stale-basis rejection of an event sent with `retries: false`, which gives up
+rather than entering the window, and every other terminal refusal of the
+committed data (a row-label or CFC verdict, a commit too large to send, or a
+read basis on a speculative overlay layer), which the telemetry marker records
+as `terminal: "rule"`, and which for a CFC refusal is reported through
+`reportDroppedCfcRejectedWrite` instead, as described below.
 With server execution on, a client event is the echo of the server's run, which
 reports its own outcome.
 
@@ -242,9 +243,9 @@ The `scheduler.event.commit` telemetry marker carries the new state:
 refusal of the committed data) when a commit reaches a terminal outcome.
 A non-converging write also logs `commit-convergence-failed` and is delivered to
 registered `scheduler.onError` handlers as a `CommitConvergenceError`. A client
-event's write dropped by a permanent, non-stale-basis or terminal rejection,
-with server execution off, is delivered to them as an `EventCommitRefusedError`,
-under the exceptions the model above names.
+event's write dropped by a permanent or non-stale-basis rejection, or by the
+boundary codec's refusal, with server execution off, is delivered to them as an
+`EventCommitRefusedError`, under the exceptions the model above names.
 
 ## The reactive-action path
 
