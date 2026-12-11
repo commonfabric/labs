@@ -266,10 +266,21 @@ declares one only where the author asks.
   classes and the aggregate is monotone (a count, a sum of values that are
   not negative, a minimum, or a maximum), the viewer's window is found by
   walking each readable class's index in order and stopping when no group
-  not yet seen can enter the window. Its work is bounded by the window and
-  the classes and not by the number of groups, and it is exact. For an
-  aggregate that is not monotone the totals are combined over all groups,
-  and VIEW-11 names the query in the plan's interface.
+  not yet seen can enter the window. The walk is exact. Its work depends
+  on the data: where the classes rank the groups alike it is proportional
+  to the window and the number of classes, and where they rank them in
+  opposite orders it can reach every group. The walk therefore has a
+  budget, a stated multiple of the window per class. A walk that spends
+  it stops, and the engine keeps the combined total per group for that set
+  of readable classes as a derived relation with an index in the window's
+  order. Building it reads every group once. It is then maintained with
+  the partials, shared by every viewer who reads the same set of classes,
+  held by demand, and dropped when no viewer reads it. Reads after the
+  build are proportional to the window. VIEW-11 names such a query in the
+  plan's interface as one whose first read for a set of classes may read
+  every group, and the build is counted and reported. For an aggregate
+  that is not monotone the totals are combined over all groups, and
+  VIEW-11 names the query in the plan's interface.
 
 ### A view's inputs
 
@@ -801,9 +812,14 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   pending result writes nothing to the store. A reason whose label the
   viewer may not read arrives as refused with no message.
 - **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000
-  groups whose contributors are of two classes reads a number of derived
-  rows proportional to 50 for a count, on a first read and for a new viewer
-  class. A group gains one contributor of lower integrity and loses it
+  groups whose contributors are of two classes that rank the groups alike
+  reads a number of derived rows proportional to 50 for a count, on a
+  first read and for a new viewer class. Where one class contributes `i`
+  to group `i` and the other 10,000 less `i`, and one group in the middle
+  has the highest total, the result is exact, the walk stops at its
+  budget, the first read for that set of classes builds the combined
+  relation once and reports it, and every later read by any viewer of
+  that set is proportional to 50. A group gains one contributor of lower integrity and loses it
   again, and its integrity equals what recomputation gives. A write to a
   relation that a filter looks up changes the outer rows it affects and
   scans no relation. A latest-state rule whose handler reads a field it
