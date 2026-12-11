@@ -686,9 +686,9 @@ the read. `Runtime.settled()` in `runtime/runner/src/runtime.ts` loops
 wait on every in-flight async built-in or, with none, on the throttle and
 debounce windows holding back an observed re-run. It returns from the round in
 which nothing is left to track or held — so the last thing it awaits is the
-storage sync — or, holding something still, once `maxRounds` rounds have run. Applying what
-a sync delivered schedules reactive work, so the graph looks as though it could
-be dirty when `settled()` returns.
+storage sync — or, holding something still, once `maxRounds` rounds have run.
+Applying what a sync delivered schedules reactive work, so the graph looks as
+though it could be dirty when `settled()` returns.
 
 It cannot matter, because of what the read itself does. `Cell.pull()`
 subscribes an effect that reads the cell, awaits `scheduler.idle()`, drives the
