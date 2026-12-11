@@ -384,6 +384,21 @@ describe("setsrc revision pin", () => {
     }
   });
 
+  it("refuses an id that is not a string, which the form's pattern would read as one, and leaves the log readable by another runtime", async () => {
+    const piece = await pieces.create(named("P"), { input: {} });
+    const before = await state(piece);
+    // A JavaScript caller, past the type checker.
+    for (const id of [123, true, ["cfs-1"]] as unknown as string[]) {
+      expect(isCallerSourceRevisionId(id)).toBe(false);
+      await expect(piece.setPattern(named("Q"), { revisionId: id }))
+        .rejects.toThrow("A source revision id is");
+    }
+
+    const reader = await otherWriter(piece);
+    expect(getPieceSourceRevisions(reader.getCell()).at(-1)?.revisionId)
+      .toBe(before.revisionId);
+  });
+
   it("leaves a piece's pattern where it was when the pin refuses", async () => {
     const piece = await pieces.create(named("P"), { input: {} });
     const before = getPatternIdentityRef(piece.getCell());

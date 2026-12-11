@@ -475,11 +475,14 @@ export class PieceSourceRevisionExistsError extends PieceSourceChangedError {
 const CALLER_SOURCE_REVISION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /**
- * Whether `id` has the form a caller may choose a source revision id in
- * ({@link PatternUpdateOptions.revisionId}).
+ * Whether `id` is a string in the form a caller may choose a source revision
+ * id in ({@link PatternUpdateOptions.revisionId}). The type is checked first:
+ * the pattern would read `123` as its text, and the number is what the log
+ * would store, which no reader of the log accepts.
  */
-export function isCallerSourceRevisionId(id: string): boolean {
-  return CALLER_SOURCE_REVISION_ID.test(id) && id !== "none";
+export function isCallerSourceRevisionId(id: unknown): id is string {
+  return typeof id === "string" && CALLER_SOURCE_REVISION_ID.test(id) &&
+    id !== "none";
 }
 
 /** {@link isCallerSourceRevisionId}'s rule, in words for a refusal. */
