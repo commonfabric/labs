@@ -10,6 +10,10 @@ import {
   cfcObservationFitsCeiling,
   joinCfcObservedConfidentiality,
 } from "../../../runner/src/cfc/observation.ts";
+import {
+  buildCfcTrustConfig,
+  createTrustResolver,
+} from "../../../runner/src/cfc/trust.ts";
 import kernel from "./kernel.json" with { type: "json" };
 import writerFit from "./writer-fit.json" with { type: "json" };
 
@@ -17,11 +21,27 @@ type Atom =
   | { user: string }
   | { displayable_to_user: string }
   | { expires: number }
-  | { ttl: number };
+  | { ttl: number }
+  | {
+    runtime: {
+      environment: {
+        kind: string;
+        device_id?: string;
+        app_id?: string;
+        image_hash?: string;
+        platform?: string;
+        tee?: string;
+        provider?: string;
+        operator?: string;
+        attestation?: string;
+      };
+    };
+  };
 type IntegrityPattern =
   | { policy_certified: { policy_id?: string; enforcer?: Atom } }
   | { authored_by: { sender?: string; message_id?: string } }
   | { runtime_image: { image_hash: string } }
+  | { concept: { uri: string } }
   | {
     external_ingest: {
       channel?: string;
@@ -55,6 +75,19 @@ function atom(value: Atom): CfcAtom {
   if ("expires" in value) {
     return { type: CFC_ATOM_TYPE.Expires, timestamp: value.expires };
   }
+  if ("runtime" in value) {
+    const { device_id, app_id, image_hash, ...environment } =
+      value.runtime.environment;
+    return {
+      type: `${atomBase}Runtime`,
+      environment: {
+        ...environment,
+        ...(device_id === undefined ? {} : { deviceId: device_id }),
+        ...(app_id === undefined ? {} : { appId: app_id }),
+        ...(image_hash === undefined ? {} : { imageHash: image_hash }),
+      },
+    };
+  }
   return { type: `${atomBase}TTL`, seconds: value.ttl };
 }
 
@@ -81,6 +114,9 @@ function integrityAtom(value: IntegrityPattern): CfcAtom {
       type: `${atomBase}RuntimeImage`,
       imageHash: value.runtime_image.image_hash,
     };
+  }
+  if ("concept" in value) {
+    return { type: CFC_ATOM_TYPE.Concept, uri: value.concept.uri };
   }
   const { pinned_source, received_at, value_digest, ...fields } =
     value.external_ingest;
@@ -167,10 +203,26 @@ describe("Shared flat label join vectors", () => {
 describe("Shared integrity floor vectors", () => {
   for (const vector of kernel.integrityFloors) {
     it(vector.name, () => {
+      const actingPrincipal = "did:key:alice";
+      const verifier = "did:key:auditor";
+      const statements = (vector.derivations ?? []).map((derivation) => ({
+        concrete: integrityAtom(derivation.witness),
+        implements: derivation.conclusion.concept,
+        verifier,
+      }));
+      const trustResolver = createTrustResolver(buildCfcTrustConfig({
+        statements,
+        delegations: [{
+          delegator: actingPrincipal,
+          verifier,
+          concepts: statements.map((statement) => statement.implements),
+        }],
+      }));
       expect(
         cfcIntegritySatisfiesFloor(
           (labels[vector.label].integrity ?? []).map(integrityAtom),
           vector.required.map(integrityAtom),
+          { trustResolver, actingPrincipal },
         ),
       ).toBe(vector.allowed);
     });

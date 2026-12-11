@@ -80,6 +80,24 @@
         }
       ]
     },
+    "runtimeEnforcedCertification": {
+      "integrity": [
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": {
+              "runtime": {
+                "environment": {
+                  "kind": "server",
+                  "operator": "did:key:operator",
+                  "image_hash": "sha256:runtime-image"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "unenforcedCertification": {
       "integrity": [{ "policy_certified": { "policy_id": "p1" } }]
     },
@@ -363,6 +381,7 @@
     {
       "name": "matches a channel receipt by its digest",
       "label": "registryEvidence",
+      "valueDigest": "sha256:channel-value",
       "required": [
         {
           "external_ingest": {
@@ -376,6 +395,7 @@
     {
       "name": "matches a fetch receipt by its pin and digest",
       "label": "registryEvidence",
+      "valueDigest": "sha256:fetch-value",
       "required": [
         {
           "external_ingest": {
@@ -393,12 +413,108 @@
     {
       "name": "refuses a receipt for different bytes",
       "label": "registryEvidence",
+      "valueDigest": "sha256:fetch-value",
       "required": [
         {
           "external_ingest": {
             "kind": "fetch",
             "value_digest": "sha256:other-value"
           }
+        }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "matches a certification enforced by the named runtime",
+      "label": "runtimeEnforcedCertification",
+      "required": [
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": {
+              "runtime": {
+                "environment": {
+                  "kind": "server",
+                  "operator": "did:key:operator",
+                  "image_hash": "sha256:runtime-image"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "refuses a certification enforced by a different runtime",
+      "label": "runtimeEnforcedCertification",
+      "required": [
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": {
+              "runtime": {
+                "environment": {
+                  "kind": "server",
+                  "operator": "did:key:operator",
+                  "image_hash": "sha256:other-image"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "refuses a concept without a verified derivation",
+      "label": "registryEvidence",
+      "valueDigest": "sha256:channel-value",
+      "required": [
+        { "concept": { "uri": "https://example.test/concepts/source" } }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "accepts a concept derived from an exact carried receipt",
+      "label": "registryEvidence",
+      "valueDigest": "sha256:channel-value",
+      "required": [
+        { "concept": { "uri": "https://example.test/concepts/source" } }
+      ],
+      "derivations": [
+        {
+          "witness": {
+            "external_ingest": {
+              "channel": "inbox",
+              "audience": "did:key:alice",
+              "received_at": "2026-12-10T12:00:00Z",
+              "value_digest": "sha256:channel-value"
+            }
+          },
+          "conclusion": { "concept": "https://example.test/concepts/source" }
+        }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "refuses a concept derived from a receipt for different bytes",
+      "label": "registryEvidence",
+      "valueDigest": "sha256:channel-value",
+      "required": [
+        { "concept": { "uri": "https://example.test/concepts/source" } }
+      ],
+      "derivations": [
+        {
+          "witness": {
+            "external_ingest": {
+              "channel": "inbox",
+              "audience": "did:key:alice",
+              "received_at": "2026-12-10T12:00:00Z",
+              "value_digest": "sha256:other-value"
+            }
+          },
+          "conclusion": { "concept": "https://example.test/concepts/source" }
         }
       ],
       "allowed": false
@@ -522,62 +638,6 @@
       "required": [
         { "policy_certified": { "policy_id": "p1" } },
         { "authored_by": { "sender": "did:key:alice", "message_id": "m1" } }
-      ],
-      "allowed": false
-    },
-    {
-      "name": "refuses a concept without a verified derivation",
-      "label": "registryEvidence",
-      "facts": [],
-      "now": 30,
-      "required": [
-        { "concept": { "uri": "https://example.test/concepts/source" } }
-      ],
-      "allowed": false
-    },
-    {
-      "name": "accepts a concept derived from an exact carried receipt",
-      "label": "registryEvidence",
-      "facts": [],
-      "now": 30,
-      "required": [
-        { "concept": { "uri": "https://example.test/concepts/source" } }
-      ],
-      "derivations": [
-        {
-          "witness": {
-            "external_ingest": {
-              "channel": "inbox",
-              "audience": "did:key:alice",
-              "received_at": "2026-12-10T12:00:00Z",
-              "value_digest": "sha256:channel-value"
-            }
-          },
-          "conclusion": { "concept": "https://example.test/concepts/source" }
-        }
-      ],
-      "allowed": true
-    },
-    {
-      "name": "refuses a concept derived from a receipt for different bytes",
-      "label": "registryEvidence",
-      "facts": [],
-      "now": 30,
-      "required": [
-        { "concept": { "uri": "https://example.test/concepts/source" } }
-      ],
-      "derivations": [
-        {
-          "witness": {
-            "external_ingest": {
-              "channel": "inbox",
-              "audience": "did:key:alice",
-              "received_at": "2026-12-10T12:00:00Z",
-              "value_digest": "sha256:other-value"
-            }
-          },
-          "conclusion": { "concept": "https://example.test/concepts/source" }
-        }
       ],
       "allowed": false
     },

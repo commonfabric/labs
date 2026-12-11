@@ -2,11 +2,10 @@
 
 use serde::Deserialize;
 
-use crate::decisions::verify_required_integrity_coherent;
 use crate::{Atom, ExternalIngest, IngestKind, IntegrityAtom};
 
 /// An integrity requirement after the caller has resolved any policy variables.
-/// A missing field accepts any value of that field.
+/// A missing field imposes no pattern constraint on that field.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntegrityPattern {
@@ -58,26 +57,43 @@ pub struct IntegrityDerivation {
     pub conclusion: DerivedIntegrity,
 }
 
-/// Precomputed derivations verified for this operation and its acting
-/// principal. The caller supplies closure results from the current snapshots.
+/// Verified operation context for floor matching.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IntegrityMatchEnv<'a> {
+    /// Closure results for the acting principal from the current snapshots.
     pub derivations: &'a [IntegrityDerivation],
+    /// Digest verified for the current value by the caller.
+    pub value_digest: Option<&'a str>,
 }
 
 impl IntegrityMatchEnv<'_> {
-    pub(crate) fn matches(&self, pattern: &IntegrityPattern, witness: &IntegrityAtom) -> bool {
+    fn matches(&self, pattern: &IntegrityPattern, witness: &IntegrityAtom) -> bool {
+        if !self.is_bound_to_value(witness) {
+            return false;
+        }
         pattern.matches(witness)
             || self.derivations.iter().any(|derivation| {
                 derivation.witness == *witness
                     && match (&derivation.conclusion, pattern) {
-                        (DerivedIntegrity::Atom(atom), _) => pattern.matches(atom),
+                        (DerivedIntegrity::Atom(atom), _) => {
+                            self.is_bound_to_value(atom) && pattern.matches(atom)
+                        }
                         (DerivedIntegrity::Concept(actual), IntegrityPattern::Concept { uri }) => {
                             !uri.is_empty() && actual == uri
                         }
                         (DerivedIntegrity::Concept(_), _) => false,
                     }
             })
+    }
+
+    fn is_bound_to_value(&self, atom: &IntegrityAtom) -> bool {
+        match atom {
+            IntegrityAtom::ExternalIngest(
+                ExternalIngest::Channel { value_digest, .. }
+                | ExternalIngest::Fetch { value_digest, .. },
+            ) => !value_digest.is_empty() && self.value_digest == Some(value_digest.as_str()),
+            _ => true,
+        }
     }
 }
 
@@ -87,11 +103,15 @@ pub fn integrity_satisfies_floor(
     required: &[IntegrityPattern],
     env: &IntegrityMatchEnv<'_>,
 ) -> bool {
-    verify_required_integrity_coherent(required, &[integrity], env)
+    required.iter().all(|pattern| {
+        integrity
+            .iter()
+            .any(|witness| env.matches(pattern, witness))
+    })
 }
 
 impl IntegrityPattern {
-    fn matches(&self, witness: &IntegrityAtom) -> bool {
+    pub(crate) fn matches(&self, witness: &IntegrityAtom) -> bool {
         match (self, witness) {
             (
                 Self::PolicyCertified {

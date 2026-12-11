@@ -263,6 +263,16 @@ impl LabelDictionary {
         clearance: &Clearance,
         label: &TimedLabel,
     ) -> Result<bool, KernelFault> {
+        self.can_access_id_with_value_digest(clearance, label, None)
+    }
+
+    /// Checks access with the verified digest of the value being read.
+    pub fn can_access_id_with_value_digest(
+        &mut self,
+        clearance: &Clearance,
+        label: &TimedLabel,
+        value_digest: Option<&str>,
+    ) -> Result<bool, KernelFault> {
         let class = self.get(label.class_id)?;
         if clearance.position != self.position {
             return Err(KernelFault::ClearancePositionMismatch {
@@ -270,8 +280,12 @@ impl LabelDictionary {
                 clearance: clearance.position,
             });
         }
-        if label.resolved.is_some() || clearance.uses_trust_closure() {
-            return Ok(clearance.allows(label.resolved.as_deref().unwrap_or(&class.0)));
+        // The same label ID can describe values with different digests.
+        if label.resolved.is_some() || clearance.uses_trust_closure() || value_digest.is_some() {
+            return Ok(clearance.allows_with_value_digest(
+                label.resolved.as_deref().unwrap_or(&class.0),
+                value_digest,
+            ));
         }
         let key = (label.class_id, Arc::clone(&clearance.requirements));
         if self.access_time != Some(clearance.now) {

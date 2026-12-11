@@ -8,8 +8,9 @@ use serde::Deserialize;
 
 use crate::{
     Atom, Clearance, Confidentiality, DeclaredPolicy, ExchangeUnit, FactoredLabel, FlowVerdict,
-    IntegrityAtom, IntegrityDerivation, IntegrityPattern, Label, LabelDictionary, LabelExpr,
-    MemoPosition, TimedLabel, UnknownPolicy, check_flows, make_principal,
+    IntegrityAtom, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern, Label,
+    LabelDictionary, LabelExpr, MemoPosition, TimedLabel, UnknownPolicy, check_flows,
+    integrity_satisfies_floor, make_principal,
 };
 
 #[derive(Deserialize)]
@@ -75,10 +76,14 @@ struct JoinVector {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IntegrityFloorVector {
     name: String,
     label: String,
     required: Vec<IntegrityPattern>,
+    value_digest: Option<String>,
+    #[serde(default)]
+    derivations: Vec<IntegrityDerivation>,
     allowed: bool,
 }
 
@@ -89,8 +94,6 @@ struct AccessVector {
     facts: Vec<Atom>,
     now: u64,
     required: Vec<IntegrityPattern>,
-    #[serde(default)]
-    derivations: Vec<IntegrityDerivation>,
     allowed: bool,
 }
 
@@ -220,10 +223,13 @@ fn integrity_floor_matches_shared_runner_vectors() {
     for case in integrity_floors {
         let label = dictionary.resolve(&labels[&case.label]).unwrap();
         assert_eq!(
-            crate::integrity_satisfies_floor(
+            integrity_satisfies_floor(
                 label.integrity(),
                 &case.required,
-                &Default::default()
+                &IntegrityMatchEnv {
+                    derivations: &case.derivations,
+                    value_digest: case.value_digest.as_deref(),
+                },
             ),
             case.allowed,
             "{}",
@@ -245,8 +251,7 @@ fn clearance_matches_kernel_vectors() {
             &make_principal(case.now, &case.facts),
             &case.required,
             MemoPosition::default(),
-        )
-        .with_trust_closure(case.derivations.into());
+        );
         let label = &ids[&case.label];
         assert_eq!(
             dictionary.can_access_id(&clearance, label),

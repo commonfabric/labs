@@ -24,7 +24,7 @@ pub use integrity::{
     PinnedSourcePattern, integrity_satisfies_floor,
 };
 
-/// Supported confidentiality atoms from the pinned specification.
+/// Supported confidentiality and principal atoms from the pinned specification.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
@@ -33,6 +33,35 @@ pub enum Atom {
     DisplayableToUser(String),
     Expires(u64),
     Ttl(u64),
+    Runtime { environment: RuntimeEnvironment },
+}
+
+/// Standard runtime principal environments from §4.1.2.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuntimeEnvironment {
+    Local {
+        device_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        platform: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attestation: Option<String>,
+    },
+    Confidential {
+        tee: String,
+        provider: String,
+        image_hash: String,
+        attestation: String,
+    },
+    Server {
+        operator: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_hash: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attestation: Option<String>,
+    },
 }
 
 /// A disjunction of alternatives.
@@ -115,6 +144,7 @@ mod vectors;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decisions::verify_required_integrity_coherent;
 
     fn disclosure(actor: &str) -> Atom {
         Atom::User(actor.into())
@@ -199,6 +229,46 @@ mod tests {
         assert!(!is_more_restrictive_cnf(
             &restricted,
             &[vec![disclosure("ada")]]
+        ));
+    }
+
+    #[test]
+    fn rejects_conflicting_bindings_before_checking_consumed_labels() {
+        let agreeing = [("owner", "alice"), ("owner", "alice")];
+        let conflicting = [("owner", "alice"), ("owner", "bob")];
+        assert!(verify_required_integrity_coherent(&[], &[], &agreeing));
+        assert!(!verify_required_integrity_coherent(&[], &[], &conflicting));
+    }
+
+    #[test]
+    fn requires_a_shared_carried_witness_for_each_pattern() {
+        let alice = [IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: Some("m1".into()),
+        }];
+        let later = [IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: Some("m2".into()),
+        }];
+        let required = [IntegrityPattern::AuthoredBy {
+            sender: Some("alice".into()),
+            message_id: None,
+        }];
+        let bindings: [(&str, &str); 0] = [];
+        assert!(verify_required_integrity_coherent(
+            &required,
+            &[&alice, &alice],
+            &bindings
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &required,
+            &[&alice, &later],
+            &bindings
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &required,
+            &[],
+            &bindings
         ));
     }
 }

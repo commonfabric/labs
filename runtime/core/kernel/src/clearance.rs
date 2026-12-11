@@ -59,6 +59,15 @@ impl Clearance {
 
     /// Requires both confidentiality clearance and the declared integrity floor.
     pub fn allows(&self, label: &FactoredLabel) -> bool {
+        self.allows_with_value_digest(label, None)
+    }
+
+    /// Checks clearance with the verified digest of the value being read.
+    pub fn allows_with_value_digest(
+        &self,
+        label: &FactoredLabel,
+        value_digest: Option<&str>,
+    ) -> bool {
         let principal = make_principal(self.now, &self.requirements.facts);
         // RULING-NEEDED: LABEL-92
         label.allows(&principal)
@@ -67,7 +76,92 @@ impl Clearance {
                 &self.requirements.required_integrity,
                 &IntegrityMatchEnv {
                     derivations: &self.derivations,
+                    value_digest,
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DerivedIntegrity, ExternalIngest, IntegrityAtom, Label, LabelDictionary};
+
+    #[test]
+    fn receipt_backed_clearance_requires_the_current_value_digest() {
+        let mut dictionary = LabelDictionary::new();
+        let digest = "sha256:ingested";
+        let receipt = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+            channel: "inbox".into(),
+            audience: "did:key:alice".into(),
+            received_at: "2026-12-10T12:00:00Z".into(),
+            value_digest: digest.into(),
+        });
+        let certification = IntegrityAtom::PolicyCertified {
+            policy_id: "source-policy".into(),
+            enforcer: None,
+        };
+        let ingested = dictionary
+            .intern(Label {
+                integrity: vec![receipt.clone()],
+                ..Label::default()
+            })
+            .unwrap();
+        let certified = dictionary
+            .intern(Label {
+                integrity: vec![certification.clone()],
+                ..Label::default()
+            })
+            .unwrap();
+        let receipt_floor = [IntegrityPattern::ExternalIngest {
+            channel: Some("inbox".into()),
+            audience: None,
+            kind: None,
+            pinned_source: None,
+            received_at: None,
+            value_digest: None,
+        }];
+        let concept = "https://example.test/concepts/source";
+        let concept_floor = [IntegrityPattern::Concept {
+            uri: concept.into(),
+        }];
+        let principal = make_principal(30, &[]);
+        let position = MemoPosition::default();
+        let direct = Clearance::new(&principal, &receipt_floor, position);
+        let from_receipt =
+            Clearance::new(&principal, &concept_floor, position).with_trust_closure(Arc::new([
+                IntegrityDerivation {
+                    witness: receipt.clone(),
+                    conclusion: DerivedIntegrity::Concept(concept.into()),
+                },
+            ]));
+        let to_receipt =
+            Clearance::new(&principal, &receipt_floor, position).with_trust_closure(Arc::new([
+                IntegrityDerivation {
+                    witness: certification,
+                    conclusion: DerivedIntegrity::Atom(receipt),
+                },
+            ]));
+
+        for (clearance, label) in [
+            (&direct, &ingested),
+            (&from_receipt, &ingested),
+            (&to_receipt, &certified),
+        ] {
+            assert_eq!(dictionary.can_access_id(clearance, label), Ok(false));
+            assert_eq!(
+                dictionary.can_access_id_with_value_digest(clearance, label, Some(digest)),
+                Ok(true)
+            );
+            assert_eq!(
+                dictionary.can_access_id_with_value_digest(
+                    clearance,
+                    label,
+                    Some("sha256:other-value")
+                ),
+                Ok(false)
+            );
+            assert_eq!(dictionary.can_access_id(clearance, label), Ok(false));
+        }
     }
 }

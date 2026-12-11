@@ -48,9 +48,7 @@ pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
         clause.iter().any(|atom| match atom {
             Atom::Expires(timestamp) => principal.now <= *timestamp,
             Atom::Ttl(_) => false,
-            Atom::User(_) | Atom::Service(_) | Atom::DisplayableToUser(_) => {
-                principal.facts.contains(atom)
-            }
+            _ => principal.facts.contains(atom),
         })
     })
 }
@@ -81,21 +79,31 @@ pub fn can_write(data_label: &Label, store_label: &Label) -> bool {
     is_more_restrictive_cnf(&data_label.confidentiality, &store_label.confidentiality)
 }
 
-/// Requires a common concrete witness per pattern across the consumed labels.
-/// The supported integrity atoms carry no projection-dependent scope, so the
-/// witness key is the atom's structural identity.
+/// Checks trusted binding consistency and requires a shared carried witness
+/// per resolved pattern across the consumed labels.
+/// The caller verifies value bindings when preparing the consumed labels.
 /// @spec 08-10-validation-at-boundaries.md §8.10.3 verifyRequiredIntegrityCoherent sha256:339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465
 pub fn verify_required_integrity_coherent(
     required: &[super::IntegrityPattern],
     consumed: &[&[IntegrityAtom]],
-    env: &super::IntegrityMatchEnv<'_>,
+    bindings: &[(&str, impl Eq)],
 ) -> bool {
+    if !bindings.iter().enumerate().all(|(index, (name, value))| {
+        bindings[..index]
+            .iter()
+            .all(|(prior_name, prior_value)| name != prior_name || value == prior_value)
+    }) {
+        return false;
+    }
     let Some((first, rest)) = consumed.split_first() else {
         return required.is_empty();
     };
+
+    // Supported atoms have no projection scope, so equality with a matching
+    // atom checks both its witness key and its match in every label.
     required.iter().all(|pattern| {
         first.iter().any(|witness| {
-            env.matches(pattern, witness) && rest.iter().all(|label| label.contains(witness))
+            pattern.matches(witness) && rest.iter().all(|label| label.contains(witness))
         })
     })
 }
