@@ -1046,6 +1046,72 @@ fn utf16_ranges_keep_boundaries_and_backward_search_keeps_the_start_inclusive() 
 }
 
 #[test]
+fn binary64_locals_preserve_nonfinite_values_and_signed_zero_until_the_boundary() {
+    let op = |method, args| json!({"$":"numberMath","method":method,"args":args});
+    let div = |left, right| op("div", json!([left, right]));
+    let minus_zero = op("round", json!([div(-1, 2)]));
+    let nan = div(0, 0);
+    let infinity = div(1, 0);
+    let local = json!({"$":"local","slot":1});
+    let mut plan = json!({
+        "tables":{"rows":{"fields":{"units":"integer"},"write":"writer"}},
+        "view":{
+            "negative":minus_zero,
+            "positive":op("max", json!([0, minus_zero])),
+            "least":op("min", json!([0, minus_zero])),
+            "same":op("eq", json!([minus_zero, 0])),
+            "half":div(1, 2),
+            "belowHalf":op("round", json!([{"$":"numberBits","bits":"3fdfffffffffffff"}])),
+            "nan":op("isNaN", json!([nan])),
+            "unordered":op("le", json!([nan, 0])),
+            "infinite":op("isFinite", json!([infinity]))
+        },
+        "events":{"run":[
+            {"op":"capture","value":infinity},
+            {"op":"capture","value":{"$":"local","slot":0}},
+            {"op":"put","table":"rows","key":"r","fields":{"units":op("min", json!([local, 7]))}}
+        ]}
+    });
+    let read = |plan| evaluate(request("read", plan, json!({}), "ada", "reader"));
+    let view = read(plan.clone())["view"].clone();
+    assert!(view["negative"].as_f64().unwrap().is_sign_negative());
+    assert!(view["least"].as_f64().unwrap().is_sign_negative());
+    assert!(view["positive"].as_f64().unwrap().is_sign_positive());
+    assert_eq!(view["same"], true);
+    assert_eq!(view["half"], 0.5);
+    assert_eq!(view["belowHalf"], 0);
+    assert_eq!(view["nan"], true);
+    assert_eq!(view["unordered"], false);
+    assert_eq!(view["infinite"], false);
+
+    let event = |plan| {
+        let mut call = request("event", plan, json!({}), "ada", "writer");
+        call["event"] = json!("run");
+        call["id"] = json!("numeric");
+        evaluate(call)
+    };
+    assert_eq!(event(plan.clone())["patches"][0]["row"]["units"], 7);
+
+    for unrepresentable in [
+        div(1, 2),
+        minus_zero,
+        local,
+        op("add", json!([9007199254740991_i64, 1])),
+    ] {
+        plan["events"]["run"][2]["fields"]["units"] = unrepresentable;
+        let refused = event(plan.clone());
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused.get("patches").is_none());
+    }
+    for bits in ["+000000000000000", "7ff0000000000000", "3FDFFFFFFFFFFFFF"] {
+        plan["view"] = json!({"test":{"$":"numberBits","bits":bits}});
+        assert_eq!(read(plan.clone())["error"]["code"], "invalid_plan");
+    }
+    plan["view"] = json!({"test":op("min", json!([nan, "bad operand"]))});
+    assert_eq!(read(plan)["error"]["message"], "Expected a numeric operand");
+}
+
+#[test]
 fn text_access_preserves_code_units_and_explicit_absence() {
     let access = |method, position| {
         json!({
@@ -1180,7 +1246,7 @@ fn mapped_and_filtered_arrays_capture_order_and_refuse_invalid_outputs() {
         "events":{"run":[
             {"op":"capture","value":[3, 0, 1]},
             {"op":"capture","value":{"$":"arrayMap","source":local(0),
-                "predicate":{"$":"add","left":element,"right":1}}},
+                "predicate":{"$":"numberMath","method":"add","args":[element,1]}}},
             {"op":"capture","value":{"$":"arrayFilter","source":local(1),
                 "predicate":{"$":"lt","left":1,"right":element}}},
             {"op":"put","table":"rows","key":"row","fields":{

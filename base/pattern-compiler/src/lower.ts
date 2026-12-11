@@ -103,6 +103,8 @@ const scalarProjectionOps = new Set([
   "stringSlice",
   "stringSubstring",
   "stringAccess",
+  "numberMath",
+  "numberBits",
   "trimStart",
   "trimEnd",
   "item",
@@ -128,12 +130,41 @@ const integerOperators = new Map<ts.SyntaxKind, string>([
   [ts.SyntaxKind.PercentToken, "rem"],
 ]);
 
+const numericComparisons = new Map<ts.SyntaxKind, string>([
+  [ts.SyntaxKind.EqualsEqualsEqualsToken, "eq"],
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken, "ne"],
+  [ts.SyntaxKind.LessThanToken, "lt"],
+  [ts.SyntaxKind.LessThanEqualsToken, "le"],
+  [ts.SyntaxKind.GreaterThanToken, "gt"],
+  [ts.SyntaxKind.GreaterThanEqualsToken, "ge"],
+]);
+
+const numericPredicates = new Set([
+  ...numericComparisons.values(),
+  "isNaN",
+  "isFinite",
+  "isSafeInteger",
+]);
+
 const compoundAssignments = new Map<ts.SyntaxKind, string>([
   [ts.SyntaxKind.PlusEqualsToken, "add"],
   [ts.SyntaxKind.MinusEqualsToken, "sub"],
   [ts.SyntaxKind.AsteriskEqualsToken, "mul"],
   [ts.SyntaxKind.PercentEqualsToken, "rem"],
 ]);
+
+function numericLiteral(value: number): Expr {
+  const bytes = new DataView(new ArrayBuffer(8));
+  bytes.setFloat64(0, value, false);
+  return {
+    $: "numberBits",
+    bits: bytes.getBigUint64(0, false).toString(16).padStart(16, "0"),
+  };
+}
+
+function numericOperation(method: string, args: Expr[]): Expr {
+  return { $: "numberMath", method, args };
+}
 
 function isHandlerScalar(type: ts.Type): boolean {
   return type.isUnion()
@@ -266,8 +297,9 @@ type Bindings = Map<
     kind: "expression";
     node: ts.Expression;
   }
-  | { kind: "lowered"; value: Expr }
+  | { kind: "lowered"; value: Expr; number?: true }
   | { kind: "foundRow"; row: FoundRow }
+  | { kind: "ownedRow"; present: Expr; fields: Map<string, Expr> }
   | QueryBinding
 >;
 
@@ -329,6 +361,7 @@ export class Lowering {
   }
   #arrayCallbackDepth = 0;
   #capturesArrayCallbacks = false;
+  #capturesNumericLocals = false;
   #capturesLocalArrays = false;
   readonly verbInputs: Record<
     string,
@@ -389,6 +422,14 @@ export class Lowering {
     clockRelation?: string;
     clockFields?: string[];
   };
+  webLinkInput?: {
+    verb: string;
+    url: string;
+    label: string;
+    kind: string;
+    kinds: string[];
+  };
+  #webLinkDeclaration?: ts.Node;
   publicItemArchive?: {
     output: string;
     fields: string[];
@@ -421,7 +462,7 @@ export class Lowering {
   #usedHelpers = new Set<ts.Symbol>();
   #siblingHelperSymbols = new Set<ts.Symbol>();
   #remainingSiblingCalls = 1024;
-  #capturesNaturalRows = false;
+  #capturesRowBindings = false;
   #keyOrderedViewSources = new Map<string, ts.Node>();
   #localRelations = new Set<string>();
   #pushSites = new Map<Instruction, { node: ts.Node; label?: string }>();
@@ -1037,6 +1078,46 @@ export class Lowering {
             continue;
           }
           if (
+            this.#isCall(declaration.initializer, "webLinkInput", prototype, 5)
+          ) {
+            if (this.webLinkInput) {
+              refuse(declaration, "Declare one web link input");
+            }
+            const [event, url, label, kind, allowed] =
+              declaration.initializer.arguments;
+            if (!ts.isArrayLiteralExpression(allowed)) {
+              return refuse(allowed, "Choose a literal list of web link kinds");
+            }
+            const fields = [url, label, kind].map((field) =>
+              this.#referenceName(field)
+            );
+            const kinds = allowed.elements.map((option) =>
+              ts.isStringLiteral(option) &&
+                /^(?:[a-z][a-z0-9_-]{0,31})?$/.test(option.text)
+                ? option.text
+                : refuse(option, "Choose a short web link kind")
+            );
+            if (
+              new Set(fields).size !== 3 || kinds.length < 1 ||
+              kinds.length > 16 ||
+              new Set(kinds).size !== kinds.length
+            ) {
+              return refuse(
+                declaration,
+                "Choose three distinct inputs and one to sixteen distinct web link kinds",
+              );
+            }
+            this.webLinkInput = {
+              verb: this.#referenceName(event),
+              url: fields[0],
+              label: fields[1],
+              kind: fields[2],
+              kinds,
+            };
+            this.#webLinkDeclaration = declaration;
+            continue;
+          }
+          if (
             [2, 3, 4, 5].some((length) =>
               this.#isCall(
                 declaration.initializer!,
@@ -1633,6 +1714,20 @@ export class Lowering {
         refuse(
           helper.body,
           "Remove this unused helper or call it from the pattern",
+        );
+      }
+    }
+    if (this.webLinkInput && this.#webLinkDeclaration) {
+      const { verb, url, label, kind } = this.webLinkInput;
+      const args = this.verbInputs[verb]?.args;
+      if (
+        ![url, label, kind].every((field) =>
+          args?.[field]?.type === "string" && args[field].required
+        )
+      ) {
+        refuse(
+          this.#webLinkDeclaration,
+          "Bind a verb with three required string web link inputs",
         );
       }
     }
@@ -2853,7 +2948,7 @@ export class Lowering {
           "Compare a declared String or Integer field with a compatible value",
         );
       }
-      if (event) this.#capturesNaturalRows = true;
+      if (event) this.#capturesRowBindings = true;
       else this.#keyOrderedViewSources.set(table.name, node);
       return {
         table: table.name,
@@ -3000,6 +3095,99 @@ export class Lowering {
       all,
       unequal,
     }, predicate.body);
+  }
+
+  #numericCall(
+    node: ts.CallExpression,
+    bindings: Bindings,
+    event?: ts.Symbol,
+  ): Expr | undefined {
+    if (!ts.isPropertyAccessExpression(node.expression)) return undefined;
+    const receiver = node.expression.expression;
+    const method = node.expression.name.text;
+    if (!ts.isIdentifier(receiver)) return undefined;
+    const math = receiver.text === "Math" &&
+      (method === "floor" || method === "round" || method === "min" ||
+        method === "max");
+    const test = receiver.text === "Number" &&
+      (method === "isFinite" || method === "isNaN" ||
+        method === "isSafeInteger");
+    if (
+      (!math && !test) || !this.#libraryMethod(node, method) ||
+      !this.#symbol(receiver).declarations?.some((declaration) =>
+        this.#program.isSourceFileDefaultLibrary(declaration.getSourceFile())
+      )
+    ) return undefined;
+    if (method === "isNaN" && node.arguments.length === 1) {
+      const candidate = stripParens(node.arguments[0]);
+      if (
+        ts.isCallExpression(candidate) &&
+        this.#libraryMethod(candidate, "charCodeAt")
+      ) {
+        return undefined;
+      }
+    }
+    const variadic = method === "min" || method === "max";
+    if (
+      node.questionDotToken || node.expression.questionDotToken ||
+      (variadic ? node.arguments.length > 32 : node.arguments.length !== 1)
+    ) {
+      return refuse(
+        node,
+        "Use the standard numeric arity with at most 32 operands",
+      );
+    }
+    this.#capturesNumericLocals = true;
+    return numericOperation(
+      method,
+      node.arguments.map((arg) => this.#numericOperand(arg, bindings, event)),
+    );
+  }
+
+  #numericOperand(
+    node: ts.Expression,
+    bindings: Bindings,
+    event?: ts.Symbol,
+  ): Expr {
+    node = stripParens(node);
+    if (
+      !this.#checker.isTypeAssignableTo(
+        this.#checker.getTypeAtLocation(node),
+        this.#checker.getNumberType(),
+      )
+    ) {
+      return refuse(node, "Use a checked number operand");
+    }
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      node.operator === ts.SyntaxKind.MinusToken
+    ) {
+      return numericOperation("negate", [
+        this.#numericOperand(node.operand, bindings, event),
+      ]);
+    }
+    if (ts.isBinaryExpression(node)) {
+      const method = node.operatorToken.kind === ts.SyntaxKind.SlashToken
+        ? "div"
+        : integerOperators.get(node.operatorToken.kind);
+      if (method) {
+        return numericOperation(method, [
+          this.#numericOperand(node.left, bindings, event),
+          this.#numericOperand(node.right, bindings, event),
+        ]);
+      }
+    }
+    return this.#expr(node, bindings, event);
+  }
+
+  #usesBinary64(node: ts.Expression, value: Expr, bindings: Bindings): boolean {
+    node = stripParens(node);
+    const binding = ts.isIdentifier(node) && this.#binding(node, bindings);
+    if (binding && binding.kind === "lowered" && binding.number) return true;
+    return value !== null && typeof value === "object" &&
+      !Array.isArray(value) &&
+      (value.$ === "numberBits" || value.$ === "numberMath" &&
+          !numericPredicates.has(String(value.method)));
   }
 
   #stringAccess(
@@ -4089,6 +4277,10 @@ export class Lowering {
       if (part.$ === "item" && typeof part.field === "string") {
         projected.add(part.field);
       }
+      if (part.$ === "numberMath" && Array.isArray(part.args)) {
+        for (const child of part.args) collect(child, initializer);
+        return;
+      }
       if (
         (part.$ === "textJoin" || part.$ === "key") && Array.isArray(part.parts)
       ) {
@@ -4544,6 +4736,17 @@ export class Lowering {
         allowActor,
       });
     }
+    if (ts.isCallExpression(node)) {
+      const numeric = this.#numericCall(node, bindings, event);
+      if (numeric) return numeric;
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.SlashToken
+    ) {
+      this.#capturesNumericLocals = true;
+      return this.#numericOperand(node, bindings, event);
+    }
     if (
       ts.isPrefixUnaryExpression(node) &&
       node.operator === ts.SyntaxKind.MinusToken &&
@@ -4552,10 +4755,15 @@ export class Lowering {
         this.#checker.getNumberType(),
       )
     ) {
+      const value = this.#expr(node.operand, bindings, event);
+      if (value === 0 || this.#usesBinary64(node.operand, value, bindings)) {
+        this.#capturesNumericLocals = true;
+        return numericOperation("negate", [value]);
+      }
       return {
         $: "sub",
         left: 0,
-        right: this.#expr(node.operand, bindings, event),
+        right: value,
       };
     }
     if (ts.isTemplateExpression(node)) {
@@ -4578,8 +4786,11 @@ export class Lowering {
       }
       return node.text;
     }
-    if (ts.isNumericLiteral(node) && Number.isSafeInteger(Number(node.text))) {
-      return Number(node.text);
+    if (ts.isNumericLiteral(node) && Number.isFinite(Number(node.text))) {
+      const number = Number(node.text);
+      if (Number.isSafeInteger(number)) return number;
+      this.#capturesNumericLocals = true;
+      return numericLiteral(number);
     }
     if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
     if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
@@ -4721,6 +4932,14 @@ export class Lowering {
       ts.isPropertyAccessExpression(node.left) && node.left.questionDotToken &&
       node.right.kind === ts.SyntaxKind.NullKeyword
     ) {
+      const receiver = node.left.expression;
+      const bound = ts.isIdentifier(receiver)
+        ? this.#binding(receiver, bindings)
+        : undefined;
+      if (bound?.kind === "ownedRow") {
+        return bound.fields.get(node.left.name.text) ??
+          refuse(node.left.name, "Read a declared field on the captured row");
+      }
       const table = this.#ownedMethod(node.left.expression, bindings, "get");
       if (
         table && Object.hasOwn(this.#tables[table].fields, node.left.name.text)
@@ -5136,6 +5355,10 @@ export class Lowering {
       const item = ts.isIdentifier(node.expression)
         ? this.#binding(node.expression, bindings)
         : undefined;
+      if (item?.kind === "ownedRow") {
+        return item.fields.get(node.name.text) ??
+          refuse(node.name, "Read a declared field on the captured row");
+      }
       if (
         item?.kind === "item" &&
         Object.hasOwn(this.#tables[item.table].fields, node.name.text)
@@ -5217,6 +5440,14 @@ export class Lowering {
         const left = empty(node.left);
         const marker = left ?? empty(node.right);
         const operand = left ? node.right : node.left;
+        const bound = marker === "null" && ts.isIdentifier(operand)
+          ? this.#binding(operand, bindings)
+          : undefined;
+        if (bound?.kind === "ownedRow") {
+          return operator === ts.SyntaxKind.ExclamationEqualsEqualsToken
+            ? bound.present
+            : { $: "not", value: bound.present };
+        }
         const input = marker && this.#inputPath(operand, bindings, event);
         if (
           input && (input.path.length || input.arg === undefined ||
@@ -5284,11 +5515,18 @@ export class Lowering {
           )
         )
       ) {
-        return {
-          $: arithmetic,
-          left: this.#expr(node.left, bindings, event),
-          right: this.#expr(node.right, bindings, event),
-        };
+        const left = this.#expr(node.left, bindings, event);
+        const right = this.#expr(node.right, bindings, event);
+        if (
+          this.#usesBinary64(node.left, left, bindings) ||
+          this.#usesBinary64(node.right, right, bindings)
+        ) {
+          return numericOperation(arithmetic, [
+            this.#numericOperand(node.left, bindings, event),
+            this.#numericOperand(node.right, bindings, event),
+          ]);
+        }
+        return { $: arithmetic, left, right };
       }
       if (
         kind === ts.SyntaxKind.LessThanToken ||
@@ -5304,12 +5542,23 @@ export class Lowering {
             )
           )
         ) return refuse(node, "Compare integer expressions");
+        const left = this.#expr(node.left, bindings, event);
+        const right = this.#expr(node.right, bindings, event);
+        if (
+          this.#usesBinary64(node.left, left, bindings) ||
+          this.#usesBinary64(node.right, right, bindings)
+        ) {
+          return numericOperation(numericComparisons.get(kind)!, [
+            this.#numericOperand(node.left, bindings, event),
+            this.#numericOperand(node.right, bindings, event),
+          ]);
+        }
         const swapped = kind === ts.SyntaxKind.GreaterThanToken ||
           kind === ts.SyntaxKind.LessThanEqualsToken;
         const less = {
           $: "lt",
-          left: this.#expr(swapped ? node.right : node.left, bindings, event),
-          right: this.#expr(swapped ? node.left : node.right, bindings, event),
+          left: swapped ? right : left,
+          right: swapped ? left : right,
         };
         return kind === ts.SyntaxKind.LessThanEqualsToken ||
             kind === ts.SyntaxKind.GreaterThanEqualsToken
@@ -5333,11 +5582,29 @@ export class Lowering {
           "Compare scalar callback values after narrowing missing inputs",
         );
       }
-      const comparison = {
-        $: "eq",
-        left: this.#expr(node.left, bindings, event, { allowActor: true }),
-        right: this.#expr(node.right, bindings, event, { allowActor: true }),
-      };
+      const left = this.#expr(node.left, bindings, event, { allowActor: true });
+      const right = this.#expr(node.right, bindings, event, {
+        allowActor: true,
+      });
+      if (
+        (this.#usesBinary64(node.left, left, bindings) ||
+          this.#usesBinary64(node.right, right, bindings)) &&
+        [node.left, node.right].every((operand) =>
+          this.#checker.isTypeAssignableTo(
+            this.#checker.getTypeAtLocation(operand),
+            this.#checker.getNumberType(),
+          )
+        )
+      ) {
+        return numericOperation(
+          numericComparisons.get(node.operatorToken.kind)!,
+          [
+            this.#numericOperand(node.left, bindings, event),
+            this.#numericOperand(node.right, bindings, event),
+          ],
+        );
+      }
+      const comparison = { $: "eq", left, right };
       return node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
         ? comparison
         : { $: "eq", left: comparison, right: false };
@@ -5817,12 +6084,14 @@ export class Lowering {
       return this.#steps(body.body, state, eventSymbol, 0);
     }
     this.#capturesArrayCallbacks = false;
+    this.#capturesNumericLocals = false;
     this.#capturesLocalArrays = false;
-    this.#capturesNaturalRows = false;
+    this.#capturesRowBindings = false;
     const instructions = this.#steps(body.body, state, eventSymbol);
     // Preserve the wire plans of handlers whose reads can already be inlined.
-    return this.#capturesLocalArrays || this.#capturesArrayCallbacks ||
-        this.#capturesNaturalRows ||
+    return this.#capturesNumericLocals || this.#capturesLocalArrays ||
+        this.#capturesArrayCallbacks ||
+        this.#capturesRowBindings ||
         readsAfterWrite(instructions, new Set())
       ? this.#steps(body.body, state, eventSymbol, 0)
       : instructions;
@@ -6110,6 +6379,31 @@ export class Lowering {
               block.set(symbol, { kind: "inputPath", value: input });
               continue;
             }
+            const owned = this.#ownedMethod(initializer, block, "get");
+            if (owned && this.#ownedValues.has(owned)) {
+              this.#capturesRowBindings = true;
+              const fields = new Map<string, Expr>();
+              const names = Object.keys(this.#tables[owned].fields);
+              if (nextSlot !== undefined && nextSlot + names.length >= 32) {
+                return refuse(local, "Use at most 32 in-scope handler locals");
+              }
+              const key = { $: "actor" };
+              const capture = (value: Expr): Expr => {
+                this.#readAt(value, initializer);
+                if (nextSlot === undefined) return value;
+                output.push(this.#located({ op: "capture", value }, local));
+                return { $: "local", slot: nextSlot++ };
+              };
+              const present = capture({ $: "exists", table: owned, key });
+              for (const field of names) {
+                fields.set(
+                  field,
+                  capture({ $: "get", table: owned, key, field }),
+                );
+              }
+              block.set(symbol, { kind: "ownedRow", present, fields });
+              continue;
+            }
             const row = this.#find(local.initializer, block, event);
             if (nextSlot === undefined) {
               if (!row) this.#expr(local.initializer, block, event);
@@ -6148,13 +6442,14 @@ export class Lowering {
               if (nextSlot >= 32) {
                 return refuse(local, "Use at most 32 in-scope handler locals");
               }
-              output.push(this.#located({
-                op: "capture",
-                value: this.#expr(local.initializer, block, event),
-              }, local));
+              const value = this.#expr(local.initializer, block, event);
+              output.push(this.#located({ op: "capture", value }, local));
               block.set(symbol, {
                 kind: "lowered",
                 value: { $: "local", slot: nextSlot++ },
+                ...(this.#usesBinary64(local.initializer, value, block)
+                  ? { number: true }
+                  : {}),
               });
             }
           }

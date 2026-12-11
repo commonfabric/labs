@@ -1,6 +1,5 @@
 //! Visible external links over the authored, issuer-stamped Topic relation.
 
-use axum::http::Uri;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Map, Value, json};
 
@@ -17,31 +16,13 @@ pub(super) fn supported(program: &Program) -> bool {
 }
 
 pub(super) fn valid_input(args: &Map<String, Value>) -> bool {
-    let Some(url) = args.get("url").and_then(Value::as_str).map(str::trim) else {
-        return false;
-    };
-    let Some(label) = args.get("label").and_then(Value::as_str).map(str::trim) else {
-        return false;
-    };
-    if url.len() > 2048
-        || label.len() > 160
-        || url.contains(|c: char| c.is_control() || c.is_whitespace() || c == '\\')
-        || !matches!(
-            args.get("kind").and_then(Value::as_str),
-            Some("" | "web" | "pr" | "topic" | "session")
-        )
-    {
-        return false;
-    }
-    url.split('#')
-        .next()
-        .and_then(|part| part.parse::<Uri>().ok())
-        .is_some_and(|uri| {
-            matches!(uri.scheme_str(), Some("http" | "https"))
-                && uri.authority().is_some_and(|authority| {
-                    !authority.host().is_empty() && !authority.as_str().contains('@')
-                })
-        })
+    super::web_link_input::valid(
+        args,
+        "url",
+        "label",
+        "kind",
+        ["", "web", "pr", "topic", "session"].into_iter(),
+    )
 }
 
 pub(super) fn install(connection: &Connection) -> Result<()> {

@@ -39,6 +39,7 @@ import {
   submit,
   template,
   viewerCanWrite,
+  webLinkInput,
 } from "@commonfabric/pattern-language/prototype";
 
 interface NumberSlot {
@@ -401,6 +402,14 @@ export const capturedHistory = publicItemArchive(
   "topics",
   ["authorName", "createdAt", "lastActivityAt", "commentCount"],
   "immutable",
+);
+
+export const linkAdmission = webLinkInput(
+  "addLink",
+  "url",
+  "label",
+  "kind",
+  ["", "web", "pr", "topic", "session"],
 );
 
 export const selectedTopicLinks = publicItemChildWindow(

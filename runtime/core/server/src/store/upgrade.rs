@@ -1073,6 +1073,15 @@ impl Artifact {
         trusted: Option<&str>,
     ) -> Result<Program> {
         if let Some(session) = &self.session_plan {
+            if self
+                .display
+                .as_ref()
+                .is_some_and(|display| display.get("webLinkInput").is_some())
+            {
+                return Err(refused(
+                    "Checked web link inputs require an ordinary durable plan",
+                ));
+            }
             return self.verified_session(session, private_space);
         }
         if !self.session_inputs.is_empty() || !self.session_transfers.is_empty() {
@@ -1105,6 +1114,10 @@ impl Artifact {
         }
         program.trusted_presentation = trusted.map(str::to_owned);
         if let Some(display) = &self.display {
+            if display.get("webLinkInput").is_some() {
+                program.web_link_input =
+                    Some(super::web_link_input::Binding::verify(display, &program)?);
+            }
             super::source_debug::verify(&program, self.source.as_deref(), display)?;
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
@@ -1681,6 +1694,9 @@ fn classify_upgrade(
     old: &Lock,
     next: &Lock,
 ) -> Result<(Vec<Change>, Vec<String>)> {
+    if before.web_link_input.is_some() && before.web_link_input != after.web_link_input {
+        return Err(refused("An upgrade cannot change checked web link inputs"));
+    }
     if before
         .item_archive
         .as_ref()

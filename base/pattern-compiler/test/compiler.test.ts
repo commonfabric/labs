@@ -1,7 +1,11 @@
 import { assert, assertEquals } from "@std/assert";
 import { describe, it } from "@commonfabric/test-support/test";
 import { fromFileUrl } from "@std/path";
-import { analyzePatternFlows, compilePattern } from "../src/compile.ts";
+import {
+  analyzePatternFlows,
+  compilePattern,
+  createPatternBatch,
+} from "../src/compile.ts";
 import { parseFieldLock } from "../src/field-lock.ts";
 
 const fixture = new URL("./fixtures/public-message-count.ts", import.meta.url);
@@ -105,6 +109,31 @@ describe("analyzePatternFlows", () => {
 });
 
 describe("compilePattern", () => {
+  it("rechecks changed declarations and clears an earlier root's augmentation", async () => {
+    const batch = createPatternBatch();
+    const original = await Deno.readTextFile(fixture);
+    const other = fromFileUrl(
+      new URL("./fixtures/label-glyph.ts", import.meta.url),
+    );
+    await withSource(() => original, (path) => {
+      for (
+        const text of [
+          original,
+          original +
+          "\ndeclare global { interface Array<T> { length: string } }",
+          original + "\nconst observed = Date.now();",
+          original,
+        ]
+      ) {
+        Deno.writeTextFileSync(path, text);
+        const isolated = compilePattern(path);
+        assertEquals(isolated.ok, text === original);
+        assertEquals(batch(path), isolated);
+        assertEquals(batch(other), compilePattern(other));
+      }
+    });
+  });
+
   it("refuses a durable handler that reads a tab-local choice", async () => {
     const board = new URL(
       "../../../row-patterns/samples/tab-board.tsx",

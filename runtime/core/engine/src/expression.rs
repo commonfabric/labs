@@ -10,11 +10,13 @@ use commonfabric_core_oplib::text::{
 use serde_json::{Value, json};
 
 use super::{
-    Context, FieldType, Result, Row, Tables, boolean, failure, invalid, safe_integer, table,
+    Context, FieldType, LocalValue, Result, Row, Tables, boolean, failure, invalid, numbers,
+    safe_integer, table,
 };
 
 pub(super) enum Expr {
     Literal(Value),
+    Numeric(Box<numbers::Numeric>),
     Array(Vec<Self>),
     Object(Vec<(String, Self)>),
     Actor,
@@ -139,6 +141,7 @@ impl Expr {
             Self::Get { table, key, .. } if Some(table.as_str()) == relation => matches!(
                 key.as_ref(), Self::Input { access, presence: false } if access.reads_item()
             ),
+            Self::Numeric(number) if relation.is_none() => number.args.iter().all(valid),
             Self::Text(value, TextOperation::Trim(_)) if relation.is_none() => valid(value),
             Self::Not(value) => valid(value),
             Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
@@ -229,7 +232,7 @@ impl ArrayInput {
     fn read<'a>(&self, context: &Context<'a>) -> Result<&'a [Value]> {
         let value = match self {
             Self::Event(access) => access.read(context.args, context.item, context.callback),
-            Self::Local(slot) => context.locals.get(*slot),
+            Self::Local(slot) => context.locals[*slot].as_json(),
         };
         value
             .and_then(Value::as_array)
@@ -487,6 +490,9 @@ fn lower_scoped(
             } else {
                 Expr::EventId
             }
+        }
+        "numberBits" | "numberMath" => {
+            return numbers::Numeric::compile(object, operator == "numberBits", lower);
         }
         "local" => {
             verify_keys(object, &["$", "slot"])?;
@@ -1217,7 +1223,14 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .id
             .map(Value::from)
             .ok_or_else(|| failure("invalid_value", "Event ID is required")),
-        Expr::Local(slot) => clone_expression_value(context, &context.locals[*slot]),
+        Expr::Local(slot) => match &context.locals[*slot] {
+            LocalValue::Json(value) => clone_expression_value(context, value),
+            LocalValue::Number(value) => numbers::project(*value),
+        },
+        Expr::Numeric(number) => match number.evaluate(context)? {
+            LocalValue::Json(value) => Ok(value),
+            LocalValue::Number(value) => numbers::project(value),
+        },
         Expr::Input { access, presence } => {
             let value = access.read(context.args, context.item, context.callback);
             if *presence {
@@ -2301,18 +2314,16 @@ impl super::CompiledPlan {
                 fold_fuel: None,
                 locals: &[],
             };
-            let fields = expressions
-                .iter()
-                .map(|(name, expr)| {
-                    let value = match expr {
-                        Expr::Rows { table, query } if table == relation => {
-                            rows_with_limit(&context, table, query, max_rows)?
-                        }
-                        _ => eval(&context, expr)?,
-                    };
-                    Ok((name.clone(), value))
-                })
-                .collect::<Result<_>>()?;
+            let mut fields = Row::new();
+            for (name, expr) in expressions {
+                let value = match expr {
+                    Expr::Rows { table, query } if table == relation => {
+                        rows_with_limit(&context, table, query, max_rows)?
+                    }
+                    _ => eval(&context, expr)?,
+                };
+                fields.insert(name.clone(), value);
+            }
             Ok(Value::Object(fields))
         };
         evaluate().map_err(|error| error.message)

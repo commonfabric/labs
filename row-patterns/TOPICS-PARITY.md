@@ -25,8 +25,11 @@ names. The archive declaration marks captured parent records immutable. The host
 checks attempted writes to the declared relation and rejects the entire event
 when a target is captured, including an otherwise unchanged write. Stopped
 adoption keeps the same executable digest and existing receipts. Retained older
-display locks keep their compatibility guard. Web-link admission and the
-original snapshot importer remain Topics-specific.
+display locks keep their compatibility guard. Current Topics declares the
+Web-link input fields and accepted kinds in source. The common admission check
+validates the HTTP(S) URL and trimmed byte bounds before the compiled handler
+writes the link or clock. The original snapshot importer and old Web-link
+storage remain compatibility paths.
 
 The comments relation is issuer-owned. The writer session and the compiled
 topic-existence guard admit an append. Editing and retracting additionally

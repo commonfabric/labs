@@ -1,6 +1,6 @@
 /** Checks the runnable row-pattern source tree with the row compiler. */
 
-import { compilePattern } from "@commonfabric/pattern-compiler";
+import { createPatternBatch } from "@commonfabric/pattern-compiler";
 import { parseFieldLock } from "@commonfabric/pattern-compiler/field-lock";
 import { dirname, join } from "@std/path";
 import { REPO_ROOT, ROW_PATTERNS_DIR } from "./pattern-files.ts";
@@ -20,6 +20,7 @@ const files = ["playable", "samples"].flatMap((name) => {
   return sources;
 });
 
+const compile = createPatternBatch();
 let failures = 0;
 const missingLocks: string[] = [];
 const modules = new Set<string>();
@@ -34,7 +35,7 @@ for (const file of files) {
     continue;
   }
   const lock = parseFieldLock(JSON.parse(lockText));
-  const result = compilePattern(file, lock);
+  const result = compile(file, lock);
   if (result.ok) {
     for (const name of Object.keys(result.sourceModules ?? {})) {
       modules.add(join(dirname(file), name));

@@ -57,6 +57,7 @@ mod topics_links;
 mod topics_mentions;
 mod topics_search;
 pub(crate) mod transform;
+mod web_link_input;
 pub(crate) use public_record::ItemKey;
 pub(crate) use public_search::Window as PublicSearchWindow;
 pub(crate) mod upgrade;
@@ -171,6 +172,7 @@ pub(crate) struct Program {
     pub(crate) item_key: Option<ItemKey>,
     pub(crate) related_collection: Option<String>,
     item_archive: Option<item_archive::Projection>,
+    web_link_input: Option<web_link_input::Binding>,
     activity_window: Option<activity_rank::Window>,
     topics_item_discussion: bool,
     trusted_presentation: Option<String>,
@@ -375,6 +377,7 @@ impl Program {
             item_key: None,
             related_collection: None,
             item_archive: None,
+            web_link_input: None,
             activity_window: None,
             topics_item_discussion: false,
             trusted_presentation: None,
@@ -2178,6 +2181,15 @@ fn apply_event(
     } else {
         None
     };
+    let blocked_link = program.web_link_input.as_ref().map_or_else(
+        || {
+            name == "topics"
+                && event.action == "addLink"
+                && topics_links::supported(program)
+                && !topics_links::valid_input(&args)
+        },
+        |binding| binding.blocks(action, &args),
+    );
     let attempted = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let (output, request_site) = if skipped {
         (json!({"ok":true,"patches":[]}), None)
@@ -2186,12 +2198,7 @@ fn apply_event(
             json!({"ok":false,"error":{"code":"undo_unavailable","message":"Undo input is unavailable"}}),
             None,
         )
-    } else if archived_edit
-        || (name == "topics"
-            && event.action == "addLink"
-            && topics_links::supported(program)
-            && !topics_links::valid_input(&args))
-    {
+    } else if archived_edit || blocked_link {
         (
             json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}}),
             None,

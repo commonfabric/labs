@@ -27,6 +27,7 @@ pub use expression::{
 };
 use expression::{Expr, InputScope, compile as compile_expr, eval};
 pub use row_source::{RowSource, iteration_row_bytes};
+mod numbers;
 mod prepared_view;
 use prepared_view::evaluate_view;
 pub use prepared_view::{ParkedView, PreparedView};
@@ -906,7 +907,7 @@ impl Mutation {
         snapshot: &mut Snapshot,
         touched: &mut TouchedRows,
         scheduled: &mut Option<ScheduledEffect>,
-        locals: &mut Vec<Value>,
+        locals: &mut Vec<LocalValue>,
         item: Option<(&Value, Option<&Row>)>,
     ) -> Result<()> {
         let plan = inputs.plan;
@@ -1156,6 +1157,20 @@ struct Request {
     allocations: Row,
 }
 
+enum LocalValue {
+    Json(Value),
+    Number(f64),
+}
+
+impl LocalValue {
+    fn as_json(&self) -> Option<&Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::Number(_) => None,
+        }
+    }
+}
+
 struct Context<'a> {
     plan: &'a CompiledPlan,
     actor: &'a Actor,
@@ -1167,7 +1182,7 @@ struct Context<'a> {
     callback: Option<&'a event_inputs::Callback<'a, Value>>,
     base: Option<(&'a dyn RowSource, &'a TouchedRows)>,
     fold_fuel: Option<&'a Cell<u64>>,
-    locals: &'a [Value],
+    locals: &'a [LocalValue],
 }
 
 impl CompiledPlan {
@@ -1418,13 +1433,30 @@ fn with_scheduled(mut reply: Value, scheduled: Option<ScheduledEffect>) -> Value
     reply
 }
 
-fn capture(context: &Context, expression: &Expr) -> Result<Value> {
+fn capture(context: &Context, expression: &Expr) -> Result<LocalValue> {
+    if let Expr::Numeric(number) = expression {
+        return number.evaluate(context);
+    }
+    if let Expr::Local(slot) = expression
+        && let LocalValue::Number(value) = context.locals[*slot]
+    {
+        return Ok(LocalValue::Number(value));
+    }
+    capture_json(context, expression).map(LocalValue::Json)
+}
+
+fn capture_json(context: &Context, expression: &Expr) -> Result<Value> {
     let mut remaining = None;
     let mut debit = |value: &Value| {
         let bytes = local_text_bytes(value);
         if bytes > 0 {
             let remaining = remaining.get_or_insert_with(|| {
-                let retained: usize = context.locals.iter().map(local_text_bytes).sum();
+                let retained: usize = context
+                    .locals
+                    .iter()
+                    .filter_map(LocalValue::as_json)
+                    .map(local_text_bytes)
+                    .sum();
                 commonfabric_core_oplib::collections::MAX_VALUE_BYTES - retained
             });
             *remaining = remaining

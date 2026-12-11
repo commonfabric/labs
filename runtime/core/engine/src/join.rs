@@ -81,25 +81,23 @@ impl Join {
     pub(super) fn compile(tables: &Tables, expr: &Value) -> Result<Self> {
         let object = record(expr)?;
         verify_keys(object, &["$", "left", "right", "columns", "limit"])?;
-        let columns = record(&expr["columns"])?
-            .iter()
-            .map(|(name, value)| {
-                let column = record(value)?;
-                verify_keys(column, &["side", "field"])?;
-                let side = match string(column, "side")? {
-                    "left" => Side::Left,
-                    "right" => Side::Right,
-                    _ => return Err(invalid("Expected a join side")),
-                };
-                Ok((
-                    name.clone(),
-                    Column {
-                        side,
-                        field: string(column, "field")?.into(),
-                    },
-                ))
-            })
-            .collect::<Result<_>>()?;
+        let mut columns = Vec::new();
+        for (name, value) in record(&expr["columns"])? {
+            let column = record(value)?;
+            verify_keys(column, &["side", "field"])?;
+            let side = match string(column, "side")? {
+                "left" => Side::Left,
+                "right" => Side::Right,
+                _ => return Err(invalid("Expected a join side")),
+            };
+            columns.push((
+                name.clone(),
+                Column {
+                    side,
+                    field: string(column, "field")?.into(),
+                },
+            ));
+        }
         let join = Self {
             left: Input::parse(&expr["left"])?,
             right: Input::parse(&expr["right"])?,

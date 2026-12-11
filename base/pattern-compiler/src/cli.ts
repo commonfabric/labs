@@ -70,6 +70,7 @@ if (source === "--array-kernel" && option && value === undefined) {
     publicReferenceLookup,
     publicItemRoute,
     publicActivityWindow,
+    webLinkInput,
     publicItemArchive,
     publicItemChildWindow,
     publicItemEditedWindow,
@@ -116,7 +117,7 @@ if (source === "--array-kernel" && option && value === undefined) {
           publicReferenceLookup ||
           publicActivityWindow || publicItemRoute || publicItemArchive ||
           publicItemChildWindow || publicItemEditedWindow ||
-          publicItemProseReferences ||
+          webLinkInput || publicItemProseReferences ||
           publicRecordLookup ||
           publicSearchLookup ||
           publicTextIndex ||
@@ -132,6 +133,7 @@ if (source === "--array-kernel" && option && value === undefined) {
             publicReferenceLookup,
             publicItemRoute,
             publicActivityWindow,
+            webLinkInput,
             publicItemArchive,
             publicItemChildWindow,
             publicItemEditedWindow,

@@ -40,6 +40,11 @@ viewer can see and compares the views and rows with native results after each
 event. With the WebAssembly build supplied, it also compares each raw response
 across the two engines. It does not load arbitrary source as JavaScript.
 
+The source checker and corpus census use `createPatternBatch()` to reuse
+TypeScript's diagnostics for its standard library between independent modules.
+Each root and its authored imports are resolved and checked again. Ordinary
+single-pattern compilation uses a fresh program.
+
 ## Query inputs
 
 A module-local read pattern can take a query along with a scalar input.
@@ -145,6 +150,22 @@ Tab board. Run
 `python3 -B runtime/core/server/tests/tab_send.py /path/to/commonfabric-row-server`
 for delayed acceptance and refusal, an incoming durable update during the
 refusal, response loss after commit, and exact replay after restart.
+
+[Room drafts](../../row-patterns/samples/room-draft.tsx) keeps a
+`PerUser<Writable<Draft | null>>` in each admitted room. In a handler,
+`const saved = draft.get()` captures the presence and declared scalar fields
+before later writes. A null check narrows the captured record, and its declared
+fields keep their earlier values. The sample mints a revision on each edit and
+clears the draft in the append transaction only when both the submitted text and
+revision match. A newer edit remains saved even when the older message commits.
+
+The existing roster admits the installed workload and resolves the room. Two
+tabs of the same member share the draft. Other members can read delivered notes
+without reading that member's draft. The sample explicitly saves edits, with a
+small fixture collection. FabriChat's live editor, attachments and replies
+remain outside this sample. Run
+`python3 -B runtime/core/server/tests/room_draft.py /path/to/commonfabric-row-server --browser`
+for a delayed stale send, actor and room boundaries, revocation, and reopen.
 
 Separately installed patterns can declare a local persisted query input. An
 `exportQuery` declaration chooses a public relation, its String equality key,
@@ -381,6 +402,26 @@ another 8 MiB budget for staged row output. A late refusal discards earlier
 writes in the loop. Iteration is available in public unlabeled spaces, with
 ordinary writer and owner checks. Filtered or truncated loops, general
 iterators, and resumable cursors remain outside this subset.
+
+## Binary64 numeric expressions
+
+Use `/`, `Math.floor`, `Math.round`, `Math.min`, and `Math.max` on checked
+numbers in a handler or row projection. Min and max accept up to 32 operands.
+Arithmetic and comparisons that combine those numeric expressions use the pinned
+JavaScript binary64 operations. Their operands run left to right. Immutable
+numeric locals preserve fractions, negative zero, infinities, and NaN for later
+numeric operations. `Number.isFinite`, `Number.isNaN`, and
+`Number.isSafeInteger` can test intermediate values before a write.
+
+Stored `Integer` fields require an exact safe integer. A final fractional,
+nonfinite, or negative-zero value is refused at that boundary. A view can
+project finite fractional values and negative zero in JSON. Nonfinite results
+must be handled in the expression first. For example, an explicit
+`Math.min(limit, Math.max(0, ratio))` bounds infinities and chooses positive
+zero. A NaN still propagates. Event inputs retain the declared safe-integer
+schema, and existing integer-only arithmetic retains its checked behavior. The
+[route fixture](test/fixtures/route-planning.tsx) demonstrates rounding,
+clamping, division, and a rendered fractional projection.
 
 ## String scalars
 
@@ -683,3 +724,15 @@ uses one indexed lookup per distinct attempted record key in the current
 workload. Public read and writer authorization continue to come from the
 verified item route and executable plan. The declaration requires authoritative
 evaluation.
+
+## HTTP link inputs
+
+`webLinkInput(verb, url, label, kind, kinds)` binds three distinct required
+string arguments of an ordinary durable verb. Supply the verb and field names
+and a literal list of one to sixteen distinct allowed kinds. The host checks a
+trimmed absolute HTTP(S) URL up to 2,048 UTF-8 bytes, without user information,
+whitespace, controls, or backslashes. The trimmed label may use up to 160 UTF-8
+bytes. The kind must match an allowed literal exactly. The event receives its
+original arguments and decides how to store or display them. A refusal discards
+the event changes and records the event receipt. This admission check requires
+authoritative evaluation.

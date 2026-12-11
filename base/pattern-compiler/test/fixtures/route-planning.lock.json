@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "route-planning",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "13a6ce26ce2a46eb3d531a4bd02222546ca27ff5dfcb3219cfab82832847c553",
+      "name": "routes",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "c2264a7bf8c8a81a37d6fc5e991363c46ce788e9e9f8d36d86e445160d190702",
+          "name": "bays",
+          "storage": "bays",
+          "type": "integer"
+        },
+        {
+          "id": "87d6a2f4505ebc86db93ed65d914413526c6c89b3632411c62e80dc2772fd29c",
+          "name": "capacity",
+          "storage": "capacity",
+          "type": "integer"
+        },
+        {
+          "id": "86addf6b98e3416791c390dfbfb9c8455d05db8eae8163ddffa4da95565dccc7",
+          "name": "minutes",
+          "storage": "minutes",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "5b76e3dc979b05599aafb7aa4b5ad2b8514c8945d46e4e2a24bbd1c831bb8dc6",
+      "path": [
+        "output",
+        "routes"
+      ]
+    },
+    {
+      "id": "e2bb681684853ecd644e6be301e70dd92b96ec95b45e2415cd2dd2f2d100d646",
+      "path": [
+        "verb",
+        "plan"
+      ]
+    },
+    {
+      "id": "adeccaceca3a39ffe20520479f19eb21f409e0be884e1e8ebb7eaf38a01bdd53",
+      "path": [
+        "write",
+        "plan",
+        "routes"
+      ]
+    }
+  ]
+}

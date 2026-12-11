@@ -1,5 +1,8 @@
 /** Measures the row compiler against the same source set as cfcheck. */
-import { compilePattern } from "@commonfabric/pattern-compiler";
+import {
+  compilePattern,
+  createPatternBatch,
+} from "@commonfabric/pattern-compiler";
 import ts from "typescript";
 import { resolve } from "@std/path";
 import {
@@ -14,7 +17,7 @@ interface Body {
   codes: Set<string>;
 }
 
-export function assessModule(path: string) {
+export function assessModule(path: string, compile = compilePattern) {
   const file = resolve(REPO_ROOT, path);
   const source = ts.createSourceFile(
     file,
@@ -34,7 +37,7 @@ export function assessModule(path: string) {
     ts.forEachChild(node, visit);
   }
   visit(source);
-  const result = compilePattern(file);
+  const result = compile(file);
   const codes: Record<string, number> = {};
   const constructs: Record<string, number> = {};
   if (!result.ok) {
@@ -75,7 +78,8 @@ export function measure(
       "The compiled row census requires at least one source module",
     );
   }
-  const modules = files.map(assessModule);
+  const compile = createPatternBatch();
+  const modules = files.map((path) => assessModule(path, compile));
   return {
     directories,
     modules,

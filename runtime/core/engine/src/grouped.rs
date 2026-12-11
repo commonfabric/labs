@@ -70,36 +70,32 @@ impl Grouped {
             object,
             &["$", "left", "right", "columns", "aggregates", "limit"],
         )?;
-        let columns = record(&expr["columns"])?
-            .iter()
-            .map(|(name, value)| {
-                let field = value
-                    .as_str()
-                    .ok_or_else(|| invalid("Expected a stored field name"))?;
-                Ok((name.clone(), field.to_owned()))
-            })
-            .collect::<Result<_>>()?;
-        let aggregates = record(&expr["aggregates"])?
-            .iter()
-            .map(|(name, value)| {
-                let spec = record(value)?;
-                let op = string(spec, "op")?;
-                let aggregate = if op == "count" {
-                    verify_keys(spec, &["op"])?;
-                    Aggregate::Count
-                } else {
-                    verify_keys(spec, &["op", "field"])?;
-                    let field = string(spec, "field")?.into();
-                    match op {
-                        "sum" => Aggregate::Sum { field },
-                        "min" => Aggregate::Min { field },
-                        "max" => Aggregate::Max { field },
-                        _ => return Err(invalid("Unknown grouped aggregate")),
-                    }
-                };
-                Ok((name.clone(), aggregate))
-            })
-            .collect::<Result<_>>()?;
+        let mut columns = Vec::new();
+        for (name, value) in record(&expr["columns"])? {
+            let field = value
+                .as_str()
+                .ok_or_else(|| invalid("Expected a stored field name"))?;
+            columns.push((name.clone(), field.to_owned()));
+        }
+        let mut aggregates = Vec::new();
+        for (name, value) in record(&expr["aggregates"])? {
+            let spec = record(value)?;
+            let op = string(spec, "op")?;
+            let aggregate = if op == "count" {
+                verify_keys(spec, &["op"])?;
+                Aggregate::Count
+            } else {
+                verify_keys(spec, &["op", "field"])?;
+                let field = string(spec, "field")?.into();
+                match op {
+                    "sum" => Aggregate::Sum { field },
+                    "min" => Aggregate::Min { field },
+                    "max" => Aggregate::Max { field },
+                    _ => return Err(invalid("Unknown grouped aggregate")),
+                }
+            };
+            aggregates.push((name.clone(), aggregate));
+        }
         let grouped = Self {
             left: Input::parse(&expr["left"])?,
             right: Input::parse(&expr["right"])?,
@@ -149,26 +145,24 @@ impl Grouped {
                 }
             }
         }
-        Ok(Value::Array(
-            outer
-                .map(|(id, row)| {
-                    let totals = &groups[&key(id, row, &self.left.key)?];
-                    let mut result = Row::new();
-                    for (output, field) in &self.columns {
-                        result.insert(
-                            output.clone(),
-                            row.get(field).cloned().ok_or_else(|| {
-                                failure("invalid_snapshot", "Missing grouped output column")
-                            })?,
-                        );
-                    }
-                    for ((output, aggregate), total) in self.aggregates.iter().zip(totals) {
-                        result.insert(output.clone(), aggregate.result(*total));
-                    }
-                    result.insert("$key".into(), json!(id));
-                    Ok(Value::Object(result))
-                })
-                .collect::<Result<_>>()?,
-        ))
+        let mut results = Vec::new();
+        for (id, row) in outer {
+            let totals = &groups[&key(id, row, &self.left.key)?];
+            let mut result = Row::new();
+            for (output, field) in &self.columns {
+                result.insert(
+                    output.clone(),
+                    row.get(field).cloned().ok_or_else(|| {
+                        failure("invalid_snapshot", "Missing grouped output column")
+                    })?,
+                );
+            }
+            for ((output, aggregate), total) in self.aggregates.iter().zip(totals) {
+                result.insert(output.clone(), aggregate.result(*total));
+            }
+            result.insert("$key".into(), json!(id));
+            results.push(Value::Object(result));
+        }
+        Ok(Value::Array(results))
     }
 }

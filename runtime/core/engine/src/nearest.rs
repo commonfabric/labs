@@ -34,30 +34,30 @@ impl Nearest {
             Read::Issuer => true,
             Read::SelfOnly => return Err(bad()),
         };
-        let columns = source
+        let fields = source
             .get("columns")
             .ok_or_else(bad)?
             .as_array()
             .filter(|columns| (1..=32).contains(&columns.len()))
-            .ok_or_else(bad)?
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|field| matches!(schema.fields.get(*field), Some(FieldType::Integer)))
-                    .map(str::to_owned)
-                    .ok_or_else(bad)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let target = source
+            .ok_or_else(bad)?;
+        let mut columns = Vec::with_capacity(fields.len());
+        for value in fields {
+            let field = value
+                .as_str()
+                .filter(|field| matches!(schema.fields.get(*field), Some(FieldType::Integer)))
+                .ok_or_else(bad)?;
+            columns.push(field.to_owned());
+        }
+        let coordinates = source
             .get("target")
             .ok_or_else(bad)?
             .as_array()
             .filter(|values| values.len() == columns.len())
-            .ok_or_else(bad)?
-            .iter()
-            .map(|value| value.as_f64().ok_or_else(bad))
-            .collect::<Result<Vec<_>>>()?;
+            .ok_or_else(bad)?;
+        let mut target = Vec::with_capacity(coordinates.len());
+        for value in coordinates {
+            target.push(value.as_f64().ok_or_else(bad)?);
+        }
         let metric = match source.get("metric").ok_or_else(bad)?.as_str() {
             Some("cosine") => Metric::Cosine,
             Some("euclidean") => Metric::Euclidean,

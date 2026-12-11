@@ -352,6 +352,8 @@ export function flowReport(
         case "arrayEvery":
         case "stringSlice":
         case "stringSubstring":
+        case "numberBits":
+        case "numberMath":
         case "stringAccess":
         case "trimStart":
         case "trimEnd":

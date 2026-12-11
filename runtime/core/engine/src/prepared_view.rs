@@ -162,22 +162,17 @@ impl PreparedView {
         let view = evaluate_view(&context, &self.plan.view, Some(&self.shared))?;
         let mut reply = json!({"ok":true,"view":view,"patches":[]});
         if include_snapshot {
-            let visible: BTreeMap<_, BTreeMap<_, _>> = self
-                .plan
-                .tables
-                .iter()
-                .map(|(name, schema)| {
-                    let rows = self
-                        .snapshot
-                        .get(name)
-                        .into_iter()
-                        .flatten()
-                        .filter(|(key, row)| schema.allows_read(&actor, key, row))
-                        .collect();
-                    (name, rows)
-                })
-                .collect();
-            reply["snapshot"] = json!(visible);
+            let mut visible = Row::new();
+            for (name, schema) in &self.plan.tables {
+                let mut rows = Row::new();
+                for (key, row) in self.snapshot.get(name).into_iter().flatten() {
+                    if schema.allows_read(&actor, key, row) {
+                        rows.insert(key.clone(), Value::Object(row.clone()));
+                    }
+                }
+                visible.insert(name.clone(), Value::Object(rows));
+            }
+            reply["snapshot"] = Value::Object(visible);
         }
         Ok(reply)
     }

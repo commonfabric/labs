@@ -186,6 +186,15 @@ export declare function hasProjectedKey<Row extends object>(
   key: string,
 ): boolean;
 
+/** Validates an external HTTP link before its authored verb runs. */
+export declare function webLinkInput(
+  verb: string,
+  url: string,
+  label: string,
+  kind: string,
+  kinds: readonly string[],
+): void;
+
 export declare function publicItemRoute(keyFormat: "key" | "number"): void;
 
 /** Selects captured public metadata for a checked point result. */

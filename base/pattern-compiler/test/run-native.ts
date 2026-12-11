@@ -134,6 +134,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   let proseReferences: Lowering["publicItemProseReferences"];
   let childWindow: Lowering["publicItemChildWindow"];
   let editedWindow: Lowering["publicItemEditedWindow"];
+  let webLinkInput: Lowering["webLinkInput"];
   let itemArchive: Lowering["publicItemArchive"];
   let recordLookup: Lowering["publicRecordLookup"];
   let textIndex: { relation: string; referenceField: string } | undefined;
@@ -274,6 +275,16 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     ) => {
       assert(editedWindow === undefined);
       editedWindow = binding;
+    },
+    webLinkInput: (
+      verb: string,
+      url: string,
+      label: string,
+      kind: string,
+      kinds: string[],
+    ) => {
+      assert(webLinkInput === undefined);
+      webLinkInput = { verb, url, label, kind, kinds };
     },
     publicItemArchive: (
       output: string,
@@ -491,6 +502,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     childWindow,
     editedWindow,
     itemArchive,
+    webLinkInput,
     searchLookup,
     textIndex,
     mixedLayout,
@@ -566,6 +578,7 @@ async function check(fixture: Fixture) {
   assertEquals(reference.childWindow, compiled.publicItemChildWindow);
   assertEquals(reference.editedWindow, compiled.publicItemEditedWindow);
   assertEquals(reference.itemArchive, compiled.publicItemArchive);
+  assertEquals(reference.webLinkInput, compiled.webLinkInput);
   assertEquals(reference.searchLookup, compiled.publicSearchLookup);
   assertEquals(reference.mixedLayout, compiled.mixedIssuerStorage);
   const snapshot: Snapshot = {};
@@ -761,6 +774,26 @@ const topics: Fixture = {
 };
 
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/route-planning.tsx", import.meta.url),
+    tables: { routes: "public" },
+    events: [
+      ["ada", "plan", {
+        key: "north",
+        minutes: 155,
+        interval: 60,
+        capacity: 4,
+      }],
+      ["bea", "plan", { key: "full", minutes: 30, interval: 0, capacity: 5 }],
+      ["ada", "plan", {
+        key: "negative",
+        minutes: -20,
+        interval: 50,
+        capacity: 7,
+      }],
+      ["bea", "plan", { key: "empty", minutes: 0, interval: 0, capacity: 3 }],
+    ],
+  },
   {
     source: new URL("./fixtures/dispatch-transforms.tsx", import.meta.url),
     tables: { decisions: "public" },

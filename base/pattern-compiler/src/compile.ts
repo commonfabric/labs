@@ -72,6 +72,7 @@ export type CompileResult =
     queryBinding?: Lowering["queryBinding"];
     publicItemRoute?: Lowering["publicItemRoute"];
     publicActivityWindow?: Lowering["publicActivityWindow"];
+    webLinkInput?: Lowering["webLinkInput"];
     publicItemArchive?: Lowering["publicItemArchive"];
     publicItemProseReferences?: Lowering["publicItemProseReferences"];
     publicItemEditedWindow?: Lowering["publicItemEditedWindow"];
@@ -118,6 +119,56 @@ export function compilePattern(
   return checkPattern(path, lock, draft, undefined, debug);
 }
 
+interface Batch {
+  previous?: ts.SemanticDiagnosticsBuilderProgram;
+  generation: number;
+}
+
+/** Reuses TypeScript's checked library declarations across a batch of independent roots. */
+export function createPatternBatch() {
+  const batch: Batch = { generation: 0 };
+  return (path: string, lock?: FieldLock): CompileResult =>
+    checkPattern(
+      path,
+      lock,
+      false,
+      undefined,
+      false,
+      lock?.declarations,
+      batch,
+    );
+}
+
+function batchDiagnostics(
+  program: ts.Program,
+  host: ts.CompilerHost,
+  template: string,
+  batch: Batch,
+) {
+  batch.generation++;
+  for (const file of program.getSourceFiles()) {
+    // Authored imports are resolved relative to each root. Always recheck them.
+    const fixed = program.isSourceFileDefaultLibrary(file) ||
+      file.fileName === template;
+    Object.assign(file, {
+      version: fixed ? file.text : String(batch.generation),
+    });
+  }
+  const builder = ts.createSemanticDiagnosticsBuilderProgram(
+    program,
+    host,
+    batch.previous,
+  );
+  batch.previous = builder;
+  return ts.sortAndDeduplicateDiagnostics([
+    ...builder.getConfigFileParsingDiagnostics(),
+    ...builder.getOptionsDiagnostics(),
+    ...builder.getSyntacticDiagnostics(),
+    ...builder.getGlobalDiagnostics(),
+    ...builder.getSemanticDiagnostics(),
+  ]);
+}
+
 /** Lowers new declarations while retaining the existing sites as identity evidence. */
 export function compileForDeclarationLock(
   path: string,
@@ -152,6 +203,7 @@ function checkPattern(
   flow?: undefined,
   debug?: boolean,
   prior?: FieldLock["declarations"],
+  batch?: Batch,
 ): CompileResult;
 function checkPattern(
   path: string,
@@ -166,6 +218,7 @@ function checkPattern(
   flow?: CheckFlows,
   debug = false,
   prior = lock?.declarations,
+  batch?: Batch,
 ): CompileResult | FlowResult {
   const options: ts.CompilerOptions = {
     strict: true,
@@ -288,8 +341,12 @@ function checkPattern(
     return source;
   };
   const program = ts.createProgram([sourcePath, templateTypes], options, host);
-  const typeDiagnostics = ts.getPreEmitDiagnostics(program)
-    .filter((item) => item.category === ts.DiagnosticCategory.Error)
+  const checked = batch
+    ? batchDiagnostics(program, host, templateTypes, batch)
+    : ts.getPreEmitDiagnostics(program);
+  const typeDiagnostics = checked.filter((item) =>
+    item.category === ts.DiagnosticCategory.Error
+  )
     .map((item) =>
       position(
         item.file,
@@ -380,6 +437,7 @@ function checkPattern(
       ...(compiler.publicActivityWindow
         ? { publicActivityWindow: compiler.publicActivityWindow }
         : {}),
+      ...(compiler.webLinkInput ? { webLinkInput: compiler.webLinkInput } : {}),
       ...(compiler.publicItemArchive
         ? { publicItemArchive: compiler.publicItemArchive }
         : {}),
