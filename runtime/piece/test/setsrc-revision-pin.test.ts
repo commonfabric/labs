@@ -185,6 +185,41 @@ describe("setsrc revision pin", () => {
     expect(after.pattern).toEqual(read.pattern);
   });
 
+  it("refuses as held, writing nothing, an update whose id another writer lands between its read and its commit", async () => {
+    const piece = await pieces.create(named("P"), { input: {} });
+    const held = await otherWriter(piece);
+    // Hold the update between its read of the piece and its commit.
+    const entered = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const prepare = other.patternManager.prepareSourceUpdate.bind(
+      other.patternManager,
+    );
+    using _held = stub(
+      other.patternManager,
+      "prepareSourceUpdate",
+      async (...args) => {
+        const prepared = await prepare(...args);
+        entered.resolve();
+        await released.promise;
+        return prepared;
+      },
+    );
+    const racing = held.setPattern(named("Q"), { revisionId: "same-id" });
+    await entered.promise;
+    const landed = await piece.setPattern(named("R"), {
+      revisionId: "same-id",
+    });
+    released.resolve();
+
+    const refusal = await racing.then(() => undefined, (error) => error);
+    expect(refusal).toBeInstanceOf(PieceSourceRevisionExistsError);
+    expect(refusal.message).toContain("same-id");
+    const log = getPieceSourceRevisions(piece.getCell());
+    expect(log.filter((revision) => revision.revisionId === "same-id"))
+      .toEqual([expect.objectContaining({ pattern: landed.ref })]);
+    expect((await state(piece)).revisionId).toBe("same-id");
+  });
+
   it("refuses an update pinned `null`, to an empty log, once the log holds a revision", async () => {
     const piece = await pieces.create(named("P"), { input: {} });
     const landed = await piece.setPattern(named("Q"));

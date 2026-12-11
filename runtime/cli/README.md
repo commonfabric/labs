@@ -1848,17 +1848,18 @@ a fresh random one: 1 to 128 letters, digits, `.`, `_`, `:` or `-`, starting
 with a letter or a digit, and not `none`. Any other id is a usage error, and
 nothing is sent. A piece whose source log already holds the id is refused with
 exit status 3 and `revision-exists`, leaving the piece's source as it was. The
-update checks the id when it reads the piece, before either pin, so a held id is
-what a refused update reports whatever its pins say. A caller that chose the id
-before writing knows, after losing the answer, whether the write landed: the id
-is in the log (`cf piece restore --json`) if and only if it did, unless another
-writer chose the same id, and it is the log's end (`getsrc --json`'s
-`revisionId`) if nothing wrote after it. Retrying the same write, with the pins
-it first carried or without them, is refused as `revision-exists`. The id is the
-caller's word, not a proof of who wrote: another writer may choose any id the
-log does not hold yet, so a caller that finds its id held and needs to know the
-revision is its own compares the revision's pattern in the log with the one it
-sent. `--check` refuses an id the log holds, also before either pin.
+update checks the id when it reads the piece, before either pin, and again when
+another write inside its window refuses it, so a held id is what a refused
+update reports whatever its pins say. A caller that chose the id before writing
+knows, after losing the answer, whether the write landed: the id is in the log
+(`cf piece restore --json`) if and only if it did, unless another writer chose
+the same id, and it is the log's end (`getsrc --json`'s `revisionId`) if nothing
+wrote after it. Retrying the same write, with the pins it first carried or
+without them, is refused as `revision-exists`. The id is the caller's word, not
+a proof of who wrote: another writer may choose any id the log does not hold
+yet, so a caller that finds its id held and needs to know the revision is its
+own compares the revision's pattern in the log with the one it sent. `--check`
+refuses an id the log holds, also before either pin.
 
 On a serving deployment both flags travel with the `setsrc` verb, and the
 serving runtime checks them as this process does. A deployment whose memory

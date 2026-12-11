@@ -657,10 +657,11 @@ export interface PatternUpdateOptions {
    * The id the revision this update appends gets, in place of a fresh random
    * one, in the form {@link isCallerSourceRevisionId} accepts. A log that
    * already holds it refuses with {@link PieceSourceRevisionExistsError},
-   * checked when the update reads the piece, before either pin. That answer
-   * says only that the id is in the log: a caller that lost the answer to a
-   * write and retries it learns the write landed when nobody else could have
-   * chosen the id, and otherwise reads the log
+   * checked when the update reads the piece, before either pin, and again
+   * when another write landing inside the update's window refuses it. That
+   * answer says only that the id is in the log: a caller that lost the
+   * answer to a write and retries it learns the write landed when nobody
+   * else could have chosen the id, and otherwise reads the log
    * ({@link getPieceSourceRevisions}) for the revision's pattern.
    */
   revisionId?: string;
@@ -6002,13 +6003,27 @@ export class PieceController<T = unknown> {
           refresh: { status: "failed", warning },
         };
       }
-      if (
-        chosenRevisionId !== undefined &&
-        describeFailure(error).includes(PIECE_SOURCE_REVISION_EXISTS)
-      ) {
-        throw new PieceSourceRevisionExistsError(
-          revisionExistsMessage(chosenRevisionId),
-        );
+      if (chosenRevisionId !== undefined) {
+        const failure = describeFailure(error);
+        // A source write landed between this update's read and its commit,
+        // so this one wrote nothing. If that write left the caller's id in
+        // the log, the id is what the caller hears, as it would at the read:
+        // the log only grows, so a held id read now was held when this
+        // update was refused. The runner's own duplicate check, the first
+        // arm, stays as a backstop: its transaction compares the source
+        // state it read before that check, and an append-only log cannot
+        // gain an id without that state changing, so no path reaches it.
+        if (
+          failure.includes(PIECE_SOURCE_REVISION_EXISTS) ||
+          (failure.includes(PIECE_SOURCE_MOVED) &&
+            getPieceSourceRevisions(this.#cell).some((revision) =>
+              revision.revisionId === chosenRevisionId
+            ))
+        ) {
+          throw new PieceSourceRevisionExistsError(
+            revisionExistsMessage(chosenRevisionId),
+          );
+        }
       }
       throw pinnedSourceMoved(error, proved);
     }
