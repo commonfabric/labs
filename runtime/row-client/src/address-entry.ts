@@ -11,7 +11,7 @@ import {
 
 interface RowDestination {
   workload?: string;
-  topic?: string;
+  itemKey?: string;
   instance?: string;
 }
 
@@ -26,7 +26,11 @@ function roomInstance(member: string): string {
     : member;
 }
 
-export function resolveAddress(url: URL, space: string): RowDestination {
+export function resolveAddress(
+  url: URL,
+  space: string,
+  numericPaths: ReadonlyMap<string, string>,
+): RowDestination {
   const view = urlToAppView(url);
   if (
     !isAppView(view) || !("spaceName" in view) || view.spaceName !== space ||
@@ -39,35 +43,36 @@ export function resolveAddress(url: URL, space: string): RowDestination {
 
   const { pieceSlug, pieceMember } = view;
   if (!pieceSlug) return {};
-  if (pieceSlug === "top" && pieceMember) {
+  const collection = numericPaths.get(pieceSlug);
+  if (collection && pieceMember && /^\d+$/.test(pieceMember)) {
     if (
       !/^[1-9]\d*$/.test(pieceMember) ||
       !Number.isSafeInteger(Number(pieceMember))
     ) {
       throw new Error("Unknown view");
     }
-    return { workload: "topics", topic: "[" + pieceMember + "]" };
+    return { workload: collection, itemKey: "[" + pieceMember + "]" };
   }
   const workload = rowWorkloadId(pieceSlug);
   if (rowWorkloadSlug(workload) !== pieceSlug) throw new Error("Unknown view");
   if (!pieceMember) return { workload };
   const instance = roomInstance(pieceMember);
-  if (workload !== "fabrichat" && !isDeclaredRoom(instance)) {
+  if (!isDeclaredRoom(instance)) {
     throw new Error("Unknown view");
   }
   return { workload, instance };
 }
 
-export function topicPath(spaceName: string, number: string): string {
-  return appViewToUrlPath({ spaceName, pieceSlug: "top", pieceMember: number });
-}
-
-export function topicBoardPath(spaceName: string): string {
-  return appViewToUrlPath({ spaceName, pieceSlug: "topics" });
+export function numericItemPath(
+  spaceName: string,
+  pieceSlug: string,
+  number: string,
+): string {
+  return appViewToUrlPath({ spaceName, pieceSlug, pieceMember: number });
 }
 
 export function isDeclaredRoom(value: string): boolean {
-  return /^(?:cfrow1:[0-9a-f]{64}|shared:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
+  return /^(?:cfrow1:[0-9a-f]{64}|(?:shared:)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
     .test(value);
 }
 

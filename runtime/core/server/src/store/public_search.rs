@@ -33,6 +33,10 @@ pub(super) fn unknown() -> Failure {
 }
 
 impl Binding {
+    pub(super) fn relation(&self) -> &str {
+        &self.relation
+    }
+
     pub(super) fn verify(spec: &Value, program: &Program) -> Result<Self> {
         let invalid = || {
             Failure::new(

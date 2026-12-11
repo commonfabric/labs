@@ -164,6 +164,7 @@
   },
   {
     "id": "topics",
+    "numericItemPath": "top",
     "itemDetailAddon": "topics-discussion-v1",
     "title": "Topics",
     "private": false,

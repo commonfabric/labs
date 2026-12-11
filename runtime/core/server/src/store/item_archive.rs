@@ -8,12 +8,21 @@ use serde_json::{Map, Value, json};
 
 use crate::{Failure, Result};
 
-use super::{Store, public_record::Lookup};
+use super::{Program, Store, public_record::Lookup};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Projection {
     output: String,
+    fields: Vec<String>,
+    #[serde(default)]
+    summary: Option<Summary>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Summary {
+    window: String,
     fields: Vec<String>,
 }
 
@@ -38,18 +47,47 @@ fn safe_name(name: &str) -> bool {
 }
 
 impl Projection {
-    pub(super) fn verify(value: &Value, lookup: &Lookup) -> Result<Self> {
+    pub(super) fn verify(value: &Value, lookup: &Lookup, program: &Program) -> Result<Self> {
         let invalid = || Failure::new(409, "Invalid public item archive projection");
         let projection: Self = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
         if !safe_name(&projection.output)
             || lookup.includes(&projection.output)
-            || !(1..=16).contains(&projection.fields.len())
-            || !projection.fields.iter().all(|field| safe_name(field))
-            || projection.fields.iter().collect::<BTreeSet<_>>().len() != projection.fields.len()
+            || !fields_are_safe(&projection.fields)
+            || projection.summary.as_ref().is_some_and(|summary| {
+                projection.output == "activity"
+                    || (program
+                        .public_search
+                        .as_ref()
+                        .is_some_and(|search| search.relation() == lookup.relation())
+                        && matches!(
+                            projection.output.as_str(),
+                            "score" | "spans" | "number" | "position" | "title" | "body"
+                        ))
+                    || !fields_are_safe(&summary.fields)
+                    || !summary
+                        .fields
+                        .iter()
+                        .all(|field| projection.fields.contains(field))
+                    || program.compiled.public_windows().is_none_or(|windows| {
+                        !windows.iter().any(|window| {
+                            window.output == summary.window
+                                && window.table == lookup.relation()
+                                && window.limit.is_some()
+                                && window.projection.as_ref().is_some_and(|fields| {
+                                    fields.get("$key").map(String::as_str) == Some("$key")
+                                        && !fields.contains_key(&projection.output)
+                                })
+                        })
+                    })
+            })
         {
             return Err(invalid());
         }
         Ok(projection)
+    }
+
+    pub(super) fn same_detail(&self, other: &Self) -> bool {
+        self.output == other.output && self.fields == other.fields
     }
 
     pub(super) fn outputs(&self, name: &str) -> bool {
@@ -69,16 +107,132 @@ impl Projection {
             .optional()?;
         if let Some(raw) = raw {
             let mut source: Map<String, Value> = serde_json::from_str(&raw)?;
-            let projected: Map<String, Value> = self
-                .fields
-                .iter()
-                .filter_map(|field| source.remove(field).map(|value| (field.clone(), value)))
-                .collect();
+            let projected = fields_from(&self.fields, &mut source);
             item.insert(self.output.clone(), Value::Object(projected));
             return Ok(true);
         }
         Ok(false)
     }
+}
+
+fn fields_are_safe(fields: &[String]) -> bool {
+    (1..=16).contains(&fields.len())
+        && fields.iter().all(|field| safe_name(field))
+        && fields.iter().collect::<BTreeSet<_>>().len() == fields.len()
+}
+
+fn fields_from(fields: &[String], source: &mut Map<String, Value>) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter_map(|field| source.remove(field).map(|value| (field.clone(), value)))
+        .collect()
+}
+
+fn project_summaries(
+    connection: &Connection,
+    workload: &str,
+    rows: &mut [Value],
+    key_field: &str,
+    output: &str,
+    fields: Option<&[String]>,
+) -> Result<()> {
+    let keys = rows
+        .iter()
+        .filter_map(|row| row[key_field].as_str())
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut select = connection.prepare_cached(
+        "SELECT row_key,summary FROM row_item_archive
+         WHERE workload=?1 AND summary IS NOT NULL AND row_key IN (SELECT value FROM json_each(?2))"
+    )?;
+    let mut summaries = std::collections::BTreeMap::new();
+    let mut selected = select.query(rusqlite::params![workload, serde_json::to_string(&keys)?])?;
+    while let Some(row) = selected.next()? {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        let mut summary: Value = serde_json::from_str(&raw)?;
+        if let Some(fields) = fields {
+            let source = summary
+                .as_object_mut()
+                .ok_or_else(|| Failure::internal("Invalid captured archive summary"))?;
+            summary = Value::Object(fields_from(fields, source));
+        }
+        summaries.insert(key, summary);
+    }
+    for row in rows {
+        if let Some(summary) = row[key_field]
+            .as_str()
+            .and_then(|key| summaries.remove(key))
+        {
+            row[output] = summary;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn project_board(
+    connection: &Connection,
+    workload: &str,
+    program: &Program,
+    view: &mut Value,
+) -> Result<()> {
+    let (window, output, fields) = if let Some((projection, summary)) =
+        program.item_archive.as_ref().and_then(|projection| {
+            projection
+                .summary
+                .as_ref()
+                .map(|summary| (projection, summary))
+        }) {
+        (
+            summary.window.as_str(),
+            projection.output.as_str(),
+            Some(summary.fields.as_slice()),
+        )
+    } else if workload == "topics" && super::topics_search::supported(program) {
+        // Retained Topics displays predate declared summary fields.
+        ("topics", "archive", None)
+    } else {
+        return Ok(());
+    };
+    if let Some(rows) = view[window].as_array_mut() {
+        project_summaries(connection, workload, rows, "$key", output, fields)?;
+    }
+    Ok(())
+}
+
+pub(super) fn project_search(
+    connection: &Connection,
+    workload: &str,
+    program: &Program,
+    reply: &mut Value,
+) -> Result<()> {
+    let (output, fields) = if let Some((projection, summary)) =
+        program.item_archive.as_ref().and_then(|projection| {
+            projection
+                .summary
+                .as_ref()
+                .map(|summary| (projection, summary))
+        }) {
+        if program
+            .public_record
+            .as_ref()
+            .zip(program.public_search.as_ref())
+            .is_none_or(|(record, search)| record.relation() != search.relation())
+        {
+            return Ok(());
+        }
+        (projection.output.as_str(), Some(summary.fields.as_slice()))
+    } else if workload == "topics" && super::topics_search::supported(program) {
+        ("archive", None)
+    } else {
+        return Ok(());
+    };
+    let hits = reply["hits"]
+        .as_array_mut()
+        .ok_or_else(|| Failure::internal("Missing archive search hits"))?;
+    project_summaries(connection, workload, hits, "key", output, fields)
 }
 
 pub(super) fn install(connection: &Connection) -> Result<()> {

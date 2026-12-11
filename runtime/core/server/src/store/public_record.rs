@@ -137,6 +137,10 @@ impl Lookup {
         })
     }
 
+    pub(super) fn relation(&self) -> &str {
+        &self.relation
+    }
+
     pub(super) fn includes(&self, name: &str) -> bool {
         self.fields.iter().any(|column| column.name == name)
     }

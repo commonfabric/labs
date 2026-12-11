@@ -124,19 +124,28 @@ reads the selected item through the authenticated item endpoint and its
 subscription. Navigation, an offline transition, or a principal change clears
 the previous item before it can render again.
 
-Topics declares the numeric tuple variant. The historical `/top/<number>`
-address still opens the archived discussion, with its existing viewer and writer
-controls.
+An operator can assign a numeric collection a short path with the startup
+catalog's `numericItemPath`. The Topics catalog uses `top`, so existing
+`/default/top/2884` links open the same discussion. A Trail Register can use
+`mile` for `/default/mile/13`. Both resolve through the selected workload's
+verified record projection. On direct entry, the browser requests the record
+with the board's first frame. Its session, workload, descriptor and row key must
+match before the browser can display it.
 
 An optional `publicItemArchive(output, fields)` projects named fields from
 captured public metadata under an item output of the author's choice. The host
 reads the archive by workload and exact key after checking the current public
 record. A captured entry cannot make an absent row discoverable or create edit
 authority. The archive is operator-provisioned by the stopped snapshot fixture,
-with no mutation endpoint. The older Topics snapshot remains in its original
-table. The release catalog explicitly attaches the compatibility projection for
-today's Topics discussion and links separately from its authored archive
+with no mutation endpoint. Converted archives share a table keyed by workload
+and row. The release catalog explicitly attaches the compatibility projection
+for today's Topics discussion and links separately from its authored archive
 mapping.
+
+The four-argument declaration adds a bounded public board projection and an
+explicit subset of summary fields. The board and matching public search results
+attach those fields only to keys admitted by the existing view or index. The
+selected item retains its separate detail projection.
 
 ### Converting historical archive storage
 
@@ -158,6 +167,27 @@ conversion.
 A converted or newly imported archive uses format 6. Older hosts refuse to open
 it. A rollback uses the pre-conversion backup and its matching restore journal
 with the previous host, accounting for writes accepted since backup.
+
+## Select related records
+
+An authored screen can put `data-related-collection` on its first section with
+the name of a verified indexed collection. Buttons with
+`data-related-select={row.$key}` select the root under the current workload,
+session, and room. The shell reads the root and up to 50 indexed direct
+children, and checks the returned selection and principal before rendering. An
+authored panel can mark its heading, first input, and close control to manage
+keyboard focus. The ordinary renderer also exposes the checked result if the
+pattern supplies no presentation adapter.
+
+A dedicated scoped subscription updates the selected root even when its changes
+leave the board window equal. It checks the actor, current room admission, and
+installed plan before delivery. It sends the latest bounded result only when
+that result changes. The stream retains a single pending frame. It allows one
+root and up to 50 direct children, up to 512 KiB of primary row bodies, up to
+1,024 companion rows and 512 KiB of companion bodies, and a final frame of at
+most 1 MiB. An over-budget projection is unavailable. A room change, transport
+loss, or revoked view clears the selection. Archived displays retain their local
+selection controls.
 
 ## Search a declared public projection
 

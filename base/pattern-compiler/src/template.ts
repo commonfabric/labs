@@ -78,16 +78,30 @@ function localLink(value: Value): boolean {
 type Input = { type: string; required: boolean };
 
 const textInput = { type: "string", required: true };
+type PresentationRows = Record<string, {
+  optional?: true;
+  fields: Record<string, "boolean" | "number" | "principal" | "string">;
+}>;
+
 const presentations = {
   fabrichat: {
     rows: {
       messages: {
-        $key: "string",
-        issuer: "principal",
-        text: "string",
-        replyTo: "string",
+        fields: {
+          $key: "string",
+          issuer: "principal",
+          text: "string",
+          replyTo: "string",
+        },
       },
-    },
+      mainReplies: { optional: true, fields: { $key: "string" } },
+      messageEdits: { optional: true, fields: { messageId: "string" } },
+      reactions: {
+        optional: true,
+        fields: { messageId: "string", emoji: "string", issuer: "principal" },
+      },
+      replyPlacement: { optional: true, fields: { alsoToMain: "boolean" } },
+    } satisfies PresentationRows,
     fields: [
       "room",
       "hasMessages",
@@ -105,13 +119,15 @@ const presentations = {
   topics: {
     rows: {
       topics: {
-        $key: "string",
-        title: "string",
-        body: "string",
-        number: "number",
+        fields: {
+          $key: "string",
+          title: "string",
+          body: "string",
+          number: "number",
+        },
       },
-      references: { sourceId: "string", targetId: "string" },
-    },
+      references: { fields: { sourceId: "string", targetId: "string" } },
+    } satisfies PresentationRows,
     fields: [
       "detailScreen",
       "searchQuery",
@@ -223,8 +239,15 @@ export function lowerTemplate(
     );
   }
   if (adapter) {
-    for (const [name, fields] of Object.entries(adapter.rows)) {
+    const expectedTypes = {
+      boolean: checker.getBooleanType(),
+      number: checker.getNumberType(),
+      string: checker.getStringType(),
+    };
+    const requirements: PresentationRows = adapter.rows;
+    for (const [name, { optional, fields }] of Object.entries(requirements)) {
       const actual = outputs.get(name);
+      if (!actual && optional) continue;
       const row = actual && checker.isArrayType(actual)
         ? checker.getTypeArguments(actual as ts.TypeReference)[0]
         : undefined;
@@ -233,15 +256,12 @@ export function lowerTemplate(
         const type = property &&
           checker.getTypeOfSymbolAtLocation(property, callback.parameters[0]);
         const branded = type?.aliasSymbol?.declarations?.[0];
-        const expected = kind === "number"
-          ? checker.getNumberType()
-          : checker.getStringType();
         if (
           !type || (type.flags & ts.TypeFlags.Any) ||
           !(kind === "principal"
             ? branded && ts.isTypeAliasDeclaration(branded) &&
               intrinsic(branded.name, "Principal")
-            : checker.isTypeAssignableTo(type, expected))
+            : checker.isTypeAssignableTo(type, expectedTypes[kind]))
         ) {
           return refuse(
             input,
@@ -251,6 +271,8 @@ export function lowerTemplate(
       }
     }
   }
+  // Adapter fields belong to the generated client model. The backing
+  // projection is checked above and the callback uses the adapter overload.
   for (const property of checker.getPropertiesOfType(parameters)) {
     const actual = outputs.get(property.getName());
     const declared = checker.getTypeOfSymbolAtLocation(

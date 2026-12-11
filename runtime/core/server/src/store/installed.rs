@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn check_catalog(db: &Connection, seeds: &BTreeMap<String, Program>) -> Result<()> {
+    super::room_directory::check_personal_destinations(seeds.values())?;
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS crr_catalog_scope (

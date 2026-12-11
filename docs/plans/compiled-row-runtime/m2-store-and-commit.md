@@ -139,6 +139,27 @@ unqualified by this local fixture.
   not change with the number of readers. Bytes retained after a relation is
   dropped return to the level before it was loaded.
 
+The native packed-image test counts the requested storage of unique primitive
+chunks at 100, 1,000 and 10,000 rows. It checks sharing across two reader roots,
+one new chunk after changing a scalar, and weak-reference expiry when the last
+root drops. The sizes include fixed arrays and string buffer capacity. They
+exclude the persistent trees, `Arc` allocation headers, mixed values and the
+allocator's retained pages.
+
+The [managed reader accounting rehearsal](../../../runtime/core/server/tests/store_memory_accounting.py)
+compares matched public JSON and typed relations with bounded indexed reads
+and a filtered view requiring the full relation. Two subscribed readers
+observe the same durable edit. After they disconnect, the OS observes all space file
+descriptors closed and the writer lock available. Receipts and expected rows
+are checked after wake and process reopen. The rehearsal records external
+process RSS. On Darwin, `--darwin-heap` also reads live malloc counts and bytes
+without runtime counters. The optional `--sqlite-cli` probe reports pager calls
+on the same indexed statement using a separate cold connection. Resident
+pages track residency. Live malloc bytes track current allocations. Neither
+provides per-space allocation attribution. The full
+per-space arena, exact physical wake page counts and post-park zero-byte
+assertion still need qualification.
+
 ### M2.5 The dictionary and the policies
 
 - [ ] **Goal.** Label identifiers, their atoms and clauses, policies, and

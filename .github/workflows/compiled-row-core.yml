@@ -159,6 +159,7 @@ jobs:
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_conversion.py target/debug/commonfabric-row-server
+          python3 -B server/tests/store_memory_accounting.py target/debug/commonfabric-row-server
           python3 -B server/tests/private_totals.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_comment_edits.py target/debug/commonfabric-row-server
@@ -174,6 +175,7 @@ jobs:
           python3 -B server/tests/tool_adapters.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_paired_delivery.py target/debug/commonfabric-row-server
+          python3 -B server/tests/lunch_paired_delivery.py target/debug/commonfabric-row-server --seed 10482
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_rules.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_rule_peers.py target/debug/commonfabric-row-server
@@ -182,6 +184,7 @@ jobs:
           python3 -B server/tests/legacy_store.py target/debug/commonfabric-row-server
           python3 -B server/tests/backup_restore.py target/debug/commonfabric-row-server
           python3 -B server/tests/label_backup_restore.py target/debug/commonfabric-row-server
+          python3 -B server/tests/review_backup_restore.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server
           python3 -B server/tests/effect_stream_recovery.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_subscription.py target/debug/commonfabric-row-server
@@ -230,6 +233,7 @@ jobs:
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/descriptor_offline.py target/debug/commonfabric-row-server
           python3 -B server/tests/item_route.py target/debug/commonfabric-row-server
+          python3 -B server/tests/related_collection.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser

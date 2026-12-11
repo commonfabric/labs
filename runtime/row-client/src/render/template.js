@@ -478,6 +478,13 @@ function compileElement(template) {
           element.disabled = !writable ||
             Boolean(read(attrs.disabled, scope)) ||
             (host.saving() && !busy);
+          // Native disabling would move focus during an outstanding receipt.
+          if (busy) element.setAttribute("aria-disabled", "true");
+          else if (tag === "button" || tag === "cf-button") {
+            const authored = read(attrs["aria-disabled"], scope);
+            if (authored == null) element.removeAttribute("aria-disabled");
+            else element.setAttribute("aria-disabled", String(authored));
+          }
         }
       }
       if (

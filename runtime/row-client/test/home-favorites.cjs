@@ -35,10 +35,46 @@ async function check(origin) {
       await first.getByRole("link", { name: "Open room" }).getAttribute("href"),
       owner.url(),
     ).hash;
-    await first.getByRole("button", { name: "Add Design to favorites" })
-      .click();
-    await spaces.getByRole("button", { name: "Add General to favorites" })
-      .click();
+    const addDesign = first.getByRole("button", {
+      name: "Add Design to favorites",
+    });
+    const addGeneral = spaces.getByRole("button", {
+      name: "Add General to favorites",
+    });
+    let releaseFirst;
+    const firstMayFinish = new Promise((resolve) => releaseFirst = resolve);
+    let held = false;
+    let posts = 0;
+    const holdFirst = async (route) => {
+      if (route.request().postDataJSON().action === "addFavorite") {
+        posts++;
+        if (!held) {
+          held = true;
+          await firstMayFinish;
+        }
+      }
+      await route.continue();
+    };
+    await owner.route("**/api/event", holdFirst);
+    const design = owner.waitForRequest((request) =>
+      request.method() === "POST" &&
+      request.url().endsWith("/api/event") &&
+      request.postDataJSON().action === "addFavorite"
+    );
+    try {
+      await addDesign.click();
+      await design;
+      assert.equal(await addGeneral.isDisabled(), true);
+    } finally {
+      releaseFirst();
+    }
+    // The second click waits for the first receipt and view reconciliation.
+    await addGeneral.click();
+    await owner.getByRole("button", {
+      name: "Remove General from favorites",
+    }).waitFor();
+    assert.equal(posts, 2);
+    await owner.unroute("**/api/event", holdFirst);
 
     const favorites = (page) => page.getByRole("region", { name: "Favorites" });
     const deepLink = new URL("/#home?tab=favorites", origin).href;

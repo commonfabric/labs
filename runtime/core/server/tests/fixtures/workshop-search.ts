@@ -8,6 +8,9 @@ import {
   compareRowKeys,
   type Integer,
   type LocalRelation,
+  publicItemArchive,
+  publicItemRoute,
+  publicRecordLookup,
   publicSearchLookup,
   require,
   rowKey,
@@ -51,6 +54,18 @@ const put = handler<Edit, Ledger>((event, { entries }) => {
 const erase = handler<{ key: string }, Ledger>((event, { entries }) => {
   entries.deleteKey(event.key);
 });
+
+export const workshopRecord = publicRecordLookup("entries", [
+  "title",
+  "content",
+]);
+export const workshopItem = publicItemRoute("key");
+export const sourceArchive = publicItemArchive(
+  "provenance",
+  ["edition", "notes"],
+  "entries",
+  ["edition"],
+);
 
 export const workshopSearch = publicSearchLookup(
   "entries",

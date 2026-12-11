@@ -40,7 +40,15 @@ function namedMessage(actor, message, counts) {
 
 export function chatModel(
   view,
-  { saving, room, instance, actor, replyRoot, editor, canWrite },
+  {
+    saving,
+    room,
+    instance,
+    actor,
+    replyRoot,
+    editor,
+    canWrite,
+  },
 ) {
   const replies = new Map();
   const main = [];
@@ -341,7 +349,7 @@ const projected = ({ key, ...row }) => ({ ...row, $key: key });
 export const authoredModels = {
   fabrichat(view, context) {
     const model = chatModel(view, context);
-    const threads = model.threads.map((
+    const threadPresentation = (
       {
         key,
         author,
@@ -376,16 +384,23 @@ export const authoredModels = {
       canEdit,
       editing,
       edited,
-    }));
+    });
+    const threads = model.threads.map(threadPresentation);
+    const selected = context.selectedRelated &&
+      chatModel(context.selectedRelated, context).threads.find((row) =>
+        row.key === context.replyRoot
+      );
     return {
       room: model.room,
       hasFileDirectory: context.filesAvailable,
       hasMessages: model.hasMessages,
       messageLabel: model.send.label,
       threads,
-      threadPanel: threads.filter((thread) =>
-        thread.opened && thread.$key === thread.rootKey
-      ),
+      threadPanel: context.relatedCollection
+        ? selected ? [threadPresentation(selected)] : []
+        : threads.filter((thread) =>
+          thread.opened && thread.$key === thread.rootKey
+        ),
     };
   },
   topics(view, context) {

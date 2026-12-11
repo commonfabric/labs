@@ -119,13 +119,54 @@ def bounded_cycle(root, binary):
     back = {**rule, "source":"target", "target":"source",
             "source_actor":rule["target_actor"], "target_actor":rule["source_actor"]}
     configure(root, [rule, back])
+    source = root / "source.sqlite"
+    target = root / "target.sqlite"
+    roots = [
+        {"id": str(uuid.uuid4()), "workload": "topics", "action": "file",
+         "args": {"title": title, "body": body}}
+        for title, body in [("Cycle one", "Garden"), ("Cycle two", "Public")]
+    ]
+
+    def post(port, event):
+        return call(port, "/spaces/source/api/event", writer, event)[0]
+
+    def deliveries(db, count):
+        await_outcomes(db, count)
+        rows = fetch(db, "SELECT hops,payload,outcome FROM row_public_feed ORDER BY position")
+        return [(hops, json.loads(payload), json.loads(outcome)) for hops, payload, outcome in rows]
+
     with running_process(binary, root, port):
-        assert file(port, "source", writer, "Cycle", "Public")["ok"]
-        outcomes = await_outcomes(root / "source.sqlite", 5)
-        assert outcomes[-1]["reply"]["error"]["code"] == "hop_limit"
-        assert len(topic_titles(port, "source", writer)) == 5
-        assert len(topic_titles(port, "target", target_writer)) == 4
-        assert fetch(root / "target.sqlite", "SELECT count(*) FROM row_public_inbox") == [(4,)]
+        receipts = [post(port, event) for event in roots]
+        assert all(receipt["ok"] for receipt in receipts)
+        assert post(port, roots[0]) == receipts[0]
+        before = (deliveries(source, 10), deliveries(target, 8))
+
+    # Each authored operation swaps title and body. An even hop arrives
+    # with the root values again, but keeps its own delivery identity.
+    expectations = (([1, 3, 5, 7, 8], True), ([2, 4, 6, 8], False))
+    for source_rows, (hops, terminal) in zip(before, expectations, strict=True):
+        for event in roots:
+            args = event["args"]
+            swapped = {"title": args["body"], "body": args["title"]}
+            payload = swapped if terminal else args
+            chain = [(hop, result) for hop, projected, result in source_rows if projected == payload]
+            assert [hop for hop, _ in chain] == hops
+            statuses = [200] * 4 + ([422] if terminal else [])
+            assert [result["status"] for _, result in chain] == statuses
+            if terminal:
+                assert chain[-1][1]["reply"]["error"]["code"] == "hop_limit"
+
+    with running_process(binary, root, port):
+        assert [post(port, event) for event in roots] == receipts
+        assert (deliveries(source, 10), deliveries(target, 8)) == before
+        assert sorted(topic_titles(port, "source", writer)) == sorted(
+            [event["args"]["title"] for event in roots] * 5
+        )
+        assert sorted(topic_titles(port, "target", target_writer)) == sorted(
+            [event["args"]["body"] for event in roots] * 4
+        )
+        assert fetch(source, "SELECT count(*) FROM row_public_inbox") == [(8,)]
+        assert fetch(target, "SELECT count(*) FROM row_public_inbox") == [(8,)]
 
 
 def independent_destinations(root, binary):

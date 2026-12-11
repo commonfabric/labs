@@ -128,6 +128,8 @@ impl Writer {
         commonfabric_core_store::effects::journal::install_schema(&writer.journal)
             .map_err(Failure::internal)?;
         writer.sync_effects(db, None)?;
+        commonfabric_core_store::reviews::journal::reopen(db, &mut writer.journal, &writer.id)
+            .map_err(Failure::internal)?;
         writer.reserve(db)?;
         Ok(writer)
     }

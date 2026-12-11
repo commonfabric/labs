@@ -119,6 +119,12 @@ function itemRoutes(active, request, changed) {
     const ready = (frame) =>
       ownsFrame(scope, frame) && frame.item?.key === selected &&
       stamp(frame.stamp);
+    if (
+      ownsFrame(scope, seed) && seed.key === selected && seed.missing === true
+    ) {
+      publish({ error: "Unknown item" });
+      return;
+    }
     try {
       let result = seed;
       if (!ready(result)) {
@@ -178,6 +184,10 @@ let shellPath;
 let instance;
 let actor;
 let replyRoot;
+let related;
+let relatedRead;
+let relatedStream;
+
 let replyOpener;
 let chatEditor;
 let itemListScroll = 0;
@@ -213,6 +223,12 @@ const startupPatterns = new Map(
 
 const validPatternId = (id) =>
   typeof id === "string" && /^[a-z0-9_-]{1,64}$/.test(id);
+
+const numericItemPaths = new Map();
+for (const [workload, link] of startupPatterns) {
+  const path = link.dataset.numericItemPath;
+  if (path) numericItemPaths.set(path, workload);
+}
 
 function catalog() {
   return catalogRequest ??= request("api/catalog").then(({ patterns }) =>
@@ -361,7 +377,9 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
       state.retainStale = undefined;
     }
     state.prediction = prediction;
-    if (isCurrent(name, room)) render();
+    if (isCurrent(name, room)) {
+      render();
+    }
   }
 }
 
@@ -794,6 +812,7 @@ function roomLabel(view) {
 const items = itemRoutes(() => itemScope, request, render);
 
 function clearItems() {
+  clearRelated();
   itemScope = undefined;
   items.reset();
 }
@@ -810,8 +829,9 @@ function startItems(name, room, viewer, seededKey, initialDetail) {
     role: viewer.role,
     digest: display.digest,
   };
-  const seed = initialDetail && key === seededKey
-    ? { ...initialDetail, actor: viewer, item: initialDetail.topic }
+  const seed = key === seededKey && initialDetail?.workload === name &&
+      initialDetail.digest === display.digest
+    ? initialDetail
     : undefined;
   showItemScreen(key, seed);
 }
@@ -821,7 +841,7 @@ function linkedItem(name, format) {
     new URL(location.href),
     name,
     format,
-    addressDestination?.topic,
+    addressDestination?.itemKey,
   );
 }
 
@@ -843,15 +863,16 @@ function showItemScreen(key, seed) {
   void items.select(key, seed, itemPreview(key));
 }
 
-function itemHref(name, format, value, legacy) {
+function itemHref(name, format, value) {
   if (!addressSpace) {
     return "#" + name + (value === undefined ? "" : "?" +
       new URLSearchParams({ [itemParameter(format)]: value }));
   }
-  if (legacy && addressModule) {
+  const path = startupPatterns.get(name)?.dataset.numericItemPath;
+  if (path && format === "number" && addressModule) {
     return value === undefined
-      ? addressModule.topicBoardPath(addressSpace)
-      : addressModule.topicPath(addressSpace, value);
+      ? addressModule.roomPath(addressSpace, name)
+      : addressModule.numericItemPath(addressSpace, path, value);
   }
   const url = new URL(location.href);
   url.hash = "";
@@ -968,10 +989,149 @@ function openItemLink(key) {
   if (!format) return;
   const value = format === "number" ? key.match(/^\[([1-9]\d*)\]$/)?.[1] : key;
   if (!value) return;
-  const href = itemHref(workload, format, value, workload === "topics");
+  const href = itemHref(workload, format, value);
   if (addressSpace) visitPath(href);
   else location.hash = href.slice(1);
 }
+
+function clearRelated() {
+  relatedRead?.abort();
+  relatedRead = undefined;
+  relatedStream?.close();
+  relatedStream = undefined;
+  related = undefined;
+}
+
+async function readRelated(selection, revision) {
+  const pending = new AbortController();
+  relatedRead = pending;
+  let position = revision;
+  const params = scope(selection.workload, selection.instance);
+  params.set("relation", selection.relation);
+  params.set("root", selection.root);
+  params.set("bound", "true");
+  const current = () =>
+    related === selection && relatedRead === pending &&
+    isCurrent(selection.workload, selection.instance) &&
+    actor?.id === selection.actor && actor?.role === selection.role &&
+    installed?.descriptor.digest === selection.digest && navigator.onLine;
+  const display = (view, error) => {
+    selection.view = view;
+    selection.error = error;
+    rendered = undefined;
+    render();
+  };
+  const failed = (message) => {
+    relatedStream?.close();
+    relatedStream = undefined;
+    display(undefined, message);
+    showNotice(message, true);
+  };
+  const accept = (result) => {
+    const binding = result.binding;
+    if (
+      binding?.actor?.id !== selection.actor ||
+      binding.actor?.role !== selection.role ||
+      binding.workload !== selection.workload ||
+      binding.instance !== (selection.instance ?? null) ||
+      binding.relation !== selection.relation ||
+      binding.root !== selection.root ||
+      binding.digest !== selection.digest || !result.view ||
+      !Number.isSafeInteger(result.revision)
+    ) throw new Error("The related records could not be verified.");
+    if (result.revision < position) return;
+    position = result.revision;
+    display(result.view, undefined);
+    if (selection.moveFocus) {
+      selection.moveFocus = false;
+      const panel = content.querySelector("[data-related-panel]");
+      const focus = selection.role === "writer" &&
+          !panel?.querySelector("[data-related-child]")
+        ? panel?.querySelector("[data-related-focus]:enabled")
+        : undefined;
+      const heading = panel?.querySelector("[data-related-heading]");
+      if (heading) heading.tabIndex = -1;
+      (focus ?? heading)?.focus();
+    }
+  };
+  try {
+    const result = await request("api/collection-thread?" + params, {
+      signal: pending.signal,
+    });
+    if (!current()) return;
+    accept(result);
+    const stream = new EventSource("api/collection-thread/subscribe?" + params);
+    relatedStream = stream;
+    stream.onmessage = ({ data }) => {
+      if (!current() || relatedStream !== stream) return;
+      try {
+        const frame = JSON.parse(data);
+        if (frame.unavailable) throw new Error("Related records unavailable.");
+        accept(frame);
+      } catch (error) {
+        failed(error.message);
+      }
+    };
+    stream.onerror = () => {
+      if (!current() || relatedStream !== stream) return;
+      if (stream.readyState === EventSource.CLOSED) {
+        failed("Related records unavailable.");
+      } else display(undefined, "Reconnecting to related records…");
+    };
+  } catch (error) {
+    if (current()) failed(error.message);
+  }
+}
+
+content.addEventListener("click", (event) => {
+  const trigger = event.target.closest?.(
+    "button[data-related-select], button[data-related-close]",
+  );
+  const relation = installed?.descriptor.relatedCollection;
+  if (!relation || !trigger || !actor || !record(workload, instance).fresh) {
+    return;
+  }
+  if (
+    trigger.closest("[data-related-collection]")?.dataset.relatedCollection !==
+      relation
+  ) {
+    return;
+  }
+  const root = trigger.dataset.relatedSelect;
+  if (trigger.hasAttribute("data-related-close") || related?.root === root) {
+    const previous = related;
+    if (!previous) return;
+    clearRelated();
+    render();
+    const opener = content.contains(previous.opener)
+      ? previous.opener
+      : content.querySelector(
+        `button[data-related-select="${CSS.escape(previous.root)}"]`,
+      );
+    opener?.focus();
+    return;
+  }
+  if (
+    typeof root !== "string" || !root ||
+    new TextEncoder().encode(root).length > 4096
+  ) {
+    return;
+  }
+  clearRelated();
+  related = {
+    root,
+    relation,
+    workload,
+    instance,
+    actor: actor.id,
+    role: actor.role,
+    digest: installed.descriptor.digest,
+    opener: trigger,
+    moveFocus: true,
+  };
+  render();
+  void readRelated(related, record(workload, instance).revision);
+});
 
 function toggleReply(root) {
   if (replyRoot === root) {
@@ -1116,7 +1276,7 @@ function linkCanonicalDestinations() {
           ? undefined
           : new URLSearchParams(raw.slice(board.length + 1)).get(parameter));
       if (value === null) continue;
-      link.href = itemHref(workload, format, value, workload === "topics");
+      link.href = itemHref(workload, format, value);
       if (addressSpace) link.onclick = followPath;
     }
     return;
@@ -1126,8 +1286,9 @@ function linkCanonicalDestinations() {
     const [target, search] = link.hash.slice(1).split("?", 2);
     if (!validPatternId(target)) continue;
     const room = new URLSearchParams(search).get("instance");
-    const legacy = workload === "home" && target === "fabrichat";
-    if (!(legacy || room && addressModule.isDeclaredRoom(room))) continue;
+    const boardLink = search === undefined && target !== workload &&
+      startupPatterns.has(target);
+    if (!(boardLink || room && addressModule.isDeclaredRoom(room))) continue;
     link.href = addressModule.roomPath(addressSpace, target, room ?? undefined);
     link.onclick = followPath;
   }
@@ -1154,6 +1315,7 @@ function render() {
     busy,
     room,
     replyRoot,
+    related,
     chatEditor,
     items.key,
     view !== state.view,
@@ -1175,8 +1337,9 @@ function render() {
   const context = {
     saving,
     fresh: state.fresh,
-    filesAvailable: fileControls &&
-      Array.isArray(state.view[fileControls.output]),
+    filesAvailable: Boolean(
+      fileControls && Array.isArray(view[fileControls.output]),
+    ),
     room,
     instance,
     actor: actor?.id,
@@ -1187,7 +1350,11 @@ function render() {
       error: topicError,
       topic: items.detail.item,
     },
-    replyRoot,
+    replyRoot: installed?.descriptor.relatedCollection
+      ? related?.root
+      : replyRoot,
+    selectedRelated: related?.view,
+    relatedCollection: installed?.descriptor.relatedCollection,
     editor: chatEditor,
     selectedTopic: items.key,
   };
@@ -1245,6 +1412,9 @@ function render() {
       items.key === undefined ? undefined : items.detail,
       "#" + workload,
     );
+  }
+  if (installed.descriptor.relatedCollection && !installed.presentation) {
+    installed.renderRelatedCollection(content, related);
   }
   installed.renderFiles?.(
     content,
@@ -1323,7 +1493,7 @@ function route() {
     if (base !== "/" && url.pathname.startsWith(base)) {
       url.pathname = "/" + addressSpace + "/" + url.pathname.slice(base.length);
     }
-    const target = module.resolveAddress(url, addressSpace);
+    const target = module.resolveAddress(url, addressSpace, numericItemPaths);
     if (target.workload !== undefined && !validPatternId(target.workload)) {
       throw new Error("Unknown view");
     }
@@ -1459,10 +1629,11 @@ async function prepareRenderer(name, display, current) {
   ) {
     throw new Error("This pattern is unavailable.");
   }
-  // deno-lint-ignore cf-imports/no-inline-module-import -- Verified displays use the shared renderer.
-  const { mountInstalled, renderItemDetail } = await import(
-    "./src/render/installed.js"
-  );
+  const { mountInstalled, renderItemDetail, renderRelatedCollection } =
+    // deno-lint-ignore cf-imports/no-inline-module-import -- Verified displays use the shared renderer.
+    await import(
+      "./src/render/installed.js"
+    );
   if (!current()) return;
   heading(
     display.title ?? name,
@@ -1470,6 +1641,7 @@ async function prepareRenderer(name, display, current) {
   );
   const rendererKey = JSON.stringify(display);
   if (installed?.key === rendererKey) return;
+  clearRelated();
   const wrapper = display.template?.[0];
   let presentation;
   let renderFiles;
@@ -1508,6 +1680,7 @@ async function prepareRenderer(name, display, current) {
       : display,
     mount: mountInstalled,
     renderItemDetail,
+    renderRelatedCollection,
     key: rendererKey,
     presentation,
     renderFiles: display.fileControls ? renderFiles : undefined,
@@ -1574,10 +1747,10 @@ async function boot(name, room, generation) {
     preloadRenderer("./src/render/presentation.js");
   }
   const params = scope(name, room);
-  const firstTopic = name === "topics"
-    ? linkedItem(name, startupPatterns.get(name)?.dataset.itemRoute)
-    : undefined;
-  if (firstTopic) params.set("topic", firstTopic);
+  const firstItem = room
+    ? undefined
+    : linkedItem(name, "number") ?? linkedItem(name, "key");
+  if (firstItem) params.set("item", firstItem);
   const role = new URLSearchParams(location.search).get("role");
   if (role === "reader") params.set("role", role);
   try {
@@ -1597,7 +1770,7 @@ async function boot(name, room, generation) {
       chatEditor = undefined;
     }
     actor = initial.actor;
-    startItems(name, room, initial.actor, firstTopic, initial.topicDetail);
+    startItems(name, room, initial.actor, firstItem, initial.itemDetail);
     record(name, room).retainStale = initial.retainStale === true && !room &&
         actor.role === "writer"
       ? { actor: actor.id, digest: initial.descriptor.digest }

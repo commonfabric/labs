@@ -21,6 +21,31 @@ async function profile(browser, cookie) {
   });
   try {
     const [context, page] = await profile(browser, writer);
+    await page.goto(origin + "/default/trail-register");
+    const marker = page.getByRole("link", { name: "Cedar crossing" });
+    assert.equal(
+      new URL(await marker.getAttribute("href"), page.url()).pathname,
+      "/default/mile/13",
+    );
+    await marker.click();
+    const openedMarker = page.getByRole("region", { name: "Record detail" });
+    await openedMarker.getByText("Cedar crossing", { exact: true }).waitFor();
+    const pointReads = [];
+    const observe = (request) => {
+      if (new URL(request.url()).pathname.endsWith("/api/item")) {
+        pointReads.push(request.url());
+      }
+    };
+    page.on("request", observe);
+    await page.reload();
+    await openedMarker.getByText("Cedar crossing", { exact: true }).waitFor();
+    await page.getByRole("link", { name: "Back to records" }).click();
+    await marker.waitFor();
+    assert.equal(new URL(page.url()).pathname, "/default/trail-register");
+    await page.goto(origin + "/default/mile/14");
+    await page.getByText("Unknown item", { exact: true }).waitFor();
+    page.off("request", observe);
+    assert.deepEqual(pointReads, []);
     await page.goto(origin + "/default/workshop-ledger");
     const board = page.getByRole("heading", {
       name: "Workshop records",
@@ -129,6 +154,13 @@ async function profile(browser, cookie) {
       "reader",
     );
 
+    await page.route("**/api/first?**", async (route) => {
+      const response = await route.fetch();
+      const frame = await response.json();
+      frame.itemDetail.workload = "other-ledger";
+      frame.itemDetail.item.title = "Other ledger record";
+      await route.fulfill({ response, json: frame });
+    });
     await page.route("**/api/item?**", async (route) => {
       const response = await route.fetch();
       const payload = await response.json();
@@ -140,6 +172,10 @@ async function profile(browser, cookie) {
     await page.reload();
     await detail.getByText("The item could not be verified.", { exact: true })
       .waitFor();
+    assert.equal(
+      await page.getByText("Other ledger record", { exact: true }).count(),
+      0,
+    );
     assert.equal(
       await detail.getByText("Calibration retained", { exact: true }).count(),
       0,

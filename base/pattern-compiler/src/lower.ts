@@ -142,7 +142,11 @@ export class Lowering {
   template?: TemplateNode[];
   publicReferenceLookup?: PublicReferenceLookup;
   publicItemRoute?: "key" | "number";
-  publicItemArchive?: { output: string; fields: string[] };
+  publicItemArchive?: {
+    output: string;
+    fields: string[];
+    summary?: { window: string; fields: string[] };
+  };
   publicRecordLookup?: { window: string; fields: string[] };
   publicSearchLookup?: {
     window: string;
@@ -425,20 +429,73 @@ export class Lowering {
               "publicItemArchive",
               prototype,
               2,
+            ) || this.#isCall(
+              declaration.initializer,
+              "publicItemArchive",
+              prototype,
+              4,
             )
           ) {
-            const [output, projection] = declaration.initializer.arguments;
-            if (
-              this.publicItemArchive || !ts.isArrayLiteralExpression(projection)
-            ) {
-              refuse(declaration, "Declare one public item archive projection");
+            const [output, projection, window, summary] =
+              declaration.initializer.arguments;
+            if (this.publicItemArchive) {
+              refuse(declaration, "Declare one public item archive");
             }
-            this.publicItemArchive = {
-              output: this.#referenceName(output),
-              fields: projection.elements.map((field) =>
+            const reserved = [
+              "actor",
+              "authorship",
+              "canEdit",
+              "issuer",
+              "role",
+              "key",
+              "constructor",
+              "prototype",
+            ];
+            const archiveFields = (list: ts.Expression) => {
+              if (
+                !ts.isArrayLiteralExpression(list) ||
+                list.elements.length < 1 || list.elements.length > 16
+              ) {
+                return refuse(list, "Declare one to sixteen archive fields");
+              }
+              const fields = list.elements.map((field) =>
                 this.#referenceName(field)
-              ),
+              );
+              if (
+                new Set(fields).size !== fields.length ||
+                fields.some((field) => reserved.includes(field))
+              ) {
+                return refuse(
+                  list,
+                  "Choose distinct, nonreserved archive fields",
+                );
+              }
+              return fields;
             };
+            const name = this.#referenceName(output);
+            if (reserved.includes(name) || (summary && name === "activity")) {
+              refuse(output, "Choose a nonreserved archive output name");
+            }
+            const fields = archiveFields(projection);
+            if (summary) {
+              const summaryFields = archiveFields(summary);
+              if (summaryFields.some((field) => !fields.includes(field))) {
+                refuse(
+                  summary,
+                  "Choose archive summary fields from the detail projection",
+                );
+              }
+              this.publicItemArchive = {
+                output: name,
+                fields,
+                summary: {
+                  window: this.#referenceName(window),
+                  fields: summaryFields,
+                },
+              };
+            } else {
+              this.publicItemArchive = { output: name, fields };
+            }
             continue;
           }
           if (

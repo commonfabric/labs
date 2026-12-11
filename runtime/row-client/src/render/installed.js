@@ -402,6 +402,35 @@ export function renderItemDetail(content, detail, board) {
   );
 }
 
+export function renderRelatedCollection(content, selection) {
+  const host = content.querySelector("[data-related-collection]");
+  if (!host) return;
+  let panel = host.querySelector(":scope > [data-related-records]");
+  if (!selection) {
+    panel?.remove();
+    return;
+  }
+  if (!panel) {
+    panel = element("section");
+    panel.dataset.relatedRecords = "";
+    panel.dataset.relatedPanel = "";
+    panel.setAttribute("aria-label", "Related records");
+    host.append(panel);
+  }
+  const heading = element("h3", "Related records");
+  heading.dataset.relatedHeading = "";
+  const close = element("button", "Close related records");
+  close.type = "button";
+  close.dataset.relatedClose = "";
+  panel.replaceChildren(
+    heading,
+    close,
+    selection.view
+      ? projection(selection.view)
+      : element("p", selection.error ?? "Loading related records…"),
+  );
+}
+
 export function mountInstalled(
   content,
   descriptor,

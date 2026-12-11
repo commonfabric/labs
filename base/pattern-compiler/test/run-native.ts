@@ -121,7 +121,11 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     body: string;
   } | undefined;
   let itemRoute: "key" | "number" | undefined;
-  let itemArchive: { output: string; fields: string[] } | undefined;
+  let itemArchive: {
+    output: string;
+    fields: string[];
+    summary?: { window: string; fields: string[] };
+  } | undefined;
   let recordLookup: { window: string; fields: string[] } | undefined;
   let textIndex: { relation: string; referenceField: string } | undefined;
   let mixedLayout:
@@ -207,9 +211,17 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
       assert(itemRoute === undefined);
       itemRoute = format;
     },
-    publicItemArchive: (output: string, fields: string[]) => {
+    publicItemArchive: (
+      output: string,
+      fields: string[],
+      window?: string,
+      summaryFields?: string[],
+    ) => {
       assert(itemArchive === undefined);
       itemArchive = { output, fields };
+      if (window !== undefined && summaryFields !== undefined) {
+        itemArchive.summary = { window, fields: summaryFields };
+      }
     },
     publicRecordLookup: (window: string, fields: string[]) => {
       assert(recordLookup === undefined);

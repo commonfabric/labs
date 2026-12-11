@@ -96,6 +96,18 @@ pub(super) enum Chunk {
 }
 
 impl Chunk {
+    #[cfg(test)]
+    pub(super) fn primitive_payload_bytes(&self) -> usize {
+        size_of::<Self>()
+            + match self {
+                Self::Fixed { tags, values } => {
+                    size_of_val(tags.as_ref()) + size_of_val(values.as_ref())
+                }
+                Self::Strings(strings) => size_of_val(strings.as_ref()) + strings.bytes.capacity(),
+                Self::Mixed(_) => panic!("The accounting fixture uses primitive columns"),
+            }
+    }
+
     pub(super) fn new(value: Option<&Value>) -> Self {
         match value {
             Some(Value::String(_)) => Self::Strings(Box::new(Strings::new())),

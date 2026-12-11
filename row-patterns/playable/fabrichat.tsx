@@ -104,7 +104,6 @@ interface Verbs {
 }
 
 type RoomActions = Verbs & {
-  toggleReply: Verb<{ row: string }>;
   toggleMessageEditor: Verb<{ row: string }>;
 };
 
@@ -297,7 +296,7 @@ export default pattern<Room, Output>((
   [UI]: template(
     "fabrichat",
     (view: FabriChatPresentation, verbs: RoomActions) => (
-      <section className="panel chat">
+      <section className="panel chat" data-related-collection="messages">
         <div className="chat-room-header">
           <h2>{view.room}</h2>
         </div>
@@ -436,8 +435,7 @@ export default pattern<Room, Output>((
                         type="button"
                         className="text-button chat-reply-link"
                         aria-expanded={thread.opened}
-                        onClick={() =>
-                          verbs.toggleReply({ row: thread.rootKey })}
+                        data-related-select={thread.rootKey}
                       >
                         {thread.replyLabel}
                       </button>
@@ -461,13 +459,14 @@ export default pattern<Room, Output>((
             key={thread.$key}
             className="thread chat-thread"
             aria-label="Message thread"
+            data-related-panel=""
           >
             <div className="chat-thread-header">
-              <h3>Thread</h3>
+              <h3 data-related-heading="">Thread</h3>
               <button
                 type="button"
                 className="text-button"
-                onClick={() => verbs.toggleReply({ row: thread.rootKey })}
+                data-related-close=""
               >
                 Close thread
               </button>
@@ -477,6 +476,7 @@ export default pattern<Room, Output>((
               <article
                 key={reply.$key}
                 className="chat-message-row chat-reply"
+                data-related-child=""
                 data-message={reply.$key}
               >
                 <span
@@ -614,6 +614,7 @@ export default pattern<Room, Output>((
                   name="text"
                   data-enter-submit=""
                   data-draft-key={thread.$key}
+                  data-related-focus=""
                 />
               </label>
               <div data-chat-compose-files="" />

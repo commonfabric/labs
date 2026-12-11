@@ -105,6 +105,75 @@ describe("analyzePatternFlows", () => {
 });
 
 describe("compilePattern", () => {
+  it("emits both forms of a public item archive declaration", async () => {
+    const detail = ["edition", "notes"];
+    for (const withSummary of [false, true]) {
+      const args = withSummary
+        ? ["provenance", detail, "entries", ["edition"]]
+        : ["provenance", detail];
+      await withSource(
+        (source) =>
+          `import { publicItemArchive } from "@commonfabric/pattern-language/prototype";
+          export const archive = publicItemArchive(${
+            args.map((arg) => JSON.stringify(arg)).join(",")
+          });
+          ${source}`,
+        (file) => {
+          const result = compilePattern(file);
+          assert(result.ok, JSON.stringify(result));
+          assertEquals(result.publicItemArchive, {
+            output: "provenance",
+            fields: detail,
+            ...(withSummary && {
+              summary: { window: "entries", fields: ["edition"] },
+            }),
+          });
+        },
+      );
+    }
+  });
+
+  it("diagnoses unsafe item archive names, lists, and summary fields in source", async () => {
+    const size = "Declare one to sixteen archive fields";
+    const field = "Choose distinct, nonreserved archive fields";
+    const output = "Choose a nonreserved archive output name";
+    const oversized = Array.from({ length: 17 }, (_, index) => `f${index}`);
+    const detail = ["edition", "notes"];
+    for (
+      const [args, message] of [
+        [["constructor", detail], output],
+        [["provenance", []], size],
+        [["provenance", oversized], size],
+        [["provenance", ["actor"]], field],
+        [["provenance", ["edition", "edition"]], field],
+        [["activity", detail, "entries", ["edition"]], output],
+        [["provenance", detail, "entries", []], size],
+        [["provenance", detail, "entries", oversized], size],
+        [["provenance", detail, "entries", ["role"]], field],
+        [["provenance", detail, "entries", ["edition", "edition"]], field],
+        [
+          ["provenance", detail, "entries", ["title"]],
+          "Choose archive summary fields from the detail projection",
+        ],
+      ] as const
+    ) {
+      await withSource(
+        (source) =>
+          `import { publicItemArchive } from "@commonfabric/pattern-language/prototype";
+          export const archive = publicItemArchive(${
+            args.map((arg) => JSON.stringify(arg)).join(",")
+          });
+          ${source}`,
+        (file) => {
+          const result = compilePattern(file);
+          assert(!result.ok);
+          assertEquals(result.diagnostics[0].code, "Unsupported");
+          assertEquals(result.diagnostics[0].message, message);
+        },
+      );
+    }
+  });
+
   it("checks child defaults against render fields and the installed text limit", async () => {
     const fixture = new URL(
       "../../../row-patterns/samples/shared-occurrences.tsx",
@@ -222,6 +291,31 @@ describe("compilePattern", () => {
           result.diagnostics.some(({ message }) =>
             message.includes("projected messages rows with issuer")
           ),
+        );
+      },
+      new URL("../../../row-patterns/playable/fabrichat.tsx", import.meta.url),
+    );
+  });
+
+  it("refuses malformed optional rows used by a host adapter", async () => {
+    await withSource(
+      (source) =>
+        source.replace(
+          "mainReplies: { $key: string }[];",
+          "mainReplies: string;",
+        )
+          .replace(
+            "mainReplies: mainReplies.toSorted(compareRowKeys).map((row) => ({\n    $key: rowKey(row),\n  })),",
+            'mainReplies: "not rows",',
+          ),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          result.diagnostics.some(({ message }) =>
+            message.includes("projected mainReplies rows with $key")
+          ),
+          JSON.stringify(result.diagnostics),
         );
       },
       new URL("../../../row-patterns/playable/fabrichat.tsx", import.meta.url),

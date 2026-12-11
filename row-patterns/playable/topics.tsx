@@ -285,16 +285,21 @@ const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
 );
 
 export const selectedScreen = publicItemRoute("number");
-export const capturedHistory = publicItemArchive("archive", [
-  "authorName",
-  "createdAt",
-  "lastActivityAt",
-  "commentCount",
-  "comments",
-  "links",
-  "mentions",
-  "backlinks",
-]);
+export const capturedHistory = publicItemArchive(
+  "archive",
+  [
+    "authorName",
+    "createdAt",
+    "lastActivityAt",
+    "commentCount",
+    "comments",
+    "links",
+    "mentions",
+    "backlinks",
+  ],
+  "topics",
+  ["authorName", "createdAt", "lastActivityAt", "commentCount"],
+);
 
 export const selectedTopicRecord = publicRecordLookup("topics", [
   "number",

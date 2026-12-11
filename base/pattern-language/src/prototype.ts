@@ -70,6 +70,12 @@ export declare function publicItemArchive(
   output: string,
   fields: readonly string[],
 ): void;
+export declare function publicItemArchive(
+  output: string,
+  fields: readonly string[],
+  window: string,
+  summaryFields: readonly string[],
+): void;
 
 /** Searches two text fields in a bounded public row view. */
 export declare function publicSearchLookup(

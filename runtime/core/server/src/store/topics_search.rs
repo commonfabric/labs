@@ -137,16 +137,16 @@ pub(super) fn enrich_search(
             hit["activity"] = json!(topics_activity::summary(connection, key)?);
         }
     }
-    archive_summaries(connection, hits, "key")
+    Ok(())
 }
 
-fn projection(key: &str, row: &Value) -> Result<Value> {
+fn projection(key: &str, row: &Map<String, Value>) -> Result<Value> {
     let invalid = || Failure::new(500, "Invalid public Topics source row");
     Ok(json!({
         "key": key,
-        "number": row["number"].as_i64().ok_or_else(invalid)?,
-        "title": row["title"].as_str().ok_or_else(invalid)?,
-        "body": row["body"].as_str().ok_or_else(invalid)?,
+        "number": row.get("number").and_then(Value::as_i64).ok_or_else(invalid)?,
+        "title": row.get("title").and_then(Value::as_str).ok_or_else(invalid)?,
+        "body": row.get("body").and_then(Value::as_str).ok_or_else(invalid)?,
     }))
 }
 
@@ -187,7 +187,7 @@ pub(super) fn detail(
         }
         let row = super::row_storage::seek(connection, "topics", "", "topics", key)?
             .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
-        let topic = projection(key, &Value::Object(row.clone()))?;
+        let topic = projection(key, &row)?;
         (row, topic)
     };
     let archived: Option<String> = connection
@@ -242,40 +242,6 @@ pub(super) fn enrich_detail(
             key,
             actor.role == crate::session_role::Role::Writer,
         )?;
-    }
-    Ok(())
-}
-
-/// Join captured public metadata only to rows already admitted to this viewer.
-fn archive_summaries(connection: &Connection, topics: &mut [Value], key: &str) -> Result<()> {
-    let keys = topics
-        .iter()
-        .filter_map(|row| row[key].as_str())
-        .collect::<Vec<_>>();
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let mut select = connection.prepare_cached(
-        "SELECT row_key,summary FROM row_item_archive WHERE workload='topics' AND summary IS NOT NULL AND row_key IN (SELECT value FROM json_each(?1))"
-    )?;
-    let mut summaries = std::collections::BTreeMap::new();
-    let mut rows = select.query([serde_json::to_string(&keys)?])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let encoded: String = row.get(1)?;
-        summaries.insert(id, serde_json::from_str::<Value>(&encoded)?);
-    }
-    for topic in topics {
-        if let Some(summary) = topic[key].as_str().and_then(|id| summaries.remove(id)) {
-            topic["archive"] = summary;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn board_archive(connection: &Connection, view: &mut Value) -> Result<()> {
-    if let Some(topics) = view["topics"].as_array_mut() {
-        archive_summaries(connection, topics, "$key")?;
     }
     Ok(())
 }

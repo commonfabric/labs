@@ -1054,6 +1054,17 @@ impl Artifact {
             super::source_debug::verify(&program, self.source.as_deref(), display)?;
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
+            if let Some(relation) = crate::template::related_collection(display)? {
+                if program.private_space
+                    || self.observation.is_some()
+                    || !program.layouts.contains_key(relation)
+                {
+                    return Err(refused(
+                        "Related selection requires a checked indexed collection",
+                    ));
+                }
+                program.related_collection = Some(relation.to_owned());
+            }
             program.dialogs = super::dialog::bindings(display, &program.plan);
             if let Some(layout) = display.get("mixedIssuerStorage") {
                 program.mixed_layout = Some(program.declared_mixed_layout(layout)?);
@@ -1100,8 +1111,9 @@ impl Artifact {
                     .ok_or_else(|| {
                         refused("An item archive requires a checked public item route")
                     })?;
-                program.item_archive =
-                    Some(super::item_archive::Projection::verify(archive, lookup)?);
+                program.item_archive = Some(super::item_archive::Projection::verify(
+                    archive, lookup, &program,
+                )?);
             }
             if let Some(lookup) = display.get("publicReferenceLookup") {
                 program.reference_lookup =
@@ -1226,7 +1238,11 @@ impl Artifact {
         )?;
         if installed.topics_item_discussion
             && candidate.digest == installed.digest
-            && candidate.item_archive == installed.item_archive
+            && candidate
+                .item_archive
+                .as_ref()
+                .zip(installed.item_archive.as_ref())
+                .is_some_and(|(candidate, installed)| candidate.same_detail(installed))
             && candidate.public_record == installed.public_record
             && candidate.item_key.map(super::ItemKey::name)
                 == installed.item_key.map(super::ItemKey::name)
@@ -1685,7 +1701,12 @@ pub(super) fn restore_programs(
                 && (updated.item_key.is_none()
                     || updated.item_key.map(super::ItemKey::name)
                         == program.item_key.map(super::ItemKey::name))
-                && (updated.item_archive.is_none() || updated.item_archive == program.item_archive)
+                && (updated.item_archive.is_none()
+                    || updated
+                        .item_archive
+                        .as_ref()
+                        .zip(program.item_archive.as_ref())
+                        .is_some_and(|(old, current)| old.same_detail(current)))
                 && updated.digest == program.digest
                 && updated.public_record == program.public_record
                 && let (Some(old_lock), Some(release_lock)) =

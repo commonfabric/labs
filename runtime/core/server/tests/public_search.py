@@ -61,6 +61,18 @@ def exercise(binary, directory, compiled):
             assert "two text fields" in str(error)
         else:
             raise AssertionError("A duplicate text field enabled search")
+        for index, summary in enumerate([
+            {"window": "unbounded", "fields": ["edition"]},
+            {"window": "entries", "fields": ["undeclared"]},
+        ]):
+            invalid = json.loads(compiled)
+            invalid["display"]["publicItemArchive"]["summary"] = summary
+            try:
+                loader.install(operator, "default", f"invalid-summary-{index}", json.dumps(invalid))
+            except ValueError as error:
+                assert "Invalid public item archive projection" in str(error)
+            else:
+                raise AssertionError("An unverified archive summary was accepted")
         writer = Actor(port)
         observer, cookie = call(port, "/api/session?role=reader")
         assert observer["actor"]["role"] == "reader"
@@ -73,8 +85,19 @@ def exercise(binary, directory, compiled):
         event_id = str(uuid4())
         receipt = writer.event(NAMES[0], "put", edition, event_id=event_id)
         writer.event(NAMES[1], "put", trial)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("INSERT INTO row_item_archive VALUES(?,?,?,?)", (
+                NAMES[0], key, json.dumps({"edition": "Paper catalog", "notes": "Detail only"}),
+                json.dumps({"edition": "Paper catalog", "notes": "Detail only"}),
+            ))
+        [card] = writer.view(NAMES[0])["entries"]
+        assert card["provenance"] == {"edition": "Paper catalog"}
+        assert "provenance" not in writer.view(NAMES[1])["entries"][0]
+        point, _ = call(port, "/api/item?" + urlencode({"workload": NAMES[0], "key": key}), reader)
+        assert point["item"]["provenance"] == {"edition": "Paper catalog", "notes": "Detail only"}
         read_back = search(port, reader, "brass fix", workload=NAMES[0], prefix=True)["hits"]
         hit, = read_back
+        assert hit["provenance"] == {"edition": "Paper catalog"}
         assert hit["key"] == key and hit["number"] == 7 and hit["title"] == "Caliper journal"
         assert hit["spans"] == [{"field": 1, "start": 10, "end": 15}, {"field": 1, "start": 16, "end": 23}]
         assert search(port, reader, "brass", workload=NAMES[1])["hits"] == []
@@ -95,6 +118,7 @@ def exercise(binary, directory, compiled):
                 writer.event(NAMES[1], "put", {**trial, "notes": "Check a separate ceramic fixture"})
                 writer.event(NAMES[0], "put", {**edition, "notes": "Check the ceramic fixture"})
                 [observed] = read_frame(events)["hits"]
+                assert observed["provenance"] == {"edition": "Paper catalog"}
                 assert observed["key"] == key and observed["title"] == edition["headline"]
         assert search(port, reader, "brass", workload=NAMES[0])["hits"] == []
         assert len(search(port, reader, "ceramic", workload=NAMES[0])["hits"]) == 1
@@ -149,7 +173,10 @@ def archive(binary, directory, snapshot, old_release, compiled):
     artifact_file_path = artifact_file(directory, "topics-search-successor", successor)
     with patch.dict(os.environ, {"CF_ROW_CATALOG": str(prior_catalog)}):
         with running_server(binary, database, port):
-            search(port, reader.cookie, query, workload="topics", status=404)
+            if predecessor.get("display", {}).get("publicSearchLookup"):
+                assert search(port, reader.cookie, query, workload="topics") == before
+            else:
+                search(port, reader.cookie, query, workload="topics", status=404)
             assert call(port, "/api/topic?" + urlencode({"key": with_archive}), reader.cookie)[0] == detail
         started = time.perf_counter()
         report = json.loads(subprocess.check_output(

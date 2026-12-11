@@ -29,4 +29,7 @@ pub mod instance_collection;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod public_feed;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod reviews;
+
 pub mod image;

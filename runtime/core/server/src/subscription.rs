@@ -537,6 +537,117 @@ async fn deliver(
     }
 }
 
+/// Watch one authorized indexed root independently of its board window.
+pub(crate) async fn related_collection(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<crate::CollectionThreadQuery>,
+) -> Result<Response> {
+    if !query.bound {
+        return Err(Failure::new(404, "Unavailable related subscription"));
+    }
+    query.check_root()?;
+    let token = cookie(&headers, &app.cookie_name);
+    let watches = app.changes.watches.clone();
+    let (first, mut watch, actor, scope) = app
+        .with_store({
+            let query = query.clone();
+            let token = token.clone();
+            move |db| {
+                let actor = authenticated(db, token.as_deref())?;
+                let (scope, selected) = db.read_collection_thread_scoped(
+                    &query.workload,
+                    &query.relation,
+                    &query.root,
+                    &actor,
+                    query.instance,
+                    true,
+                )?;
+                let watch = watches.register(scope.clone())?;
+                Ok((selected, watch, actor, scope))
+            }
+        })
+        .await?;
+    let (send, receive) = mpsc::channel(1);
+    let digest = first["binding"]["digest"]
+        .as_str()
+        .ok_or_else(|| Failure::new(500, "Missing related binding"))?
+        .to_owned();
+    let mut last = crate::store::hash(first["view"].to_string().as_bytes());
+    send.try_send(first).map_err(Failure::internal)?;
+    tokio::spawn(async move {
+        let receiver = watch
+            .receiver
+            .as_mut()
+            .expect("registered related receiver");
+        loop {
+            let dirty = tokio::select! {
+                _ = send.closed() => return,
+                changed = receiver.changed() => if changed.is_ok() { true } else { return },
+                _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+            };
+            let Ok(permit) = send.reserve().await else {
+                return;
+            };
+            if dirty {
+                receiver.borrow_and_update();
+            }
+            let token = token.clone();
+            let requested = query.clone();
+            let scope = scope.clone();
+            let expected = (actor.id.clone(), actor.role);
+            let plan = digest.clone();
+            let result = app
+                .with_store(move |db| {
+                    let session = authenticated(db, token.as_deref())?;
+                    if (session.id.clone(), session.role) != expected {
+                        return Err(Failure::new(403, "Related session changed"));
+                    }
+                    db.authorize_related_scope(
+                        &requested.workload,
+                        &requested.relation,
+                        &plan,
+                        &session,
+                        requested.instance,
+                        &scope,
+                    )?;
+                    if !dirty {
+                        return Ok(None);
+                    }
+                    let (_, response) = db.read_collection_thread_scoped(
+                        &requested.workload,
+                        &requested.relation,
+                        &requested.root,
+                        &session,
+                        requested.instance,
+                        true,
+                    )?;
+                    Ok(Some(response))
+                })
+                .await;
+            match result {
+                Ok(Some(response)) => {
+                    let stamp = crate::store::hash(response["view"].to_string().as_bytes());
+                    if last != stamp {
+                        last = stamp;
+                        permit.send(response);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    permit.send(json!({"unavailable":true}));
+                    return;
+                }
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receive)
+        .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -165,6 +165,63 @@ pub(super) fn install_indexes(db: &Connection, workload: &str, inputs: &Inputs) 
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Extent {
+    Board,
+    Selected,
+    Related,
+}
+
+pub(super) struct Budget {
+    bounded: bool,
+    rows: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    pub(super) fn for_extent(extent: Extent) -> Self {
+        match extent {
+            Extent::Related => Budget {
+                bounded: true,
+                rows: 1024,
+                bytes: 512 * 1024,
+            },
+            _ => Budget {
+                bounded: false,
+                rows: usize::MAX,
+                bytes: usize::MAX,
+            },
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        if !self.bounded {
+            return Ok(());
+        }
+        let full = || Failure::new(413, "Related companion window is too large");
+        self.rows = self.rows.checked_sub(1).ok_or_else(full)?;
+        self.bytes = self.bytes.checked_sub(bytes).ok_or_else(full)?;
+        Ok(())
+    }
+
+    fn raw(&mut self, text: &str) -> Result<Value> {
+        self.charge(text.len())?;
+        Ok(serde_json::from_str(text)?)
+    }
+
+    fn stored(&mut self, row: row_storage::Stored<'_>) -> Result<Value> {
+        self.charge(row.byte_len())?;
+        Ok(Value::Object(row.decode()?))
+    }
+
+    fn typed(&mut self, value: Value) -> Result<Value> {
+        if self.bounded {
+            self.charge(serde_json::to_vec(&value)?.len())?;
+        }
+        Ok(value)
+    }
+}
+
 pub(super) struct Selection<'a> {
     pub(super) workload: &'a str,
     pub(super) scope: &'a str,
@@ -178,6 +235,7 @@ impl Selection<'_> {
         relation: &str,
         field: &str,
         output: &mut Map<String, Value>,
+        budget: &mut Budget,
     ) -> Result<()> {
         let reference = Reference::for_relation(self.workload, relation, field);
         let mut query = tx.prepare_cached(&format!(
@@ -187,14 +245,11 @@ impl Selection<'_> {
         ))?;
         let mut rows = query.query(params![self.scope, serde_json::to_string(self.keys)?])?;
         while let Some(row) = rows.next()? {
-            output.insert(
-                row.get(0)?,
-                serde_json::from_str(row_storage::text(row, 1)?)?,
-            );
+            output.insert(row.get(0)?, budget.raw(row_storage::text(row, 1)?)?);
         }
         if let Some(layout) = locked_text::lookup(tx, self.workload, relation)? {
             layout.visit(tx, self.scope, Some(self.keys), |key, row| {
-                output.insert(key.into(), Value::Object(row.decode()?));
+                output.insert(key.into(), budget.stored(row)?);
                 Ok(true)
             })?;
         }
@@ -210,7 +265,7 @@ impl Selection<'_> {
             for key in self.keys {
                 let mut rows = query.query(params![self.scope, key.as_bytes()])?;
                 while let Some(row) = rows.next()? {
-                    output.insert(row.get(0)?, Value::Object(layout.read(row, 1)?.decode()?));
+                    output.insert(row.get(0)?, budget.stored(layout.read(row, 1)?)?);
                 }
             }
         }
@@ -222,6 +277,7 @@ impl Selection<'_> {
         tx: &Transaction<'_>,
         relation: &str,
         output: &mut Map<String, Value>,
+        budget: &mut Budget,
     ) -> Result<()> {
         let keys = serde_json::to_string(self.keys)?;
         let mut statement = tx.prepare_cached(
@@ -230,10 +286,7 @@ impl Selection<'_> {
         )?;
         let mut rows = statement.query(params![self.workload, self.scope, relation, keys])?;
         while let Some(row) = rows.next()? {
-            output.insert(
-                row.get(0)?,
-                serde_json::from_str(row_storage::text(row, 1)?)?,
-            );
+            output.insert(row.get(0)?, budget.raw(row_storage::text(row, 1)?)?);
         }
         if let Some(layout) = locked_primitive::lookup(tx, self.workload, relation)? {
             let table = layout.table(self.workload);
@@ -244,13 +297,13 @@ impl Selection<'_> {
             ))?;
             let mut rows = statement.query(params![self.scope, keys])?;
             while let Some(row) = rows.next()? {
-                output.insert(row.get(0)?, Value::Object(layout.read(row, 1)?.decode()?));
+                output.insert(row.get(0)?, budget.stored(layout.read(row, 1)?)?);
             }
         }
         if let Some(layout) = locked_text::lookup(tx, self.workload, relation)? {
             for key in self.keys {
                 if let Some(row) = layout.seek(tx, self.scope, key)? {
-                    output.insert((*key).clone(), Value::Object(row));
+                    output.insert((*key).clone(), budget.typed(Value::Object(row))?);
                 }
             }
         }
@@ -265,7 +318,7 @@ pub(super) fn attach(
     program: &Program,
     actor: &str,
     snapshot: &mut Value,
-    detail: bool,
+    extent: Extent,
 ) -> Result<()> {
     if program.collection_inputs.is_empty() {
         return Ok(());
@@ -281,12 +334,13 @@ pub(super) fn attach(
         scope,
         keys: &keys,
     };
+    let mut budget = Budget::for_extent(extent);
     let mut additional = Map::new();
     for (relation, mode) in &program.collection_inputs {
         let mut output = Map::new();
         match mode {
-            Input::Reference { field, .. } if detail => {
-                selected.references(tx, relation, field, &mut output)?;
+            Input::Reference { field, .. } if !matches!(extent, Extent::Board) => {
+                selected.references(tx, relation, field, &mut output, &mut budget)?;
             }
             Input::Reference { .. } => {
                 row_storage::visit(tx, workload, scope, Some(relation), |_, key, row| {
@@ -294,10 +348,10 @@ pub(super) fn attach(
                     Ok(true)
                 })?;
             }
-            Input::SelectedKey => selected.keyed(tx, relation, &mut output)?,
+            Input::SelectedKey => selected.keyed(tx, relation, &mut output, &mut budget)?,
             Input::ViewerKey => {
                 if let Some(row) = row_storage::seek(tx, workload, scope, relation, actor)? {
-                    output.insert(actor.into(), Value::Object(row));
+                    output.insert(actor.into(), budget.typed(Value::Object(row))?);
                 }
             }
         }

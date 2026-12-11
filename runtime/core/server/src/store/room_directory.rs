@@ -255,6 +255,21 @@ impl Directory {
     }
 }
 
+const PERSONAL_DESTINATION_CONFLICT: &str =
+    "The personal room destination already has a checked source";
+
+pub(super) fn check_personal_destinations<'a>(
+    programs: impl Iterator<Item = &'a Program>,
+) -> Result<()> {
+    let mut destinations = std::collections::BTreeSet::new();
+    for binding in programs.filter_map(|program| program.personal_room_source.as_ref()) {
+        if !destinations.insert(&binding.destination) {
+            return Err(Failure::new(409, PERSONAL_DESTINATION_CONFLICT));
+        }
+    }
+    Ok(())
+}
+
 /// A stored workload always keeps the same checked destinations and relation fields.
 pub(super) fn pin(tx: &Transaction<'_>, workload: &str, program: &Program) -> Result<()> {
     let held: Option<String> = tx
@@ -306,6 +321,9 @@ pub(super) fn pin(tx: &Transaction<'_>, workload: &str, program: &Program) -> Re
         ));
     }
     if let (None, Some(next), Some(binding)) = (source, next, &program.personal_room_source) {
+        if personal_source(tx, &binding.destination)?.is_some() {
+            return Err(Failure::new(409, PERSONAL_DESTINATION_CONFLICT));
+        }
         tx.execute(
             "INSERT INTO crr_personal_room_source VALUES (?1,?2,?3)",
             params![binding.destination, workload, next],

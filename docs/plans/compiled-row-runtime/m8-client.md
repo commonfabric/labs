@@ -143,10 +143,18 @@ name. The declaration is per button and applies to installed aliases. Lunch
 Poll uses a display-only successor that preserves the executable plan, rows
 and receipts. Server role and scope checks still apply.
 
-This check covers the normal browser dispatch path. Reviewed disclosure
-snapshots, signed evidence, row-bound server argument reconstruction and
-transactional nonce consumption are open under T-CLIENT-12. Guest CSP,
-output handling and delivery pacing remain open under T-CLIENT-16.
+This check covers the normal browser dispatch path. The native store has an
+internal reviewed-snapshot binding for CLIENT-80. It stores opaque canonical
+snapshot bytes alongside the nonce, target identities, hashes and positions.
+A native test distinguishes equal snapshots on different rows and patterns.
+The storage transaction consumes a matching claim with the handler update.
+It checkpoints the tombstone in the host's external restore journal before
+returning the result. An interrupted checkpoint is recovered under the
+writer fence before serving again. Stopped restore retains journaled
+consumption and discards pending review snapshots. No served action issues
+or consumes these records. Live review still requires server materialization,
+evidence verification and row-bound argument reconstruction. Guest CSP, output handling
+and delivery pacing remain open under T-CLIENT-16.
 
 CLIENT-65–73 and CLIENT-80 specify the reviewed-action protocol, including
 the canonical labeled review snapshot under CFC §§6 and 18.4, binding the

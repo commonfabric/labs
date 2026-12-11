@@ -11,6 +11,7 @@ import tempfile
 
 from effect_restore import reconcile_effects, reconcile_scheduled_effects
 from label_restore import reconcile_labels
+from review_restore import reconcile_reviews
 
 
 def connect(path, mode):
@@ -124,6 +125,7 @@ def restore(snapshot, database, *, binary):
                 src.backup(stage)
                 with stage:
                     reconcile_labels(stage, dst, journal, store)
+                    reconcile_reviews(stage, dst, journal, store)
                     reconcile_effects(stage, dst, journal, store)
                     reconcile_scheduled_effects(stage, dst)
                     preserve_peer_generations(dst, stage)

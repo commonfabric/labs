@@ -221,11 +221,14 @@ pub(super) fn load(
     Ok(serde_json::to_value(relations)?)
 }
 
+pub(super) const THREAD_ROWS: usize = 51;
+const SUBSCRIPTION_BYTES: usize = 512 * 1024;
+
 const LOAD_CHILDREN: &str = "SELECT occurrence.id,row.body FROM crr_inline_occurrence AS occurrence
     JOIN rows AS row ON row.workload=occurrence.workload AND row.scope=occurrence.scope
       AND row.relation=occurrence.relation AND row.row_key=occurrence.id
     WHERE occurrence.workload=? AND occurrence.scope=? AND occurrence.relation=? AND occurrence.parent=?
-    ORDER BY occurrence.order_value,occurrence.id LIMIT 50";
+    ORDER BY occurrence.order_value,occurrence.id LIMIT ?5";
 
 pub(super) fn load_thread(
     tx: &Transaction<'_>,
@@ -233,27 +236,41 @@ pub(super) fn load_thread(
     scope: &str,
     relation: &str,
     root: &str,
+    bounded: bool,
 ) -> Result<Value> {
-    let root_body: String = tx
-        .prepare_cached(
-            "SELECT row.body FROM crr_inline_occurrence AS occurrence
+    let mut budget = if bounded {
+        SUBSCRIPTION_BYTES
+    } else {
+        usize::MAX
+    };
+    let mut statement = tx.prepare_cached(
+        "SELECT row.body FROM crr_inline_occurrence AS occurrence
           JOIN rows AS row ON row.workload=occurrence.workload AND row.scope=occurrence.scope
             AND row.relation=occurrence.relation AND row.row_key=occurrence.id
           WHERE occurrence.workload=? AND occurrence.scope=? AND occurrence.relation=?
             AND occurrence.id=? AND occurrence.parent IS NULL",
-        )?
-        .query_row(params![workload, scope, relation, root], |row| row.get(0))
-        .optional()?
+    )?;
+    let mut root_rows = statement.query(params![workload, scope, relation, root])?;
+    let root_row = root_rows
+        .next()?
         .ok_or_else(|| Failure::new(404, "Unknown collection root"))?;
     let mut selected = Map::new();
-    selected.insert(root.to_owned(), serde_json::from_str(&root_body)?);
+    selected.insert(root.to_owned(), thread_body(root_row, 0, &mut budget)?);
     let mut children = tx.prepare_cached(LOAD_CHILDREN)?;
-    let mut rows = children.query(params![workload, scope, relation, root])?;
+    let mut rows = children.query(params![workload, scope, relation, root, THREAD_ROWS - 1])?;
     while let Some(row) = rows.next()? {
-        let body: String = row.get(1)?;
-        selected.insert(row.get(0)?, serde_json::from_str(&body)?);
+        selected.insert(row.get(0)?, thread_body(row, 1, &mut budget)?);
     }
     Ok(serde_json::json!({relation: selected}))
+}
+
+fn thread_body(row: &rusqlite::Row<'_>, column: usize, budget: &mut usize) -> Result<Value> {
+    let value = row.get_ref(column)?;
+    let bytes = value.as_bytes().map_err(Failure::internal)?;
+    *budget = budget
+        .checked_sub(bytes.len())
+        .ok_or_else(|| Failure::new(413, "Related record window is too large"))?;
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 const MAX_ORDERED: &str = "SELECT order_value FROM crr_inline_occurrence
@@ -466,8 +483,10 @@ mod tests {
             let mut children = tx.prepare(LOAD_CHILDREN).unwrap();
             assert_eq!(
                 children
-                    .query_map(["fabrichat", "", "messages", "old-1"], |row| row
-                        .get::<_, String>(0))
+                    .query_map(
+                        params!["fabrichat", "", "messages", "old-1", THREAD_ROWS - 1],
+                        |row| row.get::<_, String>(0)
+                    )
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap()
@@ -477,7 +496,7 @@ mod tests {
             thread_costs.push(children.get_status(StatementStatus::VmStep));
             drop(children);
             assert_eq!(
-                load_thread(&tx, "fabrichat", "", "messages", "old-1").unwrap()["messages"]
+                load_thread(&tx, "fabrichat", "", "messages", "old-1", false).unwrap()["messages"]
                     .as_object()
                     .unwrap()
                     .len(),

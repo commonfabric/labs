@@ -336,9 +336,10 @@ See the
 The Files disclosure and per-message attachment controls use the shared file
 renderer. The authored display binds each control to a projected message key.
 Uploads appear only in the owner's edit surface. The file endpoint authorizes
-every preview and download against current membership, including legacy links.
-The shared renderer also serves the independently authored Field Notebook using
-its different relation and projected file output.
+every preview and download against current membership, including existing
+`/api/chat-files/<id>` download URLs for locally stored uploads. The shared
+renderer also serves the independently authored Field Notebook using its
+different relation and projected file output.
 
 Checked evidence comes from
 [HTTP acceptance](../runtime/core/server/tests/http_acceptance.py),

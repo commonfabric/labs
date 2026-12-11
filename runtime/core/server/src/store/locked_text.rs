@@ -475,7 +475,15 @@ mod tests {
                 scope: "selected",
                 keys: &[&selected],
             }
-            .references(&tx, REACTIONS, "messageId", &mut returned)
+            .references(
+                &tx,
+                REACTIONS,
+                "messageId",
+                &mut returned,
+                &mut super::super::collection_inputs::Budget::for_extent(
+                    super::super::collection_inputs::Extent::Selected,
+                ),
+            )
             .unwrap();
             assert_eq!(
                 returned.keys().map(String::as_str).collect::<Vec<_>>(),

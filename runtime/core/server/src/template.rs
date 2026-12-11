@@ -1290,6 +1290,25 @@ impl<'a> Validator<'a> {
     }
 }
 
+/// The first authored screen may bind its local selection to one collection.
+pub(crate) fn related_collection(display: &Value) -> Result<Option<&str>> {
+    let first = &display["template"][0];
+    let screen = if first.get("presentation").is_some() {
+        &first["children"][0]
+    } else {
+        first
+    };
+    screen["attrs"]
+        .get("data-related-collection")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|relation| screen["tag"] == "section" && !relation.is_empty())
+                .ok_or_else(invalid)
+        })
+        .transpose()
+}
+
 pub(crate) fn check_display(
     display: &Value,
     plan: &Value,

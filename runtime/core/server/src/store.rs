@@ -108,11 +108,13 @@ pub(crate) struct Program {
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
     pub(crate) item_key: Option<ItemKey>,
+    pub(crate) related_collection: Option<String>,
     item_archive: Option<item_archive::Projection>,
     topics_item_discussion: bool,
     public_search: Option<Box<public_search::Binding>>,
     pub(crate) startup_description: String,
     pub(crate) startup_default: bool,
+    pub(crate) numeric_item_path: Option<String>,
     pub(crate) presentation_style: Option<String>,
     pub(crate) current_stale_view: bool,
     pub(crate) minimum_display_revision: Option<std::num::NonZeroU64>,
@@ -243,11 +245,13 @@ impl Program {
             reference_lookup: None,
             public_record: None,
             item_key: None,
+            related_collection: None,
             item_archive: None,
             topics_item_discussion: false,
             public_search: None,
             startup_description: String::new(),
             startup_default: false,
+            numeric_item_path: None,
             presentation_style: None,
             current_stale_view: false,
             minimum_display_revision: None,
@@ -495,14 +499,15 @@ impl Store {
         Ok((generation, revision, rows))
     }
 
-    pub(crate) fn read_collection_thread(
+    pub(crate) fn read_collection_thread_scoped(
         &mut self,
         name: &str,
         relation: &str,
         root: &str,
         actor: &Session,
         instance: Option<InstanceId>,
-    ) -> Result<Value> {
+        bound: bool,
+    ) -> Result<(Change, Value)> {
         let program = self
             .programs
             .get(name)
@@ -510,6 +515,7 @@ impl Store {
                 !program.private_space
                     && !child_viewers::enabled(program)
                     && program.layouts.contains_key(relation)
+                    && (!bound || program.related_collection.as_deref() == Some(relation))
             })
             .ok_or_else(|| Failure::new(404, "Unavailable collection"))?;
         let tx = self.db.transaction()?;
@@ -518,17 +524,79 @@ impl Store {
         let scope = room.as_ref().map_or("", |(scope, _)| scope.as_str());
         let revision = open_space(&tx, name, scope, program)?;
         let (revision, time, _) = read_time(&tx, name, scope, program, revision)?;
-        let mut inputs = collection_layout::load_thread(&tx, name, scope, relation, root)?;
-        collection_inputs::attach(&tx, name, scope, program, &actor.id, &mut inputs, true)?;
-        let mut result = program.compiled.evaluate(json!({
+        let mut inputs = collection_layout::load_thread(&tx, name, scope, relation, root, bound)?;
+        collection_inputs::attach(
+            &tx,
+            name,
+            scope,
+            program,
+            &actor.id,
+            &mut inputs,
+            if bound {
+                collection_inputs::Extent::Related
+            } else {
+                collection_inputs::Extent::Selected
+            },
+        )?;
+        let request = json!({
             "op":"read","actor":{"id":actor.id,"role":actor.role.wire()},"snapshot":inputs,"time":time
-        }));
-        require_success(&result)?;
-        let mut view = result["view"].take();
+        });
+        let mut view = if bound {
+            program
+                .compiled
+                .read_related_view(relation, collection_layout::THREAD_ROWS, request)
+                .map_err(Failure::internal)?
+        } else {
+            let mut result = program.compiled.evaluate(request);
+            require_success(&result)?;
+            result["view"].take()
+        };
         chat_files::project(&tx, name, scope, program, &mut view)?;
         let revision = actor_positions::revision(&tx, program, name, scope, &actor.id, revision)?;
+        let change = Change {
+            workload: name.into(),
+            scope: scope.into(),
+        };
         tx.commit()?;
-        Ok(json!({"revision":revision,"view":view}))
+        let mut response = json!({"revision":revision,"view":view});
+        if bound {
+            response["binding"] = json!({
+                "actor":actor,"workload":name,"relation":relation,"root":root,
+                "instance":instance.map(|id| id.to_string()),"digest":program.digest,
+            });
+        }
+        if bound && serde_json::to_vec(&response)?.len() > 1024 * 1024 {
+            return Err(Failure::new(413, "Related record projection is too large"));
+        }
+        Ok((change, response))
+    }
+
+    pub(crate) fn authorize_related_scope(
+        &mut self,
+        name: &str,
+        relation: &str,
+        digest: &str,
+        actor: &Session,
+        instance: Option<InstanceId>,
+        expected: &Change,
+    ) -> Result<()> {
+        let program = self
+            .programs
+            .get(name)
+            .filter(|program| {
+                program.digest == digest && program.related_collection.as_deref() == Some(relation)
+            })
+            .ok_or_else(|| Failure::new(404, "Unavailable collection"))?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
+        let scope = room.as_ref().map_or("", |(scope, _)| scope.as_str());
+        if expected.workload != name || expected.scope != scope {
+            return Err(Failure::new(404, "Unavailable collection"));
+        }
+        drop(tx);
+        debug_assert!(!program.private_space);
+        Ok(())
     }
 
     pub(crate) fn configure_calendar(
@@ -672,6 +740,7 @@ impl Store {
         if workload == "topics" && topics_search::supported(program) {
             topics_search::enrich_search(&self.db, program, &mut reply)?;
         }
+        item_archive::project_search(&self.db, workload, program, &mut reply)?;
         Ok(reply)
     }
 
@@ -706,6 +775,7 @@ impl Store {
         if workload == "topics" && topics_search::supported(program) {
             topics_search::enrich_search(&tx, program, &mut output)?;
         }
+        item_archive::project_search(&tx, workload, program, &mut output)?;
         tx.commit()?;
         Ok(output)
     }
@@ -1259,7 +1329,15 @@ fn read_view(
     let view_inputs = || {
         if !program.layouts.is_empty() {
             let mut selected = collection_layout::load(tx, name, scope, &program.layouts)?;
-            collection_inputs::attach(tx, name, scope, program, &actor.id, &mut selected, false)?;
+            collection_inputs::attach(
+                tx,
+                name,
+                scope,
+                program,
+                &actor.id,
+                &mut selected,
+                collection_inputs::Extent::Board,
+            )?;
             return Ok(selected);
         }
         match &program.windows {
@@ -1303,13 +1381,13 @@ fn read_view(
         view["composeFiles"] = json!(true);
     }
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
-    if name == "topics" && scope.is_empty() && topics_search::supported(program) {
-        if topics_activity::supported(program) {
-            let (topics, paging) = topics_activity::board(tx, &actor.id)?;
-            view["topics"] = json!(topics);
-            view["topicPaging"] = paging;
-        }
-        topics_search::board_archive(tx, &mut view)?;
+    if name == "topics" && scope.is_empty() && topics_activity::supported(program) {
+        let (topics, paging) = topics_activity::board(tx, &actor.id)?;
+        view["topics"] = json!(topics);
+        view["topicPaging"] = paging;
+    }
+    if scope.is_empty() {
+        item_archive::project_board(tx, name, program, &mut view)?;
     }
     if let Some(lookup) = &program.reference_lookup {
         lookup.project(tx, name, scope, &mut view)?;

@@ -404,6 +404,7 @@ async fn set_topic_card_limit(
 struct FirstQuery {
     workload: String,
     topic: Option<String>,
+    item: Option<String>,
     instance: Option<InstanceId>,
     #[serde(default)]
     existing: bool,
@@ -416,10 +417,18 @@ async fn first(
     headers: HeaderMap,
     Query(query): Query<FirstQuery>,
 ) -> Result<Response> {
-    if query.topic.is_some() && (query.workload != "topics" || query.instance.is_some()) {
+    if query.topic.is_some()
+        && (query.workload != "topics" || query.instance.is_some() || query.item.is_some())
+    {
         return Err(Failure::new(
             400,
             "A topic address requires the Topics board",
+        ));
+    }
+    if query.item.is_some() && query.instance.is_some() {
+        return Err(Failure::new(
+            400,
+            "An item address requires an unscoped public collection",
         ));
     }
     let token = cookie(&headers, &app.cookie_name);
@@ -441,7 +450,17 @@ async fn first(
             } else {
                 identify(db, token.as_deref(), query.role)?
             };
-            let reply = first_reply(db, &query.workload, &actor, query.instance, query.topic)?;
+            let mut reply = first_reply(db, &query.workload, &actor, query.instance, query.item)?;
+            // Older clients request the Topics-specific response envelope.
+            if let Some(key) = query.topic {
+                reply["topicDetail"] = match db.topic_detail(&key, &actor) {
+                    Ok(detail) => detail,
+                    Err(error) if error.status == StatusCode::NOT_FOUND => {
+                        json!({"key":key, "error":error.message})
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
             Ok((reply, cookie))
         })
         .await?;
@@ -453,18 +472,20 @@ fn first_reply(
     workload: &str,
     actor: &session_role::Session,
     instance: Option<InstanceId>,
-    topic: Option<String>,
+    item: Option<String>,
 ) -> Result<Value> {
     let general = instance.is_none();
     let mut reply = db.read_as(workload, actor, instance)?.reply;
-    if let Some(key) = topic {
-        reply["topicDetail"] = match db.topic_detail(&key, actor) {
+    if let Some(key) = item {
+        reply["itemDetail"] = match db.item_detail(workload, &key, actor) {
             Ok(detail) => detail,
             Err(error) if error.status == StatusCode::NOT_FOUND => {
-                json!({"key":key, "error":error.message})
+                json!({"key":key,"actor":actor,"missing":true})
             }
             Err(error) => return Err(error),
         };
+        reply["itemDetail"]["workload"] = json!(workload);
+        reply["itemDetail"]["digest"] = json!(db.programs[workload].digest);
     }
     let program = &db.programs[workload];
     reply["descriptor"] = source::describe(workload, program)?;
@@ -529,13 +550,25 @@ async fn public_record(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CollectionThreadQuery {
-    workload: String,
-    relation: String,
-    root: String,
-    instance: Option<InstanceId>,
+pub(crate) struct CollectionThreadQuery {
+    pub(crate) workload: String,
+    pub(crate) relation: String,
+    pub(crate) root: String,
+    pub(crate) instance: Option<InstanceId>,
+    #[serde(default)]
+    pub(crate) bound: bool,
+}
+
+impl CollectionThreadQuery {
+    pub(crate) fn check_root(&self) -> Result<()> {
+        if self.root.is_empty() || self.root.len() > 4096 || self.root.chars().any(char::is_control)
+        {
+            return Err(Failure::new(400, "Invalid collection root"));
+        }
+        Ok(())
+    }
 }
 
 async fn collection_thread(
@@ -544,18 +577,18 @@ async fn collection_thread(
     Query(query): Query<CollectionThreadQuery>,
 ) -> Result<Json<Value>> {
     let token = cookie(&headers, &app.cookie_name);
-    if query.root.is_empty() || query.root.len() > 4096 {
-        return Err(Failure::new(400, "Invalid collection root"));
-    }
+    query.check_root()?;
     app.with_store(move |db| {
         let actor = authenticated(db, token.as_deref())?;
-        Ok(Json(db.read_collection_thread(
+        let (_, response) = db.read_collection_thread_scoped(
             &query.workload,
             &query.relation,
             &query.root,
             &actor,
             query.instance,
-        )?))
+            query.bound,
+        )?;
+        Ok(Json(response))
     })
     .await
 }
@@ -848,6 +881,8 @@ fn load_workloads(
         stale_view: Option<StaleView>,
         #[serde(rename = "presentationStyle")]
         presentation_style: Option<String>,
+        #[serde(rename = "numericItemPath")]
+        numeric_item_path: Option<String>,
         #[serde(rename = "itemDetailAddon")]
         item_detail_addon: Option<String>,
     }
@@ -884,6 +919,7 @@ fn load_workloads(
     };
     let catalog: Vec<Demo> = serde_json::from_slice(&inputs.catalog()?)?;
     let mut programs = BTreeMap::new();
+    let mut paths = std::collections::BTreeSet::new();
     for (position, entry) in catalog.into_iter().enumerate() {
         if entry.id.is_empty()
             || entry.id.len() > 64
@@ -966,6 +1002,17 @@ fn load_workloads(
         }
         program.startup_description = entry.description;
         program.startup_default = position == 0;
+        if let Some(path) = entry.numeric_item_path {
+            if first_document_workload(&path).as_deref() != Some(&path)
+                || !paths.insert(path.clone())
+            {
+                return Err("Numeric item paths require unique canonical slugs".into());
+            }
+            if matches!(program.item_key, Some(store::ItemKey::Key)) {
+                return Err("A numeric item path requires a numeric item route".into());
+            }
+            program.numeric_item_path = Some(path);
+        }
         program.source_file = Some(entry.file);
         if programs.insert(entry.id, program).is_some() {
             return Err("Duplicate demo pattern ID".into());
@@ -1404,6 +1451,10 @@ fn routes(app: App) -> Router {
         .route("/api/session", get(session))
         .route("/api/view", get(view))
         .route("/api/collection-thread", get(collection_thread))
+        .route(
+            "/api/collection-thread/subscribe",
+            get(subscription::related_collection),
+        )
         .route("/api/first", get(first))
         .route(
             "/api/chat-rooms",

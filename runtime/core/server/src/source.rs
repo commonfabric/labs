@@ -86,6 +86,9 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     if let Some(format) = program.item_key {
         descriptor["itemRoute"] = json!(format);
     }
+    if let Some(relation) = &program.related_collection {
+        descriptor["relatedCollection"] = json!(relation);
+    }
     if let Some(style) = &program.presentation_style {
         descriptor["presentationStyle"] = json!(style);
     }
@@ -119,10 +122,16 @@ pub(crate) fn navigation(
             format!(" data-item-route=\"{}\"", format.name())
         });
         let description = escape(&program.startup_description).replace('"', "&quot;");
+        let item_path = program
+            .numeric_item_path
+            .as_ref()
+            .map_or_else(String::new, |path| {
+                format!(r#" data-numeric-item-path="{path}""#)
+            });
         // The description is attribute text. The title is element text.
         write!(
             &mut links,
-            r##"<a href="#{id}" data-workload="{id}"{renderer}{default}{item} data-description="{description}">{}</a>"##,
+            r##"<a href="#{id}" data-workload="{id}"{renderer}{default}{item}{item_path} data-description="{description}">{}</a>"##,
             escape(title(id, program))
         )
         .expect("write HTML string");

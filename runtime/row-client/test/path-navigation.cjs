@@ -27,7 +27,7 @@ async function checkTopics(page, origin, space) {
   );
   await page.reload();
   const first = await (await firstFrame).json();
-  assert.equal(first.topicDetail.topic.key, "[1]");
+  assert.equal(first.itemDetail.item.key, "[1]");
   await topicHeading(page, `${space} path topic 1`).waitFor();
   await page.locator('#connection[data-transport="scoped"]').waitFor();
   page.off("request", recordCold);

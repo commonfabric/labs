@@ -161,6 +161,69 @@ mod tests {
     }
 
     #[test]
+    fn primitive_payload_is_shared_by_readers_and_released_with_the_last_image_root() {
+        use std::collections::BTreeMap;
+
+        let payload = |roots: &[&Relation]| {
+            roots
+                .iter()
+                .flat_map(|root| root.fields.values())
+                .flat_map(|column| column.values())
+                .map(|chunk| (Arc::as_ptr(chunk), chunk.primitive_payload_bytes()))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .sum::<usize>()
+        };
+
+        for population in [100, 1_000, 10_000] {
+            let mut root = Relation::default();
+            let mut decoded = Relation::default();
+            for row in 0..population {
+                let value = json!({"title": format!("Task {row:08} {}", "é".repeat(255)),
+                                   "priority":row, "done":row % 3 == 0});
+                let ordinary: Value = serde_json::from_str(&value.to_string()).unwrap();
+                root.write(&row.to_string(), value.as_object());
+                decoded.write(&row.to_string(), ordinary.as_object());
+            }
+            let one_root = payload(&[&root]);
+            assert!(one_root >= population * 524);
+            assert_eq!(payload(&[&decoded]), one_root);
+            drop(decoded);
+
+            let reader_a = root.clone();
+            let reader_b = root.clone();
+            assert_eq!(payload(&[&root, &reader_a, &reader_b]), one_root);
+            let old = root.fields.get("priority").unwrap().get(&0).unwrap();
+            let prior_bytes = old.primitive_payload_bytes();
+            let prior = Arc::downgrade(old);
+            let mut revised = root.row(root.slot("0").unwrap());
+            revised.insert("priority".into(), json!(-1));
+            root.write("0", Some(&revised));
+            let with_old_readers = payload(&[&root, &reader_a, &reader_b]);
+            assert_eq!(with_old_readers, one_root + prior_bytes);
+            assert_eq!(reader_a.field(0, "priority"), Some(json!(0)));
+            assert_eq!(root.field(0, "priority"), Some(json!(-1)));
+
+            drop(reader_a);
+            assert!(prior.upgrade().is_some());
+            drop(reader_b);
+            assert!(prior.upgrade().is_none());
+            assert_eq!(payload(&[&root]), one_root);
+            let current = root
+                .fields
+                .values()
+                .flat_map(|column| column.values())
+                .map(Arc::downgrade)
+                .collect::<Vec<_>>();
+            drop(root);
+            assert!(current.into_iter().all(|chunk| chunk.upgrade().is_none()));
+            eprintln!(
+                "{population} rows: {one_root} chunk payload bytes, one retained old scalar chunk adds {prior_bytes} bytes"
+            );
+        }
+    }
+
+    #[test]
     fn mixed_columns_preserve_signed_zero_across_nested_edits() {
         let mut writer = Relation::default();
         for (old, new) in [

@@ -75,7 +75,18 @@ def run(binary, snapshot):
             prepare_retained_route(binary, directory, database)
         operator = directory / "op"
         artifact = fixture(directory)
-        with host(binary, database, operator, 0) as (_, port):
+        source = ROOT / "row-patterns/samples/trail-register.tsx"
+        register = json.loads(loader.compile_source(source, source.with_suffix(".lock.json"), "Trail markers"))
+        route = {"id": "trail-register", "file": str(source), "private": False,
+                 "predict": False, "numericItemPath": "mile", "artifact": register}
+        entries = catalog(binary)
+        configured = artifact_file(directory, "register-catalog", [*entries, route])
+        duplicate = artifact_file(directory, "duplicate-path", [*entries, {**route, "numericItemPath": "top"}])
+        bad = subprocess.run([binary, directory / "invalid.sqlite", "0"],
+                             env={**os.environ, "CF_ROW_CATALOG": str(duplicate)},
+                             capture_output=True, text=True, timeout=10)
+        assert bad.returncode and "unique canonical slugs" in bad.stderr
+        with host(binary, database, operator, 0, catalog=configured) as (_, port):
             assert loader.install(operator, "default", "workshop-ledger", artifact)["installed"]
             forbidden = json.loads(artifact)
             del forbidden["display"]["publicRecordLookup"]
@@ -106,6 +117,15 @@ def run(binary, snapshot):
             writer = Actor(port)
             _, cookie = call(port, "/api/session?role=reader")
             reader = cookie.split(";")[0]
+            writer.event("trail-register", "post", {"number": 13, "label": "Cedar crossing"})
+            record = call(port, "/api/item?workload=trail-register&key=%5B13%5D", reader)[0]
+            first = call(port, "/api/first?workload=trail-register&item=%5B13%5D", reader)[0]
+            identity = {"workload": "trail-register", "digest": first["descriptor"]["digest"]}
+            assert first["itemDetail"] == {**identity, **record} and first["actor"] == record["actor"]
+            absent = call(port, "/api/first?workload=trail-register&item=%5B14%5D", reader)[0]
+            assert absent["itemDetail"] == {**identity, "key": "[14]", "actor": record["actor"], "missing": True}
+            call(port, "/api/first?workload=trail-register&item=%5B13%5D&instance=efd4303b-22a7-48f5-8eac-c505e9fa5797", reader, status=400)
+            call(port, "/api/first?workload=topics&topic=%5B1%5D&item=%5B1%5D", reader, status=400)
             writer.event("workshop-ledger", "add", {"title": "Calibration retained"})
             href = "/api/item?" + urlencode({"workload": "workshop-ledger", "key": "W-0041 / gauge"})
             assert call(port, href, reader)[0]["item"]["title"] == "Calibration retained"

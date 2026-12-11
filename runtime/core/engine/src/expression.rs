@@ -891,6 +891,10 @@ fn compare_columns(columns: &[SortColumn], compare: impl Fn(&str) -> Ordering) -
 }
 
 fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
+    rows_with_limit(context, name, query, query.limit)
+}
+
+fn rows_with_limit(context: &Context, name: &str, query: &Query, limit: usize) -> Result<Value> {
     let table = table(&context.plan.tables, name)?;
     let filters = query
         .filters
@@ -930,7 +934,7 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
             })
         });
     let mut rows: Vec<_> = if query.columns.is_empty() {
-        rows.take(query.limit).collect()
+        rows.take(limit).collect()
     } else {
         rows.collect()
     };
@@ -947,7 +951,7 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
     }
     Ok(Value::Array(
         rows.into_iter()
-            .take(query.limit)
+            .take(limit)
             .map(|(key, row)| {
                 if let Some(projection) = &query.project {
                     return Value::Object(
@@ -1129,6 +1133,57 @@ impl super::CompiledPlan {
 }
 
 impl super::CompiledPlan {
+    /// Projects a host-supplied bounded root and direct children under the viewer.
+    pub fn read_related_view(
+        &self,
+        relation: &str,
+        max_rows: usize,
+        request: Value,
+    ) -> std::result::Result<Value, String> {
+        let evaluate = || {
+            let request = self.prepare(request)?;
+            if !matches!(request.op, super::Operation::Read)
+                || request.actor.id.is_empty()
+                || !(1..=51).contains(&max_rows)
+                || request
+                    .snapshot
+                    .get(relation)
+                    .is_none_or(|rows| rows.len() > max_rows)
+            {
+                return Err(invalid("Invalid related read"));
+            }
+            super::validate_snapshot(&self.tables, &request.snapshot, "invalid_snapshot")?;
+            let Expr::Object(expressions) = &self.view else {
+                return Err(invalid("Unavailable related projection"));
+            };
+            let context = Context {
+                plan: self,
+                actor: &request.actor,
+                snapshot: &request.snapshot,
+                args: &request.args,
+                id: None,
+                time: request.time,
+                item: None,
+                base: None,
+                fold_fuel: None,
+            };
+            let fields = expressions
+                .iter()
+                .map(|(name, expr)| {
+                    let value = match expr {
+                        Expr::Rows { table, query } if table == relation => {
+                            rows_with_limit(&context, table, query, max_rows)?
+                        }
+                        _ => eval(&context, expr)?,
+                    };
+                    Ok((name.clone(), value))
+                })
+                .collect::<Result<_>>()?;
+            Ok(Value::Object(fields))
+        };
+        evaluate().map_err(|error| error.message)
+    }
+
     /// Checks a compiler-proposed append-only physical layout against the
     /// installed executable operations. An absent limit is a full collection read.
     pub fn append_collection_window(

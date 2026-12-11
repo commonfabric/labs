@@ -105,6 +105,15 @@ def check(binary, browser=False):
                 owner.event(DIRECTORY, "retire", {"cabinet": personal})
                 assert all(line.startswith(b":") for line in live.response.read().splitlines() if line.strip())
             owner.view(WORKLOAD, instance=personal, status=404)
+        duplicate = {**entry, "id": "another-directory"}
+        conflicting = artifact_file(directory, "duplicate-personal-source", [*entries, entry, duplicate])
+        result = subprocess.run(
+            [binary, database, "0"], env={**os.environ, "CF_ROW_CATALOG": str(conflicting)},
+            capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode and "The personal room destination already has a checked source" in result.stderr
+        with host(binary, database, operator, 0, catalog=current) as (_, port):
+            assert Actor(port).view(DIRECTORY) == blank
         rebased = deepcopy(entry)
         rebased["personalRoomSource"]["destination"] = "ordinary-notebook"
         changed = artifact_file(directory, "changed-personal-source", [*entries, rebased])
@@ -112,7 +121,7 @@ def check(binary, browser=False):
             [binary, database, "0"], env={**os.environ, "CF_ROW_CATALOG": str(changed)},
             capture_output=True, text=True, timeout=10,
         )
-        assert result.returncode and "The stored personal room source has a different binding" in result.stderr
+        assert result.returncode and "The stored personal room source has a different binding" in result.stderr, result.stderr
         # A public/predictable consumer may never receive actor roster data.
         bad = deepcopy(entry)
         bad["private"] = False
