@@ -11,6 +11,8 @@ import {
   search,
 } from "./authoring-modules.ts";
 
+import { type FieldPolicy, fieldPolicy } from "./flow/policies.ts";
+
 export type Scalar = string | number | boolean | null;
 export type Expr = Scalar | Expr[] | { [field: string]: Expr };
 type RowQuery = {
@@ -124,7 +126,11 @@ export class Lowering {
   #activeHelpers = new Set<ts.Symbol>();
   #usedHelpers = new Set<ts.Symbol>();
 
-  constructor(program: ts.Program) {
+  readonly fieldPolicies = new Map<string, Map<string, FieldPolicy>>();
+  readonly flowSites = new Map<Instruction, ts.Node>();
+  readonly flowReads = new Map<Expr, ts.Node>();
+
+  constructor(program: ts.Program, private readonly reportFlows = false) {
     this.#program = program;
     this.#checker = program.getTypeChecker();
   }
@@ -594,11 +600,20 @@ export class Lowering {
             "Declare required scalar fields",
           );
         }
-        const kind = declaration.type.kind;
-        const integer = ts.isTypeReferenceNode(declaration.type) &&
-          this.#intrinsic(declaration.type.typeName, "Integer", prototype);
-        const rowLink = ts.isTypeReferenceNode(declaration.type) &&
-          this.#intrinsic(declaration.type.typeName, "LocalRowLink", prototype);
+        const { scalar, policy } = this.reportFlows
+          ? fieldPolicy(declaration.type, this.#checker)
+          : { scalar: declaration.type, policy: undefined };
+        if (policy) {
+          const table = propertyName(member.name);
+          const fields = this.fieldPolicies.get(table) ?? new Map();
+          fields.set(propertyName(declaration.name), policy);
+          this.fieldPolicies.set(table, fields);
+        }
+        const kind = scalar.kind;
+        const integer = ts.isTypeReferenceNode(scalar) &&
+          this.#intrinsic(scalar.typeName, "Integer", prototype);
+        const rowLink = ts.isTypeReferenceNode(scalar) &&
+          this.#intrinsic(scalar.typeName, "LocalRowLink", prototype);
         if (rowLink) {
           const table = propertyName(member.name);
           if (this.rowLinks.has(table)) {
@@ -1312,6 +1327,28 @@ export class Lowering {
     node: ts.Expression,
     bindings: Bindings,
     event?: ts.Symbol,
+    options?: { allowRows?: boolean; allowActor?: boolean },
+  ): Expr {
+    const value = this.#lowerExpr(node, bindings, event, options);
+    if (
+      this.reportFlows && value && typeof value === "object" &&
+      !Array.isArray(value) &&
+      ["get", "exists", "arg", "actor", "eventId", "time", "utcDay", "rows"]
+        .includes(String(value.$)) &&
+      !this.flowReads.has(value)
+    ) this.flowReads.set(value, node);
+    return value;
+  }
+
+  #located(instruction: Instruction, node: ts.Node): Instruction {
+    if (this.reportFlows) this.flowSites.set(instruction, node);
+    return instruction;
+  }
+
+  #lowerExpr(
+    node: ts.Expression,
+    bindings: Bindings,
+    event?: ts.Symbol,
     { allowRows = false, allowActor = false } = {},
   ): Expr {
     if (
@@ -1768,16 +1805,16 @@ export class Lowering {
     ) {
       const call = step.expression;
       if (this.#isCall(call, "scheduleLoopback", prototype)) {
-        return [{
+        return [this.#located({
           op: "schedule",
           sink: "loopback",
           site: "",
           payload: this.#expr(call.arguments[0], state, event),
-        }];
+        }, call)];
       }
       const owned = this.#ownedMethod(call, state, "set");
       if (owned && call.arguments.length === 1) {
-        return [{
+        return [this.#located({
           op: "put",
           table: owned,
           key: { $: "actor" },
@@ -1787,7 +1824,7 @@ export class Lowering {
             state,
             event,
           ),
-        }];
+        }, call)];
       }
       const target = this.#relationMethod(call, state);
       if (
@@ -1797,25 +1834,25 @@ export class Lowering {
         const [input, row, guard] = call.arguments;
         const schema = this.#tables[target.table];
         const fields = this.#writeFields(row, schema, state, event);
-        return [{
+        return [this.#located({
           op: "put",
           table: target.table,
           key: this.#expr(input, state, event, { allowActor: true }),
           fields,
           ...(guard ? { when: this.#expr(guard, state, event) } : {}),
-        }];
+        }, call)];
       }
       if (
         target?.method === "deleteKey" &&
         (call.arguments.length === 1 || call.arguments.length === 2)
       ) {
         const [input, guard] = call.arguments;
-        return [{
+        return [this.#located({
           op: "delete",
           table: target.table,
           key: this.#expr(input, state, event, { allowActor: true }),
           ...(guard ? { when: this.#expr(guard, state, event) } : {}),
-        }];
+        }, call)];
       }
     }
     if (
@@ -1842,19 +1879,22 @@ export class Lowering {
       event,
     );
     const key = { $: "key", parts: [{ $: "actor" }, { $: "eventId" }] };
-    return [{
-      op: "require",
-      test: {
-        $: "eq",
-        left: { $: "exists", table: collection.name, key },
-        right: false,
+    return [
+      {
+        op: "require",
+        test: {
+          $: "eq",
+          left: { $: "exists", table: collection.name, key },
+          right: false,
+        },
       },
-    }, {
-      op: "put",
-      table: collection.name,
-      key,
-      fields,
-    }];
+      this.#located({
+        op: "put",
+        table: collection.name,
+        key,
+        fields,
+      }, append),
+    ];
   }
 
   #writeFields(

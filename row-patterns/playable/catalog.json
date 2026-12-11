@@ -32,6 +32,10 @@
     "source": "row-patterns/playable/fabrichat.tsx",
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/fabrichat-v5.json",
+        "digest": "a6f9f04df9a9457ad9f253eca2a8dafbbb9d5a8acd58406268bf1ae57140906f"
+      },
+      {
         "path": "row-patterns/playable/history/fabrichat-v4.json",
         "digest": "c6be7683b2c2fff66f1e114fb851881102ef0d33c5b74a6d2e2eaa178907308d"
       },

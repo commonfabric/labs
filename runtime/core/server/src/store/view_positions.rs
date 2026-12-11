@@ -156,6 +156,7 @@ mod tests {
         let request = Admission {
             fence: None,
             incoming: None,
+            attachments: None,
             token: Some(token.into()),
             event: Event {
                 id: Uuid::new_v4(),

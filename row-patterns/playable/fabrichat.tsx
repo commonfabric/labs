@@ -77,6 +77,8 @@ interface Visible {
 interface Verbs {
   send: Verb<Send>;
   reply: Verb<Reply>;
+  sendAttached: Verb<Send>;
+  replyAttached: Verb<Reply>;
   setReaction: Verb<ReactionInput>;
   editMessage: Verb<EditMessage>;
 }
@@ -112,6 +114,32 @@ const reply = handler<Reply, Pick<Room, "messages">>((event, { messages }) => {
       Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
   });
 });
+
+// The host admits these two verbs only with a validated file bundle.
+const sendAttached = handler<Send, Pick<Room, "messages">>(
+  (event, { messages }) => {
+    messages.push({
+      text: event.text,
+      replyTo: "",
+      sequence: messages.reduce((max, row) =>
+        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
+    });
+  },
+);
+
+const replyAttached = handler<Reply, Pick<Room, "messages">>(
+  (event, { messages }) => {
+    const root = messages.find((row) => rowKey(row) === event.rootId);
+    require(root !== undefined);
+    require(root.replyTo === "");
+    messages.push({
+      text: event.text,
+      replyTo: event.rootId,
+      sequence: messages.reduce((max, row) =>
+        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
+    });
+  },
+);
 
 const quickEmoji = (emoji: string): boolean =>
   emoji === "👍"
@@ -179,6 +207,8 @@ export default pattern<Room, Output>((
     })),
   send: send({ messages }),
   reply: reply({ messages }),
+  sendAttached: sendAttached({ messages }),
+  replyAttached: replyAttached({ messages }),
   reactions: reactions.toSorted(compareRowKeys).map((row) => ({
     issuer: row.issuer,
     messageId: row.messageId,
@@ -316,6 +346,7 @@ export default pattern<Room, Output>((
             <span>{view.messageLabel}</span>
             <textarea name="text" data-enter-submit="" />
           </label>
+          <div data-chat-compose-files="" />
           <button type="submit" className="primary">Send message</button>
         </form>
         {view.threadPanel.map((thread) => (
@@ -441,6 +472,7 @@ export default pattern<Room, Output>((
                   data-draft-key={thread.$key}
                 />
               </label>
+              <div data-chat-compose-files="" />
               <button type="submit" className="primary">Send reply</button>
             </form>
           </section>

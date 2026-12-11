@@ -238,6 +238,18 @@ Other relations still use JSON. Plan-derived layouts, independent
 visibility-class indexes and numeric key encoding, and production durability and
 page-read targets remain open.
 
+## FabriChat composer attachments
+
+Select and remove attachments in either the room or thread composer. Text is
+optional when a message has a file. The browser submits the event envelope and a
+bounded bundle to `POST /api/chat-compose`. The host checks the writer, current
+room membership, and quotas before committing the authored message row,
+attachment bytes and metadata, revision, and retry receipt together. Each file
+can be up to 2 MiB, each message up to eight files and 8 MiB, and each room up
+to 256 files and 32 MiB. The download route checks current room admission again.
+A stopped v5→v6 upgrade preserves existing message rows, attachments, and
+receipts.
+
 ## Field-locked FabriChat reactions
 
 The writer derives the reaction table and its text columns from the checked

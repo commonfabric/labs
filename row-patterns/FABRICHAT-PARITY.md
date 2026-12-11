@@ -130,9 +130,23 @@ live room metadata, exact download bytes, cross-room denial, revocation, quota,
 rollback, and restart. The [browser smoke](../runtime/row-client/test/smoke.cjs)
 exercises the file chooser and preview in separate sessions.
 
-Production profile labels, trusted integrity, attach-before-send and
-attachment-only messages, legacy file-store pointers and CFC transfer rules, and
-removal or obliteration remain open.
+The room and thread composers stage selected files in the current browser.
+Remove a selected file before sending, or send the selection with optional text.
+The host commits the message, attachments, room revision, and retry receipt
+together. A lost-response retry returns the same receipt. The existing room
+quota still applies, and one composed message can carry up to eight files or 8
+MiB in total. Membership is checked at admission after the upload finishes. The
+[shared-room Chromium test](../runtime/row-client/test/shared-chat.cjs) covers
+selection and removal, attachment-only sends and replies, a lost response, and
+revocation with a selected draft. The
+[stopped upgrade test](../runtime/core/server/tests/fabrichat_upgrade.py)
+preserves v5 message history, attachments, and receipts.
+
+The original composer adds files to the space file store while selecting and
+tracks each file's progress or removal result. The compiled composer keeps
+selections in the current mounted form and sends bytes only when the message is
+submitted. Persistent selection drafts, legacy file-store pointers, the original
+CFC transfer rules, and stored-attachment removal remain open.
 
 - [attachments.test.tsx](../patterns/system/fabrichat/attachments.test.tsx)
 - [composer-attach.test.tsx](../patterns/system/fabrichat/composer-attach.test.tsx)

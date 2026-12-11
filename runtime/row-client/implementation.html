@@ -368,7 +368,7 @@
             <h3>
               <a href="/#fabrichat">FabriChat</a>
             </h3>
-            <p>Open a shared room with another member, react to a reply, edit your own message or attach a file after sending. Room membership controls downloads.</p>
+            <p>Select files before sending a message or reply, send just the files, or attach a file to a message you already sent. Room membership controls downloads.</p>
             <a href="/source/fabrichat">View source</a>
           </article>
           <article>
@@ -410,9 +410,9 @@
           Open a card in its own screen to read its discussion and follow references. Show more adds 50 cards for your session identity and remembers the choice. Writers can post, edit and retract their own new comments.
           Commenting moves a topic up by activity; the imported board’s first 50 matched the original order. Archived comments stay read-only. Profile-based edit authority and protected references remain open.
           <a href="/default/topics">Open snapshot board</a></li>
-          <li><strong>FabriChat.</strong> A local room owner can add or remove a member by address. Members can send and reply. Removing a member closes the live feed. Profile invitations, attachments, reactions and the original room presentation remain open.</li>
+          <li><strong>FabriChat.</strong> A local room owner can add or remove a member by address. Members can send and reply. Removing a member closes the live feed. Members can send attachment-only messages and react to roots or replies. Original profile invitations and external file references remain open.</li>
           <li><strong>Lunch Poll.</strong> Voting, recasting and clearing a mark work for independent voters.
-          A participant can claim host and add or rename an option. Option removal, day rollover and profile-based badges remain open.</li>
+          A host can add, rename and remove options or reset the vote. A new day in the poll’s timezone starts a fresh round. Profile-based badges and visit history remain open.</li>
           <li><strong>Home.</strong> Create and select separate local profiles, edit the selected one and rename a personal room. A rename keeps the room link and its messages.
           Selecting a local profile changes the Home view. Production profile provisioning, invitations and a shared catalog remain open.</li>
         </ul>
@@ -485,7 +485,7 @@
         </details>
         <details
           id="m2">
-          <summary><span class="milestone-id">M2</span> <b class="milestone-title">Keep committed changes</b><span class="package-meter" role="img" aria-label="2 demonstrated, 5 partial, 1 open"><i class="state-P" title="M2.1 · Partial"></i><i class="state-D" title="M2.2 · Demonstrated"></i><i class="state-D" title="M2.3 · Demonstrated"></i><i class="state-P" title="M2.4 · Partial"></i><i class="state-O" title="M2.5 · Open"></i><i class="state-P" title="M2.6 · Partial"></i><i class="state-P" title="M2.7 · Partial"></i><i class="state-P" title="M2.8 · Partial"></i></span><small class="package-total">2 of 8 demonstrated</small></summary>
+          <summary><span class="milestone-id">M2</span> <b class="milestone-title">Keep committed changes</b><span class="package-meter" role="img" aria-label="3 demonstrated, 5 partial"><i class="state-P" title="M2.1 · Partial"></i><i class="state-D" title="M2.2 · Demonstrated"></i><i class="state-D" title="M2.3 · Demonstrated"></i><i class="state-P" title="M2.4 · Partial"></i><i class="state-D" title="M2.5 · Demonstrated"></i><i class="state-P" title="M2.6 · Partial"></i><i class="state-P" title="M2.7 · Partial"></i><i class="state-P" title="M2.8 · Partial"></i></span><small class="package-total">3 of 8 demonstrated</small></summary>
           <p
             class="story">I can retry a vote after losing the response and still count it once.</p>
           <p><strong>Verified.</strong> SQLite stores changes and receipts together. Readers can hold an older image across a commit. Initial views and event streams load bounded, revision-checked images off the writer thread. Typed SQLite fields store ballots and reactions. Native tests cover fixed-width scalars, packed UTF-8 strings and mixed fields.</p>
@@ -499,7 +499,7 @@
             <li><span class="package-id">M2.2</span><span class="package-copy"><b>Events</b> Scoped admission, retry identity and retained outcomes survive restart.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M2.3</span><span class="package-copy"><b>The sequencer and the batch</b> The sequencer commits batches in order and rolls back failed transactions.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M2.4</span><span class="package-copy"><b>The memory image</b> Column chunks share old roots; bounded reads can load images off the writer thread.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M2.5</span><span class="package-copy"><b>The dictionary and the policies</b> The full stored label dictionary and grant/policy binding remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M2.5</span><span class="package-copy"><b>The dictionary and the policies</b> A real SQLite reopen preserves the dictionary, policy, grant and revocation decisions. A process-exit test verifies a first labeled row and its evidence commit together.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M2.6</span><span class="package-copy"><b>Parking and waking</b> Named spaces park and wake. Bounded cold reads cover selected workloads.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M2.7</span><span class="package-copy"><b>Recovery</b> Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M2.8</span><span class="package-copy"><b>The store&#x27;s figures</b> Batch, wake and storage measurements cover selected loads.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -601,7 +601,7 @@
         </details>
         <details
           id="language">
-          <summary><span class="milestone-id">Language</span> <b class="milestone-title">Check a pattern before it runs</b><span class="package-meter" role="img" aria-label="2 demonstrated, 5 partial, 2 open"><i class="state-D" title="L.1 · Demonstrated"></i><i class="state-P" title="L.2 · Partial"></i><i class="state-P" title="L.3 · Partial"></i><i class="state-P" title="L.4 · Partial"></i><i class="state-P" title="L.5 · Partial"></i><i class="state-P" title="L.6 · Partial"></i><i class="state-D" title="L.7 · Demonstrated"></i><i class="state-O" title="L.8 · Open"></i><i class="state-O" title="L.9 · Open"></i></span><small class="package-total">2 of 9 demonstrated</small></summary>
+          <summary><span class="milestone-id">Language</span> <b class="milestone-title">Check a pattern before it runs</b><span class="package-meter" role="img" aria-label="2 demonstrated, 6 partial, 1 open"><i class="state-D" title="L.1 · Demonstrated"></i><i class="state-P" title="L.2 · Partial"></i><i class="state-P" title="L.3 · Partial"></i><i class="state-P" title="L.4 · Partial"></i><i class="state-P" title="L.5 · Partial"></i><i class="state-P" title="L.6 · Partial"></i><i class="state-D" title="L.7 · Demonstrated"></i><i class="state-P" title="L.8 · Partial"></i><i class="state-O" title="L.9 · Open"></i></span><small class="package-total">2 of 9 demonstrated</small></summary>
           <p
             class="story">I want a diagnostic that points to the expression my pattern cannot safely use.</p>
           <p><strong>Verified.</strong> The restricted authoring language checks source shapes and emits diagnostics. Original tests have been inventoried across the four workloads.</p>
@@ -618,14 +618,14 @@
             <li><span class="package-id">L.5</span><span class="package-copy"><b>The language&#x27;s definition</b> The language is specified with open constructs and authority decisions.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.6</span><span class="package-copy"><b>Vectors for the standard library</b> Operation vectors are checked in; implementation coverage is incomplete.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.7</span><span class="package-copy"><b>Plain evaluation of the workloads</b> Trusted JavaScript runs the workload fixtures beside native and Wasm.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
-            <li><span class="package-id">L.8</span><span class="package-copy"><b>The static flow check for handler writes</b> General static flow checks for handler writes remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">L.8</span><span class="package-copy"><b>The static flow check for handler writes</b> A fixture checks declared handler writes through the portable flow checker. Protected execution and dynamic writes remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.9</span><span class="package-copy"><b>The static flow check for queries, and the site of a refusal</b> General static flow checks for queries and refusal sites remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
           </ol>
           <!-- end assessment -->
         </details>
         <details
           id="m7">
-          <summary><span class="milestone-id">M7</span> <b class="milestone-title">Load another pattern</b><span class="package-meter" role="img" aria-label="1 demonstrated, 6 partial, 2 open"><i class="state-D" title="M7.1 · Demonstrated"></i><i class="state-P" title="M7.2 · Partial"></i><i class="state-P" title="M7.3 · Partial"></i><i class="state-P" title="M7.4 · Partial"></i><i class="state-P" title="M7.5 · Partial"></i><i class="state-P" title="M7.6 · Partial"></i><i class="state-O" title="M7.7 · Open"></i><i class="state-O" title="M7.8 · Open"></i><i class="state-P" title="M7.9 · Partial"></i></span><small class="package-total">1 of 9 demonstrated</small></summary>
+          <summary><span class="milestone-id">M7</span> <b class="milestone-title">Load another pattern</b><span class="package-meter" role="img" aria-label="1 demonstrated, 7 partial, 1 open"><i class="state-D" title="M7.1 · Demonstrated"></i><i class="state-P" title="M7.2 · Partial"></i><i class="state-P" title="M7.3 · Partial"></i><i class="state-P" title="M7.4 · Partial"></i><i class="state-P" title="M7.5 · Partial"></i><i class="state-P" title="M7.6 · Partial"></i><i class="state-O" title="M7.7 · Open"></i><i class="state-P" title="M7.8 · Partial"></i><i class="state-P" title="M7.9 · Partial"></i></span><small class="package-total">1 of 9 demonstrated</small></summary>
           <p
             class="story">I can compile a separate Checklist and add it to a running host without rebuilding the server.</p>
           <p><strong>Verified.</strong> The operator installed a fifth pattern from source and a field lock. Its verified plan, source and data survived restart.</p>
@@ -642,7 +642,7 @@
             <li><span class="package-id">M7.5</span><span class="package-copy"><b>Views</b> Authored templates, keyed rows and component bindings lower for the playable patterns.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.6</span><span class="package-copy"><b>Composition</b> Adjacent child modules can bind handlers to rows. Independent child deployment remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.7</span><span class="package-copy"><b>The complete verifier</b> Full static label-derivation verification remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
-            <li><span class="package-id">M7.8</span><span class="package-copy"><b>Static verdicts in the plan</b> A complete site-by-site policy verdict report remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M7.8</span><span class="package-copy"><b>Static verdicts in the plan</b> An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. Other sites remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.9</span><span class="package-copy"><b>The workloads compiled, and the census</b> Four workloads compile from source; full census and target qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
           </ol>
           <!-- end assessment -->
@@ -675,7 +675,7 @@
           <summary><span class="milestone-id">M9</span> <b class="milestone-title">Finish an external request once</b><span class="package-meter" role="img" aria-label="4 partial, 3 open, 1 outside gate"><i class="state-P" title="M9.1 · Partial"></i><i class="state-P" title="M9.2 · Partial"></i><i class="state-P" title="M9.3 · Partial"></i><i class="state-X" title="M9.4 · Outside gate"></i><i class="state-P" title="M9.5 · Partial"></i><i class="state-O" title="M9.6 · Open"></i><i class="state-O" title="M9.7 · Open"></i><i class="state-O" title="M9.8 · Open"></i></span><small class="package-total">0 of 8 demonstrated</small></summary>
           <p
             class="story">When a handler schedules work and the host restarts, I can see whether it finished or its outcome is unknown.</p>
-          <p><strong>Verified.</strong> A loopback connector test exercises automatic dispatch, cancellation and recovery. An ambiguous non-idempotent send records an unknown outcome.</p>
+          <p><strong>Verified.</strong> An authored loopback form displays response text before completion. Removing the viewer’s session clears the partial response. Connector tests cover dispatch, cancellation and recovery. An ambiguous non-idempotent send records an unknown outcome.</p>
           <p
             class="gap"><strong>Remaining.</strong> This is an opt-in fixture. General sink policy, effects from derived values, agent tools, real providers and dialogs remain open.</p>
           <a
@@ -719,7 +719,7 @@
           <summary><span class="milestone-id">M11</span> <b class="milestone-title">Keep my data during an upgrade</b><span class="package-meter" role="img" aria-label="7 partial"><i class="state-P" title="M11.1 · Partial"></i><i class="state-P" title="M11.2 · Partial"></i><i class="state-P" title="M11.3 · Partial"></i><i class="state-P" title="M11.4 · Partial"></i><i class="state-P" title="M11.5 · Partial"></i><i class="state-P" title="M11.6 · Partial"></i><i class="state-P" title="M11.7 · Partial"></i></span><small class="package-total">0 of 7 demonstrated</small></summary>
           <p
             class="story">I can upgrade a compatible pattern and reopen my existing items and saved votes.</p>
-          <p><strong>Verified.</strong> A stopped-space upgrade covered 100,000 rows. The demo upgraded Lunch to add Clear my vote, with zero rows rewritten. All 26 rows, four sessions and 16 receipts matched the backup before reopening.</p>
+          <p><strong>Verified.</strong> A stopped-space upgrade covered 100,000 rows. A public Checklist checkpoint can start an independent fork. The comparison finds edits on either side and conflicting edits to the same item.</p>
           <p
             class="gap"><strong>Remaining.</strong> Same-space online migration, branches, undo, production carry choices and full parity with the original workloads remain open.</p>
           <a

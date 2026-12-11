@@ -97,7 +97,7 @@ impl Program {
                 .is_some_and(|view| view.len() > 1)
             && !matches!(
                 self.digest.as_str(),
-                upgrade::FABRICHAT_V4 | upgrade::FABRICHAT_V5
+                upgrade::FABRICHAT_V4 | upgrade::FABRICHAT_V5 | upgrade::FABRICHAT_V6
             )
         {
             return Err("This host layout requires a single collection view".into());
@@ -942,6 +942,9 @@ fn read_view(
     }
     if chat_files::supported(name, program) {
         chat_files::project(tx, scope, &mut view)?;
+        if chat_files::composing_supported(name, program) {
+            view["composeFiles"] = json!(true);
+        }
     }
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
@@ -1103,8 +1106,20 @@ fn apply_event(
 ) -> Result<Turn> {
     let event = &admission.event;
     let name = event.workload.as_str();
+    let attachments = admission.attachments.as_ref();
+    let composing =
+        name == "fabrichat" && matches!(event.action.as_str(), "sendAttached" | "replyAttached");
+    if composing != attachments.is_some()
+        || composing && !chat_files::composing_supported(name, program)
+    {
+        return Err(Failure::new(422, "Message attachment bundle unavailable"));
+    }
     let mut revision = open_space(tx, name, scope, program)?;
-    let request = json!([event.action, event.args]).to_string();
+    let request = match attachments {
+        Some(bundle) => json!([event.action, event.args, bundle.fingerprint()]),
+        None => json!([event.action, event.args]),
+    }
+    .to_string();
     let receipt_sql = "SELECT request,status,response FROM receipts
                         WHERE workload=? AND scope=? AND actor=? AND action=? AND event_id=?";
     let prior: Option<(String, u16, String)> = tx
@@ -1129,6 +1144,9 @@ fn apply_event(
             status,
             change: None,
         });
+    }
+    if let Some(bundle) = attachments {
+        bundle.check_room(tx, scope)?;
     }
     let lunch_clock = if lunch_period::supported(program) {
         let (current_revision, clock) =
@@ -1214,6 +1232,9 @@ fn apply_event(
     let (mut reply, status, changed) = if output["ok"] == true {
         nearest::apply(tx, name, scope, program, &output["patches"])?;
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
+        if let Some(bundle) = attachments {
+            bundle.insert(tx, scope, actor, &output["patches"])?;
+        }
         if lunch_clock.is_some() {
             lunch_period::mark_superseded(tx, &output["patches"])?;
         }
@@ -1436,7 +1457,7 @@ fn apply(
 #[test]
 fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
-        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V5, false),
+        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V6, false),
         (crate::HOME_PLAN, upgrade::HOME_V4, true),
         (crate::TOPICS_PLAN, topics_activity::TOPICS_V5, false),
         (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V6, false),

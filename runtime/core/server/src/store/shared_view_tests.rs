@@ -70,6 +70,7 @@ impl Viewer {
         let admission = Admission {
             fence: None,
             incoming: None,
+            attachments: None,
             token: Some(self.token.clone()),
             event: Event {
                 id,

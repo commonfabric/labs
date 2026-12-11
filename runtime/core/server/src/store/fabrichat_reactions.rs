@@ -5,12 +5,16 @@ use serde_json::{Map, Value};
 
 use super::{
     Program,
-    upgrade::{FABRICHAT_V4, FABRICHAT_V5},
+    upgrade::{FABRICHAT_V4, FABRICHAT_V5, FABRICHAT_V6},
 };
 use crate::Result;
 
 pub(super) fn supported(workload: &str, program: &Program) -> bool {
-    workload == "fabrichat" && matches!(program.digest.as_str(), FABRICHAT_V4 | FABRICHAT_V5)
+    workload == "fabrichat"
+        && matches!(
+            program.digest.as_str(),
+            FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6
+        )
 }
 
 pub(super) fn install(connection: &Connection) -> Result<()> {
@@ -44,7 +48,7 @@ pub(super) fn attach(
         reactions.insert(key.into(), Value::Object(row.decode()?));
         Ok(())
     })?;
-    if program.digest == FABRICHAT_V5 {
+    if matches!(program.digest.as_str(), FABRICHAT_V5 | FABRICHAT_V6) {
         let mut statement = tx.prepare_cached(if thread_only {
             "SELECT row_key,body FROM rows INDEXED BY row_fabrichat_edit_message
              WHERE workload='fabrichat' AND scope=?1 AND relation='messageEdits'

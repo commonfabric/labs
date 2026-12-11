@@ -123,6 +123,7 @@ fn run(
                 .try_send(Admission {
                     fence: None,
                     incoming: None,
+                    attachments: None,
                     token: Some(token(voter)),
                     event,
                     reply,

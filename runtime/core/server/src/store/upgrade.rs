@@ -517,6 +517,9 @@ pub(super) const FABRICHAT_V4: &str =
 pub(super) const FABRICHAT_V5: &str =
     "a6f9f04df9a9457ad9f253eca2a8dafbbb9d5a8acd58406268bf1ae57140906f";
 
+pub(super) const FABRICHAT_V6: &str =
+    "d6d4ee3aded8a950edce0a8f3a5dd1f62fc7e60977d9b7ad4a02328430b6c76e";
+
 fn normalize_original_message_body(old: &Program, new: &Program, events: &mut Value) -> Result<()> {
     if old.digest != FABRICHAT_V2 || new.digest != FABRICHAT_V3 {
         return Ok(());
@@ -631,6 +634,7 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
         .filter(|name| !old_tables.contains_key(*name))
         .map(String::as_str)
         .collect();
+    let chat_attachment_revision = old.digest == FABRICHAT_V5 && new.digest == FABRICHAT_V6;
     let topic_edit_revision = old.digest == super::topics_activity::TOPICS_V4
         && new.digest == super::topics_activity::TOPICS_V5;
     let topic_comment_revision = old.digest == super::topics_activity::TOPICS_V3
@@ -648,6 +652,8 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
                 topic_comment_revision && matches!(name.as_str(), "editComment" | "retractComment");
             let reviewed = (topic_edit_revision
                 && matches!(name.as_str(), "renameTopic" | "editTopicBody"))
+                || chat_attachment_revision
+                    && matches!(name.as_str(), "sendAttached" | "replyAttached")
                 || home_rename
                 || topic_comment
                 || option_removal && name == "removeOption"
@@ -738,8 +744,9 @@ impl Program {
             (LUNCH_V3, LUNCH_V5 | LUNCH_V6) => LUNCH_V4,
             (LUNCH_V4, LUNCH_V6) => LUNCH_V5,
             (HOME_V2, HOME_V4) => HOME_V3,
-            (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5) => FABRICHAT_V3,
-            (FABRICHAT_V3, FABRICHAT_V5) => FABRICHAT_V4,
+            (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6) => FABRICHAT_V3,
+            (FABRICHAT_V3, FABRICHAT_V5 | FABRICHAT_V6) => FABRICHAT_V4,
+            (FABRICHAT_V4, FABRICHAT_V6) => FABRICHAT_V5,
             (
                 super::topics_activity::TOPICS_V2,
                 super::topics_activity::TOPICS_V4 | super::topics_activity::TOPICS_V5,
@@ -1122,7 +1129,9 @@ impl Store {
         }
         if matches!(
             (old.digest.as_str(), next.digest.as_str()),
-            (FABRICHAT_V3, FABRICHAT_V4) | (FABRICHAT_V4, FABRICHAT_V5)
+            (FABRICHAT_V3, FABRICHAT_V4)
+                | (FABRICHAT_V4, FABRICHAT_V5)
+                | (FABRICHAT_V5, FABRICHAT_V6)
         ) && (workload != "fabrichat" || !defaults.is_empty())
         {
             return Err(refused(

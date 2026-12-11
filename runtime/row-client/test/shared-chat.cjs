@@ -51,6 +51,62 @@ async function run(origin) {
     await owner.getByRole("button", { name: /Reply/ }).first().click();
     await owner.getByText("I can write here", { exact: true }).waitFor();
 
+    const rootComposer = owner.locator(".chat-composer");
+    const mainFile = rootComposer.getByLabel("Attach files");
+    const file = (name, body) => ({
+      name,
+      mimeType: "text/plain",
+      buffer: Buffer.from(body),
+    });
+    await mainFile.setInputFiles(file("cancelled.txt", "Never sent"));
+    await rootComposer.getByRole("button", { name: "Remove cancelled.txt" })
+      .click();
+    assert.equal(await member.getByText("cancelled.txt").count(), 0);
+
+    const lostResponse = async (route) => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      await route.abort();
+    };
+    await owner.route("**/api/chat-compose", lostResponse, { times: 1 });
+    await mainFile.setInputFiles([
+      file("only-file.txt", "Attachment without message text"),
+      file("second-file.txt", "Another attachment"),
+    ]);
+    assert.equal(await member.getByText("only-file.txt").count(), 0);
+    await rootComposer.getByRole("button", { name: "Send message" }).click();
+    await member.getByRole("link", { name: "only-file.txt" }).waitFor();
+    await member.getByRole("link", { name: "second-file.txt" }).waitFor();
+    await owner.getByRole("button", { name: "Retry" }).click();
+    await rootComposer.getByRole("button", { name: "Remove only-file.txt" })
+      .waitFor({ state: "detached" });
+    assert.equal(
+      await member.getByRole("link", { name: "only-file.txt" }).count(),
+      1,
+    );
+
+    const threadComposer = member.locator(".chat-thread-composer");
+    await threadComposer.getByLabel("Attach files").setInputFiles(
+      file("thread-file.txt", "Attachment-only reply"),
+    );
+    await threadComposer.getByRole("button", { name: "Send reply" }).click();
+    await owner.getByRole("link", { name: "thread-file.txt" }).waitFor();
+    assert.equal(
+      await member.getByRole("link", { name: "thread-file.txt" }).count(),
+      1,
+    );
+    const download = await owner.getByRole("link", { name: "thread-file.txt" })
+      .getAttribute("href");
+    assert.equal(
+      await owner.evaluate(
+        async (href) => (await fetch(href)).text(),
+        download,
+      ),
+      "Attachment-only reply",
+    );
+    await member.locator(".chat-composer").getByLabel("Attach files")
+      .setInputFiles(file("revoked-draft.txt", "Never sent"));
+
     await ownerPanel.getByRole("button", { name: "Remove member" }).click();
     await member.locator("#notice").getByText("Unknown instance", {
       exact: true,
@@ -62,6 +118,15 @@ async function run(origin) {
       0,
     );
     assert.equal(await member.getByLabel("Message Study group").count(), 0);
+    assert.equal(await member.getByText("revoked-draft.txt").count(), 0);
+    assert.equal(await owner.getByText("revoked-draft.txt").count(), 0);
+    assert.equal(
+      await member.evaluate(
+        async (href) => (await fetch(href)).status,
+        download,
+      ),
+      404,
+    );
   } finally {
     await browser.close();
   }

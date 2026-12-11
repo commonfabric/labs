@@ -11,6 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 from urllib.parse import urlencode
 
+from chat_files import PNG, request, upload
 from http_acceptance import Actor, call, running_server
 
 
@@ -81,7 +82,7 @@ def check(binary):
             with sqlite3.connect(database) as db:
                 return [
                     db.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall()
-                    for table in ("rows", "receipts")
+                    for table in ("rows", "receipts", "row_chat_files")
                 ]
 
         stored = durable()
@@ -173,6 +174,22 @@ def check(binary):
             selected, _ = call(port, thread, peer.cookie)
             assert selected["view"]["messageEdits"] == after_edit["messageEdits"]
             assert selected["view"]["messages"] == after_edit["messages"][:2]
+            file_id = upload(writer, old_private[0]["$key"], instance, PNG)
+
+        stored = durable()
+        compose_report = json.loads(subprocess.check_output(
+            [binary, "--upgrade-workload", database, "fabrichat"], text=True,
+        ))
+        assert compose_report["from"] == edit_report["to"]
+        assert compose_report["rewrittenRows"] == 0
+        assert compose_report["addedEvents"] == ["replyAttached", "sendAttached"]
+        assert durable() == stored
+        with running_server(binary, database, port):
+            assert writer.view("fabrichat") == {**after_edit, "composeFiles": True}
+            assert writer.event("fabrichat", "send", old, event_id=event_id) == receipt
+            assert writer.event("fabrichat", "editMessage", edit, event_id=edit_id) == first_edit
+            route = f"/api/chat-files/{file_id}?" + urlencode({"instance": instance})
+            assert request(port, "GET", route, writer.cookie)[1] == PNG
     print("FabriChat stopped upgrades preserve messages and reactions; prior authors can edit exact bodies without moving the root or reply")
 
 

@@ -1053,6 +1053,7 @@ fn routes(app: App) -> Router {
             get(shared_chat_rooms).post(change_shared_chat_room),
         )
         .route("/api/chat-files", post(chat_files::upload))
+        .route("/api/chat-compose", post(chat_files::compose))
         .route("/api/chat-files/{id}", get(chat_files::download))
         .route("/api/topic", get(topic_detail))
         .route("/api/topics/page", post(set_topic_card_limit))

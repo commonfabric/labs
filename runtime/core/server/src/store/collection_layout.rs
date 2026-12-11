@@ -412,6 +412,7 @@ mod tests {
             let send = |root| Admission {
                 fence: None,
                 incoming: None,
+                attachments: None,
                 token: Some(token.clone()),
                 event: Event {
                     id: Uuid::new_v4(),

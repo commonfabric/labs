@@ -142,6 +142,7 @@ fn scheduled_admission(token: &str) -> crate::sequencer::Admission {
     crate::sequencer::Admission {
         fence: None,
         incoming: None,
+        attachments: None,
         token: Some(token.to_owned()),
         event: crate::Event {
             id: uuid::Uuid::from_u128(13),

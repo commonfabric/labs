@@ -79,6 +79,7 @@ pub(super) fn run_queue(
                 .try_send(Admission {
                     fence: None,
                     incoming: None,
+                    attachments: None,
                     token: Some(TOKEN.to_owned()),
                     event,
                     reply,
@@ -452,6 +453,7 @@ fn durable_signed_zero_survives_batch_log_and_reopen() {
             .submit(&[Admission {
                 fence: None,
                 incoming: None,
+                attachments: None,
                 token: Some(token.clone()),
                 event: Event {
                     id: Uuid::new_v4(),

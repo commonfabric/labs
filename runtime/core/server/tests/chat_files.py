@@ -2,7 +2,10 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import http.client
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -49,6 +52,106 @@ def upload(actor, message, instance, body, *, name="photo.png", id=None, status=
     })
     request(actor.port, "POST", route, actor.cookie, body, status)
     return file_id
+
+
+def compose_packet(instance, action, args, files, event_id=None):
+    event = {"id": event_id or str(uuid4()), "workload": "fabrichat", "action": action,
+             "args": args, "instance": instance}
+    header = json.dumps({
+        "event": event,
+        "files": [{"id": id, "name": name, "size": len(body)} for id, name, body in files],
+    }).encode()
+    return len(header).to_bytes(4, "big") + header + b"".join(body for _, _, body in files)
+
+
+def compose(actor, instance, action, args, files, *, event_id=None, status=200):
+    packet = compose_packet(instance, action, args, files, event_id)
+    chunked = len(packet) > BLOCK
+    return json.loads(request(actor.port, "POST", "/api/chat-compose", actor.cookie,
+                              [packet] if chunked else packet, status, chunked=chunked)[1])
+
+
+def composed(binary):
+    with TemporaryDirectory(prefix="row-chat-compose-") as folder:
+        database = Path(folder) / "chat.sqlite"
+        with running_server(binary, database) as port:
+            owner, peer, outsider = [Actor(port) for _ in range(3)]
+            room = str(uuid4())
+            instance = "shared:" + room
+            call(port, "/api/chat-rooms", owner.cookie, {
+                "action": "create", "room": room, "title": "Composing room",
+            })
+            call(port, "/api/chat-rooms", owner.cookie, {
+                "action": "grant", "room": room, "member": peer.id,
+            })
+            first = [(str(uuid4()), "photo.png", PNG), (str(uuid4()), "notes.txt", b"notes")]
+            first_id = str(uuid4())
+            owner.event("fabrichat", "sendAttached", {"text": ""}, instance=instance, status=422)
+            compose(owner, instance, "send", {"text": ""}, [], status=400)
+            compose(owner, instance, "send", {"text": ""}, first * 2, status=400)
+            compose(outsider, instance, "send", {"text": ""}, first, status=404)
+            with subscribe(peer, "fabrichat", instance) as feed:
+                receipt = compose(owner, instance, "send", {"text": ""}, first, event_id=first_id)
+                feed.delta(receipt["revision"])
+                root, = feed.state["view"]["messages"]
+                assert root["text"] == "" and root["issuer"] == owner.id
+                assert [file["messageId"] for file in feed.state["view"]["files"]] == [root["$key"]] * 2
+            assert compose(owner, instance, "send", {"text": ""}, first, event_id=first_id) == receipt
+            altered = [(first[0][0], first[0][1], b"other"), first[1]]
+            compose(owner, instance, "send", {"text": ""}, altered, event_id=first_id, status=409)
+            compose(owner, instance, "send", {"text": ""}, first, status=409)
+            def count(db):
+                return db.execute("SELECT count(*) FROM row_chat_files").fetchone()[0]
+
+            reply = (str(uuid4()), "peer.txt", b"concurrent peer")
+            new_root = (str(uuid4()), "owner.txt", b"concurrent owner")
+            args = {"rootId": root["$key"], "text": ""}
+            compose(peer, instance, "reply", {**args, "rootId": "missing"}, [reply], status=422)
+            with sqlite3.connect(database) as db:
+                assert count(db) == 2
+                db.execute("""CREATE TRIGGER fail_bundle BEFORE INSERT ON row_chat_files
+                    WHEN NEW.name='abort.txt' BEGIN SELECT RAISE(ABORT, 'forced rollback'); END""")
+            aborted = [(str(uuid4()), "before.txt", b"before"), (str(uuid4()), "abort.txt", b"abort")]
+            compose(owner, instance, "send", {"text": "Should roll back"}, aborted, status=500)
+            with sqlite3.connect(database) as db:
+                assert count(db) == 2
+                db.execute("DROP TRIGGER fail_bundle")
+            assert owner.view("fabrichat", instance=instance)["messages"] == [root]
+            with ThreadPoolExecutor(max_workers=2) as concurrent:
+                one = concurrent.submit(compose, owner, instance, "send", {"text": "Owner message"}, [new_root])
+                two = concurrent.submit(compose, peer, instance, "reply", args, [reply])
+                assert one.result()["revision"] != two.result()["revision"]
+            current = owner.view("fabrichat", instance=instance)
+            assert len(current["messages"]) == 3
+            by_file = {file["id"]: file["messageId"] for file in current["files"]}
+            by_message = {message["$key"]: message for message in current["messages"]}
+            assert by_message[by_file[reply[0]]]["replyTo"] == root["$key"]
+            assert by_message[by_file[reply[0]]]["text"] == ""
+            assert by_message[by_file[new_root[0]]]["issuer"] == owner.id
+            packet = compose_packet(
+                instance, "send", {"text": ""}, [(str(uuid4()), "revoked.txt", b"denied")],
+            )
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as in_flight:
+                in_flight.putrequest("POST", "/api/chat-compose")
+                in_flight.putheader("Cookie", peer.cookie)
+                in_flight.putheader("Content-Type", "application/octet-stream")
+                in_flight.putheader("Content-Length", str(len(packet)))
+                in_flight.endheaders(packet[:-1])
+                call(port, "/api/chat-rooms", owner.cookie, {
+                    "action": "revoke", "room": room, "member": peer.id,
+                })
+                in_flight.send(packet[-1:])
+                response = in_flight.getresponse()
+                assert response.status == 404, response.read()
+            route = f"/api/chat-files/{reply[0]}?" + urlencode({"instance": instance})
+            request(port, "GET", route, peer.cookie, status=404)
+        with running_server(binary, database, port):
+            assert compose(owner, instance, "send", {"text": ""}, first, event_id=first_id) == receipt
+            assert owner.view("fabrichat", instance=instance) == current
+            assert request(port, "GET", route, owner.cookie)[1] == reply[2]
+            request(port, "GET", route, peer.cookie, status=404)
+    print("FabriChat composer: one-frame attachment-only send, concurrency, rollback, replay and revocation")
+
 
 
 def check(binary):
@@ -126,6 +229,10 @@ def check(binary):
             for _ in range(15):
                 upload(owner, key, instance, b"x" * BLOCK, name="bound.dat")
             upload(owner, key, instance, b"x" * BLOCK, name="overflow.dat", status=413)
+            compose(owner, instance, "send", {"text": "Too much data"}, [
+                (str(uuid4()), "small.txt", b"small"), (str(uuid4()), "large.dat", b"x" * BLOCK),
+            ], status=413)
+            assert len(owner.view("fabrichat", instance=instance)["messages"]) == 1
             with sqlite3.connect(database) as db:
                 assert db.execute("SELECT count(*),sum(size) FROM row_chat_files").fetchone() == (
                     17, 15 * BLOCK + len(PNG) + len(script),
@@ -145,6 +252,9 @@ def check(binary):
                     (seed,),
                 )
             upload(owner, other_key, other_instance, b"y", status=413)
+            compose(owner, other_instance, "send", {"text": ""}, [
+                (str(uuid4()), "one.txt", b"one"),
+            ], status=413)
             call(port, "/api/chat-rooms", owner.cookie, {
                 "action": "revoke", "room": room, "member": peer.id,
             })
@@ -160,4 +270,6 @@ def check(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
-    check(parser.parse_args().binary.resolve())
+    binary = parser.parse_args().binary.resolve()
+    check(binary)
+    composed(binary)

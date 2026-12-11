@@ -39,7 +39,7 @@ P Typed SQLite layouts serve ballots and reaction marks; other relations still u
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
 P Column chunks share old roots; bounded reads can load images off the writer thread.
-O The full stored label dictionary and grant/policy binding remain open.
+D A real SQLite reopen preserves the dictionary, policy, grant and revocation decisions. A process-exit test verifies a first labeled row and its evidence commit together.
 P Named spaces park and wake. Bounded cold reads cover selected workloads.
 P Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.
 P Batch, wake and storage measurements cover selected loads.
@@ -93,7 +93,7 @@ P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
 P Adjacent child modules can bind handlers to rows. Independent child deployment remains open.
 O Full static label-derivation verification remains open.
-O A complete site-by-site policy verdict report remains open.
+P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. Other sites remain open.
 P Four workloads compile from source; full census and target qualification remain open.
 """,
     "m8": """
@@ -149,7 +149,7 @@ P A source census exists; the full corpus still needs complete compiler coverage
 P The language is specified with open constructs and authority decisions.
 P Operation vectors are checked in; implementation coverage is incomplete.
 D Trusted JavaScript runs the workload fixtures beside native and Wasm.
-O General static flow checks for handler writes remain open.
+P A fixture checks declared handler writes through the portable flow checker. Protected execution and dynamic writes remain open.
 O General static flow checks for queries and refusal sites remain open.
 """,
 }

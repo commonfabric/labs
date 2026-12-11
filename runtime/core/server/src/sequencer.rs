@@ -24,6 +24,7 @@ pub(crate) struct Admission {
     pub(crate) event: Event,
     pub(crate) fence: Option<crate::peers::live_mirror::Confirmed>,
     pub(crate) incoming: Option<commonfabric_core_store::public_feed::Change>,
+    pub(crate) attachments: Option<crate::store::chat_files::Bundle>,
     pub(crate) reply: oneshot::Sender<Result<Turn>>,
 }
 
@@ -91,7 +92,7 @@ impl Sequencer {
     }
 
     pub(crate) async fn submit(&self, token: Option<String>, event: Event) -> Result<Turn> {
-        self.enqueue(token, event, None, None).await
+        self.enqueue(token, event, None, None, None).await
     }
 
     pub(crate) async fn submit_fenced(
@@ -100,7 +101,7 @@ impl Sequencer {
         event: Event,
         fence: crate::peers::live_mirror::Confirmed,
     ) -> Result<Turn> {
-        self.enqueue(token, event, Some(fence), None).await
+        self.enqueue(token, event, Some(fence), None, None).await
     }
 
     pub(crate) async fn submit_public_rule(
@@ -108,7 +109,17 @@ impl Sequencer {
         event: Event,
         incoming: commonfabric_core_store::public_feed::Change,
     ) -> Result<Turn> {
-        self.enqueue(None, event, None, Some(incoming)).await
+        self.enqueue(None, event, None, Some(incoming), None).await
+    }
+
+    pub(crate) async fn submit_composed(
+        &self,
+        token: String,
+        event: Event,
+        attachments: crate::store::chat_files::Bundle,
+    ) -> Result<Turn> {
+        self.enqueue(Some(token), event, None, None, Some(attachments))
+            .await
     }
 
     async fn enqueue(
@@ -117,6 +128,7 @@ impl Sequencer {
         event: Event,
         fence: Option<crate::peers::live_mirror::Confirmed>,
         incoming: Option<commonfabric_core_store::public_feed::Change>,
+        attachments: Option<crate::store::chat_files::Bundle>,
     ) -> Result<Turn> {
         let (reply, receive) = oneshot::channel();
         self.sender
@@ -125,6 +137,7 @@ impl Sequencer {
                 event,
                 fence,
                 incoming,
+                attachments,
                 reply,
             })
             .map_err(|_| {

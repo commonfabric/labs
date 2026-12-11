@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/fabrichat",
-  "revision": 5,
+  "revision": 6,
   "relations": [
     {
       "id": "f722aea28771651ec499c476095a033b205b7f875d0553605af91548c2e3b219",
@@ -176,6 +176,36 @@
         "write",
         "setReaction",
         "reactions"
+      ]
+    },
+    {
+      "id": "51f3d4cf3922c43bd62200744c89ff5f550ae6fb374f74f3773b9d4d563e2945",
+      "path": [
+        "verb",
+        "replyAttached"
+      ]
+    },
+    {
+      "id": "8f53bc0f14639fcc175023a30fa9faf195d17d1c9cd45b1737d8110a66843f4d",
+      "path": [
+        "verb",
+        "sendAttached"
+      ]
+    },
+    {
+      "id": "5815e51ee540a018df8ab516ad5db0c0ec2f105528ba348467c7e4a313353331",
+      "path": [
+        "write",
+        "replyAttached",
+        "messages"
+      ]
+    },
+    {
+      "id": "0efe3627264e2189ee266fce6475b78f6c71a782178f0bc4315a92a8f5869624",
+      "path": [
+        "write",
+        "sendAttached",
+        "messages"
       ]
     }
   ]

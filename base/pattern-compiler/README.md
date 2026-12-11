@@ -164,3 +164,21 @@ operations.
 
 The [loopback fixture](test/fixtures/loopback-effect.tsx) schedules delivery
 after validating a message and writing its public row.
+
+### Declared flow report
+
+After building the portable WebAssembly module, run from the repository root.
+
+```sh
+deno run --frozen --allow-read --allow-env runtime/core/workloads/report-flows.ts \
+  runtime/core/target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm \
+  base/pattern-compiler/test/fixtures/declared-flow.ts
+```
+
+The report lists each write and its known inputs. It compares declared
+`Confidential` field floors to explicit `MaxConfidentiality` write ceilings
+using literal User atoms and `AnyOf` clauses. The declared verdict describes the
+fixed input subset. The effective verdict remains `not_static` for stored
+labels, handler arguments, context, and other unresolved inputs. The command
+emits diagnostics only. Annotated execution, runtime refusal-site mapping, and
+activation of static derivations require the remaining verifier and policy work.

@@ -119,6 +119,11 @@ jobs:
             ../../base/pattern-compiler/test/run-native.ts target/debug/commonfabric-core-engine \
             target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 
+      - name: 🧪 Check authored flow diagnostics in WebAssembly
+        run: |
+          deno run --frozen --allow-read --allow-env workloads/check-flow-report.ts \
+            target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+
       - name: 🧪 Verify interactive workloads and restart
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server

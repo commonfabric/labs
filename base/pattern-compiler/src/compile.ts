@@ -4,6 +4,7 @@ import ts from "typescript";
 import { dirname, fromFileUrl, join } from "@std/path";
 import type { TemplateNode } from "./template.ts";
 import {
+  authoring,
   childImport,
   permitted,
   prototype,
@@ -17,6 +18,14 @@ import {
   type FieldLock,
   FieldLockError,
 } from "./field-lock.ts";
+
+import {
+  cfcEntry,
+  cfcSource,
+  freezeTypes,
+  UnsupportedPolicy,
+} from "./flow/policies.ts";
+import { type CheckFlows, flowReport } from "./flow/report.ts";
 
 // The template lowerer checks the actual tags and attributes. Keep the
 // permissive TypeScript declarations inside this compiler program.
@@ -71,6 +80,38 @@ export function compilePattern(
   lock?: FieldLock,
   draft = false,
 ): CompileResult {
+  return checkPattern(path, lock, draft);
+}
+
+type FlowResult =
+  | ({ ok: true } & ReturnType<typeof flowReport>)
+  | { ok: false; diagnostics: Diagnostic[] };
+
+/** Reports authored flows through the host's portable checker without emitting an executable. */
+export function analyzePatternFlows(
+  path: string,
+  check: CheckFlows,
+): FlowResult {
+  return checkPattern(path, undefined, false, check);
+}
+
+function checkPattern(
+  path: string,
+  lock: FieldLock | undefined,
+  draft: boolean,
+): CompileResult;
+function checkPattern(
+  path: string,
+  lock: undefined,
+  draft: false,
+  flow: CheckFlows,
+): FlowResult;
+function checkPattern(
+  path: string,
+  lock: FieldLock | undefined,
+  draft: boolean,
+  flow?: CheckFlows,
+): CompileResult | FlowResult {
   const options: ts.CompilerOptions = {
     strict: true,
     noEmit: true,
@@ -104,6 +145,23 @@ export function compilePattern(
       }
       const origin = canonical(containingFile);
       const language = dirname(search);
+      if (flow) {
+        if (
+          origin === canonical(authoring) &&
+          name === "@commonfabric/api/cfc-authoring"
+        ) {
+          return { resolvedFileName: cfcEntry, extension: ts.Extension.Ts };
+        }
+        if (origin === canonical(cfcEntry) && name === "./cfc.ts") {
+          return { resolvedFileName: cfcSource, extension: ts.Extension.Ts };
+        }
+        if (
+          origin === canonical(cfcSource) && name === "@commonfabric/data-model"
+        ) {
+          return { resolvedFileName: freezeTypes, extension: ts.Extension.Dts };
+        }
+      }
+
       if (
         origin === canonical(prototype) && name === "./search.ts" ||
         origin === canonical(search) &&
@@ -129,10 +187,21 @@ export function compilePattern(
     new URL("./template-jsx.d.ts", import.meta.url),
   );
   const readSource = host.getSourceFile;
-  host.getSourceFile = (file, target, onError, fresh) =>
-    canonical(file) === canonical(templateTypes)
-      ? ts.createSourceFile(file, templateDeclaration, target)
-      : readSource(file, target, onError, fresh);
+  host.getSourceFile = (file, target, onError, fresh) => {
+    if (canonical(file) === canonical(templateTypes)) {
+      return ts.createSourceFile(file, templateDeclaration, target);
+    }
+    const source = readSource(file, target, onError, fresh);
+    if (flow && source && canonical(file) === canonical(authoring)) {
+      return ts.createSourceFile(
+        file,
+        source.text +
+          '\nexport type { AnyOf, CfcUserAtom, Confidential, MaxConfidentiality } from "@commonfabric/api/cfc-authoring";',
+        target,
+      );
+    }
+    return source;
+  };
   const program = ts.createProgram([sourcePath, templateTypes], options, host);
   const errors = ts.getPreEmitDiagnostics(program).filter(
     (item) => item.category === ts.DiagnosticCategory.Error,
@@ -158,8 +227,9 @@ export function compilePattern(
     };
   }
   try {
-    const compiler = new Lowering(program);
+    const compiler = new Lowering(program, flow !== undefined);
     const raw = compiler.module(source);
+    if (flow) return { ok: true, ...flowReport(raw, compiler, source, flow) };
     const plan = bindEffectSites(
       lock ? bindFieldLock(raw, lock) : raw,
       lock,
@@ -183,6 +253,19 @@ export function compilePattern(
       ...(compiler.template ? { template: compiler.template } : {}),
     };
   } catch (error) {
+    if (error instanceof UnsupportedPolicy) {
+      return {
+        ok: false,
+        diagnostics: [
+          position(
+            error.node.getSourceFile(),
+            error.node.getStart(),
+            "UnsupportedPolicy",
+            error.message,
+          ),
+        ],
+      };
+    }
     if (error instanceof FieldLockError) {
       return {
         ok: false,

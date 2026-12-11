@@ -2,9 +2,13 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Change, Program, Store, instance_scope, open_space, upgrade::FABRICHAT_V5};
+use super::{
+    Change, Program, Store, instance_scope, open_space,
+    upgrade::{FABRICHAT_V5, FABRICHAT_V6},
+};
 use crate::{Failure, InstanceId, Result, session_role::Session};
 
 pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -28,7 +32,155 @@ pub(super) fn install(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn supported(name: &str, program: &Program) -> bool {
-    name == "fabrichat" && program.digest == FABRICHAT_V5
+    name == "fabrichat" && matches!(program.digest.as_str(), FABRICHAT_V5 | FABRICHAT_V6)
+}
+
+pub(super) fn composing_supported(name: &str, program: &Program) -> bool {
+    name == "fabrichat" && program.digest == FABRICHAT_V6
+}
+
+pub(crate) fn composed_action(name: &str) -> Option<&'static str> {
+    match name {
+        "send" => Some("sendAttached"),
+        "reply" => Some("replyAttached"),
+        _ => None,
+    }
+}
+
+pub(crate) const MAX_COMPOSER_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_COMPOSER_FILES: usize = 8;
+
+pub(crate) struct SelectedFile {
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) body: axum::body::Bytes,
+}
+
+impl SelectedFile {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !valid_file(&self.name, &self.body) {
+            return Err(Failure::new(400, "Invalid attachment name or size"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Bundle {
+    pub(crate) files: Vec<SelectedFile>,
+    pub(crate) _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl Bundle {
+    pub(super) fn fingerprint(&self) -> Value {
+        json!(
+            self.files
+                .iter()
+                .map(|file| {
+                    json!([
+                        file.id,
+                        file.name,
+                        format!("{:x}", Sha256::digest(&file.body))
+                    ])
+                })
+                .collect::<Vec<_>>()
+        )
+    }
+
+    // All user-facing refusals happen before the engine writes its message.
+    pub(super) fn check_room(&self, tx: &Transaction<'_>, scope: &str) -> Result<()> {
+        check_capacity(
+            tx,
+            scope,
+            self.files.len(),
+            self.files.iter().map(|file| file.body.len()).sum(),
+        )?;
+        let mut present =
+            tx.prepare_cached("SELECT 1 FROM row_chat_files WHERE scope=? AND id=?")?;
+        for file in &self.files {
+            if present.exists(params![scope, file.id.to_string()])? {
+                return Err(Failure::new(409, "Attachment ID is already used"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        scope: &str,
+        actor: &Session,
+        patches: &Value,
+    ) -> Result<()> {
+        let message = patches
+            .as_array()
+            .and_then(|rows| match rows.as_slice() {
+                [row] if row["table"] == "messages" && row["row"]["issuer"] == actor.id => {
+                    row["key"].as_str()
+                }
+                _ => None,
+            })
+            .ok_or_else(|| Failure::new(500, "Expected one message for this attachment bundle"))?;
+        for file in &self.files {
+            insert_file(
+                tx,
+                scope,
+                message,
+                &file.id.to_string(),
+                &file.name,
+                &file.body,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn valid_file(name: &str, body: &[u8]) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 240
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+        && !body.is_empty()
+        && body.len() <= MAX_BYTES
+}
+
+fn check_capacity(tx: &Transaction<'_>, scope: &str, files: usize, bytes: usize) -> Result<()> {
+    let (count, used): (i64, i64) = tx.query_row(
+        "SELECT count(*),coalesce(sum(size),0) FROM row_chat_files WHERE scope=?",
+        [scope],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if count + files as i64 > ROOM_FILES || used + bytes as i64 > ROOM_BYTES {
+        return Err(Failure::new(
+            413,
+            "This room has reached its attachment limit",
+        ));
+    }
+    Ok(())
+}
+
+fn insert_file(
+    tx: &Transaction<'_>,
+    scope: &str,
+    message: &str,
+    id: &str,
+    name: &str,
+    body: &[u8],
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO row_chat_files(scope,id,message_id,name,media_type,body,size)
+         VALUES (?,?,?,?,?,?,?)",
+        params![
+            scope,
+            id,
+            message,
+            name,
+            media_type(body),
+            body,
+            body.len() as i64
+        ],
+    )?;
+    Ok(())
 }
 
 pub(super) fn project(tx: &Transaction<'_>, scope: &str, view: &mut Value) -> Result<()> {
@@ -107,16 +259,7 @@ impl Store {
             name,
             body,
         } = upload;
-        if name.trim().is_empty()
-            || name.len() > 240
-            || name
-                .chars()
-                .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
-            || message.is_empty()
-            || message.len() > 256
-            || body.is_empty()
-            || body.len() > MAX_BYTES
-        {
+        if !valid_file(&name, &body) || message.is_empty() || message.len() > 256 {
             return Err(Failure::new(
                 400,
                 "Invalid attachment name, message, or size",
@@ -150,30 +293,8 @@ impl Store {
                 Err(Failure::new(409, "Attachment ID is already used"))
             };
         }
-        let (count, bytes): (i64, i64) = tx.query_row(
-            "SELECT count(*),coalesce(sum(size),0) FROM row_chat_files WHERE scope=?",
-            [scope],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if count >= ROOM_FILES || bytes + body.len() as i64 > ROOM_BYTES {
-            return Err(Failure::new(
-                413,
-                "This room has reached its attachment limit",
-            ));
-        }
-        tx.execute(
-            "INSERT INTO row_chat_files(scope,id,message_id,name,media_type,body,size)
-             VALUES (?,?,?,?,?,?,?)",
-            params![
-                scope,
-                id,
-                message,
-                name,
-                media_type(&body),
-                body.as_ref(),
-                body.len() as i64
-            ],
-        )?;
+        check_capacity(&tx, scope, 1, body.len())?;
+        insert_file(&tx, scope, &message, &id, &name, &body)?;
         tx.execute(
             "UPDATE spaces SET revision=revision+1 WHERE workload='fabrichat' AND scope=?",
             [scope],

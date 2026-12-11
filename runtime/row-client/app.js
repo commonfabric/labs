@@ -449,7 +449,7 @@ function predict(id, action, args, state) {
   worker.postMessage({ id, action, args, actor: localActor, snapshot, time });
 }
 
-function mutate(action, args, key, afterSave) {
+function mutate(action, args, key, afterSave, attachmentDraft) {
   if (actor?.role !== "writer") return;
   const name = workload;
   const room = instance;
@@ -482,11 +482,21 @@ function mutate(action, args, key, afterSave) {
     }
     let receipt;
     try {
-      receipt = await request("api/event", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(event),
-      });
+      const body = attachmentDraft
+        ? attachmentDraft.body(event, attachmentDraft.files)
+        : JSON.stringify(event);
+      receipt = await request(
+        attachmentDraft ? "api/chat-compose" : "api/event",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": attachmentDraft
+              ? "application/octet-stream"
+              : "application/json",
+          },
+          body,
+        },
+      );
     } catch (error) {
       state.pending = undefined;
       if (!error.refused) state.retry = send;
@@ -500,6 +510,7 @@ function mutate(action, args, key, afterSave) {
     if (key && submitted === JSON.stringify(drafts.get(key))) {
       drafts.delete(key);
     }
+    attachmentDraft?.clear();
     afterSave?.(receipt);
     try {
       if (state.revision < receipt.revision) await refresh(name, room);
@@ -889,7 +900,8 @@ function render() {
     mounted ??= installed.mount(
       content,
       installed.descriptor,
-      (verb, args, reset) =>
+      (verb, args, reset) => {
+        const attachments = installed.selectedChatFiles?.(content, verb);
         mutate(verb, args, undefined, (receipt) => {
           reset?.(receipt);
           if (
@@ -919,7 +931,8 @@ function render() {
               args.topicId === selectedTopic
             ) void openTopic(selectedTopic, false);
           }
-        }),
+        }, attachments && { ...attachments, body: installed.composeChatBody });
+      },
       (message) => showNotice(message, true),
       installed.presentation ? invokePresentationAction : undefined,
     );
@@ -1159,6 +1172,8 @@ async function prepareRenderer(name, descriptor, current) {
     const wrapper = display.template?.[0];
     let presentation;
     let chatFiles;
+    let selectedChatFiles;
+    let composeChatBody;
     if (wrapper?.presentation) {
       if (
         wrapper.presentation !== name || !["fabrichat", "topics"].includes(name)
@@ -1166,12 +1181,16 @@ async function prepareRenderer(name, descriptor, current) {
         throw new Error("This presentation adapter is unavailable.");
       }
       // deno-lint-ignore cf-imports/no-inline-module-import -- Only authoring adapters that need host projections load them.
-      const { authoredModels, renderChatFiles } = await import(
+      const adapters = await import(
         "./src/render/presentation.js"
       );
       if (!current()) return;
-      presentation = authoredModels[name];
-      if (name === "fabrichat") chatFiles = renderChatFiles;
+      presentation = adapters.authoredModels[name];
+      if (name === "fabrichat") {
+        chatFiles = adapters.renderChatFiles;
+        selectedChatFiles = adapters.selectedChatFiles;
+        composeChatBody = adapters.composeChatBody;
+      }
     }
     installed = {
       descriptor: presentation
@@ -1181,6 +1200,8 @@ async function prepareRenderer(name, descriptor, current) {
       key: rendererKey,
       presentation,
       chatFiles,
+      selectedChatFiles,
+      composeChatBody,
     };
     clearTemplate();
   } else if (!legacyTemplates) {
