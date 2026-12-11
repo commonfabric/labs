@@ -25,8 +25,9 @@ export interface FileBlameRequest {
   readonly contents?: Uint8Array;
 
   /** The object, full or abbreviated, that the file must be as of
-   * {@link rev}, which a request that names an object must name; when the
-   * file is another object or is missing there, no line is attributed. */
+   * {@link rev}. A request that names an object must also name a commit. When
+   * the file is another object there, or is missing there, no line is
+   * attributed. */
   readonly object?: string;
 }
 
@@ -88,7 +89,8 @@ export function blameKey(request: BlameRequest): string {
 }
 
 /** A function that runs `git blame` for a request, resolving to one entry
- * per line of the file, or one entry for a commit, each committed line linked
+ * per line of the file, none when the file is not the object the request
+ * names, or one entry for a commit, each committed line linked
  * to its commit's page when the repository has a remote on GitHub. It rejects
  * with git's message when git fails, for example because the file is not
  * tracked, and when its signal aborts, which stops git. */

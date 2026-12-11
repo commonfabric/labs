@@ -1224,12 +1224,12 @@ stands in the commit's parent. For a merge, that is its first parent, or the
 parent that a header from `git log -m` names. A removed line that follows no
 commit header is blamed as its file stands in the checked-out commit. Either
 way, a removed line shows an entry only when the diff's `index` line names that
-version of the file. So a removed line shows nothing in a diff that compares
-with some other version, such as `git diff HEAD~2`. The column fills in as git
-finishes reading each file and commit in view. Turning the column on when no
-line on the screen can be blamed says so in the status line. When git cannot
-blame a file, the status line says why, and the viewer does not try that file
-again.
+version of the file. So in a diff that compares with some other version, such as
+`git diff HEAD~2`, a removed line shows nothing unless its file is the same
+there as in the checked-out commit. The column fills in as git finishes reading
+each file and commit in view. Turning the column on when no line on the screen
+can be blamed says so in the status line. When git cannot blame a file, the
+status line says why, and the viewer does not try that file again.
 
 Press `\` in the interactive pager to cycle through unwrapped lines, hard
 wrapping, and word wrapping. Hard wrapping fills every screen row before it
