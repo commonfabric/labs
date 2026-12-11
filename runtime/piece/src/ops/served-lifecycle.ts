@@ -56,6 +56,7 @@ import {
   type PieceSourceActionResult,
   PieceSourceChangedError,
   type PieceSourcePreparation,
+  PieceSourceRevisionExistsError,
   type PreparedPieceSourceChange,
 } from "./piece-controller.ts";
 import type { PiecesController } from "./pieces-controller.ts";
@@ -92,8 +93,17 @@ export type ServedLifecycleRefusalCode =
   | "piece-not-found"
   /** The candidate source cannot run over the piece's retained state. */
   | "incompatible"
-  /** The piece is not on the pattern the update was proved against. */
+  /**
+   * The piece is not on the pattern, or its source log does not end at the
+   * revision, the update was proved against, or another write changed its
+   * source before the update committed.
+   */
   | "source-moved"
+  /**
+   * The piece's source log already holds the revision id the update chose
+   * for the revision it would append.
+   */
+  | "revision-exists"
   /**
    * The origin a follow or a source update names is not one a piece can
    * follow, or, for a follow, the source it names could not be read or
@@ -211,6 +221,20 @@ export interface ServedSetSourceRequest {
 
   /** The pattern the update was proved against; a piece on another refuses. */
   expectedPattern?: ServedPatternRef;
+
+  /**
+   * The revision the piece's source log must still end at, `null` for a log
+   * that must still be empty; a piece whose log ends elsewhere refuses
+   * (`PatternUpdateOptions.expectedRevision`).
+   */
+  expectedRevision?: string | null;
+
+  /**
+   * The id the revision the update appends gets, in place of a fresh random
+   * one; a log that already holds it refuses
+   * (`PatternUpdateOptions.revisionId`).
+   */
+  revisionId?: string;
 
   /**
    * The origin the piece follows from then on, recorded with the revision;
@@ -958,6 +982,12 @@ export async function servedSetPieceSource(
       ...(request.expectedPattern === undefined
         ? {}
         : { expectedPattern: request.expectedPattern }),
+      ...(request.expectedRevision === undefined
+        ? {}
+        : { expectedRevision: request.expectedRevision }),
+      ...(request.revisionId === undefined
+        ? {}
+        : { revisionId: request.revisionId }),
       ...(request.origin === undefined ? {} : { origin: request.origin }),
       served: { actingUser: request.actingUser },
     });
@@ -1056,12 +1086,18 @@ function pieceAt(
 
 /**
  * Helper for `servedSetPieceSource()` and `servedFollowPieceSource()`, which
- * names the refusal a failed update is: the piece moved off the pattern it
- * was proved against, the candidate cannot run over the piece's state, or
- * setup refused for a reason of its own.
+ * names the refusal a failed update is: the log already holds the revision id
+ * the update chose, the piece moved off the state it was proved against, the
+ * candidate cannot run over the piece's state, or setup refused for a reason
+ * of its own.
  */
 function setSourceRefusal(error: unknown): ServedLifecycleRefusal {
   const message = describeFailure(error);
+  if (error instanceof PieceSourceRevisionExistsError) {
+    return new ServedLifecycleRefusal("revision-exists", message, {
+      cause: error,
+    });
+  }
   if (
     error instanceof PieceSourceChangedError ||
     message.includes(PIECE_SOURCE_MOVED)

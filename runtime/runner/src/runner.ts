@@ -19395,6 +19395,16 @@ export const PIECE_SOURCE_MOVED =
   "piece source changed while the source transition was being prepared";
 
 /**
+ * What a source transition throws when the piece's source log already holds
+ * the revision id the transition would append, which a caller that chose the
+ * id (`PatternUpdateOptions.revisionId`) reads as its own earlier write, or
+ * another's, holding that id. Exported so that caller can tell it from any
+ * other failure without matching a copy of the text.
+ */
+export const PIECE_SOURCE_REVISION_EXISTS =
+  "piece source revision ID already exists";
+
+/**
  * The reason a transition marked `requireLaterRelease` is refused: by the time
  * it commits, the source the piece runs is known to have been released at or
  * after the candidate, so the candidate is no longer the later release its
@@ -19566,8 +19576,7 @@ export function applyPieceSourceTransition(
     history.some((revision) => revision.revisionId === transition.revisionId)
   ) {
     throw new Error(
-      `piece source revision ID already exists: ` +
-        `\`${transition.revisionId}\``,
+      `${PIECE_SOURCE_REVISION_EXISTS}: \`${transition.revisionId}\``,
     );
   }
 

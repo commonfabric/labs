@@ -306,6 +306,7 @@ export {
   PatternSetupPostCommitError,
   PIECE_RELEASE_OVERTAKEN,
   PIECE_SOURCE_MOVED,
+  PIECE_SOURCE_REVISION_EXISTS,
   type PieceReconciliation,
   type PieceReconciliationOutcome,
   type PieceReconciliationReason,
