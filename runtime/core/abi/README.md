@@ -1,0 +1,124 @@
+# Compiled-row M1 byte ABI
+
+The Rust library and WebAssembly exports use the same v1 frames. A frame starts
+with the five bytes `CRAB\x01`. The called entry point determines the rest of
+the request. Every response adds a one-byte status after the header. Status `0`
+precedes the response payload. Status `1` precedes two length-prefixed UTF-8
+strings, an error code and its detail. Frames have no padding and may contain up
+to 16 MiB plus 64 bytes.
+
+Fixed-width integers are little-endian. A length or count occupies four bytes
+unless stated otherwise. A text value is a count of UTF-16 code units followed
+by those units as 16-bit integers. The browser-compatible
+[text codec](host-text.mjs) preserves each unit, including a leading U+FEFF or
+an unpaired surrogate. Identifiers and digests use integers or raw bytes.
+
+## Install and evaluate
+
+`install` takes a 32-byte claimed executable digest followed by the canonical
+`ir::plan::encode_executable` bytes. The reply contains a nonzero `u32` plan
+handle and the checked digest. A host can reuse the handle for any function in
+the plan's table. Reinstalling the same executable digest returns the same
+handle. Installation checks the pure scalar profile, constructs the scalar
+function table, and verifies it before publishing a handle. An instance holds up
+to 32 plans and 32 MiB of canonical scalar programs.
+
+The M1 scalar profile supports pure functions with `Unit`, `Bool`, `Int`,
+`Number`, and `String` types. The instruction subset covers constants, boolean
+negation, integer and number arithmetic and comparison, calls, value-producing
+conditionals and loops, and returns or faults. Functions declare their callees
+and use dynamic result labels. The `commonfabric-m1-scalar-profile-1` profile
+identifier selects these constraints. It accepts executable sections for these
+functions, their types, and their constants.
+
+`evaluate_batch` takes the plan handle and the zero-based function index as
+`u32` values, then a `u64` fuel budget per lane, a count and table of
+confidentiality labels, and a lane count. Each lane contains one scalar and one
+byte of label index per argument, in signature order. Label index `0` denotes
+public. Indices `1` through `16` select entries in the request's label table. A
+label is a length-prefixed JSON encoding of the kernel's confidentiality
+conjunction, with the exact bytes produced by its compact Serde encoding. Labels
+come from the trusted host of this reference boundary.
+
+The success payload starts with the lane count. Each lane contains a status byte
+followed by either a scalar (status `0`) or a fault code (status `1`). The fault
+codes in order from zero are fuel exhausted, call depth, integer overflow,
+string limit, division by zero, and failed assertion. Failed assertion also
+includes its reason as text. After the value or fault come its confidentiality
+label, the fuel used as a `u64`, and the fuel label. A batch allows up to 4,096
+lanes and at most 33,554,432 fuel units summed over all lanes. The combined
+label table and each encoded label are limited to 4,096 bytes. Label references
+are limited to 4 MiB of referenced JSON bytes across the batch.
+
+## Flow checks and operations
+
+`check_flows` takes a policy count followed by the policies, then a pair count
+followed by two label expressions per pair. It accepts the kernel's static
+declaration input. Each policy begins with its plan-local `u32` ID. IDs are
+unique and appear in increasing order. The next byte is tag `0` for a
+runtime-dependent declaration or tag `1` followed by the compact Serde encoding
+of a kernel `Label` as length-prefixed JSON. Expressions have one-byte tags in
+this order from zero:
+
+| Tag | Expression | Payload                        |
+| --- | ---------- | ------------------------------ |
+| 0   | Declared   | Policy ID                      |
+| 1   | Parameter  | Parameter ID                   |
+| 2   | Field      | Relation and field IDs         |
+| 3   | Existence  | Relation ID                    |
+| 4   | Context    | Context ID                     |
+| 5   | Join       | Count and expressions in order |
+| 6   | Dynamic    | Empty                          |
+
+The reply is a count and one verdict byte per pair. The verdicts from zero are
+allowed, refused, and not static. The request allows 256 policies, 256 pairs,
+and 256 terms per expression at a maximum nesting depth of 16. Policy references
+are limited to 4 MiB of referenced JSON bytes across the call.
+
+`run_operation` takes a one-byte family, a length-prefixed UTF-8 operation name
+of up to 64 bytes, a fuel budget as `u64`, and a count and list of values.
+Families from zero through ten are string, numeric, regexp and normalization,
+search and vector, boolean, JSON, array, map, set, record, and rows. The string
+family exposes `compare`, `concat`, and `length`. Comparison returns an exact
+integer in the range −1 to 1. The numeric family exposes `add`, `subtract`,
+`multiply`, `divide`, `remainder`, `exp`, `log`, `log2`, `log10`, and `power`.
+The remaining families use the operation names from `oplib`. The reply includes
+the fuel used as `u64`, then one result value. A call allows 64 arguments and at
+most 33,554,432 fuel units. Decoding charges a shared 8 MiB storage budget
+before allocating text or collection entries. Each value slot costs 64 bytes,
+and each record entry costs another 64 bytes for its key and key index. Strings
+cost two bytes per code unit, charged twice for record keys.
+
+| Tag | Value   | Payload                                                           |
+| --- | ------- | ----------------------------------------------------------------- |
+| 0   | Unit    | Empty                                                             |
+| 1   | Boolean | Byte `0` or `1`                                                   |
+| 2   | Integer | Signed `i64`                                                      |
+| 3   | Number  | IEEE binary64 bits, NaN encoded as `0x7ff8000000000000`           |
+| 4   | String  | Text of up to 32,768 code units                                   |
+| 5   | Null    | Empty                                                             |
+| 6   | Array   | Count and encoded values                                          |
+| 7   | Record  | Count and ordered entries, each with a text key and encoded value |
+
+Tags `0` through `4` are the scalar subset. Arrays and records accept up to
+4,096 entries and nesting depth 32. Record field order is preserved and keys are
+unique.
+
+## Host transports
+
+For WebAssembly, reserve an input slot with `alloc(length)` and copy the request
+into the returned address. The entry point takes the exact address and length.
+It consumes the input and returns the reply address in the high 32 bits of an
+`i64` and the length in the low 32 bits. Read the reply from the current memory
+buffer and release it with `dealloc(address, length)` before the next call. A
+zero return denotes an invalid transport call. `reset()` clears both slots and
+invalidates all installed handles.
+
+The native `compiled-row-abi` host reads calls from standard input. Each call
+has an opcode, a four-byte frame length, and the ABI frame. Opcodes `0` to `3`
+select install, batch, flow check, and operation respectively. Each reply on
+standard output is length-prefixed. The CLI and Wasm replay host count calls at
+their entry boundaries.
+
+From the repository root, run the replay and UTF-16 mutant check with
+`bash runtime/core/tests/two_builds/run.sh`.
