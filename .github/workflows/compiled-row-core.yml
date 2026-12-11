@@ -202,6 +202,8 @@ jobs:
           python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/natural_reference.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/indexed_handlers.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/structured_events.py target/debug/commonfabric-row-server
           python3 -B server/tests/source_debug.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server

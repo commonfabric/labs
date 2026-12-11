@@ -41,6 +41,7 @@ type Value =
     type: "text" | "integer" | "boolean" | "dateTime" | "present";
     projection?: string;
   }
+  | { op: "referenceState"; mode: "linked" | "choices" }
   | { op: "windowState"; field: "hasRows" | "more" | "fewer" }
   | { op: "searchState"; field: "query" | "active" | "ready" | "hasMatches" }
   | { op: "calendarField"; field: "date" | "timezone" }
@@ -66,6 +67,7 @@ export type TemplateNode =
       | { root: string }
       | { searchHits: true }
       | { windowRows: true }
+      | { referenceRows: "linked" | "choices" }
       | ItemChildren;
     searchFields?: Record<string, SearchField>;
     parentField?: string;
@@ -268,6 +270,7 @@ export function lowerTemplate(
   itemArchive: { output: string; fields: string[] } | undefined,
   searchArchive: { output: string; fields: string[] } | undefined,
   discussionActivity: string | undefined,
+  publicReferences: boolean,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -587,11 +590,13 @@ export function lowerTemplate(
           | "dateTime"
           | "present";
         const source = projection?.text;
-        const retained = presentation === "topics" && (
+        const retained = (presentation === "topics" || !presentation) && (
           source === "$item" &&
             (field === "authorship" && type === "text" ||
               (field === "canEdit" || field === "moreMentions" ||
-                  field === "moreBacklinks") && type === "boolean") ||
+                  field === "moreBacklinks") && type === "boolean" ||
+              (field === "bodyParts" || field === "backlinks") &&
+                type === "present") ||
           source === "discussion" &&
             (field === "createdAt" && type === "dateTime" ||
               field === "$projection" && type === "present") ||
@@ -621,6 +626,20 @@ export function lowerTemplate(
           type,
           ...(source && { projection: source }),
         };
+      }
+      if (intrinsic(expression.expression, "selectedItemReferenceState")) {
+        if (
+          !publicReferences || !publicSearch || !itemFields ||
+          args.length !== 1 ||
+          !ts.isStringLiteral(first) ||
+          (first.text !== "linked" && first.text !== "choices")
+        ) {
+          return refuse(
+            expression,
+            "Read a declared selected-item reference window",
+          );
+        }
+        return { op: "referenceState", mode: first.text };
       }
       if (intrinsic(expression.expression, "publicWindowState")) {
         if (
@@ -1419,12 +1438,14 @@ export function lowerTemplate(
       }
       itemSourceModes.set(identity, op);
       const retainedDiscussion = op === "itemChildren" &&
-        presentation === "topics" &&
+        (presentation === "topics" || !presentation) &&
         identity === "discussion.comments" && key.text === "id";
-      const retainedDetail = preview && presentation === "topics" &&
+      const retainedDetail = preview &&
+        (presentation === "topics" || !presentation) &&
         projection.text === "$item" && key.text === "key" &&
         ["bodyParts", "backlinks"].includes(collection.text);
-      const retainedLinks = preview && presentation === "topics" &&
+      const retainedLinks = preview &&
+        (presentation === "topics" || !presentation) &&
         identity === "webLinks.links" && key.text === "id";
       if (
         !retainedDiscussion && !retainedDetail && !retainedLinks &&
@@ -2106,12 +2127,28 @@ export function lowerTemplate(
             }
             itemChildrenBound = true;
           }
+          const references = ts.isCallExpression(list) &&
+              ts.isIdentifier(list.expression) &&
+              intrinsic(list.expression, "selectedItemReferences")
+            ? list.arguments[0]
+            : undefined;
+          if (
+            references && (!publicReferences || !itemFields || !publicSearch ||
+              !ts.isStringLiteral(references) ||
+              (references.text !== "linked" && references.text !== "choices"))
+          ) {
+            return refuse(
+              list,
+              "Map a declared selected-item reference window",
+            );
+          }
           const windowRows = ts.isCallExpression(list) &&
             ts.isIdentifier(list.expression) &&
             intrinsic(list.expression, "publicWindowRows");
-          const searchHits = windowRows || ts.isCallExpression(list) &&
+          const searchHits = ts.isCallExpression(list) &&
+            (references !== undefined || windowRows ||
               ts.isIdentifier(list.expression) &&
-              intrinsic(list.expression, "publicSearchHits");
+                intrinsic(list.expression, "publicSearchHits"));
           if (
             searchHits && (!publicSearch || list.arguments.length > 1 ||
               scope.current !== model || scope.record || scope.child)
@@ -2121,8 +2158,10 @@ export function lowerTemplate(
               "Map public search hits at the root of a declared public search template",
             );
           }
-          const searchFields = searchHits
+          const searchFields = searchHits && !references
             ? searchAddons(list.arguments[0])
+            : references
+            ? {}
             : undefined;
           if (scope.searchHit) {
             return refuse(list, "A public search hit has scalar fields");
@@ -2280,7 +2319,15 @@ export function lowerTemplate(
           children.push({
             rows: childrenWindow ??
               (searchHits
-                ? windowRows ? { windowRows: true } : { searchHits: true }
+                ? references
+                  ? {
+                    referenceRows: (references as ts.StringLiteral).text as
+                      | "linked"
+                      | "choices",
+                  }
+                  : windowRows
+                  ? { windowRows: true }
+                  : { searchHits: true }
                 : nested
                 ? { root: collection }
                 : { slot: collection }),

@@ -264,7 +264,7 @@ function declarationPaths(plan: Plan): string[][] {
     const sinks = new Set<string>();
     const walk = (steps: Instruction[]) => {
       for (const step of steps) {
-        if (step.op === "each") {
+        if (step.op === "each" || step.op === "eachInput") {
           walk(step.steps);
         } else if (step.op === "if") {
           walk(step.then);
@@ -762,6 +762,8 @@ export function bindFieldLock(plan: Plan, value: FieldLock): Plan {
           return { ...item, value: expr(item.value) };
         case "each":
           return { ...item, steps: steps(item.steps, item.table) };
+        case "eachInput":
+          return { ...item, steps: steps(item.steps, itemTable) };
         case "require":
           return { ...item, test: expr(item.test) };
         case "schedule":
@@ -810,6 +812,7 @@ export function bindFieldLock(plan: Plan, value: FieldLock): Plan {
     events: Object.fromEntries(
       Object.entries(plan.events).map(([name, items]) => [name, steps(items)]),
     ),
+    ...(plan.eventInputs ? { eventInputs: plan.eventInputs } : {}),
     view: Object.fromEntries(
       Object.entries(plan.view).map(([name, value]) => [name, expr(value)]),
     ),

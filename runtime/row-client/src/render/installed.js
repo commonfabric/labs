@@ -3,6 +3,7 @@ import {
   formatTimestamp,
   mountTemplate,
   templateItem,
+  templateReferences,
   templateSearch,
   templateViewer,
   templateWindow,
@@ -100,6 +101,55 @@ function itemChildPage(state, spec, requested) {
     if (!remaining) break;
   }
   return { rows, page, last, total, waiting: state.item?.loading === true };
+}
+
+function itemReferenceRows(descriptor, state) {
+  const config = descriptor.itemReferenceView;
+  const window = descriptor.publicWindow;
+  const selected = state.item?.item;
+  if (!config || !window || !state.fresh || !selected) return undefined;
+  const read = (name) =>
+    Array.isArray(state.referenceView?.[name]) ? state.referenceView[name] : [];
+  const targets = new Set(
+    read(config.links)
+      .filter((row) => row[config.source] === selected.key)
+      .map((row) => row[config.target]),
+  );
+  const format = ($key, title, position) => {
+    if (
+      typeof $key !== "string" || typeof title !== "string" ||
+      !Number.isSafeInteger(position)
+    ) return undefined;
+    const itemKey = descriptor.itemRoute === "number"
+      ? $key.match(/^\[([1-9]\d*)\]$/)?.[1]
+      : $key;
+    return itemKey ? { $key, title, position, itemKey } : undefined;
+  };
+  const windowRows = read(window.window)
+    .map((row) => format(row.$key, row[window.title], row[window.position]))
+    .filter(Boolean);
+  const linked = windowRows.filter((row) => targets.has(row.$key));
+  for (const row of read(config.targets)) {
+    if (!targets.has(row.key)) continue;
+    const candidate = format(row.key, row[window.title], row[window.position]);
+    if (candidate) linked.push(candidate);
+  }
+  const extra = config.additional;
+  const declared = extra && selected[extra.rows];
+  if (Array.isArray(declared)) {
+    for (const row of declared) {
+      const key = row[extra.key];
+      if (targets.has(key)) continue;
+      const candidate = format(key, row[extra.title], row[extra.position]);
+      if (!candidate) continue;
+      targets.add(key);
+      linked.push(candidate);
+    }
+  }
+  const choices = windowRows.filter((row) =>
+    row.$key !== selected.key && !targets.has(row.$key)
+  );
+  return { linked, choices };
 }
 
 function element(tag, text, className) {
@@ -586,6 +636,7 @@ function mountAuthored(
       visible.dataset.canWrite = String(next.canWrite);
       const model = {
         ...next.view,
+        [templateReferences]: itemReferenceRows(descriptor, next),
         [templateWindow]: {
           hasRows: Boolean(next.publicWindow?.length),
           more: next.activityPaging?.more === true,

@@ -1,0 +1,69 @@
+{
+  "format": 1,
+  "lineage": "test/museum-reference-view",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "02e30c55e43b612083136892591cd15f21a273435b61382228423981d09b14f0",
+      "name": "exhibits",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "ecd780d9b8d86c68afda0bb57c809f163f7ab42c40dd9ea081a4d134deec1ce6",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "5a94c01c419b6ef71daf77a7bd0877346d9608bddf72e0d31382bbfe70e5de5b",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "90f9dc8441aa73223f662f058108d430c6f6d4affffa0081ff71214c3566c55a",
+          "name": "shelf",
+          "storage": "shelf",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "b039bca761ae1abef25e6ba4077fba74af8b71e702a586e56d6d0584c4c15bd5",
+      "name": "placements",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "adf9e251ceae4cb2e69118802a0162dda93eede5778c1c1a137d8ed0aafa45b3",
+          "name": "currentExhibit",
+          "storage": "currentExhibit",
+          "type": "string"
+        },
+        {
+          "id": "d26651e7052b59769636c22cee7fa7fe2ba68dd2e13d483663d379f767b6b840",
+          "name": "relatedExhibit",
+          "storage": "relatedExhibit",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "25bd742070eac7deae63ad41b778e64c6210fcca19661cfd42413ed1ff013f38",
+      "path": [
+        "output",
+        "exhibits"
+      ]
+    },
+    {
+      "id": "6920e6d5c5cd4e7eb37c237605a5304b34611f2535bd8b98a0af9abbac9979e0",
+      "path": [
+        "output",
+        "placements"
+      ]
+    }
+  ]
+}

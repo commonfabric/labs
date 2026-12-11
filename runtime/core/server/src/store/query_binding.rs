@@ -350,6 +350,28 @@ impl Provider {
     }
 }
 
+pub(super) fn count_natural_key(
+    db: &Connection,
+    workload: &str,
+    scope: &str,
+    program: &Program,
+    relation: &str,
+    field: &str,
+    value: &Value,
+) -> Result<Option<usize>> {
+    let Some(Definition::Provider(provider)) = program.query_binding.as_deref() else {
+        return Ok(None);
+    };
+    if !provider.reference
+        || provider.relation != relation
+        || provider.key.storage != field
+        || has_cfc_metadata(db)?
+    {
+        return Ok(None);
+    }
+    provider.range(db, workload)?.count_public(db, scope, value)
+}
+
 pub(super) fn install_index(db: &Connection, name: &str, program: &Program) -> Result<()> {
     if let Some(Definition::Provider(provider)) = program.query_binding.as_deref() {
         provider.range(db, name)?.install(db)?;
@@ -572,4 +594,76 @@ pub(super) fn attach(
     }
     inputs[&input.relation] = Value::Object(rows);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, atomic::Ordering};
+
+    use super::*;
+    use crate::{Event, Subscribers, store::batch_tests};
+
+    #[test]
+    fn indexed_uniqueness_reads_an_earlier_event_in_the_same_writer_batch() {
+        let template = json!({
+            "tables":{"items":{"fields":{"number":"integer"},"write":"writer","read":"all"}},
+            "events":{"file":[
+                {"op":"require","test":{"$":"eq","left":{
+                    "$":"count","rows":{"$":"rows","table":"items",
+                    "where":{"number":{"$":"arg","name":"number"}}}},
+                    "right":0}},
+                {"op":"put","table":"items","key":{"$":"eventId"},
+                 "fields":{"number":{"$":"arg","name":"number"}}}
+            ]},
+            "view":{"items":{"$":"rows","table":"items"}},
+        });
+        let mut program = Program::load(template, false, false).unwrap();
+        let number = Column {
+            id: "1".repeat(64),
+            name: "number".into(),
+            storage: "number".into(),
+            kind: "integer".into(),
+            former: Vec::new(),
+        };
+        program.query_binding = Some(Box::new(Definition::Provider(Provider {
+            relation: "items".into(),
+            key: number.clone(),
+            fields: vec![number],
+            limit: 2,
+            reference: true,
+        })));
+        let temporary = batch_tests::TempDirectory::new();
+        let mut store = batch_tests::prime(&temporary.0.join("index.sqlite"));
+        program.install_windows("probe", &store.db).unwrap();
+        store.programs.insert("probe".into(), program);
+        store.read("probe", "reader", None).unwrap();
+        let commits = batch_tests::commit_count(&store.db);
+        let store = Mutex::new(store);
+        let events = [1_u128, 2].into_iter().map(|id| Event {
+            id: uuid::Uuid::from_u128(id),
+            workload: "probe".into(),
+            action: "file".into(),
+            args: json!({"number":701}),
+            instance: None,
+        });
+        let results = batch_tests::run_queue(&store, &Subscribers::default(), events);
+        let [first, second]: [_; 2] = results
+            .try_into()
+            .unwrap_or_else(|_| panic!("two receipts"));
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!((first.status, second.status), (200, 422));
+        assert_eq!(
+            second.reply["error"]["message"],
+            "Event precondition failed"
+        );
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+        let reply = store
+            .lock()
+            .unwrap()
+            .read("probe", "reader", None)
+            .unwrap()
+            .reply;
+        assert_eq!(reply["view"]["items"].as_array().unwrap().len(), 1);
+    }
 }

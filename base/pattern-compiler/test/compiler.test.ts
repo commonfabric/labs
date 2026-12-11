@@ -1095,6 +1095,109 @@ describe("compilePattern", () => {
     );
   });
 
+  it("keeps array element types and optional fields in the verified event schema", () => {
+    const source = fromFileUrl(
+      new URL("./fixtures/catalog-adjustments.ts", import.meta.url),
+    );
+    const result = compilePattern(source);
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.plan.eventInputs, {
+      apply: {
+        batch: {
+          required: true,
+          shape: {
+            type: "record",
+            fields: {
+              changes: {
+                required: true,
+                shape: {
+                  type: "array",
+                  items: {
+                    type: "record",
+                    fields: {
+                      sku: { required: true, shape: { type: "string" } },
+                      delta: { required: true, shape: { type: "integer" } },
+                      memo: { required: false, shape: { type: "string" } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const loop = result.plan.events.apply[0];
+    assert(loop.op === "eachInput");
+    assertEquals(loop.source, { $: "input", arg: "batch", path: ["changes"] });
+    const write = loop.steps.at(-1);
+    assert(write?.op === "put");
+    assertEquals(write.fields.memo, {
+      $: "if",
+      test: { $: "inputPresent", path: ["memo"] },
+      then: { $: "input", path: ["memo"] },
+      else: { $: "local", slot: 1 },
+    });
+  });
+
+  it("binds nested event and loop fields to the same input paths as direct reads", async () => {
+    const path = fromFileUrl(
+      new URL("./fixtures/catalog-adjustments.ts", import.meta.url),
+    );
+    const source = await Deno.readTextFile(path);
+    const result = compilePattern(path);
+    assert(result.ok, JSON.stringify(result));
+    const direct = source.replace(
+      "({ batch: { changes } }, { stock })",
+      "(event, { stock })",
+    )
+      .replace(
+        "const { sku: key, delta, memo: replacement } of changes",
+        "const part of event.batch.changes",
+      )
+      .replaceAll("stock.field(key,", "stock.field(part.sku,")
+      .replace("previous + delta", "previous + part.delta")
+      .replace(
+        "stock.putKey(key, { units, memo: replacement",
+        "stock.putKey(part.sku, { units, memo: part.memo",
+      );
+    const intersected = source.replace(
+      "interface Apply {\n  batch: Batch;\n}",
+      "type Apply = { batch: Batch } & { note?: string };",
+    );
+    assert(intersected !== source);
+    await withSource(() => intersected, (file) => {
+      const typed = compilePattern(file);
+      assert(typed.ok, JSON.stringify(typed));
+      assertEquals(typed.plan.events, result.plan.events);
+      assertEquals(typed.plan.eventInputs?.apply.note, {
+        required: false,
+        shape: { type: "string" },
+      });
+    });
+    await withSource(() => direct, (file) => {
+      const other = compilePattern(file);
+      assert(other.ok, JSON.stringify(other));
+      assertEquals(other.plan, result.plan);
+    });
+    await withSource(
+      () =>
+        source.replace(
+          "memo: replacement } of",
+          'memo: replacement = "none" } of',
+        ),
+      (file) => {
+        const failed = compilePattern(file);
+        assert(!failed.ok);
+        assert(
+          failed.diagnostics.some(({ message }) =>
+            message.includes("without a rest or default")
+          ),
+        );
+      },
+    );
+  });
+
   it("reports a TypeScript error before running the lowering", async () => {
     await withSource(
       (source) => source.replace("count: messages.length,", 'count: "bad",'),

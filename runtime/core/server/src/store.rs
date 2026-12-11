@@ -115,6 +115,7 @@ pub(crate) struct Program {
     item_archive: Option<item_archive::Projection>,
     activity_window: Option<activity_rank::Window>,
     topics_item_discussion: bool,
+    trusted_presentation: Option<String>,
     public_search: Option<Box<public_search::Binding>>,
     pub(crate) startup_description: String,
     pub(crate) startup_default: bool,
@@ -178,6 +179,20 @@ impl Program {
             });
         }
         Some(projection)
+    }
+
+    pub(crate) fn item_reference_view(&self) -> Option<Value> {
+        let projection = self.item_projection()?;
+        projection.get("references")?;
+        projection.get("search")?;
+        let binding = &self.display["publicReferenceLookup"];
+        Some(json!({
+            "links":binding["links"], "source":binding["sourceKey"],
+            "target":binding["targetKey"], "targets":binding["output"],
+            "additional": self.topics_item_discussion.then(|| json!({
+                "rows":"mentions", "key":"key", "title":"title", "position":"number",
+            })),
+        }))
     }
 
     pub(crate) fn supports_public_search(&self) -> bool {
@@ -288,6 +303,7 @@ impl Program {
             item_archive: None,
             activity_window: None,
             topics_item_discussion: false,
+            trusted_presentation: None,
             public_search: None,
             startup_description: String::new(),
             startup_default: false,
@@ -2033,6 +2049,7 @@ fn apply_event(
         program.compiled.event_on_traced(
             &event_source::EventSource {
                 tx,
+                program,
                 workload: name,
                 scope,
                 layouts: &program.layouts,

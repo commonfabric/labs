@@ -66,6 +66,7 @@ const childInputContext = Symbol("template child inputs");
 export const editingRow = Symbol("template active editor");
 export const templateViewer = Symbol("template viewer");
 export const templateSearch = Symbol("template search");
+export const templateReferences = Symbol("selected-item references");
 export const templateWindow = Symbol("public record window");
 export const templateItem = Symbol("template item");
 const isBinding = (value) =>
@@ -262,6 +263,11 @@ function read(value, scope, candidate) {
         return typeof field === "boolean" ? field : null;
       }
       return null;
+    }
+    case "referenceState": {
+      const references = (scope?.[rowContext]?.root ?? scope)
+        ?.[templateReferences];
+      return Boolean(references?.[value.mode]?.length);
     }
     case "windowState": {
       const window = (scope?.[rowContext]?.root ?? scope)?.[templateWindow];
@@ -948,6 +954,10 @@ function compileList(template) {
           controls.update(page, view.last, view.total, view.waiting);
         }
         rows = view.rows;
+      } else if (template.rows.referenceRows) {
+        const references =
+          (scope[rowContext]?.root ?? scope)[templateReferences];
+        rows = references?.[template.rows.referenceRows] ?? [];
       } else {rows = (template.rows.searchHits || template.rows.windowRows)
           ? host.searchHits?.(
             template.searchFields,

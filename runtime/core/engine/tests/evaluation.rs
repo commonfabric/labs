@@ -855,3 +855,76 @@ fn iteration_processes_the_entire_bound_or_refuses_with_no_partial_patches() {
     escape["view"]["invalid"] = json!({"$":"item","field":"held"});
     assert!(CompiledPlan::compile(escape).is_err());
 }
+
+#[test]
+fn structured_event_paths_are_verified_and_failed_batches_leave_no_patches() {
+    let key = json!({"$":"input","path":["key"]});
+    let plan = json!({
+        "tables":{"items":{"fields":{"count":"integer","memo":"string"},"write":"writer"}},
+        "eventInputs":{"apply":{"changes":{"required":true,"shape":{"type":"array","items":{
+            "type":"record","fields":{
+                "key":{"required":true,"shape":{"type":"string"}},
+                "count":{"required":true,"shape":{"type":"integer"}},
+                "memo":{"required":false,"shape":{"type":"string"}}
+            }
+        }}}}},
+        "events":{"apply":[{"op":"eachInput","source":{"$":"input","arg":"changes","path":[]},"steps":[
+            {"op":"put","table":"items","key":key,"fields":{
+                "count":{"$":"input","path":["count"]},
+                "memo":{"$":"if","test":{"$":"inputPresent","path":["memo"]},
+                    "then":{"$":"input","path":["memo"]},"else":{"$":"get","table":"items","key":key,"field":"memo"}}
+            }}
+        ]}]},
+        "view":{"items":{"$":"rows","table":"items"}}
+    });
+    let run = |changes| {
+        let mut event = request(
+            "event",
+            plan.clone(),
+            json!({"items":{"a":{"count":7,"memo":"keep"},"b":{"count":1,"memo":"clear"}}}),
+            "ada",
+            "writer",
+        );
+        event["event"] = json!("apply");
+        event["id"] = json!("batch");
+        event["args"] = json!({"changes":changes});
+        evaluate(event)
+    };
+    let valid = run(json!([
+        {"key":"a","count":0}, {"key":"b","count":2,"memo":""}, {"key":"b","count":3}
+    ]));
+    assert_eq!(valid["ok"], true);
+    assert_eq!(
+        valid["snapshot"]["items"]["a"],
+        json!({"count":0,"memo":"keep"})
+    );
+    assert_eq!(
+        valid["snapshot"]["items"]["b"],
+        json!({"count":3,"memo":""})
+    );
+    let denied = run(json!([{"key":"a","count":0},{"key":"absent","count":1}]));
+    assert_eq!(denied["error"]["code"], "refused");
+    assert!(denied.get("patches").is_none());
+    let malformed = run(json!([{"key":"a","count":0},{"key":"b","count":1,"memo":null}]));
+    assert_eq!(malformed["error"]["code"], "invalid_args");
+    assert!(malformed.get("patches").is_none());
+
+    let oversized = run(json!([{"key":"a","count":0,"memo":"x".repeat(256 * 1024)}]));
+    assert_eq!(oversized["error"]["code"], "invalid_args");
+    assert!(oversized.get("patches").is_none());
+
+    let mut missing = plan.clone();
+    missing.as_object_mut().unwrap().remove("eventInputs");
+    assert!(CompiledPlan::compile(missing).is_err());
+    let mut typo = plan.clone();
+    typo["events"]["apply"][0]["steps"][0]["fields"]["count"]["path"] = json!(["absent"]);
+    assert!(CompiledPlan::compile(typo).is_err());
+    let mut scalar_source = plan.clone();
+    scalar_source["events"]["apply"][0]["source"]["path"] = json!(["count"]);
+    assert!(CompiledPlan::compile(scalar_source).is_err());
+    let mut extra_scan = plan;
+    extra_scan["events"]["apply"][0]["steps"][0]["fields"]["count"] = json!({
+        "$":"count","rows":{"$":"rows","table":"items"}
+    });
+    assert!(CompiledPlan::compile(extra_scan).is_err());
+}

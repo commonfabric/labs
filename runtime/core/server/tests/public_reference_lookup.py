@@ -7,11 +7,13 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
 from http_acceptance import Actor, call, running_server
-from installed_pattern import host, loader
+from installed_pattern import ROOT, host, loader
+from topics_edit import archive_state
 from topics_mentions import IMPORTER
 from view_subscription import read_frame
 
@@ -22,6 +24,8 @@ def topics(binary, capture, directory):
         call(port, "/api/first?workload=topics&role=reader")
     imported = IMPORTER.import_data(database, capture.read_bytes(), True)
     assert imported["topics"] == 4222
+    prior_archive = archive_state(database)
+    assert prior_archive[0] == 4222
     with running_server(binary, database, startup_timeout=60) as port:
         with closing(sqlite3.connect(database)) as db:
             key, number = db.execute(
@@ -53,6 +57,8 @@ def topics(binary, capture, directory):
     with running_server(binary, database, port):
         assert "referencedTopics" not in writer.view("topics")
         assert peer.view("topics") == first
+    assert archive_state(database) == prior_archive
+    print("Verified all 4,222 captured archive summaries and details are byte-identical after writes and reopen")
 
 
 def exhibits(binary, directory, operator):
@@ -111,15 +117,38 @@ def exhibits(binary, directory, operator):
         assert observer.view("museum")["labels"][0] == {"key": "b", "label": "Bronze bell"}
 
 
+def authored_reference_screen(binary, directory, operator):
+    source = ROOT / "row-patterns/samples/museum-reference-view.tsx"
+    artifact = json.loads(loader.compile_source(source, source.with_suffix(".lock.json"), "Museum display"))
+    assert "presentation" not in artifact["display"]["template"][0]
+    with host(binary, directory / "museum-display.sqlite", operator, 0) as (_, port):
+        missing = json.loads(json.dumps(artifact))
+        del missing["display"]["publicReferenceLookup"]
+        try:
+            loader.install(operator, "default", "unbound-museum", json.dumps(missing))
+        except ValueError as error:
+            assert "template" in str(error)
+        else:
+            raise AssertionError("Authored reference controls were accepted without a lookup")
+        assert loader.install(operator, "default", "museum-display", json.dumps(artifact))["installed"]
+        subprocess.run(
+            ["node", "runtime/row-client/test/museum-reference.cjs", f"http://127.0.0.1:{port}/"],
+            cwd=ROOT, check=True, timeout=40,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--snapshot", type=Path)
+    parser.add_argument("--browser", action="store_true")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="reference-lookup-") as folder, TemporaryDirectory(
         prefix="row-op-", dir="/tmp"
     ) as operator:
         exhibits(args.binary.resolve(), Path(folder), Path(operator))
+        if args.browser:
+            authored_reference_screen(args.binary.resolve(), Path(folder), Path(operator))
         if args.snapshot:
             topics(args.binary.resolve(), args.snapshot.resolve(), Path(folder))
     print("Verified independent indexed labels and public reference lookup isolation")

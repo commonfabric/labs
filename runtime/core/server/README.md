@@ -288,6 +288,23 @@ selected fields for their requested children. Callers that omit `childPage`
 continue to receive the existing detail payload. Bytes depend on the selected
 values and other item fields.
 
+A selected item can display fixed companion collections with
+`selectedItemPreviewRows(sources, limit)`. Use
+`selectedItemLocalRows(sources, pageSize, emptyMessage)` to page independently
+through admitted archive arrays already included in the item response. Local
+paging changes the DOM window and leaves the item request and its archived bytes
+unchanged. The compiler and server reject sharing a server-paged array with a
+local pane. The `httpUrl` field kind permits authored HTTPS or HTTP links
+without credentials.
+
+Use `publicWindowRows` and `publicWindowState` to render the checked public
+search window's regular board with its activity paging state. Templates with
+matching admitted item, search, and reference declarations can iterate
+`selectedItemReferences("linked")` and `selectedItemReferences("choices")`.
+Reference choices come from the current board window and exclude the selected
+record and its already-linked targets. Related links use visible rows, approved
+reference summaries, and any existing verified companion projection.
+
 Use `publicSearchState("query")` for the current input value and
 `publicSearchState("active")`, `"ready"`, or `"hasMatches"` to select authored
 content. A form with `data-clear-public-search=""` clears the local search after

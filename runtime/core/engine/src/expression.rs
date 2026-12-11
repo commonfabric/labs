@@ -20,6 +20,10 @@ pub(super) enum Expr {
     Time,
     UtcDay,
     Arg(String),
+    Input {
+        access: crate::event_inputs::Access,
+        presence: bool,
+    },
     Local(usize),
     Get {
         table: String,
@@ -97,6 +101,23 @@ impl Expr {
             Self::Arg(_) => true,
             Self::Item(field) => relation.has_field(field),
             Self::Local(slot) => *slot >= first_slot,
+            Self::Not(value) => valid(value),
+            Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
+                valid(left) && valid(right)
+            }
+            Self::If { test, yes, no } => valid(test) && valid(yes) && valid(no),
+            _ => false,
+        }
+    }
+
+    pub(super) fn input_loop_scalar(&self, relation: &str) -> bool {
+        let valid = |expr: &Expr| expr.input_loop_scalar(relation);
+        match self {
+            Self::Literal(value) => scalar(value),
+            Self::Arg(_) | Self::Input { .. } | Self::Local(_) => true,
+            Self::Get { table, key, .. } if table == relation => matches!(
+                key.as_ref(), Self::Input { access, presence: false } if access.reads_item()
+            ),
             Self::Not(value) => valid(value),
             Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
                 valid(left) && valid(right)
@@ -202,13 +223,20 @@ fn scalar(value: &Value) -> bool {
     value.is_null() || value.is_boolean() || value.is_string() || safe_integer(value).is_some()
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct InputScope<'a> {
+    pub fields: Option<&'a crate::event_inputs::EventFields>,
+    pub item: Option<&'a crate::event_inputs::Shape>,
+}
+
 pub(super) fn compile(
     tables: &Tables,
     expression: &Value,
     locals: usize,
     item: bool,
+    inputs: InputScope<'_>,
 ) -> Result<Expr> {
-    lower_scoped(tables, expression, item, locals)
+    lower_scoped(tables, expression, item, locals, inputs)
 }
 
 pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
@@ -258,11 +286,11 @@ pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
                 .collect::<Result<_>>()?,
         ));
     }
-    compile(tables, &expression, 0, false)
+    compile(tables, &expression, 0, false, InputScope::default())
 }
 
 pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> {
-    lower_scoped(tables, expression, item_scope, 0)
+    lower_scoped(tables, expression, item_scope, 0, InputScope::default())
 }
 
 fn lower_scoped(
@@ -270,8 +298,9 @@ fn lower_scoped(
     expression: &Value,
     item_scope: bool,
     locals: usize,
+    inputs: InputScope<'_>,
 ) -> Result<Expr> {
-    let lower = |expression| lower_scoped(tables, expression, item_scope, locals);
+    let lower = |expression| lower_scoped(tables, expression, item_scope, locals, inputs);
     let object = match expression {
         Value::Object(object) => object,
         Value::Array(items) => {
@@ -314,9 +343,20 @@ fn lower_scoped(
                 .ok_or_else(|| invalid("Handler local is not bound in this scope"))?;
             Expr::Local(slot as usize)
         }
+        "input" | "inputPresent" => Expr::Input {
+            access: crate::event_inputs::Access::compile(object, inputs.fields, inputs.item)?,
+            presence: operator == "inputPresent",
+        },
         "arg" => {
             verify_keys(object, &["$", "name"])?;
-            Expr::Arg(string(object, "name")?.to_owned())
+            let name = string(object, "name")?;
+            if inputs
+                .fields
+                .is_some_and(|fields| !fields.contains_key(name))
+            {
+                return Err(invalid("Unknown structured event argument"));
+            }
+            Expr::Arg(name.to_owned())
         }
         "get" | "exists" => {
             let name = string(object, "table")?;
@@ -443,7 +483,16 @@ fn lower_scoped(
             verify_keys(object, &["$", "rows", "value"])?;
             Expr::Map {
                 source: member("rows")?,
-                value: Box::new(lower_scoped(tables, field(object, "value")?, true, locals)?),
+                value: Box::new(lower_scoped(
+                    tables,
+                    field(object, "value")?,
+                    true,
+                    locals,
+                    InputScope {
+                        fields: inputs.fields,
+                        item: None,
+                    },
+                )?),
             }
         }
         "sort" => {
@@ -733,6 +782,14 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .map(Value::from)
             .ok_or_else(|| failure("invalid_value", "Event ID is required")),
         Expr::Local(slot) => Ok(context.locals[*slot].clone()),
+        Expr::Input { access, presence } => {
+            let value = access.read(context.args, context.item);
+            Ok(if *presence {
+                Value::Bool(value.is_some())
+            } else {
+                value.cloned().unwrap_or(Value::Null)
+            })
+        }
         Expr::Arg(name) => context
             .args
             .get(name)
@@ -800,7 +857,27 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             });
             Ok(Value::Array(rows))
         }
-        Expr::Count(source) => Ok(Value::from(values(&evaluate(source)?)?.len())),
+        Expr::Count(source) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if context.base.is_some()
+                && let Expr::Rows { table: name, query } = source.as_ref()
+                && query.require_key.is_none()
+                && let [(field, operand)] = query.filters.as_slice()
+                && let schema = table(&context.plan.tables, name)?
+                && matches!(schema.read, super::Read::All)
+            {
+                let value = evaluate(operand)?;
+                if matches!(
+                    (schema.fields.get(field), &value),
+                    (Some(FieldType::String), Value::String(_))
+                        | (Some(FieldType::Integer), Value::Number(_))
+                ) && let Some(count) = context.count_public_equality(name, field, &value)?
+                {
+                    return Ok(Value::from(count.min(query.limit)));
+                }
+            }
+            Ok(Value::from(values(&evaluate(source)?)?.len()))
+        }
         Expr::Quantify {
             table: name,
             field,
@@ -1620,7 +1697,7 @@ impl super::CompiledPlan {
                         && validate(else_steps, name, order_field, parent_field, found)
                 }
                 Instruction::Require { .. } | Instruction::Capture(_) => true,
-                Instruction::Schedule { .. } | Instruction::Each { .. } => false,
+                Instruction::Schedule { .. } | Instruction::Each { .. } | Instruction::EachInput { .. } => false,
             })
         }
         let mut found = false;

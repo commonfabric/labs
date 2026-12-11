@@ -12,6 +12,7 @@ pub mod observation;
 pub use nearest::Nearest;
 mod view_inputs;
 pub use view_inputs::{ReadClass, ViewInputs};
+mod event_inputs;
 mod expression;
 #[cfg(feature = "flat-map")]
 mod flat_map;
@@ -20,8 +21,9 @@ mod join;
 #[cfg(feature = "flat-map")]
 pub use flat_map::KeptFlatMap;
 mod row_source;
+use event_inputs::{EventFields, Shape};
 pub use expression::{EqualityWindow, HeldRowPrediction, PublicWindow, WindowParameter};
-use expression::{Expr, compile as compile_expr, eval};
+use expression::{Expr, InputScope, compile as compile_expr, eval};
 pub use row_source::{RowSource, iteration_row_bytes};
 mod prepared_view;
 use prepared_view::evaluate_view;
@@ -179,6 +181,8 @@ struct Plan {
     #[serde(default)]
     initial: Snapshot,
     events: BTreeMap<String, Vec<Value>>,
+    #[serde(default, rename = "eventInputs")]
+    event_inputs: BTreeMap<String, Value>,
     view: Value,
     #[serde(
         default,
@@ -215,6 +219,7 @@ fn validate_snapshot(tables: &Tables, snapshot: &Snapshot, code: &'static str) -
 pub struct CompiledPlan {
     tables: Tables,
     initial: Snapshot,
+    event_inputs: BTreeMap<String, EventFields>,
     events: BTreeMap<String, Vec<Mutation>>,
     view: Expr,
     view_inputs: ViewInputs,
@@ -285,6 +290,7 @@ impl CompiledPlan {
             tables,
             initial,
             events,
+            event_inputs,
             view,
             view_inputs: declared_inputs,
         } = serde_json::from_value(source).map_err(|error| invalid(error.to_string()))?;
@@ -316,13 +322,33 @@ impl CompiledPlan {
                 .collect(),
             _ => Vec::new(),
         };
+        let event_inputs = event_inputs
+            .into_iter()
+            .map(|(name, value)| {
+                if !events.contains_key(&name) {
+                    return Err(invalid("Event input shape has no declared handler"));
+                }
+                Ok((name, event_inputs::compile_fields(&value)?))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let public = tables.values().all(|table| matches!(table.read, Read::All));
         let events = events
             .into_iter()
             .map(|(event, mutations)| {
                 Ok((
-                    event,
-                    compile_steps(&tables, &mutations, public, 0, None, true)?,
+                    event.clone(),
+                    compile_steps(
+                        &tables,
+                        &mutations,
+                        public,
+                        0,
+                        None,
+                        true,
+                        InputScope {
+                            fields: event_inputs.get(&event),
+                            item: None,
+                        },
+                    )?,
                 ))
             })
             .collect::<Result<_>>()?;
@@ -330,6 +356,7 @@ impl CompiledPlan {
             tables,
             initial,
             events,
+            event_inputs,
             view,
             shared_fields,
             view_inputs,
@@ -344,6 +371,10 @@ struct Mutation {
 }
 
 enum Instruction {
+    EachInput {
+        source: event_inputs::Access,
+        steps: Vec<Mutation>,
+    },
     Each {
         table: String,
         steps: Vec<Mutation>,
@@ -383,20 +414,24 @@ fn compile_steps(
     mut locals: usize,
     item: Option<(&str, usize)>,
     outer: bool,
+    inputs: InputScope<'_>,
 ) -> Result<Vec<Mutation>> {
     use expression::{array, field, record, string, verify_keys};
 
     let mut can_schedule = allow_schedule;
     let mut can_iterate = outer
-        && steps
-            .iter()
-            .all(|step| matches!(step["op"].as_str(), Some("require" | "capture" | "each")));
+        && steps.iter().all(|step| {
+            matches!(
+                step["op"].as_str(),
+                Some("require" | "capture" | "each" | "eachInput")
+            )
+        });
     steps
         .iter()
         .map(|step| {
             let object = record(step)?;
             let compile = |expression| {
-                let result = compile_expr(tables, expression, locals, item.is_some())?;
+                let result = compile_expr(tables, expression, locals, item.is_some(), inputs)?;
                 if let Some((name, first_slot)) = item
                     && !result.iteration_scalar(&tables[name], first_slot)
                 {
@@ -408,6 +443,49 @@ fn compile_steps(
             };
             let operand = |name| compile(field(object, name)?);
             let operation = match string(object, "op")? {
+                "eachInput" => {
+                    verify_keys(object, &["op", "source", "steps"])?;
+                    let Expr::Input { access: source, presence: false } = operand("source")? else {
+                        return Err(invalid("Iterate a declared event array"));
+                    };
+                    let Some((Shape::Array(element), true)) = source.shape(inputs.fields, None) else {
+                        return Err(invalid("Iterate a required event array"));
+                    };
+                    let steps = array(object, "steps")?;
+                    if !can_iterate || steps.len() > 32 {
+                        return Err(invalid("Use one bounded event-array loop per handler"));
+                    }
+                    can_iterate = false;
+                    let inner = InputScope { fields: inputs.fields, item: Some(element) };
+                    let body = compile_steps(tables, steps, false, locals, None, false, inner)?;
+                    let Some((write, setup)) = body.split_last() else {
+                        return Err(invalid("An input loop must end in an existing-row update"));
+                    };
+                    if !setup.iter().all(|op| matches!(op.operation, Instruction::Require { .. } | Instruction::Capture(_))) {
+                        return Err(invalid("An input loop allows only checks and locals before its row update"));
+                    }
+                    let Instruction::Put { table: name, key: Expr::Input { access, presence: false }, .. } = &write.operation else {
+                        return Err(invalid("Target the update by a String key from the current element"));
+                    };
+                    let valid = |expr: &Expr| expr.input_loop_scalar(name);
+                    if !body.iter().all(|step| {
+                        step.condition.as_ref().is_none_or(valid) && match &step.operation {
+                            Instruction::Require { test, .. } | Instruction::Capture(test) => valid(test),
+                            Instruction::Put { fields, .. } => fields.iter().all(|(_, value)| valid(value)),
+                            _ => false,
+                        }
+                    }) {
+                        return Err(invalid("Use scalar expressions and indexed reads of the updated relation"));
+                    }
+                    let schema = table(tables, name)?;
+                    if !access.reads_item() || !matches!(access.shape(inputs.fields, Some(element)), Some((Shape::String, true)))
+                        || !matches!(schema.read, Read::All) || !matches!(schema.write, Write::Writer | Write::Owner)
+                        || schema.fields.values().any(|field| matches!(field, FieldType::Json))
+                    {
+                        return Err(invalid("Update a public scalar relation by the current element's required String key"));
+                    }
+                    Instruction::EachInput { source, steps: body }
+                }
                 "each" => {
                     verify_keys(object, &["op", "table", "steps"])?;
                     let name = string(object, "table")?;
@@ -433,6 +511,7 @@ fn compile_steps(
                         locals,
                         Some((name, locals)),
                         false,
+                        inputs,
                     )?;
                     let mut budget = 32;
                     if count_loop_writes(&body, name, &mut budget) != Some(1) {
@@ -570,6 +649,7 @@ fn compile_steps(
                             locals,
                             item,
                             false,
+                            inputs,
                         )?,
                         else_steps: compile_steps(
                             tables,
@@ -578,6 +658,7 @@ fn compile_steps(
                             locals,
                             item,
                             false,
+                            inputs,
                         )?,
                     }
                 }
@@ -706,7 +787,7 @@ impl Mutation {
         touched: &mut TouchedRows,
         scheduled: &mut Option<ScheduledEffect>,
         locals: &mut Vec<Value>,
-        item: Option<(&Value, &Row)>,
+        item: Option<(&Value, Option<&Row>)>,
     ) -> Result<()> {
         let plan = inputs.plan;
         let actor = inputs.actor;
@@ -728,6 +809,27 @@ impl Mutation {
             return Ok(());
         }
         let (name, key, fields) = match &self.operation {
+            Instruction::EachInput { source, steps } => {
+                let members = source
+                    .read(inputs.args, None)
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| failure("invalid_args", "Expected a validated event array"))?;
+                let outer = locals.len();
+                for member in members {
+                    for step in steps {
+                        step.apply(
+                            inputs,
+                            snapshot,
+                            touched,
+                            scheduled,
+                            locals,
+                            Some((member, None)),
+                        )?;
+                    }
+                    locals.truncate(outer);
+                }
+                return Ok(());
+            }
             Instruction::Each { table, steps } => {
                 let rows = context.iteration_rows(table)?;
                 let outer = locals.len();
@@ -744,7 +846,7 @@ impl Mutation {
                             touched,
                             scheduled,
                             locals,
-                            Some((&item, &before)),
+                            Some((&item, Some(&before))),
                         )?;
                     }
                     if touched.len() != prior_writes
@@ -842,12 +944,17 @@ impl Mutation {
         let first_write = !touched.contains_key(&address);
         // The verifier limits an iteration write to its captured existing row,
         // once per path, so its before-image is still the row seen at loop entry.
-        let stored = if let Some((_, before)) = item {
+        let stored = if let Some((_, Some(before))) = item {
             Some(std::borrow::Cow::Borrowed(before))
         } else {
             context.row(name, key)?
         };
         let existing = stored.as_deref();
+        if matches!(item, Some((_, None)))
+            && !existing.is_some_and(|row| schema.allows_read(actor, key, row))
+        {
+            return Err(refused("The input row is unavailable"));
+        }
         if !schema.allows_write(actor, key, existing) {
             return Err(refused("Actor may not write this row"));
         }
@@ -1045,6 +1152,9 @@ impl CompiledPlan {
         let steps = event
             .and_then(|event| self.events.get(event))
             .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
+        if let Some(fields) = event.and_then(|name| self.event_inputs.get(name)) {
+            event_inputs::validate(fields, inputs.args)?;
+        }
         let mut locals = Vec::new();
         for (index, step) in steps.iter().enumerate() {
             if let Err(mut error) =
@@ -1083,12 +1193,15 @@ impl CompiledPlan {
         })
     }
 
-    /// Reports a verified whole-relation iteration in this handler.
+    /// Reports verified whole-relation or event-array iteration in this handler.
     pub fn event_uses_iteration(&self, event: &str) -> bool {
         self.events.get(event).is_some_and(|steps| {
-            steps
-                .iter()
-                .any(|step| matches!(step.operation, Instruction::Each { .. }))
+            steps.iter().any(|step| {
+                matches!(
+                    step.operation,
+                    Instruction::Each { .. } | Instruction::EachInput { .. }
+                )
+            })
         })
     }
 

@@ -87,6 +87,9 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     if let Some(field) = program.activity_paging_field() {
         descriptor["activityPaging"] = json!(field);
     }
+    if let Some(binding) = program.item_reference_view() {
+        descriptor["itemReferenceView"] = binding;
+    }
     if program.supports_public_search() {
         descriptor["publicSearch"] = json!(true);
         if crate::template::uses_operation(&descriptor["template"], &["windowState"]) {

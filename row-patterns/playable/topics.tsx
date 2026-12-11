@@ -28,12 +28,13 @@ import {
   seedRows,
   selectedItemLocalRows,
   selectedItemPreviewRows,
+  selectedItemReferences,
+  selectedItemReferenceState,
   selectedItemRows,
   selectedItemState,
   selectedItemValue,
   submit,
   template,
-  type TopicsPresentation,
   viewerCanWrite,
 } from "@commonfabric/pattern-language/prototype";
 
@@ -359,8 +360,7 @@ export default pattern<Board, Output>((
   addLink: addLink({ topics, topicLinks }),
   retractLink: retractLink({ topicLinks }),
   [UI]: template(
-    "topics",
-    (view: TopicsPresentation, verbs: Verbs) => (
+    (_view: Visible, verbs: Verbs) => (
       <div className="topics topics-editorial">
         {selectedItemState("active")
           ? (
@@ -385,8 +385,8 @@ export default pattern<Board, Output>((
                 !selectedItemValue("title", "text") && (
                 <p className="meta" role="status">Loading topic…</p>
               )}
-              {view.detail.map((topic) => (
-                <article key={topic.$key} className="topic-detail-item">
+              {!(selectedItemValue("title", "text") === null) && (
+                <article className="topic-detail-item">
                   <div className="topic-detail-header">
                     <span className="topic-badge">
                       {"#" + selectedItemValue("number", "integer")}
@@ -406,14 +406,15 @@ export default pattern<Board, Output>((
                         className="form"
                         data-close-details-on-reset=""
                         onSubmit={submit(verbs.renameTopic, {
-                          topicId: topic.$key,
+                          topicId: selectedItemState("key"),
                         })}
                       >
                         <label className="field">
                           Topic title<cf-input
                             name="title"
                             aria-label="Topic title"
-                            data-draft-key={"topic-title-" + topic.$key}
+                            data-draft-key={"topic-title-" +
+                              selectedItemState("key")}
                             value={selectedItemValue("title", "text") ?? ""}
                             required
                           />
@@ -478,7 +479,7 @@ export default pattern<Board, Output>((
                     {selectedItemValue("body", "text")
                       ? (
                         <p className="message-text">
-                          {topic.hasBodyParts
+                          {selectedItemValue("bodyParts", "present", "$item")
                             ? (
                               <span>
                                 {selectedItemPreviewRows([{
@@ -517,7 +518,7 @@ export default pattern<Board, Output>((
                           className="form"
                           data-close-details-on-reset=""
                           onSubmit={submit(verbs.editTopicBody, {
-                            topicId: topic.$key,
+                            topicId: selectedItemState("key"),
                           })}
                         >
                           <label className="field">
@@ -657,7 +658,7 @@ export default pattern<Board, Output>((
                         className="form topic-link-composer"
                         aria-label="Add a link"
                         onSubmit={submit(verbs.addLink, {
-                          topicId: topic.$key,
+                          topicId: selectedItemState("key"),
                         })}
                       >
                         <label className="field">
@@ -685,34 +686,35 @@ export default pattern<Board, Output>((
                         <button type="submit">Add link</button>
                       </form>
                     )}
-                    {topic.hasReferences
+                    {selectedItemReferenceState("linked")
                       ? (
                         <div className="topic-references">
-                          {topic.references.map((reference) => (
+                          {selectedItemReferences("linked").map((reference) => (
                             <a
                               key={reference.$key}
                               className="text-button"
-                              href="#topics"
-                              data-item-key={reference.routeNumber}
+                              href="#"
+                              data-item-key={reference.itemKey}
                             >
-                              {reference.label}
+                              {"#" + reference.position + " " + reference.title}
                             </a>
                           ))}
                         </div>
                       )
                       : <p className="empty">No related topics yet.</p>}
-                    {topic.canReference && (
+                    {viewerCanWrite() &&
+                      selectedItemReferenceState("choices") && (
                       <form
                         className="form"
                         onSubmit={submit(verbs.addReference, {
-                          sourceId: topic.$key,
+                          sourceId: selectedItemState("key"),
                         })}
                       >
                         <label className="field">
                           Related topic<select name="targetId">
-                            {topic.choices.map((choice) => (
+                            {selectedItemReferences("choices").map((choice) => (
                               <option key={choice.$key} value={choice.$key}>
-                                {choice.label}
+                                {"#" + choice.position + " " + choice.title}
                               </option>
                             ))}
                           </select>
@@ -832,7 +834,7 @@ export default pattern<Board, Output>((
                         <form
                           className="form"
                           onSubmit={submit(verbs.addComment, {
-                            topicId: topic.$key,
+                            topicId: selectedItemState("key"),
                           })}
                         >
                           <label className="field">
@@ -845,7 +847,7 @@ export default pattern<Board, Output>((
                       )}
                     </section>
                   )}
-                  {topic.hasBacklinks && (
+                  {selectedItemValue("backlinks", "present", "$item") && (
                     <section className="topic-section">
                       <h3>Referenced by</h3>
                       {selectedItemValue("moreBacklinks", "boolean", "$item") &&
@@ -873,7 +875,7 @@ export default pattern<Board, Output>((
                     </section>
                   )}
                 </article>
-              ))}
+              )}
             </section>
           )
           : (

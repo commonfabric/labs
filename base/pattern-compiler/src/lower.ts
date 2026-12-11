@@ -1,6 +1,11 @@
 /** Lowers verified source constructs into the local row engine plan format. */
 
 import ts from "typescript";
+import {
+  type EventFields,
+  eventFields,
+  isEventRecord,
+} from "./event-inputs.ts";
 import { isStringOperand, templateParts } from "./string-template.ts";
 import { lowerTemplate, type TemplateNode } from "./template.ts";
 import {
@@ -43,6 +48,7 @@ export type Instruction =
   | { op: "require"; test: Expr; reason?: string }
   | { op: "capture"; value: Expr }
   | { op: "each"; table: string; steps: Instruction[] }
+  | { op: "eachInput"; source: Expr; steps: Instruction[] }
   | {
     op: "schedule";
     sink:
@@ -65,6 +71,7 @@ export type Plan = {
   tables: Record<string, Table>;
   initial: Record<string, Record<string, Record<string, Scalar>>>;
   events: Record<string, Instruction[]>;
+  eventInputs?: Record<string, EventFields>;
   view: Record<string, Expr>;
 };
 
@@ -150,7 +157,7 @@ function nameCaseWrites(
     } else if (action.op === "if") {
       nameCaseWrites(action.then, labels, clause);
       nameCaseWrites(action.else, labels, clause);
-    } else if (action.op === "each") {
+    } else if (action.op === "each" || action.op === "eachInput") {
       nameCaseWrites(action.steps, labels, clause);
     }
   }
@@ -166,10 +173,21 @@ interface QueryBinding {
   scope: Bindings;
 }
 
+type InputPath = { $: "input"; arg?: string; path: string[] };
+
+function usesInput(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(usesInput);
+  if (!node || typeof node !== "object") return false;
+  const object = node as Record<string, unknown>;
+  return object.$ === "input" || object.$ === "inputPresent" ||
+    object.op === "eachInput" || Object.values(object).some(usesInput);
+}
+
 type Bindings = Map<
   ts.Symbol,
   | { kind: "table"; name: string }
   | { kind: "actor" }
+  | { kind: "inputPath"; value: InputPath }
   | {
     kind: "item";
     table: string;
@@ -945,6 +963,7 @@ export class Lowering {
     const view: [string, Expr][] = [];
     const events: [string, Instruction[]][] = [];
     const used = new Set<ts.Symbol>();
+    const typedInputs: Record<string, EventFields> = Object.create(null);
     const eventSymbols = new Map<ts.Symbol, string>();
     let templateSource: ts.Expression | undefined;
     const projectedTypes = new Map<string, ts.Type>();
@@ -981,8 +1000,20 @@ export class Lowering {
         }
         used.add(symbol);
         eventSymbols.set(symbol, name);
-        events.push([name, this.#handler(handler, value, bindings)]);
+        const instructions = this.#handler(handler, value, bindings);
+        events.push([name, instructions]);
         const input = this.#checker.getTypeAtLocation(handler.parameters[0]);
+        const parameter = handler.parameters[0].name;
+        const nested = ts.isObjectBindingPattern(parameter) &&
+          parameter.elements.some((field) => !ts.isIdentifier(field.name));
+        if (nested || usesInput(instructions)) {
+          typedInputs[name] = eventFields(
+            this.#checker,
+            input,
+            handler.parameters[0],
+            refuse,
+          );
+        }
         this.verbInputs[name] = {
           args: Object.fromEntries(
             this.#checker.getPropertiesOfType(input).map((field) => {
@@ -1135,6 +1166,7 @@ export class Lowering {
         this.publicActivityWindow && !this.publicActivityWindow.clock
           ? this.publicActivityWindow.output
           : undefined,
+        this.publicReferenceLookup !== undefined,
       );
     }
     for (const declaration of children.values()) {
@@ -1147,6 +1179,7 @@ export class Lowering {
       tables: this.#tables,
       initial: seed ? this.#seed(seed) : {},
       events: Object.fromEntries(events),
+      ...(Object.keys(typedInputs).length ? { eventInputs: typedInputs } : {}),
       view: Object.fromEntries(view),
     };
   }
@@ -3144,6 +3177,80 @@ export class Lowering {
     return instruction;
   }
 
+  #bindEventFields(
+    pattern: ts.ObjectBindingPattern,
+    bindings: Bindings,
+    parent?: InputPath,
+  ): void {
+    const record = this.#checker.getTypeAtLocation(pattern);
+    if (parent && !isEventRecord(this.#checker, record)) {
+      refuse(
+        pattern,
+        "Destructure a required event record by its named fields",
+      );
+    }
+    for (const field of pattern.elements) {
+      if (
+        field.dotDotDotToken || field.initializer ||
+        ts.isArrayBindingPattern(field.name)
+      ) {
+        refuse(field, "Bind a named event field without a rest or default");
+      }
+      const key = propertyName(field.propertyName ?? field.name);
+      const source: InputPath = parent
+        ? { ...parent, path: [...parent.path, key] }
+        : { $: "input", arg: key, path: [] };
+      if (ts.isObjectBindingPattern(field.name)) {
+        this.#bindEventFields(field.name, bindings, source);
+      } else {
+        // Existing top-level scalar arguments retain their original wire plan.
+        bindings.set(
+          this.#symbol(field.name),
+          parent
+            ? { kind: "inputPath", value: source }
+            : { kind: "lowered", value: { $: "arg", name: key } },
+        );
+      }
+    }
+  }
+
+  #inputPath(
+    node: ts.Expression,
+    bindings: Bindings,
+    event?: ts.Symbol,
+  ): InputPath | undefined {
+    if (!event) return undefined;
+    if (ts.isParenthesizedExpression(node)) {
+      return this.#inputPath(node.expression, bindings, event);
+    }
+    if (ts.isIdentifier(node)) {
+      const binding = this.#binding(node, bindings);
+      if (binding?.kind === "inputPath") return binding.value;
+      if (
+        binding?.kind === "lowered" && binding.value &&
+        typeof binding.value === "object" &&
+        !Array.isArray(binding.value) && binding.value.$ === "arg" &&
+        typeof binding.value.name === "string"
+      ) return { $: "input", arg: binding.value.name, path: [] };
+    }
+    if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) {
+      return undefined;
+    }
+    if (
+      ts.isIdentifier(node.expression) &&
+      this.#symbol(node.expression) === event
+    ) {
+      return { $: "input", arg: node.name.text, path: [] };
+    }
+    const source = this.#inputPath(node.expression, bindings, event);
+    const type = this.#checker.getTypeAtLocation(node.expression);
+    if (
+      source && isEventRecord(this.#checker, type) &&
+      this.#checker.getPropertyOfType(type, node.name.text)
+    ) return { ...source, path: [...source.path, node.name.text] };
+    return undefined;
+  }
+
   #lowerExpr(
     node: ts.Expression,
     bindings: Bindings,
@@ -3227,6 +3334,7 @@ export class Lowering {
     if (node.kind === ts.SyntaxKind.NullKeyword) return null;
     if (ts.isIdentifier(node)) {
       const binding = this.#binding(node, bindings);
+      if (binding?.kind === "inputPath") return binding.value;
       if (binding?.kind === "actor") {
         if (!allowActor) {
           return refuse(node, "Compare viewer identity to a row issuer");
@@ -3239,6 +3347,20 @@ export class Lowering {
           allowRows,
           allowActor,
         });
+      }
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+    ) {
+      const input = this.#inputPath(node.left, bindings, event);
+      if (input) {
+        return {
+          $: "if",
+          test: { ...input, $: "inputPresent" },
+          then: input,
+          else: this.#expr(node.right, bindings, event),
+        };
       }
     }
     if (
@@ -3537,6 +3659,8 @@ export class Lowering {
         }
         return { $: "get", ...row, field: node.name.text };
       }
+      const input = this.#inputPath(node, bindings, event);
+      if (input) return input;
       if (node.name.text === "length") {
         const type = this.#checker.getTypeAtLocation(node.expression);
         if (
@@ -4017,24 +4141,7 @@ export class Lowering {
       if (!ts.isObjectBindingPattern(input)) {
         return refuse(input, "Destructure named handler event fields");
       }
-      for (const field of input.elements) {
-        if (
-          !ts.isIdentifier(field.name) || field.dotDotDotToken ||
-          field.initializer
-        ) {
-          return refuse(
-            field,
-            "Bind a named event field without a rest or default",
-          );
-        }
-        state.set(this.#symbol(field.name), {
-          kind: "lowered",
-          value: {
-            $: "arg",
-            name: propertyName(field.propertyName ?? field.name),
-          },
-        });
-      }
+      this.#bindEventFields(input, state);
     }
     const context = body.parameters[2];
     if (context) {
@@ -4387,6 +4494,47 @@ export class Lowering {
           initializer.declarations.length === 1
         ? initializer.declarations[0].name
         : undefined;
+      const input = this.#inputPath(expression, state, event);
+      if (
+        input && step === loop && !step.awaitModifier && binding &&
+        (ts.isIdentifier(binding) || ts.isObjectBindingPattern(binding)) &&
+        this.#checker.isArrayType(this.#checker.getTypeAtLocation(expression))
+      ) {
+        const scope = new Map(state);
+        const item: InputPath = { $: "input", path: [] };
+        if (ts.isObjectBindingPattern(binding)) {
+          this.#bindEventFields(binding, scope, item);
+        } else {
+          scope.set(this.#symbol(binding), { kind: "inputPath", value: item });
+        }
+        const steps = this.#steps(step.statement, scope, event, nextSlot ?? 0);
+        const write = steps.at(-1);
+        if (
+          steps.length > 32 || write?.op !== "put" ||
+          !steps.slice(0, -1).every(({ op }) =>
+            op === "capture" || op === "require"
+          )
+        ) {
+          return refuse(
+            step,
+            "Use checks and scalar locals before the event loop's one existing-row update",
+          );
+        }
+        const target = this.#tables[write.table];
+        const key = write.key;
+        if (
+          !key || typeof key !== "object" || Array.isArray(key) ||
+          key.$ !== "input" || key.arg !== undefined || target.read !== "all" ||
+          this.fieldPolicies.has(write.table) ||
+          (target.write !== "writer" && target.write !== "owner")
+        ) {
+          return refuse(
+            step,
+            "Update a public scalar relation by a key from the current input element",
+          );
+        }
+        return [{ op: "eachInput", source: input, steps }];
+      }
       if (
         step !== loop || step.awaitModifier || !binding ||
         !ts.isIdentifier(binding) ||
@@ -4772,6 +4920,8 @@ function readsAfterWrite(
   };
   for (const instruction of instructions) {
     switch (instruction.op) {
+      case "eachInput":
+        return true;
       case "each":
         if (
           written.has(instruction.table) ||

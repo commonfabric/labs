@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 pub(super) struct EventSource<'a> {
     pub tx: &'a Transaction<'a>,
+    pub program: &'a super::Program,
     pub image: &'a std::cell::RefCell<super::image::PartitionImage>,
     pub workload: &'a str,
     pub scope: &'a str,
@@ -15,6 +16,30 @@ pub(super) struct EventSource<'a> {
 }
 
 impl RowSource for EventSource<'_> {
+    fn count_equal(
+        &self,
+        relation: &str,
+        field: &str,
+        value: &Value,
+    ) -> Result<Option<usize>, String> {
+        if self
+            .admitted_room
+            .is_some_and(|(rel, _, _)| rel == relation)
+        {
+            return Ok(None);
+        }
+        super::query_binding::count_natural_key(
+            self.tx,
+            self.workload,
+            self.scope,
+            self.program,
+            relation,
+            field,
+            value,
+        )
+        .map_err(|error| error.message.to_owned())
+    }
+
     fn max_integer(&self, relation: &str, field: &str) -> Result<Option<i64>, String> {
         super::collection_layout::max_integer(
             self.tx,

@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "lineage": "catalog-adjustments",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "e4f337cebea3f4b89f8d93d67a32404a2e7db7ece19d77ecb9d89d4957ebc0ca",
+      "name": "stock",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "2b7357228a61b9952c0bf870edd0518494dfa3fe226a0a87355c071c62b8f9ef",
+          "name": "memo",
+          "storage": "memo",
+          "type": "string"
+        },
+        {
+          "id": "225899708646ad4ef085effd437c6abae1791135449c8fa0e932f7698da8f35a",
+          "name": "units",
+          "storage": "units",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "1573d9d6095d7a4466128e1c60c86ddeb4b7454aa8a938f92a1f72cc1732e7ec",
+      "path": [
+        "output",
+        "stock"
+      ]
+    },
+    {
+      "id": "1167b86be7ea352f10d0301f2c6e5472462b76681b5f4095aa4ec7e6fcf86ba9",
+      "path": [
+        "verb",
+        "apply"
+      ]
+    },
+    {
+      "id": "2ad87fa1074f444e86e8c6740c3f65863ebfcb4485bbb2872ce07b39414cc965",
+      "path": [
+        "verb",
+        "file"
+      ]
+    },
+    {
+      "id": "de4535833e59c2c338a177e0d6749fa2f572d26a7798a220206fb084daa459bc",
+      "path": [
+        "write",
+        "apply",
+        "stock"
+      ]
+    },
+    {
+      "id": "ad71692278618ee3eb99c57c12b08dd1f729a9dea411071ab3075f7e727ca3b4",
+      "path": [
+        "write",
+        "file",
+        "stock"
+      ]
+    }
+  ]
+}

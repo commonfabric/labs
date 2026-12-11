@@ -179,7 +179,7 @@ fn declared_paths(
                             .ok_or_else(|| refused("An effect has no site ID"))?,
                     ),
                 ),
-                Some("each") => {
+                Some("each" | "eachInput") => {
                     if let Some(steps) = action["steps"].as_array() {
                         sites(steps, verb, paths, include_writes)?;
                     }
@@ -1086,6 +1086,7 @@ impl Artifact {
             program.plan["observation"] = serde_json::to_value(observation)?;
             program.digest = super::hash(program.plan.to_string().as_bytes());
         }
+        program.trusted_presentation = trusted.map(str::to_owned);
         if let Some(display) = &self.display {
             super::source_debug::verify(&program, self.source.as_deref(), display)?;
             program.child_bindings =
@@ -1292,7 +1293,7 @@ impl Artifact {
         let mut candidate = adopted.as_ref().unwrap_or(self).verified_presentation(
             installed.private_space,
             installed.predict,
-            installed.display["template"][0]["presentation"].as_str(),
+            installed.trusted_presentation.as_deref(),
         )?;
         if installed.topics_item_discussion
             && candidate.digest == installed.digest

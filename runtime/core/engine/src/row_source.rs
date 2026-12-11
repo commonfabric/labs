@@ -32,6 +32,18 @@ pub trait RowSource {
         Err("Bounded relation iteration is unavailable".into())
     }
 
+    /// Counts a verified public equality range in the transaction's durable base.
+    /// None requests the ordinary row evaluation path.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn count_equal(
+        &self,
+        _relation: &str,
+        _field: &str,
+        _value: &serde_json::Value,
+    ) -> std::result::Result<Option<usize>, String> {
+        Ok(None)
+    }
+
     /// Returns a trusted indexed maximum for a public collection, or requests a scan.
     /// An indexed empty collection returns zero, matching the scalar aggregate.
     fn max_integer(
@@ -59,6 +71,46 @@ impl Context<'_> {
             self.plan.check_stored_row(name, key, row)?;
         }
         Ok(result.map(Cow::Owned))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn count_public_equality(
+        &self,
+        relation: &str,
+        field: &str,
+        value: &serde_json::Value,
+    ) -> Result<Option<usize>> {
+        let Some((source, touched)) = self.base else {
+            return Ok(None);
+        };
+        let Some(base) = source
+            .count_equal(relation, field, value)
+            .map_err(|error| failure("store_read_failed", error))?
+        else {
+            return Ok(None);
+        };
+        let mut removed = 0;
+        let mut added = 0;
+        for (table, key) in touched.keys() {
+            if table != relation {
+                continue;
+            }
+            if let Some(old) = source
+                .seek(relation, key)
+                .map_err(|error| failure("store_read_failed", error))?
+            {
+                self.plan.check_stored_row(relation, key, &old)?;
+                removed += usize::from(old.get(field) == Some(value));
+            }
+            if let Some(staged) = self.snapshot.get(relation).and_then(|rows| rows.get(key)) {
+                added += usize::from(staged.get(field) == Some(value));
+            }
+        }
+        let result = base
+            .checked_sub(removed)
+            .and_then(|count| count.checked_add(added))
+            .ok_or_else(|| failure("store_read_failed", "Inconsistent indexed row count"))?;
+        Ok(Some(result))
     }
 
     pub(super) fn iteration_rows(&self, name: &str) -> Result<BTreeMap<String, Row>> {
@@ -143,6 +195,102 @@ mod tests {
             self.0.set(self.0.get() + 1);
             Ok(self.1.clone())
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct IndexedRows {
+        source: Rows,
+        counts: Cell<u32>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl RowSource for IndexedRows {
+        fn seek(&self, relation: &str, key: &str) -> std::result::Result<Option<Row>, String> {
+            self.source.seek(relation, key)
+        }
+
+        fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String> {
+            self.source.scan(relation)
+        }
+
+        fn count_equal(
+            &self,
+            relation: &str,
+            field: &str,
+            value: &serde_json::Value,
+        ) -> std::result::Result<Option<usize>, String> {
+            assert_eq!(relation, "items");
+            assert_eq!(field, "count");
+            self.counts.set(self.counts.get() + 1);
+            Ok(Some(
+                self.source
+                    .1
+                    .values()
+                    .filter(|row| row.get(field) == Some(value))
+                    .count(),
+            ))
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn indexed_count_overlays_exact_staged_changes_and_private_counts_still_filter() {
+        let check = |value: i32, count: i32| {
+            json!({
+                "op":"require","test":{"$":"eq","right":count,"left":{
+                    "$":"count","rows":{"$":"rows","table":"items","where":{"count":value}}
+                }}
+            })
+        };
+        let mut plan = json!({
+            "tables":{"items":{"fields":{"count":"integer"},"write":"writer"}},
+            "events":{"edit":[
+                check(1,1), check(9,0),
+                {"op":"put","table":"items","key":"a","fields":{"count":9}},
+                check(1,0), check(9,1),
+                {"op":"put","table":"items","key":"b","fields":{"count":9}},
+                check(9,2),
+                {"op":"delete","table":"items","key":"a"},
+                check(9,1),
+                {"op":"put","table":"items","key":"a","fields":{"count":9}},
+                check(9,2)
+            ]},
+            "view": {}
+        });
+        let source = IndexedRows {
+            source: Rows(
+                Cell::new(0),
+                serde_json::from_value(json!({"a":{"count":1},"b":{"count":2}})).unwrap(),
+            ),
+            counts: Cell::new(0),
+        };
+        let compare = |plan: serde_json::Value| {
+            let plan = CompiledPlan::compile(plan).unwrap();
+            let pure = plan.evaluate(json!({"op":"event","event":"edit","id":"event","actor":{"id":"a","role":"writer"},"snapshot":{"items":source.source.1}}));
+            let native = plan.event_on(
+                &source,
+                "a",
+                "writer",
+                "edit",
+                &Row::new(),
+                crate::EventStamp {
+                    allocation: "event",
+                    time: None,
+                },
+            );
+            assert_eq!(native["ok"], true, "{native}");
+            assert_eq!(native["patches"], pure["patches"]);
+        };
+        compare(plan.clone());
+        assert_eq!(source.counts.get(), 7);
+        assert_eq!(source.source.0.get(), 0);
+
+        plan["tables"]["items"]["read"] = json!("self");
+        plan["tables"]["items"]["write"] = json!("self");
+        plan["events"]["edit"] = json!([check(1, 1), check(2, 0)]);
+        compare(plan);
+        assert_eq!(source.counts.get(), 7);
+        assert_eq!(source.source.0.get(), 2);
     }
 
     #[test]

@@ -189,6 +189,15 @@ the
 [Topics Chromium archive and comment test](../runtime/core/server/tests/topics_archive_browser.py),
 and [browser smoke](../runtime/row-client/test/smoke.cjs).
 
+## Authored presentation
+
+Topics uses the shared template renderer for the board, selected item, thread,
+references and link controls. Retained older displays can still load the named
+browser adapter. The server's existing Topics discussion, archived mention and
+backlink, and Web-link providers supply the authorized values used by the
+template. Authored reference choices use the admitted board window. Archived
+links page independently through the same item payload.
+
 ## Card paging
 
 **Show more…** expands the activity-ordered window by 50. **Show fewer** resets

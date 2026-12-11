@@ -1420,6 +1420,7 @@ function render() {
   );
   mounted.update({
     view: installed.presentation ? installed.presentation(view, context) : view,
+    referenceView: installed.descriptor.itemReferenceView ? view : undefined,
     publicWindow: installed.descriptor.publicWindow
       ? view[installed.descriptor.publicWindow.window]
       : undefined,

@@ -10,6 +10,12 @@ async function run(origin) {
     const page = await browser.newPage({
       viewport: { width: 1280, height: 860 },
     });
+    const legacyRequests = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.endsWith("/render/presentation.js")) {
+        legacyRequests.push(request.url());
+      }
+    });
     await page.goto(origin + "#topics");
     const oldCard = page.locator(".topic-card").filter({
       hasText: "Neighborhood plan",
@@ -293,6 +299,23 @@ async function run(origin) {
     await page.getByRole("button", { name: "Save body" }).click();
     await observer.getByText("Durable edited text", { exact: true }).waitFor();
     await body.waitFor({ state: "hidden" });
+    const referenceChoices = page.getByLabel("Related topic");
+    await referenceChoices.selectOption({ label: "#2 Follow-up" });
+    await page.getByRole("button", { name: "Add reference" }).click();
+    const reference = observer.getByRole("link", { name: "#2 Follow-up" });
+    await reference.waitFor();
+    assert.equal(
+      await referenceChoices.getByRole("option", { name: "#2 Follow-up" })
+        .count(),
+      0,
+    );
+    assert.equal(
+      await observer.getByRole("button", { name: "Add reference" }).count(),
+      0,
+    );
+    await reference.click();
+    await observer.getByRole("heading", { name: "#2 Follow-up" }).waitFor();
+    assert.deepEqual(legacyRequests, []);
   } finally {
     await browser.close();
   }

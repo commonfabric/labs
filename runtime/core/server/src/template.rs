@@ -215,6 +215,7 @@ struct Validator<'a> {
     plan: &'a Value,
     display: &'a Value,
     presentation: Option<&'a str>,
+    trusted_item_context: bool,
     text_form: Option<&'a str>,
     record: Option<&'a Map<String, Value>>,
     children: BTreeMap<String, ChildBinding>,
@@ -321,7 +322,7 @@ fn states_written(steps: &Value, relation: &str) -> bool {
         .flatten()
         .any(|step| match step["op"].as_str() {
             Some("put" | "delete") => step["table"] == relation,
-            Some("each") => states_written(&step["steps"], relation),
+            Some("each" | "eachInput") => states_written(&step["steps"], relation),
             Some("if") => {
                 states_written(&step["then"], relation) || states_written(&step["else"], relation)
             }
@@ -387,7 +388,7 @@ fn placement_writes(steps: &Value, table: &str, field: &str, placement: &str) ->
             return placement_writes(&step["then"], table, field, placement)
                 && placement_writes(&step["else"], table, field, placement);
         }
-        if step["op"] == "each" {
+        if matches!(step["op"].as_str(), Some("each" | "eachInput")) {
             return !states_written(&step["steps"], table);
         }
         if step["op"] != "put" || step["table"] != table {
@@ -410,7 +411,8 @@ fn parent_lifetime(steps: &Value, table: &str) -> bool {
     for step in steps.as_array().into_iter().flatten() {
         if (step["op"] == "if"
             && (states_written(&step["then"], table) || states_written(&step["else"], table)))
-            || (step["op"] == "each" && states_written(&step["steps"], table))
+            || (matches!(step["op"].as_str(), Some("each" | "eachInput"))
+                && states_written(&step["steps"], table))
         {
             return false;
         }
@@ -831,6 +833,17 @@ impl<'a> Validator<'a> {
             .map(Vec::as_slice)
     }
 
+    fn reference_window(&self) -> bool {
+        let search = &self.display["publicSearchLookup"];
+        let reference = &self.display["publicReferenceLookup"];
+        self.item_fields().is_some()
+            && search["window"].as_str().is_some()
+            && search["window"] == reference["window"]
+            && reference["fields"].as_array().is_some_and(|fields| {
+                fields.contains(&search["title"]) && fields.contains(&search["position"])
+            })
+    }
+
     fn item_scalar(&self, value: &Value, object: &Map<String, Value>) -> bool {
         let Some(fields) = self.item_fields() else {
             return false;
@@ -864,7 +877,7 @@ impl<'a> Validator<'a> {
         {
             return true;
         }
-        self.presentation == Some("topics")
+        self.trusted_item_context
             && matches!(
                 (projection.as_str(), field, kind),
                 (Some("$item"), "authorship", "text")
@@ -873,6 +886,7 @@ impl<'a> Validator<'a> {
                         "canEdit" | "moreMentions" | "moreBacklinks",
                         "boolean"
                     )
+                    | (Some("$item"), "bodyParts" | "backlinks", "present")
                     | (Some("discussion"), "createdAt", "dateTime")
                     | (Some("discussion"), "$projection", "present")
                     | (Some("webLinks"), "canAdd" | "more", "boolean")
@@ -919,17 +933,17 @@ impl<'a> Validator<'a> {
                 return Err(invalid());
             }
             let discussion = spec["op"] == "itemChildren"
-                && self.presentation == Some("topics")
+                && self.trusted_item_context
                 && projection == "discussion"
                 && collection == "comments"
                 && key == "id";
             let retained_detail = preview
-                && self.presentation == Some("topics")
+                && self.trusted_item_context
                 && projection == "$item"
                 && key == "key"
                 && matches!(collection, "bodyParts" | "backlinks");
             let retained_links = preview
-                && self.presentation == Some("topics")
+                && self.trusted_item_context
                 && projection == "webLinks"
                 && collection == "links"
                 && key == "id";
@@ -1129,6 +1143,13 @@ impl<'a> Validator<'a> {
                         return Ok(());
                     }
                     "itemValue" if self.item_scalar(value, object) => {
+                        return Ok(());
+                    }
+                    "referenceState"
+                        if self.reference_window()
+                            && only(object, &["op", "mode"])
+                            && matches!(value["mode"].as_str(), Some("linked" | "choices")) =>
+                    {
                         return Ok(());
                     }
                     "windowState"
@@ -1404,12 +1425,24 @@ impl<'a> Validator<'a> {
                 self.item_child_fields = None;
                 return result;
             }
-            if rows == &serde_json::json!({"searchHits":true})
+            let references = rows["referenceRows"].as_str().is_some();
+            if references
+                || rows == &serde_json::json!({"searchHits":true})
                 || rows == &serde_json::json!({"windowRows":true})
             {
                 if row
                     || self.record.is_some()
                     || self.display.get("publicSearchLookup").is_none()
+                    || references
+                        && (!self.reference_window()
+                            || rows
+                                .as_object()
+                                .is_none_or(|rows| !only(rows, &["referenceRows"]))
+                            || !matches!(
+                                rows["referenceRows"].as_str(),
+                                Some("linked" | "choices")
+                            )
+                            || object.contains_key("searchFields"))
                     || !only(object, &["rows", "key", "item", "searchFields"])
                     || node["key"] != "$key"
                 {
@@ -2020,6 +2053,7 @@ pub(crate) fn check_display(
         plan,
         display,
         presentation,
+        trusted_item_context: trusted == Some("topics"),
         text_form: None,
         record: None,
         children: BTreeMap::new(),

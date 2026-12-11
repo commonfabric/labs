@@ -23,7 +23,9 @@ type Write = Extract<Instruction, { op: "put" | "delete" }>;
 function* writes(instructions: Instruction[]): Generator<Write> {
   for (const step of instructions) {
     if (step.op === "put" || step.op === "delete") yield step;
-    if (step.op === "each") yield* writes(step.steps);
+    if (step.op === "each" || step.op === "eachInput") {
+      yield* writes(step.steps);
+    }
     if (step.op === "if") {
       yield* writes(step.then);
       yield* writes(step.else);

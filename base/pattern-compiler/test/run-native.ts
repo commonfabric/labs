@@ -44,7 +44,8 @@ function wasmEvaluate(input: Uint8Array) {
 }
 
 type Scalar = string | number | boolean | null;
-type Event = Record<string, Scalar>;
+type EventValue = Scalar | EventValue[] | { [key: string]: EventValue };
+type Event = Record<string, EventValue>;
 type Row = Record<string, Scalar>;
 type Snapshot = Record<string, Record<string, Row>>;
 type Effect = { table: string; key: string; row: Row | null };
@@ -640,6 +641,39 @@ const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/catalog-adjustments.ts", import.meta.url),
+    tables: { stock: "public" },
+    events: [
+      ["ada", "file", { sku: "N", units: 2, memo: "keep" }],
+      ["bea", "file", { sku: "P", units: 7, memo: "retain" }],
+      ["bea", "apply", {
+        batch: {
+          changes: [
+            { sku: "N", delta: -5 },
+            { sku: "N", delta: 3 },
+          ],
+        },
+      }],
+      ["ada", "apply", {
+        batch: {
+          changes: [
+            { sku: "P", delta: 1 },
+            { sku: "missing", delta: 0 },
+          ],
+        },
+      }],
+      ["bea", "apply", {
+        batch: {
+          changes: [
+            { sku: "N", delta: 3 },
+            { sku: "N", delta: -5, memo: "" },
+            { sku: "P", delta: 0 },
+          ],
+        },
+      }],
+    ],
+  },
   {
     source: new URL("./fixtures/inventory-helpers.ts", import.meta.url),
     tables: { stock: "public", history: "public" },

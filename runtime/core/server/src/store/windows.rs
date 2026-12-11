@@ -207,6 +207,7 @@ pub(super) struct RangeRead {
     audience: ReadClass,
     index: String,
     select: String,
+    count: String,
     typed: Option<Layout>,
     bind_blob: bool,
 }
@@ -251,17 +252,17 @@ impl RangeRead {
                 column.storage == field && column.kind == super::locked_primitive::Kind::String
             })
         });
-        let select = format!(
-            "SELECT row_key,{body} FROM {table} INDEXED BY equality_{index}
-             WHERE {predicate} AND scope=?1 AND {equality}=?2{admission}
-             ORDER BY row_key LIMIT {limit}"
-        );
+        let condition = format!("{predicate} AND scope=?1 AND {equality}=?2{admission}");
+        let from = format!("{table} INDEXED BY equality_{index} WHERE {condition}");
+        let select = format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT {limit}");
+        let count = format!("SELECT count(*) FROM {from}");
         Some(Self {
             audience,
             index: format!(
                 "CREATE INDEX IF NOT EXISTS equality_{index} ON {table}({order}){index_filter}"
             ),
             select,
+            count,
             typed: typed.cloned(),
             bind_blob,
         })
@@ -284,6 +285,34 @@ impl RangeRead {
         Ok(())
     }
 
+    fn bind(&self, value: &Value) -> Option<SqlValue> {
+        Some(match value {
+            Value::String(value) if self.bind_blob => SqlValue::Blob(value.as_bytes().to_vec()),
+            Value::String(value) => SqlValue::Text(value.clone()),
+            Value::Bool(value) => SqlValue::Integer(i64::from(*value)),
+            Value::Number(value) => SqlValue::Integer(value.as_i64()?),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn count_public(
+        &self,
+        db: &Connection,
+        scope: &str,
+        value: &Value,
+    ) -> Result<Option<usize>> {
+        if self.audience != ReadClass::Public {
+            return Ok(None);
+        }
+        let Some(value) = self.bind(value) else {
+            return Ok(None);
+        };
+        let count = db
+            .prepare_cached(&self.count)?
+            .query_row(params![scope, value], |row| row.get(0))?;
+        Ok(Some(count))
+    }
+
     fn read_rows(
         &self,
         statement: &mut Statement<'_>,
@@ -292,12 +321,8 @@ impl RangeRead {
         value: &Value,
         output: &mut Map<String, Value>,
     ) -> Result<usize> {
-        let value = match value {
-            Value::String(value) if self.bind_blob => SqlValue::Blob(value.as_bytes().to_vec()),
-            Value::String(value) => SqlValue::Text(value.clone()),
-            Value::Bool(value) => SqlValue::Integer(i64::from(*value)),
-            Value::Number(value) if value.is_i64() => SqlValue::Integer(value.as_i64().unwrap()),
-            _ => return Ok(0),
+        let Some(value) = self.bind(value) else {
+            return Ok(0);
         };
         let mut rows = match self.audience {
             ReadClass::Public => statement.query(params![scope, value])?,
@@ -626,6 +651,7 @@ mod tests {
             };
             write("matching-1", "A");
             write("matching-2", "A");
+            write("matching-single", "single");
             let range = RangeRead::compile(
                 "feed",
                 "departures",
@@ -638,7 +664,8 @@ mod tests {
             range.install(&tx).unwrap();
             let mut previous = 0;
             let mut steps = Vec::new();
-            for size in [100, 10_000] {
+            let mut count_steps = Vec::new();
+            for size in [100, 1_000, 10_000] {
                 for n in previous..size {
                     write(&format!("history-{n:05}"), "B");
                 }
@@ -660,8 +687,39 @@ mod tests {
                     "bound source typed={typed} history={size}: transferred={} statement steps={count}",
                     rows.len()
                 );
+                let mut count = tx.prepare(&range.count).unwrap();
+                for (needle, expected) in [("single", 1), ("missing", 0), ("A", 2)] {
+                    let value = range.bind(&json!(needle)).unwrap();
+                    count.reset_status(StatementStatus::VmStep);
+                    count.reset_status(StatementStatus::FullscanStep);
+                    assert_eq!(
+                        count
+                            .query_row(params!["", value], |row| row.get::<_, usize>(0))
+                            .unwrap(),
+                        expected
+                    );
+                    assert_eq!(
+                        range.count_public(&tx, "", &json!(needle)).unwrap(),
+                        Some(expected)
+                    );
+                    assert_eq!(count.get_status(StatementStatus::FullscanStep), 0);
+                    let vm_steps = count.get_status(StatementStatus::VmStep);
+                    count_steps.push(vm_steps);
+                    eprintln!(
+                        "writer count typed={typed} history={size} match={expected} VM steps={vm_steps}"
+                    );
+                }
             }
-            assert_eq!(steps[0], steps[1]);
+            assert!(
+                steps
+                    .iter()
+                    .all(|steps_for_scale| *steps_for_scale == steps[0])
+            );
+            assert!(
+                count_steps
+                    .chunks_exact(3)
+                    .all(|cases| cases == &count_steps[..3])
+            );
         }
     }
 

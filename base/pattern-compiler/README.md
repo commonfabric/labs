@@ -75,6 +75,13 @@ consumer's input relation has one row or is empty when that row is removed. The
 provider must use fresh engine allocations for inserts and check existence
 before updating a row by a supplied identifier.
 
+Handlers on an installed public reference provider can use
+`rows.filter(row => row.number === event.number).length` to check whether a
+natural key is present or available. The native host counts the indexed base
+rows in the writer transaction. The evaluator then applies that handler's staged
+inserts, changes, and deletions to the count. Portable evaluation uses the same
+plan. Issuer and self reads retain their existing row checks.
+
 ## Scalar helpers
 
 Call a module-local function or arrow with named parameters from a row
@@ -151,6 +158,23 @@ A handler may also use `Object.assign(held, { ... })` inside the same guard. The
 compiler checks each property against the existing row field type and lowers the
 object literal to a single partial write. A literal can use
 `satisfies Partial<Row>`. Its values see the row before the patch.
+
+## Structured event inputs
+
+An event can carry a closed record with nested records and arrays of String,
+Integer, and Boolean values. Access fields by property path, or destructure
+named and renamed fields in the event parameter and in each array element. An
+optional field may be omitted and read with `??`. Empty strings, zero, and false
+remain values. Explicit null, open records, tuples, unions, references, and
+aggregate helper arguments are outside this subset.
+
+A handler can use `for (const change of event.batch.changes)` to process a
+required array in input order. It can check or read the selected existing public
+row by the element's required String key, then update that same row with one
+write site. Repeated keys see the preceding staged update. A failed argument
+check or a late refusal leaves the entire event without writes. The schema
+allows up to six levels, 32 fields per record, 128 elements per array, 4,096
+value nodes, and 256 KiB of UTF-8 string and key data per event.
 
 ## Handler iteration
 
@@ -306,11 +330,12 @@ text form and item actions.
 positions, the viewer's own mark, and conditional join controls.
 [Home](../../row-patterns/playable/home.tsx) binds personal profile fields and
 local links to General or personal rooms.
-[FabriChat](../../row-patterns/playable/fabrichat.tsx) and
-[Topics](../../row-patterns/playable/topics.tsx) use their built-in presentation
-adapters for thread and topic selection, drafts, and authorized search results.
-The server accepts each adapter only for its matching built-in. These retained
-browser projections supply bounded presentation values to the compiled template.
+[Topics](../../row-patterns/playable/topics.tsx) authors its board and selected
+item screens using checked public window, scalar, reference, and child bindings.
+[FabriChat](../../row-patterns/playable/fabrichat.tsx) uses a built-in
+presentation adapter for thread selection and drafts. The server restricts
+built-in adapters to the corresponding packaged patterns and retains the Topics
+adapter for older displays that declare it.
 
 ### Local effect fixture
 

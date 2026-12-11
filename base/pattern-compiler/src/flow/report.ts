@@ -254,6 +254,17 @@ export function flowReport(
     const locals = [...outerLocals];
     for (const [index, instruction] of instructions.entries()) {
       const id = `${path}${index}`;
+      if (instruction.op === "eachInput") {
+        stepList(
+          event,
+          instruction.steps,
+          [...guards, instruction.source],
+          `${id}/each/`,
+          locals,
+        );
+        guards.push(instruction.source);
+        continue;
+      }
       if (instruction.op === "each") {
         const source = { $: "rows", table: instruction.table };
         stepList(

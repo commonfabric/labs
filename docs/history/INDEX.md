@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Structured handler inputs, indexed uniqueness and authored Topics](development/2026-12-11-compiled-row-structured-inputs-and-authored-topics.md) — 2026-12-11, Build 43 installed behavior, scale measurements and browser adapter retirement.
+
 - [Referencing installed rows and sharing handler writes](development/2026-12-11-compiled-row-references-and-handler-writes.md) — 2026-12-11, Build 42 row identity, switch write locks, helper scope and remaining Topics host code.
 
 - [Bound query providers, held-row writes and discussion pages](development/2026-12-11-compiled-row-bound-queries-and-child-pages.md) — 2026-12-11, Build 41 installation, authoring choices, refusal visibility and measured transport costs.

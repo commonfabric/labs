@@ -267,6 +267,21 @@ export declare function selectedItemLocalRows<
   empty: string,
 ): ReturnType<typeof selectedItemRows<Sources>>;
 
+/** Iterates a selected public item's admitted reference targets or filing choices. */
+export declare function selectedItemReferences(
+  mode: "linked" | "choices",
+): readonly {
+  $key: string;
+  itemKey: string;
+  title: string;
+  position: number;
+}[];
+
+/** Reports whether the same selected-item reference window exposes any rows. */
+export declare function selectedItemReferenceState(
+  mode: "linked" | "choices",
+): boolean;
+
 /** Declares a field-locked indexed text relation with universally readable issuer rows. */
 export declare function publicTextIndex(
   relation: string,
