@@ -250,8 +250,18 @@ certificate private key, compromise exposes that key too.
     router sends body or completion records, for streamed data, buffered controls
     and legacy uploads alike. A consecutive safe-integer ordinal binds the grant
     to one request on one socket, without wrap or reuse. The endpoint retains at
-    most one 4 KiB header without body allocation when its 4 MiB input budget is
-    full, and admits it on reservation release. Its successful grant-write
+    most one 4 KiB header without body allocation when its input budget,
+    `limits.requestBytes` (4 MiB by default, at most 64 MiB), is full, and
+    admits it on reservation release. Per data socket the endpoint then holds
+    at most `limits.requestBytes` of declared request bodies, allocated as each
+    header arrives, and `limits.requestExpandedBytes` (4 MiB by default, at
+    most 256 MiB) of expanded bodies decoding or waiting for their turns, plus
+    the transient copies one body's decode makes, several times its expanded
+    size. These bounds are per data socket only: no toolshed-wide byte budget
+    exists, so a toolshed's admitted input grows with its data sockets. At the
+    512 contexts one router link admits by default, that is 4 GiB of declared
+    and expanded bodies at the default bounds and 160 GiB at the ceilings,
+    before the decode copies. Its successful grant-write
     callback enables body reception. Wrong, duplicate, unsolicited or malformed
     grants and premature body records fail closed. Cancellation releases owned
     reservations exactly once. One bounded sender control slot permits admission

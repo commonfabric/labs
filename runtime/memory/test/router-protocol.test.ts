@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 
-import { ROUTED_QUEUE_LIMIT, ROUTED_RAW_LIMIT } from "../v2/routed-parser.ts";
+import { ROUTED_BODY_LIMIT } from "../v2/routed-limits.ts";
+import { ROUTED_RAW_LIMIT } from "../v2/routed-parser.ts";
 import {
   decodeRouterHeader,
   decodeRouterRecord,
@@ -9,9 +10,11 @@ import {
   encodeRouterRequestCredit,
   isRouterControl,
   isRouterRequestCredit,
+  ROUTER_BODY_LIMIT,
   ROUTER_CHUNK_BYTES,
   ROUTER_CHUNK_COUNT,
   ROUTER_HELLO_FRAME_SLOTS_POLICY,
+  ROUTER_HELLO_REQUEST_BYTES_POLICY,
   ROUTER_MAX_REQUEST_ORDINAL,
   ROUTER_REQUEST_WINDOW,
   ROUTER_SEND_WINDOW_BYTES,
@@ -122,27 +125,74 @@ describe("router-protocol", () => {
       new URL("../v2/router-protocol.ts", import.meta.url),
     );
     for (
-      const [name, value, literal] of [
-        ["ROUTER_UPLOAD_WINDOW", ROUTER_UPLOAD_WINDOW, "262_144"],
+      const [name, value, literal, expected] of [
+        ["ROUTER_UPLOAD_WINDOW", ROUTER_UPLOAD_WINDOW, "262_144", 262_144],
+        ["ROUTER_CHUNK_COUNT", ROUTER_CHUNK_COUNT, "2048", 2048],
+        [
+          "ROUTER_BODY_LIMIT",
+          ROUTER_BODY_LIMIT,
+          "64 * 1024 * 1024",
+          67_108_864,
+        ],
+        [
+          "ROUTER_REQUEST_WINDOW",
+          ROUTER_REQUEST_WINDOW,
+          "256 * 1024 * 1024",
+          268_435_456,
+        ],
         [
           "ROUTER_MAX_REQUEST_ORDINAL",
           ROUTER_MAX_REQUEST_ORDINAL,
           "Number.MAX_SAFE_INTEGER",
+          Number.MAX_SAFE_INTEGER,
         ],
         [
           "ROUTER_HELLO_FRAME_SLOTS_POLICY",
           ROUTER_HELLO_FRAME_SLOTS_POLICY,
           "1",
+          1,
+        ],
+        [
+          "ROUTER_HELLO_REQUEST_BYTES_POLICY",
+          ROUTER_HELLO_REQUEST_BYTES_POLICY,
+          "1",
+          1,
         ],
       ] as const
     ) {
       expect(source).toContain(`\nexport const ${name} = ${literal};\n`);
-      expect(value).toBe(
-        name === "ROUTER_MAX_REQUEST_ORDINAL"
-          ? Number.MAX_SAFE_INTEGER
-          : Number(literal.replaceAll("_", "")),
-      );
+      expect(value).toBe(expected);
     }
+  });
+
+  it("carries a body of the largest size a header may declare, and no larger", () => {
+    // The client bounds what it sends by a copy of the limit, apart from
+    // the router protocol's codecs.
+    expect(ROUTED_BODY_LIMIT).toBe(ROUTER_BODY_LIMIT);
+    // Enough records for the largest body.
+    expect(ROUTER_CHUNK_BYTES * ROUTER_CHUNK_COUNT).toBeGreaterThanOrEqual(
+      ROUTER_BODY_LIMIT,
+    );
+    // Every window a toolshed may grant, up to that body, fits one record.
+    expect(
+      decodeRouterRequestCredit(encodeRouterRequestCredit(ROUTER_BODY_LIMIT)),
+    ).toBe(ROUTER_BODY_LIMIT);
+    const header = (bytes: number) => ({ route, bytes, binary: true });
+    expect(
+      decodeRouterHeader(encodeRouterHeader(header(ROUTER_BODY_LIMIT))).bytes,
+    ).toBe(ROUTER_BODY_LIMIT);
+    expect(() => encodeRouterHeader(header(ROUTER_BODY_LIMIT + 1))).toThrow();
+    // A peer's header past it is refused on decode too.
+    expect(() =>
+      decodeRouterHeader(
+        routerRecord(
+          0,
+          new TextEncoder().encode(
+            JSON.stringify(header(ROUTER_BODY_LIMIT + 1)),
+          ),
+        ),
+      )
+    ).toThrow();
   });
 
   it("preserves a leading BOM and reserves its exact wire length", () => {
@@ -162,8 +212,6 @@ describe("router-protocol", () => {
     // The infra router's `tests/protocol.rs` decodes the same vector.
     expect([...encodeRouterRequestCredit(0x010203)])
       .toEqual([109, 114, 105, 2, 0, 1, 2, 3]);
-    // The window is the host's whole input budget.
-    expect(ROUTER_REQUEST_WINDOW).toBe(ROUTED_QUEUE_LIMIT);
     for (const bytes of [1, ROUTER_REQUEST_WINDOW]) {
       expect(decodeRouterRequestCredit(encodeRouterRequestCredit(bytes)))
         .toBe(bytes);

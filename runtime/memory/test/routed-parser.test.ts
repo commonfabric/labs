@@ -11,6 +11,7 @@ import {
   parseRoutedJson,
   ROUTED_EXPANDED_LIMIT,
   ROUTED_RAW_LIMIT,
+  routedDeclaredExpansion,
   routedFlags,
 } from "../v2/routed-parser.ts";
 import { DEFAULT_ROUTED_HOST_LIMITS } from "../v2/routed-host.ts";
@@ -434,6 +435,74 @@ describe("routed untrusted parsers", () => {
       ROUTED_EXPANDED_LIMIT,
     );
     expect(encode(huge)).toBe(huge);
+  });
+  it("holds a frame to the byte bounds its receiver gives, on the wire and expanded", async () => {
+    const payload = `fvj1:${
+      JSON.stringify({
+        type: "transact",
+        space,
+        value: Array.from({ length: 2000 }, (_, i) => `word${i % 300}`)
+          .join(" "),
+      })
+    }`;
+    const text = new TextEncoder().encode(payload);
+    const compressed = compressRoutedPayload(payload, text, space);
+    assert(compressed instanceof Uint8Array);
+    const exact = { raw: compressed.length, expanded: text.length };
+    const refused = async (decode: () => unknown) =>
+      await expect((async () => await decode())()).rejects.toThrow(
+        "Routed memory request denied",
+      );
+    for (const decode of [decodeRoutedFrame, decodeRoutedFrameAsync]) {
+      expect((await decode(compressed, true, null, null, exact)).payload)
+        .toBe(payload);
+      await refused(() =>
+        decode(compressed, true, null, null, {
+          ...exact,
+          raw: compressed.length - 1,
+        })
+      );
+      await refused(() =>
+        decode(compressed, true, null, null, {
+          ...exact,
+          expanded: text.length - 1,
+        })
+      );
+      // A text frame is on the wire as it is.
+      const textBounds = { raw: text.length, expanded: text.length };
+      expect((await decode(payload, false, null, null, textBounds)).payload)
+        .toBe(payload);
+      await refused(() =>
+        decode(payload, false, null, null, {
+          ...textBounds,
+          raw: text.length - 1,
+        })
+      );
+    }
+    expect(routedDeclaredExpansion(compressed, true, exact)).toBe(text.length);
+    expect(() =>
+      routedDeclaredExpansion(compressed, true, {
+        ...exact,
+        expanded: text.length - 1,
+      })
+    ).toThrow("Routed memory request denied");
+    // A sender compresses only what its receiver takes expanded.
+    expect(compressRoutedPayload(payload, text, space, text.length))
+      .toBeInstanceOf(Uint8Array);
+    expect(compressRoutedPayload(payload, text, space, text.length - 1))
+      .toBe(payload);
+    // Bounds above the defaults admit a frame the defaults refuse.
+    const large = `fvj1:{"type":"transact","value":"${
+      "x".repeat(ROUTED_EXPANDED_LIMIT)
+    }"}`;
+    const largeBytes = large.length;
+    await refused(() => decodeRoutedFrame(large, false, null));
+    expect(
+      decodeRoutedFrame(large, false, null, null, {
+        raw: largeBytes,
+        expanded: largeBytes,
+      }).payload,
+    ).toBe(large);
   });
   it("mutation exercises binary and JSON parsers without parser panics", () => {
     const seed = envelope(

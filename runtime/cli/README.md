@@ -2106,7 +2106,8 @@ program from disk, pins its fabric imports, and sends it as a
 command connects as. That session reaches the toolshed process serving the
 space. Against a memory server that does not take the request, the command fails
 with `lifecycle-unsupported` before anything is sent. A request takes at most 8
-MiB in UTF-8, and at most 4 MiB on a connection through the memory router; a
+MiB in UTF-8, and on a connection through the memory router at most the request
+bound the router advertises, 4 MiB unless the deployment configures more; a
 larger one is refused before it is sent. The space's serving runtime compiles
 the program, creates the piece, and answers with the receipt the command prints.
 Where the deployment enforces ACLs, the identity must hold WRITE or OWNER on the

@@ -20,8 +20,19 @@ export const ROUTER_PROTOCOL_VERSION = 1;
 /** Maximum opaque bytes in one forwarding record. */
 export const ROUTER_CHUNK_BYTES = 32 * 1024;
 
-/** Maximum data records in one logical body, bounding per-record work. */
-export const ROUTER_CHUNK_COUNT = 512;
+/**
+ * Maximum data records in one logical body, bounding per-record work. Enough
+ * records of `ROUTER_CHUNK_BYTES` to carry a body of `ROUTER_BODY_LIMIT`.
+ */
+export const ROUTER_CHUNK_COUNT = 2048;
+
+/**
+ * Largest body a stream header may declare, in bytes: the router's
+ * `BODY_LIMIT`. Each endpoint bounds what it takes below it: a toolshed by
+ * its `limits.requestBytes`, the SDK by the router's
+ * `hello.ok.routerRequestBytes`, and a response by `ROUTED_RAW_LIMIT`.
+ */
+export const ROUTER_BODY_LIMIT = 64 * 1024 * 1024;
 
 /** Maximum routing header bytes, including its record prefix. */
 export const ROUTER_HEADER_BYTES = 4096;
@@ -42,13 +53,14 @@ export const ROUTER_SEND_WINDOW_BYTES = 256 * 1024;
 export const ROUTER_UPLOAD_WINDOW = 262_144;
 
 /**
- * Request credit a toolshed grants on one private data socket, in declared
- * body bytes: its whole input budget (`ROUTED_QUEUE_LIMIT`). The toolshed
- * grants the window once the socket is ready and returns each request's bytes
- * when that request's turn ends; the router sends a request header only within
- * the credit it holds, and its body right behind it.
+ * Largest request credit window a toolshed may grant on one private data
+ * socket, in declared body bytes, and so the most credit one credit record
+ * carries. The window itself is the toolshed's `limits.requestBytes`: the
+ * toolshed grants it once the socket is ready and returns each request's
+ * bytes when that request's turn ends; the router sends a request header only
+ * within the credit it holds, and its body right behind it.
  */
-export const ROUTER_REQUEST_WINDOW = 4 * 1024 * 1024;
+export const ROUTER_REQUEST_WINDOW = 256 * 1024 * 1024;
 
 /**
  * Largest private request ordinal. Ordinals start at 1 on each data socket
@@ -65,6 +77,16 @@ export const ROUTER_MAX_REQUEST_ORDINAL = Number.MAX_SAFE_INTEGER;
  * confirm the SDK it deploys against follows this policy.
  */
 export const ROUTER_HELLO_FRAME_SLOTS_POLICY = 1;
+
+/**
+ * Request-size policy, version 1: the SDK learns its routed request bounds
+ * from `hello.ok.routerRequestBytes` (on the wire) and
+ * `hello.ok.routerRequestExpandedBytes` (expanded) on every handshake, each
+ * clamped to its own ceiling. An absent wire bound is 4 MiB, and an absent
+ * expanded bound equals the wire bound. The infra router's preflight reads this constant to refuse raising the
+ * router's request bounds against an SDK that does not follow this policy.
+ */
+export const ROUTER_HELLO_REQUEST_BYTES_POLICY = 1;
 
 /**
  * Identifies bounded controls whose contents the router must process locally:
@@ -123,7 +145,7 @@ export function routerHeader(value: unknown): RouterHeader {
   const header = routedObject(value);
   requireRouted(
     Number.isSafeInteger(header.bytes) && typeof header.bytes === "number" &&
-      header.bytes > 0 && header.bytes <= ROUTED_RAW_LIMIT &&
+      header.bytes > 0 && header.bytes <= ROUTER_BODY_LIMIT &&
       typeof header.binary === "boolean",
   );
   const route = routedObject(header.route);

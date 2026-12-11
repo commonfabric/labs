@@ -107,12 +107,17 @@ import {
 } from "./client-info.ts";
 import type { AppliedCommit } from "./engine.ts";
 import { logIncomingFrame, logOutgoingFrame } from "./frame-log.ts";
-import { memoryMessageFrameBytes } from "./message-compression.ts";
 import {
+  MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+  memoryMessageFrameBytes,
+} from "./message-compression.ts";
+import {
+  ROUTED_BODY_LIMIT,
   ROUTED_DEFAULT_SLOT_LIMIT,
   ROUTED_HOLDINGS_LIMIT,
   ROUTED_PART_BYTES,
   ROUTED_QUEUE_LIMIT,
+  type RoutedRequestBounds,
 } from "./routed-limits.ts";
 import {
   isPresenceRoom,
@@ -317,6 +322,11 @@ export type Transport = {
    * an omitted value selects the transport's default bound.
    * `compressedBodies` selects the routed compression envelope for streamed
    * bodies in both directions, once `routedCompressionV1` was negotiated.
+   * `requestBounds` are the bounds on one request a streamed selection sends,
+   * learned from the router's `hello.ok`: a request whose body would exceed
+   * `requestBounds.raw` on the wire is rejected unsent with an error named
+   * `MessageTooLargeError` (see `oversizedRequestError()`); an omitted value
+   * selects the transport's default bounds.
    */
   setRoutedMessagesEnabled?(
     enabled: boolean,
@@ -324,6 +334,7 @@ export type Transport = {
     uploadWindow?: number,
     frameSlots?: number | null,
     compressedBodies?: boolean,
+    requestBounds?: RoutedRequestBounds,
   ): void;
 
   /**
@@ -909,14 +920,21 @@ export class Client {
    */
   #cidBodyFetches = new Map<string, Promise<boolean>>();
   /**
-   * The bounds one request is held to on this connection, which a watch
-   * set is staged in parts to fit and a commit past them is refused unsent:
-   * on a routed connection, the frame cap and the 4 MiB a request may take,
-   * in parts of 1 MiB; on a direct one, the server's slot limit on a client
-   * message, which is the one its `hello.ok` carries (`messageSlots`) or
-   * else the default.
+   * The bounds one request is held to on this connection, which a commit
+   * past them is refused unsent: on a routed connection, the frame cap and
+   * the bytes a request may take (`routedRequestBounds()`), in parts of
+   * 1 MiB; on a direct one, the server's slot limit on a client message,
+   * which is the one its `hello.ok` carries (`messageSlots`) or else the
+   * default.
    */
   #requestLimits: PartLimits | undefined;
+  /**
+   * The bounds a watch set is staged in parts to fit: `#requestLimits`,
+   * except that on a routed connection a watch set goes whole only within
+   * `ROUTED_QUEUE_LIMIT`, since the router reads a control message whole
+   * within its own 4 MiB, whatever it advertises for other requests.
+   */
+  #watchSetLimits: PartLimits | undefined;
   /** The endpoint charges this limit after expanding grouped commit reads. */
   #messageSlots?: number;
   /** The split syncs whose last part has not arrived, by session. */
@@ -1556,7 +1574,7 @@ export class Client {
   ): Promise<WatchSetResult> {
     const epoch = this.#connectionEpoch;
     const encoded = this.#encodeRequest(message);
-    const limits = this.#requestLimits;
+    const limits = this.#watchSetLimits;
     const parts = limits !== undefined &&
         this.#serverFlags?.watchSetPartsV1 === true &&
         !payloadFits(encoded, wholeLimits(limits))
@@ -2549,6 +2567,7 @@ export class Client {
     this.#dropCidReferenceHolds();
     this.#syncPartAssembler.clear();
     this.#requestLimits = undefined;
+    this.#watchSetLimits = undefined;
     this.#transport.setMessageCompressionEnabled?.(false);
     this.#connectionEpoch += 1;
     this.#authenticated.clear();
@@ -2786,23 +2805,32 @@ export class Client {
           );
           return;
         }
+        const transportVersion = this.#transport.supportsRouterStreaming
+          ? helloOk.routerTransport
+          : undefined;
+        const streamed = routed && transportVersion === 1;
+        // Offered in this hello and in the router's.
+        const compressedBodies = routed &&
+          this.#offersRoutedCompression(expectedFlags) &&
+          helloOk.flags.messageCompressionV1 &&
+          helloOk.flags.routedCompressionV1 === true;
+        const compression = expectedFlags.messageCompressionV1 &&
+          this.#transport.supportsMessageCompression === true &&
+          helloOk.flags.messageCompressionV1;
+        const requestBounds = routedRequestBounds(
+          streamed,
+          helloOk.routerRequestBytes,
+          helloOk.routerRequestExpandedBytes,
+        );
         this.#transport.setRoutedMessagesEnabled?.(
           routed,
-          this.#transport.supportsRouterStreaming
-            ? helloOk.routerTransport
-            : undefined,
+          transportVersion,
           helloOk.routerUploadWindow,
           routed ? helloOk.routerFrameSlots : undefined,
-          // Offered in this hello and in the router's.
-          routed && this.#offersRoutedCompression(expectedFlags) &&
-            helloOk.flags.messageCompressionV1 &&
-            helloOk.flags.routedCompressionV1 === true,
+          compressedBodies,
+          streamed ? requestBounds : undefined,
         );
-        this.#transport.setMessageCompressionEnabled?.(
-          expectedFlags.messageCompressionV1 &&
-            this.#transport.supportsMessageCompression === true &&
-            helloOk.flags.messageCompressionV1,
-        );
+        this.#transport.setMessageCompressionEnabled?.(compression);
         this.#syncLabelTable = expectedFlags.syncLabelTableV1 &&
           helloOk.flags.syncLabelTableV1;
         this.#commitLabelTable = expectedFlags.commitLabelTableV1 &&
@@ -2815,18 +2843,30 @@ export class Client {
         // have a higher slot limit than the direct protocol default.
         const directSlots = helloOk.messageSlots ?? MAX_UNTRUSTED_MESSAGE_SLOTS;
         this.#messageSlots = routed ? helloOk.messageSlots : directSlots;
+        // A request is measured before it is compressed: against the
+        // expanded bound when it will go compressed, and the wire bound
+        // otherwise. The transport refuses, unsent, one whose body still
+        // exceeds the wire bound, as when its sender turns compression off.
         this.#requestLimits = routed
           ? {
             bytes: ROUTED_PART_BYTES,
             values: helloOk.routerFrameSlots === undefined
               ? ROUTED_DEFAULT_SLOT_LIMIT
               : helloOk.routerFrameSlots,
-            whole: ROUTED_QUEUE_LIMIT,
+            whole: streamed && compressedBodies && compression
+              ? requestBounds.expanded
+              : requestBounds.raw,
           }
           : this.#transport.messageLimits ?? {
             bytes: Number.MAX_SAFE_INTEGER,
             values: directSlots,
           };
+        this.#watchSetLimits = routed
+          ? {
+            ...this.#requestLimits,
+            whole: Math.min(requestBounds.raw, ROUTED_QUEUE_LIMIT),
+          }
+          : this.#requestLimits;
         this.#helloPending.resolve();
         return;
       }
@@ -4134,9 +4174,9 @@ export class SpaceSession {
    *   before anything is sent: `lifecycle-unsupported` when the server does
    *   not advertise `patternLifecycle`, and `payload-too-large` when the
    *   request takes more than `PATTERN_LIFECYCLE_MAX_BYTES`, or more than
-   *   the connection takes in one request (`ROUTED_QUEUE_LIMIT` when
-   *   routed). A connection lost before the answer throws a
-   *   `ConnectionError`, and the verb's outcome is then unknown.
+   *   the connection takes in one request (`requestBytesLimit`). A
+   *   connection lost before the answer throws a `ConnectionError`, and the
+   *   verb's outcome is then unknown.
    */
   async runPatternLifecycle(
     verb: PatternLifecycleVerb,
@@ -6813,6 +6853,23 @@ const oversizedCommitRefusal = (
     { name: "MessageTooLargeError" },
   );
 
+/**
+ * A transport's refusal of a request, unsent, because the body it would send,
+ * `bytes` long on the wire, is past the `limit` bytes its connection takes in
+ * one request. It carries the name {@link oversizedCommitRefusal} gives a
+ * commit refused before it reaches the transport, so the client rejects the
+ * request once and does not send it again, and the runner reads the
+ * rejection of a commit as terminal.
+ */
+export const oversizedRequestError = (bytes: number, limit: number): Error =>
+  Object.assign(
+    new Error(
+      `memory v2 request not sent: its body, ${bytes} bytes on the wire, is ` +
+        `past the ${limit} bytes this connection takes in one request`,
+    ),
+    { name: "MessageTooLargeError" },
+  );
+
 const markedSpliceRefusal = (): Error =>
   Object.assign(
     new Error(
@@ -6963,6 +7020,40 @@ const requireDeployment = (value: unknown): string => {
   return value;
 };
 
+/**
+ * The bounds on one request a routed connection takes. In legacy routed
+ * framing, which the router buffers, it is `ROUTED_QUEUE_LIMIT` on the wire
+ * and expanded. Streamed, it is what the router advertises, clamped to this
+ * SDK's ceilings rather than refused, so that a newer router's larger bound
+ * still connects: an absent wire bound is `ROUTED_QUEUE_LIMIT`, and an absent
+ * expanded bound is the wire bound, which no expanded bound is below.
+ */
+const routedRequestBounds = (
+  streamed: boolean,
+  requestBytes: number | undefined,
+  requestExpandedBytes: number | undefined,
+): RoutedRequestBounds => {
+  if (!streamed) {
+    return { raw: ROUTED_QUEUE_LIMIT, expanded: ROUTED_QUEUE_LIMIT };
+  }
+  const raw = Math.min(requestBytes ?? ROUTED_QUEUE_LIMIT, ROUTED_BODY_LIMIT);
+  return {
+    raw,
+    expanded: Math.max(
+      raw,
+      Math.min(
+        requestExpandedBytes ?? raw,
+        MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+      ),
+    ),
+  };
+};
+
+/** Whether `value`, an optional `hello.ok` field, is absent or a bound. */
+const isOptionalBound = (value: unknown): value is number | undefined =>
+  value === undefined ||
+  (typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+
 const parseHelloOk = (
   message: unknown,
 ): {
@@ -6971,6 +7062,8 @@ const parseHelloOk = (
   routerTransport?: number;
   routerUploadWindow?: number;
   routerFrameSlots?: number | null;
+  routerRequestBytes?: number;
+  routerRequestExpandedBytes?: number;
   messageSlots?: number;
 } | null => {
   if (!isPlainObject(message)) {
@@ -6996,6 +7089,13 @@ const parseHelloOk = (
   ) {
     return null;
   }
+  const requestBytes = message.routerRequestBytes;
+  const requestExpandedBytes = message.routerRequestExpandedBytes;
+  if (
+    !isOptionalBound(requestBytes) || !isOptionalBound(requestExpandedBytes)
+  ) {
+    return null;
+  }
   // A server's limit is never below the default, so a lower one is not a
   // limit any server was given.
   const messageSlots = message.messageSlots;
@@ -7015,6 +7115,10 @@ const parseHelloOk = (
       ? { routerUploadWindow: message.routerUploadWindow }
       : {}),
     ...(frameSlots === undefined ? {} : { routerFrameSlots: frameSlots }),
+    ...(requestBytes === undefined ? {} : { routerRequestBytes: requestBytes }),
+    ...(requestExpandedBytes === undefined
+      ? {}
+      : { routerRequestExpandedBytes: requestExpandedBytes }),
     ...(messageSlots === undefined ? {} : { messageSlots }),
   };
 };

@@ -21,6 +21,25 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   or resetting the transport restores the default; a replacement connection
   learns its own cap. Byte, nesting, duplicate-key and DID checks remain active
   when counting is disabled.
+- The optional public `hello.ok.routerRequestBytes` and
+  `hello.ok.routerRequestExpandedBytes` advertise the largest request the
+  deployment's toolsheds take: its body on the wire (the text's UTF-8, or the
+  compression envelope) and the UTF-8 text it expands to. Each, when present,
+  is a positive JavaScript safe integer, or the hello is malformed. On a
+  streamed connection the SDK holds each request to the wire bound, clamped to
+  64 MiB (`ROUTER_BODY_LIMIT`), with 4 MiB when the field is absent, and to the
+  expanded bound, clamped to 256 MiB, never below the wire bound, and equal to
+  it when the field is absent. Clamping rather than refusing keeps an SDK
+  working with a router that takes more than it does. Before sending, the SDK
+  measures a request's text against the expanded bound when its uploads are
+  compressed and against the wire bound otherwise, and refuses one past it,
+  unsent, as `MessageTooLargeError`. The transport refuses the same way, still
+  unsent, a request whose body on the wire would pass the wire bound, as one
+  that compresses poorly does; the client rejects such a request once and
+  never sends it again, and the connection goes on. On legacy routed framing,
+  which the router buffers whole, a request is held to 4 MiB whatever the
+  hello says. `ROUTER_HELLO_REQUEST_BYTES_POLICY` declares that the SDK follows
+  this rule, as `ROUTER_HELLO_FRAME_SLOTS_POLICY` does for the frame cap.
 - The router does not refuse a client whose capabilities omit
   `stableExpressionResultIds`: such a client is granted a context, a ticket
   and a data socket, and the toolshed answers each of its `session.open`
@@ -40,7 +59,8 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   `binary:true`, the toolshed or the SDK expands the body,
   and the router expands only the controls it reads (`connection.*`,
   `memory.compression`, `session.open`, `session.watch.*`). The sender keeps a
-  message as text when it is under 1 KiB, over the 16 MiB expanded bound,
+  message as text when it is under 1 KiB, over the receiver's expanded bound
+  (the request bound the SDK learned for an upload, 16 MiB for a response),
   would pass the 32-times expansion bound, or gzip would not make it smaller.
   The router answers `memory.compression` itself, for every toolshed on the
   connection, and its reply governs only the client's uploads: `enabled` is
@@ -59,8 +79,8 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   before authentication, on the same ordered send queue as its requests. Every
   subsequent logical Memory upload, including authentication, compression
   controls, session opens and watch mutations, uses the `mrt\x01` records
-  described below (at most 32 KiB of body per record, at most 512 records per
-  message). The router assembles control messages completely and applies their
+  described below (at most 32 KiB of body per record, at most 2,048 records
+  per message, and a body of at most 64 MiB). The router assembles control messages completely and applies their
   byte, slot and admission limits before processing them; ordinary data is
   forwarded incrementally.
 - The upload window counts complete on-wire record bytes, including the header,
@@ -377,7 +397,9 @@ Every data record is one complete binary WebSocket message. It starts with bytes
 - `1`: one nonempty opaque chunk, at most 32 KiB after the five-byte prefix.
 - `2`: an empty completion record, valid only after exactly `bytes` body bytes.
 
-There is one active body per source socket, with at most 512 data records. The router verifies routing bindings
+There is one active body per source socket, with at most 2,048 data records,
+enough for the 64 MiB a header may declare (`ROUTER_BODY_LIMIT`, infra
+`BODY_LIMIT`); each endpoint bounds what it takes below that. The router verifies routing bindings
 before forwarding a chunk. Private responses become public WebSocket fragments;
 the final `FIN` is withheld until valid completion. Private request credit may
 interleave between response records and is consumed by the router; only
@@ -409,8 +431,9 @@ to that socket, not to a session, a request ID, or a replacement connection.
 Public upload headers do not supply ordinals.
 
 Admission is by credit, in declared body bytes. Once the data socket is ready,
-right after `router.ready`, the endpoint grants its whole 4 MiB pending-input
-budget (`ROUTER_REQUEST_WINDOW`, infra `REQUEST_WINDOW`). The router sends a
+right after `router.ready`, the endpoint grants its whole pending-input budget,
+`limits.requestBytes` (4 MiB by default, at most 64 MiB). Neither side's credit
+passes 256 MiB (`ROUTER_REQUEST_WINDOW`, infra `REQUEST_WINDOW`). The router sends a
 request header only when the credit it holds covers the header's declared
 bytes, spends them as it sends the header, and sends the body and completion
 record immediately after it. A header the credit does not cover waits at the
@@ -422,9 +445,11 @@ request. The credit counts bodies as sent. The endpoint refuses a header past
 the credit the router has received (what it granted, less what the router
 spent and what the endpoint has not yet written) or past its budget. It
 expands a compressed body only while the expanded bodies being decoded or
-waiting for their turns fit the same 4 MiB budget, and closes the data socket
+waiting for their turns fit `limits.requestExpandedBytes` (4 MiB by default,
+at least `limits.requestBytes`, at most 256 MiB), and closes the data socket
 (`data-queue-limit`) on a body whose declared expansion alone exceeds it, so a
-routed request is at most 4 MiB expanded. This applies to ordinary
+routed request is at most `limits.requestExpandedBytes` expanded. A body is
+decoded within those two bounds. This applies to ordinary
 streamed requests, buffered control messages and legacy public envelopes
 forwarded over the private socket.
 
@@ -433,7 +458,7 @@ Credit is a binary WebSocket record of exactly 8 bytes:
 | Offset | Width | Value |
 | --- | --- | --- |
 | 0 | 4 bytes | `6d 72 69 02` (`mri\x02`) |
-| 4 | 4 bytes | unsigned big-endian count of declared body bytes, 1 through 4 MiB |
+| 4 | 4 bytes | unsigned big-endian count of declared body bytes, 1 through 256 MiB |
 
 Credit is additive: the router adds each record to what it holds, and refuses
 a record that would take its credit past the window. It reserves input
@@ -667,9 +692,11 @@ matches the router's default `max_frame_slots`; `null` disables value counting.
 The router enforces the enabled cap on complete public envelopes; opaque
 streamed bodies are checked at the toolshed and SDK. The SDK refuses to send a
 frame exceeding the advertised cap and closes on receiving one. Endpoint
-exposure is also bounded by the byte caps (8 MiB raw, 16 MiB expanded, 8 MiB
-for one message sent alone and 4 MiB of output queued behind other output per
-data socket), including when value counting is disabled. A sync past those
+exposure is also bounded by the byte caps (on input, `limits.requestBytes` on
+the wire and `limits.requestExpandedBytes` expanded; on output, 8 MiB raw,
+16 MiB expanded, 8 MiB for one message sent alone and 4 MiB of output queued
+behind other output per data socket), including when value counting is
+disabled. A sync past those
 byte caps or the value cap is sent in parts to a client that takes one in
 parts, so these bounds apply to each part; a single document past them still
 cannot be delivered, nor can a sync whose compressed whole exceeds 8 MiB.
@@ -695,7 +722,13 @@ regardless of the configured session quota.
 `frameSlots` follows the same rule: omission uses 150,000, `null` disables value
 counting, and a positive safe integer sets the cap. Disabling it skips the slot
 counter while preserving byte, nesting, duplicate-key and DID checks. The
-`limits` object itself cannot be `null`.
+`limits` object itself cannot be `null`. The request bounds are not quotas and
+cannot be `null`: `requestBytes` (default 4 MiB, at most 64 MiB) bounds one
+request body as it arrives and is the request credit granted on each data
+socket, and `requestExpandedBytes` (default 4 MiB, at least `requestBytes`, at
+most 256 MiB) bounds what one request body expands to and the expanded bodies
+one data socket holds. Raising `requestBytes` past 4 MiB therefore needs
+`requestExpandedBytes` raised with it.
 
 The directory's `toolsheds` list gives each toolshed's identity, and with
 server execution on it also decides which serving processes a toolshed
@@ -763,17 +796,24 @@ For a quota-free rehearsal, set every quota, including `max_frame_slots` and
 unambiguous-JSON bounds remain active. Changing only the
 router leaves the toolshed's independently enforced defaults in effect. Config
 changes take effect when the host restarts.
-Two limits are ones the router must match rather than cover, each a check for
-the infra preflight beside the limits it compares already. One is
+Four limits are ones the router must match rather than cover, each a check for
+the infra preflight beside the limits it compares already. Two are the request
+bounds: `max_request_bytes == requestBytes` and `max_request_expanded_bytes ==
+requestExpandedBytes`, which the router advertises as `routerRequestBytes` and
+`routerRequestExpandedBytes`. A router that advertises more than a toolshed
+takes lets clients send requests that toolshed closes the socket on, and a
+toolshed that grants more credit than the router accepts loses every data
+socket. One is
 `max_frame_slots == frameSlots`, including `null`; the router advertises this
 value as `routerFrameSlots` and the SDK applies it in both directions. The other
 is `max_watches_per_session == watchesPerSession`, the watch IDs one session may
 hold, default 2,048, which may not exceed `watchesPerContext` when both are
 enabled. Matching a disabled watch quota means `null` on both sides. The two are
 sized together: a session is restored by a `session.watch.set` that names its
-whole watch set with its selectors, views and holdings. A set past the 4 MiB
-a request may take or the frame cap the SDK learned is staged in parts of at
-most 1 MiB
+whole watch set with its selectors, views and holdings. A set past 4 MiB, the
+most the router reads of a control message whatever request bound it
+advertises, past a smaller advertised request bound, or past the frame cap the
+SDK learned is staged in parts of at most 1 MiB
 ([04-protocol.md](04-protocol.md) section 4.3.5), which the router and the
 toolshed count as the set the parts make, so the restore of a set within the
 watch limit fits however many frames it takes. A server that does not

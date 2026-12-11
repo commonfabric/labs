@@ -2233,8 +2233,9 @@ the per-epic implementation notes).
 >   in parts as one set (the memory protocol chapter's section 4.3.5). Only
 >   the server advertises it; a client reads it from `hello.ok` and never
 >   offers it. A client stages a set whose encoding exceeds its connection's
->   bounds: on a routed connection the 4 MiB a request may take or the frame
->   cap, in parts of 1 MiB; on a direct one the server's limit on the slots of
+>   bounds: on a routed connection 4 MiB (the most the router reads of a
+>   control message), a smaller request bound the router advertises, or the
+>   frame cap, in parts of 1 MiB; on a direct one the server's limit on the slots of
 >   a client message. Older
 >   servers omit it, which parses as `false`, and a client then sends every
 >   set whole. It is permanent.
