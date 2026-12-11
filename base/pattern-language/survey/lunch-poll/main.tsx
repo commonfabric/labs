@@ -64,7 +64,7 @@ interface Vote {
 interface Visit {
   title: string;
   loggedBy: Principal;
-  businessDay: number;
+  loggedAt: number;
   votes: { voter: Profile; name: string; option: string; color: Color }[];
 }
 
@@ -234,16 +234,14 @@ const reset = handler<void, Administration & Pick<Poll, "votes">>(
 );
 
 const logVisit = handler<
-  { option?: Option; title?: string; businessDay?: number },
+  { option?: Option; title?: string },
   Administration & Pick<Poll, "people" | "options" | "votes" | "visits">
->(({ option, title, businessDay }, state, { issuer, utcDay }) => {
+>(({ option, title }, state, { issuer, time, utcDay }) => {
   requireHost(state, issuer);
   const name = (title ?? "").trim();
   const listed = state.options.find((row) => row === option);
   const place = name || listed?.title || "";
   if (place === "") throw new Error("Name a place for this visit.");
-  const day = businessDay ?? utcDay;
-  if (!Number.isSafeInteger(day)) throw new Error("Invalid visit date.");
   const votes = state.votes.filter((vote) =>
     vote.mark.day === utcDay && state.options.includes(vote.option)
   ).map((vote) => {
@@ -258,13 +256,11 @@ const logVisit = handler<
   state.visits.push({
     title: place,
     loggedBy: issuer,
-    businessDay: day,
+    loggedAt: time,
     votes,
   });
   if (state.visits.length > 200) {
-    const byDate = state.visits.toSorted((a, b) =>
-      b.businessDay - a.businessDay
-    );
+    const byDate = state.visits.toSorted((a, b) => b.loggedAt - a.loggedAt);
     for (const visit of byDate.slice(200)) state.visits.remove(visit);
     let previous: Visit | undefined = undefined;
     for (const visit of byDate.slice(0, 200)) {

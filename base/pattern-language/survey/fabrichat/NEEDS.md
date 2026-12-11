@@ -10,7 +10,7 @@ References are the [room](../../../../patterns/system/fabrichat/room.tsx),
 | Kind                  | Source use                                                                                                                                                                                                                                                    |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Rows and references   | Shared messages and thread titles, typed root and quote references, author profile, and reaction rows. A tagged body separates plain text, a heterogeneous minimum, a deleted body and an obliterated body.                                                   |
-| Types and policy      | Defaulted space, user and session fields, user-clause confidentiality on personal state, authorship on message bodies and reaction elements, and optional values distinct from tombstones.                                                                    |
+| Types and policy      | Defaulted space, user and session fields, user-clause confidentiality on personal state, optional values distinct from tombstones, and an author field prohibited on obliterated rows.                                                                        |
 | Context and handlers  | Viewer's principal for the personal reaction indication. State-bound handlers for draft input, quote choice, thread selection, per-occurrence detail state and the latest-message window. Quote and root handlers validate targets against current room rows. |
 | Derived reads         | Equality, optional and tagged-union narrowing, membership, lookup, filtering, counting, mapping, a map keyed by root reference, and a suffix window. Root, quoted message and reply retain their distinct roles.                                              |
 | Views and composition | Separate main and thread application sites for the message row. Thread drafts belong to the root's applied sub-pattern. JSX maps stored or filtered rows without an author-supplied key.                                                                      |
@@ -26,19 +26,26 @@ References are the [room](../../../../patterns/system/fabrichat/room.tsx),
   conditions.
 - Edit and ordinary delete require live content and the actor's current
   authored-by evidence. OWNER alone permits neither. An author can obliterate in
-  a direct room. An OWNER can obliterate while room policy permits it. An
-  already obliterated message accepts no further action. Ordinary deletion keeps
-  the author unless room policy makes it an obliteration. Both keep the time and
-  reply location and remove content, attachments and reactions. Display rights
-  use the selected profile's verified owner.
+  a direct room. An OWNER can obliterate while room policy permits it.
+  `messageRight` denies edits, deletions and obliterations for both tombstones.
+  Ordinary deletion retains the author, and obliteration removes the author.
+  Both keep the time and reply location and remove content, attachments and
+  reactions. Display rights use the selected profile's verified owner.
 - Send and reply check room membership of their targets. A thread member cannot
   start another thread. A thread quote names its root or one of its replies. A
   main composer can only quote a live main-list message. Files belong to the
   room's file store and obey its limit and retention policy. Reactions
   deduplicate by profile and emoji. Retraction checks membership and the actor's
   authored-by evidence on the reaction.
+- The original room and thread retitles require a reviewed `ChatRetitle` gesture
+  on `ChatRetitleSurface`, an authenticated principal with write access in
+  either room kind, and nonblank trimmed title text. A room title is fixed when
+  the chat uses its containing space's name or lacks writable title storage. A
+  thread retitle targets a message in the room that is itself outside any
+  thread. An explicit root or the composer's open thread can name that message,
+  and it can have zero replies.
 - This source changes personal draft and display state. The exported
-  messageRight expresses the decision table over trusted observations without
+  `messageRight` expresses the decision table over trusted observations without
   wiring it to a verb. Shared send, edit, delete, obliterate, react, retitle,
   membership and offer verbs remain unbound pending the evidence below.
 
@@ -51,9 +58,8 @@ References are the [room](../../../../patterns/system/fabrichat/room.tsx),
   session scope. The fixture does not coordinate the original's single active
   editor. Its personal reaction indicator uses principal equality where the
   original can distinguish selected profiles.
-- Display tombstones uniformly and retain the authorship claim on the source
-  body. A verified byline needs a joint read check. A rich body uses its
-  declared minimum.
+- Display tombstones uniformly. A verified byline needs a joint read check. A
+  rich body uses its declared minimum.
 
 ## Specification problems found
 
@@ -66,9 +72,10 @@ References are the [room](../../../../patterns/system/fabrichat/room.tsx),
 - The authoring module lacks the reviewed write and multiple complete writer
   contracts of the original. Eight surfaces need these contracts across send,
   edit, delete, obliterate, react/unreact, start conversation, add member, and
-  retitle. Reaction evidence protects the element's membership and current
-  content. A verified byline needs to check the body and the author-profile
-  reference together.
+  retitle. Authorship annotations on message bodies and reactions are pending
+  those writer bindings. Reaction evidence protects the element's membership and
+  current content. A verified byline needs to check the body and the
+  author-profile reference together.
 - LANG-41 and LANG-66 describe effects but supply no capability or correlated
   receipts for uploading and removing attachments, explicit admission, access
   offers, placement, and manager acknowledgment. The source has no host-supplied

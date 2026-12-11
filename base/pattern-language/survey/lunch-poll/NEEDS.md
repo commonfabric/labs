@@ -11,7 +11,7 @@ can see the results before joining.
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Rows and references  | Profile links, roster statements, host link, options, votes, and visits. A vote is found by the pair of references to its profile and option. Visit snapshots are arrays of records with a profile reference, a name, an option title and a color.                             |
 | Types and policy     | Literal color union, optional fields, defaulted shared collections, protected roster writer, represented profile, required profile integrity and vote-mark authorship. Session drafts and confirmations have a structured confidentiality clause.                              |
-| Context and handlers | Compare the event's issuer to the bound profile's principal. Stamp vote writes with event time and day, and evaluate the view against its context day. Use state-bound handlers, reference checks, single-field assignments, append, removal and move operations.              |
+| Context and handlers | Compare issuer and profile principal. Stamp votes and visits from context and evaluate the view against its context day. Use state-bound handlers, reference checks, field assignments, append, removal and move operations.                                                   |
 | Derived reads        | Equality, membership, lookup, filtering, counting, mapping, numeric comparison and stable sorting. Preserve option order in the controls, rank by fewer reds then more greens, and keep ties in collection order. Suppress the winner when the current-day vote count is zero. |
 | Views                | JSX headings, lists, poll controls, host controls and text input. A row action sends the option reference. A host draft receives a typed component payload.                                                                                                                    |
 
@@ -28,8 +28,8 @@ can see the results before joining.
 - A current host can add and remove options, persist a validated image, reset
   the ballot, and log, remove or clear visits. Removing an option removes its
   votes. Reset removes all vote occurrences. A visit records the current day's
-  matching votes and retains up to 200 visits, ordered by date when the cap is
-  exceeded.
+  matching votes and retains up to 200 visits, keeping the latest by `loggedAt`
+  when the cap is exceeded.
 
 ## Decided without the specification
 
@@ -38,9 +38,8 @@ can see the results before joining.
   changes a mark. Host removal acts on membership and leaves the mark's
   authorship unchanged. Attribution at commit needs the writer-policy support
   below.
-- Use the context's UTC day. A visit's optional numeric business day is
-  user-entered data for when lunch happened. The vote timestamp and actor come
-  from context.
+- Use the context's UTC day for vote selection. The actor, vote timestamp and
+  visit's `loggedAt` come from the handler context.
 - Require a live option on cast and accept a restricted set of HTTP, HTTPS and
   raster data URLs. The original permits legacy dangling option identifiers and
   uses platform URL parsing and normalization.
@@ -63,6 +62,12 @@ can see the results before joining.
   pending-to-aligned local five-minute clock, old raw-vote fallback, uncast
   timestamps and unaddressable legacy votes need a time and migration binding.
   The fixture preserves stale typed votes in its raw export.
+- Backdating is pending. The original takes a host-entered date draft or an
+  explicit `wentAt` argument and uses it for the displayed visit date and
+  retention. Under L.1 the survey logs at the event's context time and orders
+  retention by that time. Preserving a separate historical lunch date would need
+  a user-entered business date field and a rule for how it affects the history
+  display.
 - LANG-56 leaves an event with captured row arguments underspecified in
   TypeScript. The fixture uses a closure or the component's typed payload.
   Releasing a private draft at submission needs a reviewed-boundary contract.

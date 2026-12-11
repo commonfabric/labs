@@ -8,7 +8,7 @@ and [topic](../../../../patterns/apps/topics/topic.tsx).
 | Kind                 | Source use                                                                                                                                                                                                                                                                      |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Rows and references  | Topics with an optional permanent number, comments and links with typed topic references, explicit mention edges, and tagged agent or profile signatures. Audit records hold the principal and event time and distinguish filing, editing and retraction.                       |
-| Types and policy     | Defaulted space collections and counters, one authorized board writer, a represented profile binding, authored audit fields and private user or session controls. Absence of a row or field is distinct from an unavailable read.                                               |
+| Types and policy     | Defaulted space collections and counters, position-specific audit writer bindings, a represented profile binding, and private user or session controls. Absence of a row or field is distinct from an unavailable read.                                                         |
 | Context and handlers | File the topic with a number and advance both counters in one event. Stamp actions with issuer and time, validate a live target by reference, restrict actions to their topic, and retain audit data on edits and retractions. Retract links by reference or newest active URL. |
 | Derived reads        | Equality, natural-key lookup, stable sort and slices, maps for activity and comment counts, and selected detail and backlinks. Filter retracted items from the live detail.                                                                                                     |
 | Search               | Text search over weighted title and body with prefix matching and spans. Use a demand-driven embedding query and nearest-vector search with cosine distance. Keep search and activity windows separate from the filing listing.                                                 |
@@ -23,6 +23,11 @@ and [topic](../../../../patterns/apps/topics/topic.tsx).
   principal and the signature grants no access. The browser path uses a resolved
   profile. Both create a topic and advance guarded counters. A topic holding a
   backlink read gains no writer authority over board membership.
+- `file` owns the filing audit, `updateTopic` owns the title and body edit
+  audits, `comment` owns the comment posting and retraction audits, and `link`
+  owns the link posting and retraction audits. Each audit position names its
+  writer and carries the acting principal's authorship. The comment edit
+  timestamp also names `comment` as its writer.
 - Edits, comments, links and retractions use the actor's write authority. The
   original allows an admitted agent to edit a live comment of another author.
   Such an edit keeps the author and posting time. Foreign, missing and already
@@ -32,7 +37,9 @@ and [topic](../../../../patterns/apps/topics/topic.tsx).
 ## Decided without the specification
 
 - Use the number as a typed business field and the topic row as the stored
-  reference. Unnumbered legacy topics sort last in filing order.
+  reference. Backlinks list up to 200 distinct board sources in filing order,
+  excluding the selected topic itself. Numbered topics sort by number, followed
+  by unnumbered legacy topics in collection order.
 - Preserve collection order on equal activity timestamps. The original SQL uses
   the member link as its tie-break.
 - Start at 50 cards in the original per-user scope. Keep search and selection in
@@ -53,8 +60,9 @@ and [topic](../../../../patterns/apps/topics/topic.tsx).
   and author backfill, and the original independently bound topic permissions
   when the source lives outside the board. The browser editor's session draft,
   prose mention extraction for existing tokens, Markdown snippets and
-  source-specific editor bindings need additional authoring forms. Explicit
-  references and discussion state are modeled here.
+  source-specific editor bindings need additional authoring forms. The survey
+  derives backlinks from explicit mention edges. The original also indexes
+  references extracted from prose and link items.
 - The embedding declaration returns a response with a pending Boolean and an
   optional result. VIEW-79 and LANG-92 require unavailable reasons separate from
   optional values, including on each source vector. The fixture exposes the

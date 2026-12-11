@@ -46,21 +46,25 @@ interface Audit {
   at: number;
 }
 
+type AuthoredAudit<Writer> = AuthoredByCurrentUser<
+  WriteAuthorizedBy<Audit, Writer>
+>;
+
 interface TopicRow {
   number?: number;
   title: string;
   body: string;
-  filed: AuthoredByCurrentUser<Audit>;
-  titleEdit?: AuthoredByCurrentUser<Audit>;
-  bodyEdit?: AuthoredByCurrentUser<Audit>;
+  filed: AuthoredAudit<typeof file>;
+  titleEdit?: AuthoredAudit<typeof updateTopic>;
+  bodyEdit?: AuthoredAudit<typeof updateTopic>;
 }
 
 interface Comment {
   topic: TopicRow;
   text: string;
-  posted: AuthoredByCurrentUser<Audit>;
-  editedAt?: number;
-  retracted?: AuthoredByCurrentUser<Audit>;
+  posted: AuthoredAudit<typeof comment>;
+  editedAt?: WriteAuthorizedBy<number, typeof comment>;
+  retracted?: AuthoredAudit<typeof comment>;
 }
 
 interface LinkItem {
@@ -68,8 +72,8 @@ interface LinkItem {
   url: string;
   kind: string;
   caption: string;
-  posted: AuthoredByCurrentUser<Audit>;
-  retracted?: AuthoredByCurrentUser<Audit>;
+  posted: AuthoredAudit<typeof link>;
+  retracted?: AuthoredAudit<typeof link>;
 }
 
 interface Mention {
@@ -318,6 +322,17 @@ export const Topics = pattern((state: PatternState<TopicsInput>) => {
   const selected = selectedNumber === undefined
     ? undefined
     : topics.find((topic) => topic.number === selectedNumber);
+  const filingOrder = topics.toSorted(byNumber);
+  const backlinkSources = new Set(
+    selected === undefined
+      ? []
+      : mentions.filter((row) =>
+        row.target === selected && row.source !== row.target
+      ).map((row) => row.source),
+  );
+  const mentionedBy = backlinkSources.size === 0 ? [] : Array.from(
+    new Set(filingOrder.filter((topic) => backlinkSources.has(topic))),
+  ).slice(0, 200);
   const commentCounts = new Map<TopicRow, number>();
   const latest = new Map<TopicRow, number>();
   for (const row of comments) {
@@ -376,7 +391,7 @@ export const Topics = pattern((state: PatternState<TopicsInput>) => {
 
   return {
     filedCount,
-    listing: topics.toSorted(byNumber).map((topic) => ({
+    listing: filingOrder.map((topic) => ({
       topic,
       number: topic.number,
       title: topic.title,
@@ -397,11 +412,7 @@ export const Topics = pattern((state: PatternState<TopicsInput>) => {
       : links.filter((row) =>
         row.topic === selected && row.retracted === undefined
       ),
-    mentionedBy: selected === undefined
-      ? []
-      : mentions.filter((row) => row.target === selected).map((row) =>
-        row.source
-      ),
+    mentionedBy,
     file: file(state),
     updateTopic: updateTopic(state),
     comment: comment(state),

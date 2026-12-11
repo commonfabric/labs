@@ -11,9 +11,25 @@ computed title and another instance's bound output.
 | Kind                    | Source use                                                                                                                                                                                                                             |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Rows and references     | A collection of member references with viewer-independent title, order and fallback text. A nested note declares its own policy and is read only in the selected detail.                                                               |
-| Types and policy        | Defaulted space membership, scoped reader fields and structured user confidentiality. The interface exports a user-scoped writable seen flag and a bound verb. The provider call resolves under the caller's authority.                |
+| Types and policy        | Defaulted space membership, distinct title integrity, and user-confidential fields. A provider exports a writable seen flag and a bound verb. Calls resolve under the caller's authority.                                              |
 | Context and handlers    | State-bound verbs for selection, paging and occurrence-local expansion. Reference equality checks current membership before a member call or write. The runtime supplies caller, space and session policy.                             |
 | Derived reads and views | Sort and suffix window over interface fields, equality lookup for a direct selection, per-row JSX, and a reader-local value read only for the selected member. Provider JSX owns its own display and exposes compatible output fields. |
+
+## Member integrity
+
+| Provider               | Title integrity                                                                                                                                            |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `StoredTitleMessage`   | The stored title declares the survey's `https://commonfabric.org/cfc/survey/mixed-list/StoredTitle` atom with `Integrity`.                                 |
+| `ComputedTitleMessage` | Seed the subject and prefix without either title atom. The computed title carries neither.                                                                 |
+| `BoundTitleMessage`    | `RequiresIntegrity` requires the bound title to carry `PolicyCertified` for `mixed-list-title-review`. The harness supplies the attestation at the source. |
+
+The common list interface accepts all three readable titles. Inspect the titles
+individually to observe the stored atom, the computed title with neither atom,
+and the bound title with its source certification. The nested note retains its
+own confidentiality label. A bound source that lacks the required certification,
+including one carrying only the stored-title atom, makes that provider's title
+unavailable under LANG-91 and LABEL-92. A strict read that needs that title
+propagates the refusal.
 
 ## Decided without the specification
 

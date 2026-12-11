@@ -5,7 +5,6 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
-  type AuthoredByCurrentUser,
   type Confidential,
   type CurrentPrincipal,
   type Default,
@@ -38,11 +37,10 @@ interface RichBody {
   text: string;
 }
 
-type Body =
+type RetainedAuthorBody =
   | { kind: "text"; text: string }
   | { kind: "rich"; member: RichBody }
-  | { kind: "deleted" }
-  | { kind: "obliterated" };
+  | { kind: "deleted" };
 
 interface Reaction {
   profile: Profile;
@@ -54,14 +52,19 @@ type Reply =
   | { shownIn: "main"; quote: Message }
   | { shownIn: "thread" | "both"; root: Message; quote?: Message };
 
-interface Message {
-  author?: Profile;
-  body: AuthoredByCurrentUser<Body>;
+interface MessageFields {
   sentAt: number;
   editedAt?: number;
   reply?: Reply;
-  reactions: AuthoredByCurrentUser<Reaction>[];
+  reactions: Reaction[];
 }
+
+type Message =
+  & MessageFields
+  & (
+    | { author?: Profile; body: RetainedAuthorBody }
+    | { author?: never; body: { kind: "obliterated" } }
+  );
 
 interface Title {
   root: Message;
@@ -103,11 +106,13 @@ export function messageRight(
   { hasWrite, hasProfile, isCurrentAuthor, hasOwner }: MessagePolicyFacts,
 ): boolean {
   if (!hasWrite && !hasOwner) return false;
+  if (message.body.kind === "deleted" || message.body.kind === "obliterated") {
+    return false;
+  }
   switch (action) {
     case "edit":
     case "delete":
-      return hasProfile && isCurrentAuthor &&
-        (message.body.kind === "text" || message.body.kind === "rich");
+      return hasProfile && isCurrentAuthor;
     case "obliterate":
       return message.author !== undefined &&
         ((kind === "direct" && isCurrentAuthor) ||

@@ -9,11 +9,13 @@ import {
   type CurrentPrincipal,
   type Default,
   handler,
+  type Integrity,
   pattern,
   type PatternState,
   type PerSession,
   type PerSpace,
   type PerUser,
+  type RequiresIntegrity,
   UI,
   type Verb,
   type Writable,
@@ -169,12 +171,21 @@ interface MemberState {
   seen: PerUser<Writable<Private<boolean>>>;
 }
 
+type StoredTitleIntegrity = readonly [{
+  type: "https://commonfabric.org/cfc/survey/mixed-list/StoredTitle";
+}];
+
+type ReviewedTitleIntegrity = readonly [{
+  type: "https://commonfabric.org/cfc/atom/PolicyCertified";
+  policy: "mixed-list-title-review";
+}];
+
 const markSeen = handler<void, Pick<MemberState, "seen">>((_, { seen }) =>
   seen.set(true)
 );
 
 /** Keeps the reader's seen state with the provider that owns it. */
-function memberView(title: string, state: MemberState) {
+function memberView<Title extends string>(title: Title, state: MemberState) {
   return {
     title,
     order: state.order,
@@ -185,10 +196,13 @@ function memberView(title: string, state: MemberState) {
   } satisfies ListMember & { [UI]: object };
 }
 
-/** Provides a stored title. */
+/** Provides a title carrying the stored field's declared integrity. */
 export const StoredTitleMessage = pattern(
-  (state: PatternState<MemberState & { title: string }>) =>
-    memberView(state.title, state),
+  (
+    state: PatternState<
+      MemberState & { title: Integrity<string, StoredTitleIntegrity> }
+    >,
+  ) => memberView(state.title, state),
 );
 
 /** Provides a title derived from stored fields. */
@@ -197,8 +211,13 @@ export const ComputedTitleMessage = pattern(
     memberView(state.prefix + state.subject, state),
 );
 
-/** Provides a title read through another instance's export. */
+/** Provides a title from another instance's policy-certified export. */
 export const BoundTitleMessage = pattern(
-  (state: PatternState<MemberState & { source: { title: string } }>) =>
-    memberView(state.source.title, state),
+  (
+    state: PatternState<
+      MemberState & {
+        source: { title: RequiresIntegrity<string, ReviewedTitleIntegrity> };
+      }
+    >,
+  ) => memberView(state.source.title, state),
 );
