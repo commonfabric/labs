@@ -1182,9 +1182,11 @@ manager records the room as an acceptance from the room itself would.
 A direct room goes in its `direct` under the room's creator, unless `direct`
 already holds a room with that creator, which stays; either way, the owner's
 later start of a chat with that creator finds the room `direct` holds rather
-than creating another. The acceptance writes nothing in the room's space: the
-room's sender put the owner's profile on the room's roster as they offered it,
-and a visit to the room lists the owner there if the roster misses them, as
+than creating another. The acceptance writes nothing in the room's space: a
+sender who offered the room through one of the owner's profiles put that
+profile on the room's roster as they offered it, and a visit to the room lists
+the owner there where the roster misses them, as one offered the room by
+principal alone is missed, as
 [joining a space the user visits](#joining-a-space-the-user-visits) says.
 `keepArchived` leaves the entry archived if the owner has archived it since the
 registration, so an acceptance the owner didn't make never lists a room they

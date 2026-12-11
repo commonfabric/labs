@@ -415,7 +415,10 @@ export interface ManagerActState {
   /** Offers a newly created room to the members a request named profiles of. */
   offerRooms: Stream<OfferRoomEvent>;
 
-  /** Adds this user's profile to the participants of a room they create. */
+  /**
+   * Adds a profile to a room's participants: this user's to a room they
+   * create, and a member's to a room offered to them by that profile.
+   */
   joinRooms: Stream<JoinRoomsEvent>;
 
   /** Lists a newly created room in the user's catalog. */

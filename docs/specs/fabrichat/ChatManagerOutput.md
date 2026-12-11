@@ -596,9 +596,9 @@ Records a room this user has been admitted to.
   sender's. For a direct room, it also records the entry in `direct`, unless
   `direct` already has an entry for `counterpart`, in which case that entry
   stays, as under [crossing creations](#crossing-creations). It writes
-  nothing in the room's space and needs no profile of this user's: the room's
-  sender, who offered it to this user by a profile, has put them on its
-  roster, and a host lists a user the roster misses when they open the room
+  nothing in the room's space and needs no profile of this user's: a sender
+  who offered the room to this user by a profile has put them on its roster,
+  and a host lists a user the roster misses when they open the room
   ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 - **Outcome:** `done` with the entry, or `refused` if the request names no
   room, or this user can't read the room, or a container's chat is named
