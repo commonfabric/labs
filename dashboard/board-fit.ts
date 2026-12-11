@@ -108,6 +108,22 @@ export function tileCopies(
   return copies;
 }
 
+/** The parts of the window's document element that fitting reads and sets. */
+export interface Room {
+  readonly clientWidth: number;
+  readonly clientHeight: number;
+  readonly scrollHeight: number;
+  scrollTop: number;
+  readonly style: { overflowY: string };
+}
+
+/** The parts of the page's body that fitting reads and sets. */
+export interface FittedPage {
+  readonly ownerDocument: { readonly documentElement: Room };
+  readonly style: { zoom: string };
+  getBoundingClientRect(): { readonly width: number; readonly height: number };
+}
+
 /**
  * Puts `grid` in the arrangement that shows `page` largest in its window, and
  * scales `page` to fit. This runs in the browser, when the page loads, when
@@ -115,8 +131,8 @@ export function tileCopies(
  * a tile is.
  */
 export function fitBoard(
-  page: HTMLElement,
-  grid: HTMLElement,
+  page: FittedPage,
+  grid: { readonly dataset: { arrangement?: string } },
   arrangements: number,
   minScale: number,
 ): void {
