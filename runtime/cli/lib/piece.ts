@@ -192,6 +192,7 @@ import {
   followPieceOnServer,
   instantiatePieceOnServer,
   type LifecycleClientConfig,
+  refuseUntakenRevisions,
   ServedLifecycleError,
   type ServedPieceScope,
   setPieceSourceOnServer,
@@ -2872,11 +2873,15 @@ export async function setPiecePattern(
  * `options.expectedPattern` or `options.expectedRevision` it also refuses a
  * piece off that pin, and with `options.revisionId` a piece whose source log
  * already holds that id, before either pin, as the update would; the update
- * checks all three again when it commits.
+ * checks all three again when it commits. On a serving deployment that takes
+ * neither revision option, either refuses as the update would, before the
+ * piece is read.
  *
  * @throws PieceSourceChangedError when the piece is off
  * `options.expectedPattern` or `options.expectedRevision`;
- * `PieceSourceRevisionExistsError` when its log holds `options.revisionId`.
+ * `PieceSourceRevisionExistsError` when its log holds `options.revisionId`;
+ * `ServedLifecycleError` (`revision-unsupported`) for either revision option
+ * on a serving deployment whose `setsrc` takes neither.
  */
 export async function checkPiecePattern(
   config: PieceConfig,
@@ -2893,6 +2898,18 @@ export async function checkPiecePattern(
     pieces,
     deps,
   );
+  if (
+    servesLifecycleVerbs(pieces) &&
+    (options.expectedRevision !== undefined || options.revisionId !== undefined)
+  ) {
+    // The update would refuse before sending; a check that passed here would
+    // promise an update this deployment cannot be sent.
+    await refuseUntakenRevisions(
+      lifecycleClient(pieces),
+      pieces.getSpace(),
+      "so the update would not be sent.",
+    );
+  }
   const program = await (deps.getPinnedProgramFromFile ??
     getPinnedProgramFromFile)(pieces, entry);
   const piece = await pieces.get(

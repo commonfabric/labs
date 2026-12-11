@@ -1865,7 +1865,8 @@ serving runtime checks them as this process does. A deployment whose memory
 server does not advertise `patternLifecycleRevisions` would drop both, so the
 command sends nothing to it, refuses as `revision-unsupported`, and ends with
 exit status 5, which no other `cf` refusal uses: every retry against that
-deployment is refused the same way.
+deployment is refused the same way. `--check` with either flag asks the
+deployment too, and refuses the same way before reading the piece.
 
 `--json` prints the receipt on stdout as JSON in place of the success line:
 `piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,

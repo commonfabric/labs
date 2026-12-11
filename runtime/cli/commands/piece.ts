@@ -6055,8 +6055,9 @@ export interface CheckPieceSourceCommandDependencies {
 }
 
 /**
- * Run the `piece setsrc --check` preflight. Applies nothing. A piece off the
- * `--expect` pin is refused with the exit status the update would end with.
+ * Run the `piece setsrc --check` preflight. Applies nothing. A piece off a
+ * pin, a held revision id, and a deployment that takes neither revision flag
+ * are refused with the exit status the update would end with.
  *
  * Deliberately parses the same options `setsrc` does, so the check is aimed at
  * the piece and entry the apply would have used — a preflight against a
@@ -6084,13 +6085,14 @@ export async function checkPieceSourceFromCommand(
       setsrcPins(options),
     );
   } catch (error) {
-    if (!(error instanceof PieceSourceChangedError)) throw error;
+    const refusal = setsrcRefusal(error);
+    if (refusal === undefined) throw error;
     // The refusal the update would give, with the update's exit status.
     (deps.exit?.printError ?? console.error)(
       `${mainPath} cannot replace the source for piece ${config.piece}: ` +
-        error.message,
+        refusal.message,
     );
-    return (deps.exit?.exit ?? Deno.exit)(PIN_REFUSED_EXIT_CODE);
+    return (deps.exit?.exit ?? Deno.exit)(refusal.exitCode);
   }
   if (!report.compatible) {
     // A refusal is a data condition — this source and this piece's stored

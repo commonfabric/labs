@@ -6253,6 +6253,84 @@ describe("cli piece parsing", () => {
     expect(setPatternOptions).toEqual({ repository, expectedPattern: pinned });
   });
 
+  it("checkPiecePattern() refuses `revision-unsupported` for a revision flag on a serving deployment that does not take them, before reading the piece", async () => {
+    const flags: Record<string, unknown> = {};
+    const read = new Error("read the piece");
+    const deps = {
+      loadPieces: () =>
+        Promise.resolve({
+          runtime: {
+            experimental: { serverExecution: true },
+            storageManager: {
+              serverFlags: () => Promise.resolve({ ...flags }),
+            },
+          },
+          getSpace: () => SPACE_DID,
+          get: () => Promise.reject(read),
+        } as any),
+      resolvePieceAddress: () => Promise.resolve(PIECE),
+      getPinnedProgramFromFile: () => Promise.resolve({} as any),
+    };
+    const check = (options: Parameters<typeof checkPiecePattern>[2]) =>
+      checkPiecePattern(
+        { apiUrl: API_URL, space: SPACE, identity: ID, piece: PIECE },
+        { mainPath: "/main.tsx" },
+        options,
+        deps,
+      ).then(() => undefined, (error) => error);
+
+    for (
+      const options of [{ expectedRevision: "revision-1" }, {
+        revisionId: "cfs-1",
+      }]
+    ) {
+      const refusal = await check(options);
+      expect(refusal).toBeInstanceOf(ServedLifecycleError);
+      expect(refusal.code).toBe("revision-unsupported");
+    }
+    // Without either flag, or with a deployment that takes them, the check
+    // goes on to read the piece.
+    expect(await check({})).toBe(read);
+    flags.patternLifecycleRevisions = true;
+    expect(await check({ revisionId: "cfs-1" })).toBe(read);
+  });
+
+  it("ends a `setsrc --check` refused `revision-unsupported` with the update's exit status for it", async () => {
+    const printed: string[] = [];
+    const codes: number[] = [];
+    class ExitSentinel extends Error {}
+
+    await expect(checkPieceSourceFromCommand(
+      {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: ID,
+        cell: PIECE,
+        revisionId: "cfs-1",
+      },
+      "/repo/pattern.tsx",
+      {
+        checkPiecePattern: () =>
+          Promise.reject(
+            new ServedLifecycleError("revision-unsupported", "Not sent."),
+          ),
+        exit: {
+          printError: (message: string) => printed.push(message),
+          exit: (code: number): never => {
+            codes.push(code);
+            throw new ExitSentinel();
+          },
+        },
+      },
+    )).rejects.toThrow(ExitSentinel);
+
+    expect(codes).toEqual([REVISION_UNSUPPORTED_EXIT_CODE]);
+    expect(printed).toEqual([
+      `/repo/pattern.tsx cannot replace the source for piece ${PIECE}: ` +
+      "Not sent.",
+    ]);
+  });
+
   it("resolves the piece and pinned program before checking compatibility", async () => {
     // The preflight has to reach the SAME piece the apply would, through the
     // same address resolution and the same pinned program — a check against a

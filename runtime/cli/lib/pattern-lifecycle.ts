@@ -221,17 +221,20 @@ async function refuseUntakenScope(
  * that carries a revision pin or a revision id to a deployment that does not
  * say its `setsrc` takes them: such a server reads past both, so the update
  * would land unpinned on the revision, under an id the caller did not choose.
+ * `setsrc --check` asks the same, so that it passes only an update the
+ * deployment would be sent; `consequence` ends the refusal's message.
  */
-async function refuseUntakenRevisions(
+export async function refuseUntakenRevisions(
   config: LifecycleClientConfig,
   space: MemorySpace,
+  consequence = "so the update was not sent.",
 ): Promise<void> {
   if (await config.takesRevisions?.(space) !== true) {
     throw new ServedLifecycleError(
       "revision-unsupported",
       "This deployment's `setsrc` takes neither a revision pin " +
-        "(--expect-revision) nor a revision id (--revision-id), so the " +
-        "update was not sent.",
+        "(--expect-revision) nor a revision id (--revision-id), " +
+        consequence,
     );
   }
 }
