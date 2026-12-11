@@ -644,6 +644,10 @@ describe("Phase 3 events-down (serving side)", () => {
   let servingRuntime: Runtime | undefined;
 
   let servingManager: GatedStorageManager | undefined;
+  /** Refuses, naming no operation, every batch it matches until a case
+   * disarms it: the wave isolates such a refusal, attempting part of the
+   * wave again, so a refusal of only the first attempt would let the write
+   * it targets commit on the next. */
   let rejectWaveCommitWhen: ((batch: WaveSpaceCommit) => boolean) | undefined;
   let rejectWaveCommitWith:
     | ((batch: WaveSpaceCommit) => WaveCommitRejection | undefined)
@@ -704,7 +708,6 @@ describe("Phase 3 events-down (serving side)", () => {
         return Promise.resolve({ error: typedRejection });
       }
       if (rejectWaveCommitWhen?.(batch) === true) {
-        rejectWaveCommitWhen = undefined;
         rejectedWaveCommits += 1;
         return Promise.resolve({
           error: {
@@ -6034,7 +6037,7 @@ describe("Phase 3 events-down (serving side)", () => {
         waveCycles,
         () => host!.stats().events.deliveryCheckpointWriteFailures >= 2,
       );
-      expect(rejectedWaveCommits).toBe(1);
+      expect(rejectedWaveCommits).toBeGreaterThan(0);
       rejectWaveCommitWhen = undefined;
       const wakeCheckpointRetry = async (suffix: string, value: number) => {
         const wake = clientRuntime.getCell<{ value: number }>(
@@ -6621,7 +6624,7 @@ describe("Phase 3 events-down (serving side)", () => {
         waveCycles,
         () => host!.stats().events.needsAttentionSealFailures === 2,
       );
-      expect(rejectedWaveCommits).toBe(1);
+      expect(rejectedWaveCommits).toBeGreaterThan(0);
       rejectWaveCommitWhen = undefined;
       const noticeWake = clientRuntime.getCell<{ value: number }>(
         space,

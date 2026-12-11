@@ -859,8 +859,19 @@ loop's duty).
   immediately, and so is an `UnencodableValueError`, the boundary codec's
   refusal of a value the handler wrote. For a refused wave, the engine
   attaches the failed operation index and the accumulator maps that operation
-  to its owning served event; an unattributed refusal remains an ordinary
-  requeue and cannot terminalize unrelated events in the same wave.
+  to its owning served event. A refusal that names no operation, an
+  untyped store failure or a foreign batch's refusal among them, never
+  terminalizes the events beside the one at fault: the wave withdraws the
+  later half of what it holds and commits the rest, halving again while
+  the store refuses, so the events not at fault commit or requeue
+  (serving-loop.md §3d). Only an event whose run the store refuses on
+  its own records a failure, a `commit-finalization` failure of class
+  `unknown`, which nothing shows is permanent: it takes the clean
+  reattempt and the input wakes above, holds the arrival barrier, and
+  seals its `needs-attention` notice once the failed-state budget is
+  spent. The notice is sealed only while the store holds the entry
+  without its consequence, which rides the home commit in the same
+  transaction, so the store itself shows that no consequence committed.
   Authorization or protocol-shaped failures without positive evidence,
   and ambiguous storage-time or transport outcomes, are not authorized
   for explicit replay.
