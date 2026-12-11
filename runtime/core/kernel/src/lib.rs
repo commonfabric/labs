@@ -4,17 +4,23 @@
 
 use serde::{Deserialize, Serialize};
 
-mod decisions;
-mod flows;
+pub mod clearance;
+pub mod decisions;
+pub mod dictionary;
+mod factored;
+pub mod flows;
 
+pub use clearance::Clearance;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
 };
+pub use dictionary::{KernelFault, LabelDictionary, LabelId, MemoPosition, PUBLIC};
+pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 
 /// Supported confidentiality atoms from the pinned specification.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
     User(String),
@@ -30,7 +36,7 @@ pub type Clause = Vec<Atom>;
 pub type Confidentiality = Vec<Clause>;
 
 /// Integrity witnesses supported by the current kernel.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntegrityAtom {
     PolicyCertified {
@@ -43,7 +49,7 @@ pub enum IntegrityAtom {
 }
 
 /// A confidentiality conjunction and a set of integrity witnesses.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Label {
     pub confidentiality: Confidentiality,
@@ -55,6 +61,9 @@ pub struct Principal<'a> {
     now: u64,
     facts: &'a [Atom],
 }
+
+#[cfg(test)]
+mod vectors;
 
 #[cfg(test)]
 mod tests {

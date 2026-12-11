@@ -1,0 +1,599 @@
+{
+  "labels": {
+    "public": {},
+    "alice": { "confidentiality": [[{ "user": "did:key:alice" }]] },
+    "bob": { "confidentiality": [[{ "user": "did:key:bob" }]] },
+    "display": {
+      "confidentiality": [[{ "displayable_to_user": "did:key:bob" }]]
+    },
+    "timedReaders": {
+      "confidentiality": [
+        [{ "user": "did:key:alice" }, { "user": "did:key:bob" }],
+        [{ "expires": 30 }]
+      ]
+    },
+    "timedReadersReordered": {
+      "confidentiality": [
+        [{ "expires": 30 }],
+        [
+          { "user": "did:key:bob" },
+          { "user": "did:key:alice" },
+          { "user": "did:key:alice" }
+        ],
+        [{ "user": "did:key:alice" }, { "user": "did:key:bob" }]
+      ]
+    },
+    "expiresEarlier": { "confidentiality": [[{ "expires": 20 }]] },
+    "ttl": { "confidentiality": [[{ "ttl": 30 }]] },
+    "nobody": { "confidentiality": [[]] },
+    "leftCertified": {
+      "confidentiality": [
+        [{ "user": "did:key:alice" }, { "user": "did:key:bob" }]
+      ],
+      "integrity": [
+        { "policy_certified": { "policy_id": "p1" } },
+        { "authored_by": { "sender": "did:key:alice", "message_id": "m1" } }
+      ]
+    },
+    "rightCertified": {
+      "confidentiality": [[{ "user": "did:key:bob" }]],
+      "integrity": [
+        { "authored_by": { "sender": "did:key:alice", "message_id": "m1" } },
+        { "policy_certified": { "policy_id": "p1" } },
+        { "policy_certified": { "policy_id": "p2" } }
+      ]
+    },
+    "joinedCertified": {
+      "confidentiality": [[{ "user": "did:key:bob" }]],
+      "integrity": [{ "policy_certified": { "policy_id": "p1" } }]
+    },
+    "selfJoined": {
+      "confidentiality": [
+        [{ "user": "did:key:alice" }, { "user": "did:key:bob" }]
+      ],
+      "integrity": [{ "policy_certified": { "policy_id": "p1" } }]
+    },
+    "absorbed": {
+      "confidentiality": [
+        [
+          { "user": "did:key:bob" },
+          { "user": "did:key:alice" },
+          { "user": "did:key:bob" }
+        ],
+        [{ "user": "did:key:bob" }],
+        [{ "user": "did:key:bob" }]
+      ],
+      "integrity": [
+        { "policy_certified": { "policy_id": "p1" } },
+        { "policy_certified": { "policy_id": "p1" } }
+      ]
+    },
+    "aliceAndBob": {
+      "confidentiality": [
+        [{ "user": "did:key:alice" }],
+        [{ "user": "did:key:bob" }]
+      ]
+    },
+    "mainUnit": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:alice" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ]
+        }
+      ]
+    },
+    "otherUnit": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:carol" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ]
+        }
+      ]
+    },
+    "bothUnits": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:alice" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ]
+        },
+        {
+          "defaultCeiling": [[{ "user": "did:key:carol" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ]
+        }
+      ]
+    },
+    "bothUnitsReordered": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:carol" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ]
+        },
+        {
+          "defaultCeiling": [
+            [{ "user": "did:key:alice" }, { "user": "did:key:alice" }]
+          ],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "expires": 30 }],
+            [{ "displayable_to_user": "did:key:bob" }]
+          ]
+        },
+        {
+          "defaultCeiling": [[{ "user": "did:key:alice" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ]
+        }
+      ]
+    },
+    "equivalentUnit": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:alice" }]],
+          "lowerCeiling": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ],
+          "releaseCondition": [[{ "user": "did:key:bob" }]]
+        }
+      ]
+    },
+    "flatUnit": {
+      "confidentiality": [
+        [{ "user": "did:key:alice" }, { "user": "did:key:bob" }],
+        [{ "user": "did:key:alice" }, { "displayable_to_user": "did:key:bob" }],
+        [{ "user": "did:key:alice" }, { "expires": 30 }]
+      ]
+    },
+    "unitWithPlain": {
+      "confidentiality": [[{ "user": "did:key:carol" }]],
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:alice" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 30 }]
+          ]
+        }
+      ]
+    },
+    "carol": { "confidentiality": [[{ "user": "did:key:carol" }]] },
+    "guardedPublic": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[]],
+          "lowerCeiling": [],
+          "releaseCondition": [[{ "user": "did:key:bob" }]]
+        }
+      ]
+    },
+    "alwaysPublicUnit": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [[{ "displayable_to_user": "did:key:bob" }]]
+        }
+      ]
+    }
+  },
+  "joins": [
+    {
+      "name": "joins distinct confidentiality clauses conjunctively",
+      "left": "alice",
+      "right": "bob",
+      "expected": "aliceAndBob"
+    },
+    {
+      "name": "keeps only shared hereditary witnesses",
+      "left": "leftCertified",
+      "right": "rightCertified",
+      "expected": "joinedCertified"
+    },
+    {
+      "name": "drops a shared authorship witness even with equal IDs",
+      "left": "leftCertified",
+      "right": "leftCertified",
+      "expected": "selfJoined"
+    },
+    {
+      "name": "drops a hereditary witness missing from one operand",
+      "left": "joinedCertified",
+      "right": "bob",
+      "expected": "bob"
+    },
+    {
+      "name": "keeps each exchange unit whole in a join",
+      "left": "mainUnit",
+      "right": "otherUnit",
+      "expected": "bothUnits"
+    },
+    {
+      "name": "joins a plain clause without distributing through an exchange unit",
+      "left": "mainUnit",
+      "right": "carol",
+      "expected": "unitWithPlain"
+    }
+  ],
+  "access": [
+    {
+      "name": "allows one named reader before expiry",
+      "label": "timedReaders",
+      "facts": [{ "user": "did:key:alice" }],
+      "now": 29,
+      "required": [],
+      "allowed": true
+    },
+    {
+      "name": "allows the other named reader at expiry",
+      "label": "timedReaders",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [],
+      "allowed": true
+    },
+    {
+      "name": "refuses the same reader after expiry",
+      "label": "timedReaders",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 31,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "refuses an unnamed reader at expiry",
+      "label": "timedReaders",
+      "facts": [{ "user": "did:key:carol" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "refuses a display fact for an ordinary reader clause",
+      "label": "bob",
+      "facts": [{ "displayable_to_user": "did:key:bob" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "refuses ordinary reader authority for a display clause",
+      "label": "display",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "accepts the named display fact",
+      "label": "display",
+      "facts": [{ "displayable_to_user": "did:key:bob" }],
+      "now": 30,
+      "required": [],
+      "allowed": true
+    },
+    {
+      "name": "refuses an empty clause",
+      "label": "nobody",
+      "facts": [{ "user": "did:key:alice" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "never satisfies unresolved TTL directly",
+      "label": "ttl",
+      "facts": [{ "ttl": 30 }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "uses event time instead of an expiry supplied in facts",
+      "label": "timedReaders",
+      "facts": [{ "user": "did:key:alice" }, { "expires": 30 }],
+      "now": 31,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "accepts every required witness when carried",
+      "label": "leftCertified",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [
+        { "policy_certified": { "policy_id": "p1" } },
+        { "authored_by": { "sender": "did:key:alice", "message_id": "m1" } }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "refuses a different policy ID at the same instant",
+      "label": "leftCertified",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [{ "policy_certified": { "policy_id": "p2" } }],
+      "allowed": false
+    },
+    {
+      "name": "refuses authorship for a different message",
+      "label": "leftCertified",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [
+        { "authored_by": { "sender": "did:key:alice", "message_id": "m2" } }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "refuses a floor when only one of two witnesses is carried",
+      "label": "joinedCertified",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [
+        { "policy_certified": { "policy_id": "p1" } },
+        { "authored_by": { "sender": "did:key:alice", "message_id": "m1" } }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "accepts the exchange default without release facts",
+      "label": "mainUnit",
+      "facts": [{ "user": "did:key:alice" }],
+      "now": 31,
+      "required": [],
+      "allowed": true
+    },
+    {
+      "name": "accepts the lower ceiling with the release condition",
+      "label": "mainUnit",
+      "facts": [
+        { "user": "did:key:bob" },
+        { "displayable_to_user": "did:key:bob" }
+      ],
+      "now": 30,
+      "required": [],
+      "allowed": true
+    },
+    {
+      "name": "refuses the lower ceiling without the release condition",
+      "label": "mainUnit",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "refuses a release condition without the lower ceiling",
+      "label": "mainUnit",
+      "facts": [{ "displayable_to_user": "did:key:bob" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "refuses the lower ceiling after the release expires",
+      "label": "mainUnit",
+      "facts": [
+        { "user": "did:key:bob" },
+        { "displayable_to_user": "did:key:bob" }
+      ],
+      "now": 31,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "requires an ordinary clause outside the exchange unit",
+      "label": "unitWithPlain",
+      "facts": [{ "user": "did:key:alice" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "requires each exchange unit",
+      "label": "bothUnits",
+      "facts": [{ "user": "did:key:alice" }],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "accepts a guarded public path with the condition",
+      "label": "guardedPublic",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [],
+      "allowed": true
+    },
+    {
+      "name": "refuses a guarded public path without the condition",
+      "label": "guardedPublic",
+      "facts": [],
+      "now": 30,
+      "required": [],
+      "allowed": false
+    },
+    {
+      "name": "accepts an unconditional default",
+      "label": "alwaysPublicUnit",
+      "facts": [],
+      "now": 30,
+      "required": [],
+      "allowed": true
+    },
+    {
+      "name": "matches authorship by sender when no message ID is required",
+      "label": "leftCertified",
+      "facts": [{ "user": "did:key:bob" }],
+      "now": 30,
+      "required": [{ "authored_by": { "sender": "did:key:alice" } }],
+      "allowed": true
+    }
+  ],
+  "canonical": [
+    {
+      "name": "canonicalizes alternative and clause order and repetitions",
+      "left": "timedReaders",
+      "right": "timedReadersReordered",
+      "sameId": true,
+      "equivalent": true
+    },
+    {
+      "name": "absorbs redundant resolved clauses and deduplicates witnesses",
+      "left": "joinedCertified",
+      "right": "absorbed",
+      "sameId": true,
+      "equivalent": true
+    },
+    {
+      "name": "canonicalizes exchange unit order and repetitions",
+      "left": "bothUnits",
+      "right": "bothUnitsReordered",
+      "sameId": true,
+      "equivalent": true
+    },
+    {
+      "name": "keeps different exchange units distinct",
+      "left": "mainUnit",
+      "right": "otherUnit",
+      "sameId": false,
+      "equivalent": false
+    },
+    {
+      "name": "keeps semantically equivalent exchange units distinct",
+      "left": "mainUnit",
+      "right": "equivalentUnit",
+      "sameId": false,
+      "equivalent": true
+    },
+    {
+      "name": "compares a factored label with its flat meaning",
+      "left": "mainUnit",
+      "right": "flatUnit",
+      "sameId": false,
+      "equivalent": true
+    },
+    {
+      "name": "compares an exchange unit with an unconditional default to public",
+      "left": "alwaysPublicUnit",
+      "right": "public",
+      "sameId": false,
+      "equivalent": true
+    },
+    {
+      "name": "compares a public lower ceiling restricted by a release condition",
+      "left": "guardedPublic",
+      "right": "bob",
+      "sameId": false,
+      "equivalent": true
+    },
+    {
+      "name": "keeps integrity witnesses distinct when confidentiality fits both ways",
+      "left": "joinedCertified",
+      "right": "bob",
+      "sameId": false,
+      "equivalent": false
+    }
+  ],
+  "policies": [
+    "public",
+    "alice",
+    "bob",
+    "timedReaders",
+    "mainUnit",
+    null,
+    "ttl"
+  ],
+  "flows": [
+    {
+      "name": "T-PLAN-19 refuses a public write influenced by confidential existence",
+      "source": { "join": [{ "join": [] }, { "declared": 1 }] },
+      "destination": { "declared": 0 },
+      "expected": "refused"
+    },
+    {
+      "name": "T-PLAN-19 allows a public-floor field with a matching write ceiling",
+      "source": { "declared": 1 },
+      "destination": { "join": [{ "declared": 0 }, { "declared": 1 }] },
+      "expected": "allowed"
+    },
+    {
+      "name": "T-PLAN-19 defers a caller-dependent write",
+      "source": { "join": [{ "declared": 1 }, { "context": 0 }] },
+      "destination": { "declared": 1 },
+      "expected": "notStatic"
+    },
+    {
+      "name": "keeps an empty join public",
+      "source": { "join": [] },
+      "destination": { "declared": 0 },
+      "expected": "allowed"
+    },
+    {
+      "name": "defers a timed destination",
+      "source": { "declared": 0 },
+      "destination": { "declared": 3 },
+      "expected": "notStatic"
+    },
+    {
+      "name": "defers a declared factored exchange",
+      "source": { "declared": 4 },
+      "destination": { "declared": 1 },
+      "expected": "notStatic"
+    },
+    {
+      "name": "defers an explicitly runtime-only policy",
+      "source": { "declared": 5 },
+      "destination": { "declared": 1 },
+      "expected": "notStatic"
+    },
+    {
+      "name": "defers a TTL declaration",
+      "source": { "declared": 6 },
+      "destination": { "declared": 1 },
+      "expected": "notStatic"
+    },
+    {
+      "name": "defers runtime existence and field labels",
+      "source": { "existence": 3 },
+      "destination": { "field": [3, 0] },
+      "expected": "notStatic"
+    },
+    {
+      "name": "reports an unknown source policy after a dynamic term",
+      "source": { "join": ["dynamic", { "declared": 99 }] },
+      "destination": { "declared": 1 },
+      "expected": 99
+    },
+    {
+      "name": "reports an unknown destination policy with a runtime source",
+      "source": { "param": 0 },
+      "destination": { "join": [{ "declared": 1 }, { "declared": 42 }] },
+      "expected": 42
+    }
+  ]
+}

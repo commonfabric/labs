@@ -1,6 +1,7 @@
 //! Classification of declared writes over the pinned confidentiality decision.
 
-use crate::{Atom, Label, can_write, join_labels};
+use crate::factored::needs_time;
+use crate::{FactoredLabel, Label, can_write, join_labels};
 
 /// The static subset of a policies section. Policies with requirements
 /// that need context, including write-side integrity floors, use Runtime.
@@ -8,6 +9,9 @@ use crate::{Atom, Label, can_write, join_labels};
 pub enum DeclaredPolicy<'a> {
     ConfidentialityOnly(&'a Label),
     Runtime,
+    /// An internable declaration. Exchange units and time-dependent terms
+    /// leave the decision to commit, as PLAN-78 requires.
+    FactoredConfidentialityOnly(&'a FactoredLabel),
 }
 
 /// A validated plan's label expressions. IDs are local to its policies section.
@@ -67,22 +71,17 @@ fn resolve(
         match expr {
             LabelExpr::Declared(id) => {
                 let policy = policies.get(*id as usize).ok_or(UnknownPolicy(*id))?;
-                match policy {
+                let declared = match policy {
                     DeclaredPolicy::ConfidentialityOnly(label) => {
-                        // PLAN-78 sends time-dependent flows to execution.
-                        if label
-                            .confidentiality
-                            .iter()
-                            .flatten()
-                            .any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
-                        {
-                            dynamic = true;
-                        }
-                        if !dynamic {
-                            labels.push(*label);
-                        }
+                        (!needs_time(&label.confidentiality)).then_some(*label)
                     }
-                    DeclaredPolicy::Runtime => dynamic = true,
+                    DeclaredPolicy::FactoredConfidentialityOnly(label) => label.static_label(),
+                    DeclaredPolicy::Runtime => None,
+                };
+                match declared {
+                    Some(label) if !dynamic => labels.push(label),
+                    None => dynamic = true,
+                    Some(_) => {}
                 }
             }
             LabelExpr::Join(terms) => pending.extend(terms.iter().rev()),
@@ -110,6 +109,7 @@ fn join(labels: &[&Label]) -> Label {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Atom;
 
     #[test]
     fn policy_checks_classify_declared_branch_and_call_dependent_writes() {
@@ -198,7 +198,7 @@ mod tests {
 mod vectors {
     use serde::Deserialize;
 
-    use crate::{Confidentiality, Label, can_write};
+    use crate::{Confidentiality, Label, LabelDictionary, can_write};
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -213,6 +213,7 @@ mod vectors {
     fn pinned_writer_fit_matches_the_shared_runner_vectors() {
         let cases: Vec<Case> =
             serde_json::from_str(include_str!("../test-vectors/writer-fit.json")).unwrap();
+        let mut dictionary = LabelDictionary::new();
         for case in cases {
             let source = Label {
                 confidentiality: case.source,
@@ -225,6 +226,14 @@ mod vectors {
             assert_eq!(
                 can_write(&source, &destination),
                 case.writer_fits,
+                "{}",
+                case.name
+            );
+            let source = dictionary.intern(source).unwrap();
+            let destination = dictionary.intern(destination).unwrap();
+            assert_eq!(
+                dictionary.can_write_ids(source, destination),
+                Ok(case.writer_fits),
                 "{}",
                 case.name
             );
