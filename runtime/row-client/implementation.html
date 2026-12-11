@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 44 · Live on Tailscale</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 45 · Live on Tailscale</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -517,7 +517,7 @@
             <dd>4 <small>/ 4</small></dd>
           </div>
           <div
-            class="host-count"><dt>Apps needing a named UI adapter</dt><dd>1 <small>/ 4</small></dd><span>FabriChat · target 0</span></div>
+            class="host-count"><dt>Apps needing a named UI adapter</dt><dd>0 <small>/ 4</small></dd><span>All four render authored screens</span></div>
           <div><dt>Plan packages demonstrated</dt><dd><b data-count="D">22</b> <small>/ <b data-count="total">111</b></small></dd><span><b data-count="P">80</b> partial · <b data-count="O">4</b> open</span></div>
           <div><dt>Packages at outside gates</dt><dd data-count="X">5</dd><a href="#milestones">See milestones</a></div>
         </dl>
@@ -525,7 +525,7 @@
       <section id="host-specialization">
         <h2>Remaining host code</h2>
         <p
-          class="section-note">Serving Build 44. <strong>All four apps have some custom code</strong> when older-store compatibility is included. FabriChat is the only current screen with a named presentation adapter.</p>
+          class="section-note">Serving Build 45. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The shared-room directory and workload-specific server services still contain app code.</p>
         <table class="host-table">
           <thead>
             <tr>
@@ -537,8 +537,8 @@
           <tbody>
             <tr>
               <th scope="row">FabriChat</th>
-              <td><strong>Named adapter.</strong> Transcript and thread row lists still use the adapter. The source now declares room headings, composer and reply context, reaction choices, counts and the viewer’s selection.</td>
-              <td>Validates the named presentation. Room membership and admission use a shared roster service. File transfer and scoped reply reads use declarations.</td>
+              <td><strong>Generic renderer.</strong> The pattern renders the transcript, threads and reactions. The browser shell still selects the shared-room directory and roster by workload name.</td>
+              <td>Checks retained display authority. Room membership and admission use a shared roster service. File transfer and scoped reply reads use declarations.</td>
             </tr>
             <tr>
               <th scope="row">Topics</th>
@@ -559,7 +559,7 @@
         </table>
         <details>
           <summary>How the adapter count is measured</summary>
-          <p>An app counts once when its serving template, browser and server verifier require a workload name for presentation. The browser loaded no named presentation module while opening the current Topics board and topic 2884. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/runtime/row-client/app.js#L1693">Browser dispatch</a> · <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/runtime/core/server/src/template.rs">Server verifier</a> · <a href="https://github.com/commonfabric/labs/tree/codex/10481-implementation/row-patterns/playable">Serving patterns</a></p>
+          <p>An app counts once when its serving template, browser and server verifier require a workload name for presentation. A fresh reader opened all four current screens without fetching the named presentation module. Old installed displays can still load it. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/runtime/row-client/app.js#L1693">Browser dispatch</a> · <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/runtime/core/server/src/template.rs">Server verifier</a> · <a href="https://github.com/commonfabric/labs/tree/codex/10481-implementation/row-patterns/playable">Serving patterns</a></p>
         </details>
       </section>
       <section id="performance">
@@ -576,14 +576,19 @@
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>Build 44 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
+        <p>Build 45 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
-        <h3>New in Build 44</h3>
+        <h3>New in Build 45</h3>
+        <ul>
+          <li><strong>Open a conversation and follow a thread.</strong> FabriChat’s source now selects the main transcript, the thread root, replies, reply counts and badge text. A shared-room browser test checked that a private reply stays in its thread and a cross-post appears once in each view. <a href="/default/fabrichat">Open FabriChat</a> · <a href="/source/fabrichat">Read its source</a>.</li>
+          <li><strong>Run more language features within the default download.</strong> Reusing the engine’s existing decimal formatter reduced the default Wasm from 248,901 to 247,737 compressed bytes. A comparison against JavaScript checked 131,081 numeric inputs.</li>
+        </ul>
+        <h3>Build 44</h3>
         <ul>
           <li><strong>Send different kinds of command to one verb.</strong> The Catalogue Commands fixture switches on an event’s tag. A recount carries a quantity and a relabel carries a memo. The runtime verifies the entire chosen variant before changing stock.</li>
           <li><strong>Clear one optional field.</strong> In Catalogue Notes, omitting a memo preserves the previous memo, explicit null resets it, and an empty string is a value. Zero and false also round-trip.</li>
@@ -632,7 +637,7 @@
           <li><strong>Destructure a verb input.</strong> Lunch Poll’s cast handler now names its option and color directly in the parameter and uses shorthand fields when it writes. Its compiled event instructions match the serving version exactly.</li>
           <li><strong>Render search hits.</strong> An installed Workshop template iterates over authorized typed hits, shows selected fields and opens a result by its declared item key. The browser test opened a result and navigated back. Topics now renders result cards in its pattern, retaining archived bylines, comment counts and dates.</li>
         </ul>
-        <p>Current work includes inserting multiple fresh rows from one event, compacting the default Wasm engine, and moving FabriChat’s transcript and thread lists into the pattern.</p>
+        <p>Current work includes inserting multiple fresh rows from one event, passing writable fields to child patterns, and replacing the Topics discussion service’s workload-specific code.</p>
       </section>
       <section id="try">
         <h2>Try it now</h2>
@@ -1053,6 +1058,7 @@
       <section id="decisions">
         <h2>Decisions &amp; substantial skips</h2>
         <ul>
+          <li><strong>Counted current presentation separately from the remaining host code.</strong> All four active descriptors now omit the named UI wrapper. The chat room directory, roster, native services and compatibility code still have retirement work. The browser and server columns above track them.</li>
           <li><strong>Kept ordinary find semantics.</strong> Historical duplicates are possible. A handler’s find returns the first visible row in normal relation order, whereas binding a reference by a unique number requires one match. We tested both with duplicate data.</li>
           <li><strong>Used row identity for statement removal.</strong> The compiled scoped statement array has one membership per created note. Shared and repeated placements still need the plan’s separate membership representation.</li>
           <li><strong>Retired the active Topics presentation wrapper.</strong> An installed catalog entry retains its verified origin when its template changes. Reopening the old display had incorrectly used the wrapper as evidence of that origin. The new Topics display uses generic reference controls. Discussion and backlink services and backward compatibility still live in the host.</li>

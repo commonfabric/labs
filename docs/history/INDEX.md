@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Four authored screens and a smaller default engine](development/2026-12-11-compiled-row-four-authored-screens.md) — 2026-12-11, Build 45 presentation retirement, numerical equivalence, remaining host services and release proof.
+
 - [Tagged commands, row selection and statement removal](development/2026-12-11-compiled-row-tagged-commands-and-row-selection.md) — 2026-12-11, Build 44 language checks, lookup cost, FabriChat host retirement and release evidence.
 
 - [Structured handler inputs, indexed uniqueness and authored Topics](development/2026-12-11-compiled-row-structured-inputs-and-authored-topics.md) — 2026-12-11, Build 43 installed behavior, scale measurements and browser adapter retirement.

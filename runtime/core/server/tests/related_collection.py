@@ -21,7 +21,7 @@ def notebook(directory):
     fixture = Path(__file__).parent / "fixtures/specimen-notebook.ts"
     source = fixture.read_text()
     source = source.replace("  type Verb,", "  UI,\n  type Verb,")
-    source = source.replace("  rowKey,", "  attachmentDirectoryAvailable,\n  groupedChoices,\n  hasProjectedKey,\n  relatedIsSelected,\n  rowKey,\n  scopeLabel,\n  selectedRelatedHasKey,\n  selectedRelatedRootKey,\n  selectedRelatedRootText,\n  template,\n  textExcerpt,\n  viewerCanWrite,\n  viewerIs,")
+    source = source.replace("  rowKey,", "  attachmentDirectoryAvailable,\n  groupedChoices,\n  hasProjectedKey,\n  principalBadge,\n  projectedKeyCount,\n  relatedIsSelected,\n  rowKey,\n  scopeLabel,\n  scopedRows,\n  selectedRelatedHasKey,\n  selectedRelatedRootKey,\n  selectedRelatedRootText,\n  template,\n  textExcerpt,\n  viewerCanWrite,\n  viewerIs,")
     source = source.replace("entries: { $key: string; label: string }[];", "entries: { $key: string; label: string; parent: string; issuer: Specimen[\"issuer\"] }[];")
     source = source.replace("    label: row.label,", "    label: row.label,\n    parent: row.parent,\n    issuer: row.issuer,")
     source = source.replace("  recordPhotographed: Verb<RecordSpecimen>;", "  recordPhotographed: Verb<Followup>;\n  [UI]: unknown;")
@@ -43,10 +43,15 @@ const recordPhotographed = handler<Followup, Notebook>(""")
       <p>{`Specimen ${"A💙Z".slice(1, -1)} · ${2}`}</p>
       <p>{textExcerpt("  💙  Δ  ", 3)}</p>
       <p>{textExcerpt("  💙  Δ  ζ  ", 3)}</p>
-      {view.entries.map((entry) => (
+      <p>{"Quartz count " + projectedKeyCount(view.entries, "$key", "missing")}</p>
+      {scopedRows(view.entries, "related", (row) => row.parent === selectedRelatedRootKey()).map((row) => (
+        <p key={row.$key}>{"Filtered record " + row.label}</p>
+      ))}
+      {scopedRows(view.entries, "view", (row) => row.parent === "").map((entry) => (
         <article key={entry.$key}>
           <button type="button" aria-expanded={relatedIsSelected(entry.$key)} data-related-select={entry.$key}>{entry.label}</button>
           <span>{viewerIs(entry.issuer) ? "Recorded by you" : "Recorded by another visitor"}</span>
+          <span data-test-badge="">{principalBadge(entry.issuer)}</span>
           {groupedChoices("entries", "parent", entry.$key, "label", ["Granite seam", "Unrelated inclusion"], "present", "related").map((choice) => (
             <p key={choice.$key}>{choice.value + " tally " + choice.count + (choice.mine ? " by me" : "")}</p>
           ))}
@@ -63,6 +68,17 @@ const recordPhotographed = handler<Followup, Notebook>(""")
     artifact["roomAdmission"] = "ownerSelectedRoster"
     artifact["attachmentView"] = {"relation":"specimens","source":"entries","output":"photographs"}
     return json.dumps(artifact)
+
+
+def checklist(directory):
+    source = ROOT / "row-patterns/samples/checklist.tsx"
+    fixture = directory / "scope-checklist.tsx"
+    text = source.read_text().replace("  compositeKey,", "  compositeKey,\n  firstProjectedBoolean,")
+    fixture.write_text(text.replace(
+        "<h2>Shared checklist</h2>",
+        '<h2>{firstProjectedBoolean(view.items, "done") ? "First checked" : "First open"}</h2>',
+    ))
+    return loader.compile_source(fixture, source.with_suffix(".lock.json"), "Scope checklist")
 
 
 def thread(port, actor, workload, relation, root, status=200, instance=None):
@@ -130,6 +146,8 @@ def check(binary):
                 else:
                     raise AssertionError("An unverified display derivation was accepted")
             owner, member, outside = (Actor(port) for _ in range(3))
+            assert loader.install(operator, "default", "scope-checklist", checklist(directory))["installed"]
+            owner.event("scope-checklist", "add", {"title": "Test first projection"})
             owner.event("field-specimens", "record", {"label": "Granite"})
             owner.event("field-specimens", "record", {"label": "Quartz"})
             granite, quartz = [row["$key"] for row in owner.view("field-specimens")["entries"]]

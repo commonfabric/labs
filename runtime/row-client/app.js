@@ -1462,7 +1462,10 @@ function render() {
       "#" + workload,
     );
   }
-  if (installed.descriptor.relatedCollection && !installed.presentation) {
+  if (
+    installed.descriptor.relatedCollection && !installed.presentation &&
+    !installed.descriptor.authoredRelatedPanel
+  ) {
     installed.renderRelatedCollection(content, related);
   }
   installed.renderFiles?.(

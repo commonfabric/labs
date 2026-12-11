@@ -131,6 +131,9 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     }
     if let Some(relation) = &program.related_collection {
         descriptor["relatedCollection"] = json!(relation);
+        if crate::template::uses_element_binding(&descriptor["template"], "data-related-panel") {
+            descriptor["authoredRelatedPanel"] = json!(true);
+        }
     }
     if let Some(style) = &program.presentation_style {
         descriptor["presentationStyle"] = json!(style);

@@ -11,18 +11,21 @@ import {
   attachmentDirectoryAvailable,
   compareRowKeys,
   compositeKey,
-  type FabriChatPresentation,
+  firstProjectedBoolean,
   groupedChoices,
   hasProjectedKey,
   type Integer,
   type LocalRelation,
   type LocalRowLink,
+  principalBadge,
+  projectedKeyCount,
   publicTextIndex,
   relatedIsSelected,
   requestId,
   require,
   rowEditing,
   rowKey,
+  scopedRows,
   scopeLabel,
   selectedRelatedHasKey,
   selectedRelatedRootKey,
@@ -302,8 +305,7 @@ export default pattern<Room, Output>((
   })),
   editMessage: editMessage({ messages, messageEdits }),
   [UI]: template(
-    "fabrichat",
-    (view: FabriChatPresentation, verbs: Verbs) => (
+    (view: Visible, verbs: Verbs) => (
       <section className="panel chat" data-related-collection="messages">
         <div className="chat-room-header">
           <h2>{scopeLabel("General", "Private room")}</h2>
@@ -314,179 +316,215 @@ export default pattern<Room, Output>((
             <div data-row-file-list="" />
           </details>
         )}
-        {view.hasMessages
+        {view.messages.some((row) =>
+            row.replyTo === ""
+              ? true
+              : hasProjectedKey(view.mainReplies, "$key", row.$key)
+          )
           ? (
             <div className="messages" aria-label="Conversation">
-              {view.threads.map((thread) => (
-                <article key={thread.$key} className="message chat-message">
-                  <div className="chat-message-row" data-message={thread.$key}>
-                    <span
-                      className="chat-author-badge"
-                      aria-hidden="true"
-                      data-own-message={viewerIs(thread.issuer)}
+              {scopedRows(view.messages, "view", (row) =>
+                row.replyTo === ""
+                  ? true
+                  : hasProjectedKey(view.mainReplies, "$key", row.$key)).map((
+                  thread,
+                ) => (
+                  <article key={thread.$key} className="message chat-message">
+                    <div
+                      className="chat-message-row"
+                      data-message={thread.$key}
                     >
-                      {viewerIs(thread.issuer) ? "Y" : thread.memberInitials}
-                    </span>
-                    <div>
-                      <span className="author">
-                        {viewerIs(thread.issuer) ? "You" : thread.memberLabel}
+                      <span
+                        className="chat-author-badge"
+                        aria-hidden="true"
+                        data-own-message={viewerIs(thread.issuer)}
+                      >
+                        {viewerIs(thread.issuer)
+                          ? "Y"
+                          : principalBadge(thread.issuer)}
                       </span>
-                      {rowEditing(thread.$key)
-                        ? (
-                          <form
-                            className="form chat-editor"
-                            data-editor-save={thread.$key}
-                            onSubmit={submit(verbs.editMessage, {
-                              messageId: thread.$key,
-                            })}
-                          >
-                            <label className="field">
-                              Edit message body<textarea
-                                name="text"
-                                value={thread.text}
-                                data-draft-key={"edit-" + thread.$key}
-                              />
-                            </label>
-                            <div className="actions">
-                              <button type="submit" className="primary">
-                                Save edit
-                              </button>
-                              <button
-                                type="button"
-                                data-editor-toggle={thread.$key}
-                              >
-                                Cancel edit
-                              </button>
+                      <div>
+                        <span className="author">
+                          {viewerIs(thread.issuer) ? "You" : ""}
+                        </span>
+                        {rowEditing(thread.$key)
+                          ? (
+                            <form
+                              className="form chat-editor"
+                              data-editor-save={thread.$key}
+                              onSubmit={submit(verbs.editMessage, {
+                                messageId: thread.$key,
+                              })}
+                            >
+                              <label className="field">
+                                Edit message body<textarea
+                                  name="text"
+                                  value={thread.text}
+                                  data-draft-key={"edit-" + thread.$key}
+                                />
+                              </label>
+                              <div className="actions">
+                                <button type="submit" className="primary">
+                                  Save edit
+                                </button>
+                                <button
+                                  type="button"
+                                  data-editor-toggle={thread.$key}
+                                >
+                                  Cancel edit
+                                </button>
+                              </div>
+                            </form>
+                          )
+                          : (
+                            <div>
+                              <p className="message-text">{thread.text}</p>
+                              {hasProjectedKey(
+                                view.messageEdits,
+                                "messageId",
+                                thread.$key,
+                              ) && <span className="meta">Edited</span>}
+                              {viewerCanWrite() && viewerIs(thread.issuer) && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  data-editor-toggle={thread.$key}
+                                >
+                                  Edit message
+                                </button>
+                              )}
                             </div>
-                          </form>
-                        )
-                        : (
-                          <div>
-                            <p className="message-text">{thread.text}</p>
-                            {hasProjectedKey(
-                              view.messageEdits,
-                              "messageId",
-                              thread.$key,
-                            ) && <span className="meta">Edited</span>}
-                            {viewerCanWrite() && viewerIs(thread.issuer) && (
-                              <button
-                                type="button"
-                                className="text-button"
-                                data-editor-toggle={thread.$key}
-                              >
-                                Edit message
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      <div
-                        className="chat-files"
-                        data-row-files={thread.$key}
-                        data-row-file-upload={rowEditing(thread.$key)}
-                      />
-                      <div className="chat-reactions">
-                        <details
-                          name="room-reaction-picker"
-                          data-mount-on-open=""
-                          data-writer-only=""
-                          className="chat-reaction-picker"
-                        >
-                          <summary
-                            className="text-button"
-                            aria-label="Add reaction"
+                          )}
+                        <div
+                          className="chat-files"
+                          data-row-files={thread.$key}
+                          data-row-file-upload={rowEditing(thread.$key)}
+                        />
+                        <div className="chat-reactions">
+                          <details
+                            name="room-reaction-picker"
+                            data-mount-on-open=""
+                            data-writer-only=""
+                            className="chat-reaction-picker"
                           >
-                            React
-                          </summary>
-                          <div className="chat-reactions">
-                            {groupedChoices(
-                              "reactions",
-                              "messageId",
-                              thread.$key,
-                              "emoji",
-                              ["👍", "❤️", "😂", "😮", "😢", "🎉"],
-                              "available",
-                              "view",
-                            ).map((reaction) => (
-                              <form
-                                key={reaction.$key}
-                                data-close-details-on-reset=""
-                                onSubmit={submit(verbs.setReaction, {
+                            <summary
+                              className="text-button"
+                              aria-label="Add reaction"
+                            >
+                              React
+                            </summary>
+                            <div className="chat-reactions">
+                              {groupedChoices(
+                                "reactions",
+                                "messageId",
+                                thread.$key,
+                                "emoji",
+                                ["👍", "❤️", "😂", "😮", "😢", "🎉"],
+                                "available",
+                                "view",
+                              ).map((reaction) => (
+                                <form
+                                  key={reaction.$key}
+                                  data-close-details-on-reset=""
+                                  onSubmit={submit(verbs.setReaction, {
+                                    messageId: reaction.group,
+                                    emoji: reaction.value,
+                                    present: true,
+                                  })}
+                                >
+                                  <button
+                                    type="submit"
+                                    className="chat-reaction"
+                                    aria-label={(reaction.mine
+                                      ? "Remove"
+                                      : "Add") +
+                                      " " +
+                                      reaction.value + " reaction" +
+                                      (reaction.count
+                                        ? ", " + reaction.count +
+                                          (reaction.count === 1
+                                            ? " reaction"
+                                            : " reactions")
+                                        : "")}
+                                  >
+                                    {reaction.count
+                                      ? reaction.value + " " + reaction.count
+                                      : reaction.value}
+                                  </button>
+                                </form>
+                              ))}
+                            </div>
+                          </details>
+                          {groupedChoices(
+                            "reactions",
+                            "messageId",
+                            thread.$key,
+                            "emoji",
+                            ["👍", "❤️", "😂", "😮", "😢", "🎉"],
+                            "present",
+                            "view",
+                          ).map((reaction) => (
+                            <button
+                              key={reaction.$key}
+                              type="button"
+                              className="chat-reaction"
+                              data-readonly="disabled"
+                              aria-label={(reaction.mine ? "Remove" : "Add") +
+                                " " +
+                                reaction.value + " reaction" + (reaction.count
+                                  ? ", " + reaction.count +
+                                    (reaction.count === 1
+                                      ? " reaction"
+                                      : " reactions")
+                                  : "")}
+                              aria-pressed={reaction.mine}
+                              onClick={() =>
+                                verbs.setReaction({
                                   messageId: reaction.group,
                                   emoji: reaction.value,
-                                  present: true,
+                                  present: !reaction.mine,
                                 })}
-                              >
-                                <button
-                                  type="submit"
-                                  className="chat-reaction"
-                                  aria-label={(reaction.mine
-                                    ? "Remove"
-                                    : "Add") +
-                                    " " +
-                                    reaction.value + " reaction" +
-                                    (reaction.count
-                                      ? ", " + reaction.count +
-                                        (reaction.count === 1
-                                          ? " reaction"
-                                          : " reactions")
-                                      : "")}
-                                >
-                                  {reaction.count
-                                    ? reaction.value + " " + reaction.count
-                                    : reaction.value}
-                                </button>
-                              </form>
-                            ))}
-                          </div>
-                        </details>
-                        {groupedChoices(
-                          "reactions",
-                          "messageId",
-                          thread.$key,
-                          "emoji",
-                          ["👍", "❤️", "😂", "😮", "😢", "🎉"],
-                          "present",
-                          "view",
-                        ).map((reaction) => (
-                          <button
-                            key={reaction.$key}
-                            type="button"
-                            className="chat-reaction"
-                            data-readonly="disabled"
-                            aria-label={(reaction.mine ? "Remove" : "Add") +
-                              " " +
-                              reaction.value + " reaction" + (reaction.count
-                                ? ", " + reaction.count +
-                                  (reaction.count === 1
-                                    ? " reaction"
-                                    : " reactions")
-                                : "")}
-                            aria-pressed={reaction.mine}
-                            onClick={() =>
-                              verbs.setReaction({
-                                messageId: reaction.group,
-                                emoji: reaction.value,
-                                present: !reaction.mine,
-                              })}
-                          >
-                            {reaction.count
-                              ? reaction.value + " " + reaction.count
-                              : reaction.value}
-                          </button>
-                        ))}
+                            >
+                              {reaction.count
+                                ? reaction.value + " " + reaction.count
+                                : reaction.value}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          className="text-button chat-reply-link"
+                          aria-expanded={relatedIsSelected(
+                            thread.replyTo ? thread.replyTo : thread.$key,
+                          )}
+                          data-related-select={thread.replyTo
+                            ? thread.replyTo
+                            : thread.$key}
+                        >
+                          {thread.replyTo ? "Open thread" : projectedKeyCount(
+                              view.messages,
+                              "replyTo",
+                              thread.$key,
+                            )
+                            ? projectedKeyCount(
+                              view.messages,
+                              "replyTo",
+                              thread.$key,
+                            ) +
+                              (projectedKeyCount(
+                                  view.messages,
+                                  "replyTo",
+                                  thread.$key,
+                                ) === 1
+                                ? " reply"
+                                : " replies")
+                            : "Reply"}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="text-button chat-reply-link"
-                        aria-expanded={relatedIsSelected(thread.rootKey)}
-                        data-related-select={thread.rootKey}
-                      >
-                        {thread.replyLabel}
-                      </button>
                     </div>
-                  </div>
-                </article>
-              ))}
+                  </article>
+                )
+                )}
             </div>
           )
           : <p className="empty chat-empty">No messages yet. Say hello!</p>}
@@ -498,9 +536,8 @@ export default pattern<Room, Output>((
           <div data-chat-compose-files="" />
           <button type="submit" className="primary">Send message</button>
         </form>
-        {view.threadPanel.map((thread) => (
+        {selectedRelatedRootKey() && (
           <section
-            key={thread.$key}
             className="thread chat-thread"
             aria-label="Message thread"
             data-related-panel=""
@@ -519,7 +556,11 @@ export default pattern<Room, Output>((
               {"Replying to: " +
                 textExcerpt(selectedRelatedRootText("messages", "text"), 180)}
             </p>
-            {thread.replies.map((reply) => (
+            {scopedRows(
+              view.messages,
+              "related",
+              (row) => row.replyTo === selectedRelatedRootKey(),
+            ).map((reply) => (
               <article
                 key={reply.$key}
                 className="chat-message-row chat-reply"
@@ -531,11 +572,11 @@ export default pattern<Room, Output>((
                   aria-hidden="true"
                   data-own-message={viewerIs(reply.issuer)}
                 >
-                  {viewerIs(reply.issuer) ? "Y" : reply.memberInitials}
+                  {viewerIs(reply.issuer) ? "Y" : principalBadge(reply.issuer)}
                 </span>
                 <div>
                   <span className="author">
-                    {viewerIs(reply.issuer) ? "You" : reply.memberLabel}
+                    {viewerIs(reply.issuer) ? "You" : ""}
                   </span>
                   {rowEditing(reply.$key)
                     ? (
@@ -681,9 +722,14 @@ export default pattern<Room, Output>((
               </article>
             ))}
             <cf-checkbox
-              checked={thread.alsoToMain}
+              checked={firstProjectedBoolean(view.replyPlacement, "alsoToMain")}
               oncf-change={() =>
-                verbs.setReplyPlacement({ alsoToMain: !thread.alsoToMain })}
+                verbs.setReplyPlacement({
+                  alsoToMain: !firstProjectedBoolean(
+                    view.replyPlacement,
+                    "alsoToMain",
+                  ),
+                })}
             >
               Also send to the conversation
             </cf-checkbox>
@@ -691,7 +737,10 @@ export default pattern<Room, Output>((
               className="form chat-thread-composer"
               onSubmit={submit(verbs.postReply, {
                 rootId: selectedRelatedRootKey(),
-                alsoToMain: thread.alsoToMain,
+                alsoToMain: firstProjectedBoolean(
+                  view.replyPlacement,
+                  "alsoToMain",
+                ),
               })}
             >
               <label className="field">
@@ -706,7 +755,7 @@ export default pattern<Room, Output>((
               <button type="submit" className="primary">Send reply</button>
             </form>
           </section>
-        ))}
+        )}
       </section>
     ),
   ),

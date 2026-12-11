@@ -49,6 +49,14 @@ async function session(browser, cookie) {
       assert.deepEqual(indexedReads, []);
       return;
     }
+    const scopedRowsPage = await archive.context().newPage();
+    await scopedRowsPage.goto(origin + "/default/scope-checklist");
+    await scopedRowsPage.getByRole("heading", { name: "First open" }).waitFor();
+    await scopedRowsPage.getByRole("button", { name: "Done", exact: true })
+      .click();
+    await scopedRowsPage.getByRole("heading", { name: "First checked" })
+      .waitFor();
+    await scopedRowsPage.close();
     await archive.goto(origin + "/default/field-specimens");
     await archive.getByText("Recorded by you", { exact: true }).first()
       .waitFor();
@@ -73,6 +81,11 @@ async function session(browser, cookie) {
     await archive.getByText("Writer mode", { exact: true }).waitFor();
     await archive.getByText("Quartz is visible", { exact: true }).waitFor();
     await archive.getByText("Specimen 💙 · 2", { exact: true }).waitFor();
+    await archive.getByText("Quartz count 0", { exact: true }).waitFor();
+    assert.match(
+      await archive.locator("[data-test-badge]").first().innerText(),
+      /^[A-Z0-9_-]{2}$/,
+    );
     await archive.getByText("💙 Δ", { exact: true }).waitFor();
     await archive.getByText("💙 …", { exact: true }).waitFor();
     const [readerContext, readOnly] = await session(browser, reader);
@@ -188,6 +201,12 @@ async function session(browser, cookie) {
     await ownerContext.close();
 
     const [memberContext, chat] = await session(browser, member);
+    const legacyPresentation = [];
+    chat.on("request", (req) => {
+      if (new URL(req.url()).pathname.endsWith("/render/presentation.js")) {
+        legacyPresentation.push(req.url());
+      }
+    });
     await chat.goto(origin + "/default/fabrichat/shared-" + room);
     await chat.getByRole("heading", { name: "Showcase", level: 2 }).waitFor();
     await chat.getByLabel("Message Showcase").waitFor();
@@ -274,6 +293,7 @@ async function session(browser, cookie) {
       data: { ...grant, action: "revoke" },
     });
     assert.ok(revoked.ok());
+    assert.deepEqual(legacyPresentation, []);
     await panel.waitFor({ state: "detached" });
   } finally {
     await browser.close();

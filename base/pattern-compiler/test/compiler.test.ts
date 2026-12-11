@@ -279,10 +279,21 @@ describe("compilePattern", () => {
     }
   });
 
+  function withChatAdapter(source: string): string {
+    const view = source.indexOf("  [UI]: template(");
+    assert(view > 0);
+    return 'import type { FabriChatPresentation } from "@commonfabric/pattern-language/prototype";\n' +
+      source.slice(0, view) +
+      '  [UI]: template("fabrichat", (view: FabriChatPresentation, verbs: Verbs) => <section />),\n}));\n';
+  }
+
   it("refuses a host adapter's incompatible backing projection", async () => {
     await withSource(
       (source) =>
-        source.replace("issuer: row.issuer,", "issuer: row.text,")
+        withChatAdapter(source).replace(
+          "issuer: row.issuer,",
+          "issuer: row.text,",
+        )
           .replace('issuer: Message["issuer"];', "issuer: string;"),
       (path) => {
         const result = compilePattern(path);
@@ -300,7 +311,7 @@ describe("compilePattern", () => {
   it("refuses malformed optional rows used by a host adapter", async () => {
     await withSource(
       (source) =>
-        source.replace(
+        withChatAdapter(source).replace(
           "mainReplies: { $key: string }[];",
           "mainReplies: string;",
         )

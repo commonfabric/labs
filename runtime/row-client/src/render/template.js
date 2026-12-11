@@ -83,8 +83,8 @@ const own = (scope, key) =>
 const civilFormats = new Map();
 const projectedKeys = new WeakMap();
 
-function hasProjectedKey(rows, field, key) {
-  if (!Array.isArray(rows) || typeof key !== "string") return false;
+function projectedKeyCount(rows, field, key) {
+  if (!Array.isArray(rows) || typeof key !== "string") return 0;
   let byField = projectedKeys.get(rows);
   if (!byField) {
     byField = new Map();
@@ -92,14 +92,20 @@ function hasProjectedKey(rows, field, key) {
   }
   let keys = byField.get(field);
   if (!keys) {
-    keys = new Set();
+    keys = new Map();
     for (const row of rows) {
       const value = own(row, field);
-      if (typeof value === "string") keys.add(value);
+      if (typeof value === "string") {
+        keys.set(value, (keys.get(value) ?? 0) + 1);
+      }
     }
     byField.set(field, keys);
   }
-  return keys.has(key);
+  return keys.get(key) ?? 0;
+}
+
+function hasProjectedKey(rows, field, key) {
+  return projectedKeyCount(rows, field, key) !== 0;
 }
 
 let timestampFormat;
@@ -233,6 +239,20 @@ function read(value, scope, candidate) {
         )
         : "";
     }
+    case "principalBadge": {
+      const principal = read(value.value, scope, candidate);
+      return typeof principal === "string"
+        ? principal.slice(-2).toUpperCase()
+        : "";
+    }
+    case "firstProjectedBoolean":
+      return own(read(value.rows, scope)?.[0], value.field) === true;
+    case "projectedKeyCount":
+      return projectedKeyCount(
+        read(value.rows, scope, candidate),
+        value.field,
+        read(value.key, scope, candidate),
+      );
     case "hasProjectedKey":
       return hasProjectedKey(
         read(value.rows, scope, candidate),
@@ -991,6 +1011,14 @@ function compileList(template) {
           controls.update(page, view.last, view.total, view.waiting);
         }
         rows = view.rows;
+      } else if (template.rows.op === "scopedRows") {
+        const spec = template.rows;
+        const source = spec.context === "view"
+          ? read(spec.rows, scope)
+          : own(scope[templatePresentation]?.relatedView, spec.rows.slot);
+        rows = Array.isArray(source)
+          ? source.filter((row) => read(spec.test, scope, row))
+          : [];
       } else if (template.rows.op === "groupedChoices") {
         rows = host.groupedChoices(
           template.rows,

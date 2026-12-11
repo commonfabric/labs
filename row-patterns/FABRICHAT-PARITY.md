@@ -92,9 +92,17 @@ rights or identity minting.
 
 ## Row display, history and windows
 
-The row fixture renders ordered strings and threads. Legacy replies, malformed
-persisted inputs, exact message links, display adapters, unread/topic activity
-or the room-window boundaries are not exercised.
+The authored compiled room renders ordered messages and the selected thread. It
+filters the existing admitted projections for main messages, replies and
+cross-posted replies and tallies the configured reactions from visible issuer
+rows. The selected thread uses the existing bound read with the current actor,
+room and root. Earlier descriptors that request the old presentation adapter
+still load it. The renderer displays the familiar principal badge and applies
+the existing ownership and room admission checks. Reviewed-action approvals
+remain pinned to their reviewed display and composer sites.
+
+Separate parity gaps include the original display adapters, unread/topic
+activity, exact message links, and the original room-window boundaries.
 
 - [activity.test.tsx](../patterns/system/fabrichat/activity.test.tsx)
 - [display.test.tsx](../patterns/system/fabrichat/display.test.tsx)

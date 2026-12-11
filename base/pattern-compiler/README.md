@@ -359,10 +359,13 @@ positions, the viewer's own mark, and conditional join controls.
 local links to General or personal rooms.
 [Topics](../../row-patterns/playable/topics.tsx) authors its board and selected
 item screens using checked public window, scalar, reference, and child bindings.
-[FabriChat](../../row-patterns/playable/fabrichat.tsx) uses a built-in
-presentation adapter for thread selection and drafts. The server restricts
-built-in adapters to the corresponding packaged patterns and retains the Topics
-adapter for older displays that declare it.
+[FabriChat](../../row-patterns/playable/fabrichat.tsx) authors its room,
+selected thread, reaction menus, and composer using the shared template
+renderer. `scopedRows` filters a checked keyed projection in the ordinary view
+or the currently admitted related view. `groupedChoices` tallies configured
+values from projected issuer rows. The browser exposes a count and the current
+viewer's membership in each group. The server restricts built-in presentation
+adapters to retained displays for their corresponding packaged patterns.
 
 ### Local effect fixture
 

@@ -1180,15 +1180,42 @@ impl<'a> Validator<'a> {
                     {
                         return self.value(&value["value"], depth + 1, row, matching);
                     }
-                    "hasProjectedKey"
-                        if !matching
-                            && only(object, &["op", "rows", "field", "key"])
+                    "principalBadge"
+                        if row
+                            && !matching
+                            && only(object, &["op", "value"])
+                            && slot(&value["value"]) == Some("issuer") =>
+                    {
+                        return self.value(&value["value"], depth + 1, true, false);
+                    }
+                    "firstProjectedBoolean"
+                        if !matching && only(object, &["op", "rows", "field"]) =>
+                    {
+                        let rows = &value["rows"];
+                        let collection = slot(rows)
+                            .or_else(|| rows["root"].as_str())
+                            .ok_or_else(invalid)?;
+                        let projection = &self.plan["view"][collection];
+                        let field = value["field"].as_str().ok_or_else(invalid)?;
+                        let table = projection["table"].as_str().ok_or_else(invalid)?;
+                        if projection["$"] != "rows"
+                            || self.plan["tables"][table]["fields"][field] != "boolean"
+                            || !projection["project"]
+                                .as_array()
+                                .is_some_and(|fields| fields.iter().any(|name| name == field))
+                        {
+                            return Err(invalid());
+                        }
+                        return self.value(rows, depth + 1, row, false);
+                    }
+                    "hasProjectedKey" | "projectedKeyCount"
+                        if only(object, &["op", "rows", "field", "key"])
                             && value["field"].as_str().is_some_and(safe_name)
                             && (slot(&value["rows"]).is_some()
                                 || value["rows"]["root"].is_string()) =>
                     {
                         self.value(&value["rows"], depth + 1, row, false)?;
-                        return self.value(&value["key"], depth + 1, row, false);
+                        return self.value(&value["key"], depth + 1, row, matching);
                     }
                     "sumRows" if !row && !matching && only(object, &["op", "array", "fields"]) => {
                         let fields = value["fields"].as_array().ok_or_else(invalid)?;
@@ -1512,6 +1539,32 @@ impl<'a> Validator<'a> {
         if let Some(rows) = object.get("rows") {
             if self.item_child_fields.is_some() {
                 return Err(invalid());
+            }
+            if rows["op"] == "scopedRows" {
+                let shape = rows.as_object().ok_or_else(invalid)?;
+                let collection = slot(&rows["rows"]).ok_or_else(invalid)?;
+                let projection = &self.plan["view"][collection];
+                if row
+                    || self.search_hit
+                    || self.record.is_some()
+                    || !only(object, &["rows", "key", "item"])
+                    || node["key"] != "$key"
+                    || !only(shape, &["op", "rows", "context", "test"])
+                    || !(rows["context"] == "view"
+                        || rows["context"] == "related"
+                            && related_collection(self.display)?.is_some())
+                    || projection["$"] != "rows"
+                    || !projection["project"]
+                        .as_array()
+                        .is_some_and(|fields| fields.iter().any(|field| field == "$key"))
+                {
+                    return Err(invalid());
+                }
+                self.value(&rows["test"], depth + 1, true, true)?;
+                let prior = self.root_collection.replace(collection);
+                let result = self.node(&node["item"], depth + 1, 1);
+                self.root_collection = prior;
+                return result;
             }
             if rows["op"] == "groupedChoices" {
                 if self.search_hit
@@ -2099,6 +2152,22 @@ pub(crate) fn item_children_spec(node: &Value) -> Option<&Value> {
             rows.or_else(|| node.values().find_map(item_children_spec))
         }
         _ => None,
+    }
+}
+
+pub(crate) fn uses_element_binding(node: &Value, attribute: &str) -> bool {
+    match node {
+        Value::Array(nodes) => nodes
+            .iter()
+            .any(|node| uses_element_binding(node, attribute)),
+        Value::Object(node) => {
+            node.get("attrs")
+                .is_some_and(|attrs| attrs.get(attribute).is_some())
+                || node
+                    .values()
+                    .any(|child| uses_element_binding(child, attribute))
+        }
+        _ => false,
     }
 }
 

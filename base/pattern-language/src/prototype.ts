@@ -140,6 +140,29 @@ export declare function groupedChoices(
   mine: boolean;
 }[];
 
+/** Filters a checked keyed collection in its ordinary or admitted related view. */
+export declare function scopedRows<Row extends { $key: string }>(
+  rows: readonly Row[],
+  context: "view" | "related",
+  include: (row: Row) => boolean,
+): readonly Row[];
+
+/** Counts matching text keys in a checked projected collection. */
+export declare function projectedKeyCount<Row extends object>(
+  rows: readonly Row[],
+  field: keyof Row & string,
+  key: string,
+): number;
+
+/** Reads the first boolean in a checked projected collection. */
+export declare function firstProjectedBoolean<Row extends object>(
+  rows: readonly Row[],
+  field: keyof Row & string,
+): boolean;
+
+/** Displays the same short principal suffix used in roster badges. */
+export declare function principalBadge(principal: Principal): string;
+
 /** Collapses whitespace and shortens projected text to 1–256 code points. */
 export declare function textExcerpt(text: string, limit: number): string;
 

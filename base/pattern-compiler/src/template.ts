@@ -25,7 +25,14 @@ type Value =
   | { op: "relatedRootText"; collection: string; field: string }
   | { op: "relatedHasKey"; collection: string; field: string; key: Value }
   | { op: "textExcerpt"; value: Value; limit: number }
-  | { op: "hasProjectedKey"; rows: Value; field: string; key: Value }
+  | {
+    op: "hasProjectedKey" | "projectedKeyCount";
+    rows: Value;
+    field: string;
+    key: Value;
+  }
+  | { op: "firstProjectedBoolean"; rows: Value; field: string }
+  | { op: "principalBadge"; value: Value }
   | {
     op:
       | "not"
@@ -75,7 +82,8 @@ export type TemplateNode =
       | { windowRows: true }
       | { referenceRows: "linked" | "choices" }
       | ItemChildren
-      | GroupedChoices;
+      | GroupedChoices
+      | ScopedRows;
     searchFields?: Record<string, SearchField>;
     parentField?: string;
     placementField?: string;
@@ -137,6 +145,12 @@ type ItemChildren = {
   sources: ItemChildSource[];
   pageSize: number;
   empty: string;
+};
+type ScopedRows = {
+  op: "scopedRows";
+  rows: Value;
+  context: "view" | "related";
+  test: Value;
 };
 type GroupedChoices = {
   op: "groupedChoices";
@@ -588,7 +602,35 @@ export function lowerTemplate(
         }
         return { op: "textExcerpt", value: scalar(first, scope), limit };
       }
-      if (intrinsic(expression.expression, "hasProjectedKey")) {
+      if (
+        intrinsic(expression.expression, "principalBadge") &&
+        args.length === 1 && !scope.record
+      ) {
+        const principal = scalar(first, scope);
+        if (
+          !principal || typeof principal !== "object" ||
+          !("slot" in principal) || principal.slot !== "issuer"
+        ) {
+          return refuse(
+            first,
+            "Display the suffix of the current row's projected principal",
+          );
+        }
+        return { op: "principalBadge", value: principal };
+      }
+      if (intrinsic(expression.expression, "firstProjectedBoolean")) {
+        const rows = args.length === 2 && scalar(first, scope);
+        if (
+          !rows || typeof rows !== "object" ||
+          !("slot" in rows || "root" in rows) ||
+          !ts.isStringLiteral(second)
+        ) return refuse(expression, "Read a projected boolean");
+        return { op: "firstProjectedBoolean", rows, field: second.text };
+      }
+      if (
+        intrinsic(expression.expression, "hasProjectedKey") ||
+        intrinsic(expression.expression, "projectedKeyCount")
+      ) {
         const rows = args.length === 3 && scalar(first, scope);
         if (
           !rows || typeof rows !== "object" ||
@@ -602,7 +644,9 @@ export function lowerTemplate(
           );
         }
         return {
-          op: "hasProjectedKey",
+          op: intrinsic(expression.expression, "projectedKeyCount")
+            ? "projectedKeyCount"
+            : "hasProjectedKey",
           rows,
           field: second.text,
           key: scalar(args[2], scope),
@@ -2243,6 +2287,46 @@ export function lowerTemplate(
           hole.expression.name.text === "map" && hole.arguments.length === 1
         ) {
           const list = hole.expression.expression;
+          const scoped =
+            ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
+              intrinsic(list.expression, "scopedRows")
+              ? list
+              : undefined;
+          let scopedRows: ScopedRows | undefined;
+          if (scoped) {
+            const [rows, context, callback] = scoped.arguments;
+            if (
+              scope.current !== model || scope.child ||
+              scoped.arguments.length !== 3 ||
+              !ts.isStringLiteral(context) ||
+              (context.text !== "view" && context.text !== "related") ||
+              !ts.isArrowFunction(callback) ||
+              callback.parameters.length !== 1 ||
+              !ts.isIdentifier(callback.parameters[0].name) ||
+              ts.isBlock(callback.body)
+            ) {
+              return refuse(
+                list,
+                "Filter a checked root row projection with one scalar predicate",
+              );
+            }
+            const projected = scalar(rows, scope);
+            if (
+              !projected || typeof projected !== "object" ||
+              !("slot" in projected)
+            ) {
+              return refuse(rows, "Choose a checked keyed root row projection");
+            }
+            scopedRows = {
+              op: "scopedRows",
+              rows: projected,
+              context: context.text,
+              test: scalar(callback.body, {
+                ...scope,
+                candidate: symbol(callback.parameters[0].name),
+              }),
+            };
+          }
           const grouped =
             ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
               intrinsic(list.expression, "groupedChoices")
@@ -2386,12 +2470,11 @@ export function lowerTemplate(
           ) {
             return refuse(list, "Bind rows and a literal public text field");
           }
-          const rows = searchHits || childrenWindow || grouped
-            ? undefined
-            : scalar(
+          const rows = scopedRows?.rows ??
+            (searchHits || childrenWindow || grouped ? undefined : scalar(
               ranked || text || nested ? list.arguments[0] : list,
               scope,
-            );
+            ));
           const collection = grouped
             ? "$groupedChoices"
             : childrenWindow
@@ -2482,7 +2565,7 @@ export function lowerTemplate(
             );
           }
           children.push({
-            rows: grouped ?? childrenWindow ??
+            rows: scopedRows ?? grouped ?? childrenWindow ??
               (searchHits
                 ? references
                   ? {

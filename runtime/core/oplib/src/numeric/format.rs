@@ -11,29 +11,32 @@ pub fn to_decimal(value: f64, fuel: &mut Fuel) -> Result<Text, Fault> {
     if value == 0.0 {
         return Ok(Text::from("0"));
     }
-    // A binary64 shortest candidate has at most 17 significant digits. Rust's
-    // formatter rounds midpoint candidates up, while ECMAScript picks even.
-    let candidate = format!("{:e}", value.abs());
+    // The JSON number formatter selects the nearest shortest round-tripping
+    // decimal, breaking ties toward an even coefficient. Expand its digits
+    // with ECMAScript's thresholds and exponent spelling.
+    let candidate = serde_json::Number::from_f64(value.abs())
+        .expect("finite nonzero binary64")
+        .to_string();
     let (digits, exponent) = candidate
         .split_once('e')
-        .expect("binary64 decimal exponent");
-    let exponent: i32 = exponent.parse().expect("binary64 decimal exponent");
+        .map_or((candidate.as_str(), 0), |(digits, exponent)| {
+            (digits, exponent.parse().expect("decimal exponent"))
+        });
     let mut coefficient = 0u64;
-    let mut length = 0;
-    for digit in digits.bytes().filter(u8::is_ascii_digit) {
-        coefficient = coefficient * 10 + u64::from(digit - b'0');
-        length += 1;
-    }
-    let mut power = exponent + 1 - length;
-    if coefficient > 1
-        && !coefficient.is_multiple_of(2)
-        && is_lower_midpoint(value, coefficient, power)
-    {
-        coefficient -= 1;
-        while coefficient.is_multiple_of(10) {
-            coefficient /= 10;
-            power += 1;
+    let mut fractional = 0;
+    let mut past_point = false;
+    for digit in digits.bytes() {
+        if digit == b'.' {
+            past_point = true;
+        } else {
+            coefficient = coefficient * 10 + u64::from(digit - b'0');
+            fractional += i32::from(past_point);
         }
+    }
+    let mut power = exponent - fractional;
+    while coefficient.is_multiple_of(10) {
+        coefficient /= 10;
+        power += 1;
     }
     let digits = coefficient.to_string();
     let point = i32::try_from(digits.len()).expect("short decimal") + power;
@@ -213,26 +216,6 @@ fn binary(value: f64) -> (u64, i32) {
         (fraction, -1074)
     } else {
         (fraction | (1 << 52), exponent - 1075)
-    }
-}
-
-// Compare the exact binary value to (coefficient - 1/2) × 10^power
-// independently of floating-point rounding. Strip powers of two first.
-fn is_lower_midpoint(value: f64, coefficient: u64, power: i32) -> bool {
-    let (significand, exponent) = binary(value);
-    let zeros = significand.trailing_zeros();
-    if exponent + zeros as i32 != power - 1 {
-        return false;
-    }
-    let odd = u128::from(significand >> zeros);
-    let midpoint = u128::from(2 * coefficient - 1);
-    let Some(five) = 5u128.checked_pow(power.unsigned_abs()) else {
-        return false;
-    };
-    if power >= 0 {
-        midpoint.checked_mul(five) == Some(odd)
-    } else {
-        odd.checked_mul(five) == Some(midpoint)
     }
 }
 
