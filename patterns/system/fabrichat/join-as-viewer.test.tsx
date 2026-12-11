@@ -120,14 +120,15 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
       { action: action(() => room.joinAsViewer.send()) },
       {
         assertion: assert(() =>
-          room.roster?.length === 1 && equals(room.roster[0], profile)
+          room.participants?.length === 1 &&
+          equals(room.participants[0], profile)
         ),
       },
       { label: "alice-joined" },
       { await: "dave-sent" },
       // Dave's send lists his profile, and makes him no member: the members
       // are Alice and Bob, each with their own one profile.
-      { assertion: assert(() => room.roster?.length === 3) },
+      { assertion: assert(() => room.participants?.length === 3) },
       {
         assertion: assert(() =>
           room.members?.length === 2 &&
@@ -173,14 +174,14 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           const own = memberOf(room.members, setup.bobDid.get())?.profiles ??
             [];
           return own.length === 1 && equals(own[0], profile) &&
-            room.roster?.length === 2;
+            room.participants?.length === 2;
         }),
       },
       // Sending again lists nothing more.
       { action: join },
       {
         assertion: assert(() =>
-          room.roster?.length === 2 &&
+          room.participants?.length === 2 &&
           memberOf(room.members, setup.bobDid.get())?.profiles.length === 1
         ),
       },

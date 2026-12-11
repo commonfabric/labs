@@ -253,10 +253,10 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
             authorOf(setup.records.messages, "Hello from Alice at work"),
             authorOf(setup.records.messages, "Hello from Bob"),
           ];
-          return room.participants.length === 3 &&
+          return (room.participants ?? []).length === 3 &&
             authors.every((author) =>
               author !== undefined &&
-              !room.participants.some((participant) =>
+              !(room.participants ?? []).some((participant) =>
                 equals(participant, author)
               )
             );
@@ -299,7 +299,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           const own = memberOf(room.members, setup.aliceDid.get())?.profiles ??
             [];
           return own.length === 1 &&
-            equals(own[0], room.participants[0]) &&
+            equals(own[0], (room.participants ?? [])[0]) &&
             memberOf(room.members, setup.bobDid.get())?.profiles.length ===
               0 &&
             memberOf(room.members, setup.carolDid.get())?.profiles.length ===

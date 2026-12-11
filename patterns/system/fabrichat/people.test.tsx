@@ -333,7 +333,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       { action: action_hold },
       {
         assertion: assert(() => {
-          const roster = held.key("room").get()?.get()?.roster ?? [];
+          const roster = held.key("room").get()?.get()?.participants ?? [];
           return roster.length === 2 &&
             roster.some((known) => equals(known, aliceProfile)) &&
             roster.some((known) => equals(known, profile));

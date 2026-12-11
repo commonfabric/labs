@@ -49,26 +49,26 @@ export default pattern(() => {
       { action: addBareFirst },
       {
         assertion: assert(() =>
-          empty.participants.length === 1 &&
-          empty.participants[0].equals(bare)
+          (empty.participants ?? []).length === 1 &&
+          (empty.participants ?? [])[0].equals(bare)
         ),
       },
       { action: joinEmpty },
       {
         assertion: assert(() =>
-          empty.participants.length === 2 &&
-          empty.participants[1].equals(member)
+          (empty.participants ?? []).length === 2 &&
+          (empty.participants ?? [])[1].equals(member)
         ),
       },
       { action: addBareFirst },
-      { assertion: assert(() => empty.participants.length === 2) },
+      { assertion: assert(() => (empty.participants ?? []).length === 2) },
       { action: joinListed },
       { action: addBareLater },
       {
         assertion: assert(() =>
-          listed.participants.length === 2 &&
-          listed.participants[0].equals(member) &&
-          listed.participants[1].equals(bare)
+          (listed.participants ?? []).length === 2 &&
+          (listed.participants ?? [])[0].equals(member) &&
+          (listed.participants ?? [])[1].equals(bare)
         ),
       },
     ],
