@@ -1516,3 +1516,65 @@ Where this departs from the pinned text, which predates the ruling:
   It is stored nowhere here, so it grants nothing.
 - The address a model asks for is itself a channel out of the run, as it is
   for every `web_fetch`; specs#120 records it as an open problem (§14.3.11).
+
+## 15. Which positions a write attempts (§8.10.2.1)
+
+§8.10.2.1: "Output assertions for write behavior MUST be checked against
+attempted writes", "Effective-write information MAY be used for
+transport/replication behavior, but MUST NOT weaken write-side policy
+checks", and "A no-op attempted write (attempted but value unchanged) still
+participates in write-side verification." Which schema entries a commit
+holds a document to is decided per entry by `ifcEntryAppliesToAttemptedWrite`
+in `cfc/prepare.ts`: for writer claims, UI contracts, input requirements,
+current-principal claims, copy and projection claims, the labels it
+persists, and the value stamps it lands. A write-side integrity floor is
+decided by what the transaction wrote, and does not call it.
+
+**What the runtime does.**
+
+- An attempt a writer marks with a read of the address it writes
+  (`Cell.set()`, `Cell.update()`, a policy application) attempts the
+  position at that address, whatever it holds, and every position beneath
+  the address that holds a value before the transaction or after it,
+  whether or not the transaction changes it: at a concrete path through the
+  reactivity log's attempted writes, and above the members of a list or the
+  entries of a record through `attemptEngagesPosition`. A position beneath
+  the address that holds nothing on both sides is not attempted.
+- An append (`Cell.push()`, `pushAll()`, `addUnique()`) attempts the members
+  it adds, at the positions the runtime chooses, and no member the list
+  already holds; its read of the list marks no attempt
+  ([`cfc-write-destination-reads.md`](cfc-write-destination-reads.md), "An
+  append's read of its array"). Its writes in the write log are the new
+  members and the list's `length`, so this follows §8.10.2.1's definition of
+  an attempted write.
+- A write the storage layer applies with no attempt marked, which is the
+  runtime's own raw write (`Cell.setRaw()`, a transaction's direct write):
+  at, above or beneath a concrete path it attempts the path where the path
+  holds a value on either side; above the members of a list or the entries
+  of a record it attempts only the members it changes, adds or removes
+  (`somePositionChanged`); and a raw write of the value an address already
+  holds, which the storage transaction drops before its write log, attempts
+  nothing.
+- A setup's re-staging of the argument slots the runtime records as carried
+  over from the stored argument (the replayed-setup restatement of
+  [specs#67](https://github.com/commonfabric/specs/pull/67)) is held at the
+  members of such a slot as the runtime's raw write is, only where it
+  changes them, though the setup writes the argument through `Cell.set()`.
+  At a concrete path it is held as any marked attempt is, and the replay
+  waiver decides it. So a release that appends a writer to the policy of
+  list members it restates is adopted, where one that appends a writer to
+  the policy of a concrete slot it restates is not. This runs ahead of
+  [specs#67](https://github.com/commonfabric/specs/pull/67) at the strict
+  default, with no default-off dial: the pinned §8.15.4 permits a
+  restatement only where the complete stored label envelope is unchanged,
+  which a release that appends a writer changes. Its deciding site in
+  `ifcEntryAppliesToAttemptedWrite` carries no `SPEC-PENDING` marker of its
+  own, since the budget of forty is taken; its comment names specs#67, and
+  `cfc-spec-correspondence.md`, "What checks what", records the gap.
+
+**Non-conformance, under-taint.** The third and fourth points are
+effective-write information deciding a write-side check. A raw write that restates list
+members or record entries beside a change elsewhere, or restates a value
+whole, is not held to the restated positions' requirements, though no
+protected value changes by such a write. The specification has no sentence
+that exempts a runtime's own writes, and no ruling has been asked for.

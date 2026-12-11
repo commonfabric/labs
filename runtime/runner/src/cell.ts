@@ -3533,11 +3533,6 @@ export class CellImpl<T extends FabricValue>
         markIfcCrossings: true,
       },
     );
-    recordRelevantSchemaWritePolicyInput(
-      this.#tx,
-      resolvedLink,
-      resolvedLink.schema ?? this.schema,
-    );
     // The append's destination snapshot supplies storage positions without
     // exposing content or length to the caller. It joins neither observed
     // labels nor conflict preconditions; explicit handler reads retain both.
@@ -3545,6 +3540,16 @@ export class CellImpl<T extends FabricValue>
       meta: Object.freeze({ ...mergeableOpRead, ...writeDestinationRead }),
     });
     const cause = this.#frame?.cause;
+    // The schema's write policy governs what the append writes. Appending
+    // nothing to a stored array writes nothing and attempts nothing, so it
+    // records no policy either.
+    if (!Array.isArray(currentValue) || values.length > 0) {
+      recordRelevantSchemaWritePolicyInput(
+        this.#tx,
+        resolvedLink,
+        resolvedLink.schema ?? this.schema,
+      );
+    }
 
     if (Array.isArray(currentValue)) {
       // The anchor id source makes sure each pushed object gets its own doc,
@@ -3633,11 +3638,15 @@ export class CellImpl<T extends FabricValue>
         markIfcCrossings: true,
       },
     );
-    recordRelevantSchemaWritePolicyInput(
-      this.#tx,
-      resolvedLink,
-      resolvedLink.schema ?? this.schema,
-    );
+    // The schema's write policy governs what the add writes, so it is recorded
+    // once the add is sure to write: where it creates the array, or appends a
+    // candidate the array does not hold.
+    const recordWritePolicy = () =>
+      recordRelevantSchemaWritePolicyInput(
+        this.#tx!,
+        resolvedLink,
+        resolvedLink.schema ?? this.schema,
+      );
     // The destination snapshot decides only whether each candidate is
     // appended, and where, as `push()`'s does: what is written is the
     // caller's candidates, and nothing returns to the caller. So it joins
@@ -3658,6 +3667,7 @@ export class CellImpl<T extends FabricValue>
         );
       }
 
+      recordWritePolicy();
       diffAndUpdate(this.#runtime, this.#tx, resolvedLink, [], cause);
       const resolvedSchema = resolveSchema(this.schema);
       // Annotated for the same reason as in `pushAll()`:
@@ -3728,6 +3738,7 @@ export class CellImpl<T extends FabricValue>
     // The anchor id source makes sure each added object gets its own doc,
     // its id drawn from the frame this cell was made in (`frameAnchorIds()`).
     if (stored) {
+      recordWritePolicy();
       diffAndAppend(
         this.#runtime,
         this.#tx,

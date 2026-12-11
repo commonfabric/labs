@@ -95,6 +95,7 @@ import type {
   URI,
   WriteError,
   WriterError,
+  WrittenDocument,
 } from "./interface.ts";
 import { createReadOnlyTransactionError } from "./interface.ts";
 import {
@@ -2284,6 +2285,19 @@ export class V2StorageTransaction implements IStorageTransaction {
       return;
     }
     yield* entry.writeDetails.values();
+  }
+
+  getWrittenDocument(target: {
+    space: MemorySpace;
+    id: URI;
+    scope?: CellScope;
+  }): WrittenDocument | undefined {
+    const branch = this.#branches.get(target.space);
+    const entry = branch?.docs.get(this.#docKey(target));
+    if (!entry || !isWritableDocument(entry)) {
+      return undefined;
+    }
+    return { before: entry.initial.value, after: entry.current.value };
   }
 
   *getReadDetails(space: MemorySpace): Iterable<TransactionReadDetail> {
