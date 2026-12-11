@@ -25,10 +25,12 @@
  * someone from the room's own rendering, and the manager never changes it.
  *
  * The room keeps its space's participants itself, and the manager adds its
- * user to them when it creates, accepts, or joins a room. A room's roster, as
- * the manager reads it, is what the room's `participants` links to: the roster
- * the room stores, or, for a room that isn't its space's root, the one that
- * root stores.
+ * user to them when it creates a room. Accepting or joining a room lists it
+ * and writes nothing in its space: whoever offers someone a room lists them on
+ * its roster, and a host lists a user missing from it when they open the
+ * room. A room's roster, as the manager reads it, is what the room's
+ * `participants` links to: the roster the room stores, or, for a room that
+ * isn't its space's root, the one that root stores.
  *
  * A new room is offered to each other member whose profile the request names,
  * through each share inbox their profiles point at, once per inbox, in the
@@ -388,8 +390,8 @@ export interface ManagerActState {
 
   /**
    * The profile of the session acting, which holds no value until it
-   * resolves: a start needs one, and the user joins a room they create or
-   * accept as it. An act reads no more of it than a room does: the profile's
+   * resolves: a start needs one, and the user joins a room they create as
+   * it. An act reads no more of it than a room does: the profile's
    * inbox pointer can carry its inbox's label, which a start's writes into a
    * new room's space would then be held to.
    */
@@ -413,7 +415,7 @@ export interface ManagerActState {
   /** Offers a newly created room to the members a request named profiles of. */
   offerRooms: Stream<OfferRoomEvent>;
 
-  /** Adds this user's profile to a room's participants. */
+  /** Adds this user's profile to the participants of a room they create. */
   joinRooms: Stream<JoinRoomsEvent>;
 
   /** Lists a newly created room in the user's catalog. */
@@ -1096,18 +1098,18 @@ function joinStreamOf(room: Cell<ChatRoomLink>): unknown {
 /**
  * Adds the event's profile to the room's participants, through the room's own
  * `addParticipant`, the one writer its roster admits, so that whoever creates
- * or accepts a room, and each member it is offered to by a profile, is listed
- * in it without a step of their own. It runs as an event of its own, queued by the one that
- * creates, accepts, or offers the room, so that the room's streams exist when
+ * a room, and each member it is offered to by a profile, is listed in it
+ * without a step of their own. It runs as an event of its own, queued by the
+ * act that creates or offers the room, so that the room's streams exist when
  * it sends. A profile that hasn't resolved is added to nothing.
  */
 const joinRooms = handler<JoinRoomsEvent, Record<PropertyKey, never>>(
   (event) => {
-    // TODO(roster-stopgap): A stop-gap. A member named by principal alone,
-    // whose manager neither created nor accepted the room, is never sent here,
-    // so isn't on the room's roster, and isn't among its participants until
-    // they send the room's `joinAsViewer`. Add each member once their manager
-    // lists the room without a step of their own.
+    // TODO(roster-stopgap): A stop-gap. A member offered the room by no
+    // profile, such as one named by principal alone, is never sent here, so
+    // isn't on the room's roster until a host lists them as they open the
+    // room. Add each member once their manager lists the room without a step
+    // of their own.
     const profile = event?.profile?.resolveAsCell();
     if (profile === undefined || profile.get() === undefined) return;
     joinStreamOf(event.room).key("addParticipant").send({ profile });
@@ -2070,13 +2072,6 @@ const performManagerAct = (
       });
     }
   }
-  // A user whose profile hasn't resolved is listed without joining the
-  // room's participants, which `joinRooms` leaves as they are: an acceptance
-  // the host makes on their behalf can come before the profile resolves, and
-  // the room's sender has joined them to it already.
-  if (state.myProfile !== undefined) {
-    state.joinRooms.send({ room, profile: state.myProfile });
-  }
   dropJoinedNotices(state, room);
   // A held direct room whose space is deleted does not keep a received one
   // out, as it does not for `openDirect`: the first replacement offered to
@@ -2107,10 +2102,9 @@ export const commitStart = handler<ManagerStreamEvent, ManagerActState>(
  * Performs one of the manager's other acts: offering a room to a member added
  * to it, accepting a room, joining one, forgetting one, or reporting a notice
  * delivered. None of them needs a gesture. Each changes only this user's own
- * manager, except that accepting or joining a room also adds this user to its
- * participants, when their profile has resolved, which anyone in its space may
- * do; and that offering one tells someone of a room this user may add people
- * to, which the add that admitted them was the gesture for.
+ * manager, except that offering one tells the member of a room this user may
+ * add people to, and adds them to its participants by a profile found for
+ * them, which the add that admitted them was the gesture for.
  */
 export const commitManager = handler<ManagerStreamEvent, ManagerActState>(
   (event, state) => performManagerAct(event, state),

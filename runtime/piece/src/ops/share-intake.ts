@@ -3,10 +3,12 @@
  * holds and retains, vets each one as the owner, and registers each offer that
  * passes in Home's shared-space catalog through Home's `registerSharedSpace`
  * stream, then has Home's chat manager accept each room it newly registers.
- * A notice that a room the catalog lists changed has the chat manager read the
- * room's title again. Vetting reads the offered space's access list, the kind
- * it declares, and its root, which a Home handler cannot do;
- * `docs/features/private-inbox.md` describes the whole arrangement.
+ * Neither writes in the offered space: the offer's sender lists the owner on
+ * its roster as they make the offer, and a visit to the space lists an owner
+ * the roster misses. A notice that a room the catalog lists changed has the
+ * chat manager read the room's title again. Vetting reads the offered space's
+ * access list, the kind it declares, and its root, which a Home handler cannot
+ * do; `docs/features/private-inbox.md` describes the whole arrangement.
  */
 
 import type { DID } from "@commonfabric/identity";

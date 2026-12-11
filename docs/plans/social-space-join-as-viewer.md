@@ -65,8 +65,8 @@ instead of its profile, with the same presence check and re-send.
   it. A later host would follow `duplicateAsViewer`'s rule: the session's
   acting profile, then `#profile`.
 - **FabriChat's own joins stay.** The chat manager's `joinRooms` still adds
-  the person it creates or accepts a room for, and its `joinRoom` for a room
-  the person's chats already list writes no roster entry.
+  the person it creates a room for, and each member it offers the room to by
+  a profile; its `accept` and `joinRoom` write no roster entry.
 - **Older roots.** A root runs the pattern version it was created with until a
   runtime that follows its `system:` origin opens it. Until then it exports no
   `joinAsViewer`, and stage 0 covers it.

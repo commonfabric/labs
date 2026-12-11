@@ -4250,7 +4250,7 @@ describe("runtime-processor", () => {
         stub(
           PiecesController.prototype,
           "adoptCatalogRooms",
-          () => Promise.resolve(0),
+          () => Promise.resolve(),
         ),
       ];
       return {

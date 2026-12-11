@@ -379,8 +379,9 @@ These rules hold for every stream:
   participants, as `openDirect` can for a direct room it finds, and `offerRoom`,
   which can offer a room to the member it names and add them to its
   participants.
-  `openDirect`, `createGroup`, `accept` and `joinRoom` also add this user to
-  the room's participants, which anyone the room's space admits may do.
+  `openDirect` and `createGroup` also add this user to the participants of a
+  room they create, which anyone the room's space admits may do. `accept` and
+  `joinRoom` write nothing in the room's space.
 
 | Stream | Reviewed surface | Effect |
 | --- | --- | --- |
@@ -575,8 +576,7 @@ outcome back as the add's `delivery`.
 Records a room this user has been admitted to.
 
 - **Admitted:** without a reviewed gesture, since it changes only this user's
-  own index, beside adding them to the room's participants, which needs none.
-  Whether to add a room to their index is the user's decision (see
+  own index. Whether to add a room to their index is the user's decision (see
   [`clients.md`](clients.md#finding-conversations)), except for a room offered
   to them, which their host accepts for them once it has vetted and registered
   the offer.
@@ -595,11 +595,11 @@ Records a room this user has been admitted to.
   one, once, as it records the room, and an offer names no profile of its
   sender's. For a direct room, it also records the entry in `direct`, unless
   `direct` already has an entry for `counterpart`, in which case that entry
-  stays, as under [crossing creations](#crossing-creations). Adding this
-  user's profile to the room's participants follows, when the profile has
-  resolved. Without one, the room is recorded all the same, and joins no one:
-  an acceptance this user's host makes on their behalf can come before their
-  profile resolves, and the room's sender has already joined them to it.
+  stays, as under [crossing creations](#crossing-creations). It writes
+  nothing in the room's space and needs no profile of this user's: the room's
+  sender, who offered it to this user by a profile, has put them on its
+  roster, and a host lists a user the roster misses when they open the room
+  ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 - **Outcome:** `done` with the entry, or `refused` if the request names no
   room, or this user can't read the room, or a container's chat is named
   without its matching declaration, or if the room is direct and its label names no creator, names this
@@ -660,8 +660,8 @@ opening the room's page.
   A `messageAct` join of a room the catalog lists with no membership leaves it
   as it is too; any other join records its membership. Otherwise what
   `accept` does with no `counterpart` and without `keepArchived`: records an
-  entry in `rooms`, putting a forgotten room back, and adds this user's profile
-  to the room's participants once it has resolved. One case differs: a direct
+  entry in `rooms`, putting a forgotten room back, and writes nothing in the
+  room's space. One case differs: a direct
   room this user created, which `accept` refuses, is listed again, and its entry
   in `direct` stays as it is. Sending it again changes nothing, so a caller MAY
   send it each time the user enters the room, without first reading whether

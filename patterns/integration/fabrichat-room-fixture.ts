@@ -11,11 +11,12 @@
  * authorship is verified against. A room of twelve members opens thirteen
  * spaces besides its own.
  *
- * Writing joins a member to the room: the room tells the writer's manager,
- * which lists the room and puts the member on its roster. A member left with
- * nothing to write, in a room of fewer messages than members, joins the way a
- * visit to the room joins them in the shell, through their manager's
- * `joinRoom`. So every member is on the roster whatever the room's size.
+ * The starter is on the room's roster from its creation. Every other member
+ * joins the room the way the shell joins them when they open its page, by a
+ * visit (`joinVisitedSpaceOf()`), which lists the room in their Home and puts
+ * them on its roster; a member left with nothing to write, in a room of fewer
+ * messages than members, only visits. So every member is on the roster
+ * whatever the room's size.
  *
  * The members write in turn, each a block of consecutive messages, and a
  * member's runtime runs only while they write their block. Every runtime that
@@ -41,7 +42,7 @@
 
 import type { DID } from "@commonfabric/identity";
 import { Identity } from "@commonfabric/identity";
-import { joinVisitedRoomOf } from "@commonfabric/piece/ops";
+import { joinVisitedSpaceOf } from "@commonfabric/piece/ops";
 import type { Cell } from "@commonfabric/runner";
 import {
   markRendererTrustedEvent,
@@ -673,6 +674,27 @@ export async function seedFabrichatRoom(
       acted.set(member.index, await describeMember(member));
     }
   };
+  // Starts the room beside `member`'s Home, and joins them to it as opening
+  // its page in the shell does.
+  const visit = async (
+    member: MemberSession,
+    room: Cell<unknown>,
+  ): Promise<void> => {
+    await enterRoom(member, room);
+    const { decision } = await joinVisitedSpaceOf(
+      member.controller.runtime,
+      member.home,
+      member.identity.did(),
+      room.space as DID,
+    );
+    if (decision !== "sent") {
+      throw new Error(
+        `${
+          memberName(member.index)
+        }'s visit did not join the room: ${decision}`,
+      );
+    }
+  };
 
   try {
     const starter = await openRoomMember(0);
@@ -682,7 +704,7 @@ export async function seedFabrichatRoom(
     // The member who reacts, and replies beside the last writer, open from
     // the start: the second member, or the starter in a room of one.
     const helper = memberCount > 1 ? await openRoomMember(1) : starter;
-    if (helper !== starter) await enterRoom(helper, room);
+    if (helper !== starter) await visit(helper, room);
 
     let written = 0;
     let last = starter;
@@ -692,7 +714,7 @@ export async function seedFabrichatRoom(
         : writer === helper.index
         ? helper
         : await openRoomMember(writer);
-      if (author.room === undefined) await enterRoom(author, room);
+      if (author.room === undefined) await visit(author, room);
       for (const index of block) {
         // The author's copy has every earlier message before they write, so
         // their write reads the room as it stands rather than conflicting
@@ -730,22 +752,11 @@ export async function seedFabrichatRoom(
       }
     }
 
-    // A member with nothing to write joins as a visit joins them.
+    // A member with nothing to write only visits.
     for (let index = 0; index < memberCount; index++) {
       if (acted.has(index)) continue;
       const visitor = await openRoomMember(index);
-      await enterRoom(visitor, room);
-      const decision = await joinVisitedRoomOf(
-        visitor.controller.runtime,
-        visitor.home,
-        visitor.identity.did(),
-        room.space as DID,
-      );
-      if (decision !== "sent") {
-        throw new Error(
-          `${memberName(index)}'s visit did not join the room: ${decision}`,
-        );
-      }
+      await visit(visitor, room);
       const joined = acted.size + 1;
       await visitor.waits.until(
         `${memberName(index)}'s join by visit`,

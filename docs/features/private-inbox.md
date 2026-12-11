@@ -1182,11 +1182,14 @@ manager records the room as an acceptance from the room itself would.
 A direct room goes in its `direct` under the room's creator, unless `direct`
 already holds a room with that creator, which stays; either way, the owner's
 later start of a chat with that creator finds the room `direct` holds rather
-than creating another. The acceptance also adds the owner's profile to the
-room's participants. `keepArchived` leaves the entry archived if the owner has
-archived it since the registration, so an acceptance the owner didn't make never
-lists a room they forgot. An entry that was already there, archived or not, gets
-no acceptance (see
+than creating another. The acceptance writes nothing in the room's space: the
+room's sender put the owner's profile on the room's roster as they offered it,
+and a visit to the room lists the owner there if the roster misses them, as
+[joining a space the user visits](#joining-a-space-the-user-visits) says.
+`keepArchived` leaves the entry archived if the owner has archived it since the
+registration, so an acceptance the owner didn't make never lists a room they
+forgot. An entry that was already there, archived or not, gets no acceptance
+(see
 [`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md)). A send to the
 manager that throws is logged under `piece.share-intake`.
 
@@ -1324,9 +1327,9 @@ when the space is joined, and that add, as every add to the roster does,
 loads each profile the roster lists to compare it; a Loom's declared
 conversation keeps no roster of its own, so visiting it lists the user on the
 Loom's. A user who can only read the space, or whose Home lists no profile, is
-listed nowhere. So a member the roster misses, such as one accepted before their
-profile resolved, is listed the next time they open the space. What the second
-step writes is said below.
+listed nowhere. So a member the roster misses, such as one a room was offered
+to by principal alone, is listed the next time they open the space. What the
+second step writes is said below.
 
 Second, the visit tells Home's chat manager of the room the space declares. If
 Home has no `chatManager.joinRoom` stream, this step returns `no-chat-manager`
@@ -1359,15 +1362,15 @@ list already, the manager brings the title and activity it records up to
 date, writes nothing in the room's space, and records nothing for the join
 (see
 [`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md#joinroomrequestid-string-room-cellchatroomoutput)).
-Any other room it makes one of the user's chats, and, once the user's profile
-has resolved, adds them to its participants: a Loom's declared conversation,
-which Home lists through the Loom unless the Loom's catalog entry is archived,
-a room the user forgot, which it lists again, and a direct room the user
-created, which accepting does not list. So a
-person who opens a joinable group's link, a Loom they were admitted to, or a
-room they were admitted to and offered nothing, finds it in Home without a step
-of their own. Which visits count as joining is the shell's choice: another host
-makes its own, and neither the room pattern nor the Loom makes any.
+Any other room it makes one of the user's chats, again writing nothing in the
+room's space: a Loom's declared conversation, which Home lists through the Loom
+unless the Loom's catalog entry is archived, a room the user forgot, which it
+lists again, and a direct room the user created, which accepting does not
+list. So a person who opens a joinable group's link, a Loom they were admitted
+to, or a room they were admitted to and offered nothing, finds it in Home
+without a step of their own. Which visits count as joining is the shell's
+choice: another host makes its own, and neither the room pattern nor the Loom
+makes any.
 
 ## What it does not protect
 

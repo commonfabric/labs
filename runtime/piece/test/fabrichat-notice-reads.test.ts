@@ -107,6 +107,9 @@ describe("fabrichat-notice-reads", () => {
   /** A listed room with no notice, which a join writes the catalog for. */
   let plain: Cell<unknown>;
 
+  /** The room the catalog lists with no membership, which adoption lists. */
+  let unadopted: Cell<unknown>;
+
   /**
    * Creates a group naming `members` by principal, and returns its room: one
    * that names `recipient` is the subject of a notice to them.
@@ -164,7 +167,7 @@ describe("fabrichat-notice-reads", () => {
     }
     plain = await createGroup(home, "plain", []);
     // The last room, with no notice, is the one adoption joins.
-    await createGroup(home, "unadopted", []);
+    unadopted = await createGroup(home, "unadopted", []);
 
     // The catalog keeps listing the last room, and the manager no longer
     // holds its membership, as when a room reaches the catalog before the
@@ -272,14 +275,28 @@ describe("fabrichat-notice-reads", () => {
     expect(runs().filter).toBeGreaterThan(0);
   });
 
-  it("runs no reader of a notice's room when adoption lists a room", async () => {
+  it("runs no reader of a notice's room, and starts no piece of the room, when adoption lists a room", async () => {
+    const room = runtime.getCellFromLink(unadopted.getAsNormalizedFullLink());
+    const memberships = home.key("chatManager").key("roomMembership")
+      .asSchema(
+        {
+          type: "array",
+          items: { type: "object", properties: { room: { asCell: ["cell"] } } },
+        } as const,
+      );
+    const spaces = async (): Promise<(string | undefined)[]> =>
+      ((await memberships.pull()) ?? []).map((membership) =>
+        (membership?.room as Cell<unknown> | undefined)?.space
+      );
+    expect(await spaces()).not.toContain(room.space);
     const before = runs().readers;
 
-    const stopped = await adoptCatalogRoomsOf(runtime, home, owner.did());
+    await adoptCatalogRoomsOf(runtime, home, owner.did());
     await runtime.idle();
     await storage.synced();
 
-    expect(stopped).toBe(1);
+    expect(await spaces()).toContain(room.space);
+    expect(runtime.runner.isRunning(room)).toBe(false);
     expect(runs().readers).toBe(before);
     expect(await listedNotices()).toBe(LISTED);
   });
