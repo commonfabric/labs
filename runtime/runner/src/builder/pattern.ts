@@ -1439,11 +1439,23 @@ export function runInFrame<R>(frame: Frame, fn: () => R): R {
  * the call is made in, and returns it. It carries the runtime and nothing else:
  * whatever frame is on top when a runtime is constructed belongs to someone
  * else, and its space and transaction would outlive it on the root stack.
+ *
+ * Its `anchorIdPrefix` is this runtime's alone. A list element written
+ * outside any handler takes its document id from this frame's counter
+ * (`frameAnchorIds()` in cell.ts), and the counter starts at zero in every
+ * runtime: without the prefix, a runtime that lives for one write (a CLI, a
+ * daemon's startup sweep) would give its first new element the document an
+ * earlier runtime gave its own, and either overwrite that element or be refused
+ * for reading it as absent. The frame keeps no cause: the write machinery
+ * takes a frame's cause to mean a handler or a lift, and judges where an
+ * element sits by what that frame wrote rather than by the stored list
+ * (`anchorValueAsEntity()` in data-updating.ts).
  */
 export function pushRuntimeDefaultFrame(runtime: Runtime): Frame {
   const frame: Frame = {
     reactives: new Set(),
     generatedIdCounter: 0,
+    anchorIdPrefix: crypto.randomUUID(),
     runtime,
   };
   pushOntoRootFrameStack(frame);

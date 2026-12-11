@@ -916,10 +916,31 @@ pool can run at once, when that is known and so many are left of the 512 the
 board gives out to its pools in turn. Any other box, such as one of GitHub's own
 runners, has as many places as it has needed.
 
-Pools and boxes stay where they are, empty if their jobs have gone, until
-keeping them would make the balls smaller or leave a pool off the board. The
-balls are as big as lets every pool fit, from 16 pixels down to 6; pools that do
-not fit at 6 are left off and counted at the bottom.
+Every configured runner is on the board, whether it runs a job or not: each
+machine's box while GitHub lists the machine's runners, each larger runner
+GitHub lists, and each pool of runners that come and go that `RUNNER_MAXIMUMS`
+names, such as `cf-spot`, whose autoscaled runners GitHub lists only while they
+exist, so that the dashboard's own configuration is what says the pool exists.
+Each goes as soon as it leaves those lists. GitHub lists none of its own
+runners, so for them the board remembers each kind of job, the labels its jobs
+ask for, for a day after its last job leaves, and keeps the box of GitHub's
+runners for those labels for that day, empty if no job is there. A kind whose
+last job ran in another runner group keeps nothing once it would wait for
+GitHub's runners, as it would once the larger runner it ran on is no longer
+listed. When the day is over, the box goes with the next change the board shows,
+or with the server's next ping, which comes every fifteen seconds. The server
+takes the kinds in from every delivery that says a job ended, whether or not a
+page is open, and sends them to every page, with how long ago each last left, so
+a page opened or reloaded shows the same boxes whatever its own clock says. It
+writes them to `fabric-wall-runners-recent.json` in its cache directory as they
+change, one write at a time, holding the file's lock and taking in first what
+another process wrote there, and reads them back when it starts, so a restart
+forgets none, and neither does a deploy when the cache directory is on a volume
+that outlasts it. Any other pool or box, such as the pool of runners that came
+and went without running a job, leaves as soon as nothing keeps it on the board.
+The balls are as big as lets every pool fit, from 16 pixels down to 6; when not
+every pool fits even at 6, the pools with no jobs are left off first, if any
+pool has jobs, and those left off are counted at the bottom.
 
 A queued job waits in the pool of the first online runner that has every label
 it asks for, or, when all those runners are offline, of the first of them.
@@ -983,29 +1004,37 @@ reads again by its id each run young enough that they name further down, since
 those lists can be behind, remembering those found completed; later reads under
 the connection need not, since every run started since the first was delivered.
 A run held that no list names is read again by its id. Then it reads the jobs of
-each run under way, starts afresh from what it read, takes in again what the
-relay delivered during the read, and sends every page a new snapshot. A held run
-found completed ends its jobs as it ended. A repository GitHub says does not
-exist has no runs. One the dashboard is forbidden to read keeps the jobs the
-relay told of, counts as a failed request, and does not keep the read from
-counting as current, since reading it again would be forbidden again. The jobs
-of a repository that could not be read for any other reason, or of a run whose
-jobs could not be read, are kept as they were, and the read does not count as
-current; a read that cannot list the repositories changes nothing. While no page
-is open, the server holds no jobs and takes in no deliveries, and the next page
-to open has them read afresh. A page tells the server whether a reader can see
-it, and the server reads GitHub, jobs and runners alike, only while one can: a
-page left open behind other tabs is still sent every delivery, which costs
-nothing, and what is not current is read when a reader looks at one again. When
-the relay falls silent for two minutes, or is heard again, open pages are told.
-The organization's self-hosted and larger runners are read when a page
-opens, at most twice a minute, and on the server's tick every five minutes while
-a page is open, since no delivery says when a runner comes, goes, or loses its
-connection. A list that cannot be read is kept as it was, and counts as a failed
-request. The larger runners are read group by group, so listing both takes one
-permission: a GitHub App or a fine-grained token needs read-only access to the
-organization's "Self-hosted runners", and a classic token needs `admin:org`.
-Without it, the jobs' runners are pooled by what the jobs say.
+each run under way, takes in what it read over the jobs held, takes in again
+what the relay delivered during the read, and sends every page a new snapshot.
+GitHub's API can answer with an older state than a delivery gave, such as a job
+still queued that a delivery said runs, or a list of a run's jobs that leaves
+out a job just delivered. So what a read says of a job changes it only as a
+delivery out of order would: a job held as running stays running, on the runner
+it was heard to run on when the read names none, and a job held of a run under
+way that the read leaves out is kept. A held run found completed ends its jobs
+as it ended, and the jobs held of a deleted run are forgotten. A repository
+GitHub says does not exist has no runs, and the jobs held of it are forgotten.
+One the dashboard is forbidden to read keeps the jobs the relay told of, counts
+as a failed request, and does not keep the read from counting as current, since
+reading it again would be forbidden again. The jobs of a repository that could
+not be read for any other reason, or of a run whose jobs could not be read, are
+kept as they were, and the read does not count as current; a read that cannot
+list the repositories changes nothing. While no page is open, the server holds
+no jobs, reads nothing from GitHub, and takes in only the deliveries that say a
+job ended, and the next page to open has the jobs read afresh. A page tells the
+server whether a reader can see it, and the server reads GitHub, jobs and
+runners alike, only while one can: a page left open behind other tabs is still
+sent every delivery, which costs nothing, and what is not current is read when a
+reader looks at one again. When the relay falls silent for two minutes, or is
+heard again, open pages are told. The organization's self-hosted and larger
+runners are read when a page opens, at most twice a minute, and on the server's
+tick every five minutes while a page is open, since no delivery says when a
+runner comes, goes, or loses its connection. A list that cannot be read is kept
+as it was, and counts as a failed request. The larger runners are read group by
+group, so listing both takes one permission: a GitHub App or a fine-grained
+token needs read-only access to the organization's "Self-hosted runners", and a
+classic token needs `admin:org`. Without it, the jobs' runners are pooled by
+what the jobs say.
 
 The page moves its balls in the browser, every frame while any moves, by the
 time the frame took (`runner-physics.ts`), and stops drawing once everything is
