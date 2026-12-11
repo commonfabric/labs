@@ -142,10 +142,13 @@ M8.7 last.
 ## Gate
 
 - M8.1 passes.
-- Every end-to-end target holds on compiled patterns in browsers,
-  including the three end-to-end rows of
+- Every end-to-end target holds on compiled patterns in browsers.
+- The three end-to-end rows of
   [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
-  on the mixed list and the mixed board.
+  hold in browsers on the mixed list and the mixed board. These two run
+  from the hand-written plans of [M5.10](m5-rows-and-composition.md),
+  because their member plans are generated and the language lane writes
+  no source for them.
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).

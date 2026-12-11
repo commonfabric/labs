@@ -184,8 +184,11 @@ the same number of rows to open as a room with 120.
   `runtime/core/exec/`, and the load of a member's plan on demand in
   `runtime/core/server/src/plans/`.
 - **Rules.** The compiler is not needed: the interface relation is
-  declared in hand-written plans here, and M7 emits it. No listing loads
-  or evaluates a member plan, and a test counts plans loaded to show it.
+  declared in hand-written plans here, and M7 emits it. A listing that
+  reads only interface fields loads and evaluates no member plan
+  (VIEW-78), and a test counts plans loaded to show it. A listing that
+  reads a field outside the interface uses M5.4's grouped read and loads
+  the plans of the members it reads (DATA-44).
   The interface relation is rebuilt from its members and compared after
   every event of a generated sequence, as VIEW-22 says for any derived
   relation.
