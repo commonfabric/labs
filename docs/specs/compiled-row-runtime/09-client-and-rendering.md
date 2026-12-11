@@ -111,7 +111,7 @@ open.
 | `unsubscribe` | Client to server | A subscription number |
 | `event` | Client to server | A client event identifier, the instance and the verb, the owning row where the verb belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
 | `first` | Server to client | The answer to a `subscribe`: the plans the client lacks, the window's rows, the support rows, a filled change list, and the positions the rows are current at |
-| `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, and the outcomes of this session's events that those positions include |
+| `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33 |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 
@@ -273,9 +273,10 @@ instance of the sub-pattern's template per item.
   bindings in an item belong to that item's row.
 - **CLIENT-41.** In a collection that holds instances of different patterns,
   each item mounts its own plan's template. The plans the client lacks arrive
-  in the same response as the rows. An item whose plan does not export the
-  view the reader asks for is drawn from the reader's minimum interface of
-  DATA-45.
+  in the same response as the rows, whether that is a `first` or a `frame`
+  that adds a member of a plan the client does not hold. An item whose
+  plan does not export the view the reader asks for is drawn from the
+  reader's minimum interface of DATA-45.
 
 ### Pending events
 

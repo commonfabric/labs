@@ -315,6 +315,24 @@ pieces.
   richer view is available. What that text reveals is bounded by the labels
   of the member's content.
 
+- **DATA-69.** A plan joins a collection of instances when its first
+  member is added. The core then checks the plan's exported shape against
+  the interface the collection's type states, as DATA-34 checks a binding,
+  including whether a row-set read may skip withheld rows, and stores the
+  field map for that plan. An add of a member whose plan fails the check
+  is refused. Later members of the plan use the stored map. The reader's
+  plan is not compiled again and does not change.
+- **DATA-70.** Such a collection is read in two steps. Which members there
+  are, and in what order, is a row-set read of the collection's
+  occurrences, in the mode LABEL-39 to LABEL-41 give it. Each member's
+  fields are then read through its reference, one member at a time. A
+  member the viewer may not read gives a refusal for that member
+  (DATA-35), which a view shows through the minimum of DATA-45 or as
+  unavailable, and no other member is refused for it. An aggregate or an
+  order over a field of the members reads every member, and is a row-set
+  read of them. This requirement is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+
 ### Where a value comes from
 
 A reader states the shape it wants and nothing about where the values are
@@ -444,7 +462,14 @@ pattern that owns it, or kept somewhere else and referred to.
   and a source that is empty are three different results at the reader.
 - **T-DATA-12. Collections of instances.** A list of 500 instances of five
   plans is read with five plan evaluations. A plan installed after the reader
-  appears in the list through the reader's minimum interface.
+  appears in the list through the reader's minimum interface. A member
+  whose plan's shape does not match the interface is refused when it is
+  added. A write to a relation of one member's plan changes the reader's
+  view, and a window ordered by an interface field that the plans supply
+  differently reads the window's rows and not every member. With one
+  member the viewer may not read, that member shows as unavailable and the
+  others are read. The reader writes a `Writable` field and sends a verb of
+  the interface through a member of a plan it does not name.
 - **T-DATA-13. Scopes.** Two tabs of one user and a second user: a draft
   stays in its session, a preference follows its user across a reopen, and a
   shared change reaches both users.

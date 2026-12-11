@@ -148,6 +148,7 @@ State is declared by TypeScript types, and by nothing else.
   described a second time.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
+  reference to an instance typed by an interface it exports (LANG-62), a
   literal union, a record of
   fields, an array
   of values, a tagged union of records, another row type, an array of a row
@@ -433,6 +434,19 @@ ends.
   provides: a stable reference, an order, and a text to show when no richer
   view is available. A member whose pattern the reader does not know is
   listed, quoted, and shown through that minimum.
+- **LANG-84.** A member of a collection of instances is placed in JSX as a
+  value, as `{member}` inside an element. That mounts the member's own view
+  there, or the reader's minimum where the member's plan exports no view
+  (CLIENT-41). It holds inside an item of the reader's own sub-pattern,
+  beside the reader's own elements, as in a chat message that frames a
+  body of a kind the chat does not name. The spelling is a placeholder that
+  [the language survey](#the-language-survey) settles.
+- **LANG-85.** An interface can export a field typed `Writable<T>` and a
+  verb. A reader writes such a field with `set`, and sends such a verb an
+  event, through any member. The reader's plan declares the write and the
+  send against the interface's field and verb, as it declares a write
+  through an input (LABEL-45), and the write is admitted or refused at
+  commit like any write through a reference (D6).
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -727,6 +741,18 @@ implementation plan sets out.
 
 ## Open questions
 
+- **A pattern as a value.** A pattern is applied only where a plan names it
+  by hash (PLAN-19, LANG-70). No value names a pattern, no field stores
+  one, and nothing binds some of a pattern's inputs and leaves the rest. A
+  host that is handed a kind after it was compiled can hold instances of
+  that kind (LANG-62) and cannot make one. A reference kind that names a
+  plan by hash with a map of bound inputs, which a handler instantiates
+  with the rest, is not designed.
+- **Selecting by integrity.** No expression reads the integrity a value
+  carries, so a query cannot keep the members whose value meets a
+  requirement and pass over the others. A requirement only refuses
+  (LABEL-47). Whether a predicate over integrity exists, and what label its
+  result carries, is a CFC question.
 - **A value that is passed and not read.** A pattern that routes or lays
   out values it has no need to read still holds them as readable values or
   as references it can compare. A wrapper type, `Opaque<T>`, would let it

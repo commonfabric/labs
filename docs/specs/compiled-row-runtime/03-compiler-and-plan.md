@@ -195,6 +195,9 @@ enum Operator {
     Window { from: NodeId, order: Vec<OrderKey>, offset: Param, count: Param },
     Union { of: Vec<NodeId> },
     PerRow { from: NodeId, sub_plan: SubPlanUseId },
+    // Instances of plans the reader does not name, read through an
+    // interface, with one evaluation per distinct plan (DATA-44).
+    Members { from: NodeId, interface: InterfaceId },
     Apply { of: Vec<NodeId>, f: FunctionId },    // the recomputing form
 }
 ```
@@ -255,6 +258,7 @@ an `Apply`.
 | `[...a, ...b]`, `a.concat(b)` | `Union` |
 | `rows.map((row) => <Sub ... />)`, and a pattern applied inside `map` | `PerRow` |
 | A call of an input typed as a function from parameters to rows | `Input`, with the arguments as its parameters |
+| A read of a collection whose type is an interface (LANG-62) | `Members`, with the interface |
 | `rows.flatMap(f)`, where `f` reads only its row | `Map` that gives one row per element of `f`'s result, each with a sub-key (DATA-41) |
 | `const name: Kept<T> = expression` | The expression's query, with a kept derived relation that holds its result (VIEW-19, LANG-83) |
 | `searchText(rows, query, options)`, and a `slice` of it | `TextSearch` over the call site's text index, then a `Window`. Over a map or a filter of a collection, the index is the collection's, with the map composed into the fields and the filter's comparisons as parts ([Search](15-search.md#computed-collections)) |
@@ -363,7 +367,7 @@ The instructions, by group:
 | References | `ref.eq`. `row.get(row, field)` and `row.exists(row)` read through a row reference. `field.get(ref)` reads through a field reference. |
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
-| Events and effects | `send(handler, event)`, `enqueue(effect, request)` |
+| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85) |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
 | Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `local.get`, `local.set`, `call(function, args)` |
 

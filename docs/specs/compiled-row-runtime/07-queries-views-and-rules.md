@@ -53,6 +53,7 @@ labels, and an existence label.
 | Distinct | One row per distinct value |
 | Sort and window | The input in a stated order, restricted to a window |
 | Union | The rows of both inputs |
+| Members | For each instance a collection of instances refers to, the fields of the reader's interface from the member's own plan, with each distinct plan evaluated once over its members (DATA-44) |
 | Apply | For each input row, the columns of a sub-pattern's plan joined to the row (DATA-39) |
 | Text search | The input rows that match a query's words, each with its score, in order of score ([Search](15-search.md)) |
 | Nearest | The input rows that have a vector, each with its distance from a target, in order of distance ([Search](15-search.md)) |
@@ -288,6 +289,18 @@ declares one only where the author asks.
 - **VIEW-32.** The plan verifier checks that the declared set covers every
   read in the view's operators and functions, and every other row of the
   table that applies to the view, and rejects a plan whose set omits one.
+- **VIEW-76.** A view that reads a collection of instances declares the
+  collection and the interface in its input set. What each member plan's
+  exported view reads is added to that set when the plan joins the
+  collection (DATA-69), from the member plan's own verified declaration,
+  so a write to a member's relation reaches the view as VIEW-35 says. The
+  verifier checks the reader's part when the reader's plan is installed
+  and a member's part when the member's plan is.
+- **VIEW-77.** A derived relation (VIEW-19) can be over a collection of
+  instances, with one row per member that holds fields of the interface.
+  Each member plan's changes feed it as VIEW-20 says. A window ordered by
+  an interface field that the plans supply differently reads it, and so
+  reads the window's rows and not every member.
 - **VIEW-33.** A viewer's time zone and locale are parameters of a query
   and not ambient state. Two viewers in different time zones read two
   parameter bindings of one view.

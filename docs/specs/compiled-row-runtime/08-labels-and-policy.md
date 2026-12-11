@@ -374,11 +374,12 @@ timing the engine reports, and an audit record.
 Holding a reference gives no permission to write, and passing one passes
 none (D6).
 
-- **LABEL-45.** A plan declares, for each reference it takes as input, the
-  fields it writes. The plan verifier checks that the declaration covers
-  every write in the plan's functions. A pattern may pass another a
-  reference that it only reads itself, and the recipient may declare that it
-  writes through it.
+- **LABEL-45.** A plan declares, for each reference it takes as input, and
+  for each writable field of an interface it reads members through
+  (LANG-85), the fields it writes. The plan verifier checks that the
+  declaration covers every write in the plan's functions. A pattern may
+  pass another a reference that it only reads itself, and the recipient
+  may declare that it writes through it.
 - **LABEL-46.** Each write is decided at commit by integrity. The write's
   integrity is that of the acting principal, the handler's plan, the values
   that flowed into what is written, and the supplier of the reference it is
@@ -727,6 +728,8 @@ None of these is assumed by any milestone before its ruling.
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
+| A member's fields read one member at a time | DATA-70 proposes that a collection of instances is a row-set read of its occurrences and one dereference per member, so one unreadable member does not refuse the list. What the viewer learns from a member shown as unavailable has to be stated. |
+| A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
 | `skip` on an aggregate | LABEL-91 proposes that a schema permit `skip` for aggregates apart from listings, and that a `skip` aggregate be typed as possibly partial. A count or a sum that leaves out withheld rows can mislead a decision made from it. §8.17 has to say whether the two are told apart. |
 
 ## Open questions
