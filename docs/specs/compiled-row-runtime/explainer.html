@@ -648,7 +648,14 @@ shape the compiler does not recognize is still accepted. It is recomputed, and t
 reports a cost notice (<span class="id">LANG-49</span>). A handler refuses by <code>throw</code>
 (<span class="id">LANG-40</span>). The four cases of emptiness are kept apart: an absent row, a
 field with no value, a field omitted from an update, and zero, false, or the empty string
-(<span class="id">LANG-17</span>). Policy is declared with the existing types of
+(<span class="id">LANG-17</span>). There is one empty value, <code>undefined</code>, written
+<code>note?: string</code> or <code>note: string | undefined</code>. <code>null</code> is not
+a value of stored state: a row type, an input, an output, an event's type, or a query's
+parameters that includes it does not compile. <code>null</code> is a value only in data from
+outside, such as a connector's response, where it stays distinct from <code>undefined</code>
+until the code maps it to a value or to <code>undefined</code> to store it. Two fields that
+both hold no value are equal, as two <code>undefined</code> values are in JavaScript, in a
+filter, a join, and a grouping (<span class="id">LANG-96</span> to <span class="id">LANG-98</span>). Policy is declared with the existing types of
 <code>base/api/cfc.ts</code>, such as <code>Confidential</code>, <code>Integrity</code>, and
 <code>RequiresIntegrity</code> (<span class="id">LANG-23</span> to <span class="id">LANG-28</span>).</p>
 <p>A write that the pattern's declarations forbid is a compile error at the write, and the
@@ -729,6 +736,35 @@ way for labels and conflicts. It differs only in that its answer also carries th
 the row's membership in that list. One verb for a whole list that takes the item as an
 argument is therefore as narrow as a handler made per item (<span class="id">LANG-93</span>,
 <span class="id">CORE-103</span>).</p>
+
+<h3>Text that several people edit</h3>
+<p><code>Text</code> is the type of a field that several people edit at once. It has every
+read method of <code>string</code>. A handler writes it with <code>applyChanges</code>, which
+takes changes as <code>{ from, to, insert }</code> against the text the handler read, or by
+assignment, which replaces all of it. <code>Anchor</code> and <code>TextRange</code> are the
+types of a position and of a span in a text field. The spellings are placeholders
+(<span class="id">LANG-94</span>).</p>
+<pre><code>// Shown for illustration only.
+interface Note { body: Text }
+interface Comment { range: TextRange; text: string }
+
+// The selection an editor reports carries the version its offsets were read at.
+const comment = handler&lt;
+  { from: number; to: number; version: number; text: string },
+  { note: Note; comments: Comment[] }
+&gt;(({ from, to, version, text }, { note, comments }) =&gt; {
+  comments.push({ range: note.body.range(from, to, version), text });
+});
+
+&lt;cf-code-editor
+  $value={note.body}
+  highlights={comments.map((c) =&gt; ({ range: c.range, active: c === selected }))}
+/&gt;</code></pre>
+<p>An editor is bound to a text field as any input is bound to a field, and that binding is
+what makes it a shared editor. Its <code>highlights</code> attribute takes rows that hold a
+range, and its children that name a range are placed beside the text (<span class="id">LANG-95</span>). A
+comment is an ordinary row that holds a range. <a href="#m05">Module 05</a> says how an edit
+and a range are kept, and <a href="#m09">module 09</a> describes the editor.</p>
 
 <h3>Values that are not available, and integrity a reader requires</h3>
 <p>A derived value is a value, or it is <em>unavailable</em> with a reason: pending, syncing,
@@ -968,13 +1004,35 @@ of a string are by UTF-16 code unit, as in JavaScript. Comparison is by code poi
 the order of the string's UTF-8 bytes, so SQLite's binary collation, an index of the memory
 image, a sort, and a comparison in a function agree on every pair of strings
 (<span class="id">LANG-75</span>, <span class="id">CORE-79</span> to
-<span class="id">CORE-81</span>). This is proposed.</li>
+<span class="id">CORE-81</span>). This is proposed. A mathematical function the library approximates can
+differ from a JavaScript engine's result in the last place. It may still decide membership
+and order in a view, because the one pinned implementation gives the same bits in both
+builds.</li>
+<li><strong>No value, in an order and in a function.</strong> A field that holds no value
+comes after every value of its type, in an ascending sort and in a descending one, as
+<code>toSorted</code> places <code>undefined</code>. An index key holds a leading mark that
+puts the rows with no value in a range of their own, which a window reads last in either
+direction. <code>null</code> has no place in an order: ordering or grouping by an expression
+whose type includes it is a compile error (<span class="id">CORE-91</span>). In the function representation
+<code>undefined</code> and <code>null</code> are two values with different encodings, and a
+field of a row has no tag for <code>null</code> (<span class="id">CORE-105</span>).</li>
+<li><strong>The size of the browser build.</strong> Continuous integration reports the
+build's size for every change, compressed and not, with the difference from the base. Until
+the client milestone the report fails nothing. The ceiling is set then, with the owner's
+agreement, from the bytes the cold-open target leaves for the build, and from then on a
+change that exceeds it fails (<span class="id">CORE-17</span>). The WebAssembly build is made twice from a
+pinned toolchain, and continuous integration fails when the two differ in any byte
+(<span class="id">CORE-18</span>).</li>
 <li><strong>Sent events.</strong> A handler of one instance can send an event to a verb of
 another, as a chat's handler does to a message's verb. The sent event runs after the handler
 that sent it, in the same batch and the same transaction when its target is in the same
 space. Its acting principal is the acting principal of the event that caused it, and the
 sender's plan is counted in its integrity. If it is refused or faults, the event that caused
-it is refused with it, and nothing of either is committed (<span class="id">CORE-102</span>). This is
+it is refused with it, and nothing of either is committed. Evidence of a person's gesture
+that the causing event carries is given to the sent event's commit check, for the value and
+the destination the evidence names and for nothing else, so a gesture on one instance's
+surface can release a write that another instance's handler makes for it
+(<span class="id">CORE-102</span>). This is
 proposed, and it is an open row of <a href="#rulings">the rulings</a>.</li>
 <li><strong>Point reads.</strong> A lookup of one row in a collection by a reference to it
 is a <em>point read</em>, not a query. Its result carries that row's existence label, the
@@ -1051,7 +1109,10 @@ the policy its field declares, and nothing for its partition (<span class="id">D
 <li><strong>Collections of instances.</strong> A collection can hold instances of plans its
 reader does not name. A plan joins the collection when its first member is added: the core
 checks the plan's exported shape against the collection's interface once and stores the
-field map (<span class="id">DATA-69</span>). Which members there are is a row-set read of the collection's
+field map with the <code>skip</code> permission the plan's schema declares. Members that
+permit <code>skip</code> and members that do not can be in one collection: under a read that
+asks for <code>skip</code>, a withheld row of the first kind is dropped and a withheld row of
+the second kind refuses the read (<span class="id">DATA-69</span>). Which members there are is a row-set read of the collection's
 occurrences, and each member's fields are read through its reference, one member at a time,
 so a member the viewer may not read is shown as unavailable and does not refuse the list
 (<span class="id">DATA-70</span>). A member's plan is loaded for an event sent to the member, a commit to one
@@ -1110,6 +1171,80 @@ state relation, however many rows it has.</figcaption>
 <tr><td>A field holds a reference that a handler wrote</td><td>From the owner's types</td><td>One batched index lookup per hop, for all rows in the window</td></tr>
 <tr><td>One row's stored field is redirected after the fact</td><td>From the override relation</td><td>Nothing for a column with no override. One more lookup per window for a column with one.</td></tr>
 </tbody></table></div>
+<h4>Shared text</h4>
+<p>A field that several people edit at once is a <em>text field</em>. It holds a string and
+a version, which starts at zero and grows by one with each committed edit. Every read of it,
+in a derived value, a query, a text index, and a handler, gives the string
+(<span class="id">DATA-81</span>). What differs is how it is written.</p>
+<figure>
+<svg viewBox="0 0 760 292" role="img" aria-labelledby="f5t">
+<title id="f5t">Two edits stated against one version of a text, committed one after the other, and a comment's range that moves with each</title>
+<text x="20" y="58" class="b">Version 3</text>
+<rect class="box" x="110" y="40" width="90" height="28"/><text x="155" y="59" class="m">Bake the</text>
+<rect class="pr" x="200" y="40" width="50" height="28"/><text x="225" y="59" class="m">rye</text>
+<rect class="pr" x="250" y="40" width="54" height="28"/><text x="277" y="59" class="m">loaf</text>
+<text x="480" y="59" class="s">the comment's range: offsets 9 to 17</text>
+<text x="110" y="24" class="s">Both people type while they see version 3. Each edit is stated against version 3.</text>
+<line class="ln" x1="64" y1="70" x2="64" y2="116" marker-end="url(#ah)"/>
+<text x="110" y="98" class="s">Ana's edit commits first: insert "Today:" and a space at offset 0.</text>
+<text x="20" y="138" class="b">Version 4</text>
+<rect class="box" x="110" y="120" width="70" height="28"/><text x="145" y="139" class="b m">Today:</text>
+<rect class="box" x="180" y="120" width="90" height="28"/><text x="225" y="139" class="m">Bake the</text>
+<rect class="pr" x="270" y="120" width="50" height="28"/><text x="295" y="139" class="m">rye</text>
+<rect class="pr" x="320" y="120" width="54" height="28"/><text x="347" y="139" class="m">loaf</text>
+<text x="480" y="139" class="s">the range: offsets 16 to 24</text>
+<line class="ln" x1="64" y1="150" x2="64" y2="196" marker-end="url(#ah)"/>
+<text x="110" y="172" class="s">Ben's edit, insert "seeded" and a space at offset 13 of version 3, commits second.</text>
+<text x="110" y="188" class="s">The core maps it through Ana's edit to offset 20, then applies it.</text>
+<text x="20" y="218" class="b">Version 5</text>
+<rect class="box" x="110" y="200" width="70" height="28"/><text x="145" y="219" class="m">Today:</text>
+<rect class="box" x="180" y="200" width="90" height="28"/><text x="225" y="219" class="m">Bake the</text>
+<rect class="pr" x="270" y="200" width="50" height="28"/><text x="295" y="219" class="m">rye</text>
+<rect class="pr" x="320" y="200" width="76" height="28"/><text x="358" y="219" class="b m">seeded</text>
+<rect class="pr" x="396" y="200" width="54" height="28"/><text x="423" y="219" class="m">loaf</text>
+<text x="480" y="219" class="s">the range: offsets 16 to 31</text>
+<text x="20" y="258" class="s">Neither edit is refused, and each person keeps what they typed. Tinted cells are the range, and bold text is what the commit inserted.</text>
+<text x="20" y="276" class="s">The range's two anchors are moved in the transaction that commits each edit. No handler compares text.</text>
+</svg>
+<figcaption><b>Figure 5.</b> Two edits against one version of a text field, and a comment's
+range. An edit stated against an earlier version is mapped through the edits committed since
+and then applied (<span class="id">DATA-82</span>). An anchor before an insertion does not move, an anchor
+after it moves by its length, and text typed inside a range is inside it
+(<span class="id">DATA-84</span>).</figcaption>
+</figure>
+<ul>
+<li><strong>An edit</strong> is a list of changes, each a range of the text and the text
+that replaces it, stated against one version of the field. It is an event's write like any
+other and is committed at the event's position. Text inserted at the same offset by two
+edits keeps the order of their commits, and a change inside text that another edit deleted
+becomes an insertion where the deletion began. The mapping is a function of the two edits
+alone, is tested against CodeMirror's change sets, and is the same in both builds. An edit is
+refused as stale only when the store no longer holds the edits since its version
+(<span class="id">DATA-82</span>). Each edit is attributed to the acting principal of its event, so who
+changed what is known from the batch log and is not something a client reports
+(<span class="id">DATA-83</span>).</li>
+<li><strong>An anchor</strong> is a value that names a text field of a row, an offset in
+it, and a side. It is stored in a field typed <code>Anchor</code>, in any row. In the
+transaction that commits an edit, the core moves every anchor of that field through the
+edit: text inserted at an anchor goes on the anchor's side, and an anchor inside deleted
+text moves to where the deletion began. A <em>range</em> is two anchors, placed so that text
+typed at the start of a range is inside it and text typed at its end is outside
+(<span class="id">DATA-84</span>). A handler makes an anchor from an offset and the version the offset was
+read at, which a selection in an editor carries, and the core maps the offset through the
+edits committed since (<span class="id">DATA-85</span>).</li>
+<li><strong>Cost.</strong> The anchors of a text field are found through an index the system
+keeps, and the work of an edit is in proportion to the anchors at or after its first change
+(<span class="id">DATA-86</span>). Each committed edit is a row of the store's <code>text_ops</code> table,
+kept for at least the retention window of the batch log, and each stored anchor is a row of
+its <code>anchors</code> table (<span class="id">STORE-79</span>). The row holds the whole text, several
+edits to one field in one batch write it once, and the cost of a commit grows with the
+text's length, which the shared-note workload measures (<span class="id">STORE-80</span>).</li>
+<li><strong>Comments, highlights, and bookmarks</strong> are ordinary rows that hold a
+range. A view reads a range's two offsets as numbers derived from the anchors, so a view
+that shows them changes when an edit moves them (<span class="id">DATA-87</span>).</li>
+</ul>
+<p>One string is covered. Rich text with marks, and a list that two people reorder at once,
+are open questions of the module.</p>
 <p><strong>Designed against.</strong> Identity built by the pattern from strings
 (<span class="id">L-18</span>), two actions that share an identity after a restart
 (<span class="id">L-49</span>), and a model in which a row cannot own state and a pattern cannot
@@ -1122,8 +1257,8 @@ take inputs (<span class="id">L-21</span>).</p>
 queued event as one <em>batch</em>, runs the handlers one after another, and commits the batch
 in one transaction with one sync.</p>
 <figure>
-<svg viewBox="0 0 760 232" role="img" aria-labelledby="f5t">
-<title id="f5t">The seven steps of a batch commit, with the sequenced and durable positions</title>
+<svg viewBox="0 0 760 232" role="img" aria-labelledby="f6t">
+<title id="f6t">The seven steps of a batch commit, with the sequenced and durable positions</title>
 <path class="ln" d="M122 44V36H320V44"/>
 <text x="221" y="28" class="s m">once for each event of the batch</text>
 <rect class="box" x="16" y="62" width="92" height="42" rx="3"/><text x="62" y="88" class="b m">1. Order</text>
@@ -1153,7 +1288,7 @@ in one transaction with one sync.</p>
 <text x="16" y="192" class="s">Nothing a reader can see changes</text>
 <text x="16" y="208" class="s">before the sync returns.</text>
 </svg>
-<figcaption><b>Figure 5.</b> One batch. Steps 2 and 3 repeat for each event. A refused or
+<figcaption><b>Figure 6.</b> One batch. Steps 2 and 3 repeat for each event. A refused or
 faulted event discards its overlay and writes only its outcome. Reads, deliveries, and
 acknowledgments use the durable position (<span class="id">STORE-46</span>).</figcaption>
 </figure>
@@ -1175,6 +1310,12 @@ record. Only inputs are logged (<span class="id">STORE-77</span>).</li>
 and a reference's link label, so a seek skips rows the viewer may not know of
 (<span class="id">STORE-73</span>). A large value is kept in a separate table and read only when it is asked
 for (<span class="id">STORE-76</span>).</li>
+<li><strong>No value is SQL <code>NULL</code>.</strong> A field that holds no value is
+<code>NULL</code> in a column of its own and a cleared presence bit in the packed column, at
+every depth of a nested record, and nothing else is stored as <code>NULL</code> in a field's
+column. A key-encoded column of a field a view orders on is never <code>NULL</code>: a row
+with no value has the key's leading mark, so the index holds it and a window reads it last
+(<span class="id">STORE-81</span>).</li>
 <li><strong>The memory image</strong> holds loaded relations as column chunks in persistent
 structures, so each batch makes a new root that shares every unchanged part with the old one.
 A read does not pass through the sequencer and creates no event
@@ -1199,8 +1340,8 @@ earlier log records. A filter, a tally, a formatted string, and a view are compu
 of every view (<span class="id">D11</span>). Everything else in the module is a faster way to
 get the same answer, and each is admitted by a test against that evaluator.</p>
 <figure>
-<svg viewBox="0 0 760 282" role="img" aria-labelledby="f6t">
-<title id="f6t">A window filled from a capped set of candidates, compared with a window that seeks a full index</title>
+<svg viewBox="0 0 760 282" role="img" aria-labelledby="f7t">
+<title id="f7t">A window filled from a capped set of candidates, compared with a window that seeks a full index</title>
 <text x="20" y="26" class="b">A capped set of candidates (the prototype)</text>
 <text x="400" y="26" class="b">A full index (this design)</text>
 <line class="life" x1="385" y1="10" x2="385" y2="272"/>
@@ -1247,7 +1388,7 @@ get the same answer, and each is admitted by a test against that evaluator.</p>
 <text x="576" y="179" class="b">The window is exact.</text>
 </g>
 </svg>
-<figcaption><b>Figure 6.</b> Why a window seeks a full index. In the prototype a window kept at
+<figcaption><b>Figure 7.</b> Why a window seeks a full index. In the prototype a window kept at
 most <code>max(4K, 256)</code> candidates. With 257 rows of which 256 were then lowered, a woken
 view returned −1 where a fresh one returned 0 (<span class="id">L-54</span>). In this design no
 bounded set stands in for the full order (<span class="id">VIEW-15</span>). A viewer's window
@@ -1256,8 +1397,8 @@ index, so its work follows the window's count and not the rows the viewer may no
 (<span class="id">VIEW-14</span>).</figcaption>
 </figure>
 <figure>
-<svg viewBox="0 0 760 262" role="img" aria-labelledby="f7t">
-<title id="f7t">Members of a board that are instances of different plans, the interface relation with one row per member, and a listing that reads only that relation</title>
+<svg viewBox="0 0 760 262" role="img" aria-labelledby="f8t">
+<title id="f8t">Members of a board that are instances of different plans, the interface relation with one row per member, and a listing that reads only that relation</title>
 <text x="24" y="62" class="b">Members of a board</text>
 <rect class="box" x="24" y="70" width="190" height="26"/><text x="36" y="88">topic 1</text><text x="202" y="88" class="s e">plan A</text>
 <rect class="box" x="24" y="96" width="190" height="26"/><text x="36" y="114">topic 2</text><text x="202" y="114" class="s e">plan B</text>
@@ -1295,7 +1436,7 @@ index, so its work follows the window's count and not the rows the viewer may no
 <text x="24" y="230" class="s">A field with no value holds a mark and reads as unavailable. The member keeps its row.</text>
 <text x="24" y="248" class="s">A field that depends on the viewer is not in the relation.</text>
 </svg>
-<figcaption><b>Figure 7.</b> The interface relation of a collection of instances. It has one
+<figcaption><b>Figure 8.</b> The interface relation of a collection of instances. It has one
 row per member and holds the fields of the reader's minimum and every other interface field
 that a view of the reader selects, orders, filters, or searches on. The compiler declares it
 without being asked, because it cannot be larger than the collection
@@ -1342,7 +1483,7 @@ joins the collection, so a write to a member's relation reaches the reader's vie
 (<span class="id">VIEW-76</span>).</li>
 <li><strong>The interface relation.</strong> Where every member may be of a different plan,
 one evaluation per plan is one per member, so a listing reads the interface relation of
-Figure 7 and nothing of any member (<span class="id">VIEW-77</span>, <span class="id">VIEW-78</span>). A member has its row for
+Figure 8 and nothing of any member (<span class="id">VIEW-77</span>, <span class="id">VIEW-78</span>). A member has its row for
 as long as it is in the collection, whatever its fields hold (<span class="id">VIEW-85</span>). The relation
 holds only fields that are the same for every viewer. A view that selects a field a member
 computes from the viewer reads it by the grouped read for the rows of its window, and a view
@@ -1421,8 +1562,8 @@ a parameter of a request, a value a host passes in, or an operand a compiler cho
 
 <h4>The branch label</h4>
 <figure>
-<svg viewBox="0 0 760 262" role="img" aria-labelledby="f8t">
-<title id="f8t">The branch label of a run through a handler that branches on a labeled value</title>
+<svg viewBox="0 0 760 262" role="img" aria-labelledby="f9t">
+<title id="f9t">The branch label of a run through a handler that branches on a labeled value</title>
 <rect class="box" x="120" y="16" width="250" height="34" rx="3"/><text x="245" y="38" class="m">A read returns a value with label L</text>
 <line class="ln" x1="245" y1="50" x2="245" y2="70" marker-end="url(#ah)"/>
 <rect class="hid" x="120" y="72" width="250" height="34" rx="3"/><text x="245" y="94" class="m">The run branches on that value</text>
@@ -1444,7 +1585,7 @@ a parameter of a request, a value a host passes in, or an operand a compiler cho
 <text x="522" y="219">still L</text>
 <text x="522" y="237" class="s">The label only grows during a run.</text>
 </svg>
-<figcaption><b>Figure 8.</b> One run has one branch label. It starts empty, and the label of
+<figcaption><b>Figure 9.</b> One run has one branch label. It starts empty, and the label of
 any value the run branches on is joined into it (<span class="id">LABEL-29</span>,
 <span class="id">LABEL-30</span>). An early return, a value the untaken arm would have
 assigned, and a failed assertion are all covered. Nothing ends a branch's contribution where
@@ -1464,8 +1605,8 @@ named. Any other caller receives the uniform refusal, with no site
 
 <h4>Value labels and membership labels</h4>
 <figure>
-<svg viewBox="0 0 760 232" role="img" aria-labelledby="f9t">
-<title id="f9t">Two projections of the same rows, one whose membership depends on a confidential field and one whose membership does not</title>
+<svg viewBox="0 0 760 232" role="img" aria-labelledby="f10t">
+<title id="f10t">Two projections of the same rows, one whose membership depends on a confidential field and one whose membership does not</title>
 <text x="20" y="24" class="b">Orders</text>
 <rect class="soft" x="20" y="34" width="110" height="26"/><text x="30" y="52" class="s b">flavor</text>
 <rect class="soft" x="130" y="34" width="150" height="26"/><text x="140" y="52" class="s b">delivery note</text>
@@ -1491,7 +1632,7 @@ named. Any other caller receives the uniform refusal, with no site
 <text x="432" y="198" class="s">existence label: E joined with N</text>
 <text x="432" y="214" class="tc b">Not released to this viewer.</text>
 </svg>
-<figcaption><b>Figure 9.</b> A projection carries the labels of the fields it returns. The
+<figcaption><b>Figure 10.</b> A projection carries the labels of the fields it returns. The
 labels of whatever decided which rows appear and in what order (predicates, join keys, order
 keys, references followed) go to the existence component of each output row
 (<span class="id">LABEL-36</span>, <span class="id">LABEL-37</span>). In the prototype a row's
@@ -1525,8 +1666,8 @@ policy has one label, and a nested field that declares one has a label of its ow
 
 <h4>Writes through a reference</h4>
 <figure>
-<svg viewBox="0 0 760 244" role="img" aria-labelledby="f10t">
-<title id="f10t">The three places where a requirement on a write can be stated</title>
+<svg viewBox="0 0 760 244" role="img" aria-labelledby="f11t">
+<title id="f11t">The three places where a requirement on a write can be stated</title>
 <rect class="box" x="20" y="20" width="220" height="92" rx="3"/><text x="32" y="40" class="b">Owner pattern</text>
 <rect class="soft" x="40" y="54" width="120" height="40"/><text x="100" y="79" class="m">a field</text>
 <rect class="box" x="520" y="20" width="220" height="92" rx="3"/><text x="532" y="40" class="b">Recipient pattern</text>
@@ -1543,7 +1684,7 @@ policy has one label, and a nested field that declares one has a label of its ow
 <text x="32" y="210" class="s">The write's integrity is that of the acting principal, the handler's plan,</text>
 <text x="32" y="226" class="s">the values that flowed in, and the supplier of the reference.</text>
 </svg>
-<figcaption><b>Figure 10.</b> Holding a reference gives no permission to write, and passing one
+<figcaption><b>Figure 11.</b> Holding a reference gives no permission to write, and passing one
 passes none (<span class="id">D6</span>). Each write is decided at commit by integrity
 (<span class="id">LABEL-46</span>, <span class="id">LABEL-47</span>).</figcaption>
 </figure>
@@ -1597,12 +1738,25 @@ made from it carry the destination's label and not the label of the conversation
 found in. The release covers that reference and that destination only, and does not cover
 the labels of values bound into the reference (<span class="id">LABEL-94</span>).</li>
 </ul>
-<p>Both are proposed, and each is an open row of the rulings.</p>
-<p>The module lists 39 items that are, or may be, semantic gaps under the correspondence
+<p>A text field's string, its version, and each of its kept edits carry the field's
+label, and an edit is a write to the field that integrity admits like any other. An anchor's
+offset carries the join of the label of the value its writer supplied and the label of the
+text field, because the core computes the offset from the field's edits, and which anchors
+an edit moved says where the edit fell. A presence record is released only to sessions that
+may read the field, because a caret's offset says where text is and how long it is
+(<span class="id">LABEL-95</span>). This is proposed, and it is an open row of the rulings.</p>
+<p>The integrity a reader requires and the release by a gesture are proposed too, and each
+is an open row of the rulings.</p>
+<p>The module lists 40 items that are, or may be, semantic gaps under the correspondence
 procedure, in three states: 21 ruled by the owner, 8 parked for a later milestone, and
-10 open. No row holds up the build. A row with no ruling is built as proposed and marked,
-and the owner rules on it after the build. <a href="#rulings">Section 10</a> repeats the
-list.</p>
+11 open. No row holds up the build. A row with no ruling is built as proposed, and each
+site built on it carries a marker of the form <code>RULING-PENDING(LABEL-92)</code>, naming
+the proposed requirement. A marked site never admits a flow or a write that the proposal
+would refuse, and where the proposal is itself a relaxation, such as a release by a gesture,
+the site is behind a setting that is off unless a deployment turns it on. The owner rules on
+each row after the build, and the deployment does not move to this engine while a marker
+names a row with no ruling, unless the owner records for that row that it moves as built.
+<a href="#rulings">Section 10</a> repeats the list.</p>
 <p><strong>Designed against.</strong> A branch on a hidden value that leaves later writes
 unlabeled (<span class="id">L-30</span>), observations without labels such as fault codes, fuel,
 and counts (<span class="id">L-31</span>), one label per row (<span class="id">L-43</span>), a
@@ -1650,12 +1804,13 @@ packages being replaced, so bundling a component brings none of today's runtime 
 client. A text field's binding neither submits nor replaces text during an input-method
 composition, shows a reset that arrives from the core, and sends one event for one gesture.
 The JavaScript loaded before the first screen has a byte ceiling beside the one for the
-WebAssembly build (<span class="id">CLIENT-11</span>, <span class="id">CLIENT-12</span>).</li>
+WebAssembly build. Both are enforced from the client milestone on, and the sizes are
+reported before then (<span class="id">CLIENT-11</span>, <span class="id">CLIENT-12</span>).</li>
 </ul>
 <h4>Pending events</h4>
 <figure>
-<svg viewBox="0 0 760 250" role="img" aria-labelledby="f11t">
-<title id="f11t">Two pending events on a client, the frames that confirm them, and the visible state over time</title>
+<svg viewBox="0 0 760 250" role="img" aria-labelledby="f12t">
+<title id="f12t">Two pending events on a client, the frames that confirm them, and the visible state over time</title>
 <text x="130" y="60" class="b e">Visible state</text>
 <text x="130" y="112" class="b e">Pending events</text>
 <text x="130" y="180" class="b e">Confirmed rows</text>
@@ -1681,7 +1836,7 @@ WebAssembly build (<span class="id">CLIENT-11</span>, <span class="id">CLIENT-12
 <text x="200" y="20" class="s m">gesture</text><line class="ld" x1="200" y1="24" x2="200" y2="30"/>
 <text x="300" y="20" class="s m">gesture</text><line class="ld" x1="300" y1="24" x2="300" y2="30"/>
 </svg>
-<figcaption><b>Figure 11.</b> Two gestures before the server answers. Time runs to the right.
+<figcaption><b>Figure 12.</b> Two gestures before the server answers. Time runs to the right.
 Confirmed rows change only when a frame is applied, and a prediction never writes to them
 (<span class="id">CLIENT-42</span>). The <em>visible state</em> is the confirmed rows with the
 writes of every pending event applied in order. The outcome of an event and the delta that
@@ -1704,6 +1859,31 @@ another row (<span class="id">CLIENT-46</span>).</li>
 <li>A handler that needs a row the client does not hold is not predicted. Its event is sent,
 and its outcome arrives in a frame (<span class="id">CLIENT-50</span>).</li>
 </ul>
+<h4>A shared editor and presence</h4>
+<ul>
+<li>An editor bound to a text field keeps its document in the component. A person's change
+is applied in the editor at once and sent as an edit event stated against the last version
+the client has confirmed. Edits made while one is unconfirmed are sent together in the next
+event. An unconfirmed edit is a pending event like any other: it is shown, it is confirmed
+or refused by the server's outcome, and it is never dropped without a report
+(<span class="id">CLIENT-81</span>).</li>
+<li>A client that has an editor on a text field is sent that field's changes as edits with
+their versions, and not as the whole text. The editor maps them over its own unconfirmed
+edits, by the same mapping the server uses, which the core in the browser supplies. Every
+other reader of the field is sent its value (<span class="id">CLIENT-82</span>).</li>
+<li>An editor draws a highlight for each range its host passes, between the offsets the
+core gives for the range's anchors, mapped over the editor's unconfirmed edits. It never
+decides where an anchor is and never writes one (<span class="id">CLIENT-83</span>). A selection event
+carries its offsets, the version they are stated against, and whether unconfirmed edits lie
+before them, and a handler makes anchors from it (<span class="id">CLIENT-84</span>).</li>
+<li>Carets, selections, and who is present are <em>presence</em>: shared between sessions
+and never stored. A session joins the room of a text field, publishes one record, and
+receives the records of the others. The server host relays the records outside the core and
+outside the queue of events, keeps each member's latest record in memory only, and forgets
+it when the session leaves. A session is admitted to a field's room only while it may read
+that field, and the host stamps each record with the session's principal. A failure of
+presence clears carets and never makes the editor read-only (<span class="id">CLIENT-85</span>).</li>
+</ul>
 <h4>Trusted actions and guest frames</h4>
 <p>A <em>trusted action</em> is an action whose surface a trusted party reviewed, with a
 disclosure set the person must have seen. The first implementation follows the CFC
@@ -1722,9 +1902,10 @@ function. The host keeps one label per frame, which is the join of everything de
 frame so far, and every message that leaves the frame is checked against it
 (<span class="id">CLIENT-75</span>). The bridge between a guest and its host is designed anew
 for this engine. A guest gets no SQLite database: what it stores, it stores as rows through
-verbs, and what it queries, it reads through the views it is passed. State that sessions share
-without storing it, such as cursors and who is present, needs a new realtime channel, which is
-required and has no design yet (<span class="id">CLIENT-78</span>).</p>
+verbs, and what it queries, it reads through the views it is passed. Presence is designed
+for a text field's editors. State that a guest shares with other sessions without storing
+it would be a further kind of presence record, in a room named by something other than a
+text field, and that is not designed yet (<span class="id">CLIENT-78</span>).</p>
 <p><strong>Designed against.</strong> A first slice with no real client, where predictions
 were hand-written operations and not handler code (<span class="id">L-63</span>), and a value
 redacted in one representation and sent in another (<span class="id">L-64</span>).</p>
@@ -1767,8 +1948,8 @@ that an instance already exports. A model's output is data and never becomes a r
 other value. It compiles to three ordinary parts of a plan, and the engine has no node kind
 for it.</p>
 <figure>
-<svg viewBox="0 0 760 228" role="img" aria-labelledby="f12t">
-<title id="f12t">How a request written as an expression becomes a request value, a rule, and a response relation</title>
+<svg viewBox="0 0 760 228" role="img" aria-labelledby="f13t">
+<title id="f13t">How a request written as an expression becomes a request value, a rule, and a response relation</title>
 <rect class="box" x="20" y="24" width="170" height="58" rx="3"/><text x="105" y="46" class="b m">Request value</text><text x="105" y="62" class="s m">derived: a sink and a</text><text x="105" y="76" class="s m">payload, with a digest</text>
 <rect class="box" x="230" y="24" width="170" height="58" rx="3"/><text x="315" y="46" class="b m">Rule</text><text x="315" y="62" class="s m">the value has a consumer</text><text x="315" y="76" class="s m">and no response row</text>
 <rect class="box" x="440" y="24" width="140" height="58" rx="3"/><text x="510" y="46" class="b m">Outbox request</text><text x="510" y="62" class="s m">written in the</text><text x="510" y="76" class="s m">rule's commit</text>
@@ -1785,7 +1966,7 @@ for it.</p>
 <line class="ln" x1="105" y1="82" x2="105" y2="146" marker-end="url(#ah)"/>
 <line class="ln" x1="230" y1="177" x2="192" y2="177" marker-end="url(#ah)"/>
 </svg>
-<figcaption><b>Figure 12.</b> A request written as an expression. A request is issued only
+<figcaption><b>Figure 13.</b> A request written as an expression. A request is issued only
 while its value has a consumer, and only to a sink declared repeatable
 (<span class="id">D14</span>, <span class="id">EFFECT-19</span>, <span class="id">EFFECT-21</span>).
 The response row is logged and not recomputed, so opening a view a second time does not repeat
@@ -1877,8 +2058,8 @@ relied on has changed up to a named position. A read for display takes no fence
 (<span class="id">XSPACE-33</span>, <span class="id">XSPACE-36</span>).</li>
 </ul>
 <figure>
-<svg viewBox="0 0 760 292" role="img" aria-labelledby="f13t">
-<title id="f13t">A mirror held under a lease, with a revocation message in flight between two servers</title>
+<svg viewBox="0 0 760 292" role="img" aria-labelledby="f14t">
+<title id="f14t">A mirror held under a lease, with a revocation message in flight between two servers</title>
 <rect class="box" x="70" y="12" width="160" height="34" rx="3"/><text x="150" y="34" class="b m">Source server</text>
 <rect class="box" x="480" y="12" width="160" height="34" rx="3"/><text x="560" y="34" class="b m">Reading server</text>
 <line class="life" x1="150" y1="46" x2="150" y2="262"/><line class="life" x1="560" y1="46" x2="560" y2="262"/>
@@ -1901,7 +2082,7 @@ relied on has changed up to a named position. A read for display takes no fence
 <text x="355" y="240" class="s m">acknowledgment</text>
 <text x="20" y="282" class="s">If the message does not arrive, the lease's expiry ends the interval. The lease length bounds it.</text>
 </svg>
-<figcaption><b>Figure 13.</b> A mirror under a lease while a revocation is in flight. Time runs
+<figcaption><b>Figure 14.</b> A mirror under a lease while a revocation is in flight. Time runs
 downward. A revocation reaches a mirror when the reading server acknowledges the revocation
 message or when the lease expires, whichever is first (<span class="id">XSPACE-49</span>,
 <span class="id">XSPACE-50</span>). No lease length is chosen yet.</figcaption>
@@ -1930,8 +2111,8 @@ new version of a plan on a space that holds data is an event in that space's que
 because both versions are static, the installation compares them before it changes
 anything.</p>
 <figure>
-<svg viewBox="0 0 760 262" role="img" aria-labelledby="f14t">
-<title id="f14t">A plan upgrade as one event in a space's queue, with its comparison and its two results</title>
+<svg viewBox="0 0 760 262" role="img" aria-labelledby="f15t">
+<title id="f15t">A plan upgrade as one event in a space's queue, with its comparison and its two results</title>
 <text x="20" y="20" class="b">The space's queue</text>
 <rect class="box" x="20" y="30" width="80" height="30" rx="3"/><text x="60" y="50" class="s m">event</text>
 <rect class="box" x="112" y="30" width="80" height="30" rx="3"/><text x="152" y="50" class="s m">event</text>
@@ -1955,7 +2136,7 @@ anything.</p>
 <rect class="ok" x="320" y="200" width="300" height="52" rx="3"/>
 <text x="470" y="221" class="b m">Cutover</text><text x="470" y="238" class="s m">one input, at one position</text>
 </svg>
-<figcaption><b>Figure 14.</b> A plan upgrade. A relation keeps its rows. A site that keeps its
+<figcaption><b>Figure 15.</b> A plan upgrade. A relation keeps its rows. A site that keeps its
 identifier keeps the state its instances and rows own. A new site starts from its defaults
 (<span class="id">LIFE-11</span>). All instances of a pattern in a space move together
 (<span class="id">LIFE-15</span>), and there is no downgrade (<span class="id">LIFE-17</span>).</figcaption>
@@ -2043,8 +2224,8 @@ const byMeaning = nearest(
 (<span class="id">SEARCH-4</span>). Equal scores and equal distances keep the order the collection had, as a
 JavaScript sort does (<span class="id">SEARCH-3</span>).</p>
 <figure>
-<svg viewBox="0 0 760 214" role="img" aria-labelledby="f15t">
-<title id="f15t">A text search for one viewer: the query's tokens, the lists of the classes the viewer may read, and scores computed in the core</title>
+<svg viewBox="0 0 760 214" role="img" aria-labelledby="f16t">
+<title id="f16t">A text search for one viewer: the query's tokens, the lists of the classes the viewer may read, and scores computed in the core</title>
 <text x="20" y="20" class="b">Query</text>
 <rect class="box" x="20" y="30" width="150" height="30" rx="3"/><text x="95" y="50" class="s m">"Rye bread"</text>
 <line class="ln" x1="95" y1="60" x2="95" y2="88" marker-end="url(#ah)"/>
@@ -2072,7 +2253,7 @@ JavaScript sort does (<span class="id">SEARCH-3</span>).</p>
 <text x="540" y="184" class="s">SQL chooses rows and</text>
 <text x="540" y="200" class="s">computes no score.</text>
 </svg>
-<figcaption><b>Figure 15.</b> A text search for one viewer. The score is BM25 over the rows the
+<figcaption><b>Figure 16.</b> A text search for one viewer. The score is BM25 over the rows the
 viewer may read, so its statistics are summed over the viewer's classes and no row of another
 class changes a score (<span class="id">SEARCH-12</span>). Each token is stored qualified by its class
 (<span class="id">SEARCH-15</span>), and the core computes every score from FTS5's counts
@@ -2145,7 +2326,10 @@ zeros. After retention no page of the file holds a removed token or vector
 <li><strong>The build.</strong> FTS5 and sqlite-vec are compiled into the server build, and
 loading an extension from a file is compiled out. The browser build has neither: a search
 reaches a client as a window, and a pending event does not change it (<span class="id">SEARCH-34</span>,
-<span class="id">SEARCH-35</span>).</li>
+<span class="id">SEARCH-35</span>). sqlite-vec is the default for vectors. If its floor in M0 misses at 1,000
+classes, or shows no gain over reading the vectors from an ordinary table, the miss is
+reported to the owner with its counts. Nothing falls back by itself to an ordinary table,
+which stays the alternative the owner can choose.</li>
 </ul>
 <p><strong>Designed against.</strong> A score that counts rows the viewer may not read, an
 index read that touches a withheld class, a query passed to FTS5 as an expression, an
@@ -2201,7 +2385,7 @@ rule of its own. Its verdicts are compared with what the reference interpreter d
 </tbody></table></div>
 <p>Each module also lists its own numbered tests and a table that maps every failure the
 prototype's reviews found, and every finding of the reviews of the specification itself, to a
-requirement and a test. The catalog in module 14 counts 271 tests in all, and the plan assigns
+requirement and a test. The catalog in module 14 counts 274 tests in all, and the plan assigns
 each one to a work package. The plan's second standing rule ties this to measurement: no latency is reported
 for a workload before the paired-worlds test, the recomputation test, and the batch test pass
 for it.</p>
@@ -2286,14 +2470,27 @@ loaded on the server, the plans sent to the client, and the rows read are counte
 figure. Adding a topic of a new plan assumes the process holds the verified plan by its hash.
 Verifying a plan the process has not seen is measured apart. Today's runtime has no such
 collection, so these figures have floors and no control.</p>
+<div class="tw"><table>
+<caption>Shared-text targets: a text of 100,000 characters with 200 comments, and five people typing five edits a second each</caption>
+<thead><tr><th>Operation</th><th class="n">Median</th><th class="n">95th percentile</th></tr></thead>
+<tbody>
+<tr><td>A person's own keystroke shown in their editor</td><td class="n">Same frame, no round trip</td><td class="n">The same</td></tr>
+<tr><td>An edit, durable on the server, with the anchors after it moved</td><td class="n">1.5 ms</td><td class="n">4.0 ms</td></tr>
+<tr><td>One person's edit shown in another person's editor</td><td class="n">100 ms</td><td class="n">250 ms</td></tr>
+<tr><td>A comment added on a selection, shown to both with its highlight</td><td class="n">100 ms</td><td class="n">250 ms</td></tr>
+<tr><td>Cold open of the note to an editor that accepts typing</td><td class="n">250 ms</td><td class="n">500 ms</td></tr>
+<tr><td>A caret shown in another person's editor</td><td class="n">100 ms</td><td class="n">250 ms</td></tr>
+</tbody></table></div>
+<p>The rows written and the bytes written per edit are counted and printed, at 1,000,
+100,000, and 1,000,000 characters and at 0, 200, and 5,000 comments.</p>
 
 <h3>The workloads</h3>
-<p>Ten workloads carry the targets: one vote (Lunch Poll, ten voters, ten options, three
+<p>Eleven workloads carry the targets: one vote (Lunch Poll, ten voters, ten options, three
 viewers in browsers); a room (FabriChat at 30 and 120 messages, with rows that own state); a
 Home; a board (Topics at 100, 1,000, and 10,000 topics, with a private backlink and two
 concurrent creates); server operations; many spaces; two servers; a mixed list; a mixed
-board; and a search (the board's topics at 10,000 and 100,000, searched by words and by
-meaning).</p>
+board; a shared note; and a search (the board's topics at 10,000 and 100,000, searched by
+words and by meaning).</p>
 <p>The mixed list and the mixed board are written for the specification, to exercise a
 collection whose members are of kinds its reader does not name. The mixed list is a chat of
 1,000 messages that are instances of 10 plans exporting one interface, with one more plan
@@ -2303,6 +2500,10 @@ overridden. The mixed board is the Topics board at 1,000 and 10,000 topics, wher
 is an instance of a plan that exports the board's minimum (a title, a status, an order, and a
 text to show) and may be of a different plan. The board lists, orders, filters, and searches
 by the minimum, and one create is of a plan the space does not hold.</p>
+<p>The shared note is one Markdown text of 100,000 characters in space scope, edited by five
+people at once through the code editor. It has 200 comments that each hold a range and a
+thread of replies, a list of the comments beside the text, and a verb that appends a line
+while people type.</p>
 
 <h3>How a figure is taken</h3>
 <p>Module 01 gives rules for measuring, which answer the measurement lessons
@@ -2390,8 +2591,8 @@ written to be executed by one coordinating agent that delegates work packages to
 with a person deciding at each gate. Where the plan and the specification disagree, the
 specification is right and the plan is fixed.</p>
 <figure>
-<svg viewBox="0 0 760 296" role="img" aria-labelledby="f16t">
-<title id="f16t">The milestones M0 to M12 in six lanes, with the language lane and Gate A</title>
+<svg viewBox="0 0 760 296" role="img" aria-labelledby="f17t">
+<title id="f17t">The milestones M0 to M12 in six lanes, with the language lane and Gate A</title>
 <text x="108" y="45" class="s e">Measurement</text>
 <text x="108" y="89" class="s e">Core</text>
 <text x="108" y="133" class="s e">Language</text>
@@ -2417,7 +2618,7 @@ specification is right and the plan is fixed.</p>
 <line class="ln" x1="477" y1="20" x2="477" y2="284" style="stroke-width:2.5"/>
 <text x="477" y="14" class="b m">Gate A</text>
 </svg>
-<figcaption><b>Figure 16.</b> The order of the milestones. Columns show order and what may run
+<figcaption><b>Figure 17.</b> The order of the milestones. Columns show order and what may run
 at the same time. They are not dates or durations, and the plan gives none. The dashed M3 in
 the Client lane is the browser part of M3. M8 needs the entry points from M1 and compiled
 patterns from M7. M9 and M10 need Gate A, and M7 for compiled workloads. M11 and M12 need M7
@@ -2428,24 +2629,24 @@ M9.</figcaption>
 <caption>The milestones and what each gate requires</caption>
 <thead><tr><th>Milestone</th><th>What it builds</th><th>Its gate requires, in short</th></tr></thead>
 <tbody>
-<tr><td class="k"><a href="../../plans/compiled-row-runtime/m0-controls-and-floors.md">M0</a></td><td>Controls, floors, and the reference machine. Today's runtime measured under the target conditions, and each operation written by hand with no engine. No engine code.</td><td>Every target has a control and a floor. The reference machine is chosen and its sync is verified. The ceiling on the size of the WebAssembly build is set. A target whose floor already misses it is changed before M1 starts.</td></tr>
+<tr><td class="k"><a href="../../plans/compiled-row-runtime/m0-controls-and-floors.md">M0</a></td><td>Controls, floors, and the reference machine. Today's runtime measured under the target conditions, and each operation written by hand with no engine. No engine code.</td><td>Every target has a control and a floor. The reference machine is the host the controls run on, recorded with its measured sync. The size of the WebAssembly build is reported on every change. The script that lists the markers for unruled rows exists. A target whose floor already misses it is changed before M1 starts.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m1-core-foundations.md">M1</a></td><td>Core foundations: the Cargo workspace, both builds in continuous integration, the function representation, the operation library, identity, the reference interpreter, the structural plan verifier, and the first kernel functions.</td><td>The two builds agree on every generated case. The verifier rejects every mutation in its suite. The reference interpreter passes the paired-worlds cases. The kernel passes the shared vectors.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m2-store-and-commit.md">M2</a></td><td>Store and commit: the SQLite layout, the sequencer and its batches, event identity, the memory image, durability, and restart.</td><td>Every test passes after a close and reopen. Every crash point recovers. One transaction and one sync per batch.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m3-one-vote.md">M3</a></td><td>One vote, end to end: a hand-written plan, labels enforced, the recomputing evaluator, deltas, a minimal server host, a minimal browser host, three browsers.</td><td>The meaning tests pass in both builds. The four shared-edit targets hold. Counts hold at 100, 1,000, and 10,000 rows of unrelated history.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m4-views-and-demand.md">M4</a></td><td>Views and demand: incremental operators where a count requires them, parked and cold views, the change index, values that are not available, text and vector search, kept collections, the board and search workloads.</td><td>The read targets hold on a first read with nothing cached and on a read after a write. A parked space holds no memory, by measurement. The search targets hold with vectors given as values.</td></tr>
-<tr><td class="k"><a href="../../plans/compiled-row-runtime/m5-rows-and-composition.md">M5</a></td><td>Rows that own state, and composition: sub-patterns per row, collections of instances and the interface relation, pattern references, bindings and overrides, the room, Home, mixed list, and mixed board workloads, and the choice of first screen.</td><td>The room and Home targets hold. Rows read to open a room and to send are the same at 120 and 10,000 messages. The server rows of the mixed-kind targets hold at each number of plans, and a listing of 10,000 members of 10,000 plans loads no member plan. The first-screen option is chosen.</td></tr>
+<tr><td class="k"><a href="../../plans/compiled-row-runtime/m5-rows-and-composition.md">M5</a></td><td>Rows that own state, and composition: sub-patterns per row, collections of instances and the interface relation, pattern references, shared text and anchors, bindings and overrides, the room, Home, mixed list, and mixed board workloads, and the choice of first screen.</td><td>The room and Home targets hold. Rows read to open a room and to send are the same at 120 and 10,000 messages. The server rows of the mixed-kind targets hold at each number of plans, and a listing of 10,000 members of 10,000 plans loads no member plan. An edit of the shared note is durable within its target. The first-screen option is chosen.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m6-many-spaces.md">M6</a></td><td>Many spaces on one server: reads and rules across spaces, and waking parked spaces.</td><td>This is Gate A, below.</td></tr>
 <tr><td class="k">Gate A</td><td>A decision by the owner.</td><td>Every target holds on hand-written plans, apart from the targets across servers, which are decided at M10's gate, or the record says which do not and by how much. No count grows with unrelated history. The record holds the matched comparison of indexed tables against one document per entity. The owner reads the record and decides whether the work continues, whether a target changes, or whether a part of the design changes.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/language-lane.md">Language lane</a></td><td>The language survey, the strict checker, the static flow check with its diagnostics for patterns on today's runtime, and the language's definition. It needs no engine and emits no plans before Gate A.</td><td>The four workload patterns are written in the language with nothing encoded around it. The static flow check passes its three acceptance cases. The owner has accepted the language's definition.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m7-compiler.md">M7</a></td><td>The compiler: lowering to plans, the complete plan verifier, static verdicts in the plan, the plain-evaluation test.</td><td>The four workloads compiled from source pass the meaning tests in both builds and hold every target Gate A recorded. The compiler has no case that emits a placeholder.</td></tr>
-<tr><td class="k"><a href="../../plans/compiled-row-runtime/m8-client.md">M8</a></td><td>The client: templates from JSX, the UI package and the shell moved off the replaced packages, bindings for the kept components, pending events, trusted actions.</td><td>Every end-to-end target holds on compiled patterns in browsers. The three end-to-end rows of the mixed-kind targets hold in browsers on the hand-written plans of M5, because the member plans of those two workloads are generated and have no source. The WebAssembly build is within its size and start budget, and the JavaScript loaded before the first screen is under its ceiling.</td></tr>
+<tr><td class="k"><a href="../../plans/compiled-row-runtime/m8-client.md">M8</a></td><td>The client: templates from JSX, the UI package and the shell moved off the replaced packages, bindings for the kept components, pending events, trusted actions, the shared editor and presence.</td><td>Every end-to-end target holds on compiled patterns in browsers. The three end-to-end rows of the mixed-kind targets hold in browsers on the hand-written plans of M5, because the member plans of those two workloads are generated and have no source. The shared-text targets hold with five people typing. The ceiling on the WebAssembly build's size is set with the owner and enforced, and the build is pinned, either committed or published with its hash committed. The WebAssembly build is within its size and start budget, and the JavaScript loaded before the first screen is under its ceiling.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m9-effects-and-agents.md">M9</a></td><td>Effects and agents: sinks, requests issued by derived values, embeddings for search, streaming, dialogs, the agent harness.</td><td>The tests pass after a restart at each step. No request reaches a sink whose ceiling its label does not flow to.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m10-two-servers.md">M10</a></td><td>Two servers: mirrors and leases, remote stages, the freshness fence, revocation.</td><td>The tests pass with two and with four processes. The targets across servers hold. No test passes by running two servers in one process.</td></tr>
 <tr><td class="k"><a href="../../plans/compiled-row-runtime/m11-lifecycle-and-rewrite.md">M11</a></td><td>Lifecycle, and the rewrite of the patterns: evolution, upgrades, undo, branches, the transition tool, a root in the tree and an agent skill for rewrites, and every pattern on the owner's list rewritten against its original's tests.</td><td>Every pattern on the owner's list is rewritten and passes its original's tests. The transition tool has run on a copy of every space, and the owner has read its report of what was carried and what was left.</td></tr>
-<tr><td class="k"><a href="../../plans/compiled-row-runtime/m12-cutover.md">M12</a></td><td>Cutover: one rehearsal on copies of every space, one switch of the whole deployment that the owner confirms, the tools and the documentation moved, and the replaced packages removed.</td><td>The deployment is served by the new engine. The targets hold on real spaces. Today's databases are kept as an archive, and the plan is archived.</td></tr>
+<tr><td class="k"><a href="../../plans/compiled-row-runtime/m12-cutover.md">M12</a></td><td>Cutover: one rehearsal on copies of every space, one switch of the whole deployment that the owner confirms, the tools and the documentation moved, and the replaced packages removed.</td><td>No marker names a row of the rulings that has no ruling, or the owner has recorded for each such row that it moves as built. The deployment is served by the new engine. The targets hold on real spaces. Today's databases are kept as an archive, and the plan is archived.</td></tr>
 </tbody></table></div>
 <div class="tw"><table>
-<caption>The work packages for values that are not available and for kinds a reader does not name</caption>
+<caption>The work packages for values that are not available, kinds a reader does not name, and shared text</caption>
 <thead><tr><th>Package</th><th>What it builds</th></tr></thead>
 <tbody>
 <tr><td class="k">M4.12</td><td>Values that are not available: every expression and input holds a value or a reason, a computation with an unavailable input does not run, and a guard reads the reason.</td></tr>
@@ -2453,6 +2654,8 @@ M9.</figcaption>
 <tr><td class="k">M5.10</td><td>The mixed list and the mixed board as plans written by hand, with member plans generated for 1, 10, and 100 plans and for one plan per member, and their server figures.</td></tr>
 <tr><td class="k">M5.11</td><td>Pattern references: binding, storing, making an instance at a site that names no plan, and a sub-pattern per row taken from a row's reference.</td></tr>
 <tr><td class="k">M5.12</td><td>An integrity a reader requires, and release by a gesture. Its two rows of the rulings have no ruling, so both are built as proposed and marked.</td></tr>
+<tr><td class="k">M5.13</td><td>Shared text and anchors: a text field with a version, edits the core maps through the edits committed since their version, anchors and ranges moved in the edit's transaction, and the <code>text_ops</code> and <code>anchors</code> tables. Its labels are built as proposed and marked.</td></tr>
+<tr><td class="k">M8.9</td><td>The shared editor and presence: <code>cf-code-editor</code> bound to a text field, local edits as pending events, remote edits mapped over the pending ones, highlights from ranges, selections that carry a version, and presence rooms relayed by the server host.</td></tr>
 </tbody></table></div>
 
 <h3>Rules that hold for every milestone</h3>
@@ -2470,9 +2673,13 @@ a case fails with a message, and the transition tool reports every value it did 
 carry.</li>
 <li><strong>Nothing is keyed on a name.</strong></li>
 <li><strong>A CFC decision without a ruling is built as proposed and marked.</strong> Work
-does not stop for a ruling. A site built on a row of the rulings that has no ruling carries a
-marker naming the row, and the owner rules on every such row after the build, with the
-measurements and the patterns written by then.</li>
+does not stop for a ruling. A site built on a parked or an open row of the rulings carries
+<code>RULING-PENDING(</code>, the identifier of the proposed requirement, and <code>)</code>.
+It never admits what the proposal would refuse, and it is behind a setting that is off by
+default where the proposal relaxes a rule. A row the owner has ruled is built as ruled and
+carries no marker. The marker script runs at every gate, and a gate does not hold when it
+fails. The owner rules on every unruled row after the build, with the measurements and the
+patterns written by then, and each ruling is filed under the correspondence procedure.</li>
 <li><strong>A subagent's report is not evidence.</strong> The coordinator runs the tests and
 reads the diff.</li>
 <li><strong>The specification changes in the same pull request</strong> as the code that shows
@@ -2485,7 +2692,7 @@ checked after closing and reopening the database.</li>
 <div class="tw"><table>
 <thead><tr><th>Role</th><th>What it does</th></tr></thead>
 <tbody>
-<tr><td class="k">The owner</td><td>The person directing the work. Decides at each gate, answers open questions, rules on the rows of the rulings that have no ruling after the build, and files each ruling with the CFC specification.</td></tr>
+<tr><td class="k">The owner</td><td>The person directing the work. Decides at each gate, answers open questions, rules on the rows of the rulings that have no ruling, when the workloads hold their targets and again before the cutover, and files each ruling with the CFC specification.</td></tr>
 <tr><td class="k">The coordinator</td><td>One agent that holds a milestone. Writes each work package's brief, starts subagents, checks their output, integrates it, runs the gate, and reports to the owner. Writes no work package's code.</td></tr>
 <tr><td class="k">An implementer</td><td>A subagent that carries out one work package in its own git worktree and returns a branch.</td></tr>
 <tr><td class="k">A reviewer</td><td>A subagent that is given the specification sections and the diff, and not the implementer's summary.</td></tr>
@@ -2545,19 +2752,29 @@ below list those items.</p>
 <h3 id="rulings">CFC rulings</h3>
 <p>CFC is specified outside this repository, and the runtime is held to that specification.
 Under <a href="../../development/cfc-spec-correspondence.md">the correspondence procedure</a>
-most of this design is host arrangement or conforming implementation. The 39 items below
+most of this design is host arrangement or conforming implementation. The 40 items below
 are, or may be, semantic gaps. They are the three tables of
 <a href="08-labels-and-policy.md">module 08</a>, shortened.</p>
 <p>No row holds up the build. This runtime is written new, and some of these can only be
 decided well once it runs and there are measurements and patterns written against it. A row
-with no ruling is built as the requirement it names proposes, and each site built on it
-carries a marker that names the row. After the build the owner goes through every parked and
-open row with what was learned, rules on it, and the ruling is filed with the CFC
-specification. A ruling that differs from what was built changes the code at the marked
-sites.</p>
+with no ruling is built as the requirement it names proposes. Each site built on such a row
+carries a marker, a comment of the form <code>RULING-PENDING(LABEL-92)</code> that names the
+proposed requirement the site implements. A script lists every marker. It fails when a
+marker names an identifier that no parked or open row cites, and when a built requirement of
+such a row has no marker. It runs at every milestone's gate, and its list is what the owner
+reads when the rows are gone through.</p>
+<p>A marked site refuses where the proposal is in doubt: it never admits a flow or a write
+that the proposed requirement would refuse. Where the proposal is itself a relaxation, such
+as a release by a gesture, the site is behind a setting that is off unless a deployment
+turns it on. When the workloads hold their targets, and again before the cutover, the owner
+goes through every parked and open row with what was learned and rules on it, and each
+ruling is filed with the CFC specification under the correspondence procedure, with its
+proof. A ruling that differs from what was built changes the code at the marked sites. The
+deployment does not move to this engine while a marker names a row with no ruling, unless
+the owner records for that row that it moves as built.</p>
 <h4>Ruled by the owner (21)</h4>
-<p>A milestone may build on each of these as stated. Each is still filed with the CFC
-specification, which is where its text and its proof belong.</p>
+<p>A milestone may build on each of these as stated, with no marker. Each is still filed
+with the CFC specification, which is where its text and its proof belong.</p>
 <div class="tw"><table>
 <thead><tr><th>Item</th><th>Ruling</th></tr></thead>
 <tbody>
@@ -2598,7 +2815,7 @@ proposed.</p>
 <tr><td>Consumed claims kept per confidentiality class</td><td><span class="id">LABEL-78</span> changes what a consume at one class can observe of another.</td><td>The work on changes of access</td></tr>
 <tr><td>Which exchange rules run when a boundary check is given evidence bound to a value</td><td>A discharge bound to a value (<span class="id">LABEL-27</span>, <span class="id">LABEL-76</span>) adds a fact about that value at the commit check. The rules that the evaluation of a read applies to a value would have to run there too, or the discharge matches nothing.</td><td>The work on changes of access</td></tr>
 </tbody></table></div>
-<h4>Open (10)</h4>
+<h4>Open (11)</h4>
 <p>These are not ruled. The work packages that need them build them as proposed.</p>
 <div class="tw"><table>
 <thead><tr><th>Item</th><th>Why it needs a ruling</th></tr></thead>
@@ -2610,6 +2827,7 @@ proposed.</p>
 <tr><td>An atom the engine classifies differently from the registry</td><td>Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under <span class="id">LABEL-15</span>, and the difference between the two runtimes is a finding under <span class="id">LABEL-18</span>.</td></tr>
 <tr><td>Session-scope values recorded as event inputs in the batch log</td><td>A value that lives only in a session is written to a durable log when a handler reads it.</td></tr>
 <tr><td>The acting principal of a sent event</td><td><span class="id">CORE-102</span> runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries.</td></tr>
+<tr><td>The labels of a text field's version, its anchors, and presence in it</td><td><span class="id">LABEL-95</span> gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals.</td></tr>
 <tr><td>An integrity a reader requires</td><td><span class="id">LABEL-92</span> and <span class="id">LABEL-93</span> treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and <code>skip</code> apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality.</td></tr>
 <tr><td>A pattern chosen by a labeled value, and its release by a gesture</td><td><span class="id">DATA-76</span> gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. <span class="id">LABEL-94</span> releases the part that comes from where the reference was found when a person's gesture installs it somewhere.</td></tr>
 <tr><td>A reference to a row whose existence is confidential, stored in a later event than the one that created it</td><td>The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated.</td></tr>
@@ -2623,15 +2841,15 @@ and the question is looked at again after the build.</p>
 <div class="tw"><table>
 <thead><tr><th>Module</th><th>Open questions</th></tr></thead>
 <tbody>
-<tr><td class="k">01 Targets</td><td>Which machine is the reference hardware. Whether the 95th percentile of the durable event, 4.0 ms, can hold on shared cloud storage. The size of the cap on machine-paced input and the rate of the bound per principal.</td></tr>
-<tr><td class="k">02 Language</td><td>The spellings of the added names. Whether there is one empty value. Whether the language adds a <code>compare</code> function for strings. What happens when the language turns out to be too small for a rewrite. Graphemes. The smallest time bucket. Whether a cost notice has to be acknowledged. Work over a whole large collection. Write-once fields. A wrapper type for a value that a pattern passes on and may not read. Whether <code>bind</code> keeps its name, since JavaScript's own <code>bind</code> binds leading arguments and a pattern takes one record.</td></tr>
+<tr><td class="k">01 Targets</td><td>Whether the 95th percentile of the durable event, 4.0 ms, can hold on shared cloud storage. The size of the cap on machine-paced input and the rate of the bound per principal.</td></tr>
+<tr><td class="k">02 Language</td><td>The spellings of the added names. Whether the language adds a <code>compare</code> function for strings. What happens when the language turns out to be too small for a rewrite. Graphemes. The smallest time bucket. Whether a cost notice has to be acknowledged. Work over a whole large collection. Write-once fields. A wrapper type for a value that a pattern passes on and may not read. Whether <code>bind</code> keeps its name, since JavaScript's own <code>bind</code> binds leading arguments and a pattern takes one record.</td></tr>
 <tr><td class="k">03 Compiler</td><td>How precise the static flow check should be about paths, and which rewrites it suggests. Where the lock lives, how a lineage is named, and how a copied pattern starts a new one. The byte format of the canonical encoding. Structured control flow against a flat form. Mutable local arrays. Whether compile time needs a target. Which analyses of the existing transformers the compiler shares.</td></tr>
-<tr><td class="k">04 Core</td><td>Whether to keep the proposed order of strings by code point, which differs from a JavaScript engine's <code>&lt;</code> for a character outside the basic plane against one from U+E000 to U+FFFF. Whether approximated mathematical functions may decide membership or order. The limits of a run (proposed: 1 ms on the reference hardware, 16 MiB per run, 4 MiB per value). Whether the WebAssembly build is committed or only its hash. Whether rows are kept in the browser across page loads. Whether the server spreads spaces over processes to contain a panic.</td></tr>
-<tr><td class="k">05 Data model</td><td>The hash function for minting (HMAC-SHA-256 is proposed). How often existing patterns redirect a stored scalar; if it is rare, the override relation may be left out of the first version. The cost of the first override on a large relation. Whether a row is removed with its last occurrence. Which handlers may read session-scope state. What a space that only stores a pattern reference does when the reference's home goes away, and whether a receiving space may refuse to install a pattern it has not approved. A bound reference whose row is later removed (default: the instance's input reads as absent). An interface field held twice, in the member's relation and in the interface relation (default: keep the copy). What a first use of a plan costs after a process that touches thousands of plans has evicted it.</td></tr>
+<tr><td class="k">04 Core</td><td>Whether to keep the proposed order of strings by code point, which differs from a JavaScript engine's <code>&lt;</code> for a character outside the basic plane against one from U+E000 to U+FFFF. The limits of a run (proposed: 1 ms on the reference hardware, 16 MiB per run, 4 MiB per value). Whether rows are kept in the browser across page loads. Whether the server spreads spaces over processes to contain a panic.</td></tr>
+<tr><td class="k">05 Data model</td><td>The hash function for minting (HMAC-SHA-256 is proposed). How often existing patterns redirect a stored scalar; if it is rare, the override relation may be left out of the first version. The cost of the first override on a large relation. Whether a row is removed with its last occurrence. Which handlers may read session-scope state. What a space that only stores a pattern reference does when the reference's home goes away, and whether a receiving space may refuse to install a pattern it has not approved. A bound reference whose row is later removed (default: the instance's input reads as absent). An interface field held twice, in the member's relation and in the interface relation (default: keep the copy). What a first use of a plan costs after a process that touches thousands of plans has evicted it. Shared values other than one string: rich text with marks, and a list that two people reorder at once. A text with thousands of anchors (default: each anchor after an edit's first change is moved, and the shared-note workload measures it). <strong>Product decision:</strong> what a person is offered when an edit made while offline for long is refused as stale, beyond their text as a copy.</td></tr>
 <tr><td class="k">06 Store</td><td>The size of a batch. Whether the sequencer starts another batch during a sync. The retention windows, which undo and owner recovery depend on. When a relation is loaded into memory. The chunk size. Whether every declared index gets change-index entries.</td></tr>
 <tr><td class="k">07 Views</td><td>When the compiler declares a derived relation, in a way an author can predict. Windows ordered by an aggregate over mixed label classes. Viewers that share nothing. The grace period and the size of the parked-view cache. The limit on a chain of rule firings and the default budget of a rule. Whether a firing over budget may be dropped. A jump to a far position in a large list would need a seek by rank. No index provides one, and none is planned.</td></tr>
 <tr><td class="k">08 Labels</td><td>The rate of the bound per principal and the size of the cap on machine-paced input. How a refusal names the requirement it failed without revealing a label, and what an author who may not read that label can be told. How many write sites a branch label that never shrinks refuses in the existing patterns, which decides whether a narrowing rule is asked for. What a frame tick costs in timing: releasing to cleared viewers each frame gives a weaker bound than shaping per second, and the filed ruling may attach conditions. Which kinds of atom, besides exchange units, are kept as they are in a stored label, and how often two labels of one class then get two identifiers.</td></tr>
-<tr><td class="k">09 Client</td><td>Whether the core fits under the size ceiling set before it is written, and the start-time budget of the WebAssembly build. How many handlers in the corpus can be predicted. Whether confirmed rows are kept across page loads. Whether session-scope rows survive a reload. Whether the worker hop fits one frame. The design of the realtime channel for state that is shared between sessions and never stored. The reference client hardware.</td></tr>
+<tr><td class="k">09 Client</td><td>Whether the core fits under the size ceiling that M8 sets from the cold-open target, and the start-time budget of the WebAssembly build. How many handlers in the corpus can be predicted. Whether confirmed rows are kept across page loads. Whether session-scope rows survive a reload. Whether the worker hop fits one frame. Presence beyond a text field: what names a room for pointers on a canvas, for who is looking at a list, or for a guest frame's own records, and who is admitted. The reference client hardware.</td></tr>
 <tr><td class="k">10 Effects</td><td>Who pays for a request that demand triggers is configuration (<span class="id">EFFECT-53</span>). Which payer is the default, and who may change it, are not decided. Whether a connector gets read-only access to a space's data, through an interface that enforces labels and never through the store's file. <strong>Product decision:</strong> what a person sees when a pattern asks for a sink the space has not bound. Also: which partition a commit that a read caused is in (default: the partition its request's label class is kept in), what a sink's binding states for requests on demand (default: two settings, both off unless set, for requests that demand triggers and for a request made for one viewer), how freshness buckets are aligned, the coalescing interval, and the retention of response rows.</td></tr>
 <tr><td class="k">11 Server</td><td>Which existing endpoints the new process must serve at its first release. Whether batches are pipelined. Whether the transport between servers is TCP with TLS or QUIC. Which server holds a space, and how a space moves. <strong>Product decision:</strong> whether an agent acting for a person uses a delegation or a session of its own principal. The batch caps, the queue bound, the idle time, and the rates have no chosen defaults.</td></tr>
 <tr><td class="k">12 Across</td><td>The lease length, which bounds exposure after a revocation. The validity of a fence confirmation and the allowance for clock skew. Whether a mirror is stored across restarts. Whether any existing pattern needs a chain of hops across three servers. How a cascade of rules across three or more spaces meets a target, with each commit after the one before.</td></tr>
@@ -2821,6 +3039,9 @@ words with these meanings.</p>
 <dt>Cause</dt><dd>What a new identity is minted from: the event that asked for it, the site in the plan that allocated it, and an ordinal.</dd>
 <dt>Owner</dt><dd>The instance or the row that a row of state belongs to.</dd>
 <dt>Occurrence</dt><dd>One membership of a row in a stored collection. A row may occur in a collection more than once.</dd>
+<dt>Text field</dt><dd>A field several people edit at once. It reads as a string and is written by edits that the core integrates in order.</dd>
+<dt>Edit</dt><dd>A list of changes to a text field, stated against one version of it. The core maps it through the edits committed since that version.</dd>
+<dt>Anchor</dt><dd>A position in a text field that the core moves with every edit. A range is two anchors.</dd>
 <dt>Interface relation</dt><dd>One row per member of a collection of instances, holding the interface fields that a listing selects, orders, filters, or searches on, so that a listing reads no member's plan.</dd>
 </dl>
 <h3>Change</h3>
@@ -2888,6 +3109,7 @@ words with these meanings.</p>
 <dt>Hole</dt><dd>A place in a template that a value fills.</dd>
 <dt>Delta</dt><dd>A change to rows or to a view's output, sent to a subscriber.</dd>
 <dt>Pending event</dt><dd>An event a client has sent and applied locally and the server has not yet acknowledged.</dd>
+<dt>Presence</dt><dd>Carets, selections, and who is present: shared between sessions and never stored.</dd>
 <dt>Confirmed rows</dt><dd>The rows the server sent a client for its subscriptions.</dd>
 <dt>Trusted action</dt><dd>An action whose surface a trusted party reviewed, with a disclosure set the person must have seen.</dd>
 <dt>Guest frame</dt><dd>A <code>cf-iframe</code> guest: unrestricted browser code in a sandboxed frame.</dd>
