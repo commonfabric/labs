@@ -9,16 +9,12 @@ import {
 } from "@commonfabric/test-support/test";
 
 import {
-  effectiveValue,
-  exportFromProfiles,
   exportLine,
-  homeRelative,
   MARKER,
-  parseSetting,
   profileCandidates,
   profilesToInspect,
   reexportFromProfiles,
-  reloadHint,
+  settingLine,
   shellKind,
   stripMarkedBlock,
   unexportFromProfiles,
@@ -42,6 +38,14 @@ describe("test-records-shell-config", () => {
   afterEach(async () => {
     await Deno.remove(home, { recursive: true }).catch(() => {});
   });
+
+  /** A zsh profile holding the export as the key tool wrote it. */
+  async function writeMarkedExport(text = ""): Promise<void> {
+    await Deno.writeTextFile(
+      join(home, ".zshenv"),
+      `${text}${MARKER}\n${exportLine("zsh", VARIABLE, KEY_PATH, home)}\n`,
+    );
+  }
 
   describe("shellKind()", () => {
     it("returns the family named by SHELL", () => {
@@ -158,326 +162,27 @@ describe("test-records-shell-config", () => {
     });
   });
 
-  describe("effectiveValue()", () => {
-    it("returns the path a value naming $HOME stands for", () => {
-      expect(effectiveValue('"$HOME/.config/k.json"', "/h")).toBe(
-        "/h/.config/k.json",
-      );
-      expect(effectiveValue("${HOME}/k.json", "/h")).toBe("/h/k.json");
-    });
-
-    it("holds a single-quoted value literally", () => {
-      expect(effectiveValue("'$HOME/k.json'", "/h")).toBe("$HOME/k.json");
-    });
-
-    it("holds an escaped dollar sign literally", () => {
-      expect(effectiveValue('"\\$HOME/k.json"', "/h")).toBe("$HOME/k.json");
-    });
-
-    it("returns a name that only starts like $HOME unchanged", () => {
-      expect(effectiveValue("$HOMEBREW/k.json", "/h")).toBe("$HOMEBREW/k.json");
-      expect(effectiveValue("$HOME/k.json", undefined)).toBe("$HOME/k.json");
-    });
-
-    it("drops a comment that follows the value", () => {
-      expect(effectiveValue('"/k.json" # the reporting key', "/h")).toBe(
-        "/k.json",
-      );
-      expect(effectiveValue('"/a#b.json"', "/h")).toBe("/a#b.json");
-    });
-  });
-
-  describe("homeRelative()", () => {
-    it("returns a path under the home directory through $HOME", () => {
-      expect(homeRelative("/h/.config/k.json", "/h")).toBe(
-        "$HOME/.config/k.json",
-      );
-      expect(homeRelative("/h/.config/k.json", "/h/")).toBe(
-        "$HOME/.config/k.json",
-      );
-    });
-
-    it("returns a path outside the home directory unchanged", () => {
-      expect(homeRelative("/etc/k.json", "/h")).toBe("/etc/k.json");
-      expect(homeRelative("/home2/k.json", "/h")).toBe("/home2/k.json");
-      expect(homeRelative("/h/k.json", undefined)).toBe("/h/k.json");
-    });
-  });
-
-  describe("parseSetting()", () => {
-    it("returns the value an export carries", () => {
-      expect(parseSetting(`export ${VARIABLE}="/k.json"\n`, VARIABLE)).toEqual({
-        line: `export ${VARIABLE}="/k.json"`,
-        exported: true,
-        value: "/k.json",
-      });
-    });
-
-    it("reports an assignment that is never exported", () => {
-      expect(parseSetting(`${VARIABLE}=/k.json\n`, VARIABLE)).toEqual({
-        line: `${VARIABLE}=/k.json`,
-        exported: false,
-        value: "/k.json",
-      });
-    });
-
-    it("reads a fish set with no flags as not exported", () => {
-      expect(parseSetting(`set ${VARIABLE} "/k.json"\n`, VARIABLE)).toEqual({
-        line: `set ${VARIABLE} "/k.json"`,
-        exported: false,
-        value: "/k.json",
-      });
-    });
-
-    it("reads fish's set, exported only with -x", () => {
-      expect(parseSetting(`set -gx ${VARIABLE} "/k.json"\n`, VARIABLE)).toEqual(
-        {
-          line: `set -gx ${VARIABLE} "/k.json"`,
-          exported: true,
-          value: "/k.json",
-        },
-      );
-      expect(parseSetting(`set -g ${VARIABLE} "/k.json"\n`, VARIABLE)?.exported)
-        .toBe(false);
-    });
-
-    it("takes one level of quoting off the value", () => {
-      expect(parseSetting(`export ${VARIABLE}='/k.json'\n`, VARIABLE)?.value)
-        .toBe("/k.json");
-      expect(
-        parseSetting(`export ${VARIABLE}="/a\\$b/k.json"\n`, VARIABLE)?.value,
-      ).toBe("/a$b/k.json");
-    });
-
-    it("reports fish's --unexport as not exported", () => {
-      expect(
-        parseSetting(`set --unexport ${VARIABLE} "/k.json"\n`, VARIABLE)
-          ?.exported,
-      ).toBe(false);
-      expect(
-        parseSetting(`set --export ${VARIABLE} "/k.json"\n`, VARIABLE)
-          ?.exported,
-      ).toBe(true);
-      expect(
-        parseSetting(`set -gx -u ${VARIABLE} "/k.json"\n`, VARIABLE)?.exported,
-      ).toBe(false);
-    });
-
-    it("reads past a comment that follows the value", () => {
-      expect(
-        parseSetting(
-          `export ${VARIABLE}="/k.json" # the reporting key\n`,
-          VARIABLE,
-        )?.value,
-      ).toBe("/k.json");
+  describe("settingLine()", () => {
+    it("returns the line an export, an assignment, or fish's set is", () => {
+      for (
+        const line of [
+          `export ${VARIABLE}="/k.json"`,
+          `${VARIABLE}=/k.json`,
+          `set -gx ${VARIABLE} "/k.json"`,
+          `set ${VARIABLE} "/k.json"`,
+        ]
+      ) {
+        expect(settingLine(`alias l=ls\n  ${line}\n`, VARIABLE)).toBe(line);
+      }
     });
 
     it("returns undefined for a mention that sets nothing", () => {
-      expect(parseSetting(`# ${VARIABLE} is the opt-in\n`, VARIABLE))
+      expect(settingLine(`# ${VARIABLE}=/k.json is the opt-in\n`, VARIABLE))
         .toBeUndefined();
-      expect(parseSetting(`echo "$${VARIABLE}"\n`, VARIABLE)).toBeUndefined();
-      expect(parseSetting("", VARIABLE)).toBeUndefined();
-    });
-  });
-
-  describe("exportFromProfiles()", () => {
-    function zsh(): Environment {
-      return environment({ SHELL: "/bin/zsh", HOME: home });
-    }
-
-    it("reports a conflicting line in the profile read after it", async () => {
-      const key = join(home, ".config", "k.json");
-      await Deno.writeTextFile(
-        join(home, ".zshrc"),
-        `export ${VARIABLE}="/somewhere/else.json"\n`,
-      );
-
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      // .zshrc is read after .zshenv, so what it says would win.
-      expect(updates).toEqual([
-        {
-          path: join(home, ".zshrc"),
-          outcome: "conflict",
-          existing: `export ${VARIABLE}="/somewhere/else.json"`,
-        },
-        { path: join(home, ".zshenv"), outcome: "added" },
-      ]);
-    });
-
-    it("appends the marked line to the profile", async () => {
-      const key = join(home, ".config", "k.json");
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      expect(updates).toEqual([
-        { path: join(home, ".zshenv"), outcome: "added" },
-      ]);
-      expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
-        `${MARKER}\nexport ${VARIABLE}="$HOME/.config/k.json"\n`,
-      );
-    });
-
-    it("keeps an existing profile's contents and its trailing newline", async () => {
-      await Deno.writeTextFile(join(home, ".zshenv"), "alias l=ls");
-      const key = join(home, ".config", "k.json");
-
-      await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
-        `alias l=ls\n\n${MARKER}\nexport ${VARIABLE}="$HOME/.config/k.json"\n`,
-      );
-    });
-
-    it("reports the same value as already present and writes nothing", async () => {
-      const key = join(home, ".config", "k.json");
-      await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-      const before = await Deno.readTextFile(join(home, ".zshenv"));
-
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      expect(updates).toEqual([
-        { path: join(home, ".zshenv"), outcome: "present" },
-      ]);
-      expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(before);
-    });
-
-    it("reports a value that only starts the same as a conflict", async () => {
-      const key = join(home, ".config", "k.json");
-      await Deno.writeTextFile(
-        join(home, ".zshenv"),
-        `export ${VARIABLE}="${key}.backup"\n`,
-      );
-
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      expect(updates[0]?.outcome).toBe("conflict");
-    });
-
-    it("accepts an export that carries a comment after it", async () => {
-      const key = join(home, ".config", "k.json");
-      await Deno.writeTextFile(
-        join(home, ".zshenv"),
-        `export ${VARIABLE}="$HOME/.config/k.json" # the reporting key\n`,
-      );
-
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      expect(updates[0]?.outcome).toBe("present");
-    });
-
-    it("reports a single-quoted $HOME as the other value it is", async () => {
-      const key = join(home, ".config", "k.json");
-      await Deno.writeTextFile(
-        join(home, ".zshenv"),
-        `export ${VARIABLE}='$HOME/.config/k.json'\n`,
-      );
-
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      // Single quotes expand nothing, so that line names a file called
-      // "$HOME/.config/k.json" and not the one being installed.
-      expect(updates[0]?.outcome).toBe("conflict");
-    });
-
-    it("reports an assignment that is never exported", async () => {
-      const key = join(home, ".config", "k.json");
-      await Deno.writeTextFile(
-        join(home, ".zshenv"),
-        `${VARIABLE}="$HOME/.config/k.json"\n`,
-      );
-
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      expect(updates).toEqual([{
-        path: join(home, ".zshenv"),
-        outcome: "unexported",
-        existing: `${VARIABLE}="$HOME/.config/k.json"`,
-      }]);
-    });
-
-    it("reports a missing login profile rather than creating one", async () => {
-      await Deno.writeTextFile(join(home, ".bashrc"), "");
-      const env = environment({ SHELL: "/bin/bash", HOME: home });
-
-      const updates = await exportFromProfiles(
-        VARIABLE,
-        join(home, "k.json"),
-        env,
-        "darwin",
-      );
-
-      expect(updates).toEqual([
-        { path: join(home, ".bash_profile"), outcome: "absent" },
-        { path: join(home, ".bashrc"), outcome: "added" },
-      ]);
-      // Creating it is what stops a login shell reading .profile.
-      await expect(Deno.stat(join(home, ".bash_profile"))).rejects.toThrow();
-    });
-
-    it("reports a line pointing elsewhere as a conflict", async () => {
-      await Deno.writeTextFile(
-        join(home, ".zshenv"),
-        `export ${VARIABLE}="/somewhere/else.json"\n`,
-      );
-      const key = join(home, ".config", "k.json");
-
-      const updates = await exportFromProfiles(VARIABLE, key, zsh(), "darwin");
-
-      expect(updates).toEqual([{
-        path: join(home, ".zshenv"),
-        outcome: "conflict",
-        existing: `export ${VARIABLE}="/somewhere/else.json"`,
-      }]);
-    });
-
-    it("updates every bash profile that exists", async () => {
-      await Deno.writeTextFile(join(home, ".bashrc"), "");
-      await Deno.writeTextFile(join(home, ".bash_profile"), "");
-      const env = environment({ SHELL: "/bin/bash", HOME: home });
-
-      const updates = await exportFromProfiles(
-        VARIABLE,
-        join(home, "k.json"),
-        env,
-        "darwin",
-      );
-
-      expect(updates.map((update) => update.path)).toEqual([
-        join(home, ".bash_profile"),
-        join(home, ".bashrc"),
-      ]);
-      for (const update of updates) expect(update.outcome).toBe("added");
-    });
-
-    it("creates the first profile when the shell has none", async () => {
-      const env = environment({ SHELL: "/bin/fish", HOME: home });
-
-      const updates = await exportFromProfiles(
-        VARIABLE,
-        join(home, "k.json"),
-        env,
-        "linux",
-      );
-
-      const path = join(home, ".config", "fish", "config.fish");
-      expect(updates).toEqual([{ path, outcome: "added" }]);
-      expect(await Deno.readTextFile(path)).toBe(
-        `${MARKER}\nset -gx ${VARIABLE} "$HOME/k.json"\n`,
-      );
-    });
-
-    it("raises a profile that cannot be read", async () => {
-      await Deno.mkdir(join(home, ".zshenv"));
-
-      await expect(
-        exportFromProfiles(VARIABLE, join(home, "k.json"), zsh(), "darwin"),
-      ).rejects.toThrow();
-    });
-
-    it("returns nothing when there is no home directory to write in", async () => {
-      expect(
-        await exportFromProfiles(VARIABLE, "/k.json", environment({})),
-      ).toEqual([]);
+      expect(settingLine(`echo "$${VARIABLE}"\n`, VARIABLE)).toBeUndefined();
+      expect(settingLine(`export ${VARIABLE}_OTHER=/k.json\n`, VARIABLE))
+        .toBeUndefined();
+      expect(settingLine("", VARIABLE)).toBeUndefined();
     });
   });
 
@@ -524,7 +229,7 @@ describe("test-records-shell-config", () => {
 
     it("removes what it wrote and leaves the rest of the file", async () => {
       await Deno.writeTextFile(join(home, ".zshrc"), "alias l=ls\n");
-      await exportFromProfiles(VARIABLE, KEY_PATH, zshEnv(), "darwin");
+      await writeMarkedExport();
 
       const removals = await unexportFromProfiles(
         VARIABLE,
@@ -565,6 +270,54 @@ describe("test-records-shell-config", () => {
       );
     });
 
+    describe("with a profile it cannot change", () => {
+      const TEXT = `${MARKER}\nexport ${VARIABLE}="$HOME/k.json"\n`;
+
+      /** Asks both to change the profile, and says what each did. */
+      async function attempt(): Promise<unknown[]> {
+        return [
+          await unexportFromProfiles(VARIABLE, KEY_PATH, zshEnv(), "darwin"),
+          await reexportFromProfiles(
+            VARIABLE,
+            KEY_PATH,
+            join(home, "moved.json"),
+            zshEnv(),
+            "darwin",
+          ),
+        ];
+      }
+
+      it("reports one it cannot read and leaves it", async () => {
+        // A directory where the profile goes cannot be read as one.
+        const profile = join(home, ".zshenv");
+        await Deno.mkdir(join(profile, "inside"), { recursive: true });
+
+        expect(await attempt()).toEqual([
+          [{ path: profile, outcome: "inaccessible" }],
+          [],
+        ]);
+      });
+
+      it("reports one it can read but not rewrite and leaves it", async () => {
+        // A profile linked into a directory that cannot be written, as a
+        // read-only dotfiles checkout is.
+        const store = join(home, "store");
+        await Deno.mkdir(store);
+        await Deno.writeTextFile(join(store, "zshenv"), TEXT);
+        await Deno.symlink(join(store, "zshenv"), join(home, ".zshenv"));
+        await Deno.chmod(store, 0o500);
+        try {
+          expect(await attempt()).toEqual([
+            [{ path: join(home, ".zshenv"), outcome: "inaccessible" }],
+            [],
+          ]);
+        } finally {
+          await Deno.chmod(store, 0o700);
+        }
+        expect(await Deno.readTextFile(join(store, "zshenv"))).toBe(TEXT);
+      });
+    });
+
     it("returns nothing when no profile mentions it", async () => {
       await Deno.writeTextFile(join(home, ".zshenv"), "alias l=ls\n");
       expect(await unexportFromProfiles(VARIABLE, KEY_PATH, zshEnv(), "darwin"))
@@ -596,8 +349,7 @@ describe("test-records-shell-config", () => {
     }
 
     it("points what it wrote at the new value, in place", async () => {
-      await Deno.writeTextFile(join(home, ".zshrc"), "alias l=ls\n");
-      await exportFromProfiles(VARIABLE, KEY_PATH, zshEnv(), "darwin");
+      await writeMarkedExport();
       await Deno.writeTextFile(join(home, ".zshenv"), "# end\n", {
         append: true,
       });
@@ -645,15 +397,6 @@ describe("test-records-shell-config", () => {
       ).toEqual([]);
       expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
         `${line}\n${other}`,
-      );
-    });
-  });
-
-  describe("reloadHint()", () => {
-    it("returns the command that loads the profile", () => {
-      expect(reloadHint("/h/.zshrc", "zsh")).toBe(". /h/.zshrc");
-      expect(reloadHint("/h/config.fish", "fish")).toBe(
-        "source /h/config.fish",
       );
     });
   });
