@@ -179,6 +179,7 @@ export const NEXT_RUN_STATE_FIELDS = {
   policyTrace: sourceRunEvidence,
   policyTracePath: sourceRunEvidence,
   browses: carriedContext,
+  browsingRun: carriedContext,
   cfcModelContext: carriedContext,
   observedImageFrames: {
     kind: "excluded",

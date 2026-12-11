@@ -41,9 +41,11 @@ that predates sessions never did). The Weaver sends `"browserHost": {"sessions":
 conversation's first job, and CFS sends `context.person`. Any other job with a
 browser host browses as it would without this design, through a `browser` child on the
 unnamed session, and so does every console turn. The runner chooses once, as the
-job starts. So no combination of an older or newer Weaver, CFS and runner loses what works
-today. With all three new, a job that is not plainly on the web, or lacks
-consent, has no browser. The child's path is deleted when no supported Weaver lacks sessions and console
+job starts, between sessions and that child. So no combination of an older or
+newer Weaver, CFS and runner loses what works today. With all three new, a job
+whose words the person consented to may start browsing runs, and its own agent
+judges whether to ("Which runs browse", below); a job without consent has no
+browser. The child's path is deleted when no supported Weaver lacks sessions and console
 turns browse in sessions too.
 
 Revisit this design when any of the following changes: the Weaver gains a
@@ -95,8 +97,12 @@ gains a source that a declassifier reports as missing today.
   falls within the person's consent, and answers true or false.
 - **Typed value.** A value whose type is one of: boolean, number, date, one
   string from a list the asker supplied (an enumeration), site, URL reference,
-  or node reference. An answer may be a record with named fields, or a list of
-  at most 50 entries, each of these types. Free text is never a typed value.
+  node reference, or passage reference. An answer may be a record with named
+  fields, or a list of at most 50 entries, each of these types. Free text is
+  never a typed value.
+- **Passage reference.** An opaque token the harness mints for at most 500
+  characters of page text a subagent selected (CFC BD34), at most 50 in an
+  answer. Only the person's display reads the text.
 - **URL reference.** An opaque token that the Weaver mints for an address. The
   holder of a URL reference sees the address's site and never the address.
   A URL reference minted by a read-only session may open a session of
@@ -110,9 +116,11 @@ gains a source that a declassifier reports as missing today.
   harness binds each one to its session.
 - **Browsing scope.** The thing that a run's locked-down sessions belong to,
   so that a follow-up in the same conversation can use them again.
-  - For an ask's job, the scope is the want that the job runs: the job's
-    `context.wants == [want_id]`.
-  - The scope ends when the want leaves status `live`. The Weaver learns this
+  - For an ask's job, the scope is its conversation, which the command host
+    names as `context.browsingScope` (see "Browsing scope"), or else the want
+    that the job runs: the job's `context.wants == [want_id]`.
+  - The scope ends when the want of the conversation's latest job leaves
+    status `live`. The Weaver learns this
     from the wants list it already reads (`GET /wants-engine/wants`), whose
     generation changes when a want's status changes.
   - For a `/cf-harness` console turn, the scope is the turn.
@@ -259,7 +267,10 @@ gains a source that a declassifier reports as missing today.
      it starts the job, and passes it in `context.standingGrants`. This also
      gives consent to jobs that CFS starts with no prompt, such as a want the
      background worker resumes. The consent checker judges each goal against
-     the want's text, and a want that names no act covers no goal.
+     the want's text, and a want that names no act covers no goal. The grant
+     ends when the person retires the want or withdraws its stance, and CFS
+     tells the runner then, while the job runs ("Hearing that a want
+     changed").
    - CFS sets `context.directCommand` only for words the person wrote or
      accepted: a want said now, or a kept want the person starts with
      `wants.start`. The text must be exactly what the surface showed, and the
@@ -334,9 +345,11 @@ gains a source that a declassifier reports as missing today.
 
    A URL reference or a node reference carries the labels of the result it
    came from. A typed answer carries the labels of everything its subagent
-   read. The result of a job that browses is kept with the label of all the run
-   read (`report.resultLabel`). Each of these follows §13.13.19 of the CFC
-   specification.
+   read. Whatever the runner stores of what an agent wrote is stored with its
+   label, clause by clause (§13.13.19.14): a job's result with the label of all
+   the run read (`report.resultLabel`), the text and the tool steps of each
+   turn with the label of the model context they were written in, and each receipt with the label of
+   what decided it and of the main agent's context. Each of these follows §13.13.19 of the CFC specification.
 
    The CFC specification rules as follows (§13.13.19, merged in
    [specs#113](https://github.com/commonfabric/specs/pull/113)):
@@ -362,8 +375,8 @@ gains a source that a declassifier reports as missing today.
       site, not by origin. The checker verdicts discharge `prompt-influence`
       for one action.
    3. **Typed values get `InjectionSafe`.** The harness adds `InjectionSafe`
-      to every boolean, number, date, enumeration, node reference and URL
-      reference, and to each checker's verdict. This discharges the
+      to every boolean, number, date, enumeration, node reference, URL
+      reference and passage reference, and to each checker's verdict. This discharges the
       material-risk caveat only, never `prompt-influence`. A site string,
       including the site shown for a URL reference, keeps the material-risk
       caveat, because a domain name can spell words. The main agent's
@@ -820,13 +833,13 @@ declassifier.
     call for, by explicit delivery wording, never negated wording. For
     example, "buy foo and ship it to me" calls for the shipping address.
 - A declassifier that releases a hit adds `released-to-site(S)` as an
-  alternative to each clause of the hit that is exactly `User(p)`, and leaves
-  caveat clauses as they are. A hit with any other clause is withheld,
-  including a clause that has `User(p)` among other alternatives, such as the
-  person's account data or a value already released to another site.
-  §13.13.19.8 releases every clause that has `User(p)` among its alternatives,
-  so this is stricter (see "Where the code departs from the CFC
-  specification"). It adds
+  alternative to each clause of the hit that has `User(p)` among its
+  alternatives, keeps that clause's other alternatives, and leaves caveat
+  clauses as they are (§13.13.19.8). A hit with any other clause is withheld,
+  and so is a malformed one, such as a clause with a caveat or an expiry
+  among its alternatives. No declassifier's rule covers a value read in a
+  signed-in session, so a hit whose clause holds the person's account data is
+  withheld too. It adds
   `ifc.integrity: [ReleaseDecided{declassifier, site, valueDigest, intentId}]`,
   where `intentId` is the run's intent, or `want:<id>` for a standing grant.
 - What the main agent sees of a release is the released hits, each as an
@@ -835,11 +848,12 @@ declassifier.
   declassifier needs and search does not have: words the harness fixes. It never
   sees a count of withheld hits or any per-source status. Every answer, an empty
   one, a report of a missing source and a failure included, carries `User(p)`
-  with the alternative `released-to-site(S)`, and every clause of the hits
-  searched that is not exactly `User(p)`, their caveats among them. So a main
-  agent that has searched for S acts only on S from then on, and an answer that
-  any hit of someone else's took part in is withheld whole, as is one with an
-  unlabeled hit. `AnswerReleased{person, site, intentId, structureDigest}` is the
+  with the alternative `released-to-site(S)`, and the caveats of every hit
+  searched. So a main agent that has searched for S acts only on S from then
+  on. An answer that a hit with any other clause took part in, someone else's
+  data, a space's, or a value of the person's that does not name them as a
+  reader, is withheld whole, as is one with an unlabeled hit.
+  `AnswerReleased{person, site, intentId, structureDigest}` is the
   evidence, bound to the answer. The command host's own words never reach the
   main agent. For a browsing run, CFS searches only the sources whose hits carry
   what a release reads, Gmail, iMessage, Signal Desktop, Telegram and WhatsApp,
@@ -883,8 +897,13 @@ Labs and CFS agree on this shape:
   of the command ledger. Each receipt moves the job's `seq`, so the Weaver's
   change feed tells it to read the status again. Receipts do not travel on
   the `/agent-job-browser` relay.
-- Every receipt has `type`, `at` (an ISO time) and `run` (the id of the
-  harness run that emitted it), and is one of:
+- Every receipt has `type`, `at` (an ISO time), `run` (the id of the
+  harness run that emitted it), and, once the runner stores it, `label`. An
+  answer's receipt carries the label of what its subagent read, an
+  action's the label of what its outcome was decided from, the checkers'
+  reading included, and a need's the label of the outcome its agent was told. The runner joins to every receipt the label of the main
+  agent's model context when it was recorded, which covers a question or a
+  goal the main agent wrote. Each receipt is one of:
   - `{ type: "subagent", id, role: "research" | "logged-in" | "reader" | "checker" | "consent-checker" | "finder", session?, question, schema }`
   - `{ type: "answer", subagent, status: "answered" | "no-answer", value? }`
   - `{ type: "action", id, session, site, action, from?, reason?, goal, tier?: "ordinary" | "elevated", proposalDigest?, actionDigest?, verdicts: [{ by: "consent" | "goal" | "scam" | "side-effect", verdict: boolean | null }], outcome: "performed" | "refused" | "failed", handoff?: "done" | "declined", refusedAt?: "code-checks" | "consent" | "describe" | "checkers" }`
@@ -966,14 +985,32 @@ nothing about a release.
   setting off, only an intent gives consent. A want whose aspect the engine
   has not read is treated as one-off, as `wants_ledger.authority.used`
   treats it.
+- **A want's changes.** Whenever a want that has had a job changes status or
+  confirmed stance, CFS sends the runner the want's whole state with
+  `POST /wants/<want id>/changed`:
+  `{ "person": "<DID>", "live": <boolean>, "grant": "<words>" | null }`.
+  `live` says whether the want is still `live`. `grant` is the `text` that
+  CFS would put in the want's jobs' `standingGrants` now, or null when it
+  would give them no grant. The call is the only way
+  the runner learns that a grant has ended or a scope has ended ("Hearing
+  that a want changed"), so CFS sends the calls for one want in the order of
+  its changes, and a call the runner has not answered with 200 is still owed:
+  CFS sends the want's latest state before its next request to the runner.
+  The runner renames a new token file, `<socket>.token`, into place each time
+  it starts. CFS launches the runner with `--host-sends-wants`. CFS watches
+  the runner's directory, and when that file appears,
+  sends what it owes, in order, and then `POST /wants/delivered` with the body
+  `{}`, whether or not it owed anything. It does the same when it starts and
+  finds the file there, since a runner that started while CFS was down waits
+  for it too. The runner writes the file only once its socket listens.
 - **The person.** `context.person` is the person's DID, the owner of the want
   store. The `subject` of `web-account-data` and `released-to-site` is that
   DID.
 - **The relay.** `/agent-job-browser` and `agent.job-browser-result` carry
   contract B unchanged, and `agent.job-browser-detach` relays a detach.
-  `agent.job-status` passes the runner's `receipts` through unchanged
-  (`src/lib/agent_jobs.py`, `SNAPSHOT_FIELDS`), and keeps them out of the
-  command ledger, as it already keeps `browser`.
+  `agent.job-status` passes the runner's `receipts` and `passages` through
+  unchanged (`src/lib/agent_jobs.py`, `SNAPSHOT_FIELDS`), and keeps them out
+  of the command ledger, as it already keeps `browser`.
 - **Labels kept whole.** The retirement drop in `is_retired_clause` retires
   only a `Resource` clause of exactly the shape `{ type, class, subject }`
   whose class is in the connector builders' closed vocabulary: email,
@@ -1021,63 +1058,159 @@ the person consented with reach a run that browses: a prompt or message that an
 intent was minted over, or a prompt that is exactly the text of the standing
 grant's want. Every agent's ceiling admits the run's `browser-task`.
 
+#### Hearing that a want changed
+
+CFS tells the runner of each change to a want that has had a job with
+`POST /wants/<want id>/changed`, on the runner's socket and with its token,
+as every other request is
+([`runtime/agent-runner/src/local-jobs/api.ts`](../../runtime/agent-runner/src/local-jobs/api.ts)).
+The body is exactly `{ person, live, grant }`, and the runner refuses any
+other shape with 400 `invalid_request`. Each call is the want's whole state, so
+a repeated call changes nothing. The runner answers 200 whether or not it holds
+a job of the want.
+
+- **The grant ends.** The want's standing grant holds only while the want is
+  live, and only for the words `grant` names. Once it no longer holds for the
+  words in a running job's `context.standingGrants`, for the same person, that
+  job's grant ends for good. The harness withdraws each request to the person
+  that the run made while it held the grant and that the person has not
+  answered, and does not send an action whose consent the consent checker
+  judged while the run held the grant. An operation already sent otherwise
+  completes, since every check it rests on was made while the grant held. From
+  then on the grant is in none of the run's consent: no check accepts it, the
+  consent checker is not shown its words, a value released under it and a
+  card number that only its words hold are not entered, and a need stated
+  while the run held it releases nothing (`consent-ended`). A run left with no
+  consent sends the host nothing more. A later call that gives the grant again
+  does not give it back to that run. The runner keeps each want's latest
+  call, and a job starts with its grant only when that call gives it for the
+  job's words, or when no call has come for the want. CFS launches the runner
+  with `--host-sends-wants`, which declares that it sends these calls after
+  every start. With it, when the runner starts, the queued jobs that read the
+  person's consent wait until CFS sends `POST /wants/delivered`, which it
+  sends once it has sent every call it owed; the runner takes both while it
+  is still starting, and if `delivered` comes before its recovery, nothing
+  waits. A runner launched without it holds nothing.
+- **The scope ends.** When `live` is false, each of the person's browsing
+  scopes whose latest job runs the want has ended. A job's scope is the one
+  its context names, or else its one want. The runner drops its record of
+  each such scope's sessions, and a later job of the scope starts with no
+  session. A job of the scope that is still running lists, finds, reaches
+  and opens none of its locked-down sessions from then on, and keeps nothing
+  in the record. Its read-only sessions end with the job, as ever.
+
 #### Which runs browse
 
-A run that has shown the model any of the person's unlabeled data can never
-browse safely, and a job's `instructions` and `context` hold such data: the
-person's other wants, recent requests, earlier answers, panel titles, and the
-text of attachments. Whether a run browses also shows in the sites it visits. So
-the choice is made once, before the first model turn, from the person's words and
-from nothing else of theirs, by a strict rule of its own
-([`runtime/cf-harness/src/browsing/browsing-task.ts`](../../runtime/cf-harness/src/browsing/browsing-task.ts),
-`isBrowsingTask`).
-BD33 of the CFC specification has the job's own agent decide instead, and
-"Where the code departs from the CFC specification" records the difference.
+Nothing decides, before a job starts, whether it will browse (BD33 of the CFC
+specification). A job runs as any job does, and its agent reads what its
+ceiling admits, the person's data included. Where the agent judges that the
+web would help with what the person asked, it **starts a browsing run** with
+the `start_browsing` tool
+([`runtime/cf-harness/src/tools/start-browsing.ts`](../../runtime/cf-harness/src/tools/start-browsing.ts),
+[`runtime/cf-harness/src/browsing/starter.ts`](../../runtime/cf-harness/src/browsing/starter.ts)).
+The run's main agent is a child of the job's agent, which is the run's
+**starter**. The run's answer returns to the starter with its whole label,
+and the starter observes it only where its own read ceiling and observation
+policy admit that label.
 
-- A run **browses** when it has a browser host, the person consented to its
-  words (an intent over them, or a standing grant for the want they are the text
-  of), the words hold a sign that they ask for the web, and they hold no sign
-  of the person's own.
-  - A sign of the web is an address, a domain, the name of a well-known site, a
-    word such as "online" or "on their website", or a request that opens with
-    an act people do on websites, such as "buy foo" or "book a table". The
-    absence of other signs is not one.
-  - A sign of the person's own is a word for themself ("my sister"), for their
-    data on this device (email, inbox, calendar, contacts, files, notes), or
-    for what others told them. What a site they name keeps for them
-    ("my orders", "my cart", "my messages", with the site named) is not such a
-    sign, nor are words such as "ship it to me". "Sign in to
-    https://shop.example and check my messages" browses. "What reviews did my
-    manager write about me this year?" does not.
-  - Nothing a caller states of the task, and no name of a piece, pattern, skill
-    or attachment, has any part in it.
-- Any other run is **ordinary**, and so is one the rule is unsure of. Where its job browses in sessions as the opening section says, it holds no
-  browsing tool, and is
-  otherwise as a run without a host.
-- A run that browses is given the task and the harness's own instructions, and
-  nothing else of the job: not its `instructions`, `context`, `inputs`, pieces,
-  attachments or images, not `resultSchema`, and not its `tags`, `domains` or
-  `depth`. Its tools are the harness's list, the same for every job. Its result is
-  the final answer's text. Its workspace is shared with no job that does not
-  browse. It has no fabric session.
-- A **message** to a running job that browses is decided as a follow-up's words
-  are. It is delivered to the run only when the person consented to it and it may
-  browse. Otherwise it waits, with every message after it, and opens a follow-up
-  job.
-- A **follow-up job** to one that browsed inherits that job's sign of the web, so
-  that "what did you find?" and "now buy the second one" browse. Words with any
-  sign of the person's own, or without consent of their own, do not.
-  - It goes on from the earlier run's transcript, with its labels, when its words
-    would not browse without it, that run browsed for the same person in the same
-    browsing scope, and everything in the transcript is labeled. No label has a
-    part in the choice. Consent is never continued.
-  - Otherwise, and after an ordinary job, it starts anew, with the earlier prompts
-    of the conversation's jobs that browsed in the same scope.
-- An ordinary follow-up never goes on from a run that browsed, since what that
-  run read stays under its rules. It goes on from the run of the nearest ordinary
-  job before it. A run is never resumed as one that browses. The
-  harness records of each run whose browsing it does and in which scope, and
-  refuses to continue a run across either.
+- A job may start runs when its host keeps sessions, the runner read the
+  person's consent as it added the job, its profile's task role is
+  `direct-command`, and CFS names the person. The person must have consented to
+  the job's words: an intent was minted over them, or they are the text of the
+  want its standing grant names. Such a job has the `start_browsing` tool
+  beside its profile's tools, and no other browser. Any other job in sessions
+  has no browser at all.
+- The starter's guidance is fixed text: look in the person's data first where
+  the answer may be there; start a run where the web would help, whether or
+  not the person asked for the web in words; do not start one where the task
+  does not need it; and ask whether a reasonable person who gave the task
+  would be surprised that it went to the web. The model judges. No rule over
+  the person's words has a part in it.
+- **The start is a release** of its task text, which the sites the run visits
+  observe, and it carries everything the starter has observed.
+  - Where the starter has observed nothing but the person's words that its
+    consent covers, and text fixed by the harness, R-prompt covers the task
+    text, whether the person wrote it or the starter reworded it. The starter
+    has then called no tool, and was given no `instructions`, `context`,
+    attachment, image, input, result schema, earlier transcript, or message
+    without an intent.
+  - Otherwise the start is also a need to the task, which the starter states
+    and supplies, and R-need releases it with a basis: what the starter holds
+    has no caveat, or the consent checker judged the task text and the needs
+    together against the person's words. Anything the starter was given beyond
+    the person's consented words carries no label, so the harness counts it as
+    the person's data with both caveats of text someone else wrote. The task
+    text takes no `Generalized` evidence and counts toward no limit.
+  - The label test of §13.13.19.8 applies to what the starter holds: a clause
+    that is not the person's to add to refuses the start. A clause scoped to
+    one site, the person's account data there or a value released to it, is
+    not released to the task: the main agent holds it as it is and is
+    confined to that site, and the consent checker that judges the start is
+    the one for that site. A clause the main agent's ceiling does not admit
+    refuses the start.
+  - The main agent's observation policy refuses a task text that carries the
+    material-risk caveat. So a starter that has read what someone else wrote
+    gives `request: true` instead of a task text: trusted code copies the
+    person's words that an intent covers, the job's prompt and each later
+    message, oldest first, or the latest alone for a run it goes on from.
+    R-need releases those words as it releases a task text the starter
+    writes, so a start that is a need refuses them past 4000 characters. A
+    payment card number in a task text the starter writes is replaced by words
+    that say one was there.
+- **Needs the starter supplies** (BD31's `from`). The starter gives what it
+  found of the person's that the task needs, each as a need with its value.
+  Code validates the value against the need's schema, the starter's run is
+  named as what brought it to the need's level, and the value is released by
+  the rule of the need's destination, with the label of what the starter
+  holds. Where that holds a clause scoped to one site, the value may come from
+  it, and no need is released. A need to the task is counted toward the run's
+  eight, whatever its outcome, and the main agent finds a released value in
+  its first message, each string as a value reference. A value released to
+  one site is held until the main agent has a locked-down session bound to
+  that site, and comes with the result of the `browser_sessions` call that
+  opens it, or in the first message where the scope's earlier jobs left one
+  open, since a main agent that holds a released value opens no session. A
+  need to the task past the run's eighth comes to `none`, and its receipt
+  records it as refused for the count. A payment card
+  number in a string released to the task is replaced by words, and a value
+  to the task that otherwise holds one is not released. A value to one site
+  is released by its rule whatever it holds, as BD37 leaves a number in the
+  person's stored data to the release's own rule. What a need says it is, the
+  starter wrote, so the main agent is given it only where it could read a task
+  text the starter wrote; otherwise it is given the values alone.
+- The start, its task text, its needs, its basis and its evidence are
+  recorded in a `start` receipt, and each need in a `need` receipt, whether
+  the start went ahead or was refused. A job runs one browsing run at a time.
+- A browsing run's main agent is given its task text and released values, the
+  harness's own instructions, and nothing else of the job. Its tools are the
+  harness's list, the same for every run. It has no fabric session and no
+  workspace tool. Its answer is the final answer's text, labeled with
+  everything it read (BD35). The starter passes it on whole, passage
+  references included (BD34).
+- The job's record says `browses: true` from the first `start` receipt of a
+  run that went ahead, before anything the run did reaches the record, and
+  that never changes. A job's receipts are listed whenever it has any.
+- **Messages.** Every message to a job that may start runs reaches its agent,
+  with the intent the runner minted over it. A message that arrives while a
+  run works stops the run, and the agent reads it at its next turn. A run
+  started on the agent's last turn takes no message, since no turn is left to
+  read it, and the message stays with the runner, as one does that arrives
+  as a job ends. The agent
+  gives a message to a browsing run on the terms of a task text: it starts the
+  run again, with `continues: true`, to go on from the run it started last,
+  which keeps that run's count of needs. What the person declined in a run
+  stays declined for the rest of the job.
+- **Follow-ups.** A follow-up job goes on from its predecessor's run, as any
+  follow-up does, with the labels of what that run's agent read. `continues:
+  true` goes on from the latest browsing run of the conversation, which the
+  run that started it records, when that run browsed for the same person in
+  the same browsing scope and its whole transcript is labeled. The main
+  agent's context then starts as the label of that transcript. Consent is
+  never continued. A follow-up never goes on from a run that browsed in
+  sessions as its job's own main agent, as runs of a runner that decided
+  before a job started did: it goes on from the run of the nearest job before
+  it whose run did not, and the harness refuses to continue or resume such a
+  run as a job.
 - A console turn has no consent, so it never browses in sessions.
 
 #### The declassifiers and the release
@@ -1129,13 +1262,31 @@ of mail its subject and text, otherwise the value alone as `value`. It
 never holds the hit's references or extras, because a message's reference
 can embed the other party's phone number and a mail hit's extras name the
 person's accounts and correspondents. Its label adds the `released-to-site`
-alternative to every clause that is exactly `User(p)`, and keeps every caveat
-clause unchanged, with no alternative. Text another party wrote, a mail
-message or a text message's code, also carries both page caveats, whichever
-its label lacks. A hit with any other clause is withheld, a clause with any
-other alternative beside `User(p)` included, which is stricter than
-§13.13.19.8. The caveats do not keep the hit from a page, because the egress
-ceiling for a web site admits them (CFC §13.13.19.8).
+alternative to every clause that has `User(p)` among its alternatives, and
+keeps that clause's other alternatives. A message row with a reader for each
+participant, `anyOf(User(p), User(q))`, is such a clause, and so is a value
+already released to another site. Every caveat clause is kept unchanged, with
+no alternative. Text another party wrote, a mail message or a text message's
+code, also carries both page caveats, whichever its label lacks. A hit with
+any other clause is withheld: another person's `User(q)` as a clause of its
+own, a space, or a resource with no `User(p)` beside it. The caveats do not
+keep the hit from a page, because the egress ceiling for a web site admits
+them (CFC §13.13.19.8).
+
+The label test says only that the hit is the person's to release. What is
+released is what a declassifier's rule above covers. None of them covers a
+value read in a signed-in session, so such a hit is withheld whatever its
+facts say. The harness knows such a value by its label, whose clause holds the
+account data of a site beside `User(p)`.
+
+The structure of the answer, which hits there are and the rest, carries
+`anyOf(User(p), released-to-site(S))` and the caveats of the hits searched. A
+well-formed clause with `User(p)` among its alternatives gains the release
+and keeps its other alternatives, which the answer's own clause implies.
+§13.13.19.8 searches only sources whose every clause is one of these two
+kinds. The command host chooses the sources here, so an answer that a hit
+with a clause of any other kind took part in is refused whole, and its
+refusal carries that clause.
 
 The released hit's `ifc.integrity` gains the evidence of the release:
 `{ "type": "https://commonfabric.org/cfc/atom/browser/ReleaseDecided", "declassifier", "site", "valueDigest", "intentId" }`.
@@ -1169,16 +1320,48 @@ states a need with a schema that code checks, a finder subagent whose ceiling
 admits the person's own data picks the value from what search returns, code
 brings the value to the stated level and validates it, and R-need or
 R-declassify (`stated-need`) releases it to the task or to one site. The
-harness's README, "Browser sessions", gives the steps. A need with `at`
-(BD36), a need whose `from` names a passage (BD34), and a run started from a
-job's own agent (BD33) are not built yet. The count of releases to the task
-and the value references are kept in memory for each run, so a resumed run
-starts a new count.
+harness's README, "Browser sessions", gives the steps. A run's starter
+states needs too, supplying their values ("Which runs browse", above). A need
+with `at` (BD36), and a need whose `from` names a passage (BD34), are not
+built yet. Each need to the task that comes to an outcome, a value or `none`,
+counts toward the run's eight, and is counted before its search. The count is
+kept in memory for each run, and the value references for each job, so a
+resumed run starts a new count.
+
+#### Passage references
+
+A research, logged-in or reader agent may answer a leaf of type `passage`
+with a run of text, at most 500 characters, at most 50 in an answer
+(§13.13.19.13, BD34). The text must appear, white space aside, in what a read
+of a page's content (a snapshot, or a `get` of its text or title) showed the
+agent, on a page of one site with no frame of another; the harness finds the
+latest such read and mints a passage reference holding the text, that page's
+site, and the label of what the agent had read joined with that read's. Text
+no such read showed it, such as a script's result or an address, is refused.
+The main agent asks for one with a `{ "type": "passage" }` leaf. The main agent holds the token and never the text: its
+own label takes the presence of the token, as with any typed answer.
+
+The token is valid in one place, the main agent's answer to the person, where
+it is written `[[passage-<id>]]`. Each of the main agent's browsing tools
+refuses an input that names one, in any case and spacing, so a passage goes
+into no question, action, need, address or search. When the run completes,
+the runner keeps the passages the answer cites, once each, in the order first
+cited and at most 50 of them, as `passage` events `{ ref, site, text, label }`,
+and the job's record lists them as `passages`. A browsing run's answer is its
+text, since such a run has no result schema.
+CFS's `agent.job-status` passes the list through, and the Weaver shows each
+cited passage as plain quoted text beside its site, with fixed words saying
+that the page wrote it; a token with no entry shows a fixed placeholder. A
+later job that reads the answer sees the bare token.
 
 #### Receipts
 
 The harness emits the receipts of contract D, and the runner stores them as
-`receipt` events and lists them on the job's record.
+`receipt` events and lists them on the job's record, each with its label.
+The runner stores each `text` event, what the model wrote in a turn of the
+job's root loop, and each `step` event, the tool a loop's model chose, with
+`label`, the label of the model context it was written in: the root loop's,
+or a child's for a child's step. A run that tracks no label stores none.
 
 ### The Weaver
 
@@ -1186,6 +1369,9 @@ The harness emits the receipts of contract D, and the runner stores them as
   session kinds, away, URL references, `evaluate`, `describe`, the sign-in
   routes, sessions off screen, inspection in Activity, and the line that says
   sessions are kept (rules 1, 4, 5, 10, 11 and 12).
+- **Passages.** The display of each passage a job's answer cites, as plain
+  quoted text beside its site, with fixed words saying that the page wrote
+  it, and a fixed placeholder for a token with no entry (CFC BD34).
 - **`site-of`.** The response to the harness's request for the site of any
   host (contract B).
 - **The Public Suffix List.** The Weaver's shared core holds the list and the
@@ -1209,40 +1395,51 @@ The harness emits the receipts of contract D, and the runner stores them as
 
 ## Browsing scope
 
-For an ask's job, the browsing scope is the want the job runs. In CFS, an
-ask is a want said now (`wants.file` with `now`), or a kept want that is
-started (`wants.start`, or the background worker's resume). Each start runs
-one job, and the job request names its want as `context.wants`, a list
-holding that one want id (`src/lib/wants/said_now.py`). So the scope's id is
+The browsing scope is the conversation, so that the person's reply to a
+finished ask finds the sessions the ask kept. The command host names it in
+the job request as `context.browsingScope`, a nonempty string of at most 200
+characters, and the runner refuses a job whose `browsingScope` is anything
+else. CFS sets it to the scope of the job the reply follows, else to the
+job's own want, so a conversation's scope is its first want. No model is
+shown the key, and no message may name it.
+
+A job whose context names no scope takes the want it runs. In CFS, an ask is
+a want said now (`wants.file` with `now`), or a kept want that is started
+(`wants.start`, or the background worker's resume). Each start runs one job,
+and the job request names its want as `context.wants`, a list holding that
+one want id (`src/lib/wants/said_now.py`). So the scope's id is
 `context.wants[0]`, of the form `want_<12 hex>`. A later start of the same
 want runs a new job with the same want id, and so finds the locked-down
-sessions kept for it. A job whose context names no one want has the first job
-of its conversation as its scope.
+sessions kept for it. A job whose context names neither has the first job of
+its conversation as its scope.
 
-The scope ends when the want's `status` stops being `live`: it becomes
+The scope ends when the want of the conversation's latest job stops being
+`live`. The Weaver knows each job's scope from `agent.job-status`, which
+reports it, and so knows which job of a scope is the latest. The want becomes
 `landed` when the person marks it done or CFS lands it on evidence that its
 work is finished, or `archived` or `retired`. A want stays in `wants.list`
 whatever its status, so the end is the change of status, never the want
 leaving the list. A want that is not live starts no further job
-(`said_now.replay_refusal`), so nothing could use its sessions afterwards. A want the person
-revives has no sessions, though the runner's record still names those it had.
+(`said_now.replay_refusal`), and a reply files a want of its own, which is
+then the conversation's latest. A reply to an ask whose want has already
+ended finds no sessions. A conversation the person revives has no
+sessions.
 
-The runner is not told when a scope ends, so it bounds what it keeps. The record
-of a scope is its open locked-down sessions, their labels, and the label of which
-sessions there are. While jobs hold it, they share it in memory, with the labels
-of every session they had. For later jobs, the runner keeps it on disk as JSON,
-without the sessions that closed and without read-only sessions, which end with
-their job. A clause takes about 250 bytes and a record in ordinary use a few
-kilobytes.
-
-- A record whose JSON is longer than 2^20 characters, about 4000 clauses, is not
-  kept.
-- The runner keeps 100 of a person's records, and any more that jobs hold: those
-  with an open session first, and of each kind those last written.
-
-No operation is refused for either bound. A later job of a scope whose record was
-dropped starts with no session. Nothing can address the sessions that the scope
-had, which end in the Weaver as any others do.
+The record of a scope is its open locked-down sessions, their labels, and the
+label of which sessions there are. While jobs hold it, they share it in memory,
+with the labels of every session they had. For later jobs, the runner keeps it
+on disk as JSON, without the sessions that closed and without read-only
+sessions, which end with their job. A session that closed is dropped with its
+own label, which labels only that session's results; the openings and closings
+stay joined in the label of which sessions there are. A clause takes about 250
+bytes and a record in ordinary use a few kilobytes. The record lasts as long as
+its scope: CFS tells the runner when the want of the scope's latest job stops
+being `live` ("Hearing that a want changed"), and the runner drops the record
+then, and at no other time. A scope that no want names, the first job of a
+conversation of the runner's own, never ends, and neither does its record. A
+later job of a scope that ended starts with no session.
+Nothing can address the sessions that the scope had, which end in the Weaver as
+any others do.
 
 The Weaver learns of the change from the wants list it already reads
 (`GET /wants-engine/wants?if_generation=…`, `src/lib/loom_stated_wants.py`).
@@ -1275,27 +1472,33 @@ exception.
 
 §13.13.19 of the CFC specification records the rulings this design follows,
 as specs#113 merged them and as specs#118 and specs#125 have since changed
-them. The points where the code departs from it follow. The code at each
-carries a `SPEC-PENDING` marker naming specs#113, and each stands until the
-code or the specification changes:
+them. The code follows specs#118. The points where the code departs from the
+rest follow. The code at each carries a `SPEC-PENDING` marker naming
+[specs#126](https://github.com/commonfabric/specs/pull/126), the pending change
+to §13.13.19 that takes these points up, and each stands until the code or the
+specification changes:
 
-- **A release takes only clauses that are exactly `User(p)`.** Since specs#118,
-  §13.13.19.8 applies R-declassify and R-answer to every clause that has
-  `User(p)` among its alternatives, adding `released-to-site(d)` and keeping
-  the others, and withholds a hit only for a clause with no `User(p)` that is
-  not caveats alone. The declassifiers release only a clause that is exactly
-  `User(p)`, so a hit whose clause is the person's account data, a value
-  already released to another site, or a message with an alternative for each
-  participant is withheld, and the answer label joins such clauses as they
-  are. This admits less than the specification.
-- **A fixed rule decides that a job browses.** Since specs#125, BD33 has the
-  job's own agent decide, by its judgment and at any point in its work, by
-  starting a browsing run as a child; nothing decides before the job starts,
-  and a mention of the person's own things is never a reason against it. Here
-  `isBrowsingTask` and `jobBrowses` decide once, before the first model turn,
-  from the person's words, and refuse words with a sign of the person's own.
-  A job that does not browse from its start never does. This admits less than
-  the specification.
+- **A search that reaches another kind of source is refused whole.**
+  §13.13.19.8 searches only sources whose every clause has `User(p)` among
+  its alternatives or is caveats alone. Here the command host chooses the
+  sources, and an answer that a hit with any other clause took part in is
+  refused, where the specification would answer from the other sources. This
+  admits less than the specification.
+- **What a job's agent was given beyond the person's words counts as text
+  someone else wrote.** BD33 lets a starter that has read only the person's
+  data write its own task text. A job's `instructions`, screen context,
+  attachments, inputs, result schema and continued transcript carry no
+  label, so the harness gives a start whose agent saw any of them both
+  caveats of text someone else wrote: the agent names the person's own words
+  with `request: true`, and the consent checker judges the start. This admits
+  less than the specification until the command host labels what it gives a
+  job.
+- **A starter that holds a clause scoped to one site releases no need.**
+  BD33 releases the start by R-need. Here a clause of the person's account
+  data or of a value released to one site stays as it is on the start, and
+  confines the run's main agent to that site, and no value the starter
+  supplies is released while it holds such a clause, since the value may come
+  from it. This admits less than the specification.
 - **The release is decided in the harness when the search returns**, not at
   the commit point where the value leaves for the site (§7.3.6.4). The
   released label travels with the value, and the harness checks it at rule
@@ -1318,34 +1521,15 @@ code or the specification changes:
   the merged specification.
 - **Consent names the whole set.** The consent checker judges an action against
   all of the run's intents and standing grants, and no receipt names the one that
-  covers it.
+  covers it. So when a standing grant ends, each request to the person made
+  while the run held it, each action judged then and not yet sent, each need
+  stated then, and each value a search or a need released then, ends with it,
+  though an intent may have covered it. This admits less than the
+  specification.
 - **A node reference is checked against its document after consent.** The
   harness learns from `describe` whether the element is in the current document,
   in a frame on the bound site. That follows the consent step, where §13.13.19.9
   puts it in step 1. A refusal there delivers nothing to the page.
-- **A standing grant withdrawn mid-job stops nothing.** The command host
-  vouches for the grant when the job starts, and the harness does not hear of
-  it again, so a request to the person made under the grant does not end with
-  it either. A withdrawn job stops at once.
-- **The person's record is not labeled.** The receipts of a job and the text of
-  its turns, which the runner keeps for the person to read, hold what its agents
-  were asked and said, without labels. A receipt quotes no value reference. The
-  typed answer that a reader drew from one is in its receipt. The label of the
-  job's result is kept with its report. Since specs#125, §13.13.19.14 (BD35)
-  says that whatever stores a run's answer MUST store its label with it,
-  clause by clause, and MUST refuse rather than drop a clause, and so for a
-  transcript a follow-up may continue. The turn texts hold the answer without
-  its label, so this departs from a MUST, and admits more than the
-  specification.
-- **A scope's record is bounded, and does not end with its want.** The runner
-  does not hear when a want leaves `live`, so it keeps the record of the scope
-  within the bounds that "Browsing scope" states, and a want that is revived
-  finds it. A session that is gone by then is listed until the main agent closes
-  it. Once a record is dropped, a list of the scope's sessions does not carry the
-  label of the openings and closings before that, of what made the record too
-  long, or of the person's scopes that displaced it. The pages of one site can
-  make it too long. No agent can list or close the sessions the scope had, which
-  the Weaver keeps until the scope ends or the person ends them.
 - **Withheld hits can take a released hit's place.** The harness releases
   from the hits that search returns, at most 100. When more match, which
   hits those are depends on hits that are withheld, so the released hits can
@@ -1384,17 +1568,11 @@ code or the specification changes:
   label of the person's words. That admits less than the specification. Typing
   it into a card form rests on the departure about card fields above, which
   admits more.
-- **No hand-off for signing in.** §13.13.19.7 lets a hand-off name any of the
-  browser's fixed reasons, `sign-in` among them. The main agent's tool offers
-  the others only, since the person signs in through `sign-in`, in their own
-  profile (rule 14). This admits less than the specification. A page that asks for the
-  person's password again, after the cookies were copied, is not handed to
-  the person for that, since the checkers refuse a hand-off whose reason the
-  page does not call for.
 
 This design follows §13.13.19 as
 [specs#113](https://github.com/commonfabric/specs/pull/113) merged it, at
-`ce9ff248`.
+`ce9ff248`, and as [specs#118](https://github.com/commonfabric/specs/pull/118)
+changed it, at `e21adb2a`.
 
 ## Where this departs from the web-substrate proposal
 

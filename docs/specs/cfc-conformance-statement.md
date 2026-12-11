@@ -1330,9 +1330,10 @@ A run of the harness may browse through a trusted browser host's sessions, as
 [`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. §13.13.19
 of the specification governs it, as commonfabric/specs#113 merged it at
 `ce9ff248` and as commonfabric/specs#118 and #125 have since changed it, all
-later than the pin. The harness and the agent runner decide
-it, and the kernel decides none of it. It is on wherever a job's browser host
-declares that it keeps sessions and the command host names the person.
+later than the pin. The code follows specs#118. The harness and the agent
+runner decide it, and the kernel decides none of it. It is on wherever a job's
+browser host declares that it keeps sessions and the command host names the
+person.
 
 Where the implementation departs from that text:
 
@@ -1340,12 +1341,13 @@ Where the implementation departs from that text:
   The code enforces each guard directly, and the run's receipts record each
   verdict, with the digests of the proposal and the action it judged.
 - The consent checker judges the whole set of the run's intents and standing
-  grants, and the receipt names no one of them.
+  grants, and the receipt names no one of them. When a standing grant ends, each
+  request to the person made while the run held it, each action judged then
+  and not yet sent, each need stated then, and each value a search or a need
+  released then, ends with it, though an intent may have covered it.
 - Whether a node reference names an element of the current document, in a frame on
   the bound site, is learned from the host's description of it, after consent
   rather than in the first step. A refusal there delivers nothing.
-- A standing grant is the command host's to vouch for. The harness does not see
-  one withdrawn while its job runs; a job withdrawn stops at once.
 - An input that enters a value into a field of a form with a card field is
   judged by the elevated checkers, and leaves the session holding account data.
   Step 3 of §13.13.19.9 has code refuse it. The harness and the
@@ -1361,39 +1363,25 @@ Where the implementation departs from that text:
   loaded over verified TLS, enters the number, under the label of the person's
   words. This admits less than the specification, except that the input into
   a card form rests on the card-field departure above, which admits more.
-- Of the browser's fixed hand-off reasons, the main agent's tool offers all
-  but `sign-in`, since the person signs in in their own profile. This admits
-  less than the specification.
-- `state_need` releases what a task needs of the person's data by §13.13.19.13
-  of [specs#125](https://github.com/commonfabric/specs/pull/125), which merged
-  after the snapshot's pin. It admits more than the pin at the strict default,
-  with no default-off dial: a browsing run with a command host may release a
-  value to its task, on the stating agent's uninfluenced context or the consent
-  checker's assessment, or to one site. The section lists as not bounded what a
-  misled agent and checker release; the code adds no bound of its own. The gap
+- `state_need` and `start_browsing` release what a task needs of the person's
+  data by §13.13.19.13 of
+  [specs#125](https://github.com/commonfabric/specs/pull/125), which merged
+  after the snapshot's pin. They admit more than the pin at the strict
+  default, with no default-off dial: a browsing run with a command host may
+  release a value to its task, on the stating agent's uninfluenced context or
+  the consent checker's assessment, or to one site; and a job's agent may
+  start a browsing run whenever it judges the web would help, releasing its
+  task text by R-prompt or R-need (BD33) and values it found by R-need or to
+  one site. The section lists as not bounded what a
+  misled agent and checker release. The code adds no bound of its own to
+  `state_need`; `start_browsing` admits less in three ways, which
+  `agent-browsing-sessions.md` lists among its departures. The gap
   closes when the snapshot is regenerated at a commit that holds the section.
 - The sources a search reads are the command host's to keep to the person's own.
-  A hit of `loom_search_released` with a clause that is not exactly `User(p)` or
-  caveats alone is withheld, and joins that clause to the label of the answer,
-  which an agent observes only where its ceiling admits it. Since specs#118,
-  §13.13.19.8 releases a clause that has `User(p)` among its alternatives and
-  withholds only for a clause with no `User(p)`, which is what `state_need`
-  does (`personRelease`). For `loom_search_released` this admits less than the
-  specification.
-- Whether a job browses is decided once, before its first model turn, by a fixed
-  rule over the person's words that refuses any sign of the person's own. Since
-  specs#125, BD33 has the job's own agent decide by its judgment, at any point,
-  by starting a browsing run as a child. This admits less than the
-  specification.
-- The label of a job's result is kept with the job's report, not with the result.
-  The receipts and turn texts of a job, which are the person's record of it, carry
-  no label. Since specs#125, BD35 says that whatever stores a run's answer MUST
-  store its label with it, clause by clause, so this departs from a MUST and
-  admits more than the specification.
-- The record of a browsing scope outlives the want it belongs to. The runner bounds the
-  length of each record and how many it keeps, and drops a record beyond either
-  bound. A later job's list of sessions then lacks the
-  label of the openings and closings before that, and of what filled the record.
+  An answer that a hit with a clause neither caveats alone nor a well-formed
+  clause with `User(p)` among its alternatives took part in is refused whole,
+  where §13.13.19.8 searches no such source and answers from the others. This
+  admits less than the specification.
 
 `agent-browsing-sessions.md`, "Where the code departs from the CFC
 specification", lists those and the departures of the components outside this

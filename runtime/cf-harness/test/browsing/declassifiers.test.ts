@@ -9,10 +9,12 @@ import {
   type DeclassifierHit,
   IDENTIFIER_SOURCE,
   missingSources,
+  personRelease,
   POSTAL_ADDRESS_SOURCE,
   type Release,
   releasedConfidentiality,
   releasedHits,
+  searchedConfidentiality,
   type SiteOf,
 } from "../../src/browsing/declassifiers.ts";
 import {
@@ -511,6 +513,35 @@ describe("declassifiers", () => {
     });
   });
 
+  describe("searchedConfidentiality()", () => {
+    const OTHER = { type: CFC_ATOM_TYPE.User, subject: "did:key:zSomeoneElse" };
+    const EXPIRES = {
+      type: "https://commonfabric.org/cfc/atom/Expires",
+      at: 1,
+    };
+    const of = (...labels: unknown[]) =>
+      searchedConfidentiality(
+        labels.map((confidentiality) => ({
+          sourceSystem: "x",
+          ifc: { confidentiality },
+        })),
+        PERSON,
+      );
+
+    it("carries every clause the person is not a reader of, and none they are", () => {
+      expect(of([OWNER, { anyOf: [OWNER, OTHER] }], [OTHER])).toEqual([OTHER]);
+      expect(of([{ anyOf: [OWNER, webAccountDataAtom(PERSON, SITE)] }]))
+        .toEqual([]);
+    });
+
+    it("carries a malformed clause that names the person, and nothing for a hit with no label", () => {
+      expect(of([{ anyOf: [OWNER, EXPIRES] }])).toEqual([{
+        anyOf: [OWNER, EXPIRES],
+      }]);
+      expect(of([])).toBeUndefined();
+    });
+  });
+
   describe("releasedConfidentiality()", () => {
     const CAVEAT = {
       type: CFC_ATOM_TYPE.Caveat,
@@ -612,15 +643,76 @@ describe("declassifiers", () => {
     });
 
     for (
+      const [name, clause] of [
+        ["another reader", {
+          type: CFC_ATOM_TYPE.User,
+          subject: "did:key:zSomeoneElse",
+        }],
+        ["a facet of the person's", FACET],
+        [
+          "a release to another site",
+          releasedToSiteAtom(
+            PERSON,
+            "https://other.example",
+          ),
+        ],
+      ] as const
+    ) {
+      it(`adds the site to a clause that holds the person beside ${name}, and keeps ${name}`, async () => {
+        const hit = {
+          ...text("Your code\n@shop.example #482913"),
+          ifc: { confidentiality: [{ anyOf: [OWNER, clause] }] },
+        };
+
+        const [released] = await release([hit]);
+
+        expect(released?.ifc.confidentiality[0]).toEqual({
+          anyOf: [OWNER, clause, RELEASED],
+        });
+      });
+    }
+
+    it("leaves a clause that already holds the release to the site as it is, whatever the order of the atom's keys", () => {
+      const reordered = {
+        scope: { site: SITE },
+        subject: PERSON,
+        class: "released-to-site",
+        type: CFC_ATOM_TYPE.Resource,
+      };
+      expect(reordered).toEqual(RELEASED);
+      const clause = { anyOf: [OWNER, reordered] };
+
+      expect(
+        releasedConfidentiality(labelled([clause]), PERSON, RELEASED, false),
+      ).toEqual([clause]);
+      expect(
+        releasedConfidentiality(labelled([OWNER]), PERSON, RELEASED, false),
+      ).toEqual([OWNER_OR_SITE]);
+    });
+
+    it("withholds a value read in a signed-in session, and releases the same hit without the account data", async () => {
+      const read = {
+        ...text("Your code\n@shop.example #482913"),
+        ifc: {
+          confidentiality: [{
+            anyOf: [OWNER, webAccountDataAtom(PERSON, SITE)],
+          }],
+        },
+      };
+
+      expect(await release([read])).toEqual([]);
+      expect(
+        await release([{ ...read, ifc: { confidentiality: [OWNER] } }]),
+      ).toHaveLength(1);
+    });
+
+    for (
       const [name, clauses] of [
         ["a facet of the person's", [OWNER, FACET]],
         ["the person's account data", [
           OWNER,
           webAccountDataAtom(PERSON, SITE),
         ]],
-        ["the person beside another alternative", [{
-          anyOf: [OWNER, FACET],
-        }]],
         ["another person's data", [OWNER, {
           type: CFC_ATOM_TYPE.User,
           subject: "did:key:zSomeoneElse",
@@ -631,16 +723,18 @@ describe("declassifiers", () => {
         }]],
         ["an empty clause", [{ anyOf: [] }]],
         ["a label that is not a list", "owner"],
-        ["a caveat among alternatives", [{ anyOf: [CAVEAT, OWNER] }]],
         ["nothing but a caveat", [CAVEAT]],
         ["no clause at all", []],
-        ["an expiry among alternatives", [{
+        ["junk among alternatives", [{ anyOf: [OWNER, "x", 3, null] }]],
+        ["a caveat among the person's alternatives", [{
+          anyOf: [OWNER, CAVEAT],
+        }]],
+        ["an expiry among the person's alternatives", [{
           anyOf: [OWNER, {
             type: "https://commonfabric.org/cfc/atom/Expires",
             at: 1,
           }],
         }]],
-        ["junk among alternatives", [{ anyOf: [OWNER, "x", 3, null] }]],
         ["a short spelling of a caveat", [OWNER, {
           ...CAVEAT,
           kind: "prompt-injection-risk-unscreened",
@@ -671,5 +765,47 @@ describe("declassifiers", () => {
         ).toBeUndefined();
       });
     }
+  });
+});
+
+describe("personRelease()", () => {
+  const RELEASED = releasedToSiteAtom(PERSON, "https://clinic.example");
+  const OTHER = { type: CFC_ATOM_TYPE.User, subject: "did:key:zSomeoneElse" };
+
+  it("adds the alternative once to each clause that names the person, and leaves a clause that holds it", () => {
+    const once = personRelease(
+      [OWNER, { anyOf: [OTHER, OWNER] }],
+      PERSON,
+      RELEASED,
+    );
+    expect(once).toEqual([
+      { anyOf: [OWNER, RELEASED] },
+      { anyOf: [OTHER, OWNER, RELEASED] },
+    ]);
+    expect(personRelease(once ?? [], PERSON, RELEASED)).toEqual(once);
+    // A value released to one site can be released to a second.
+    const second = releasedToSiteAtom(PERSON, "https://shop.example");
+    expect(personRelease([{ anyOf: [OWNER, RELEASED] }], PERSON, second))
+      .toEqual([
+        { anyOf: [OWNER, RELEASED, second] },
+      ]);
+  });
+
+  it("releases nothing of a malformed clause, even one that names the person", () => {
+    const expiry = {
+      type: "https://commonfabric.org/cfc/atom/Expires",
+      at: 1,
+    };
+    expect(personRelease([{ anyOf: [OWNER, expiry] }], PERSON, RELEASED))
+      .toBeUndefined();
+    expect(personRelease([OWNER], PERSON, RELEASED)).toEqual([
+      { anyOf: [OWNER, RELEASED] },
+    ]);
+  });
+
+  it("never learns the person from the label", () => {
+    expect(personRelease([OTHER], PERSON, RELEASED)).toBeUndefined();
+    expect(personRelease([{ anyOf: [OTHER, RELEASED] }], PERSON, RELEASED))
+      .toBeUndefined();
   });
 });

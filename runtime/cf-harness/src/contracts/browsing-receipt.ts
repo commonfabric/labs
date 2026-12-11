@@ -6,6 +6,8 @@
  * reasoning, which was written after reading a page.
  */
 
+import type { IFCLabel } from "@commonfabric/runner/cfc";
+
 import type {
   BrowserHostHandoffReason,
   BrowserHostSignInSource,
@@ -40,6 +42,16 @@ interface BrowsingReceiptBase {
 
   /** The run that recorded it. */
   run: string;
+
+  /**
+   * The label of what decided the receipt beyond the main agent's own words:
+   * of an answer, what its subagent read, and of an action, what its outcome
+   * was decided from. Whoever stores the receipt joins the label of the main
+   * agent's model context when it was recorded, which covers a question or a
+   * goal the main agent wrote, and stores the label with it (CFC
+   * §13.13.19.14).
+   */
+  label?: IFCLabel;
 }
 
 /** A subagent a browsing run started. */
@@ -141,7 +153,8 @@ export interface BrowsingSourceLeftOut {
  * (`source-unread`), the command host refused it
  * (`search-refused`) or had no source to search (`no-source`), a hit carried
  * no label (`unlabeled-hit`), or a hit was not the person's alone
- * (`not-the-persons-alone`).
+ * (`not-the-persons-alone`). At any point: the standing grant the need rested
+ * on ended (`consent-ended`).
  */
 export type BrowsingNeedReason =
   | "count"
@@ -152,7 +165,8 @@ export type BrowsingNeedReason =
   | "search-refused"
   | "no-source"
   | "unlabeled-hit"
-  | "not-the-persons-alone";
+  | "not-the-persons-alone"
+  | "consent-ended";
 
 /**
  * A need an agent stated: what it asked for of the person's, in what form, at
@@ -194,9 +208,45 @@ export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
   evidence?: unknown[];
 }
 
+/**
+ * A browsing run a job's agent started, or asked to start and was refused
+ * (CFC §13.13.19.13, BD33): its task text, the needs its starter supplied
+ * values for, what the start rested on, and how it ended. It holds the task
+ * text whole, which is the value the start releases and may quote whatever
+ * the starter wrote into it, and never the value of a need the starter
+ * supplied.
+ */
+export interface BrowsingStartReceipt extends BrowsingReceiptBase {
+  type: "start";
+
+  /** The task text the run's main agent was given. */
+  task: string;
+
+  /** Whether the task text is the person's own words, which code copied. */
+  request: boolean;
+
+  /** Whether the run goes on from an earlier one's transcript. */
+  continues: boolean;
+
+  /** The needs the starter supplied values for. */
+  needs: BrowsingNeedReceipt["need"][];
+
+  /**
+   * `prompt` when R-prompt covers the task text, `uninfluenced` when nothing
+   * someone else wrote had a part in the start, `assessed` when the consent
+   * checker judged it, and `none` when the start had no basis.
+   */
+  basis: "prompt" | "uninfluenced" | "assessed" | "none";
+
+  /** The evidence of the task text's release. */
+  evidence?: unknown[];
+  outcome: "started" | "refused";
+}
+
 /** One receipt. */
 export type BrowsingReceipt =
   | BrowsingSubagentReceipt
   | BrowsingAnswerReceipt
   | BrowsingActionReceipt
-  | BrowsingNeedReceipt;
+  | BrowsingNeedReceipt
+  | BrowsingStartReceipt;

@@ -1526,6 +1526,24 @@ test("CfHarnessEngine reserves artifact roots through host realpath mapping", as
   }
 });
 
+test("CfHarnessEngine records where its latest browsing run is at the time it records it", async () => {
+  const timestamps = ["2026-12-11T10:00:00.000Z", "2026-12-11T10:05:00.000Z"];
+  const engine = new CfHarnessEngine({
+    sandboxRuntime: new FakeSandboxRuntime([]),
+    runId: "run-browsing-recorded",
+    now: () => timestamps.shift() ?? "2026-12-11T10:10:00.000Z",
+  });
+  const before = engine.getRunState().updatedAt;
+
+  await engine.recordBrowsingRun("/runs/run-browsing-recorded.subagent.1");
+
+  expect(before).toBe("2026-12-11T10:00:00.000Z");
+  expect(engine.getRunState()).toMatchObject({
+    browsingRun: "/runs/run-browsing-recorded.subagent.1",
+    updatedAt: "2026-12-11T10:05:00.000Z",
+  });
+});
+
 test("CfHarnessEngine records tool outputs into run state on success", async () => {
   const sandbox = new FakeSandboxRuntime([
     { stdout: "one\n", stderr: "", exitCode: 0 },

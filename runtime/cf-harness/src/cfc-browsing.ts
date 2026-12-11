@@ -362,7 +362,7 @@ const isCaveatClause = (clause: CfcConfClause): boolean => {
 };
 
 /** Whether `atom` is a resource of class `resourceClass`. */
-const isResourceOf = (
+export const isResourceOf = (
   atom: unknown,
   resourceClass: string,
 ): atom is Record<string, unknown> =>
