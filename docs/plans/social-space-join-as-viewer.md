@@ -87,8 +87,10 @@ The labs shell lists its user without `joinAsViewer`. On opening a social space
 Home lists, it reads the root's stored `participants` as links and, where none
 is one of the user's profiles, sends the profile Home's `#profile` puts first
 to `addParticipant`, so the profile it checks for is the one it sends, served
-or not. It loads no profile the roster names, and writes nothing for a user the
-roster lists
+or not. The check loads no profile the roster names, and sends nothing, so
+writes nothing, for a user the roster lists. The add it sends for a user the
+roster misses is `addParticipant`'s, whose set-add loads each listed profile to
+compare it, as every add to the roster does
 ([`private-inbox.md`](../features/private-inbox.md#joining-a-space-the-user-visits)).
 
 ## Held for later
