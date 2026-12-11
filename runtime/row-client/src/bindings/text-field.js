@@ -23,6 +23,7 @@ export function bindTextField(element, { write, reset }) {
     value = next;
     for (const listener of listeners) listener(kind);
   };
+  /** @type {import("@commonfabric/component-host").ValueHandle<string>} */
   const handle = {
     read: () => value,
     write(next) {
@@ -37,21 +38,22 @@ export function bindTextField(element, { write, reset }) {
       return () => listeners.delete(listener);
     },
   };
-  const submit = (event) => {
-    if (event.target === element) element.closest("form")?.requestSubmit();
-  };
-  element.addEventListener("cf-submit", submit);
+  let unbindSubmit;
 
   component ??= loadComponent();
 
   return {
-    ready: component.then(() => {
-      if (!disposed) element.textHandle = handle;
+    ready: component.then(({ bindComponentEvent }) => {
+      if (disposed) return;
+      unbindSubmit = bindComponentEvent(element, "cf-submit", {
+        send: () => element.closest("form")?.requestSubmit(),
+      });
+      element.textHandle = handle;
     }),
     publish,
     dispose() {
       disposed = true;
-      element.removeEventListener("cf-submit", submit);
+      unbindSubmit?.();
       listeners.clear();
     },
   };

@@ -130,7 +130,11 @@ export class Lowering {
   readonly flowSites = new Map<Instruction, ts.Node>();
   readonly flowReads = new Map<Expr, ts.Node>();
 
-  constructor(program: ts.Program, private readonly reportFlows = false) {
+  constructor(
+    program: ts.Program,
+    private readonly reportFlows = false,
+    private readonly debug = false,
+  ) {
     this.#program = program;
     this.#checker = program.getTypeChecker();
   }
@@ -1433,7 +1437,7 @@ export class Lowering {
   }
 
   #located(instruction: Instruction, node: ts.Node): Instruction {
-    if (this.reportFlows) this.flowSites.set(instruction, node);
+    if (this.reportFlows || this.debug) this.flowSites.set(instruction, node);
     return instruction;
   }
 
@@ -1853,10 +1857,10 @@ export class Lowering {
           ts.isExpressionStatement(statement) &&
           this.#isCall(statement.expression, "require", prototype)
         ) {
-          output.push({
+          output.push(this.#located({
             op: "require",
             test: this.#expr(statement.expression.arguments[0], block, event),
-          });
+          }, statement));
         } else {
           if (
             i !== step.statements.length - 1 &&

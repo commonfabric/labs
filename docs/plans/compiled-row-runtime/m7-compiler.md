@@ -172,10 +172,26 @@ script `check-flow-report.ts` exercises all four starter sources and checks
 their runtime-dependent write sites. Each check sends only the audiences it
 uses. When a batch exceeds the portable checker’s budget, the report retries
 smaller batches and identifies the source write if a single site exceeds the
-limit. It emits no executable, debug section, or policy authority decision. The executable compiler continues to reject the annotated fixture.
+limit. The report emits diagnostics. The executable compiler rejects the annotated fixture.
 Full call-chain attribution, protected existence declarations, runtime
 refusal-site correlation, wider policy families, and the M7.7 trust ruling
 remain open.
+
+
+The optional operator source map covers explicit top-level request guards in
+the executable local plan. Installation verifies the plan hash and the separate
+debug and source hashes. An ordinary HTTP refusal and its replay retain their
+existing shape. A lookup over the private operator socket can retrieve a guard
+location recorded with the exact generation and receipt. A stored-row read in
+a preceding guard prevents attribution even when the guard that failed reads
+only a request argument. See the
+[host acceptance](../../../runtime/core/server/tests/source_debug.py).
+
+This evidence covers request validation. Labeled CFC commit refusals still
+need portable source and destination label IDs, the labeled observation gate
+from LABEL-88, and influence mapping keyed to the typed portable instruction.
+Operator socket possession alone supplies no read grant over a protected
+observation. M7.7's derivation trust ruling also remains open.
 
 ### M7.9 The workloads compiled, and the census
 

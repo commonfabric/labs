@@ -27,6 +27,7 @@ mod peer_generation;
 mod public_rules;
 pub(crate) mod room_access;
 mod row_storage;
+mod source_debug;
 mod topics_activity;
 mod topics_mentions;
 mod topics_search;
@@ -555,6 +556,7 @@ impl Store {
         public_rules::install(&db)?;
         row_storage::install(&db)?;
         child_viewers::install(&db)?;
+        source_debug::install(&db)?;
         view_positions::install(&db)?;
         let tx = db.unchecked_transaction()?;
         nearest::install(&tx)?;
@@ -1005,6 +1007,31 @@ fn read_view(
         if let Some(time) = time {
             reply["prediction"]["time"] = json!(time);
         }
+    } else if actor.role == Role::Writer
+        && instance.is_none()
+        && scope.is_empty()
+        && !program.private_space
+        && program.source_file.is_none()
+        && program.source.is_some()
+        && program.layouts.is_empty()
+        && program.windows.is_none()
+        && program.child_bindings.is_empty()
+        && let Some(held) = program.compiled.held_row_prediction()
+        && reply["view"][&held.output]
+            .as_array()
+            .is_some_and(|rows| rows.len() <= 128)
+    {
+        // The confirmed view already has every row and every field needed
+        // by these bindings. Keep a single copy in the frame.
+        reply["prediction"] = json!({
+            "actor": context,
+            "held": {
+                "digest": program.digest,
+                "output": held.output,
+                "relation": held.relation,
+                "actions": held.actions,
+            }
+        });
     }
     Ok((
         Change {
@@ -1339,10 +1366,13 @@ fn apply_event(
     } else {
         None
     };
-    let output = if archived_edit {
-        json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}})
+    let (output, request_site) = if archived_edit {
+        (
+            json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}}),
+            None,
+        )
     } else {
-        program.compiled.event_on(
+        program.compiled.event_on_traced(
             &event_source::EventSource {
                 tx,
                 workload: name,
@@ -1464,6 +1494,16 @@ fn apply_event(
             reply.to_string(),ingress.to_be_bytes()
         ],
     )?;
+    if let Some(index) = request_site
+        && admission.incoming.is_none()
+        && admission.fence.is_none()
+        && scope.is_empty()
+        && !program.private_space
+        && !topic_edit
+        && !program.child_bindings.contains_key(&event.action)
+    {
+        source_debug::record(tx, program, event, &actor.id, index)?;
+    }
     if let Some(fence) = &admission.fence {
         peer_generation::record(tx, fence, event, &actor.id)?;
     }

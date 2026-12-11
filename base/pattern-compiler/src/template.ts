@@ -527,6 +527,12 @@ export function lowerTemplate(
         );
       }
       const values = Object.create(null) as Record<string, Scalar>;
+      if (defaults.properties.length < 1 || defaults.properties.length > 32) {
+        return refuse(
+          defaults,
+          "Declare between 1 and 32 child state defaults",
+        );
+      }
       for (const entry of defaults.properties) {
         if (
           !ts.isPropertyAssignment(entry) || !ts.isIdentifier(entry.name) ||
@@ -535,6 +541,15 @@ export function lowerTemplate(
           return refuse(entry, "Name each child state field once");
         }
         const value = scalar(entry.initializer, scope);
+        if (
+          typeof value === "string" &&
+          new TextEncoder().encode(value).length > 4096
+        ) {
+          return refuse(
+            entry.initializer,
+            "Child text defaults may contain at most 4096 UTF-8 bytes",
+          );
+        }
         if (
           typeof value !== "boolean" && typeof value !== "string" &&
           !(typeof value === "number" && Number.isSafeInteger(value))

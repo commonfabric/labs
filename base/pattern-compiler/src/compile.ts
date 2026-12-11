@@ -1,7 +1,7 @@
 /** Checks authored row workload source without executing it. */
 
 import ts from "typescript";
-import { dirname, fromFileUrl, join } from "@std/path";
+import { basename, dirname, fromFileUrl, join } from "@std/path";
 import type { TemplateNode } from "./template.ts";
 import {
   authoring,
@@ -54,6 +54,7 @@ export type CompileResult =
     verbInputs: Record<string, { args: Record<string, InputDescriptor> }>;
     source: string;
     sourceModules?: Record<string, string>;
+    debugSites?: DebugSite[];
     template?: TemplateNode[];
   }
   | { ok: false; diagnostics: Diagnostic[] };
@@ -74,13 +75,22 @@ function position(
   };
 }
 
+interface DebugSite {
+  event: string;
+  instruction: number;
+  module: string;
+  line: number;
+  column: number;
+}
+
 /** Checks the source with TypeScript and emits no plan on any diagnostic. */
 export function compilePattern(
   path: string,
   lock?: FieldLock,
   draft = false,
+  debug = false,
 ): CompileResult {
-  return checkPattern(path, lock, draft);
+  return checkPattern(path, lock, draft, undefined, debug);
 }
 
 type FlowResult =
@@ -99,6 +109,8 @@ function checkPattern(
   path: string,
   lock: FieldLock | undefined,
   draft: boolean,
+  flow?: undefined,
+  debug?: boolean,
 ): CompileResult;
 function checkPattern(
   path: string,
@@ -111,6 +123,7 @@ function checkPattern(
   lock: FieldLock | undefined,
   draft: boolean,
   flow?: CheckFlows,
+  debug = false,
 ): CompileResult | FlowResult {
   const options: ts.CompilerOptions = {
     strict: true,
@@ -227,7 +240,7 @@ function checkPattern(
     };
   }
   try {
-    const compiler = new Lowering(program, flow !== undefined);
+    const compiler = new Lowering(program, flow !== undefined, debug);
     const raw = compiler.module(source);
     if (flow) return { ok: true, ...flowReport(raw, compiler, source, flow) };
     const plan = bindEffectSites(
@@ -251,6 +264,25 @@ function checkPattern(
         ? { sourceModules: compiler.sourceModules }
         : {}),
       ...(compiler.template ? { template: compiler.template } : {}),
+      ...(debug
+        ? {
+          debugSites: Object.entries(raw.events).flatMap(([event, steps]) =>
+            steps.flatMap((instruction, index) => {
+              const node = compiler.flowSites.get(instruction);
+              if (!node || instruction.op !== "require") return [];
+              const file = node.getSourceFile();
+              const point = file.getLineAndCharacterOfPosition(node.getStart());
+              return [{
+                event,
+                instruction: index,
+                module: file === source ? "" : basename(file.fileName),
+                line: point.line + 1,
+                column: point.character + 1,
+              }];
+            })
+          ),
+        }
+        : {}),
     };
   } catch (error) {
     if (error instanceof UnsupportedPolicy) {

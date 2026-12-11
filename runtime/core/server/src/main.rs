@@ -541,11 +541,26 @@ async fn changes(State(app): State<App>, headers: HeaderMap) -> Result<Response>
         .into_response())
 }
 
-async fn plan(State(app): State<App>, Path(file): Path<String>) -> Result<Json<Value>> {
+#[derive(serde::Deserialize)]
+struct PlanQuery {
+    digest: Option<String>,
+}
+
+async fn plan(
+    State(app): State<App>,
+    Path(file): Path<String>,
+    Query(query): Query<PlanQuery>,
+) -> Result<Json<Value>> {
     app.with_store(move |db| {
         let entry = file
             .strip_suffix(".json")
             .and_then(|name| db.programs.get(name))
+            .filter(|entry| {
+                query
+                    .digest
+                    .as_ref()
+                    .is_none_or(|digest| digest == &entry.digest)
+            })
             .ok_or_else(|| Failure::new(404, "Unknown plan"))?;
         Ok(Json(entry.plan.clone()))
     })

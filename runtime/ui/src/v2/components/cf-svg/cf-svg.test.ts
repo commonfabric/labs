@@ -2,7 +2,7 @@
 import { mount } from "../../test-utils/dom.ts";
 
 import { expect } from "@std/expect";
-import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/html/client";
+import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/component-host";
 import { afterEach, describe, it } from "@commonfabric/test-support/test";
 
 import {

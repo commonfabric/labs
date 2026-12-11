@@ -97,7 +97,12 @@ class Actor:
             route += f"&instance={instance}"
         reply, _ = call(self.port, route, self.cookie, status=status)
         assert reply["ok"] == (status == 200), reply
-        assert ("prediction" in reply) == (workload == "lunch_poll" and status == 200)
+        offer = reply.get("prediction")
+        if offer and "held" in offer:
+            assert workload != "lunch_poll" and status == 200 and instance is None
+            assert offer["actor"]["role"] == "writer" and "snapshot" not in offer
+        else:
+            assert (offer is not None) == (workload == "lunch_poll" and status == 200)
         return reply.get("view")
 
 

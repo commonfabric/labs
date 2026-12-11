@@ -81,6 +81,15 @@ M8.7 last.
   on rows the client does not hold is not predicted, and the view shows the
   event as in flight.
 
+Installed Checklist predicts an existing-row check when the browser holds
+the complete authorized projection. The verifier checks the public
+relation, full unfiltered view, and exact key dependency of the update. The
+writer receives plan identity and binding metadata alongside the confirmed
+view, for at most 128 rows. The gesture fetches the verified plan by digest,
+and the worker runs the ordinary core. It discards stale local results and
+waits for authority on reader, partial-window, or other unsupported paths.
+General support-row selection and per-hole prediction remain open.
+
 ### M8.5 The first screen
 
 - [ ] **Goal.** The option chosen in M5.8, built for every pattern.
@@ -132,6 +141,25 @@ M8.7 last.
 - **Done when.** A check fails on an import of a replaced package from
   either tree, and every component's existing tests pass under today's
   renderer through the interface.
+
+The shared [component host interface](../../../base/component-host/src/index.ts)
+defines value reads, writes and resets, form value services, and DOM gesture
+delivery. The existing renderer gives the registered CFInput its cell-backed
+controller at registration. Its strict form commits and admission stay in that
+controller. The compiled host registers the same component with the draft value
+handle and consumes its submit gesture through the shared event interface.
+The browser builds of CFInput and CFButton require this interface in their
+source maps and fail if a replaced runtime package enters either bundle.
+The refusal message is shared by the renderer, shell and components.
+
+Remaining runtime dependencies include cell resolution and guarded watches in
+CFCheckbox and other kept input adapters, piece routes and address resolution
+in the shell, renderer-owned cell and piece navigation in CFCellLink and
+CFPieceMenu, and HTML rendering and boundary subscriptions in CFRender. The
+shell debugger also calls renderer instrumentation through
+`shell/src/lib/debug-utils.ts`. The build check covers the two portable entries.
+A replacement path for those services and the package-wide import gate remain
+open.
 
 ### M8.7 The figures
 

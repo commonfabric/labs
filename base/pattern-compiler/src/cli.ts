@@ -1,4 +1,5 @@
 import { compileArrayKernel } from "./array-kernel.ts";
+import { debugDigest } from "./debug-map.ts";
 import { viewInputs } from "./view-inputs.ts";
 import { compilePattern, type CompileResult } from "./compile.ts";
 import {
@@ -30,7 +31,9 @@ function checked(result: CompileResult): Extract<CompileResult, { ok: true }> {
   Deno.exit(1);
 }
 
-const artifact = source === "--artifact" || source === "--artifact-view-inputs";
+const debug = source === "--debug-artifact";
+const artifact = debug || source === "--artifact" ||
+  source === "--artifact-view-inputs";
 
 if (source === "--array-kernel" && option && value === undefined) {
   console.log(
@@ -52,13 +55,24 @@ if (source === "--array-kernel" && option && value === undefined) {
     sourceModules,
     verbInputs,
     template,
+    debugSites,
   } = checked(
-    compilePattern(option, fieldLock),
+    compilePattern(option, fieldLock, false, debug),
   );
   const title = extra[0]?.trim();
   if (extra.length && (!title || title.length > 128)) {
     throw new Error("Use a display title of 1 to 128 characters");
   }
+  const debugMap = debugSites && {
+    planDigest: await debugDigest(plan),
+    sourceDigest: await debugDigest({
+      source: authoringSource,
+      sourceModules: sourceModules ?? {},
+    }),
+    sites: debugSites,
+  };
+  const debugSection = debugMap &&
+    { ...debugMap, digest: await debugDigest(debugMap) };
   emit(
     source === "--collections" ? collections : {
       plan: source === "--artifact-view-inputs"
@@ -67,8 +81,16 @@ if (source === "--array-kernel" && option && value === undefined) {
       collections,
       fieldLock,
       source: authoringSource,
-      ...(title || template
-        ? { display: { title, verbs: verbInputs, template, sourceModules } }
+      ...(title || template || debugSection
+        ? {
+          display: {
+            title,
+            verbs: verbInputs,
+            template,
+            sourceModules,
+            debug: debugSection,
+          },
+        }
         : {}),
     },
   );
@@ -116,7 +138,7 @@ if (source === "--array-kernel" && option && value === undefined) {
   ) {
     console.error(
       "Usage: compile SOURCE.ts [--field-lock FILE | --create-lock LINEAGE]\n" +
-        "       compile --collections|--artifact SOURCE.ts [FIELD_LOCK [TITLE]]\n" +
+        "       compile --collections|--artifact|--debug-artifact SOURCE.ts [FIELD_LOCK [TITLE]]\n" +
         "       compile --rename-field LOCK RELATION FROM TO\n" +
         "       compile --lock-declarations SOURCE.ts LOCK\n" +
         "       compile --view-inputs SOURCE.ts [LOCK]\n" +

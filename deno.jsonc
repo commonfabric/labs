@@ -9,6 +9,7 @@
     "./base/async",
     "./base/bytes",
     "./base/collections",
+    "./base/component-host",
     "./base/js-values",
     "./base/json",
     "./base/logger",

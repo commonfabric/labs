@@ -1,4 +1,4 @@
-import type { CellHandle } from "@commonfabric/runtime-client";
+import type { ValueHandle } from "@commonfabric/component-host";
 import { css, html, noChange } from "lit";
 import { property } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
@@ -14,18 +14,15 @@ import {
 } from "../theme-context.ts";
 import {
   type InputControllerFactory,
+  type InputValue,
   portableInputController,
-  type TextHandle,
 } from "./text-handle.ts";
 
 let controllerFactory = portableInputController;
 
-/** Registers the same input with the host's value controller. */
-export function registerCFInput(factory?: InputControllerFactory): void {
-  if (!globalThis.customElements.get("cf-input")) {
-    controllerFactory = factory ?? portableInputController;
-    globalThis.customElements.define("cf-input", CFInput);
-  }
+/** Binds the host controller before registering the component. */
+export function configureCFInput(factory: InputControllerFactory): void {
+  controllerFactory = factory;
 }
 
 /**
@@ -407,7 +404,7 @@ export class CFInput extends BaseElement {
 
   declare type: InputType;
   declare placeholder: string;
-  declare value: CellHandle<string> | string;
+  declare value: InputValue;
   declare disabled: boolean;
   declare readonly: boolean;
   declare error: boolean;
@@ -440,7 +437,7 @@ export class CFInput extends BaseElement {
   private _discardComposition = false;
 
   @property({ attribute: false })
-  accessor textHandle: TextHandle | undefined = undefined;
+  accessor textHandle: ValueHandle<string> | undefined = undefined;
 
   private _cellController = controllerFactory(this, {
     timing: {

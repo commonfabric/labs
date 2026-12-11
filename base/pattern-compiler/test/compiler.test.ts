@@ -105,6 +105,39 @@ describe("analyzePatternFlows", () => {
 });
 
 describe("compilePattern", () => {
+  it("checks child defaults against render fields and the installed text limit", async () => {
+    const fixture = new URL(
+      "../../../row-patterns/samples/shared-occurrences.tsx",
+      import.meta.url,
+    );
+    const defaults = 'done: false, seenTitle: ""';
+    for (
+      const [replacement, valid] of [
+        ['done: false, seenTitle: "' + "é".repeat(2048) + '"', true],
+        ['done: false, seenTitle: "' + "é".repeat(2049) + '"', false],
+        ['done: "false", seenTitle: ""', false],
+        ['done: false, seenTitle: "", extra: 0', false],
+      ] as const
+    ) {
+      await withSource(
+        (source) => source.replace(defaults, replacement),
+        (path) => {
+          const result = compilePattern(path);
+          assertEquals(result.ok, valid);
+          if (!result.ok) {
+            const lines = Deno.readTextFileSync(path).split("\n");
+            assert(
+              result.diagnostics.some(({ line }) =>
+                lines[line - 1].includes("defaults:")
+              ),
+            );
+          }
+        },
+        fixture,
+      );
+    }
+  });
+
   it("binds one imported child's handler under distinct parent verb names", () => {
     const fixture = (name: string) =>
       fromFileUrl(

@@ -767,6 +767,7 @@ impl Artifact {
             .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
             .with_field_lock(&self.field_lock.to_string())?;
         if let Some(display) = &self.display {
+            super::source_debug::verify(&program, self.source.as_deref(), display)?;
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
             if super::child_viewers::enabled(&program)

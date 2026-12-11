@@ -160,6 +160,17 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
     if (fresh) state.fresh = true;
     state.revision = revision;
     state.view = view;
+    if (
+      state.pending &&
+      (
+        state.pending.revision !== revision ||
+        state.prediction?.actor?.id !== prediction?.actor?.id ||
+        state.prediction?.held?.digest !== prediction?.held?.digest
+      )
+    ) {
+      state.pending.view = undefined;
+      state.pending.predictionStopped = true;
+    }
     state.prediction = prediction;
     if (isCurrent(name, room) || (name === "home" && instance)) render();
     if (
@@ -428,29 +439,63 @@ function subscribe(name, room, recovered = false) {
   };
 }
 
-function predict(id, action, args, state) {
-  if (!state.prediction || !globalThis.Worker) return;
-  if (!worker) {
-    worker = new Worker("./wasm-worker.js", { type: "module" });
-    worker.onerror = () => {
-      worker.terminate();
-      worker = undefined;
-    };
-    worker.onmessage = ({ data }) => {
-      const lunch = record("lunch_poll");
-      if (data.view) content.dataset.wasmEvaluations = ++predictions;
-      if (
-        lunch.fresh && lunch.pending?.id === data.id &&
-        !lunch.pending.predictionStopped &&
-        lunch.pending.revision === lunch.revision && data.view
-      ) {
-        lunch.pending.view = data.view;
-        if (workload === "lunch_poll") render();
-      }
-    };
-  }
-  const { actor: localActor, snapshot, time } = state.prediction;
-  worker.postMessage({ id, action, args, actor: localActor, snapshot, time });
+function predict(name, room, id, action, args, state) {
+  const offer = state.prediction;
+  if (
+    !offer || !globalThis.Worker || offer.actor?.role !== "writer" ||
+    offer.actor.id !== actor?.id
+  ) return;
+  const held = offer.held;
+  let snapshot = offer.snapshot;
+  if (held) {
+    if (room || !Object.hasOwn(held.actions, action)) return;
+    const rows = state.view?.[held.output];
+    const key = args[held.actions[action]];
+    if (
+      !Array.isArray(rows) || typeof key !== "string" ||
+      !rows.some((row) => row.$key === key)
+    ) return;
+    const entries = rows.map(({ $key, ...row }) => [$key, row]);
+    const relation = Object.fromEntries(entries);
+    if (Object.keys(relation).length !== rows.length) return;
+    snapshot = { [held.relation]: relation };
+  } else if (name !== "lunch_poll") return;
+  const sent = worker ??= new Worker("./wasm-worker.js", { type: "module" });
+  sent.onerror = () => {
+    if (worker !== sent) return;
+    sent.terminate();
+    worker = undefined;
+  };
+  sent.onmessage = ({ data }) => {
+    if (worker !== sent) return;
+    const { name, room } = data;
+    if (data.view && name === "lunch_poll") {
+      content.dataset.wasmEvaluations = ++predictions;
+    }
+    const selected = record(name, room);
+    if (
+      !data.view || !selected.fresh || !isCurrent(name, room) ||
+      selected.pending?.id !== data.id || selected.pending.predictionStopped ||
+      selected.pending.revision !== selected.revision ||
+      data.actorId !== actor?.id ||
+      data.actorId !== selected.prediction?.actor?.id ||
+      data.digest !== selected.prediction?.held?.digest
+    ) return;
+    selected.pending.view = data.view;
+    if (name !== "lunch_poll") content.dataset.wasmEvaluations = ++predictions;
+    render();
+  };
+  sent.postMessage({
+    id,
+    name,
+    room,
+    action,
+    args,
+    actor: offer.actor,
+    snapshot,
+    time: offer.time,
+    digest: held?.digest,
+  });
 }
 
 function mutate(action, args, key, afterSave, attachmentDraft) {
@@ -478,8 +523,8 @@ function mutate(action, args, key, afterSave, attachmentDraft) {
       render();
     }
     try {
-      if (name === "lunch_poll" && !retrying) {
-        predict(event.id, action, args, state);
+      if (!retrying && !attachmentDraft) {
+        predict(name, room, event.id, action, args, state);
       }
     } catch {
       // The authoritative path remains available without a worker.

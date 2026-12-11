@@ -18,6 +18,8 @@ fn main() {
         "base/pattern-language/deno.jsonc",
         "row-patterns/deno.jsonc",
         "row-patterns/playable",
+        "base/component-host/src",
+        "base/component-host/deno.jsonc",
         "runtime/row-client/src/bindings/cf-input-entry.ts",
         "runtime/row-client/src/address-entry.ts",
         "runtime/navigation/src/view.ts",
@@ -194,7 +196,16 @@ fn browser_bundle(
         &fs::read(out_dir.join(format!("{name}.js.map"))).expect("Read bundle map"),
     )
     .expect("Parse bundle map");
-    for source in map["sources"].as_array().expect("Read bundle source list") {
+    let sources = map["sources"].as_array().expect("Read bundle source list");
+    if matches!(name, "row-cf-input" | "row-cf-button") {
+        assert!(
+            sources.iter().any(|source| source
+                .as_str()
+                .is_some_and(|path| { path.contains("/base/component-host/src/") })),
+            "Missing shared component host in {name} bundle"
+        );
+    }
+    for source in sources {
         let path = source.as_str().expect("Read bundle source path");
         assert!(
             !["/runtime-client/", "/runner/", "/html/"]

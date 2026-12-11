@@ -1,6 +1,6 @@
 // Host-side text value port for the registered input.
 
-import type { CellHandle } from "@commonfabric/runtime-client";
+import type { ValueChange, ValueHandle } from "@commonfabric/component-host";
 import type { ReactiveControllerHost } from "lit";
 import type { CellControllerLike } from "../../core/form-field-controller.ts";
 import {
@@ -8,17 +8,14 @@ import {
   type InputTimingOptions,
 } from "../../core/input-timing-controller.ts";
 
-export interface TextHandle {
-  read(): string;
-  write(value: string): void;
-  reset(): void;
-  subscribe(change: (kind?: "reset") => void): () => void;
+export interface InputValueSources {
+  plain: string;
 }
 
-export type InputValue = string | CellHandle<string> | TextHandle;
+export type InputValue = InputValueSources[keyof InputValueSources];
 
 export interface InputController extends CellControllerLike<string> {
-  bind(value: InputValue): void;
+  bind(value: InputValue | ValueHandle<string>): void;
   updateTimingOptions(options: InputTimingOptions): void;
   onBlur(): void;
 }
@@ -34,7 +31,7 @@ export type InputControllerFactory = (
   options: InputControllerOptions,
 ) => InputController;
 
-function textHandle(value: InputValue): value is TextHandle {
+function textHandle(value: unknown): value is ValueHandle<string> {
   return typeof value === "object" && value !== null && "read" in value &&
     "write" in value && "reset" in value && "subscribe" in value;
 }
@@ -47,9 +44,9 @@ export const portableInputController: InputControllerFactory = (
   const timing = new InputTimingController(host, options.timing);
   let value = "";
   let pending = false;
-  let handle: TextHandle | undefined;
+  let handle: ValueHandle<string> | undefined;
   let unsubscribe: (() => void) | undefined;
-  const sync = (kind?: "reset") => {
+  const sync = (kind?: ValueChange) => {
     if (!handle || (pending && kind !== "reset")) return;
     if (kind === "reset") {
       timing.cancel();

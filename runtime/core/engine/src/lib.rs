@@ -13,8 +13,8 @@ mod view_inputs;
 pub use view_inputs::{ReadClass, ViewInputs};
 mod expression;
 mod row_source;
-pub use expression::PublicWindow;
 use expression::{Expr, compile as compile_expr, eval};
+pub use expression::{HeldRowPrediction, PublicWindow};
 pub use row_source::RowSource;
 mod prepared_view;
 use prepared_view::evaluate_view;
@@ -30,12 +30,15 @@ type Result<T> = std::result::Result<T, Failure>;
 struct Failure {
     code: &'static str,
     message: String,
+    #[serde(skip)]
+    request_site: Option<usize>,
 }
 
 fn failure(code: &'static str, message: impl Into<String>) -> Failure {
     Failure {
         code,
         message: message.into(),
+        request_site: None,
     }
 }
 
@@ -766,8 +769,16 @@ impl CompiledPlan {
         let steps = event
             .and_then(|event| self.events.get(event))
             .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
-        for step in steps {
-            step.apply(inputs, snapshot, touched, scheduled)?;
+        for (index, step) in steps.iter().enumerate() {
+            if let Err(mut error) = step.apply(inputs, snapshot, touched, scheduled) {
+                if error.code == "refused" && steps[..=index].iter().all(|earlier| {
+                    earlier.condition.is_none()
+                        && matches!(&earlier.operation, Instruction::Require { test } if test.only_request_scalars())
+                }) {
+                    error.request_site = Some(index);
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -796,7 +807,22 @@ impl CompiledPlan {
         args: &Row,
         stamp: EventStamp<'_>,
     ) -> Value {
-        message((|| {
+        self.event_on_traced(source, actor_id, role, event, args, stamp)
+            .0
+    }
+
+    /// The optional site describes a failed guard reached using request scalars alone.
+    /// The caller keeps the site outside its ordinary event reply.
+    pub fn event_on_traced(
+        &self,
+        source: &dyn RowSource,
+        actor_id: &str,
+        role: &str,
+        event: &str,
+        args: &Row,
+        stamp: EventStamp<'_>,
+    ) -> (Value, Option<usize>) {
+        let result = (|| {
             let role = prepared_view::parse_role(role)
                 .ok_or_else(|| failure("invalid_request", "Unknown actor role"))?;
             if actor_id.is_empty() || stamp.allocation.is_empty() {
@@ -827,7 +853,9 @@ impl CompiledPlan {
                 json!({"ok":true,"patches":patches(&snapshot,touched)}),
                 scheduled,
             ))
-        })())
+        })();
+        let site = result.as_ref().err().and_then(|error| error.request_site);
+        (message(result), site)
     }
 }
 fn with_scheduled(mut reply: Value, scheduled: Option<ScheduledEffect>) -> Value {

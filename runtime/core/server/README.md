@@ -647,6 +647,22 @@ installed plan and rows intact.
 
 ## Installing an authored pattern while the host runs
 
+An operator can add an optional source map by passing `--source-debug` to
+`install-pattern.py`. The executable digest is unchanged. The private Unix
+socket exposes a lookup for attributable local request guard refusals:
+
+```sh
+curl --unix-socket ./operator/install.sock \
+  http://localhost/spaces/default/source-debug/PATTERN/GENERATION/ACTOR/VERB/EVENT_ID
+```
+
+Supply the generation from operator metrics and the original receipt's actor,
+verb, and event UUID. A matching record contains the source coordinates and the
+plan, source, and map digests. The request must have reached the refusal through
+request-only guards in a shared local occurrence. Ordinary HTTP replies retain
+the existing refusal shape. A 404 also covers disabled maps and calls dependent
+on a stored row or received from another space.
+
 A local operator can compile and install a compatible authored pattern in an
 open space. Start the host with a private operator directory. Use a short path
 for the Unix socket. For a directory of spaces, pass the space slug to the

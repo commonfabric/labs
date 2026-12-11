@@ -200,11 +200,20 @@ export declare function childPattern<Row, Verbs, Element>(
 ): (input: { item: Row; key?: string }) => Element;
 
 /** Binds a keyed child to sparse state with literal defaults. */
-export declare function childPattern<Row, State extends object, Verbs, Element>(
+export declare function childPattern<
+  Row,
+  State extends Partial<Row>,
+  Verbs,
+  Element,
+>(
   verb: string | ((state: never) => Verb<never>),
   ownerArgument: string,
   render: (item: Row, verbs: Verbs) => Element,
-  state: { relation: string; defaults: State; perUser?: true },
+  state: {
+    relation: string;
+    defaults: State & Record<Exclude<keyof State, keyof Row>, never>;
+    perUser?: true;
+  },
 ): (input: { item: Omit<Row, keyof State>; key?: string }) => Element;
 
 /** Schedules the opt-in local fixture connector at the handler's locked site. */

@@ -73,26 +73,24 @@ keeps an ASCII byte fast path and the transforms use decoded code units.
 Replacement also charges each substitution and emitted range because prefix and
 suffix tokens can multiply the output.
 
-The Rust suite uses all 55 bigint and all 287 number and math vectors, plus 265
-of 273 string vectors. Exponential, logarithm, and power use the pinned
-pure-Rust libm build with architecture-specific paths disabled. Hypot uses
-scaling and compensated accumulation with that same software square root.
-Additional tests fix representative approximate results by their binary64 bits.
-It also checks fuel exhaustion, signed-zero and NaN ordering, and storage index
-order. M1.3 still needs the rest of the language table, including nondecimal
-formatting outside the supported radices and magnitudes, Unicode normalization,
-and the regular-expression verifier and evaluator. String replacement is
-exercised through canonical typed scalar installation and the reference
-interpreter with a labeled result and fuel fault. The existing workload
-evaluator keeps its original value representation; these operations add no host
-access or authority.
+The scalar suite uses all 55 bigint and all 287 number and math vectors, plus
+265 string vectors. The portable operation suites cover the remaining fixtures.
+Exponential, logarithm, and power use the pinned pure-Rust libm build with
+architecture-specific paths disabled. Hypot uses scaling and compensated
+accumulation with that same software square root. Additional tests fix
+representative approximate results by their binary64 bits. It also checks fuel
+exhaustion, signed-zero and NaN ordering, and storage index order. Nondecimal
+formatting outside the supported radices and magnitudes still needs an
+approximation rule. String replacement is exercised through canonical typed
+scalar installation and the reference interpreter with a labeled result and fuel
+fault. The existing workload evaluator keeps its original value representation;
+these operations add no host access or authority.
 
 ## Portable local operations
 
 The native `commonfabric-core-abi --operation` and default Wasm `run_operation`
-entry points execute the same bounded local operations. The ABI replay adds 100
-of the checked-in L.6 cases to the 607-case scalar baseline, bringing that tally
-to 707 of 787.
+entry points execute the same bounded local operations. The table lists the 100
+collection, Boolean, JSON and ordering fixtures in the portable ABI replay.
 
 | Family                   | New ABI vectors |
 | ------------------------ | --------------: |
@@ -129,6 +127,7 @@ canonical operation ABI also runs 13 dense array cases through verified scalar
 callbacks. The detached array-kernel compiler lowers the three additional
 numeric-array fixtures for `for ... of`, `forEach` accumulator updates, and
 `flatMap`. All 787 checked-in JavaScript vector results are covered under the
-recorded counting convention. General structured typed IR, reference identity
-for complex keys, JSON reads beyond the subset, and installed row-plan
-integration remain open.
+recorded counting convention. The installable private-totals pattern lowers an
+ordered issuer-scoped numeric field projection and sum. General structured
+callbacks in installed plans, reference identity for complex keys, and JSON
+reads beyond the subset remain open.

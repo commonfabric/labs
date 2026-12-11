@@ -124,22 +124,120 @@ async function checkAuthored(writer, reader) {
   );
   assert.deepEqual(submissions, ["add"]);
   assert.equal(await row(reader).getByRole("button").count(), 0);
-  const sent = writer.waitForRequest((request) =>
+  assert.equal(
+    await writer.locator("#content").getAttribute("data-wasm-evaluations"),
+    null,
+  );
+  let release;
+  const held = new Promise((resolve) => release = resolve);
+  const check = (request) =>
     request.method() === "POST" &&
     new URL(request.url()).pathname.endsWith("/api/event") &&
-    request.postDataJSON().action === "check"
-  );
-  await row(writer).getByRole("button", { name: "Done", exact: true }).click();
-  const { id, done } = (await sent).postDataJSON().args;
-  assert.equal(typeof id, "string");
-  assert.ok(id.length > 0);
-  assert.equal(done, true);
+    request.postDataJSON().action === "check";
+  await writer.route("**/api/event", async (route) => {
+    if (check(route.request())) await held;
+    await route.continue();
+  });
+  const sent = writer.waitForRequest(check);
+  try {
+    await row(writer).getByRole("button", { name: "Done", exact: true })
+      .click();
+    const { id, done } = (await sent).postDataJSON().args;
+    assert.equal(typeof id, "string");
+    assert.ok(id.length > 0);
+    assert.equal(done, true);
+    await writer.locator('#content[data-view-source="prediction"]').waitFor();
+    await row(writer).getByText("Completed", { exact: true }).waitFor();
+    await row(reader).getByText("Open", { exact: true }).waitFor();
+  } finally {
+    release();
+  }
   await row(reader).getByText("Completed", { exact: true }).waitFor();
+  await source(writer);
+  assert.equal(
+    await writer.locator("#content").getAttribute("data-wasm-evaluations"),
+    "1",
+  );
   await reader.reload();
   await row(reader).getByText("Completed", { exact: true }).waitFor();
   console.log(
     "The authored template bound a keyed action and projected its update to an independent reader after reload.",
   );
+}
+
+async function checkStalePrediction(browser, writer, pattern) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  await page.addInitScript(() => {
+    globalThis.predictionReplies = 0;
+    const Worker = globalThis.Worker;
+    globalThis.Worker = class extends Worker {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener("message", (event) => {
+          if (event.data.view) globalThis.predictionReplies++;
+        });
+      }
+    };
+  });
+  const direct = new URL(origin);
+  direct.searchParams.set("plan", pattern);
+  await page.goto(direct.href);
+  await feed(page);
+  const row = view(page).getByRole("listitem").filter({
+    hasText: "Check the compiled template",
+  });
+  let allowPlan;
+  let allowEvent;
+  const planHeld = new Promise((resolve) => allowPlan = resolve);
+  const eventHeld = new Promise((resolve) => allowEvent = resolve);
+  const isPlan = (url) =>
+    url.pathname === `/plans/${pattern}.json` &&
+    url.searchParams.has("digest");
+  await page.route(isPlan, async (route) => {
+    await planHeld;
+    await route.continue();
+  });
+  await page.route("**/api/event", async (route) => {
+    await eventHeld;
+    await route.continue();
+  });
+  try {
+    const requested = page.waitForRequest((request) =>
+      isPlan(new URL(request.url()))
+    );
+    await row.getByRole("button", { name: "Reopen", exact: true }).click();
+    await requested;
+    await writer.evaluate(async (workload) => {
+      const response = await fetch("/api/event", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: crypto.randomUUID(),
+          workload,
+          action: "add",
+          args: { title: "New authoritative revision" },
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+    }, pattern);
+    await view(page).getByText("New authoritative revision", { exact: true })
+      .waitFor();
+    allowPlan();
+    await page.waitForFunction(() => globalThis.predictionReplies === 1);
+    assert.equal(
+      await page.locator("#content").getAttribute("data-wasm-evaluations"),
+      null,
+    );
+    await source(page);
+    await row.getByText("Completed", { exact: true }).waitFor();
+    allowEvent();
+    await row.getByText("Open", { exact: true }).waitFor();
+  } finally {
+    allowPlan();
+    allowEvent();
+    await page.close();
+  }
 }
 
 async function checkBindingRetry(browser, pattern) {
@@ -293,6 +391,7 @@ async function run() {
         "/src/bindings/text-field.js",
       ]);
       await checkExternalLink(writer);
+      await checkStalePrediction(browser, writer, idInCatalog);
       await checkBindingRetry(browser, idInCatalog);
       return;
     }

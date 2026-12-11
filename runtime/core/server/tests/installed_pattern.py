@@ -7,8 +7,10 @@ import http.client
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
+from uuid import uuid4
 
 from http_acceptance import Actor, call
 
@@ -77,6 +79,40 @@ def check(binary, browser):
                                headers={"Content-Type":"application/json"})
                 with public.getresponse() as refused:
                     assert refused.status in (404,405)
+
+            writer_state, _ = call(port, "/api/view?workload=checklist", actor.cookie)
+            assert writer_state["prediction"]["held"] == {
+                "output": "items", "relation": "items",
+                "actions": {"check": "id"}, "digest": digest,
+            }
+            assert "snapshot" not in writer_state["prediction"]
+            observer, reader_cookie = call(port, "/api/session?role=reader")
+            reader_state, _ = call(port, "/api/view?workload=checklist", reader_cookie.split(";")[0])
+            assert "prediction" not in reader_state and observer["actor"]["role"] == "reader"
+            call(port, "/plans/checklist.json?digest=" + digest)
+            call(port, "/plans/checklist.json?digest=" + "0" * 64, status=404)
+            assert actor.view("checklist", instance=str(uuid4()), status=404) is None
+
+            windowed = json.loads(artifact)
+            windowed["display"]["title"] = "Windowed checklist"
+
+            windowed["plan"]["view"]["items"]["limit"] = 1
+            assert loader.install(operator, "default", "windowed-checklist", json.dumps(windowed))["installed"]
+            event_ids = [str(uuid4()), str(uuid4())]
+            for event_id in event_ids:
+                actor.event("windowed-checklist", "add", {"title": event_id}, event_id=event_id)
+            windowed_state, _ = call(port, "/api/view?workload=windowed-checklist", actor.cookie)
+            assert len(windowed_state["view"]["items"]) == 1
+            assert "prediction" not in windowed_state
+            visible_key = windowed_state["view"]["items"][0]["$key"]
+            with sqlite3.connect(root / "rows.sqlite") as db:
+                hidden, = db.execute(
+                    "SELECT row_key FROM row_values WHERE workload='windowed-checklist' "
+                    "AND relation='items' AND row_key<>?", (visible_key,),
+                ).fetchone()
+            actor.event("windowed-checklist", "check", {"id": hidden, "done": True})
+            refreshed, _ = call(port, "/api/view?workload=windowed-checklist", actor.cookie)
+            assert refreshed["view"] == windowed_state["view"] and "prediction" not in refreshed
 
             if browser:
                 subprocess.run(["node","runtime/row-client/test/installed.cjs", f"http://127.0.0.1:{port}/","Shared checklist"],cwd=ROOT,check=True)

@@ -1,6 +1,7 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 let engine;
+const installed = new WeakMap();
 const operationAssets = new Map([
   ["search", "./search.wasm"],
   ["text", "./text.wasm"],
@@ -66,16 +67,42 @@ async function loadCore(url) {
     .exports;
 }
 
-async function loadEngine() {
-  const [core, plan] = await Promise.all([
-    loadCore("./core.wasm"),
-    fetchAsset("./plans/lunch_poll.json").then((response) => response.text()),
-  ]);
-  const installed = invoke(core, core.install, plan);
-  if (!installed.ok || installed.allRowsVisible !== true) {
-    throw new Error("Lunch Poll plan does not support public prediction");
+async function prediction(core, request) {
+  const { name, digest } = request;
+  if (
+    typeof name !== "string" || !/^[a-z][a-z0-9_-]*$/.test(name) ||
+    (digest === undefined
+      ? name !== "lunch_poll"
+      : typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))
+  ) {
+    throw new Error("Invalid local prediction identity");
   }
-  return core;
+  const identity = JSON.stringify([name, digest]);
+  if (identity !== installed.get(core)) {
+    const version = digest ? `?digest=${digest}` : "";
+    const plan = await fetchAsset(`./plans/${name}.json${version}`)
+      .then((response) => response.text());
+    const checked = invoke(core, core.install, plan);
+    installed.delete(core);
+    if (!checked.ok || checked.allRowsVisible !== true) {
+      throw new Error("Plan does not support public prediction");
+    }
+    installed.set(core, identity);
+  }
+  const { id, actor, snapshot, action, args, time } = request;
+  return invoke(
+    core,
+    core.evaluate_prepared,
+    JSON.stringify({
+      op: "event",
+      snapshot,
+      actor,
+      event: action,
+      id,
+      args,
+      time,
+    }),
+  );
 }
 
 async function checkSearchTerms(id, query) {
@@ -122,26 +149,22 @@ self.onmessage = async ({ data }) => {
     }
     return;
   }
-  const { id, actor, snapshot, action, args, time } = data;
+  const { id, name, room, digest, actor } = data;
   try {
-    const core = await (engine ??= loadEngine());
-    const result = invoke(
-      core,
-      core.evaluate_prepared,
-      JSON.stringify({
-        op: "event",
-        snapshot,
-        actor,
-        event: action,
+    const core = await (engine ??= loadCore("./core.wasm"));
+    const result = await prediction(core, data);
+    if (result.ok) {
+      self.postMessage({
         id,
-        args,
-        time,
-      }),
-    );
-    if (result.ok) self.postMessage({ id, view: result.view });
+        name,
+        room,
+        digest,
+        actorId: actor.id,
+        view: result.view,
+      });
+    }
   } catch {
     // Discard a trapped instance or failed load so the next event can retry.
     engine = undefined;
-    self.postMessage({ id });
   }
 };

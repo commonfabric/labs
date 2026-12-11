@@ -38,6 +38,7 @@
  * ```
  */
 
+import type { ValueController } from "@commonfabric/component-host";
 import { ReactiveController, ReactiveControllerHost } from "lit";
 import { ContextConsumer } from "@lit/context";
 import {
@@ -50,16 +51,7 @@ import {
  * Interface for cell controller compatibility
  * FormFieldController works with any controller that has getValue/setValue
  */
-export interface CellControllerLike<T> {
-  getValue(): T;
-  setValue(value: T): void;
-
-  /**
-   * Optional: run any pending (debounced) write immediately, so a following
-   * read or commit sees the latest value.
-   */
-  flush?(): void;
-
+export interface CellControllerLike<T> extends ValueController<T> {
   /** Returns the bound cell, or `null` for a plain value. */
   getCell?(): { setStrict(value: T): Promise<void> } | null;
 }

@@ -1,7 +1,7 @@
 //! A directory entry holds the path and can reopen the space on first use.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
@@ -17,6 +17,10 @@ use crate::{
     with_open_store,
 };
 use serde::Deserialize;
+use tokio::{
+    sync::{RwLock, Semaphore},
+    task::JoinSet,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,7 +102,7 @@ pub(crate) struct Space {
     slot: Mutex<Slot>,
     writer_open: AtomicBool,
     image_demand: Arc<tokio::sync::Mutex<()>>,
-    wal_readers: tokio::sync::RwLock<()>,
+    wal_readers: Arc<RwLock<()>>,
 }
 
 impl Space {
@@ -124,7 +128,7 @@ impl Space {
             changes: Mutex::new(BTreeMap::new()),
             writer_open: AtomicBool::new(false),
             image_demand: Arc::new(tokio::sync::Mutex::new(())),
-            wal_readers: tokio::sync::RwLock::new(()),
+            wal_readers: Arc::new(RwLock::new(())),
             slot: Mutex::new(Slot {
                 open: None,
                 touched: Instant::now(),
@@ -179,6 +183,7 @@ impl Space {
         result
     }
 
+    #[cfg(test)]
     pub(crate) fn with_wal_snapshot<T>(&self, read: impl FnOnce() -> T) -> T {
         let _snapshot = self.wal_readers.blocking_read();
         read()
@@ -196,8 +201,7 @@ impl Space {
         T: Send + 'static,
         F: FnOnce(&mut Store, &Session, Option<ImageCandidate>) -> Result<T> + Send + 'static,
     {
-        static READERS: LazyLock<Arc<tokio::sync::Semaphore>> =
-            LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
+        static READERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
         let space = self.clone();
         let initial = tokio::task::spawn_blocking(move || {
             space.with(|store| {
@@ -219,22 +223,33 @@ impl Space {
             ViewStart::Cold(query, token, read) => (query, token, read),
         };
         let gate = self.image_demand.clone().lock_owned().await;
-        let permit = READERS
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(Failure::internal)?;
         let space = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _gate = gate;
+        let (gate, demand, token) = tokio::task::spawn_blocking(move || {
             let demand = space.with(|store| {
                 let actor = authenticated(store, token.as_deref())?;
                 store.demand_view_image(&query.workload, &actor, query.instance)
             })?;
-            let candidate = demand.and_then(|demand| {
-                space.with_wal_snapshot(|| demand.load(&space.path).ok().flatten())
-            });
-            drop(permit);
+            Ok::<_, Failure>((gate, demand, token))
+        })
+        .await
+        .map_err(Failure::internal)??;
+
+        let (gate, candidate) = if let Some(demand) = demand {
+            let (snapshot, permit) = self.snapshot_permits(READERS.clone()).await?;
+            let path = self.path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _snapshot = snapshot;
+                let _permit = permit;
+                (gate, demand.load(&path).ok().flatten())
+            })
+            .await
+            .map_err(Failure::internal)?
+        } else {
+            (gate, None)
+        };
+        let space = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
             space.with(|store| {
                 let actor = authenticated(store, token.as_deref())?;
                 read(store, &actor, candidate)
@@ -242,6 +257,19 @@ impl Space {
         })
         .await
         .map_err(Failure::internal)?
+    }
+
+    async fn snapshot_permits(
+        &self,
+        readers: Arc<Semaphore>,
+    ) -> Result<(
+        tokio::sync::OwnedRwLockReadGuard<()>,
+        tokio::sync::OwnedSemaphorePermit,
+    )> {
+        // Wait for this space's WAL without occupying a shared reader slot.
+        let snapshot = self.wal_readers.clone().read_owned().await;
+        let permit = readers.acquire_owned().await.map_err(Failure::internal)?;
+        Ok((snapshot, permit))
     }
 
     pub(crate) fn view_cache_metrics(&self) -> Result<Option<serde_json::Value>> {
@@ -266,37 +294,52 @@ impl Space {
         false
     }
 
-    fn maintain(
+    fn maintenance_path(
         &self,
         park: bool,
         idle: Option<Duration>,
         parked_checkpoint: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         if park && self.park_if_idle(idle) {
             *parked_checkpoint = true;
         }
         if !*parked_checkpoint && !self.writer_open.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(None);
         }
         let path = self.path.canonicalize().map_err(Failure::internal)?;
-        if *parked_checkpoint || wal::above_threshold(&path)? {
-            // No writer slot or read-image lock is held while this handle runs.
-            // A queued checkpoint stops admitting new cold snapshots while the
-            // current one finishes. The sequencer never takes this gate.
-            let _readers = self.wal_readers.blocking_write();
-            if *parked_checkpoint {
-                // A reader can pin an otherwise parked file, so retry its partial pass.
-                *parked_checkpoint = !wal::passive(&path)?.complete();
+        Ok((*parked_checkpoint || wal::above_threshold(&path)?).then_some(path))
+    }
+
+    async fn checkpoint(
+        &self,
+        path: PathBuf,
+        parked: bool,
+        workers: Arc<Semaphore>,
+    ) -> Result<bool> {
+        // Wait for this space's snapshots without occupying a maintenance worker.
+        let gate = self.wal_readers.clone().write_owned().await;
+        let permit = workers.acquire_owned().await.map_err(Failure::internal)?;
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let _permit = permit;
+            if parked {
+                Ok(!wal::passive(&path)?.complete())
             } else {
                 wal::backfill_for_reuse(&path)?;
+                Ok(false)
             }
-        }
-        Ok(())
+        })
+        .await
+        .map_err(Failure::internal)?
     }
 }
 
 pub(crate) async fn sweep(spaces: Vec<Arc<Space>>, idle: Option<Duration>) {
     let spaces = Arc::new(spaces);
+    let workers = Arc::new(Semaphore::new(2));
+    let mut active = JoinSet::<Result<bool>>::new();
+    let mut indexes = HashMap::<tokio::task::Id, usize>::new();
+    let mut in_flight = vec![false; spaces.len()];
     let mut parked_checkpoints = vec![false; spaces.len()];
     let idle_period = idle
         .unwrap_or(Duration::from_secs(5))
@@ -304,27 +347,66 @@ pub(crate) async fn sweep(spaces: Vec<Arc<Space>>, idle: Option<Duration>) {
     let mut last_park = Instant::now();
     loop {
         tokio::time::sleep(wal::CHECK_INTERVAL).await;
+        while let Some(outcome) = active.try_join_next_with_id() {
+            match outcome {
+                Ok((id, result)) => {
+                    let index = indexes.remove(&id).expect("queued checkpoint");
+                    in_flight[index] = false;
+                    match result {
+                        Ok(pending) => parked_checkpoints[index] = pending,
+                        Err(error) => {
+                            eprintln!("Unable to checkpoint compiled row space: {}", error.message)
+                        }
+                    }
+                }
+                Err(error) => {
+                    let index = indexes.remove(&error.id()).expect("queued checkpoint");
+                    in_flight[index] = false;
+                    Failure::internal(error);
+                }
+            }
+        }
         let park = last_park.elapsed() >= idle_period;
         if park {
             last_park = Instant::now();
         }
         let entries = spaces.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            for (entry, pending) in entries.iter().zip(&mut parked_checkpoints) {
-                if let Err(e) = entry.maintain(park, idle, pending) {
-                    eprintln!("Unable to maintain compiled row space: {}", e.message);
+        let busy = in_flight.clone();
+        let mut pending = parked_checkpoints.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            let mut ready = Vec::new();
+            for (index, entry) in entries.iter().enumerate() {
+                if busy[index] {
+                    continue;
+                }
+                let parked = &mut pending[index];
+                match entry.maintenance_path(park, idle, parked) {
+                    Ok(Some(path)) => ready.push((index, path, *parked)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("Unable to maintain compiled row space: {}", error.message)
+                    }
                 }
             }
-            parked_checkpoints
+            (ready, pending)
         })
         .await;
-        parked_checkpoints = match result {
-            Ok(parked_checkpoints) => parked_checkpoints,
-            Err(e) => {
-                Failure::internal(e);
-                vec![false; spaces.len()]
+        match scan {
+            Ok((ready, pending)) => {
+                parked_checkpoints = pending;
+                for (index, path, parked) in ready {
+                    in_flight[index] = true;
+                    let space = spaces[index].clone();
+                    let workers = workers.clone();
+                    let task =
+                        active.spawn(async move { space.checkpoint(path, parked, workers).await });
+                    indexes.insert(task.id(), index);
+                }
             }
-        };
+            Err(error) => {
+                Failure::internal(error);
+            }
+        }
     }
 }
 
@@ -334,8 +416,8 @@ mod tests {
     use crate::store::Change;
     use tokio::sync::broadcast::error::TryRecvError;
 
-    #[test]
-    fn park_retries_a_partial_checkpoint_before_the_next_open() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn park_retries_a_partial_checkpoint_before_the_next_open() {
         use rusqlite::{Connection, OpenFlags};
         let directory = std::env::temp_dir().join(format!("row-wal-park-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
@@ -355,8 +437,14 @@ mod tests {
             assert!(!wal::above_threshold(&path).unwrap());
 
             let mut pending = false;
-            space
-                .maintain(true, Some(Duration::ZERO), &mut pending)
+            let workers = Arc::new(Semaphore::new(1));
+            let file = space
+                .maintenance_path(true, Some(Duration::ZERO), &mut pending)
+                .unwrap()
+                .unwrap();
+            pending = space
+                .checkpoint(file, pending, workers.clone())
+                .await
                 .unwrap();
             assert!(pending, "the reader still pins older frames");
             assert!(!space.writer_open.load(Ordering::Acquire));
@@ -370,8 +458,11 @@ mod tests {
 
             pin.commit().unwrap();
             drop(reader);
-            space.maintain(false, None, &mut pending).unwrap();
-            assert!(!pending);
+            let file = space
+                .maintenance_path(false, None, &mut pending)
+                .unwrap()
+                .unwrap();
+            assert!(!space.checkpoint(file, pending, workers).await.unwrap());
             assert!(!space.writer_open.load(Ordering::Acquire));
             assert!(wal::passive(&path).unwrap().complete());
             space
@@ -415,6 +506,99 @@ mod tests {
         assert!(reader_was_waiting);
         assert!(reader.try_recv().is_ok());
         drop(space);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blocked_space_does_not_take_a_shared_reader_permit() {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+
+        let noisy = Space::parked(PathBuf::from("unused-noisy"), Arc::new(BTreeMap::new()));
+        let quiet = Space::parked(PathBuf::from("unused-quiet"), Arc::new(BTreeMap::new()));
+        let readers = Arc::new(Semaphore::new(1));
+        let checkpoint = noisy.wal_readers.write().await;
+        let mut blocked = std::pin::pin!(noisy.snapshot_permits(readers.clone()));
+        poll_fn(|context| {
+            assert!(blocked.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let quiet_turn = tokio::time::timeout(
+            Duration::from_secs(2),
+            quiet.snapshot_permits(readers.clone()),
+        )
+        .await
+        .expect("quiet reader acquired the shared worker")
+        .unwrap();
+        drop(quiet_turn);
+        drop(checkpoint);
+        assert!(blocked.await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_space_does_not_delay_parking_its_neighbor() {
+        let directory =
+            std::env::temp_dir().join(format!("row-wal-neighbors-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let programs = Arc::new(BTreeMap::new());
+        let noisy = Arc::new(Space::parked(
+            directory.join("noisy.sqlite"),
+            programs.clone(),
+        ));
+        let quiet = Arc::new(Space::parked(directory.join("quiet.sqlite"), programs));
+        let (token, other) = {
+            let noisy = noisy.clone();
+            let quiet = quiet.clone();
+            tokio::task::spawn_blocking(move || {
+                let (_, token) = noisy.with(|store| store.register()).unwrap();
+                let (_, other) = quiet.with(|store| store.register()).unwrap();
+                (token, other)
+            })
+            .await
+            .unwrap()
+        };
+
+        let pin = noisy.wal_readers.read().await;
+        let started = Instant::now();
+        let sweep = tokio::spawn(sweep(
+            vec![noisy.clone(), quiet.clone()],
+            Some(Duration::ZERO),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while quiet.writer_open.load(Ordering::Acquire)
+                || noisy.writer_open.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both writers parked while an older noisy snapshot remained pinned");
+        eprintln!("Both neighboring writers parked in {:?}", started.elapsed());
+        sweep.abort();
+        assert!(sweep.await.unwrap_err().is_cancelled());
+        // A blocking checkpoint may outlive the cancelled scheduling task.
+        drop(quiet.wal_readers.write().await);
+        drop(pin);
+
+        tokio::task::spawn_blocking(move || {
+            assert!(
+                noisy
+                    .with(|store| store.principal(Some(&token)))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                quiet
+                    .with(|store| store.principal(Some(&other)))
+                    .unwrap()
+                    .is_some()
+            );
+        })
+        .await
+        .unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 

@@ -33,6 +33,26 @@ async fn install(
     Ok(Json(receipt))
 }
 
+async fn request_refusal_site(
+    State(spaces): State<Spaces>,
+    Params((space, name, generation, actor, verb, event)): Params<(
+        String,
+        String,
+        i64,
+        String,
+        String,
+        uuid::Uuid,
+    )>,
+) -> Result<Json<Value>> {
+    let app = spaces
+        .get(&space)
+        .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
+    let note = app
+        .with_store(move |db| db.request_refusal_site(&name, &actor, &verb, event, generation))
+        .await?;
+    Ok(Json(note))
+}
+
 async fn metrics(
     State(spaces): State<Spaces>,
     Params(name): Params<String>,
@@ -116,6 +136,10 @@ pub(crate) fn start(dir: &Path, spaces: BTreeMap<String, App>) -> io::Result<()>
     let router = Router::new()
         .route("/spaces/{space}/install/{name}", post(install))
         .route("/spaces/{space}/metrics", get(metrics))
+        .route(
+            "/spaces/{space}/source-debug/{name}/{generation}/{actor}/{verb}/{event}",
+            get(request_refusal_site),
+        )
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(Arc::new(spaces));
     tokio::spawn(async move {

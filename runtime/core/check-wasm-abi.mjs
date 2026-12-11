@@ -68,6 +68,12 @@ const request = {
 assert.deepEqual(roundTrip(JSON.stringify(request)).view, [
   { $key: "ada", title: "hello" },
 ]);
+const guarded = structuredClone(request);
+guarded.plan.events.save.unshift({ op: "require", test: false });
+assert.deepEqual(roundTrip(JSON.stringify(guarded)), {
+  ok: false,
+  error: { code: "refused", message: "Event precondition failed" },
+});
 const { plan, ...turn } = request;
 const runPrepared = (turn) =>
   JSON.parse(exchange(evaluate_prepared, JSON.stringify(turn)));

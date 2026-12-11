@@ -24,11 +24,14 @@ class OperatorConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
-def compile_source(source, lock, title, *, view_inputs=False):
+def compile_source(source, lock, title, *, view_inputs=False, debug=False):
+    if view_inputs and debug:
+        raise ValueError("Choose either a view-input artifact or a debug artifact")
+    mode = "--debug-artifact" if debug else "--artifact-view-inputs" if view_inputs else "--artifact"
     result = subprocess.run([
         "deno", "run", "--frozen", "--no-prompt", "--allow-read", "--allow-env",
         "base/pattern-compiler/src/cli.ts",
-        "--artifact-view-inputs" if view_inputs else "--artifact", str(source.resolve()),
+        mode, str(source.resolve()),
         str(lock.resolve()), title,
     ], cwd=ROOT, check=True, stdout=subprocess.PIPE)
     return result.stdout
@@ -94,13 +97,14 @@ if __name__ == "__main__":
     parser.add_argument("--space", default="default")
     parser.add_argument("--id", required=True)
     parser.add_argument("--title", required=True)
+    parser.add_argument("--source-debug", action="store_true")
     parser.add_argument("--child-provider")
     parser.add_argument("--child-artifact", type=Path)
     parser.add_argument("--child-site")
     parser.add_argument("source", type=Path)
     parser.add_argument("lock", type=Path)
     args = parser.parse_args()
-    artifact = compile_source(args.source, args.lock, args.title)
+    artifact = compile_source(args.source, args.lock, args.title, debug=args.source_debug)
     if any((args.child_provider, args.child_artifact, args.child_site)):
         if not all((args.child_provider, args.child_artifact, args.child_site)):
             parser.error("Provide all of --child-provider, --child-artifact, and --child-site")

@@ -27,6 +27,7 @@ const DIRS = [
   "base/async",
   "base/bytes",
   "base/collections",
+  "base/component-host",
   "docs",
   "runtime/agent-runner",
   "base/api",

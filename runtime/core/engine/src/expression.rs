@@ -56,6 +56,20 @@ pub(super) enum Expr {
 }
 
 impl Expr {
+    pub(super) fn only_request_scalars(&self) -> bool {
+        match self {
+            Self::Literal(value) => {
+                value.is_null() || value.is_boolean() || value.is_i64() || value.is_string()
+            }
+            Self::Arg(_) => true,
+            Self::Trim(value) | Self::Not(value) => value.only_request_scalars(),
+            Self::Eq(left, right) | Self::Add(left, right) => {
+                left.only_request_scalars() && right.only_request_scalars()
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn is_explicit_effect_text(&self) -> bool {
         match self {
             Self::Literal(value) => value.is_string(),
@@ -1017,5 +1031,136 @@ mod tests {
         let hidden: serde_json::Value = serde_json::from_slice(&read("guest")).unwrap();
         assert_eq!(visible["view"]["marks"], json!([{"$key":"b"}]), "{visible}");
         assert_eq!(hidden["view"]["marks"], json!([]));
+    }
+}
+
+/// A complete public projection plus the key argument of each verified lookup.
+pub struct HeldRowPrediction {
+    pub output: String,
+    pub relation: String,
+    pub actions: BTreeMap<String, String>,
+}
+
+impl super::CompiledPlan {
+    /// Checks the first installed prediction subset. A successful event reads
+    /// and updates exactly one existing row named by an argument, and its
+    /// entire relation is reconstructible from the public view.
+    pub fn held_row_prediction(&self) -> Option<HeldRowPrediction> {
+        use super::{Instruction, Mutation, Read, Write};
+
+        let Expr::Object(outputs) = &self.view else {
+            return None;
+        };
+        let [(output, Expr::Rows { table, query })] = outputs.as_slice() else {
+            return None;
+        };
+        let schema = &self.tables[table];
+        let projection = query.project.as_ref()?;
+        if self.tables.len() != 1
+            || !matches!(schema.read, Read::All)
+            || !matches!(schema.write, Write::Writer)
+            || !query.filters.is_empty()
+            || query.require_key.is_some()
+            || query.limit != usize::MAX
+            || projection.len() != schema.fields.len() + 1
+            || !projection.iter().any(|field| field == "$key")
+            || !schema
+                .fields
+                .iter()
+                .all(|(field, kind)| !matches!(kind, FieldType::Json) && projection.contains(field))
+        {
+            return None;
+        }
+        let actions: BTreeMap<_, _> = self
+            .events
+            .iter()
+            .filter_map(|(action, steps)| {
+                let [
+                    Mutation {
+                        condition: None,
+                        operation:
+                            Instruction::Require {
+                                test:
+                                    Expr::Get {
+                                        table: required,
+                                        key: lookup,
+                                        field: None,
+                                    },
+                            },
+                    },
+                    Mutation {
+                        condition: None,
+                        operation:
+                            Instruction::Put {
+                                table: target,
+                                key: Expr::Arg(key),
+                                fields,
+                            },
+                    },
+                ] = steps.as_slice()
+                else {
+                    return None;
+                };
+                let same_key = |expr: &Expr| matches!(expr, Expr::Arg(name) if name == key);
+                if required != table
+                    || target != table
+                    || !same_key(lookup)
+                    || !fields.iter().all(|(_, value)| match value {
+                        Expr::Arg(_) | Expr::Literal(_) => true,
+                        Expr::Get {
+                            table: source,
+                            field: Some(field),
+                            key,
+                        } if source == table && schema.fields.contains_key(field) => same_key(key),
+                        _ => false,
+                    })
+                {
+                    return None;
+                }
+                Some((action.clone(), key.clone()))
+            })
+            .collect();
+        (!actions.is_empty()).then(|| HeldRowPrediction {
+            output: output.clone(),
+            relation: table.clone(),
+            actions,
+        })
+    }
+}
+
+#[cfg(test)]
+mod held_row_tests {
+    use super::*;
+
+    #[test]
+    fn verify_same_row_lookup_with_complete_public_projection() {
+        let plan = json!({
+            "tables": {"items": {"read":"all", "write":"writer", "fields":{"title":"string","done":"boolean"}}},
+            "events": {"check": [
+                {"op":"require","test":{"$":"exists","table":"items","key":{"$":"arg","name":"id"}}},
+                {"op":"put","table":"items","key":{"$":"arg","name":"id"},"fields":{
+                    "title":{"$":"get","table":"items","key":{"$":"arg","name":"id"},"field":"title"},
+                    "done":{"$":"arg","name":"done"}
+                }}
+            ]},
+            "view": {"items":{"$":"rows","table":"items","project":["$key","title","done"]}}
+        });
+        let compile = |plan| crate::CompiledPlan::compile(plan).unwrap();
+        assert_eq!(
+            compile(plan.clone()).held_row_prediction().unwrap().actions["check"],
+            "id"
+        );
+
+        let mut other_key = plan.clone();
+        other_key["events"]["check"][1]["fields"]["title"]["key"]["name"] = json!("other");
+        assert!(compile(other_key).held_row_prediction().is_none());
+
+        let mut partial = plan.clone();
+        partial["view"]["items"]["project"] = json!(["$key", "done"]);
+        assert!(compile(partial).held_row_prediction().is_none());
+
+        let mut bounded = plan;
+        bounded["view"]["items"]["limit"] = json!(64);
+        assert!(compile(bounded).held_row_prediction().is_none());
     }
 }

@@ -82,7 +82,7 @@ P Multi-space isolation, replay and revocation have local tests.
 D A configured public projection reads across independently stored spaces.
 P Public cross-space rules deliver durable events; protected rules remain open.
 D Named spaces wake on demand and release their store on idle park.
-P A worker pool services concurrent spaces; target-load fairness remains open.
+P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. The fairness target remains open.
 P Matched storage trials exist; Gate A still needs the complete figures.
 """,
     "m7": """
@@ -93,18 +93,18 @@ P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
 P Compiled parents can bind a row to an imported module or a pinned installed child fragment. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.
-P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. Other sites remain open.
+P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.
 P Four workloads compile from source; full census and target qualification remain open.
 """,
     "m8": """
 D Chromium exercises the four workloads, independent users and browser recovery.
 D The template renderer mounts keyed controls and updates them from authorized views.
 P Lunch Poll uses cf-button for votes. Checklist and Topics Rename use cf-input. The Topics field loads when its editor opens.
-P Lunch predicts eligible gestures and reconciles with the host; general offline replay remains open.
+P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
 O General trusted gesture evidence and guest-frame policy remain open.
 P Cold payloads and selected interactions have measurements through the browser.
-P The address grammar is shared with the shell. Full UI package dependency removal remains open.
+P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input and cf-button. Package-wide dependency removal remains open.
 """,
     "m9": """
 P A controlled sink exercises dispatch, cancellation and recovery.
