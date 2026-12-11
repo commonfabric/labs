@@ -128,9 +128,8 @@ counts a compiled plan has to match.
 
 - [ ] **Goal.** The plan verifier checks label derivations against the
       conservative join, so that static derivations are admitted.
-- **Needs.** The ruling that makes the verifier the trusted component for
-  flow precision. Without it, labels stay dynamic, and this package stays
-  open.
+- **Needs.** Nothing more. The owner has ruled that the verifier is the
+  trusted component for flow precision.
 - **Files owned.** `runtime/core/verify/` additions.
 - **Tests.** The paired-worlds test with static derivations on. A plan with
   a derivation narrower than its function's reads is rejected.

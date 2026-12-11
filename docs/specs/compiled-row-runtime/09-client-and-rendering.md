@@ -715,17 +715,19 @@ process, with the registered `cf-*` components.
 ## Rulings needed
 
 This module depends on these rows of
-[Rulings needed](08-labels-and-policy.md#rulings-needed): verifying a trusted
-action by recomputing its disclosure set, release on a frame tick to cleared
-viewers, delivering a person's gestures without a cap per pattern, and guest
-frames as opaque functions.
+[Rulings needed](08-labels-and-policy.md#rulings-needed), each of which the
+owner has ruled: verifying a trusted action by recomputing its disclosure
+set, release on a frame tick to cleared viewers, delivering a person's
+gestures without a cap per pattern, guest frames as opaque functions, a
+label check performed by the kernel in the browser on a value computed from
+session-scope rows, and gesture evidence signed with the session
+principal's key by the shell. The last is evidence at the assurance of the
+client shell and the session's key, and the server never mints it.
 
-Three further items may be semantic gaps. They are also in that table:
+One further item is open. It is also in that table:
 
 | Item | Why it needs a ruling |
 | --- | --- |
-| A label check performed by the kernel in the browser, on a value computed from session-scope rows | The render boundary of §18.4 is specified for a renderer the runtime trusts. Here part of the check runs on the viewer's device, from redacted label entries. |
-| Gesture evidence signed with the session principal's key by the shell | §6 states what evidence must establish. Whether a signature by the principal's own client meets it, and at what assurance level, is the specification's to say. |
 | Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
 
 ## Open questions

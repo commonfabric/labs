@@ -413,7 +413,8 @@ and a case that shows it:
 ## Rulings needed
 
 Every row is also in
-[the table of module 08](08-labels-and-policy.md#rulings-needed).
+[the tables of module 08](08-labels-and-policy.md#rulings-needed), and both
+are parked until the milestone on lifecycle.
 
 | Item | Why it needs a ruling |
 | --- | --- |

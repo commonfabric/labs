@@ -152,7 +152,10 @@ State is declared by TypeScript types, and by nothing else.
   fields, an array
   of values, a tagged union of records, another row type, an array of a row
   type, or one of these wrapped in a scope, a default, or a policy type. A
-  row may hold nested records and arrays of values.
+  row may hold nested records, tagged unions, and arrays of values, to any
+  depth, as `address: { street, city }` in a person's row. They are stored
+  in the row, and a nested field may declare a policy of its own
+  (DATA-68, LABEL-90).
 - **LANG-81.** A `Principal` value names a person or an agent. It supports
   `===`, `!==`, and use as the key of a lookup or a join, such as a join to
   a profile for a name to show. No expression reads its text, builds one
@@ -172,14 +175,13 @@ State is declared by TypeScript types, and by nothing else.
   type is in the space scope. Scope is carried from the type through
   storage, queries, and rendering
   ([Data model](05-data-model.md#scopes)).
-- **LANG-13.** A value read from a user-scope or session-scope field carries
-  that scope's label. Writing it to a field of a wider scope is a flow that
-  the commit check decides, and where both scopes are known from the types
-  the compiler reports it as an error. The other direction is also a flow:
-  a value read from a confidential space-scope row and written to a user-scope
-  or session-scope field, as a bookmark, a draft, or a per-row flag does.
-  What label that stored value carries is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LANG-13.** A scope says where a value is stored and who addresses it.
+  It is not a policy, and it adds no label to a value (DATA-67). A handler
+  may read a draft from a session-scope field and write it to a space-scope
+  field, and may copy a value of a space-scope row into a user-scope field
+  as a bookmark or a per-row flag: in both, the value keeps the label it
+  had. An author who wants a per-user or per-session field to be private
+  declares a policy type on it, as on any field.
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
 - **LANG-15.** A _statement_ is a row type that extends `Statement`. The
@@ -667,7 +669,8 @@ implementation plan sets out.
   draft typed `PerSession` stays in its tab, a preference typed `PerUser`
   follows the user and is not visible to the second user, and a shared field
   reaches both. A handler that copies the preference into a shared field
-  fails to compile.
+  compiles, and fails to compile once the preference's field declares a
+  policy that the shared field's does not admit.
 - **T-LANG-12. Composition.** One consumer, unchanged, reads from two
   providers that store their rows differently and pass it a query. Two
   sub-patterns passed the same field each see the other's write. A card

@@ -643,7 +643,8 @@ design is known to risk, and the evidence column is empty.
 
 This module states no rule of its own. It depends on the row "a request
 issued by a derived value" in
-[Rulings needed](08-labels-and-policy.md#rulings-needed), for embeddings.
+[Rulings needed](08-labels-and-policy.md#rulings-needed), for embeddings,
+which the owner has ruled.
 
 ## Open questions
 

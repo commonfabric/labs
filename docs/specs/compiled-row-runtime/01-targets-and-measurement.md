@@ -202,7 +202,9 @@ Eight constraints follow:
 
 A target is measured on a named workload. Each workload is an existing
 pattern, rewritten in [the pattern language](02-pattern-language.md), with a
-fixed data set and a fixed sequence of actions.
+fixed data set and a fixed sequence of actions. "A mixed list" is the one
+exception: it is written for this specification, to exercise a collection
+whose members are of kinds its reader does not name.
 
 | Workload | What it is | Targets it covers |
 | --- | --- | --- |
@@ -213,6 +215,7 @@ fixed data set and a fixed sequence of actions.
 | Server operations | One benchmark per row of the server tables, in one process with no client | The server targets within one space and on demand |
 | Many spaces | A join across two spaces, a rule fired across spaces, and a read of 100 spaces in memory and parked | The server targets across spaces |
 | Two servers | Two server processes with an injected round trip: a mirror, a pushed delta, a read across 20 remote spaces, a fenced commit, and a revocation racing each | The server targets across servers |
+| A mixed list | A chat of 1,000 messages that are instances of 10 plans exporting one interface, with one more plan installed while the chat is open. The plans supply the interface's title differently: one stores it, one computes it, one binds it to another instance's output, and one row has it overridden. Members carry different confidentiality and integrity labels and a nested field with a label of its own. Each member's view has a verb and a writable field. | Counts of work and not a latency: one evaluation per plan (T-DATA-12), the rows read per source of a column (T-DATA-9), and strict and `skip` reads of the mixed list (T-LABEL-13) |
 | A search | The Topics board's topics at 10,000 and 100,000, with bodies of about 200 words, searched by words over titles and bodies and by meaning | The search targets |
 
 ## How a figure is taken

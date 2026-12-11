@@ -92,11 +92,8 @@ time. M6.6 needs all of them.
 - **Files owned.** The rule scheduler in `runtime/core/exec/` and the
   two-commit module in `runtime/core/store/`.
 - **Rules.** A rule fired by a commit is not delayed to a frame tick. A
-  rule's event carries its trigger's label only once the ruling on that row
-  of
-  [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
-  is in. Until then a rule across spaces runs only where the trigger's
-  label already flows to everything the rule writes, checked statically.
+  rule's event carries its trigger's label, as the owner has ruled
+  ([Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)).
 
 ### M6.4 The directory, and waking
 

@@ -86,6 +86,12 @@ milestones 0 to 6.
 Within a milestone, work packages that own different files run at the same
 time. Two work packages never write the same file.
 
+The first aim is that every pattern can be written, CFC included, and that
+the workloads hold their targets. M10, M11, and M12 come after that, and so
+do the cases where access changes while work is in flight. The rulings
+those need are parked
+([Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)).
+
 ## Rules that hold for every milestone
 
 These come from

@@ -178,7 +178,9 @@ declares one.
 - **EFFECT-20.** A request value with a consumer and no response row reads
   as pending. The author's expression never observes the difference between
   "not yet issued" and "issued and waiting".
-- **EFFECT-21.** A sink used in a derived value is declared repeatable (D14).
+- **EFFECT-21.** A sink used in a derived value is declared repeatable, and
+  its binding says that requests triggered by demand may be sent to it
+  (D14).
   The compiler rejects a derived value that requests from any other sink,
   and the plan verifier rejects a plan that does. An effect that changes the
   outside world is enqueued by a handler: from a person's event, or from a
@@ -488,9 +490,10 @@ receives. None is a function in the engine's process.
 ## Rulings needed
 
 This module states no rule of its own. It depends on these rows of
-[Rulings needed](08-labels-and-policy.md#rulings-needed): a request issued by
-a derived value, a rule's event carrying its trigger's label, and writes
-through a reference with the supplier's integrity counted.
+[Rulings needed](08-labels-and-policy.md#rulings-needed), each of which the
+owner has ruled: a request issued by a derived value, a rule's event
+carrying its trigger's label, and writes through a reference with the
+supplier's integrity counted.
 
 ## Open questions
 
@@ -503,11 +506,11 @@ through a reference with the supplier's integrity counted.
   file. No such interface is designed here.
 - **The write a read causes.** A viewer's demand produces a commit in the
   space. Whether that commit is in the space's partition or the viewer's, and
-  what label it carries, waits for the ruling.
+  what label it carries, is not decided.
 - **What the sink learns.** A sink sees that a request was made and when.
-  For a request per viewer it may also learn who looked. The ruling says
-  whether issuing on demand is acceptable for every repeatable sink or only
-  for sinks a policy names.
+  For a request per viewer it may also learn who looked. Issuing on demand
+  is permitted only for a sink whose binding allows it (EFFECT-21). What a
+  binding has to state for that is not decided.
 - **The freshness bucket.** Whether buckets are aligned across call sites or
   offset per call site changes how many requests leave at a boundary, and
   what their timing reveals.

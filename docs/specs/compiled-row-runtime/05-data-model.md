@@ -57,6 +57,13 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   on a field by its identifier and never by its position or its name. Two
   patterns written apart have separate locks and so separate identifiers,
   and a binding between them matches fields once, as DATA-34 says.
+- **DATA-68.** A record nested in a row, a tagged union, and an array of
+  values are part of the row. None is a row, has an identity, or can be
+  referred to apart from its row. A nested field has a permanent field
+  identifier of its own, assigned when the pattern is compiled as DATA-6
+  says, where it declares a policy of its own or a view selects or orders
+  on it, and its path, such as `address.street`, names it in the lock. A
+  nested record none of whose fields does either is one field.
 - **DATA-7.** A field's type distinguishes three things: a field that holds
   no value, a field that holds a value, and, in an update, a field the update
   does not mention. A read of a row that does not exist is a fourth thing,
@@ -203,14 +210,19 @@ A relation is in one of three scopes, as
   unchanged through storage, queries, and rendering. A draft typed per
   session stays in its session across two tabs of one user. A preference
   typed per user follows the user across sessions.
-- **DATA-67.** A value read from a user-scope or a session-scope field
-  carries its partition's label. Writing it to a field of a wider scope is a
-  flow that [Labels and policy](08-labels-and-policy.md) decides like any
-  other, and it is refused where the partition's label does not flow to the
-  field's. A value of a confidential space-scope row written into a user-scope
-  or session-scope field is the other direction, and what label it is
-  stored under is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **DATA-67.** A scope is storage and addressing only. It is not a
+  confidentiality label, and a partition has no label. A value read from a
+  user-scope or a session-scope field carries the label it was written
+  with and the policy its field declares, and nothing for its partition.
+  So a public value held in a session-scope field, such as a draft or a
+  chosen tab, is written back to a space-scope field with no more label
+  than it had. A value read from a confidential space-scope row and written
+  into a user-scope or a session-scope field keeps its own label there, so
+  a person who loses access to the row can no longer read the copy. A
+  field that is to be private to its user or session declares a policy
+  that says so. The sequence numbers of DATA-25 keep the count of one
+  partition's writes out of another's and add no label to a value
+  (LABEL-81).
 
 ### Collections
 
@@ -374,7 +386,7 @@ pattern that owns it, or kept somewhere else and referred to.
 | A lookup tells a hidden row from a missing one, and a clearance decision uses labels carried in an object the caller holds | DATA-61 | T-DATA-3 | C-096 |
 | A stored value that has the shape of a reference is imported as a real one and gains its authority | DATA-8, DATA-60 | T-DATA-16 | B-139, A-110 |
 | A sub-pattern applied per row cannot have its own state, so the state is kept in the parent's relations under keys the author builds | DATA-36 to DATA-42 | T-DATA-7, T-DATA-8 | C-004, A-033 |
-| Scope is a property of which relation a row is in, is not carried from the type to storage and rendering, and a per-user value is copied into a shared relation | DATA-23 to DATA-26, DATA-67 | T-DATA-13, T-DATA-21 | C-013, B-134, B-023 |
+| Scope is a property of which relation a row is in, is not carried from the type to storage and rendering, and a per-user value that its policy keeps private is copied into a shared relation | DATA-23 to DATA-26, DATA-67 | T-DATA-13, T-DATA-21 | C-013, B-134, B-023 |
 | A row that refers to a removed row persists, and reattaches when a new row is created under the old key | DATA-15, DATA-53, DATA-54, DATA-65 | T-DATA-20 | B-024, B-025 |
 | A hand-maintained index of derived rows goes stale when its source is edited | DATA-3, DATA-59 | T-DATA-20 | B-026 |
 | Two children cannot be given the same writable field | DATA-33, DATA-63 | T-DATA-17 | B-132 |
@@ -460,9 +472,13 @@ pattern that owns it, or kept somewhere else and referred to.
   read their reference as absent. A new option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
-- **T-DATA-21. Scope and label.** A handler that copies a per-user
-  preference into a space-scope field is refused where the user's label
-  does not flow to the field's.
+- **T-DATA-21. Scope and label.** A handler copies a public per-user
+  preference into a space-scope field and is admitted, and a draft read
+  from a session-scope field is written to a space-scope field with the
+  label it was typed under. The same copy from a per-user field that
+  declares a policy private to its user is refused. A value of a
+  confidential space-scope row copied into a per-user field reads as a
+  refusal to its holder once the holder loses access to the row.
 
 ## Interfaces to other modules
 

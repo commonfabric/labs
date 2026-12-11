@@ -17,8 +17,8 @@ Specification:
 "Instances and bindings" to "Where a value comes from", and
 [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#writes-through-a-reference).
 
-Needs: [M4](m4-views-and-demand.md). The work packages on writes need the
-ruling on D6 before they are merged.
+Needs: [M4](m4-views-and-demand.md). The owner has ruled on D6, so the
+work packages on writes wait for nothing.
 
 ## Why this is its own milestone
 
@@ -33,9 +33,7 @@ the same number of rows to open as a room with 120.
 
 1. M5.1 writes the tests.
 2. M5.2 to M5.5 run at the same time.
-3. M5.6 waits for the ruling. If the ruling is not in, the milestone's gate
-   is taken without it and M5.6 stays open, and no later milestone assumes
-   it.
+3. M5.6 runs with them. Its ruling is in.
 4. M5.7 and M5.8 take the figures.
 
 ## Work packages
@@ -127,7 +125,8 @@ the same number of rows to open as a room with 120.
 - **Read first.** Data model: "Collections of instances".
 - **Files owned.** The grouped-read operator in `runtime/core/exec/`.
 - **Tests.** T-DATA-6, T-DATA-12. Queries run for a list of 50 elements of
-  three plans number three and not fifty.
+  three plans number three and not fifty. The "A mixed list" workload runs
+  here at 1,000 messages of 10 plans, with its counts printed.
 
 ### M5.5 Where a value comes from
 
@@ -151,7 +150,7 @@ the same number of rows to open as a room with 120.
       it takes. Each write is admitted at commit by integrity, under the
       requirements stated on the field, on the reference, and on the
       recipient's input.
-- **Needs.** The ruling on D6 in
+- **Needs.** Nothing more. The ruling on D6 is in
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Labels and policy: LABEL-45 to LABEL-50.
 - **Files owned.** The write-admission check in `runtime/core/kernel/`,
@@ -205,4 +204,4 @@ the same number of rows to open as a room with 120.
   messages.
 - The first-screen option is chosen and recorded.
 - A relation with no overrides and no bindings costs what it cost in M4.
-- M5.6 is merged, or it is recorded as waiting for its ruling.
+- M5.6 is merged.
