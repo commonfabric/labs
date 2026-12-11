@@ -734,6 +734,17 @@ cf-button.vote.yellow[aria-pressed="true"]::part(button) {
   gap: .35rem .6rem;
 }
 
+.topic-link-composer {
+  display: grid;
+  grid-template-columns: auto minmax(8rem, 2fr) minmax(6rem, 1fr) auto;
+  align-items: end;
+  margin-top: .8rem;
+}
+@media (max-width: 620px) {
+  .topic-link-composer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .topic-detail-link a,
 .topic-detail-link span {
   overflow-wrap: anywhere;

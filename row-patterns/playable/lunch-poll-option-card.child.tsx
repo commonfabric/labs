@@ -49,6 +49,7 @@ export const PollOptionCard = forwardChildPattern(
             </p>
             <button
               type="button"
+              data-browser-activation=""
               onClick={() => verbs.removeOption({})}
             >
               Yes, remove

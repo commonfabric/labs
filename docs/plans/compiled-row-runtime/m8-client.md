@@ -123,6 +123,20 @@ General support-row selection and per-hole prediction remain open.
   guest, a message from it to a less restricted destination is refused. A
   guest that sends events faster than the cap is held to the cap.
 
+The browser host can require activation on a native button bound to an
+exported verb. Authored `data-browser-activation=""` lowers to verified
+action metadata before the host renders it. The host checks a trusted native
+click and transient activation before reading bound arguments or sending the
+event. A native button exposes keyboard activation and its role and accessible
+name. The declaration is per button and applies to installed aliases. Lunch
+Poll uses a display-only successor that preserves the executable plan, rows
+and receipts. Server role and scope checks still apply.
+
+This check covers the normal browser dispatch path. Reviewed disclosure
+snapshots, signed evidence, row-bound server argument reconstruction and
+transactional nonce consumption are open under T-CLIENT-12. Guest CSP,
+output handling and delivery pacing remain open under T-CLIENT-16.
+
 ### M8.8 The UI package and the shell without the replaced packages
 
 - [ ] **Goal.** `runtime/ui` and the shell's views build with no import of

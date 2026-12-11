@@ -567,6 +567,7 @@ const fixtures: Fixture[] = [
       references: "public-statement",
       comments: "public-statement",
       commentChanges: "public-statement",
+      topicLinks: "public-statement",
     },
     events: [
       ["ada", "file", { title: "  ", body: "" }],
@@ -588,6 +589,15 @@ const fixtures: Fixture[] = [
         body: "Later",
       }],
       ["ada", "retractComment", { topicId: "[1]", commentId: firstComment }],
+      ["ada", "addLink", {
+        topicId: "[1]",
+        kind: "pr",
+        url: "https://example.test/pr/1",
+        label: "",
+      }, "link"],
+      ["bea", "retractLink", { topicId: "[1]", linkId: '["ada","link"]' }],
+      ["ada", "retractLink", { topicId: "[2]", linkId: '["ada","link"]' }],
+      ["ada", "retractLink", { topicId: "[1]", linkId: '["ada","link"]' }],
     ],
   },
   {

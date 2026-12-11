@@ -2,12 +2,12 @@
 
 The compiled board files public synthetic topics and gives each a durable
 number. The public board exposes a latest-activity window, indexed text search,
-author-owned references and local comments with author-owned editing and
-retraction. Handlers that read time use host admission time in milliseconds.
-Equal activity times are ordered by descending topic number. Imported authors
-and comments remain archive data. New comments carry the admitted local
-principal and have no original profile binding. Protected references, legacy
-author migration and original command surfaces remain open.
+author-owned references, public web links and local comments with author-owned
+editing and retraction. Handlers that read time use host admission time in
+milliseconds. Equal activity times are ordered by descending topic number.
+Imported authors and comments remain archive data. New comments carry the
+admitted local principal and have no original profile binding. Protected
+references, legacy author migration and original command surfaces remain open.
 
 The comments relation is issuer-owned. The writer session and the compiled
 topic-existence guard admit an append. Editing and retracting additionally
@@ -27,7 +27,7 @@ zero.
 
 | Original pattern or browser file                                                                                                                            | Checked overlap                                                                                                                                                                    | Outstanding original contract                                                                                                                                                                  |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [activity-scalars](../patterns/apps/topics/activity-scalars.test.tsx)                                                                                       | Filing, archived activity, and new comments update the indexed top 50 and counts.                                                                                                  | Link changes, title/body activity, and original activity tie-breaking.                                                                                                                         |
+| [activity-scalars](../patterns/apps/topics/activity-scalars.test.tsx)                                                                                       | Filing, archived activity, and new comments update the indexed top 50 and counts.                                                                                                  | Original activity tie-breaking and reference-form link mutation.                                                                                                                               |
 | [author-migration](../patterns/apps/topics/author-migration.test.tsx), [multi-user migration](../patterns/apps/topics/author-migration-multi-user.test.tsx) | None.                                                                                                                                                                              | Preserve existing/partial author metadata, migrate legacy creator/comment fields lazily, replay only absent data, keep references editable, and allow both users' new appends after migration. |
 | [backlinks-error](../patterns/apps/topics/backlinks-error.test.tsx)                                                                                         | None.                                                                                                                                                                              | Boardless fallback and reported inverse-query failure; the public local reference projection has no protected backlink query.                                                                  |
 | [card-paging](../patterns/apps/topics/card-paging.test.tsx)                                                                                                 | HTTP and Chromium verify pages of 50 across 125 topics, reset, same-actor tabs, and separate viewer limits.                                                                        | Original link tie-breaking, card sub-pattern watches, and production per-user identity.                                                                                                        |
@@ -38,11 +38,44 @@ zero.
 | [render-shape](../patterns/apps/topics/render-shape.test.tsx)                                                                                               | Rendered board title and number.                                                                                                                                                   | Original editor mentionable list and edited state/marker.                                                                                                                                      |
 | [state-version](../patterns/apps/topics/state-version.test.tsx)                                                                                             | Local operator plan-upgrade and restart tests exercise a different migration mechanism.                                                                                            | Original lazy authored-state version validation, incomplete migration retention, and upgrade-before-handler behavior.                                                                          |
 | [topic](../patterns/apps/topics/topic.test.tsx)                                                                                                             | Edits update local prose links and inverse mentions. [Host test](../runtime/core/server/tests/topics_mentions.py), [browser test](../runtime/row-client/test/topics-mentions.cjs). | Original reference map creation, repointing, and verb-addressed mention retraction.                                                                                                            |
-| [topics-rejections](../patterns/apps/topics/topics-rejections.test.tsx)                                                                                     | HTTP/native refuse blank filing and invalid or foreign-author reference writes.                                                                                                    | Original reference-level copied and foreign comment checks, link mutation, invalid stored number seeds, and unnumbered paths.                                                                  |
+| [topics-rejections](../patterns/apps/topics/topics-rejections.test.tsx)                                                                                     | HTTP/native refuse blank filing and invalid or foreign-author reference writes.                                                                                                    | Original reference-level copied and foreign comment and link checks, invalid stored number seeds, and unnumbered paths.                                                                        |
 | [topics](../patterns/apps/topics/topics.test.tsx)                                                                                                           | Empty board, field-backed public title/body filing, number assignment, reference display and blank rejection.                                                                      | Original profile grants and author avatars, structured mention editing, and editor gesture integrity.                                                                                          |
 | [view-identity](../patterns/apps/topics/view-identity.test.tsx)                                                                                             | None.                                                                                                                                                                              | Ordered comment stamps, separate view membership/count, admitted reader projection and link stamping through views.                                                                            |
 | [browser measurement](../patterns/integration/topics-browser-measurement.test.ts)                                                                           | Native and browser smoke measure/use a synthetic public board.                                                                                                                     | Matched original instrumentation with real profile/authority and private backlink endpoint.                                                                                                    |
 | [navigation helpers](../patterns/integration/topics-navigation-helpers.test.ts), [navigation](../patterns/integration/topics-navigation.test.ts)            | Browser follows an older public referenced item and returns to board.                                                                                                              | Original address mappings, navigation bridge, inaccessible backlink placeholders and legacy route reconciliation.                                                                              |
+
+## Adding and retracting web links
+
+The Links panel follows the original Kind, URL, optional Label, Add and Retract
+flow. **Web**, **PR**, **Topic** and **Agent session** are available. The host
+accepts absolute HTTP and HTTPS URLs up to 2,048 bytes and labels up to 160
+bytes. Missing label text displays the URL. The browser rechecks stored URLs
+when making links live and opens each accepted link in a separate tab.
+
+An admitted writer can add a link to any topic on the public board, including a
+captured topic. The link is a new local fact with the admitted actor and
+timestamp. Its issuer can retract it by its stable row ID. A retraction keeps
+the source row with a removal timestamp and removes the visible link. Both
+changes advance topic activity in the same commit. Captured links retain their
+original attribution and text. Read-only viewers can follow safe links.
+
+The keyed detail feed includes the newest 50 local links. The SQLite index seeks
+by topic and reads at most 51 entries to detect overflow. The first board
+response does not load local links. The
+[acceptance check](../runtime/core/server/tests/topics_links.py) verifies
+archived content, two writers, a read-only viewer, replay and live browser
+convergence without a peer detail refetch. A copied 4,222-topic archive used 317
+SQLite VM steps before and after adding 64 links to another topic.
+
+The stopped Topics V5-to-V6 cutover adds the empty issuer relation and its index
+without rewriting data. Use the normal
+`commonfabric-row-server --upgrade-workload DATABASE topics` command while the
+workspace database is stopped. Older revisions retain their existing predecessor
+chain. The original uses structured profile or agent attribution, allows an open
+set of link kinds, and permits authorized link retraction by reference or newest
+matching URL. Local retraction is narrower and uses a local row key. Legacy
+grant mapping, retraction by URL and paging earlier local links remain open. The
+original pattern explicitly excludes statuses, labels and assignees.
 
 ## Editing local topics
 

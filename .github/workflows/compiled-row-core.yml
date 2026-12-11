@@ -13,6 +13,7 @@ on:
       - "runtime/navigation/**"
       - "base/addresses/**"
       - "tasks/check-row-patterns.ts"
+      - "tasks/pattern-files.ts"
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
       - "row-patterns/**"
@@ -35,6 +36,7 @@ on:
       - "runtime/navigation/**"
       - "base/addresses/**"
       - "tasks/check-row-patterns.ts"
+      - "tasks/pattern-files.ts"
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
       - "row-patterns/**"
@@ -184,6 +186,7 @@ jobs:
           python3 -B server/tests/lunch_card.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_title.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_mentions.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser

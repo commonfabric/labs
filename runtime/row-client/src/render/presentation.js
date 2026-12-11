@@ -138,7 +138,10 @@ function archivalLink(link) {
     }
   }
   return {
-    $key: link.id,
+    $key: "archive:" + link.id,
+    canRetractLink: false,
+    linkId: "",
+    linkTopicId: "",
     linkLabel: link.label || link.url,
     kind: link.kind || "",
     safeUrl,
@@ -304,7 +307,21 @@ export function topicModel(
           commentTime: dateLabel(comment.createdAt),
         })),
       ],
-      archiveLinks: (current.archive?.links ?? []).map(archivalLink),
+      archiveLinks: [
+        ...(current.archive?.links ?? []).map(archivalLink),
+        ...(current.webLinks?.links ?? []).map((link) => ({
+          ...archivalLink({
+            ...link,
+            addedByName: link.issuer === actor ? "You" : "Local member",
+          }),
+          $key: "local:" + link.id,
+          canRetractLink: !preview && canWrite && link.issuer === actor,
+          linkId: link.id,
+          linkTopicId: key,
+        })),
+      ],
+      canAddLink: !preview && canWrite && current.webLinks?.canAdd === true,
+      moreWebLinks: current.webLinks?.more === true,
       backlinks,
       hasBacklinks: backlinks.length > 0,
       moreBacklinks: current.moreBacklinks === true,
@@ -386,6 +403,8 @@ export const authoredModels = {
       canComment: row.canComment,
       comments: row.comments,
       archiveLinks: row.archiveLinks,
+      canAddLink: row.canAddLink,
+      moreWebLinks: row.moreWebLinks,
       backlinks: row.backlinks.map(projected),
       hasBacklinks: row.hasBacklinks,
       moreBacklinks: row.moreBacklinks,

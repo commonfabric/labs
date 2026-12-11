@@ -1,4 +1,12 @@
 // Template descriptions have static elements and typed bindings to the render model.
+export const activationRequired =
+  "Activate this control directly with your keyboard or pointer.";
+
+export function hasBrowserActivation(event) {
+  return event instanceof MouseEvent && event.type === "click" &&
+    event.isTrusted && navigator.userActivation?.isActive === true;
+}
+
 export const slot = (key) => ({ slot: key });
 export const node = (tag, attrs, children = [], options = {}) => ({
   tag,
@@ -292,6 +300,13 @@ function compileElement(template) {
           ((tag === "form" || host.permitsAction) && host.saving()) ||
           host.permitsAction?.(action.local === true) === false
         ) return;
+        if (
+          action.activation === "browser" &&
+          !hasBrowserActivation(event)
+        ) {
+          host.reportUnavailable?.(activationRequired);
+          return;
+        }
         const args = Object.fromEntries(
           Object.entries(action.args ?? {}).map((
             [name, value],

@@ -130,9 +130,15 @@ async function check(origin, cookies) {
     await visits.getByRole("heading", { name: "Noodles" }).waitFor();
     const taco = host.locator('[data-option="tacos"]');
     await taco.getByText("Remove Tacos", { exact: true }).click();
+    const remove = taco.getByRole("button", { name: "Yes, remove" });
+    await remove.evaluate((button) => button.click());
+    await host.locator("#notice").filter({
+      hasText: "Activate this control directly with your keyboard or pointer.",
+    }).waitFor();
+    await taco.waitFor();
     await click(
       host,
-      taco.getByRole("button", { name: "Yes, remove" }),
+      remove,
       "removeOption",
       { optionId: "tacos" },
     );

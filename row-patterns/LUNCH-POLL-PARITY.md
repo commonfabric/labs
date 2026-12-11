@@ -43,9 +43,9 @@ the existing rendered layout, rank and accessible labels. Generated art,
 profile-linked swatches and the original legacy component's unranked placeholder
 remain separate contracts.
 
-The executable plan and rendered template match V7 before extraction. A
-previously cut-over V7 store can advance its presentation and source lock from
-revision 10 to 11 through the stopped command:
+The executable plan is unchanged by the extracted card and its button activation
+declarations. A previously cut-over V7 store can advance its presentation and
+source lock to revision 12 through the stopped command:
 
 ```sh
 commonfabric-row-server --upgrade-workload DATABASE lunch_poll
@@ -55,8 +55,11 @@ Use the new package and a stopped database. A V7 store without a recorded
 cutover already uses the package's matching executable and its current display
 on open. Earlier executable versions retain their normal predecessor chain. The
 [rehearsal](../runtime/core/server/tests/lunch_card.py) runs the upgrade from a
-persisted inline V7, keeps its rows and exact receipts, then exercises the four
-child verbs with two independent Chrome sessions.
+persisted inline V7 through the retained revision 11 card, then revision 12. It
+keeps rows and exact receipts, and exercises forwarded child actions with two
+independent Chromium sessions. The authored confirmation buttons for option
+removal, visit removal, host claim, and vote reset require trusted browser
+activation. Server authorization continues to check the host role.
 
 ## Host option removal
 

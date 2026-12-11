@@ -48,9 +48,13 @@ def check(binary, browser):
     prior_plan = json.dumps(prior["plan"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     assert sha256(prior_plan).hexdigest() == "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58"
     assert prior["plan"] == current["plan"]
-    assert prior["display"]["template"] == current["display"]["template"]
+    card = json.loads((playable / "history/lunch_poll-v7-card.json").read_bytes())
+    assert card["plan"] == prior["plan"]
+    assert prior["display"]["template"] == card["display"]["template"]
+    assert current["display"]["template"] != card["display"]["template"]
+    assert current["fieldLock"]["revision"] == 12 and card["fieldLock"]["revision"] == 11
     assert current["display"]["sourceModules"][MODULE] == (playable / MODULE).read_text()
-    assert current["fieldLock"] == {**prior["fieldLock"], "revision": prior["fieldLock"]["revision"] + 1}
+    assert current["fieldLock"] == {**prior["fieldLock"], "revision": prior["fieldLock"]["revision"] + 2}
     with tempfile.TemporaryDirectory(prefix="row-lunch-card-") as folder:
         directory = Path(folder)
         db = directory / "poll.sqlite"
@@ -79,6 +83,14 @@ def check(binary, browser):
             guest_receipt = guest.event(WORKLOAD, "cast", yellow, event_id=yellow_id)
             assert f"<h2>{MODULE}</h2>" not in source_page(port)
         old = durable(db)
+        card_artifact = directory / "card-v7.json"
+        card_artifact.write_text(json.dumps(card))
+        subprocess.check_output([binary, "--upgrade-workload", db, WORKLOAD, card_artifact])
+        assert durable(db) == old
+        with running_server(binary, db, port):
+            assert host.event(WORKLOAD, "cast", green, event_id=green_id) == cast_receipt
+            assert guest.event(WORKLOAD, "cast", yellow, event_id=yellow_id) == guest_receipt
+            assert f"<h2>{MODULE}</h2>" in source_page(port)
         report = json.loads(subprocess.check_output(
             [binary, "--upgrade-workload", db, WORKLOAD], text=True,
         ))

@@ -115,6 +115,23 @@ def check(binary, browser):
             assert refreshed["view"] == windowed_state["view"] and "prediction" not in refreshed
 
             if browser:
+                alias_source = root / "activation-checklist.tsx"
+                alias_source.write_text(source.read_text().replace(
+                    "onClick={() => verbs.check({ id: item.$key, done: true })}",
+                    'data-browser-activation=""\n              onClick={() => verbs.check({ id: item.$key, done: true })}',
+                ))
+                guarded = json.loads(loader.compile_source(alias_source, lock, "Guarded checklist"))
+                assert guarded["plan"] == json.loads(artifact)["plan"]
+                assert loader.install(operator, "default", "activation-checklist", json.dumps(guarded))["installed"]
+                actor.event("activation-checklist", "add", {"title": "Exercise both buttons"})
+                ordinary = json.loads(artifact)
+                ordinary["display"]["title"] = "Ordinary checklist"
+                assert loader.install(operator, "default", "ordinary-checklist", json.dumps(ordinary))["installed"]
+                actor.event("ordinary-checklist", "add", {"title": "Exercise both buttons"})
+                subprocess.run(
+                    ["node", "runtime/row-client/test/browser-activation.cjs", f"http://127.0.0.1:{port}/"],
+                    cwd=ROOT, check=True, timeout=30,
+                )
                 subprocess.run(["node","runtime/row-client/test/installed.cjs", f"http://127.0.0.1:{port}/","Shared checklist"],cwd=ROOT,check=True)
             actor.event("checklist","add",{"title":"Keep after restart"})
             with closing(loader.OperatorConnection(operator)) as connection:

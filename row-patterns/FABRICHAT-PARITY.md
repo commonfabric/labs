@@ -307,6 +307,18 @@ Local reader/write gates and owner-scoped rooms are verified. Legacy CFC fields,
 grant closure, profile and inbox labels, and label-aware catalog/manager
 projection are unpaired.
 
+| What the user does                            | Original FabriChat                                                                                                               | Live compiled build 22                                                                                                                                                       |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sends a message or reply, edits it, or reacts | The record policy ties the write to a named action and a reviewed UI surface. Delete and obliterate also have distinct policies. | The server checks the session, room membership and authority for the operation. It accepts sends and replies without evidence that the user activated the reviewed composer. |
+| Reads a message byline                        | The authorship component takes both the message body and the author profile, so the attribution refers to the displayed content. | The byline is derived from the stored issuer. The renderer does not verify a CFC authorship claim about the displayed body.                                                  |
+| Changes who can use the room                  | Room management declares trusted surfaces, including adding a member.                                                            | The local owner manages the roster and revocation closes the removed member's feed. The server does not verify evidence from a reviewed membership control.                  |
+
+See the
+[original write policies](../patterns/system/fabrichat/room-records.tsx),
+[composer](../patterns/system/fabrichat/room.tsx),
+[message row](../patterns/system/fabrichat/message-row.tsx), and
+[compiled byline](../runtime/row-client/src/render/presentation.js).
+
 - [labels.test.tsx](../patterns/system/fabrichat/labels.test.tsx)
 - [fabrichat-labeled-catalog-multi-runtime.test.ts](../patterns/integration/fabrichat-labeled-catalog-multi-runtime.test.ts)
 - [fabrichat-labeled-inbox-multi-runtime.test.ts](../patterns/integration/fabrichat-labeled-inbox-multi-runtime.test.ts)

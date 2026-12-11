@@ -265,6 +265,31 @@ describe("compilePattern", () => {
     });
   });
 
+  it("reports incompatible relation access at its source", async () => {
+    const source = new URL(
+      "../../../row-patterns/samples/checklist.tsx",
+      import.meta.url,
+    );
+    for (const read of ["self", "issuer"]) {
+      await withSource(
+        (text) =>
+          text.replace(
+            'LocalRelation<Item, "writer">',
+            `LocalRelation<Item, "writer", "${read}">`,
+          ),
+        (file) => {
+          const result = compilePattern(file);
+          assert(!result.ok);
+          assertEquals(
+            result.diagnostics[0].message,
+            `Use ${read} writes with ${read} reads`,
+          );
+        },
+        source,
+      );
+    }
+  });
+
   it("rejects unsupported template tags, attributes, and missing occurrence keys", async () => {
     const source = new URL(
       "../../../row-patterns/samples/checklist.tsx",

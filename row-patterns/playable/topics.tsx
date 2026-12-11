@@ -65,10 +65,32 @@ interface AddComment {
   body: string;
 }
 
+interface WebLink extends Statement {
+  topicId: string;
+  kind: string;
+  url: string;
+  label: string;
+  addedAt: Integer;
+  removedAt: Integer;
+}
+
+interface AddLink {
+  topicId: string;
+  kind: string;
+  url: string;
+  label: string;
+}
+
+interface RetractLink {
+  topicId: string;
+  linkId: string;
+}
+
 interface Board {
   numbers: PerSpace<LocalRelation<NumberSlot, "writer">>;
   topics: PerSpace<LocalRelation<Topic, "issuer">>;
   references: PerSpace<LocalRelation<Reference, "issuer">>;
+  topicLinks: PerSpace<LocalRelation<WebLink, "issuer">>;
   comments: PerSpace<LocalRelation<Comment, "issuer">>;
   commentChanges: PerSpace<LocalRelation<CommentChange, "issuer">>;
 }
@@ -96,6 +118,8 @@ interface Verbs {
   editComment: Verb<EditComment>;
   retractComment: Verb<CommentAddress>;
   addReference: Verb<AddReference>;
+  addLink: Verb<AddLink>;
+  retractLink: Verb<RetractLink>;
 }
 
 type BoardActions = Verbs & {
@@ -222,8 +246,41 @@ const retractComment = handler<CommentAddress, CommentState>(
   },
 );
 
+const addLink = handler<AddLink, Pick<Board, "topics" | "topicLinks">>(
+  (event, { topics, topicLinks }, { issuer, time }) => {
+    require(topics.hasKey(event.topicId));
+    const url = event.url.trim();
+    require(url !== "");
+    const label = event.label.trim();
+    topicLinks.putKey(compositeKey(issuer, requestId()), {
+      topicId: event.topicId,
+      kind: event.kind === "" ? "web" : event.kind,
+      url: url,
+      label: label === "" ? url : label,
+      addedAt: time,
+      removedAt: 0,
+    });
+  },
+);
+
+const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
+  (event, { topicLinks }, { issuer, time }) => {
+    require(topicLinks.field(event.linkId, "topicId") === event.topicId);
+    require(topicLinks.field(event.linkId, "issuer") === issuer);
+    require(topicLinks.field(event.linkId, "removedAt") === 0);
+    topicLinks.putKey(event.linkId, {
+      topicId: event.topicId,
+      kind: topicLinks.field(event.linkId, "kind")!,
+      url: topicLinks.field(event.linkId, "url")!,
+      label: topicLinks.field(event.linkId, "label")!,
+      addedAt: topicLinks.field(event.linkId, "addedAt")!,
+      removedAt: time,
+    });
+  },
+);
+
 export default pattern<Board, Output>((
-  { numbers, topics, references, comments, commentChanges },
+  { numbers, topics, references, comments, commentChanges, topicLinks },
 ) => ({
   topics: topics.toSorted((a, b) =>
     (b.number - a.number) || compareRowKeys(a, b)
@@ -246,6 +303,8 @@ export default pattern<Board, Output>((
   editComment: editComment({ comments, commentChanges }),
   retractComment: retractComment({ comments, commentChanges }),
   addReference: linkTopic({ topics, references }),
+  addLink: addLink({ topics, topicLinks }),
+  retractLink: retractLink({ topicLinks }),
   [UI]: template(
     "topics",
     (view: TopicsPresentation, verbs: BoardActions) => (
@@ -383,8 +442,59 @@ export default pattern<Board, Output>((
                             {link.linkByline}
                           </span>
                         )}
+                        {link.canRetractLink && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            aria-label={"Retract " + link.linkLabel}
+                            data-browser-activation=""
+                            onClick={() =>
+                              verbs.retractLink({
+                                topicId: link.linkTopicId,
+                                linkId: link.linkId,
+                              })}
+                          >
+                            Retract
+                          </button>
+                        )}
                       </div>
                     ))}
+                    {topic.moreWebLinks && (
+                      <p className="meta">Showing the newest 50 added links.</p>
+                    )}
+                    {topic.canAddLink && (
+                      <form
+                        className="form topic-link-composer"
+                        aria-label="Add a link"
+                        onSubmit={submit(verbs.addLink, {
+                          topicId: topic.$key,
+                        })}
+                      >
+                        <label className="field">
+                          Kind<select name="kind">
+                            <option value="web">Web</option>
+                            <option value="pr">PR</option>
+                            <option value="topic">Topic</option>
+                            <option value="session">Agent session</option>
+                          </select>
+                        </label>
+                        <label className="field">
+                          URL<input
+                            name="url"
+                            type="url"
+                            maxLength={2048}
+                            required
+                          />
+                        </label>
+                        <label className="field">
+                          Label (optional)<input
+                            name="label"
+                            maxLength={160}
+                          />
+                        </label>
+                        <button type="submit">Add link</button>
+                      </form>
+                    )}
                     {topic.hasReferences
                       ? (
                         <div className="topic-references">
@@ -477,6 +587,7 @@ export default pattern<Board, Output>((
                                     </form>
                                     <button
                                       type="button"
+                                      data-browser-activation=""
                                       onClick={() =>
                                         verbs.retractComment({
                                           topicId: comment.commentTopicId,

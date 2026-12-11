@@ -12,7 +12,10 @@ if (url.hostname !== "127.0.0.1" || url.protocol !== "http:") {
 const proxy = await startDelayProxy(url, Number(roundTrip));
 try {
   console.log(proxy.url.href);
-  await Deno.stdin.read(new Uint8Array(1));
+  const input = new Uint8Array(1024);
+  while (await Deno.stdin.read(input) !== null) {
+    // The supervisor owns the relay for the lifetime of the pipe.
+  }
 } finally {
   await proxy.close();
 }

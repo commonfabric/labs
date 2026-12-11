@@ -23,7 +23,12 @@ export type TemplateNode =
     tag: string;
     attrs: Record<string, Value>;
     children: TemplateNode[];
-    action?: { verb: string; args: Record<string, Value>; local?: true };
+    action?: {
+      verb: string;
+      args: Record<string, Value>;
+      local?: true;
+      activation?: "browser";
+    };
     field?: string;
   }
   | { rows: { slot: string }; key: "$key"; item: TemplateNode }
@@ -790,9 +795,15 @@ export function lowerTemplate(
     const tag = opening.tagName.text;
     const attrs = Object.create(null) as Record<string, Value>;
     let action:
-      | { verb: string; args: Record<string, Value>; local?: true }
+      | {
+        verb: string;
+        args: Record<string, Value>;
+        local?: true;
+        activation?: "browser";
+      }
       | undefined;
     let key = false;
+    let browserActivation = false;
     for (const attribute of opening.attributes.properties) {
       if (!ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name)) {
         return refuse(
@@ -822,6 +833,14 @@ export function lowerTemplate(
           );
         }
         key = true;
+      } else if (name === "data-browser-activation") {
+        if (
+          browserActivation || !initializer ||
+          !ts.isStringLiteral(initializer) || initializer.text !== ""
+        ) {
+          return refuse(attribute, 'Use data-browser-activation="" once');
+        }
+        browserActivation = true;
       } else if (name === "onClick" || name === "oncf-change") {
         if (
           action || (sourceName === "oncf-change"
@@ -904,6 +923,17 @@ export function lowerTemplate(
           ? scalar(value, scope)
           : refuse(initializer, "Use a static or scalar-bound attribute");
       }
+    }
+    if (browserActivation) {
+      if (
+        tag !== "button" || attrs.type !== "button" || !action || action.local
+      ) {
+        return refuse(
+          opening,
+          "Browser activation requires a native button bound to an exported verb",
+        );
+      }
+      action.activation = "browser";
     }
     const external = attrs.href && typeof attrs.href === "object" &&
       "slot" in attrs.href && attrs.href.slot === "safeUrl" &&
@@ -1114,7 +1144,8 @@ export function lowerTemplate(
               typeof field !== "string" || found.has(field) ||
               !Object.hasOwn(inputs, field) ||
               inputs[field].type !== "string" ||
-              (child.attrs.type && child.attrs.type !== "text")
+              (child.attrs.type && child.attrs.type !== "text" &&
+                !(child.tag === "input" && child.attrs.type === "url"))
             ) {
               return refuse(
                 opening,

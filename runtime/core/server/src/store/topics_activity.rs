@@ -17,13 +17,19 @@ pub(super) const TOPICS_V4: &str =
 pub(super) const TOPICS_V5: &str =
     "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136";
 
+pub(super) const TOPICS_V6: &str =
+    "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725";
+
 pub(super) fn is_edit(program: &Program, event: &str) -> bool {
-    program.digest == TOPICS_V5 && matches!(event, "renameTopic" | "editTopicBody")
+    matches!(program.digest.as_str(), TOPICS_V5 | TOPICS_V6)
+        && matches!(event, "renameTopic" | "editTopicBody")
 }
 
 pub(super) fn supported(program: &Program) -> bool {
-    matches!(program.digest.as_str(), TOPICS_V3 | TOPICS_V4 | TOPICS_V5)
-        && super::topics_search::supported(program)
+    matches!(
+        program.digest.as_str(),
+        TOPICS_V3 | TOPICS_V4 | TOPICS_V5 | TOPICS_V6
+    ) && super::topics_search::supported(program)
 }
 
 fn archive_time(alias: &str) -> String {
@@ -216,6 +222,18 @@ pub(super) fn apply(
                     return Err(malformed());
                 }
             }
+            Some("topicLinks") => {
+                let topic = body["topicId"].as_str().ok_or_else(malformed)?;
+                let stamp = super::topics_links::apply(tx, topic, key, body, time)?;
+                if tx.execute(
+                    "UPDATE row_topic_activity SET local_activity_at=max(local_activity_at,?2)
+                     WHERE row_key=?1",
+                    params![topic, stamp],
+                )? != 1
+                {
+                    return Err(malformed());
+                }
+            }
             _ => {}
         }
     }
@@ -348,6 +366,9 @@ pub(super) fn discussion(connection: &Connection, program: &Program, key: &str) 
         comments.push(projected);
     }
     metadata["comments"] = json!(comments);
-    metadata["canManageComments"] = json!(matches!(program.digest.as_str(), TOPICS_V4 | TOPICS_V5));
+    metadata["canManageComments"] = json!(matches!(
+        program.digest.as_str(),
+        TOPICS_V4 | TOPICS_V5 | TOPICS_V6
+    ));
     Ok(metadata)
 }

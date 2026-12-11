@@ -510,6 +510,7 @@ export default pattern<Poll, Output>((
                       <summary>{"Remove visit to " + visit.title}</summary>
                       <button
                         type="button"
+                        data-browser-activation=""
                         onClick={() =>
                           verbs.removeVisit({ visitId: visit.$key })}
                       >
@@ -563,6 +564,7 @@ export default pattern<Poll, Output>((
                     <p>Clear current votes for every participant?</p>
                     <button
                       type="button"
+                      data-browser-activation=""
                       onClick={() =>
                         verbs.resetVotes({})}
                     >
@@ -599,6 +601,7 @@ export default pattern<Poll, Output>((
                   </p>
                   <button
                     type="button"
+                    data-browser-activation=""
                     onClick={() =>
                       verbs.claimHost({})}
                   >

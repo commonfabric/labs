@@ -589,6 +589,12 @@ export class Lowering {
       if (this.#intrinsic(member.type.typeName, "PerUser") && read === "all") {
         return refuse(member, "Keep PerUser rows in an actor-scoped relation");
       }
+      if (read !== "all" && write !== read) {
+        return refuse(
+          readNode ?? member,
+          `Use ${read} writes with ${read} reads`,
+        );
+      }
       const row = this.#checker.getTypeFromTypeNode(element);
       if (
         row.isUnionOrIntersection() || !(row.flags & ts.TypeFlags.Object) ||

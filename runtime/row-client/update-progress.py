@@ -82,7 +82,7 @@ P Multi-space isolation, replay and revocation have local tests.
 D A configured public projection reads across independently stored spaces.
 P Public cross-space rules deliver durable events; protected rules remain open.
 D Named spaces wake on demand and release their store on idle park.
-P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. A space now returns the writer slot after each SQLite transaction prefix. The wall-clock fairness target remains open.
+P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. While a 93rd space migrated 500,000 rows, the worst neighbor went from 64.90 to 98.23 ms (1.51×). Full-fuel events and reference hardware remain open.
 P Matched storage trials exist; Gate A still needs the complete figures.
 """,
     "m7": """
@@ -102,7 +102,7 @@ D The template renderer mounts keyed controls and updates them from authorized v
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
 P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
-O General trusted gesture evidence and guest-frame policy remain open.
+P The candidate checks native activation for selected controls, including Remove member. FabriChat still accepts sends and replies without server-verified evidence from the reviewed composer. Guest-frame policy remains open.
 P A named FabriChat room can fetch its authorized first frame while the shell loads. In a 50 ms relay trial with 120 messages, median time to trusted input fell from 232 to 210 ms. All four screens have byte measurements. Reference hardware and full original content remain open.
 P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input, cf-button and cf-checkbox. Package-wide dependency removal remains open.
 """,

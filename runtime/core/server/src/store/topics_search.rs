@@ -26,6 +26,7 @@ pub(super) fn supported(program: &Program) -> bool {
                 | topics_activity::TOPICS_V3
                 | topics_activity::TOPICS_V4
                 | topics_activity::TOPICS_V5
+                | topics_activity::TOPICS_V6
         )
 }
 
@@ -84,6 +85,9 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
         topics_activity::install(&tx)?;
     }
     topics_mentions::install(&tx)?;
+    if super::topics_links::supported(program) {
+        super::topics_links::install(&tx)?;
+    }
     let version: Option<i64> = tx
         .query_row(
             "SELECT version FROM row_topic_fts_version WHERE singleton=1",
@@ -266,7 +270,10 @@ pub(super) fn detail(
         .optional()?;
     if let Some(archived) = archived {
         topic["archive"] = serde_json::from_str(&archived)?;
-    } else if program.digest == topics_activity::TOPICS_V5 {
+    } else if matches!(
+        program.digest.as_str(),
+        topics_activity::TOPICS_V5 | topics_activity::TOPICS_V6
+    ) {
         let own = row["issuer"].as_str() == Some(actor.id.as_str());
         topic["authorship"] = json!(if own { "you" } else { "a local member" });
         topic["canEdit"] = json!(own && actor.role == crate::session_role::Role::Writer);
@@ -275,6 +282,13 @@ pub(super) fn detail(
         topic["discussion"] = topics_activity::discussion(connection, program, key)?;
     }
     topics_mentions::detail(connection, &mut topic)?;
+    if super::topics_links::supported(program) {
+        topic["webLinks"] = super::topics_links::detail(
+            connection,
+            key,
+            actor.role == crate::session_role::Role::Writer,
+        )?;
+    }
     let stamp = super::hash(topic.to_string().as_bytes());
     Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
 }

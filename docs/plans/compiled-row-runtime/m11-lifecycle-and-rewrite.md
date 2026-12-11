@@ -142,6 +142,11 @@ the migration. Durable-event p95 was 5.92 ms without migration and 9.28 ms
 during migration (1.57×). The 3,262 backfill turns took at most 1.12 ms
 before entering COMMIT, and the final cutover turn took 22.41 ms end to end.
 
+The cross-space rehearsal in `server/tests/migration_fairness.py` measures
+durable votes in each of 92 open spaces while a 93rd space transforms
+500,000 rows. It samples across the migration and compares each space
+with its own control rounds before and after the transform.
+
 The operator host discovers interrupted drain-to-completion jobs at startup
 and resumes through the same bounded writer queue. Explicitly paused jobs
 keep their durable cursor until requested again. A separate private

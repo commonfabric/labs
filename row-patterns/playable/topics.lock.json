@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/topics",
-  "revision": 8,
+  "revision": 10,
   "relations": [
     {
       "id": "3bc29bb32d1243982d80ff147e1ef38ececacb18b33315399ba46fa292a794f5",
@@ -156,6 +156,56 @@
           "type": "string"
         }
       ]
+    },
+    {
+      "id": "c5e50e9ac2b640420a3465ff55434a382ec3c423ad201b2d1fd11229b8a96d32",
+      "name": "topicLinks",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "3248ff1498274a046cc51b3b8964486b0dd87712c505c1f2db9b8e320a064965",
+          "name": "addedAt",
+          "storage": "addedAt",
+          "type": "integer"
+        },
+        {
+          "id": "0b23d813de575ec9b83c94b2a7e7c60ca0a72798464ecf40efbbeeaa7336c7ce",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "415ecb0259c9a0f30554ff35c13d078985a15107e110937e7083c6500a3dde94",
+          "name": "kind",
+          "storage": "kind",
+          "type": "string"
+        },
+        {
+          "id": "63d926a89db038bd704b8463d4ed5c5c6da818a92f1f6bf3ae6e6a373d0d2473",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "46e888ce07c7d0eef289c9fa40996b771ba73ca9b3af397bfd9e502b16e1a05a",
+          "name": "removedAt",
+          "storage": "removedAt",
+          "type": "integer"
+        },
+        {
+          "id": "44d4619b88ed6b6ec7cfc05c794bb32c6bfc0e25623c884116e27231f38e5da5",
+          "name": "topicId",
+          "storage": "topicId",
+          "type": "string"
+        },
+        {
+          "id": "d203bbb3ca1dcd631006f2b88075b315721a12651ed9d2b8246e00513ab4804b",
+          "name": "url",
+          "storage": "url",
+          "type": "string"
+        }
+      ]
     }
   ],
   "declarations": [
@@ -284,6 +334,36 @@
         "write",
         "renameTopic",
         "topics"
+      ]
+    },
+    {
+      "id": "263c902a38899a51cfb7673ed2ac8407e10f808bd4429ff59ec570eb307e38f6",
+      "path": [
+        "verb",
+        "addLink"
+      ]
+    },
+    {
+      "id": "dd4541fc54fc8beeaaac118aa76bc63dd8f060921c2d3d30571895468fceb661",
+      "path": [
+        "verb",
+        "retractLink"
+      ]
+    },
+    {
+      "id": "46dcdc1c89eb99fac040d305ceec99e27fab6d7d01c3be0af08c50140856e046",
+      "path": [
+        "write",
+        "addLink",
+        "topicLinks"
+      ]
+    },
+    {
+      "id": "6c0e70f30d3fc2f0129178b2b3739037530065f4bfc2ced7636a746ed34b0f0f",
+      "path": [
+        "write",
+        "retractLink",
+        "topicLinks"
       ]
     }
   ]

@@ -129,6 +129,9 @@ interface ArchiveLink {
   safeUrl?: string;
   hasWebUrl: boolean;
   linkByline: string;
+  canRetractLink: boolean;
+  linkTopicId: string;
+  linkId: string;
 }
 
 interface TopicView {
@@ -143,6 +146,8 @@ interface TopicView {
   canComment: boolean;
   comments: TopicCommentPresentation[];
   archiveLinks: ArchiveLink[];
+  moreWebLinks: boolean;
+  canAddLink: boolean;
   backlinks: TopicLink[];
   hasBacklinks: boolean;
   moreBacklinks: boolean;

@@ -43,8 +43,8 @@ def fixture(directory):
     return current, json.loads(candidate), field_id, prior_revision
 
 
-def operator_transform(operator, request, turns=None, *, status=200):
-    path = f"/spaces/default/migrate/{NAME}" + (f"?turns={turns}" if turns is not None else "")
+def operator_transform(operator, request, turns=None, *, status=200, space="default"):
+    path = f"/spaces/{space}/migrate/{NAME}" + (f"?turns={turns}" if turns is not None else "")
     with closing(loader.OperatorConnection(operator)) as conn:
         conn.timeout = 180
         conn.request("POST", path, json.dumps(request), {"Content-Type": "application/json"})

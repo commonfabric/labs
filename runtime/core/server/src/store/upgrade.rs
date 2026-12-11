@@ -945,10 +945,16 @@ impl Program {
             (FABRICHAT_V5, FABRICHAT_V8) => FABRICHAT_V6,
             (
                 super::topics_activity::TOPICS_V2,
-                super::topics_activity::TOPICS_V4 | super::topics_activity::TOPICS_V5,
-            ) => super::topics_activity::TOPICS_V3,
-            (super::topics_activity::TOPICS_V3, super::topics_activity::TOPICS_V5) => {
                 super::topics_activity::TOPICS_V4
+                | super::topics_activity::TOPICS_V5
+                | super::topics_activity::TOPICS_V6,
+            ) => super::topics_activity::TOPICS_V3,
+            (
+                super::topics_activity::TOPICS_V3,
+                super::topics_activity::TOPICS_V5 | super::topics_activity::TOPICS_V6,
+            ) => super::topics_activity::TOPICS_V4,
+            (super::topics_activity::TOPICS_V4, super::topics_activity::TOPICS_V6) => {
+                super::topics_activity::TOPICS_V5
             }
             _ => return Ok(self),
         };
@@ -1092,6 +1098,19 @@ fn classify_upgrade(
             ));
         }
         return Ok((changes, vec![action.into()]));
+    }
+    if before.digest == super::topics_activity::TOPICS_V5
+        && after.digest == super::topics_activity::TOPICS_V6
+    {
+        if !changes.is_empty()
+            || before.plan["initial"] != after.plan["initial"]
+            || before.predict != after.predict
+            || before.private_space != after.private_space
+            || before.layout_source != after.layout_source
+        {
+            return Err(refused("The Topics link upgrade changes existing storage"));
+        }
+        return Ok((changes, vec!["addLink".into(), "retractLink".into()]));
     }
     if before.digest == HOME_V4 && after.digest == HOME_V5 {
         if !changes.is_empty()
@@ -1683,6 +1702,9 @@ impl Store {
         }
         if workload == "topics" && super::topics_activity::supported(&next) {
             super::topics_activity::install(&tx)?;
+            if super::topics_links::supported(&next) {
+                super::topics_links::install(&tx)?;
+            }
         }
         let mut report = json!({
             "workload": workload,

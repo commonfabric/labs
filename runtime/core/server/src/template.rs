@@ -160,6 +160,11 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "linkLabel",
             "kind",
             "linkByline",
+            "canRetractLink",
+            "linkTopicId",
+            "linkId",
+            "moreWebLinks",
+            "canAddLink",
             "safeUrl",
             "hasWebUrl",
             "backlinks",
@@ -774,9 +779,10 @@ impl<'a> Validator<'a> {
                         .bytes()
                         .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
             });
-            if !(ATTRS.contains(&name.as_str())
-                || custom
-                || tag == "cf-checkbox" && name == "checked")
+            if name == "data-browser-activation"
+                || !(ATTRS.contains(&name.as_str())
+                    || custom
+                    || tag == "cf-checkbox" && name == "checked")
             {
                 return Err(invalid());
             }
@@ -853,7 +859,10 @@ impl<'a> Validator<'a> {
                 .ok_or_else(invalid)?;
             if !matches!(tag, "button" | "cf-button" | "cf-checkbox" | "form")
                 || (tag == "button" && node["attrs"]["type"] != "button")
-                || !only(spec, &["verb", "args", "local"])
+                || !only(spec, &["verb", "args", "local", "activation"])
+                || spec.get("activation").is_some_and(|activation| {
+                    activation != "browser" || tag != "button" || spec.contains_key("local")
+                })
             {
                 return Err(invalid());
             }
@@ -970,6 +979,29 @@ pub(crate) fn check_display(
 mod tests {
     use super::check_display;
     use serde_json::json;
+
+    #[test]
+    fn browser_activation_requires_native_action_metadata() {
+        let plan = json!({"events":{"run":[]}});
+        let base = json!({"tag":"button","attrs":{"type":"button"},"children":[],
+                         "action":{"verb":"run","args":{},"activation":"browser"}});
+        let display = |node| json!({"verbs":{"run":{"args":{}}},"template":[node]});
+        assert!(check_display(&display(base.clone()), &plan, None).is_ok());
+        for (path, value) in [
+            ("/action/activation", json!("signed")),
+            ("/action/local", json!(true)),
+            ("/tag", json!("cf-button")),
+            ("/attrs/data-browser-activation", json!("")),
+        ] {
+            let mut node = base.clone();
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            node.pointer_mut(parent).unwrap()[field] = value;
+            assert!(
+                check_display(&display(node), &plan, None).is_err(),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn effect_text_binds_one_slot_to_a_scheduled_loopback_export() {

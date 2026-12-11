@@ -32,6 +32,7 @@ pub(crate) mod room_access;
 mod row_storage;
 mod source_debug;
 mod topics_activity;
+mod topics_links;
 mod topics_mentions;
 mod topics_search;
 pub(crate) mod transform;
@@ -1492,7 +1493,12 @@ fn apply_event(
             json!({"ok":false,"error":{"code":"undo_unavailable","message":"Undo input is unavailable"}}),
             None,
         )
-    } else if archived_edit {
+    } else if archived_edit
+        || (name == "topics"
+            && event.action == "addLink"
+            && topics_links::supported(program)
+            && !topics_links::valid_input(&args))
+    {
         (
             json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}}),
             None,
@@ -1822,7 +1828,7 @@ fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
         (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V8, false),
         (crate::HOME_PLAN, upgrade::HOME_V5, true),
-        (crate::TOPICS_PLAN, topics_activity::TOPICS_V5, false),
+        (crate::TOPICS_PLAN, topics_activity::TOPICS_V6, false),
         (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V7, false),
     ] {
         let plan = serde_json::from_str(source).unwrap();

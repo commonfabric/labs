@@ -1,3 +1,5 @@
+import { activationRequired, hasBrowserActivation } from "./render/template.js";
+
 /** Mounts the local shared-room directory beside the authored conversation. */
 export function sharedChatPanel(panel, request) {
   const status = panel.querySelector("#shared-chat-status");
@@ -70,11 +72,13 @@ export function sharedChatPanel(panel, request) {
           const row = element("li", member + " ");
           const revoke = element("button", "Remove member");
           revoke.type = "button";
-          revoke.addEventListener(
-            "click",
-            () =>
-              void change({ action: "revoke", member, room: room.id }, revoke),
-          );
+          revoke.addEventListener("click", (event) => {
+            if (!hasBrowserActivation(event)) {
+              status.textContent = activationRequired;
+              return;
+            }
+            void change({ action: "revoke", member, room: room.id }, revoke);
+          });
           row.append(revoke);
           roster.append(row);
         }
