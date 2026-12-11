@@ -10,6 +10,13 @@ export { renderTile } from "./tile-render.ts";
 import { escapeHtml } from "./tile-render-values.ts";
 import { REPOS_PATH } from "./repo-page-href.ts";
 import {
+  type Arrangements,
+  type Labeled,
+  arrangementRules,
+  fitBoard,
+  MIN_BOARD_SCALE,
+} from "./board-fit.ts";
+import {
   BOTTOM_CHART_RULES,
   DASHBOARD_GRID_RULE,
   TILE_BOX_RULE,
@@ -60,6 +67,7 @@ const DASHBOARD_MESSAGE_OPACITY = dashboardMessageOpacity.toString();
 const PAINT_DASHBOARD_MESSAGE_INPUT = paintDashboardMessageInput.toString();
 const RECONCILE_TILES = reconcileTiles.toString();
 const RECEIVED_TEXT = receivedText.toString();
+const FIT_BOARD = fitBoard.toString();
 
 // How long past the refresh interval the freshness indicator stays orange before
 // it turns red. The page treats the same span of silence from the server as a
@@ -136,6 +144,7 @@ export function shell(
   refreshMs: number,
   shellVersion: string,
   status: FaviconStatus,
+  arrangements: Arrangements<Labeled>,
   serverRedSince: number | null = null,
   serverRedAgeMs: number | null = null,
   message: DashboardMessage = { text: "", updatedAt: null, revision: 0 },
@@ -146,19 +155,20 @@ ${DASHBOARD_THEME_HEAD}
 ${faviconLink(status)}
 <style>
 ${DASHBOARD_THEME_STYLES}
-  body{margin:0;background:var(--page);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:18px 20px 26px;max-width:1100px;margin:0 auto}
+  body{margin:0;background:var(--page);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:18px 20px 26px;margin:0 auto}
   ${DASHBOARD_HEADER_RULES}
   ${DASHBOARD_GRID_RULE}
+  ${arrangementRules(arrangements)}
   ${TILE_STYLES}
   .note{font-size:11px;color:var(--text-faint);margin-top:14px}
   code{background:var(--surface-code);padding:1px 5px;border-radius:4px}
   /* The ways to the repository pages, the runners page, and the pages of
      tiles shown on their own sit at the foot of the page, across from the
      theme switch. */
-  .foot{display:flex;align-items:flex-end;gap:12px}
+  .foot{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px}
 </style></head><body>
   ${dashboardHeader(message.text, DASHBOARD_MESSAGE_MAX_LENGTH, ago)}
-  <div class="grid" id="dashboard-grid">${gridHtml}</div>
+  <div class="grid" id="dashboard-grid" data-arrangement="0">${gridHtml}</div>
   <div class="foot"><a class="pill" href="${REPOS_PATH}">▤ Repositories</a><a class="pill" href="${RUNNERS_PATH}">● Runners</a>${
     pages.map(pageLink).join("")
   }${dashboardThemeToggle()}</div>
@@ -200,6 +210,10 @@ ${DASHBOARD_THEME_CLIENT}
   ${formatViewerTimes.toString()}
   formatViewerTimes();
   const grid = document.getElementById('dashboard-grid');
+  const fitBoard = ${FIT_BOARD};
+  const fit = () => fitBoard(document.body, grid, ${arrangements.length}, ${MIN_BOARD_SCALE});
+  fit();
+  addEventListener('resize', fit);
   let base = ${ago};
   let t0 = Date.now();
   let faviconServerRedSince = ${serverRedSince};
@@ -315,6 +329,7 @@ ${DASHBOARD_THEME_CLIENT}
       template.innerHTML = markup;
       formatViewerTimes(template.content.querySelectorAll('time[data-viewer-time][datetime]'));
       reconcileTiles(grid, Array.from(template.content.children));
+      fit();
       base = update.ageSeconds;
       t0 = Date.now();
       faviconServerRedSince = update.faviconRedSince;

@@ -78,7 +78,8 @@ dashboard/
   runner-gl.ts     the WebGL drawing of the runners page's balls
   runner-view.ts   the browser half of the runners page: drawing, motion, pointing, the socket
   server.ts     generic runtime: scheduler, SSE, route mounting, page assembly
-  registry.ts   THE ONE REGISTRATION POINT — the array of tiles
+  registry.ts   THE ONE REGISTRATION POINT — the array of tiles, and the grid's arrangements of them
+  board-fit.ts  how the page picks an arrangement and scales itself to fit its window
   tiles/*.ts     one tile per file
 ```
 
@@ -109,7 +110,8 @@ breaks the board.
 
 The text field filling the space between the dashboard identity and the
 freshness indicator is a shared message. On a screen narrower than 560 pixels
-it takes a row of its own below them. The badge is as wide as it is when it
+it takes a row of its own below them, and the identity and the freshness
+indicator each keep their whole width. The badge is as wide as it is when it
 reads OFFLINE, and the freshness indicator as wide as it is for an age of four
 digits, so the field keeps its place as either changes. Only an age of five
 digits or more pushes it aside. Editing the field and leaving it saves the text
@@ -117,6 +119,49 @@ for every connected dashboard and persists it in the dashboard cache. The
 message remains fully visible for two hours. It then fades linearly for four
 hours, after which the server replaces it with the empty string. A new edit
 starts the timing again.
+
+### How the board fits its window
+
+Every tile on the dashboard is 256 pixels wide, and every row of tiles is as
+tall as the tallest tile, so each tile has one shape wherever it is shown.
+`registry.ts` lays the tiles out in several arrangements: three, four, five,
+six and eight tiles across, and a single column. The page lays itself out in
+each arrangement at its natural size, header and foot included. It then shows
+the arrangement that fits the window at the largest scale, scaled to fit, the
+way a browser zooms a page. A wide window takes a wide arrangement, a tall one
+a tall arrangement, and a wall screen is filled from side to side or top to
+bottom. The page fits itself again when the window changes size, and after
+every update, since an update can change how tall a tile is.
+
+Below a scale of 0.6 the text is too small to read, so a window that cannot hold
+any arrangement whole at that scale scrolls instead. The board then fits the
+window's width, in the widest arrangement still readable at that width. On a
+phone that is the single column. A window too narrow for even a readable column
+takes the column, scaled to its width. Fitting the page again, as the window
+changes size or an update arrives, keeps the reader's place in it.
+
+That smallest readable scale is measured in the page's own pixels, which the
+browser's zoom enlarges or shrinks on the screen. So zooming the browser sets
+the smallest a tile is shown: zoomed in, the board scrolls rather than show its
+tiles any smaller than that; zoomed out, it fits whole in a smaller window. A
+board that fits whole fills its window at any zoom.
+
+Every arrangement but the single column keeps related tiles beside each
+other, in a line across or down, in the same order: the tiles of each
+repository, each kind of tile across the repositories (trust, duration, flakes,
+selection, coverage), the two benchmark tiles, the two production tiles, the
+three spend tiles, and the three counts of people. A line can run across in one
+arrangement and down in another; six across is four across turned on its side.
+A single column cannot keep each kind of tile across the repositories together
+and each repository's tiles together too. It keeps the kinds: the ci tile, then
+trust, duration, flakes, selection and coverage across the repositories, then
+the benchmarks, production, spend, the counts of people, and the placeholder.
+
+Every arrangement fills every cell. A tile can fill more than one: the page
+then shows copies of it, and an arrangement with fewer cells for it hides the
+rest. The placeholder fills two cells of five across. `registry.test.ts` checks
+that every arrangement holds every tile and keeps every line unbroken, apart
+from each repository's tiles in the single column.
 
 ### Tiles on pages of their own
 
@@ -667,9 +712,12 @@ export const myTile: Tile = {
 };
 ```
 
-2. Register it in `registry.ts` (import + one line in the `TILES` array).
+2. Register it in `registry.ts`: import it, and place it in each of the grid's
+   arrangements, beside the tiles it relates to. If it belongs in a line of
+   related tiles, add it to that line in `registry.test.ts` too. A tile with a
+   `page` of its own goes in `TILES` alone, after the grid.
 
-That's it. Remove a tile by deleting its line from `registry.ts` (and its file).
+That's it. Remove a tile by deleting it from `registry.ts` (and its file).
 
 ### Philosophy and values
 

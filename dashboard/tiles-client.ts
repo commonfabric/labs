@@ -2,7 +2,8 @@
  * Brings the tiles on the page up to date with a fresh rendering. This runs in
  * the browser, on every update the server sends. A tile is matched with its
  * earlier rendering by its label, which the renderer writes into its
- * `data-tile-label` attribute and which is unique among the dashboard's tiles.
+ * `data-tile-label` attribute and which is unique among the dashboard's tiles,
+ * and by the number of the copy it is, in its `data-tile-copy` attribute.
  * A tile whose markup has not changed is left in place, and a changed tile is
  * replaced. Inside a replaced tile, an element carrying a `data-focus-key` is
  * matched with the element carrying the same key in the replacement, which
@@ -20,17 +21,17 @@ export function reconcileTiles(
   const keyed = (tile: Element) => [
     ...tile.querySelectorAll<HTMLElement>("[data-focus-key]"),
   ];
+  const key = (tile: Element) =>
+    `${tile.getAttribute("data-tile-label")}\n${
+      tile.getAttribute("data-tile-copy") ?? 0
+    }`;
   const onPage = new Map(
-    [...container.children].map((tile) => [
-      tile.getAttribute("data-tile-label"),
-      tile,
-    ]),
+    [...container.children].map((tile) => [key(tile), tile]),
   );
   const tiles = rendered.map((next) => {
-    const label = next.getAttribute("data-tile-label");
-    const current = onPage.get(label);
+    const current = onPage.get(key(next));
     if (!current) return next;
-    onPage.delete(label);
+    onPage.delete(key(next));
     if (current.outerHTML === next.outerHTML) return current;
 
     // The element in `next` that stands for `element` in `current`.
