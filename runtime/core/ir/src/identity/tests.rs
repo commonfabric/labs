@@ -152,17 +152,10 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
             },
         ),
         (
-            "derived-null",
-            Cause::Derived {
-                site,
-                from: Derivation::Group(IdentityKey::Null),
-            },
-        ),
-        (
-            "derived-null-other-site",
+            "derived-absent-other-site",
             Cause::Derived {
                 site: SiteId([0xa1; 32]),
-                from: Derivation::Group(IdentityKey::Null),
+                from: Derivation::Group(IdentityKey::Absent),
             },
         ),
         (
@@ -245,6 +238,26 @@ fn groups_both_signed_zeros_under_the_same_cause() {
     };
     assert_eq!(group_number(-0.0), group_number(0.0));
     assert_ne!(group_number(-0.0), group_number(1.0));
+}
+
+#[test]
+fn groups_absent_fields_under_the_same_cause() {
+    let site = SiteId([0x42; 32]);
+    let space = SpaceIdentity::new(&[0x81; 32]);
+    let group = |key| {
+        mint(
+            &space,
+            &Cause::Derived {
+                site,
+                from: Derivation::Group(key),
+            },
+        )
+    };
+    assert_eq!(group(IdentityKey::Absent), group(IdentityKey::Absent));
+    assert_ne!(
+        group(IdentityKey::Absent),
+        group(IdentityKey::Boolean(false))
+    );
 }
 
 #[test]

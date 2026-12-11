@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 
 use crate::integer;
 
-use super::{DebugInfo, ExecutablePlan, Plan, PlanHash, Text};
+use super::{
+    Constant, DebugInfo, ExecutablePlan, InputKind, Plan, PlanHash, RefKind, TemplateNode, Text,
+    TypeDef, TypeId,
+};
 
 const MAGIC: &[u8] = b"CRPL\x01";
 const DEBUG_DOMAIN: &[u8] = b"CRDB\x01";
@@ -34,6 +37,7 @@ pub enum CodecError {
     LimitExceeded,
     TrailingBytes,
     InvalidDebugHash,
+    FunctionLocalType(TypeId),
 }
 
 impl fmt::Display for CodecError {
@@ -65,15 +69,16 @@ pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>> {
     Ok(writer.bytes)
 }
 
-/// Reads an executable payload, checking canonical syntax and the frame version.
+/// Reads an executable payload and checks canonical syntax and stored types.
 pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
     let mut reader = executable_reader(bytes)?;
     let executable = ExecutablePlan::read(&mut reader)?;
     reader.finish()?;
+    check_stored_types(&executable)?;
     Ok(executable)
 }
 
-/// Reads a complete plan and checks its canonical syntax and debug hash.
+/// Reads a complete plan and checks canonical syntax, stored types, and the debug hash.
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
     let mut reader = executable_reader(bytes)?;
     let executable = ExecutablePlan::read(&mut reader)?;
@@ -94,6 +99,7 @@ pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
         tag => return Err(CodecError::UnknownTag(tag)),
     };
     reader.finish()?;
+    check_stored_types(&executable)?;
     Ok(Plan { executable, debug })
 }
 
@@ -126,7 +132,158 @@ fn executable_writer(plan: &ExecutablePlan) -> Result<Writer> {
         budget: Budget::default(),
     };
     plan.write(&mut writer)?;
+    check_stored_types(plan)?;
     Ok(writer)
+}
+
+/// Rejects function-local types reachable through stored schema declarations.
+fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
+    if !plan
+        .types
+        .iter()
+        .any(|ty| matches!(ty, TypeDef::FunctionLocal { .. }))
+    {
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    for (index, ty) in plan.types.iter().enumerate() {
+        if matches!(ty, TypeDef::Row { .. } | TypeDef::Reference { .. }) {
+            pending.push(TypeId(index as u32));
+        }
+    }
+    for relation in plan.relations.values() {
+        pending.push(relation.row_type);
+        pending.extend(relation.fields.values().map(|field| field.ty.ty));
+    }
+    for input in plan.inputs.values() {
+        pending.push(input.ty);
+        if let InputKind::Query { parameters } = &input.kind {
+            pending.extend(parameters.iter().map(|param| param.ty));
+        }
+    }
+    for query in plan.queries.values() {
+        pending.extend(query.parameters.iter().map(|param| param.ty));
+        pending.extend(query.nodes.iter().map(|node| node.row_type));
+        pending.push(query.output.row_type);
+    }
+    pending.extend(plan.views.values().map(|view| view.row_type));
+    pending.extend(plan.constants.iter().filter_map(|constant| match constant {
+        Constant::Value { ty, .. } => Some(*ty),
+        Constant::Regex { .. } => None,
+    }));
+    for handler in plan.handlers.values() {
+        pending.extend([handler.argument_row_type, handler.result]);
+    }
+    pending.extend(plan.effects.values().map(|effect| effect.response));
+    for template in plan.templates.values() {
+        pending.extend(template.holes.values().map(|hole| hole.ty));
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Element {
+                    children, events, ..
+                }
+                | TemplateNode::Component {
+                    children, events, ..
+                } => {
+                    pending.extend(events.values().map(|event| event.argument_row_type));
+                    nodes.extend(children);
+                }
+                TemplateNode::Fragment { children } => nodes.extend(children),
+                TemplateNode::Text { .. }
+                | TemplateNode::Hole { .. }
+                | TemplateNode::Region { .. }
+                | TemplateNode::List { .. }
+                | TemplateNode::Application { .. }
+                | TemplateNode::MemberView { .. } => {}
+            }
+        }
+    }
+    for output in plan.interface.outputs.values() {
+        pending.push(output.row_type);
+        pending.extend(output.fields.values().map(|field| field.ty.ty));
+    }
+    for query in plan.interface.queries.values() {
+        pending.push(query.row_type);
+        pending.extend(query.parameters.iter().map(|param| param.ty));
+    }
+    for verb in plan.interface.verbs.values() {
+        pending.extend([verb.argument_row_type, verb.result]);
+    }
+    for interface in plan
+        .interface
+        .provides
+        .values()
+        .chain(plan.interface.requires.values())
+    {
+        pending.extend(
+            interface
+                .inputs
+                .values()
+                .chain(interface.outputs.values())
+                .map(|field| field.ty.ty),
+        );
+        for query in interface.queries.values() {
+            pending.push(query.row_type);
+            pending.extend(query.parameters.iter().map(|param| param.ty));
+        }
+        for verb in interface.verbs.values() {
+            pending.extend([verb.argument_row_type, verb.result]);
+        }
+    }
+
+    // Shared types may appear in many schemas or form cycles. The plan
+    // verifier checks reference validity separately.
+    let mut visited = vec![false; plan.types.len()];
+    while let Some(id) = pending.pop() {
+        let Some(seen) = visited.get_mut(id.0 as usize) else {
+            continue;
+        };
+        if std::mem::replace(seen, true) {
+            continue;
+        }
+        match &plan.types[id.0 as usize] {
+            TypeDef::FunctionLocal { .. } => return Err(CodecError::FunctionLocalType(id)),
+            TypeDef::Record { fields } => pending.extend(fields.values().map(|field| field.ty)),
+            TypeDef::Row { fields } => pending.extend(fields.values().map(|field| field.ty)),
+            TypeDef::Union { cases } => pending.extend(cases.values().copied()),
+            TypeDef::Array { element } | TypeDef::Set { element } => pending.push(*element),
+            TypeDef::Optional { value } | TypeDef::Available { value } => pending.push(*value),
+            TypeDef::Map { key, value } => pending.extend([*key, *value]),
+            TypeDef::Signature { parameters, result } => {
+                pending.extend(parameters.iter().copied());
+                pending.push(*result);
+            }
+            TypeDef::Reference { kind } => match kind {
+                RefKind::RowRef { row_type }
+                | RefKind::FieldRef { row_type, .. }
+                | RefKind::Writable { row_type, .. }
+                | RefKind::Collection { row_type }
+                | RefKind::Output { row_type } => pending.push(*row_type),
+                RefKind::Query { signature } | RefKind::Verb { signature } => {
+                    pending.push(*signature)
+                }
+                RefKind::PerRowRef { owner, .. } => pending.push(*owner),
+                RefKind::Members { .. } | RefKind::PatternRef { .. } | RefKind::Instance { .. } => {
+                }
+            },
+            TypeDef::Unit
+            | TypeDef::Bool
+            | TypeDef::Number
+            | TypeDef::Int
+            | TypeDef::Decimal { .. }
+            | TypeDef::String
+            | TypeDef::Bytes
+            | TypeDef::Principal
+            | TypeDef::Time
+            | TypeDef::Date
+            | TypeDef::Opaque
+            | TypeDef::Enum { .. }
+            | TypeDef::UnavailableReason
+            | TypeDef::Vector { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 fn executable_reader(bytes: &[u8]) -> Result<Reader<'_>> {

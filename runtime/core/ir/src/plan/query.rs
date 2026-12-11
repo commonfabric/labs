@@ -169,6 +169,7 @@ tagged! {
 }
 
 record! {
+    /// A column order with absent fields after present values in either direction.
     OrderKey {
         column: OrderColumn,
         direction: Direction,
