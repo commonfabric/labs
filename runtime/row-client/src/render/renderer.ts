@@ -778,44 +778,37 @@ function preserveSelection(
       const end = restoreEnd ? endContainer : range.endContainer;
       const to = restoreEnd ? endOffset : range.endOffset;
       try {
+        const [rangeStart, rangeStartOffset, rangeEnd, rangeEndOffset] =
+          pointFollows(start, from, end, to)
+            ? [end, to, start, from] as const
+            : [start, from, end, to] as const;
+        if (
+          rangeStart !== range.startContainer ||
+          rangeStartOffset !== range.startOffset ||
+          rangeEnd !== range.endContainer || rangeEndOffset !== range.endOffset
+        ) {
+          // Directional selection APIs can replace the selected range.
+          range.setStart(rangeStart, rangeStartOffset);
+          range.setEnd(rangeEnd, rangeEndOffset);
+        }
+
+        if (selection.rangeCount !== 1) return;
         const anchor = backwards ? end : start;
         const anchorOffset = backwards ? to : from;
         const focus = backwards ? start : end;
         const focusOffset = backwards ? from : to;
-        const single = selection.rangeCount === 1;
-        const matches = () =>
+        if (
           selection.anchorNode === anchor &&
           selection.anchorOffset === anchorOffset &&
           selection.focusNode === focus &&
-          selection.focusOffset === focusOffset;
-        if (single && selection.setBaseAndExtent) {
-          if (!matches()) {
-            selection.setBaseAndExtent(
-              anchor,
-              anchorOffset,
-              focus,
-              focusOffset,
-            );
-          }
+          selection.focusOffset === focusOffset
+        ) {
           return;
         }
 
-        if (
-          start !== range.startContainer || from !== range.startOffset ||
-          end !== range.endContainer || to !== range.endOffset
-        ) {
-          // `Range` setters collapse the range if the boundaries cross.
-          if (pointFollows(start, from, end, to)) {
-            range.setStart(end, to);
-            range.setEnd(start, from);
-          } else {
-            range.setStart(start, from);
-            range.setEnd(end, to);
-          }
-        }
-        if (
-          single && selection.collapse && selection.extend && !matches()
-        ) {
+        if (selection.setBaseAndExtent) {
+          selection.setBaseAndExtent(anchor, anchorOffset, focus, focusOffset);
+        } else if (selection.collapse && selection.extend) {
           selection.collapse(anchor, anchorOffset);
           selection.extend(focus, focusOffset);
         }

@@ -132,7 +132,7 @@ class TestNode implements DomNode {
   #detach(node: TestNode): void {
     const index = this.childNodes.indexOf(node);
     if (index < 0) throw new Error("Expected a child node");
-    this.dom.selection?.range.beforeRemove(node, this, index);
+    this.dom.selection?.getRangeAt().beforeRemove(node, this, index);
     this.childNodes.splice(index, 1);
     node.parentNode = null;
   }
@@ -145,7 +145,7 @@ class TestNode implements DomNode {
       ? this.childNodes.indexOf(before)
       : this.childNodes.length;
     if (index < 0) throw new Error("Expected a reference child");
-    this.dom.selection?.range.beforeInsert(this, index);
+    this.dom.selection?.getRangeAt().beforeInsert(this, index);
     this.childNodes.splice(index, 0, node);
     node.parentNode = this;
     if (this.dom.root?.contains(this)) {
@@ -379,13 +379,15 @@ class TestSelection implements DomSelection {
   readonly setBaseAndExtent?: DomSelection["setBaseAndExtent"];
   readonly collapse?: DomSelection["collapse"];
   readonly extend?: DomSelection["extend"];
+  #range: TestRange;
   #backwards: boolean;
 
   constructor(
-    readonly range: TestRange,
+    range: TestRange,
     backwards: boolean,
     api: "setBaseAndExtent" | "extend" | "range",
   ) {
+    this.#range = range;
     this.#backwards = backwards;
     if (api === "setBaseAndExtent") this.setBaseAndExtent = this.#set;
     if (api === "extend") {
@@ -400,26 +402,26 @@ class TestSelection implements DomSelection {
 
   get anchorNode(): DomNode {
     return this.#backwards
-      ? this.range.endContainer
-      : this.range.startContainer;
+      ? this.#range.endContainer
+      : this.#range.startContainer;
   }
 
   get anchorOffset(): number {
-    return this.#backwards ? this.range.endOffset : this.range.startOffset;
+    return this.#backwards ? this.#range.endOffset : this.#range.startOffset;
   }
 
   get focusNode(): DomNode {
     return this.#backwards
-      ? this.range.startContainer
-      : this.range.endContainer;
+      ? this.#range.startContainer
+      : this.#range.endContainer;
   }
 
   get focusOffset(): number {
-    return this.#backwards ? this.range.startOffset : this.range.endOffset;
+    return this.#backwards ? this.#range.startOffset : this.#range.endOffset;
   }
 
   getRangeAt(): TestRange {
-    return this.range;
+    return this.#range;
   }
 
   #set(anchor: DomNode, from: number, focus: DomNode, to: number): void {
@@ -427,8 +429,7 @@ class TestSelection implements DomSelection {
     const [start, startOffset, end, endOffset] = this.#backwards
       ? [focus, to, anchor, from] as const
       : [anchor, from, focus, to] as const;
-    this.range.setStart(start, startOffset);
-    this.range.setEnd(end, endOffset);
+    this.#range = new TestRange(start, startOffset, end, endOffset);
   }
 }
 

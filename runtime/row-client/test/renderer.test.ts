@@ -185,7 +185,9 @@ describe("Renderer", () => {
           state.value = "local state";
           const start = state.childNodes[0];
           const end = label.childNodes[0];
-          const selected = document.select(start, 1, end, 3);
+          document.select(start, 1, end, 3);
+          const selection = document.getSelection()!;
+          const selected = selection.getRangeAt();
           document.reset();
 
           expect(renderer.apply([{ kind: "ListMove", list, key: "a" }]))
@@ -194,6 +196,11 @@ describe("Renderer", () => {
           expect(root.elements("div")[1]).toBe(first);
           expect(first.elements("cf-test-passive-state")[0]).toBe(state);
           expect(state.value).toBe("local state");
+          expect(selection.anchorNode).toBe(start);
+          expect(selection.anchorOffset).toBe(1);
+          expect(selection.focusNode).toBe(end);
+          expect(selection.focusOffset).toBe(3);
+          expect(selection.getRangeAt()).toBe(selected);
           expect(selected.startContainer).toBe(start);
           expect(selected.endContainer).toBe(end);
           expect([selected.startOffset, selected.endOffset]).toEqual([1, 3]);
@@ -338,15 +345,20 @@ describe("Renderer", () => {
 
     for (const fragmented of [false, true]) {
       const shape = fragmented ? "fragment" : "single element";
-      for (const api of ["setBaseAndExtent", "extend", "range"] as const) {
+      for (
+        const { api, atomic } of [
+          { api: "setBaseAndExtent", atomic: true },
+          { api: "setBaseAndExtent", atomic: false },
+          { api: "extend", atomic: false },
+          { api: "range", atomic: false },
+        ] as const
+      ) {
         const behavior = api === "range"
           ? "restores the range of a backwards selection"
-          : "keeps the anchor and focus of a backwards selection";
-        it(`${behavior} across reordered ${shape} items with ${api}`, () => {
-          const { document, root, renderer } = fixture(
-            undefined,
-            api === "setBaseAndExtent",
-          );
+          : "keeps the endpoints and held range of a backwards selection";
+        const method = atomic ? "moveBefore" : "insertBefore";
+        it(`${behavior} across reordered ${shape} items with ${method} and ${api}`, () => {
+          const { document, root, renderer } = fixture(undefined, atomic);
           const label = element("span", [{ kind: "Text", value: "label" }]);
           renderer.registerTemplate(key(1), template(listNode));
           renderer.registerTemplate(
@@ -369,23 +381,28 @@ describe("Renderer", () => {
             backwards: true,
             api,
           });
+          const selection = document.getSelection()!;
+          const held = selection.getRangeAt();
 
           expect(renderer.apply([{ kind: "ListMove", list, key: "a" }]))
             .toEqual([]);
 
           expect(root.elements("span")[0]).toBe(second);
           expect(root.elements("span")[1]).toBe(first);
-          const selection = document.getSelection()!;
+          const selected = selection.getRangeAt();
           if (api !== "range") {
             expect(selection.anchorNode).toBe(anchor);
             expect(selection.anchorOffset).toBe(3);
             expect(selection.focusNode).toBe(focus);
             expect(selection.focusOffset).toBe(1);
+            expect(selected).not.toBe(held);
           }
-          const selected = selection.getRangeAt();
           expect(selected.startContainer).toBe(anchor);
           expect(selected.endContainer).toBe(focus);
           expect([selected.startOffset, selected.endOffset]).toEqual([3, 1]);
+          expect(held.startContainer).toBe(anchor);
+          expect(held.endContainer).toBe(focus);
+          expect([held.startOffset, held.endOffset]).toEqual([3, 1]);
         });
       }
 

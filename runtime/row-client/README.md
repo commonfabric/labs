@@ -44,15 +44,15 @@ can receive core refusals through `onRefused`. If DOM placement fails during
 and its descendants, and reports the failure before continuing the batch.
 
 `ListMove` moves existing node ranges with the DOM's state-preserving move
-operation, `moveBefore()`, where available. It restores live selection ranges
-and uses directional selection APIs to retain the original anchor and focus.
-Lifecycle-sensitive `cf-*` components must implement `connectedMoveCallback()`
-to preserve component state during `moveBefore()`. On hosts with
-`insertBefore()` alone, the renderer rotates intervening siblings around a
-focused or composing item that needs to move. Other items can move past an
-edited item while it stays connected. An ordinary insertion can run disconnect
-and reconnect callbacks on the nodes it relocates. `Rekey` changes the list's
-key lookup.
+operation, `moveBefore()`, where available. It restores live selection ranges in
+place and uses directional selection APIs if the anchor or focus still needs to
+be restored. Lifecycle-sensitive `cf-*` components must implement
+`connectedMoveCallback()` to preserve component state during `moveBefore()`. On
+hosts with `insertBefore()` alone, the renderer rotates intervening siblings
+around a focused or composing item that needs to move. Other items can move past
+an edited item while it stays connected. An ordinary insertion can run
+disconnect and reconnect callbacks on the nodes it relocates. `Rekey` changes
+the list's key lookup.
 [Custom element move behavior](https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-conformance)
 
 `onEvent` receives the instance reference, binding index, event type, and
