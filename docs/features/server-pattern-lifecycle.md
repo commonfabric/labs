@@ -93,6 +93,12 @@ against. A requester who holds no such instance is refused `piece-not-found`. A
 memory server takes `scope` while it advertises `patternLifecycleScopes`; an
 older one reads past it and changes the space instance.
 
+A `setsrc` or `follow` receipt's `pieceId` is the id of the piece the verb
+changed. A `piece` that is a value-link slot, the address of a piece stored into
+another piece's list or object, opens the piece the slot redirects to, so the
+receipt names that piece rather than the slot, and the verb's confirmation, its
+demand and the client's refresh all read it.
+
 Once creation commits, a preparation or completion refusal returns the created
 receipt with failed registration and its retained request key. It makes no new
 authorized-write or terminal-delivery claim; the caller retries that same key

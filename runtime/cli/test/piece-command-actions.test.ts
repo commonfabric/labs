@@ -10,6 +10,7 @@ import { expect } from "@std/expect";
 import { join } from "@std/path";
 
 import { ValidationError } from "@cliffy/command";
+import { entityRefToString } from "@commonfabric/data-model/cell-rep";
 import { createSession, Identity } from "@commonfabric/identity";
 import { pieceId } from "@commonfabric/piece";
 import type { DID } from "@commonfabric/identity/did";
@@ -856,6 +857,84 @@ describe("piece-command-actions", () => {
           ]);
         }
         expect(sent).toHaveLength(3);
+      } finally {
+        await servedRuntime.dispose();
+        await servedStorage.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("sends the update to the piece a value-link slot redirects to, and names that piece", async () => {
+      const card = await create(CARD, { title: "Slotted" });
+      const pattern = getPieceSourceSnapshot(card.getCell())!.pattern;
+      const slot = runtime.getCell(space, "a slot to the card");
+      const write = await runtime.editWithRetry((tx) =>
+        slot.withTx(tx).set(card.getCell().getAsLink())
+      );
+      expect(write.error).toBeUndefined();
+      await pieces.synced();
+      const slotId = entityRefToString(slot.entityId);
+      // As in the case above: a second client on a serving deployment, whose
+      // stand-in session answers the `setsrc` verb, naming the piece sent.
+      const servedStorage = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const sent: Record<string, unknown>[] = [];
+      const servedRuntime = new Runtime({
+        apiUrl: new URL("http://localhost:9999"),
+        storageManager: Object.assign(servedStorage, {
+          serverFlags: () => Promise.resolve({}),
+          runPatternLifecycle: (
+            _space: unknown,
+            _verb: string,
+            body: Record<string, unknown>,
+          ) => {
+            sent.push(body);
+            return Promise.resolve({
+              pieceId: body.piece,
+              pattern,
+              revisionId: "revision-served",
+              seq: 1,
+              detachedOrigin: null,
+            });
+          },
+        }),
+        experimental: { serverExecution: true },
+      });
+      const servedPieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space }),
+        servedRuntime,
+      );
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      try {
+        await servedPieces.synced();
+        const out: string[] = [];
+
+        await applyPieceSourceCommandAction(
+          { ...target(slotId), json: true, indexVersion: false },
+          mainPath,
+          {
+            setPieceSourceFromCommand: (o, m, d) =>
+              setPieceSourceFromCommand(o, m, {
+                ...d,
+                setPiecePattern: (config, entry, opts) =>
+                  setPiecePattern(config, entry, opts, {
+                    ...deps,
+                    loadPieces: () => Promise.resolve(servedPieces),
+                    pullServed: () => Promise.resolve(),
+                  }),
+              }),
+            render: (message) => out.push(message),
+            hint: () => {},
+            warn: () => {},
+            setExitCode: () => {},
+          },
+        );
+
+        expect(sent.map((body) => body.piece)).toEqual([card.id]);
+        expect(JSON.parse(out[0]).piece).toBe(card.id);
       } finally {
         await servedRuntime.dispose();
         await servedStorage.close();

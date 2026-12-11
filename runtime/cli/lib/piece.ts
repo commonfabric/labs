@@ -2767,7 +2767,10 @@ export async function setPiecePattern(
   if (servesLifecycleVerbs(pieces)) {
     // The id the piece's controller carries in process, read off the cell the
     // address opens: resolution passes a handle through as typed, so the
-    // address is not yet the id `getsrc` and `inspect` print.
+    // address is not yet the id `getsrc` and `inspect` print, and a handle
+    // that is a value-link slot opens the piece it redirects to. The update
+    // is sent to that piece, so the write, the server's confirmation of it,
+    // the refresh and the receipt all name one piece.
     const id = pieceId(
       await pieces.getPieceCell(
         resolvedConfig.piece,
@@ -2779,7 +2782,7 @@ export async function setPiecePattern(
     const served = await updateOnServer(
       config,
       pieces,
-      resolvedConfig.piece,
+      id,
       resolvedConfig.pieceScope,
       program,
       entry,

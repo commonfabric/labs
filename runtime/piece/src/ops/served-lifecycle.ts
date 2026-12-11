@@ -228,6 +228,10 @@ export interface ServedSetSourceRequest {
 
 /** What `setsrc` hands back: the accepted setup transaction's receipt. */
 export type ServedSetSourceReceipt = {
+  /**
+   * The id of the piece the update changed, which an address that redirects
+   * to the piece is not.
+   */
   pieceId: string;
 
   /** The pointer the piece now holds. */
@@ -301,6 +305,7 @@ export type ServedFollowPreparation = {
 
 /** What `follow` hands back: the transition its direct commit made. */
 export type ServedFollowReceipt = {
+  /** As {@link ServedSetSourceReceipt.pieceId} is. */
   pieceId: string;
 
   /** The pointer the piece now holds. */
@@ -969,7 +974,11 @@ export async function servedSetPieceSource(
       : setSourceRefusal(error);
   }
   return {
-    pieceId: request.pieceId,
+    // The piece the update changed, as its controller names it: an address
+    // that is a value-link slot to the piece opens the piece itself, and the
+    // confirmation, the loop's demand and the caller's refresh all have to
+    // read that piece rather than the slot.
+    pieceId: piece.id,
     pattern: receipt.ref,
     revisionId: receipt.revisionId,
     seq: receipt.seq,
@@ -1193,7 +1202,7 @@ export async function servedFollowPieceSource(
     );
   }
   return {
-    pieceId: request.pieceId,
+    pieceId: piece.id,
     pattern: settled.pattern,
     origin: settled.origin,
     revisionId: settled.revisionId,
