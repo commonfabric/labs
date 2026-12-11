@@ -15,10 +15,11 @@ it into stored state. Creation inputs may omit fields whose types include
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
-annotated body. With `pattern<Input>(body)`, TypeScript checks the returned
-record against a recursive type for data without `null` and exposes the output
-as `object`. For interface-typed output records, supply `Output` explicitly or
-let TypeScript infer it.
+annotated body. When you supply type arguments, TypeScript checks the returned
+record against a recursive type for data without `null`, including fields
+outside the declared `Output`. With `pattern<Input>(body)`, the exposed output
+type is `object`. To return a value typed as an interface, let TypeScript infer
+the output, or return a record literal that spreads the interface's fields.
 
 A handler body finishes synchronously and returns `void` or `undefined`.
 

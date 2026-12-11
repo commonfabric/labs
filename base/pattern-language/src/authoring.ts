@@ -220,19 +220,36 @@ type StoredOutputValue =
   | readonly StoredOutputValue[]
   | StoredOutput;
 
-/** The contextual return type when a caller supplies only the input type. */
+/** The contextual return type when a caller supplies type arguments. */
 interface StoredOutput {
   readonly [key: string]: StoredOutputValue;
   readonly [key: symbol]: StoredOutputValue | JSXElement;
 }
 
-/** Broad outputs use the contextual check when they expose no field types. */
-type CheckedPatternOutput<Output> =
-  [Output extends unknown ? keyof Output : never] extends [never] ? StoredOutput
-    : StoredTypeCheck<Output>;
+/** Checks both the declared output and the fields returned by the body. */
+type CheckedPatternOutput<Output> = StoredOutput & StoredTypeCheck<Output>;
 
-/** Declares a pattern whose body can be evaluated for a viewer. */
-export declare function pattern<Input extends object, Output extends object>(
+/**
+ * Declares a pattern whose body can be evaluated for a viewer.
+ * Inference captures the body's full return type. With explicit type arguments,
+ * a recursive return constraint checks fields beyond the declared output.
+ */
+export declare function pattern<
+  Input extends object,
+  Output extends object,
+  Body extends (input: PatternState<Input>, context: PatternContext) => Output,
+>(
+  body:
+    & ((input: PatternState<Input>, context: PatternContext) => Output)
+    & Body
+    & StoredTypeCheck<NoInfer<Input>>
+    & StoredTypeCheck<NoInfer<Output>>
+    & StoredTypeCheck<NoInfer<ReturnType<Body>>>,
+): Pattern<Input, Output>;
+export declare function pattern<
+  Input extends object,
+  Output extends object = object,
+>(
   body:
     & ((
       input: PatternState<Input>,
@@ -240,11 +257,6 @@ export declare function pattern<Input extends object, Output extends object>(
     ) => Output & CheckedPatternOutput<NoInfer<Output>>)
     & StoredTypeCheck<NoInfer<Input>>,
 ): Pattern<Input, Output>;
-export declare function pattern<Input extends object>(
-  body:
-    & ((input: PatternState<Input>, context: PatternContext) => StoredOutput)
-    & StoredTypeCheck<NoInfer<Input>>,
-): Pattern<Input, object>;
 
 const unavailableValue: unique symbol = Symbol();
 

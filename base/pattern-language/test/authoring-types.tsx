@@ -234,6 +234,16 @@ export const nullableOutput = pattern<object, { text: string | null }>(
 );
 const optionalOutput = pattern<object, { count?: number }>(() => ({}));
 export const optionalCount: number | undefined = optionalOutput({}).count;
+const extraOutput = pattern<object, { count?: number }>(() => ({
+  count: 1,
+  details: { title: undefined },
+}));
+// @ts-expect-error Only declared output fields are available to callers.
+export const extraOutputDetails = extraOutput({}).details;
+export const nullableExtraOutput = pattern<object, { count?: number }>(
+  // @ts-expect-error Extra output fields cannot contain nested nulls.
+  () => ({ count: 1, details: { title: null } }),
+);
 export const nullableOptionalOutput = pattern<
   object,
   { title?: string | null }
@@ -368,6 +378,12 @@ const inferred = pattern(({ title }: { title: string }) => ({
   display: title,
 }));
 export const composedDisplay: string = inferred({ title: "Home" }).display;
+
+export function interfaceOutputTypeChecks(flavor: Flavor) {
+  const inferred = pattern(() => flavor);
+  const declared = pattern<object, Flavor>(() => ({ ...flavor }));
+  return { inferred: inferred({}).name, declared: declared({}).name };
+}
 
 interface Address {
   street: Confidential<string, readonly [TasterA]>;
