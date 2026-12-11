@@ -1600,6 +1600,40 @@ describe("browsing tools", () => {
       expect(host.actionsOn(shop).at(-1)).toBe("click");
     });
 
+    it("returns `not_allowed` for an action naming a passage reference, and performs the same action without one", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      host.setElement(shop, "@e3", PLAIN_LINK);
+      const engine = engineFor(main());
+      engine.setBrowsingAgentRunner(passing);
+      const node = sessions.mintRef({
+        kind: "node",
+        session: shop,
+        ref: "@e3",
+        confidentiality: [],
+      });
+      const passage = sessions.mintRef({
+        kind: "passage",
+        text: "Dr. Lee",
+        site: SHOP,
+        confidentiality: [],
+      });
+      const act = async (goal: string) =>
+        (await engine.invokeBuiltinTool("browser_act", {
+          session: shop,
+          action: "click",
+          node,
+          goal,
+        })).output;
+
+      expect(await act(`open the page of ${passage}`)).toMatchObject({
+        status: "error",
+        code: "not_allowed",
+      });
+      expect(host.actionsOn(shop)).toEqual(["session-open"]);
+      expect(await act("open the next page")).toMatchObject({ status: "ok" });
+      expect(host.actionsOn(shop).at(-1)).toBe("click");
+    });
+
     it("refuses an action it does not know, whatever its name", async () => {
       const shop = await open("locked-down", `${SHOP}/`);
 
