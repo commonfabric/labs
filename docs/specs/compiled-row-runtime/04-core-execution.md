@@ -789,15 +789,15 @@ which CORE-20, CORE-21, and CORE-61 remove.
   passes T-CORE-4, and turning it off changes no observation.
 - **T-CORE-15. Time.** Two events submitted a minute apart read times a
   minute apart. No code in the core reads a clock.
-- **T-CORE-17. One item of a list.** A list holds a public item and an
-  item whose existence and fields are confidential. A handler that sets a
-  box on the public item, given the row's reference, given the reference
-  and the list to find it in, and written as one verb for the list, in
-  each case writes a public value, has one row in its read set and its write set, and does
-  not conflict with a concurrent write to the other item. Two worlds that
-  differ only in the confidential item give the same outcome, label, and
-  fuel. The same handler written with a lookup by a title field carries
-  the labels of the titles of the rows considered.
+- **T-CORE-17. One item of a list.** A list holds a public item and an item
+  whose existence and fields are confidential. A handler that sets a box on
+  the public item, given the row's reference, given the reference and the list
+  to find it in, and written as one verb for the list, in each case writes a
+  public value, has one row in its read set and its write set, and does not
+  conflict with a concurrent write to the other item. Two worlds that differ
+  only in the confidential item give the same outcome, label, and fuel. The
+  same handler written with a lookup by a title field carries the labels of
+  the titles of the rows considered.
 - **T-CORE-16. Size.** The shipped WebAssembly build is within its ceiling,
   and equals the committed build byte for byte.
 

@@ -642,11 +642,11 @@ pattern that owns it, or kept somewhere else and referred to.
   default. Whether making it should be refused is looked at again after
   the build.
 - **An interface field stored twice.** A member that stores a field of the
-  interface holds it in its own relation, and the interface relation holds
-  a copy (VIEW-77). The default is to keep the copy, as M5.9 builds it.
-  Whether such a field can live only in the interface relation, as a column the member's
-  plan reads and writes there, is looked at if the copy's cost shows in
-  M5.10's figures.
+  interface holds it in its own relation, and the interface relation holds a
+  copy (VIEW-77). The default is to keep the copy, as M5.9 builds it. Whether
+  such a field can live only in the interface relation, as a column the
+  member's plan reads and writes there, is looked at if the copy's cost shows
+  in M5.10's figures.
 - **Many plans in one process.** A board with a plan per topic can touch
   thousands of plans over a day. The process keeps verified plans by hash
   in a cache bounded in bytes, and what a first use of a plan costs after
