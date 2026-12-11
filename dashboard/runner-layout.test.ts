@@ -268,14 +268,14 @@ describe("runner-layout", () => {
         expect(bottomOf(line.rect)).toBeLessThanOrEqual(height);
       });
 
-      it("leaves off the pools with no jobs first, and counts them, when not every pool fits", () => {
+      it("leaves off the pools with no jobs first, keeping the board's order, and counts them, when not every pool fits", () => {
         const idle = Array.from({ length: 4 }, (_, i) => pool({ id: `idle${i}`, boxes: [box({ id: `idle${i}` })] }));
         const busy = busyPool("busy", 100, 3);
         const roomy = layoutBoard(board([...idle, busy]), 800, 100_000, 6, measure);
         const height = bottomOf(roomy.pools[1].rect) + 30;
 
         const layout = layoutBoard(board([...idle, busy]), 800, height, 16, measure);
-        expect(layout.pools.map((shown) => shown.id)).toEqual(["busy", "idle0"]);
+        expect(layout.pools.map((shown) => shown.id)).toEqual(["idle0", "busy"]);
         expect(layout.hidden).toBe(3);
         expect(textsOf(layout, "warning")).toContain("3 more pools not shown");
         const quiet = layoutBoard(board(idle), 800, height, 16, measure);

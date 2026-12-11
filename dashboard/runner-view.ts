@@ -1091,7 +1091,7 @@ export function followRunners(
     } else if (message.type === "ping") {
       // A kind of job kept on the board leaves it once a day has passed,
       // which no news says.
-      if (tracker.recent().length < kinds) showSoon();
+      if (tracker.recent().length !== kinds) showSoon();
     } else {
       throw new Error("the dashboard sent a message the runners page does not understand");
     }

@@ -562,6 +562,17 @@ describe("runner-jobs", () => {
           expect(tracker.recent()).toEqual([{ owner: "acme", labels: ["ran"], runnerGroup: "cf-spot", at: NOW }]);
         });
 
+        it("returns `true` for the first news of the end of a job that ran and was not held, and notes its kind only then", () => {
+          using time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          const ended = jobNews(1, { labels: ["ran"], runnerGroup: "cf-spot", status: "completed", conclusion: "success" });
+
+          expect(tracker.take(ended)).toBe(true);
+          time.tick(1000);
+          expect(tracker.take(ended)).toBe(false);
+          expect(tracker.recent().map((kind) => kind.at)).toEqual([NOW]);
+        });
+
         it("reads the time from the clock it is given", () => {
           let now = 5_000;
           const tracker = new JobTracker(() => now);

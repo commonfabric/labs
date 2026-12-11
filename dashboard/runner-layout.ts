@@ -371,8 +371,8 @@ export function layoutBoard(
   }
   // Pools are placed one under another, each where the ones above it end,
   // so as many as fit are those that end in the room above the line that
-  // counts the rest. Pools with jobs come first, so that those with none are
-  // left off first.
+  // counts the rest. Pools with jobs are chosen first, so that those with none
+  // are left off first, and those chosen keep the board's order.
   const smallest = CIRCLE_SIZES[CIRCLE_SIZES.length - 1];
   const room = bottom - 18;
   const busy = (pool: Pool) => pool.queue.length > 0 || pool.boxes.some((box) => boxRunning(box) > 0);
@@ -380,7 +380,8 @@ export function layoutBoard(
   const every = trial(smallest, candidates).layout;
   let shown = 0;
   while (shown < every.pools.length && every.pools[shown].rect.y + every.pools[shown].rect.height <= room) shown++;
-  const { layout } = trial(smallest, candidates.slice(0, shown));
+  const chosen = new Set(candidates.slice(0, shown));
+  const { layout } = trial(smallest, board.pools.filter((pool) => chosen.has(pool)));
   const more = board.pools.length - shown;
   if (more > 0) {
     layout.hidden = more;

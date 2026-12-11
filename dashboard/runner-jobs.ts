@@ -169,7 +169,10 @@ export class JobTracker {
     return [...this.#recent.values()].filter((kind) => now - kind.at < JobTracker.recently);
   }
 
-  /** Takes in `news`, and returns whether the jobs held changed. */
+  /**
+   * Takes in `news`, and returns whether the jobs held, or the kinds of job
+   * that ran lately, changed.
+   */
   take(news: News): boolean {
     const held = this.#jobs.size;
     if (!this.#current(news.kind === "job" ? news.runId : news.id, news.attempt)) {
@@ -261,10 +264,12 @@ export class JobTracker {
   #takeJob(news: JobNews): boolean {
     const held = this.#jobs.get(news.id);
     if (news.status === "completed") {
+      // A job that ran is of a kind that ran lately, whether or not it was
+      // held, as the first news of its end says.
+      const noted = !this.#outcomes.has(news.id) && Boolean(news.runnerGroup);
       this.#ended(news.id, outcomeOf(news.conclusion));
-      // A job that ran is of a kind that ran lately, whether or not it was held.
-      if (news.runnerGroup) this.#note(news);
-      return held !== undefined;
+      if (noted) this.#note(news);
+      return held !== undefined || noted;
     }
     const running = news.status === "in_progress";
     if (

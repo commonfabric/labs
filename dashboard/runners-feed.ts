@@ -327,9 +327,10 @@ export class RunnersFeed {
 
   /**
    * Stops sending to `socket`, which has closed. Once no page is open, the
-   * feed stops reading GitHub, and the next page to open has the jobs read
-   * afresh, but it goes on taking in deliveries, so that it knows which kinds
-   * of job ran lately.
+   * feed forgets the jobs it holds and stops reading GitHub, since no read
+   * keeps them current then, and the next page to open reads them afresh;
+   * of the deliveries, it takes in only those that say a job ended, so that
+   * it knows which kinds of job ran lately.
    */
   forget(socket: RunnersSocket): void {
     this.#sockets.delete(socket);
@@ -338,6 +339,7 @@ export class RunnersFeed {
     this.#watching++;
     this.#priming = undefined;
     this.#held = undefined;
+    this.#tracker.forget();
     this.#readUnder = undefined;
     this.#readAt = -Infinity;
     this.#triedAt = -Infinity;
@@ -606,7 +608,8 @@ export class RunnersFeed {
 
   /**
    * Helper for the constructor's listener, which takes in what a delivery
-   * says about a job or a run and passes it to every page. While a page is
+   * says about a job or a run and passes it to every page, while any is open,
+   * and while none is, only what it says of a job that ended. While a page is
    * open, it has the jobs under way read again when the relay does not vouch
    * for the last read that succeeded, as when the delivery came on a new
    * connection, since GitHub does not promise to make every delivery, unless
@@ -614,6 +617,12 @@ export class RunnersFeed {
    */
   #hear(news: News | undefined): void {
     if (news === undefined) return;
+    void this.#load();
+    if (this.#sockets.size === 0) {
+      if (news.kind === "job" && news.status === "completed") this.#tracker.take(news);
+      this.#save();
+      return;
+    }
     if (
       this.#watched && !this.#current && Date.now() - this.#triedAt >= REREAD_MS
     ) {
@@ -623,7 +632,6 @@ export class RunnersFeed {
     }
     this.#held?.push(news);
     this.#tracker.take(news);
-    void this.#load();
     this.#save();
     this.#broadcast({ type: "news", news });
   }

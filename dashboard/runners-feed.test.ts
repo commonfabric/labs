@@ -291,8 +291,8 @@ describe("runners-feed", () => {
           const writing = new RunnersFeed(github, relay.webhooks, VERSION, file);
           await writing.accessForTestingOnly.loaded();
           await relay.open();
-          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1)));
-          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, { status: "completed", conclusion: "success" })));
+          const ran = { status: "completed", conclusion: "success", runner_group_name: "GitHub Actions" };
+          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, ran)));
           await writing.accessForTestingOnly.saved();
           await relay.deliver("workflow_job", jobPayload(apiJob(12, 2, { labels: ["macos-latest"] })));
           await writing.accessForTestingOnly.saved();
@@ -300,7 +300,7 @@ describe("runners-feed", () => {
           const reading = new RunnersFeed(new FakeGitHub(), new FakeRelay().webhooks, VERSION, file);
           await reading.accessForTestingOnly.loaded();
           expect(reading.accessForTestingOnly.tracker.recent()).toEqual([
-            { owner: "example", labels: ["ubuntu-latest"], runnerGroup: null, at: NOW },
+            { owner: "example", labels: ["ubuntu-latest"], runnerGroup: "GitHub Actions", at: NOW },
           ]);
           expect(JSON.parse(await Deno.readTextFile(file))).toEqual(reading.accessForTestingOnly.tracker.recent());
         } finally {
@@ -361,17 +361,16 @@ describe("runners-feed", () => {
         try {
           const file = `${directory}/recent.json`;
           const other = new FakeRelay();
+          const ran = { status: "completed", conclusion: "success", runner_group_name: "GitHub Actions" };
           const first = new RunnersFeed(github, relay.webhooks, VERSION, file);
           const second = new RunnersFeed(new FakeGitHub(), other.webhooks, VERSION, file);
           await first.accessForTestingOnly.loaded();
           await second.accessForTestingOnly.loaded();
           await relay.open();
           await other.open();
-          await other.deliver("workflow_job", jobPayload(apiJob(21, 2, { labels: ["macos-latest"] })));
-          await other.deliver("workflow_job", jobPayload(apiJob(21, 2, { labels: ["macos-latest"], status: "completed", conclusion: "success" })));
+          await other.deliver("workflow_job", jobPayload(apiJob(21, 2, { labels: ["macos-latest"], ...ran })));
           await second.accessForTestingOnly.saved();
-          await relay.deliver("workflow_job", jobPayload(apiJob(12, 1)));
-          await relay.deliver("workflow_job", jobPayload(apiJob(12, 1, { status: "completed", conclusion: "success" })));
+          await relay.deliver("workflow_job", jobPayload(apiJob(12, 1, ran)));
           await first.accessForTestingOnly.saved();
 
           const labels = recentKindsOf(JSON.parse(await Deno.readTextFile(file))).map((kind) => kind.labels[0]);
@@ -526,14 +525,16 @@ describe("runners-feed", () => {
         expect(github.repositoryReads).toBe(2);
       });
 
-      it("takes in a delivery heard while no page is open, and reads nothing for it", async () => {
+      it("takes in only the end of a job from a delivery heard while no page is open, and reads nothing for it", async () => {
         await relay.open();
         await relay.end();
 
         await relay.deliver("workflow_job", jobPayload(apiJob(11, 1)));
+        await relay.deliver("workflow_job", jobPayload(apiJob(12, 1, { status: "completed", runner_group_name: "Default" })));
 
         expect(github.repositoryReads).toBe(0);
-        expect(heldJobs()).toEqual([11]);
+        expect(heldJobs()).toEqual([]);
+        expect(feed.accessForTestingOnly.tracker.recent().map((kind) => kind.runnerGroup)).toEqual(["Default"]);
       });
 
       it("reads the jobs again for a delivery once the last read that succeeded started `RELAY_VOUCH_MS` ago, and not before", async () => {
@@ -1083,23 +1084,23 @@ describe("runners-feed", () => {
           expect([github.repositoryReads, github.runnerReads]).toEqual([2, 2]);
         });
 
-        it("keeps the jobs once no page is open, takes in deliveries, and has the next page read at once", async () => {
+        it("forgets the jobs once no page is open, takes in no news of jobs under way, and has the next page read at once", async () => {
           github.runs.set(REPO, [apiRun(1)]);
           github.jobsOf.set(1, [apiJob(11, 1)]);
           const socket = await openPage();
           expect(heldJobs()).toEqual([11]);
 
           feed.forget(socket);
-          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, { status: "completed", conclusion: "success" })));
+          expect(heldJobs()).toEqual([]);
           await relay.deliver("workflow_job", jobPayload(apiJob(12, 1)));
-          expect(heldJobs()).toEqual([12]);
-          expect(feed.accessForTestingOnly.tracker.recent().length).toBe(1);
+          expect(heldJobs()).toEqual([]);
           expect(github.repositoryReads).toBe(1);
 
           const next = new FakeSocket();
           await feed.serve(next);
-          expect(jobIds(next.snapshots[0])).toEqual([12]);
+          expect(jobIds(next.snapshots[0])).toEqual([]);
           expect(github.repositoryReads).toBe(2);
+          expect(heldJobs()).toEqual([11]);
         });
       });
 
