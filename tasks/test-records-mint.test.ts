@@ -116,7 +116,7 @@ describe("test-records-mint", () => {
         ),
       }, "octocat");
       expect(email).toBe(
-        "test-records-gh-octocat@commontools-core.iam.gserviceaccount.com",
+        "test-records-gh-octocat@cf-test-record-keys.iam.gserviceaccount.com",
       );
       expect(log.length).toBe(2);
       expect(log[1]?.method).toBe("POST");
@@ -731,7 +731,7 @@ describe("test-records-mint", () => {
             return Promise.resolve(
               new Response(
                 JSON.stringify(
-                  "test-records-gh-octocat@commontools-core." +
+                  "test-records-gh-octocat@cf-test-record-keys." +
                     "iam.gserviceaccount.com does not exist",
                 ),
                 { status: 404 },

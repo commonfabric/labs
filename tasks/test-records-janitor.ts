@@ -4,7 +4,7 @@
  * The activity lease. A key's validity window cannot be extended, so the
  * one-month lifetime is enforced here instead of by key expiry: daily, with
  * the broker's federated identity, this reads each key holder's recent
- * pull-request activity from the public GitHub API, disables the service
+ * pull-request activity from GitHub's search API, disables the service
  * accounts of people with none in the past month, and re-enables accounts
  * whose people are active again. A disabled account's key file goes inert,
  * not destroyed; the next pull request revives it with nothing to
@@ -16,11 +16,11 @@
  */
 
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
-import { GCP_PROJECT, REPO } from "./test-records-config.ts";
+import {
+  KEY_HOLDER_PROJECT,
+  REPORTING_REPOSITORIES,
+} from "./test-records-config.ts";
 import { usernameOfDisplayName } from "./test-records-mint.ts";
-
-/** Repositories whose pull-request activity keeps a lease alive. */
-export const LEASE_REPOSITORIES = [REPO];
 
 /** Days of inactivity after which an account is disabled. */
 export const LEASE_DAYS = 30;
@@ -75,7 +75,9 @@ async function listServiceAccounts(clients: Clients): Promise<unknown[]> {
   const accounts: unknown[] = [];
   let pageToken: string | undefined;
   do {
-    const url = new URL(`${IAM}/projects/${GCP_PROJECT}/serviceAccounts`);
+    const url = new URL(
+      `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts`,
+    );
     url.searchParams.set("pageSize", "100");
     if (pageToken !== undefined) url.searchParams.set("pageToken", pageToken);
     const res = await clients.fetchImpl(url, {
@@ -95,20 +97,51 @@ async function listServiceAccounts(clients: Clients): Promise<unknown[]> {
 }
 
 /**
- * Whether a person has pull-request activity in the lease window. Returns
- * undefined when the answer cannot be read, which the caller treats as
- * "leave the account alone".
+ * Whether a person has pull-request activity in the lease window in any
+ * reporting repository. Returns undefined when the answer cannot be read,
+ * which the caller treats as "leave the account alone".
+ *
+ * Each repository is searched on its own. A search that names several
+ * repositories leaves out any the token cannot see and still succeeds, so
+ * it would judge someone active only there inactive; a search that names
+ * only that repository fails instead, and the answer is then unknown.
  */
 export async function hasRecentActivity(
   clients: Clients,
   username: string,
   since: string,
 ): Promise<boolean | undefined> {
-  const repos = LEASE_REPOSITORIES.map((repo) => `repo:${repo}`).join(" ");
-  const query = `${repos} type:pr author:${username} updated:>=${since}`;
+  let unknown = false;
+  for (const repository of REPORTING_REPOSITORIES) {
+    const count = await recentPullRequests(
+      clients,
+      repository,
+      username,
+      since,
+    );
+    if (count === undefined) unknown = true;
+    else if (count > 0) return true;
+  }
+  return unknown ? undefined : false;
+}
+
+/**
+ * How many of a person's pull requests in one repository were updated in
+ * the lease window, or undefined when the answer cannot be read.
+ */
+async function recentPullRequests(
+  clients: Clients,
+  repository: string,
+  username: string,
+  since: string,
+): Promise<number | undefined> {
+  const query =
+    `repo:${repository} type:pr author:${username} updated:>=${since}`;
   const url = new URL("https://api.github.com/search/issues");
   url.searchParams.set("q", query);
   url.searchParams.set("per_page", "1");
+  const failed =
+    `janitor: activity lookup for ${username} in ${repository} failed`;
   try {
     const res = await clients.fetchImpl(url, {
       headers: {
@@ -119,9 +152,7 @@ export async function hasRecentActivity(
       },
     });
     if (!res.ok) {
-      console.warn(
-        `janitor: activity lookup for ${username} failed: HTTP ${res.status}`,
-      );
+      console.warn(`${failed}: HTTP ${res.status}`);
       return undefined;
     }
     const result = await res.json() as {
@@ -134,9 +165,9 @@ export async function hasRecentActivity(
     if (result.incomplete_results === true && result.total_count === 0) {
       return undefined;
     }
-    return result.total_count > 0;
+    return result.total_count;
   } catch (error) {
-    console.warn(`janitor: activity lookup for ${username} failed: ${error}`);
+    console.warn(`${failed}: ${error}`);
     return undefined;
   }
 }
@@ -148,7 +179,7 @@ async function setAccountEnabled(
 ): Promise<void> {
   const verb = enabled ? "enable" : "disable";
   const res = await clients.fetchImpl(
-    `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}:${verb}`,
+    `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}:${verb}`,
     {
       method: "POST",
       headers: {

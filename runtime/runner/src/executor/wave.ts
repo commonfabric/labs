@@ -743,8 +743,10 @@ export function isAclDocumentWriteRefusal(
  * head query — the race window the resolve loop closes;
  * `failedPreconditions` names indexes into the batch's preconditions
  * array; `staleReads` names served handler reads a commit staled after the
- * accumulator's own read check. A rejection naming none of these is
- * terminal for the wave.
+ * accumulator's own read check. A rejection naming none of these ends the
+ * one event that wrote `failedOperation` when it names one, and is
+ * otherwise isolated: the wave withdraws half of what it holds at a time
+ * until the rest commits or one unit is refused on its own.
  */
 export interface WaveCommitRejection {
   /** `SpaceDeleted`: the commit's space is deleted (INV-15). */
@@ -1116,6 +1118,18 @@ export interface WaveCommitOutcome {
     failureClass: "protocol";
     recoveryEpoch: string;
     permanentEvidence: true;
+  }>;
+
+  /**
+   * The served event a wave commit was rejected for without the rejection
+   * naming an operation, once the wave had withdrawn every other unit and
+   * the event's run was refused on its own. Nothing shows the refusal is
+   * permanent, so the serving loop holds the event to the failed-state
+   * budget (events.md §5) rather than replaying it in every wave.
+   */
+  isolatedRejections: Array<{
+    eventId: string;
+    streamEntry: { sidecarId: string; index: number; seq: number };
   }>;
 
   /** Event-handler contributions REFUSED as orphans (server-execution v2
@@ -2553,6 +2567,7 @@ export class WaveAccumulator
       requeuedEventIds: [],
       committedEventIds: [],
       provenNoCommitDeliveryFailures: [],
+      isolatedRejections: [],
       orphanDeliveriesRefused: 0,
       dispositions: this.#contributions.map(() => ({ kind: "committed" })),
       foreignCommits: [],
@@ -2633,6 +2648,39 @@ export class WaveAccumulator
       } else {
         droppedWhole.add(contribution.index);
         outcome.dependencyDroppedWrites += this.#homeOpCount(contribution);
+      }
+    };
+
+    /** Contributions withdrawn to isolate a rejection that named no
+     * operation: a subset of `requeued` and `droppedWhole`, kept apart for
+     * the disposition message. */
+    const isolationWithdrawn = new Set<number>();
+
+    /**
+     * Withdraws the later half of `units`, for a commit the sink rejected
+     * with `message` and without naming what it refused, so that the next
+     * attempt commits the earlier half or rejects it again. An event
+     * requeues, and any other run drops, owed again once the wave commits,
+     * so a later wave runs whatever was not at fault.
+     */
+    const isolate = (
+      units: readonly WaveContribution[][],
+      message: string,
+    ): void => {
+      const withdrawn = units.slice(Math.ceil(units.length / 2));
+      logger.warn("wave-commit-isolating", () => [
+        `wave commit rejected without naming an operation; withdrawing ` +
+        `${withdrawn.length} of ${units.length} units to isolate its cause`,
+        message,
+      ]);
+      for (const unit of withdrawn) {
+        for (const contribution of unit) {
+          isolationWithdrawn.add(contribution.index);
+          if (contribution.context.kind !== "event-handler") {
+            rerunOwed.add(contribution.index);
+          }
+          withdrawWhole(contribution);
+        }
       }
     };
 
@@ -3458,42 +3506,97 @@ export class WaveAccumulator
     // the seq of the batch ITS ops rode — a space-keyed map would
     // promote every contribution with the LAST batch's seq, skewing
     // replica heads and later conflict decisions.
+    // A refused batch carrying several units' writes is isolated as a home
+    // rejection naming no operation is (below): the later half withdraws,
+    // and the batches not yet landed are built again from what survives.
+    // A refused batch carrying one unit's writes withdraws that unit alone.
     const foreignSeqs = new Map<string, number>();
-    for (
-      const { key, batch } of this.#buildForeignBatches(requeued, droppedWhole)
-    ) {
-      // Tenure re-check per sink call (defense-in-depth over the entry
-      // check): the entry check plus the memory server's lease map cover
-      // today's synchronous sink, but an ASYNC sink would re-open the
-      // same-process C7b window between entry and this call.
-      if (this.#tenureEnded) {
-        this.#abortAfterForeignFailure(outcome);
-        outcome.aborted = "lease-lost";
-        return outcome;
+    let foreignRebuild = true;
+    while (foreignRebuild) {
+      foreignRebuild = false;
+      for (
+        const { key, batch, owners } of this.#buildForeignBatches(
+          requeued,
+          droppedWhole,
+        )
+      ) {
+        if (foreignSeqs.has(key)) continue;
+        // Tenure re-check per sink call (defense-in-depth over the entry
+        // check): the entry check plus the memory server's lease map cover
+        // today's synchronous sink, but an ASYNC sink would re-open the
+        // same-process C7b window between entry and this call.
+        if (this.#tenureEnded) {
+          this.#abortAfterForeignFailure(outcome);
+          outcome.aborted = "lease-lost";
+          return outcome;
+        }
+        const result = await sink.commitWave(batch);
+        if (result.error) {
+          const units = this.#isolationUnits(
+            this.#survivors(requeued, droppedWhole).filter((contribution) =>
+              this.#foreignSealed(contribution).some((sealed) =>
+                this.#foreignBatchKeyFor(sealed.space, contribution.context) ===
+                  key
+              )
+            ),
+          );
+          if (units.length > 1) {
+            isolate(units, result.error.message);
+            await resolveConflicts();
+            foreignRebuild = true;
+            break;
+          }
+          logger.warn("wave-foreign-commit-failed", () => [
+            `foreign provisioning commit to ${batch.space} failed; ` +
+            "home commit withheld from the runs it carries (protocol.md §2b)",
+            result.error,
+          ]);
+          if (units.length === 0) {
+            this.#abortAfterForeignFailure(outcome);
+            outcome.aborted = "foreign-commit-failed";
+            return outcome;
+          }
+          // The one unit the batch carries withdraws whole, its home writes
+          // included, and the rest of the wave goes on without it. A
+          // deterministic refusal naming an operation ends the event that
+          // wrote it, as at home; any other is held to the failed-state
+          // budget.
+          for (const contribution of units[0]) withdrawWhole(contribution);
+          const epoch = TERMINAL_REJECTION_EPOCHS[result.error.name];
+          const owner = epoch === undefined ||
+              !Number.isInteger(result.error.failedOperation)
+            ? undefined
+            : owners[result.error.failedOperation!];
+          const served = owner === undefined
+            ? undefined
+            : this.#servedEventOf(this.#contributions[owner]);
+          if (served !== undefined) {
+            outcome.provenNoCommitDeliveryFailures.push({
+              ...served,
+              failureClass: "protocol",
+              recoveryEpoch: epoch!,
+              permanentEvidence: true,
+            });
+          } else {
+            this.#noteIsolatedRejection(outcome, units[0]);
+          }
+          await resolveConflicts();
+          foreignRebuild = true;
+          break;
+        }
+        foreignSeqs.set(key, result.ok.seq);
+        // The warm request's payload (serving-loop.md §1; RULED
+        // 2026-08-21): this batch durably STAGED SETUP into another
+        // space. Recorded immediately — before the home commit's fate is
+        // known — because §2b never rolls a landed foreign commit back:
+        // whatever the wave does next, this setup is durable and its
+        // target should warm.
+        outcome.foreignCommits.push({
+          space: batch.space,
+          seq: result.ok.seq,
+          writes: warmWritesOf(batch),
+        });
       }
-      const result = await sink.commitWave(batch);
-      if (result.error) {
-        logger.warn("wave-foreign-commit-failed", () => [
-          `foreign provisioning commit to ${batch.space} failed; ` +
-          "home commit withheld (protocol.md §2b)",
-          result.error,
-        ]);
-        this.#abortAfterForeignFailure(outcome);
-        outcome.aborted = "foreign-commit-failed";
-        return outcome;
-      }
-      foreignSeqs.set(key, result.ok.seq);
-      // The warm request's payload (serving-loop.md §1; RULED
-      // 2026-08-21): this batch durably STAGED SETUP into another
-      // space. Recorded immediately — before the home commit's fate is
-      // known — because §2b never rolls a landed foreign commit back:
-      // whatever the wave does next, this setup is durable and its
-      // target should warm.
-      outcome.foreignCommits.push({
-        space: batch.space,
-        seq: result.ok.seq,
-        writes: warmWritesOf(batch),
-      });
     }
 
     // the home commit, re-resolving on sink-reported races
@@ -3531,6 +3634,7 @@ export class WaveAccumulator
           orphanRefused,
           staleReadRequeued,
           rerunOwed,
+          isolationWithdrawn,
         );
         return outcome;
       }
@@ -3552,6 +3656,7 @@ export class WaveAccumulator
           orphanRefused,
           staleReadRequeued,
           rerunOwed,
+          isolationWithdrawn,
         );
         // A doc this wave field-merged sits at a merge the replica never
         // held, so it is left out: a successor's write to it conflicts.
@@ -3582,10 +3687,11 @@ export class WaveAccumulator
 
       // The sink re-verified inside its transaction and something moved
       // after our head query (or a precondition failed). Fold the news
-      // in and resolve again; a rejection naming nothing is terminal.
-      // This converges without timers: drops and requeues are monotone,
-      // and a rebase re-decision runs only for a doc whose head actually
-      // advanced — each pass observes strictly newer store state.
+      // in and resolve again; a rejection naming nothing withdraws half the
+      // wave to isolate its cause. This converges without timers: drops and
+      // requeues are monotone, a rebase re-decision runs only for a doc
+      // whose head actually advanced — each pass observes strictly newer
+      // store state — and an isolation withdraws at least one unit.
       const rejection = result.error;
       let progressed = false;
       const renamed: string[] = [];
@@ -3651,6 +3757,32 @@ export class WaveAccumulator
         this.#noteCatchUp(outcome, this.#contributions[owner], stale);
         progressed = true;
       }
+      // A deterministic refusal naming its operation terminalizes the one
+      // event that wrote it; replaying it would reach the identical refusal.
+      const recoveryEpoch = TERMINAL_REJECTION_EPOCHS[rejection.name];
+      const owner = recoveryEpoch === undefined ||
+          !Number.isInteger(rejection.failedOperation)
+        ? undefined
+        : batch.operationOwners?.[rejection.failedOperation!];
+      const refused = owner === undefined
+        ? undefined
+        : this.#servedEventOf(this.#contributions[owner]);
+      // A rejection naming nothing the wave can resolve or end is isolated
+      // instead: the later half of the surviving units withdraws and the rest
+      // is attempted again, so innocent runs commit, and only a unit refused
+      // on its own reaches the arm below.
+      let isolated: WaveContribution[] | undefined;
+      if (!progressed && refused === undefined) {
+        const units = this.#isolationUnits(
+          this.#survivors(requeued, droppedWhole),
+        );
+        if (units.length > 1) {
+          isolate(units, rejection.message);
+          progressed = true;
+        } else {
+          isolated = units[0];
+        }
+      }
       if (!progressed) {
         logger.warn("wave-commit-rejected", () => [
           "wave commit rejected without resolvable conflicts",
@@ -3667,42 +3799,20 @@ export class WaveAccumulator
               : { kind: "dropped" };
         }
         this.#reportRequeuedEvents(outcome, () => true);
-        // A deterministic refusal naming its operation terminalizes the
-        // one event that wrote it; replaying it would reach the identical
-        // refusal.
-        const recoveryEpoch = TERMINAL_REJECTION_EPOCHS[rejection.name];
         if (
-          recoveryEpoch !== undefined &&
-          Number.isInteger(rejection.failedOperation)
+          refused !== undefined &&
+          !outcome.provenNoCommitDeliveryFailures.some((failure) =>
+            failure.eventId === refused.eventId
+          )
         ) {
-          const owner = batch.operationOwners?.[rejection.failedOperation!];
-          const context = owner === undefined
-            ? undefined
-            : this.#contributions[owner]?.context;
-          const streamEntry = context?.streamEntry ??
-            (context?.eventId === undefined
-              ? undefined
-              : this.#contributions.find((contribution) =>
-                contribution.context.eventId === context.eventId &&
-                contribution.context.streamEntry !== undefined
-              )?.context.streamEntry);
-          if (
-            context?.kind === "event-handler" &&
-            context.eventId !== undefined &&
-            streamEntry !== undefined &&
-            !outcome.provenNoCommitDeliveryFailures.some((failure) =>
-              failure.eventId === context.eventId
-            )
-          ) {
-            outcome.provenNoCommitDeliveryFailures.push({
-              eventId: context.eventId,
-              streamEntry,
-              failureClass: "protocol",
-              recoveryEpoch,
-              permanentEvidence: true,
-            });
-          }
+          outcome.provenNoCommitDeliveryFailures.push({
+            ...refused,
+            failureClass: "protocol",
+            recoveryEpoch: recoveryEpoch!,
+            permanentEvidence: true,
+          });
         }
+        this.#noteIsolatedRejection(outcome, isolated);
         outcome.aborted = "rejected";
         return outcome;
       }
@@ -4130,6 +4240,82 @@ export class WaveAccumulator
     return this.#contributions.filter((c) =>
       !requeued.has(c.index) && !droppedWhole.has(c.index)
     );
+  }
+
+  /**
+   * Helper for `commitWave()`, which groups `contributions` into the units a
+   * rejection naming no operation is isolated by, in seal order: an event's
+   * contributions, those of its same-wave cascade included, make one unit,
+   * and every other contribution is a unit of its own.
+   */
+  #isolationUnits(
+    contributions: readonly WaveContribution[],
+  ): WaveContribution[][] {
+    const parents = new Map<string, string | undefined>();
+    for (const { context } of this.#contributions) {
+      if (context.eventId !== undefined) {
+        parents.set(context.eventId, context.parentEventId);
+      }
+    }
+    const rootOf = (eventId: string): string => {
+      const seen = new Set<string>();
+      let root = eventId;
+      while (!seen.has(root)) {
+        seen.add(root);
+        const parent = parents.get(root);
+        if (parent === undefined || !parents.has(parent)) break;
+        root = parent;
+      }
+      return root;
+    };
+    return [
+      ...Map.groupBy(
+        contributions,
+        (contribution): string | WaveContribution =>
+          contribution.context.eventId === undefined
+            ? contribution
+            : rootOf(contribution.context.eventId),
+      ).values(),
+    ];
+  }
+
+  /**
+   * The served event `contribution` delivers, with the place of its durable
+   * entry in its stream, or `undefined` when it is no event handler run or
+   * no stored entry stands behind its event.
+   */
+  #servedEventOf(
+    contribution: WaveContribution | undefined,
+  ): WaveCommitOutcome["isolatedRejections"][number] | undefined {
+    const context = contribution?.context;
+    const eventId = context?.eventId;
+    if (context?.kind !== "event-handler" || eventId === undefined) {
+      return undefined;
+    }
+    const streamEntry = context.streamEntry ??
+      this.#contributions.find((sibling) =>
+        sibling.context.eventId === eventId &&
+        sibling.context.streamEntry !== undefined
+      )?.context.streamEntry;
+    return streamEntry === undefined ? undefined : { eventId, streamEntry };
+  }
+
+  /**
+   * Records in `outcome` the served event of `unit`, a unit the sink refused
+   * on its own without naming an operation, for the serving loop to hold to
+   * the failed-state budget. A unit with no served event records nothing.
+   */
+  #noteIsolatedRejection(
+    outcome: WaveCommitOutcome,
+    unit: readonly WaveContribution[] | undefined,
+  ): void {
+    for (const contribution of unit ?? []) {
+      const served = this.#servedEventOf(contribution);
+      if (served !== undefined) {
+        outcome.isolatedRejections.push(served);
+        return;
+      }
+    }
   }
 
   /**
@@ -4565,13 +4751,17 @@ export class WaveAccumulator
   #buildForeignBatches(
     requeued: ReadonlySet<number>,
     droppedWhole: ReadonlySet<number>,
-  ): Array<{ key: string; batch: WaveSpaceCommit }> {
+  ): Array<{ key: string; batch: WaveSpaceCommit; owners: number[] }> {
     // One batch per (space, acting identity, capability grant): a foreign
     // provisioning commit carries ONE originating chain actor + ONE
     // grant in its metadata (protocol.md §2's server-produced authored
     // row, §2b), so contributions acting as different principals never
     // share a commit.
     const batches = new Map<string, WaveSpaceCommit>();
+
+    /** Per batch key, the owning contribution index of each operation, kept
+     * off the batch, which crosses to the foreign space's owner. */
+    const owners = new Map<string, number[]>();
     for (const contribution of this.#survivors(requeued, droppedWhole)) {
       for (const sealed of this.#foreignSealed(contribution)) {
         const context = contribution.context;
@@ -4603,13 +4793,23 @@ export class WaveAccumulator
         // per (space, actor, grant) above.
         for (const operation of sealed.sealed.commit.operations) {
           batch.operations.push(operation);
+          let operationOwners = owners.get(batchKey);
+          if (operationOwners === undefined) {
+            operationOwners = [];
+            owners.set(batchKey, operationOwners);
+          }
+          operationOwners.push(contribution.index);
         }
         for (const precondition of sealed.sealed.commit.preconditions ?? []) {
           batch.preconditions.push(precondition);
         }
       }
     }
-    return [...batches.entries()].map(([key, batch]) => ({ key, batch }));
+    return [...batches.entries()].map(([key, batch]) => ({
+      key,
+      batch,
+      owners: owners.get(key) ?? [],
+    }));
   }
 
   /**
@@ -4717,6 +4917,7 @@ export class WaveAccumulator
     orphanRefused: ReadonlySet<number>,
     staleReadRequeued: ReadonlySet<number>,
     rerunOwed: ReadonlySet<number>,
+    isolationWithdrawn: ReadonlySet<number>,
   ): void {
     for (const idx of rerunOwed) this.#contributions[idx].rerunOwed = true;
     this.#reportRequeuedEvents(outcome, (idx) => requeued.has(idx));
@@ -4771,6 +4972,10 @@ export class WaveAccumulator
           ? "pure derivation dropped: a read depended on a withdrawn " +
             "contribution; the current scheduled instance re-arms after " +
             "rollback (serving-loop.md §3d)"
+          : isolationWithdrawn.has(idx)
+          ? "deferred: withdrawn to isolate a wave commit rejected without " +
+            "naming an operation, and a later wave runs this again " +
+            "(serving-loop.md §3d)"
           : rerunOwed.has(idx)
           ? "deferred: the wave's commit writes another database, and a " +
             "later wave runs this again (serving-loop.md §3d)"

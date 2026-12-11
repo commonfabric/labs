@@ -14,8 +14,12 @@ import { isObjectOrArray } from "@commonfabric/js-values/types";
 /** Canonical name of this repository in every record context. */
 export const REPO = "commonfabric/labs";
 
-/** GCP project holding the store and the per-person service accounts. */
-export const GCP_PROJECT = "commontools-core";
+/**
+ * GCP project holding the per-person service accounts, and nothing else:
+ * the broker can manage accounts there and nowhere else (infra:
+ * tofu/test-records).
+ */
+export const KEY_HOLDER_PROJECT = "cf-test-record-keys";
 
 /** The minting workflow the key tool dispatches and collects from. */
 export const MINT_WORKFLOW_FILE = "test-records-mint.yml";
@@ -79,12 +83,26 @@ export function movedKeyPath(path: string): string | undefined {
 }
 
 /**
- * Dataset prefixes whose submissions/local/<username>/ folders a minted
- * key can write. Grows as other repositories adopt the system. This list
- * must contain the effective storePrefix() — the minting workflow checks
- * that and refuses to issue keys that could not write where uploads go.
+ * Every repository that reports test records (infra: `relay_repositories`
+ * in tofu/test-records). A minted key can write a submissions/local/
+ * <username>/ folder in each one's dataset, and pull requests in each keep
+ * a key alive. A key gets its folders when it is minted, so a key minted
+ * before a repository was added writes there only once its holder mints
+ * again.
  */
-export const DATASET_PREFIXES = ["labs/test-records"];
+export const REPORTING_REPOSITORIES = ["commonfabric/labs", "commonfabric/cfs"];
+
+/** A repository's dataset prefix: its name, then the dataset. */
+export function datasetPrefix(repository: string): string {
+  return `${repository.slice(repository.indexOf("/") + 1)}/test-records`;
+}
+
+/**
+ * The dataset prefixes of REPORTING_REPOSITORIES. This list must contain
+ * the effective storePrefix() — the minting workflow checks that and
+ * refuses to issue keys that could not write where uploads go.
+ */
+export const DATASET_PREFIXES = REPORTING_REPOSITORIES.map(datasetPrefix);
 
 /**
  * The store bucket; TEST_RECORDS_BUCKET overrides. An unset Actions
@@ -100,7 +118,7 @@ export function storePrefix(env: Environment = Deno.env.get): string {
   const prefix = readEnv("TEST_RECORDS_PREFIX", env);
   return prefix !== undefined && prefix.length > 0
     ? prefix
-    : "labs/test-records";
+    : datasetPrefix(REPO);
 }
 
 /** Where this repository's relay creates CI objects. */
